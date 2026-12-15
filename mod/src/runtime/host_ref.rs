@@ -88,9 +88,9 @@ use crate::runtime::{NativeError, Value};
 /// equal keys are equal values. `origin` is not part of the value: it names
 /// the construction that made this handle, so a clone (the same Java
 /// reference flowing on through locals, fields, arrays and the host's
-/// collections) shares it, and two constructions never do. Same origin is
-/// therefore the same object; different origins prove nothing (a model may
-/// wrap one Java object twice), see [`HostRef::same_object`].
+/// collections) shares it, and two constructions never do. The same origin
+/// therefore proves identity. Different origins require separate evidence
+/// of fresh construction, see [`HostRef::same_object`].
 #[derive(Clone)]
 pub struct HostRef {
     kind: HostKind,
@@ -115,6 +115,10 @@ pub struct HostRef {
 enum Payload {
     Callback(crate::runtime::callback_marker::Row),
     ServerScope(u64),
+    // A typed producer, never a parse of a key. A style holds the actual
+    // TextColor it stores. This chain has at most one edge.
+    TextColor,
+    Style(Option<HostRef>),
 }
 
 /// A chain a jar builds in a loop (`p = p.negate()` 200,000 times,
@@ -761,8 +765,11 @@ pub enum HostKind {
     GameRuleCategory,
     /// A Fabric BooleanRuleBuilder allocation. The serial belongs to its host.
     FabricBooleanRuleBuilder,
-    /// An audited static BlockStateProperties field, keyed by field name.
+    /// An audited static block property, keyed by field name.
     BlockStateProperty,
+    /// The ordered levels returned by LayeredCauldronBlock.LEVEL.getPossibleValues.
+    /// No assumption about the concrete List class.
+    CauldronLevels,
 }
 
 /// How a kind's Java class follows from its key.
@@ -2842,8 +2849,8 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::GameValue,
         tag: "gval",
-        // Exact class where proven (`sound-event/` -> final record `SoundEvent`), otherwise
-        // declared supertypes until the remaining families get exact-class rules (#156 P16b–e).
+        // Exact class from the typed chat payload or a proven key (SoundEvent).
+        // Other families keep their declared supertypes (#156 P16b–e).
         class: ClassRule::MaybeFromKey {
             class_of: crate::runtime::game_object::exact_value_class,
             declared: crate::runtime::game_object::declared_types,
@@ -3468,6 +3475,21 @@ const KINDS: &[KindInfo] = &[
             compare_to: None,
         },
     },
+    KindInfo {
+        kind: HostKind::CauldronLevels,
+        tag: "cauldronlevels",
+        class: ClassRule::Unknown {
+            declared: |_| {
+                &[
+                    "java/util/List",
+                    "java/util/Collection",
+                    "java/lang/Iterable",
+                ]
+            },
+        },
+        canonical: canonical_when_empty,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
+    },
 ];
 
 impl HostKind {
@@ -3603,6 +3625,61 @@ impl HostRef {
         }
     }
 
+    /// A named constant or a newly constructed RGB colour. Never promote
+    /// decoded markers or reconstructed component JSON to either producer.
+    pub(crate) fn text_colour(value: crate::runtime::client_values::Colour) -> Option<Self> {
+        use crate::runtime::client_values::{Colour, TEXT_COLOR};
+        let code = value.code();
+        if Colour::parse(&code) != Some(value) {
+            return None;
+        }
+        let mut handle = Self::new(HostKind::GameValue, format!("{TEXT_COLOR}{code}"));
+        handle.payload = Some(Arc::new(Payload::TextColor));
+        Some(handle)
+    }
+
+    /// A fresh builder result or Style.EMPTY. Colours are the original
+    /// objects, including as inherited by applyTo or a flag change.
+    pub(crate) fn text_style(
+        fields: crate::runtime::client_values::Style,
+        colour: Option<&Self>,
+    ) -> Option<Self> {
+        use crate::runtime::client_values::{STYLE, Style, TEXT_COLOR};
+        let codes = fields.codes();
+        if fields.extra || Style::parse(&codes) != Some(fields) {
+            return None;
+        }
+        match (fields.colour, colour) {
+            (None, None) => {}
+            (Some(value), Some(handle))
+                if matches!(handle.payload.as_deref(), Some(Payload::TextColor))
+                    && handle.key().strip_prefix(TEXT_COLOR)? == value.code() => {}
+            _ => return None,
+        }
+        let mut handle = Self::new(HostKind::GameValue, format!("{STYLE}{codes}"));
+        handle.payload = Some(Arc::new(Payload::Style(colour.cloned())));
+        Some(handle)
+    }
+
+    /// Exact chat value class backed by a typed producer. Clones keep
+    /// this evidence, key-only handles (including a decode) do not.
+    pub fn chat_value_class(&self) -> Option<&'static str> {
+        match self.payload.as_deref() {
+            Some(Payload::TextColor) => Some("net/minecraft/network/chat/TextColor"),
+            Some(Payload::Style(_)) => Some("net/minecraft/network/chat/Style"),
+            _ => None,
+        }
+    }
+
+    /// The object a proven Style stores. The JVM carrier must keep it
+    /// reachable over the lifetime of the style, including across a GC.
+    pub fn style_colour(&self) -> Option<&Self> {
+        match self.payload.as_deref() {
+            Some(Payload::Style(colour)) => colour.as_ref(),
+            _ => None,
+        }
+    }
+
     /// A handle whose key holds `values`: each value's marker, separators
     /// escaped, joined with `,`. No values is the empty key. The handle keeps
     /// the values themselves too ([`Self::values`]).
@@ -3662,7 +3739,9 @@ impl HostRef {
         match self.kind.info().class {
             ClassRule::Fixed(class) => Some(class),
             ClassRule::FromKey(class_of) => Some(class_of(&self.key)),
-            ClassRule::MaybeFromKey { class_of, .. } => class_of(&self.key),
+            ClassRule::MaybeFromKey { class_of, .. } => {
+                self.chat_value_class().or_else(|| class_of(&self.key))
+            }
             ClassRule::Unknown { .. } => None,
         }
     }
@@ -3709,7 +3788,12 @@ impl HostRef {
             (None, None) => {}
             _ => return None,
         }
-        (self.canonical() || self.origin == other.origin).then_some(true)
+        if self.canonical() || self.origin == other.origin {
+            return Some(true);
+        }
+        // Only the typed producers promise fresh nonconstant results.
+        // A reconstruction from a key may still alias either one.
+        (self.chat_value_class().is_some() && other.chat_value_class().is_some()).then_some(false)
     }
 
     fn methods(&self) -> &'static Methods {

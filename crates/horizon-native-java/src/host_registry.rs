@@ -1118,7 +1118,10 @@ impl crate::StdHost {
             // `createVariableRangeEvent`/`createFixedRangeEvent`/`new SoundEvent` carry a serial
             // and stay unpinned.
             HostKind::GameValue => {
-                handle.key().starts_with("sound-event/") && handle.key().ends_with("#static")
+                // The only static chat roots are Style.EMPTY and the 16
+                // named colours, including fromLegacyFormat aliases.
+                (handle.key().starts_with("sound-event/") && handle.key().ends_with("#static"))
+                    || (handle.chat_value_class().is_some() && handle.canonical())
             }
             // `ImmutablePair.nullPair()` is a `static final` singleton in commons-lang3.
             HostKind::JarObject => {

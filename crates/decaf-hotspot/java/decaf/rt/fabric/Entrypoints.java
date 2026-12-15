@@ -75,13 +75,28 @@ public final class Entrypoints {
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows, String configKey, String loadLate) throws Exception {
         open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
-                side, mixinRows, rows, configKey, loadLate, false, false);
+                side, mixinRows, rows, configKey, loadLate, false, false, false);
+    }
+
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey, String loadLate, boolean transfer) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, configKey, loadLate, false, false, transfer);
     }
 
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows, String configKey, String loadLate, boolean pinnedServer,
             boolean emptyServerArguments) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, configKey, loadLate, pinnedServer, emptyServerArguments, false);
+    }
+
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey, String loadLate, boolean pinnedServer,
+            boolean emptyServerArguments, boolean transfer) throws Exception {
         declarations = new Declaration[rows.length / 6];
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
@@ -102,7 +117,7 @@ public final class Entrypoints {
                 "SERVER".equals(side) ? "fabric-server" : "fabric-client");
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
-                pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments);
+                pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments, transfer);
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);

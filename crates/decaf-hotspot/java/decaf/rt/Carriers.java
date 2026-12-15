@@ -224,7 +224,12 @@ public final class Carriers {
                     && pinnedClass(base, "549dddf6f94ebf7e21ed3ecec6f9a41806775b9ae01825a8550580a4b34e8a6b")
                     && pinnedClass(load(pkg + "BlockStateProperties"),
                             "14741b62b4b463ad054cdb3581f0fdc37025419f816c88e0abdc79fe5514ee74")
-                    && ((cls == load(pkg + "EnumProperty")
+                    && ((cls == load(pkg + "IntegerProperty")
+                            && shimDeclaresMethod(pkg + "IntegerProperty", "getPossibleValues", "()Ljava/util/List;")
+                            && pinnedClass(cls, "f53f37dc26e57abde80bc1bd38ee14226a15505744557de1dbd676af72a3681a")
+                            && pinnedClass(load("net/minecraft/world/level/block/LayeredCauldronBlock"),
+                                    "e986ad6ca67bcd05ca744855870dfc94599111c4fec47aad0903c65cb5f4d319"))
+                        || (cls == load(pkg + "EnumProperty")
                             && pinnedClass(cls, "00867d97cdcbcd4ec71fc2f289da23def762d62712ecb65d11ae53cc56def478"))
                         || (cls == load(pkg + "BooleanProperty")
                             && pinnedClass(cls, "f4e38afce6151ed765cbe28d05d94f2d1ece92054a7a575696c8060b917e526c")));
@@ -256,6 +261,102 @@ public final class Carriers {
         } catch (Throwable unavailable) {
             return false;
         }
+    }
+
+    // Fabric fdcd7c055. Both record components have ResourceKey's inherited
+    // Object identity semantics. The byte pins cover all factories, accessors
+    // and Object stubs. An arbitrary final record still cannot cross.
+    static boolean isBlockItemIdShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/references/BlockItemId";
+            Class<?> key = load("net/minecraft/resources/ResourceKey");
+            Class<?> identifier = load("net/minecraft/resources/Identifier");
+            if (cls != load(owner) || !cls.isRecord() || cls.getSuperclass() != Record.class
+                    || cls.getModifiers() != (Modifier.PUBLIC | Modifier.FINAL)
+                    || cls.getInterfaces().length != 0 || !isSafeFinalShim(owner)
+                    || !pinnedClass(cls, "58046eb7368d8fa30ea0a5a81f8e8b81829d119f822d88afd3dcf3f1ed0912f1")
+                    || !isShim(key) || key.getSuperclass() != Object.class
+                    || key.getInterfaces().length != 0
+                    || key.getMethod("hashCode").getDeclaringClass() != Object.class
+                    || key.getMethod("equals", Object.class).getDeclaringClass() != Object.class
+                    || !pinnedClass(key, "c5a5405d0f5c74dd16a209f2ebb5d56c23fb0c9efd80539d93899d6e7adae19f")
+                    || !isShim(identifier)
+                    || !pinnedClass(identifier, "4ba62c19459f0540be61499fdc10469424ca4de7e1ad9a3146828e362aa86eae")
+                    || !pinnedClass(load("net/minecraft/core/registries/Registries"),
+                            "ff2d9c94d93e272c73872e88deaf191665d7cb14535936b84a76fad1f74af72e")) {
+                return false;
+            }
+            var components = cls.getRecordComponents();
+            if (components.length != 2 || cls.getDeclaredFields().length != 2) return false;
+            for (int i = 0; i < components.length; i++) {
+                String name = i == 0 ? "block" : "item";
+                if (!components[i].getName().equals(name) || components[i].getType() != key
+                        || cls.getDeclaredField(name).getModifiers() != (Modifier.PRIVATE | Modifier.FINAL)
+                        || !shimDeclaresMethod(owner, name, "()" + key.descriptorString())) return false;
+            }
+            return true;
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Fabric fdcd7c055. The exact bytes cover the routed getters,
+    // factories and Object methods, and Style's private final color field.
+    static boolean isChatValueShim(Class<?> cls) {
+        try {
+            String owner = internal(cls);
+            String digest = switch (owner) {
+                case "net/minecraft/network/chat/Style" ->
+                        "21e1dbbcdf7cdc6fb876f5b146226c1d7b4cde64b0f54b8631318efcaaedc2d7";
+                case "net/minecraft/network/chat/TextColor" ->
+                        "845a58f59d7441706e0bb16f5490fb0a654f3a2a6e6e604eb8e011b272b3b330";
+                default -> null;
+            };
+            return digest != null && cls == load(owner) && isSafeFinalShim(owner)
+                    && cls.getModifiers() == (Modifier.PUBLIC | Modifier.FINAL)
+                    && cls.getSuperclass() == Object.class && cls.getInterfaces().length == 0
+                    && pinnedClass(cls, digest)
+                    && pinnedClass(load("net/minecraft/ChatFormatting"),
+                            "0cccac424d796eb2339c9f36edb807b078142b692a27ff110b606fd82df5d451");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // This is an additional check on the existing MutableComponent
+    // carrier before mirroring a stored Style reference into the JVM.
+    static boolean isStyledComponentShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/network/chat/MutableComponent";
+            return cls == load(owner) && isSafeFinalShim(owner)
+                    && pinnedClass(cls, "5ae72b13b7b9300e3bdb358d4538f220ac37f9e95d317f17adae2ad6563a603c")
+                    && cls.getDeclaredField("siblings").getModifiers() == (Modifier.PRIVATE | Modifier.FINAL)
+                    && cls.getDeclaredField("siblings").getType() == List.class
+                    && cls.getDeclaredField("style").getModifiers() == Modifier.PRIVATE
+                    && cls.getDeclaredField("style").getType() == load("net/minecraft/network/chat/Style");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // The pinned shim routes every public operation to the model. Its
+    // private list holds the exposed sibling references. Keep translation
+    // arguments reachable separately, never visible as extra siblings.
+    private static final class ComponentLinks extends java.util.AbstractList<Object> {
+        private final Object[] siblings;
+        private final Object[] arguments;
+
+        ComponentLinks(Object[] siblings, Object[] arguments) {
+            this.siblings = siblings;
+            this.arguments = arguments;
+        }
+
+        @Override public Object get(int index) { return siblings[index]; }
+        @Override public int size() { return siblings.length; }
+    }
+
+    static List<?> componentLinks(Object[] siblings, Object[] arguments) {
+        return new ComponentLinks(siblings, arguments);
     }
 
     // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
@@ -392,6 +493,40 @@ public final class Carriers {
                     && pinnedClass(holder, "2478d638eabd42b7e1d6abd2d2467ab4aa00580c061980390de3a4b9f3d75642")
                     && pinnedClass(ref, "a47cf208e0268c527c918a035598290520928ce69a9eb6777216240e2bdfde34")
                     && pinnedClass(direct, "3adfa037af997e97724871f278513d9d6db88158767d7643168c5435e5898e4b");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    /** The two Items roots and records initialized by the canonical shim constructor. */
+    static boolean isColorCollectionShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/level/block/ColorCollection";
+            if (cls != load(owner) || cls.getSuperclass() != Record.class || !cls.isRecord()
+                    || cls.getModifiers() != (Modifier.PUBLIC | Modifier.FINAL)
+                    || cls.getInterfaces().length != 0 || !isSafeFinalShim(owner)
+                    || !pinnedClass(cls, "28728b31307253f66432bae8f8f3b875e6ff74ff2e895dfd2e160d06679b4083")
+                    || !shimDeclaresMethod(owner, "<init>", "(" + "Ljava/lang/Object;".repeat(16) + ")V")
+                    || !shimDeclaresMethod(owner, "forEach", "(Ljava/util/function/Consumer;)V")) return false;
+            var components = cls.getRecordComponents();
+            String[] names = { "white", "orange", "magenta", "lightBlue", "yellow", "lime", "pink", "gray",
+                    "lightGray", "cyan", "purple", "blue", "brown", "green", "red", "black" };
+            if (components.length != names.length) return false;
+            for (int i = 0; i < names.length; i++) {
+                var field = cls.getDeclaredField(names[i]);
+                if (!components[i].getName().equals(names[i]) || components[i].getType() != Object.class
+                        || field.getType() != Object.class || field.getModifiers() != (Modifier.PRIVATE | Modifier.FINAL)
+                        || !shimDeclaresMethod(owner, names[i], "()Ljava/lang/Object;")) return false;
+            }
+            Class<?> items = load("net/minecraft/world/item/Items");
+            if (!isShim(items) || !pinnedClass(items,
+                    "c989ba652f1491a048ce8c04c57fcdbe4bb20ebffa5711b672297033857d3ce3")) return false;
+            for (String name : new String[] { "DYED_SHULKER_BOX", "DYED_BUNDLE" }) {
+                var field = items.getDeclaredField(name);
+                if (field.getType() != cls
+                        || field.getModifiers() != (Modifier.PUBLIC | Modifier.STATIC | Modifier.FINAL)) return false;
+            }
+            return true;
         } catch (Throwable unavailable) {
             return false;
         }
@@ -919,6 +1054,11 @@ public final class Carriers {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             cb.withSuperclass(ClassDesc.of(spec.superclass.getName()));
             cb.withInterfaceSymbols(ifaceDescs);
+            // The event owns the function that builds its combined invoker.
+            // No static reference can outlive that event, even for a user-created event.
+            if (spec.superclass.getName().equals("net.fabricmc.fabric.api.event.Event")) {
+                cb.withField("decaf$combinedFactory", CD_Object, java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
+            }
             // Only a verified server map view or its iterator gets this private root.
             // A weak JNI reference alone cannot keep either the view or the levels alive.
             if (spec.interfaces.contains(Iterable.class) || spec.interfaces.contains(java.util.Collection.class)

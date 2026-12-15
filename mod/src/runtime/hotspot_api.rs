@@ -451,6 +451,34 @@ pub enum Failure {
     Refuse(NativeError),
 }
 
+/// Only a factory-built `BlockItemId` retains both typed operands. A handle parsed
+/// from marker text has no such provenance, even if it spells the same ids.
+/// Pair each interned key with the original identifier for the Java bridge.
+pub fn block_item_components(handle: &HostRef) -> Option<[(Value, Value); 2]> {
+    if handle.kind() != HostKind::BlockItemId {
+        return None;
+    }
+    let [block, item] = handle.held() else {
+        return None;
+    };
+    let component = |registry: &str, id: &Value| {
+        let text = host_ids::identifier_key(id)?;
+        Some((host_ids::resource_key_named(registry, text), id.clone()))
+    };
+    Some([
+        component("minecraft:block", block)?,
+        component("minecraft:item", item)?,
+    ])
+}
+
+/// A direct `ResourceKey.create` can be the first intern of a block/item key.
+/// Keep its actual argument only for a named key with this exact location.
+pub fn block_item_key_matches(key: &Value, id: &Value) -> bool {
+    matches!(host_ids::resource_key_parts(key), Some((registry, location))
+        if matches!(registry.as_str(), "minecraft:block" | "minecraft:item")
+            && host_ids::identifier_key(id) == Some(location.as_str()))
+}
+
 /// Split a call's error into a Java exception and a refusal. Only
 /// [`NativeError::UncaughtException`] is a Java answer.
 ///

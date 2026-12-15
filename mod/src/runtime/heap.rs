@@ -1162,6 +1162,7 @@ fn heap_bytes(heap: &JavaHeap, host: &StdHost) -> usize {
                     .to_string()
                     .len()
                 + values(&state.siblings)
+                + state.style.as_ref().map_or(0, value_bytes)
                 + state.args.as_deref().map_or(0, values)
         }))
         .chain(host.ranged_attributes.iter().map(|(key, state)| {
@@ -1865,7 +1866,7 @@ fn has_live_shape_probe(heap: &JavaHeap, host: &StdHost, extra: &[String]) -> bo
         || host
             .component_states
             .values()
-            .flat_map(|state| state.siblings.iter().chain(state.args.iter().flatten()))
+            .flat_map(|state| state.siblings.iter().chain(state.style.iter()).chain(state.args.iter().flatten()))
             .any(value_has_shape_probe)
         || host
             .map_entries
@@ -2176,7 +2177,7 @@ pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String])
             if src & SRC_COMPONENTS != 0
                 && let Some(state) = host.component_states.get(marker)
             {
-                for value in &state.siblings {
+                for value in state.siblings.iter().chain(state.style.iter()) {
                     trace_value(value);
                 }
                 if let Some(args) = &state.args {

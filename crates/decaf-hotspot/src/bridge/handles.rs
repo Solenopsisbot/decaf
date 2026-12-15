@@ -45,10 +45,10 @@ enum View<'a> {
 impl<'a> View<'a> {
     fn of(handle: &'a HostRef) -> Self {
         if !handle.canonical()
-            && matches!(
+            && (matches!(
                 handle.kind(),
-                HostKind::Identifier | HostKind::Optional | HostKind::Path
-            )
+                HostKind::Identifier | HostKind::BlockItemId | HostKind::Optional | HostKind::Path
+            ) || handle.chat_value_class().is_some())
         {
             Self::Origin(handle.kind(), handle.origin())
         } else {

@@ -130,7 +130,10 @@ final class ShimFields {
     }
 
     boolean isShim(String owner) {
-        if (owner == null || loader instanceof ModClassLoader mods && mods.absentOnSide(owner)) return false;
+        if (owner == null || loader instanceof ModClassLoader mods
+                && (mods.absentOnSide(owner) || mods.localImplementation(owner))) {
+            return false;
+        }
         Boolean cached = shimCache.get(owner);
         if (cached != null) return cached;
         boolean answer = index.isShim(parent, owner);

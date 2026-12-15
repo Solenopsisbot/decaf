@@ -17,10 +17,15 @@
 //! drawing path formats by.
 
 use crate::runtime::client_values::{Colour, FLAGS, STYLE, Style, TEXT_COLOR};
-use crate::runtime::{Host, MethodRef, NativeError, Runtime, Value, expect_ref, return_desc};
+use crate::runtime::host_component::{self, ComponentState};
+use crate::runtime::{Host, HostRef, MethodRef, NativeError, Runtime, Value, expect_ref, return_desc};
 
 use super::{flag, int_arg, marker};
 
+const STYLE_CLASS: &str = "net/minecraft/network/chat/Style";
+const COLOUR_CLASS: &str = "net/minecraft/network/chat/TextColor";
+const STYLE_DESC: &str = "Lnet/minecraft/network/chat/Style;";
+const COLOUR_DESC: &str = "Lnet/minecraft/network/chat/TextColor;";
 const FORMATTING: &str = "net/minecraft/ChatFormatting";
 const FORMATTING_MARKER: &str = "enum/net/minecraft/ChatFormatting/";
 
@@ -60,18 +65,70 @@ fn formatting_code(value: &Value) -> Option<char> {
     format_named(name).map(|(_, code, _)| *code)
 }
 
-/// `withColor`'s argument: an `int` (`TextColor.fromRgb`), a `TextColor`, a
-/// `ChatFormatting` (`TextColor.fromLegacyFormat`: null for a format), or
-/// null.
-fn colour_arg(value: &Value) -> Option<Option<Colour>> {
+/// A legacy colour is a named singleton. Each fromRgb call (including
+/// withColor(int)) makes its own TextColor, even for a named RGB value.
+fn colour_value(colour: Colour) -> Option<Value> {
+    HostRef::text_colour(colour).map(Value::Host)
+}
+
+fn empty_style() -> Option<Value> {
+    HostRef::text_style(Style::default(), None).map(Value::Host)
+}
+
+fn chat_handle<'a>(value: &'a Value, class: &str) -> Option<&'a HostRef> {
     match value {
-        Value::Int(rgb) => Some(Some(Colour::Rgb(*rgb as u32 & 0xff_ffff))),
-        Value::Ref(None) => Some(None),
-        _ => match crate::runtime::game_object::text(value)?.strip_prefix(TEXT_COLOR) {
-            Some(code) => Some(Some(Colour::parse(code)?)),
-            None => Some(Colour::parse(&format!("§{}", formatting_code(value)?))),
-        },
+        Value::Host(handle) if handle.chat_value_class() == Some(class) => Some(handle),
+        _ => None,
     }
+}
+
+/// Existing interpreter models can still read the fields of a style
+/// reconstructed from JSON. Its construction identity is unknown, so do
+/// not turn its key or any missing RGB reference into carrier evidence.
+fn built_style(source: &Value, next: Style, colour: Option<&HostRef>) -> Option<Value> {
+    if chat_handle(source, STYLE_CLASS).is_none() {
+        let key = format!("{STYLE}{}", next.codes());
+        return Some(marker(key));
+    }
+    match next.colour {
+        None => HostRef::text_style(next, None),
+        Some(Colour::Legacy(code)) => {
+            HostRef::text_style(next, Some(&HostRef::text_colour(Colour::Legacy(code))?))
+        }
+        Some(Colour::Rgb(_)) => HostRef::text_style(next, colour),
+    }
+    .map(Value::Host)
+}
+
+fn apply_to_style(receiver: &Value, parent: &Value) -> Option<Value> {
+    let Value::Host(other_handle) = parent else {
+        return None;
+    };
+    let style = Style::parse(crate::runtime::game_object::text(receiver)?.strip_prefix(STYLE)?)?;
+    let other = Style::parse(other_handle.key().strip_prefix(STYLE)?)?;
+    if other_handle.kind() != crate::runtime::HostKind::GameValue
+        || other_handle.key().strip_prefix(STYLE)? != other.codes()
+    {
+        return None;
+    }
+    if chat_handle(receiver, STYLE_CLASS).is_none() || chat_handle(parent, STYLE_CLASS).is_none() {
+        // A decoded style still supplies fields to the interpreter. No
+        // reference identity can be inferred for a merge involving it.
+        return Some(marker(format!("{STYLE}{}", style.apply_to(other).codes())));
+    }
+    if style == Style::default() {
+        return Some(parent.clone());
+    }
+    if other == Style::default() {
+        return Some(receiver.clone());
+    }
+    let source = if style.colour.is_some() {
+        receiver
+    } else {
+        parent
+    };
+    let colour = chat_handle(source, STYLE_CLASS).and_then(HostRef::style_colour);
+    built_style(receiver, style.apply_to(other), colour)
 }
 
 /// A `Boolean` argument (`withBold(true)` boxes it): `None` inside for null.
@@ -83,16 +140,6 @@ fn boolean_arg(value: &Value) -> Option<Option<bool>> {
         _ => None,
     }
 }
-
-/// The style keys a client style marker's `codes` set.
-const STYLE_KEYS: [&str; 6] = [
-    "color",
-    "bold",
-    "italic",
-    "underlined",
-    "strikethrough",
-    "obfuscated",
-];
 
 /// A style's `codes` applied to a component's JSON `object`: over its own
 /// style as `withStyle(Style)` merges them (`Style.applyTo`: the style's set
@@ -106,7 +153,7 @@ pub(super) fn apply_style(
         return;
     };
     if replace {
-        for key in STYLE_KEYS {
+        for key in crate::runtime::host_component::CODEC_STYLE_KEYS {
             object.remove(key);
         }
     }
@@ -120,13 +167,159 @@ pub(super) fn apply_style(
     }
 }
 
-/// Static fields: `ChatFormatting.<NAME>` and `Style.EMPTY`.
+fn current_style(state: &ComponentState) -> Option<Value> {
+    if let Some(style) = &state.style {
+        return Some(style.clone());
+    }
+    if host_component::CODEC_STYLE_KEYS
+        .iter()
+        .any(|key| state.base.contains_key(*key))
+    {
+        return None;
+    }
+    empty_style()
+}
+
+/// Keep the stored object and the JSON representation in sync. A
+/// JSON-only source must never acquire identity from its spelling.
+fn set_typed_style(state: &mut ComponentState, style: Value) -> Option<()> {
+    let codes = chat_handle(&style, STYLE_CLASS)?
+        .key()
+        .strip_prefix(STYLE)?;
+    apply_style(&mut state.base, codes, true);
+    state.style = Some(style);
+    Some(())
+}
+
+/// MutableComponent.withStyle(ChatFormatting...) applies the formats
+/// to the existing style. A reset terminates the varargs operation.
+pub(crate) fn component_formats(state: &mut ComponentState, formats: &[Value]) -> Option<()> {
+    for format in formats {
+        if formatting_code(format)? == 'r' {
+            return set_typed_style(state, empty_style()?);
+        }
+    }
+    let next = apply_formats(&current_style(state)?, formats)?;
+    set_typed_style(state, next)
+}
+
+/// MutableComponent.withColor(int) delegates to Style.withColor. An
+/// equal RGB value preserves even a legacy colour's name and identity.
+pub(crate) fn component_rgb(state: &mut ComponentState, rgb: i32) -> Option<()> {
+    let current = current_style(state)?;
+    let handle = chat_handle(&current, STYLE_CLASS)?;
+    let fields = Style::parse(handle.key().strip_prefix(STYLE)?)?;
+    let colour = Colour::Rgb(rgb as u32 & 0xff_ffff);
+    let next = if fields.colour.map(Colour::value) == Some(colour.value()) {
+        current
+    } else {
+        let value = HostRef::text_colour(colour)?;
+        built_style(
+            &current,
+            Style {
+                colour: Some(colour),
+                ..fields
+            },
+            Some(&value),
+        )?
+    };
+    set_typed_style(state, next)
+}
+
+impl crate::runtime::StdHost {
+    /// Direct edges only. A live child may itself hold its parent, so the
+    /// JVM mirror must use existing Java objects without walking the graph.
+    pub fn stored_component_members(&self, component: &HostRef) -> Option<(&[Value], &[Value])> {
+        if component.kind() != crate::runtime::HostKind::Component {
+            return None;
+        }
+        let state = self
+            .component_states
+            .get(host_component::marker(component))?;
+        Some((&state.siblings, state.args.as_deref().unwrap_or_default()))
+    }
+
+    /// The current Style identity, if the host actually holds that object.
+    /// The bridge mirrors this edge in MutableComponent.style.
+    pub fn stored_component_style(&self, component: &HostRef) -> Option<&Value> {
+        if component.kind() != crate::runtime::HostKind::Component {
+            return None;
+        }
+        self.component_states
+            .get(crate::runtime::host_component::marker(component))?
+            .style
+            .as_ref()
+    }
+
+    /// A component can remember an exact style object on both sides.
+    /// Preserve the existing count for unsupported fields, erased keys
+    /// and operations whose result needs an unknown prior style.
+    pub(crate) fn typed_component_style(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        if !matches!(
+            r.owner.as_str(),
+            host_component::MUTABLE | "net/minecraft/network/chat/Component"
+        ) || !host_component::is_component(receiver)
+        {
+            return None;
+        }
+        let current = || {
+            let state = host_component::state_of(receiver, Some(&self.component_states))?;
+            current_style(&state)
+        };
+        let style = match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("getStyle", "()Lnet/minecraft/network/chat/Style;", []) => {
+                return Some(Ok(current()?));
+            }
+            (
+                name @ ("setStyle" | "withStyle"),
+                "(Lnet/minecraft/network/chat/Style;)Lnet/minecraft/network/chat/MutableComponent;",
+                [style],
+            ) => {
+                chat_handle(style, STYLE_CLASS)?;
+                if name == "setStyle" {
+                    style.clone()
+                } else {
+                    apply_to_style(style, &current()?)?
+                }
+            }
+            _ => return None,
+        };
+        let codes = chat_handle(&style, STYLE_CLASS)?
+            .key()
+            .strip_prefix(STYLE)?;
+        Some(
+            host_component::change(
+                &mut self.component_states,
+                receiver,
+                &crate::runtime::facade_text::argument,
+                |state| {
+                    apply_style(&mut state.base, codes, true);
+                    state.style = Some(style.clone());
+                },
+            )
+            .map(|()| receiver.clone()),
+        )
+    }
+}
+
+/// Shared static fields: ChatFormatting, the 16 named colours and Style.EMPTY.
 pub(super) fn text_static(r: &MethodRef) -> Option<Value> {
     match (r.owner.as_str(), r.name.as_str()) {
         (FORMATTING, name) if format_named(name).is_some() => {
             Some(marker(format!("{FORMATTING_MARKER}{name}")))
         }
-        ("net/minecraft/network/chat/Style", "EMPTY") => Some(marker(STYLE)),
+        (STYLE_CLASS, "EMPTY") if r.descriptor == STYLE_DESC => empty_style(),
+        (COLOUR_CLASS, name) if r.descriptor == COLOUR_DESC => {
+            let (_, code, Some(_)) = *format_named(name)? else {
+                return None;
+            };
+            colour_value(Colour::Legacy(code))
+        }
         _ => None,
     }
 }
@@ -160,17 +353,22 @@ pub(super) fn text_invoke(r: &MethodRef, args: &[Value]) -> Option<Value> {
                 None => "style-result/error".into(),
             }))
         }
-        ("net/minecraft/network/chat/TextColor", "fromRgb") => Some(marker(format!(
-            "{TEXT_COLOR}{}",
-            Colour::Rgb(int_arg(args, 0)? as u32 & 0xff_ffff).code()
-        ))),
+        (COLOUR_CLASS, "fromRgb")
+            if r.descriptor == "(I)Lnet/minecraft/network/chat/TextColor;" && args.len() == 1 =>
+        {
+            colour_value(Colour::Rgb(int_arg(args, 0)? as u32 & 0xff_ffff))
+        }
         // A named colour's constant; null for a format (`BOLD`).
-        ("net/minecraft/network/chat/TextColor", "fromLegacyFormat") => Some(
+        (COLOUR_CLASS, "fromLegacyFormat")
+            if r.descriptor
+                == "(Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/TextColor;"
+                && args.len() == 1 =>
+        {
             match Colour::parse(&format!("§{}", formatting_code(args.first()?)?)) {
-                Some(colour) => marker(format!("{TEXT_COLOR}{}", colour.code())),
-                None => Value::Ref(None),
-            },
-        ),
+                Some(colour) => colour_value(colour),
+                None => Some(Value::Ref(None)),
+            }
+        }
         (FORMATTING, "getByName") => {
             let name = expect_ref(args.first()?)?.to_ascii_uppercase();
             Some(match format_named(&name) {
@@ -235,7 +433,13 @@ pub(super) fn style_of(json: &serde_json::Value) -> Value {
 pub(super) fn component_call(r: &MethodRef, args: &[Value]) -> Option<ComponentCall> {
     match (r.name.as_str(), return_desc(&r.descriptor)) {
         (name @ ("withStyle" | "setStyle"), _) => {
-            let codes = crate::runtime::game_object::text(args.first()?)?.strip_prefix(STYLE)?;
+            let [Value::Host(handle)] = args else {
+                return None;
+            };
+            if handle.kind() != crate::runtime::HostKind::GameValue {
+                return None;
+            }
+            let codes = handle.key().strip_prefix(STYLE)?;
             if Style::parse(codes)?.extra {
                 return Some(ComponentCall::Unknown);
             }
@@ -284,25 +488,30 @@ pub(crate) fn runtime_call<H: Host>(
     {
         return None;
     }
-    let object = receiver.and_then(crate::runtime::game_object::text)?.clone();
-    let codes = object.strip_prefix(STYLE)?;
-    let array = args.first()?;
+    let receiver = receiver?;
+    let [array] = args else { return None };
     let formats = runtime.array(array).ok()?;
-    Some(match apply_formats(codes, &formats) {
+    Some(match apply_formats(receiver, &formats) {
         Some(value) => Ok(value),
         None => Err(NativeError::UnknownHostCall(r.clone())),
     })
 }
 
-pub(super) fn apply_formats(codes: &str, formats: &[Value]) -> Option<Value> {
+pub(super) fn apply_formats(receiver: &Value, formats: &[Value]) -> Option<Value> {
+    let codes = crate::runtime::game_object::text(receiver)?.strip_prefix(STYLE)?;
     let mut style = Style::parse(codes)?;
     for value in formats {
         style = style.apply(formatting_code(value)?, false)?;
         if style == Style::default() {
-            return Some(marker(STYLE));
+            break;
         }
     }
-    Some(marker(format!("{STYLE}{}", style.codes())))
+    if formats.is_empty() {
+        // No evidence for the identity of the empty varargs result.
+        return Some(marker(format!("{STYLE}{}", style.codes())));
+    }
+    let colour = chat_handle(receiver, STYLE_CLASS).and_then(HostRef::style_colour);
+    built_style(receiver, style, colour)
 }
 
 pub(super) fn text_call(
@@ -315,6 +524,14 @@ pub(super) fn text_call(
     let returns = return_desc(&r.descriptor);
     if let Some(codes) = object.strip_prefix(STYLE) {
         let style = Style::parse(codes)?;
+        let proven = chat_handle(receiver, STYLE_CLASS);
+        let mut colour_ref = proven.and_then(HostRef::style_colour).cloned();
+        if proven.is_some_and(|h| r.owner != STYLE_CLASS || h.key() != object) {
+            return None;
+        }
+        if returns == STYLE_DESC && args.len() != 1 {
+            return None;
+        }
         let setter = [
             "withBold",
             "withItalic",
@@ -326,7 +543,10 @@ pub(super) fn text_call(
         .position(|setter| *setter == name);
         let next = match (name, returns) {
             ("isEmpty", "Z") => return Some(flag(codes.is_empty())),
-            ("getColor", _) => {
+            ("getColor", COLOUR_DESC) if args.is_empty() => {
+                if proven.is_some() {
+                    return Some(colour_ref.map_or(Value::Ref(None), Value::Host));
+                }
                 return Some(style.colour.map_or(Value::Ref(None), |colour| {
                     marker(format!("{TEXT_COLOR}{}", colour.code()))
                 }));
@@ -356,40 +576,86 @@ pub(super) fn text_call(
                 }
                 return Some(Value::Ref(None));
             }
-            ("withColor", _) => match colour_arg(args.first()?)? {
-                colour if colour.map(Colour::value) == style.colour.map(Colour::value) => style,
-                colour => Style { colour, ..style },
-            },
+            ("withColor", STYLE_DESC) => {
+                let arg = args.first()?;
+                let colour = match (r.descriptor.as_str(), arg) {
+                    ("(I)Lnet/minecraft/network/chat/Style;", Value::Int(rgb)) => {
+                        let value = Colour::Rgb(*rgb as u32 & 0xff_ffff);
+                        colour_ref = Some(HostRef::text_colour(value)?);
+                        Some(value)
+                    }
+                    (
+                        "(Lnet/minecraft/network/chat/TextColor;)Lnet/minecraft/network/chat/Style;",
+                        Value::Ref(None),
+                    ) => None,
+                    (
+                        "(Lnet/minecraft/network/chat/TextColor;)Lnet/minecraft/network/chat/Style;",
+                        Value::Host(handle),
+                    ) => {
+                        let code = handle.key().strip_prefix(TEXT_COLOR)?;
+                        let colour = Colour::parse(code)?;
+                        if handle.kind() != crate::runtime::HostKind::GameValue || colour.code() != code {
+                            return None;
+                        }
+                        if chat_handle(arg, COLOUR_CLASS).is_none() {
+                            // parseColor and other decoded values have fields
+                            // but lack an evidenced construction. Keep that
+                            // limitation on the result, including a no-op.
+                            let fields = if style.colour.map(Colour::value) == Some(colour.value())
+                            {
+                                style
+                            } else {
+                                Style {
+                                    colour: Some(colour),
+                                    ..style
+                                }
+                            };
+                            return Some(marker(format!("{STYLE}{}", fields.codes())));
+                        }
+                        colour_ref = Some(handle.clone());
+                        Some(colour)
+                    }
+                    ("(Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/Style;", _) => {
+                        Colour::parse(&format!("§{}", formatting_code(arg)?))
+                    }
+                    _ => return None,
+                };
+                if colour.map(Colour::value) == style.colour.map(Colour::value) {
+                    return Some(receiver.clone());
+                }
+                Style { colour, ..style }
+            }
             ("withClickEvent" | "withHoverEvent" | "withInsertion" | "withFont", _) => {
                 if matches!(args.first(), Some(Value::Ref(None))) && !style.extra {
                     return Some(receiver.clone());
                 }
                 return None;
             }
-            ("applyFormat" | "applyLegacyFormat", _) => {
+            ("applyFormat" | "applyLegacyFormat", STYLE_DESC)
+                if r.descriptor
+                    == "(Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/Style;" =>
+            {
                 style.apply(formatting_code(args.first()?)?, name == "applyLegacyFormat")?
             }
-            ("applyTo", _) => {
-                let other_text = crate::runtime::game_object::text(args.first()?)?;
-                let other = Style::parse(other_text.strip_prefix(STYLE)?)?;
-                if style == Style::default() {
-                    return Some(args.first()?.clone());
-                }
-                if other == Style::default() {
-                    return Some(receiver.clone());
-                }
-                style.apply_to(other)
+            ("applyTo", STYLE_DESC)
+                if r.descriptor
+                    == "(Lnet/minecraft/network/chat/Style;)Lnet/minecraft/network/chat/Style;" =>
+            {
+                return apply_to_style(receiver, args.first()?);
             }
-            _ => {
+            (_, STYLE_DESC)
+                if r.descriptor == "(Ljava/lang/Boolean;)Lnet/minecraft/network/chat/Style;" =>
+            {
                 let mut next = style;
                 next.flags[setter?] = boolean_arg(args.first()?)?;
                 next
             }
+            _ => return None,
         };
         if next == style && name.starts_with("with") {
             return Some(receiver.clone());
         }
-        return Some(marker(format!("{STYLE}{}", next.codes())));
+        return built_style(receiver, next, colour_ref.as_ref());
     }
     if let Some(code) = object.strip_prefix(TEXT_COLOR) {
         return match (name, returns) {
@@ -427,6 +693,237 @@ mod tests {
             name: name.into(),
             descriptor: descriptor.into(),
         }
+    }
+
+    fn chat(value: &Value) -> &HostRef {
+        let Value::Host(handle) = value else {
+            panic!("expected a chat handle")
+        };
+        assert!(handle.chat_value_class().is_some());
+        handle
+    }
+
+    #[test]
+    fn named_text_colours_share_legacy_constants_on_the_server() {
+        let mut host = crate::runtime::StdHost::new().with_environment_type("SERVER");
+        let factory = method(
+            COLOUR_CLASS,
+            "fromLegacyFormat",
+            "(Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/TextColor;",
+        );
+        let get = method(COLOUR_CLASS, "getValue", "()I");
+        for &(name, _, rgb) in FORMATS {
+            let field = method(COLOUR_CLASS, name, COLOUR_DESC);
+            let formatting = host
+                .get_static(&method(FORMATTING, name, "Lnet/minecraft/ChatFormatting;"))
+                .unwrap();
+            let result = host.invoke(&factory, &[formatting]).unwrap();
+            let Some(rgb) = rgb else {
+                assert_eq!(text_static(&field), None);
+                assert_eq!(result, Value::Ref(None));
+                continue;
+            };
+            let colour = host.get_static(&field).unwrap();
+            let handle = chat(&colour);
+            assert_eq!(handle.class(), Some(COLOUR_CLASS));
+            assert!(handle.canonical() && host.is_strongly_reachable_handle(handle));
+            assert_eq!(handle.same_object(chat(&result)), Some(true));
+            assert_eq!(
+                host.invoke_instance(&get, &colour, &[]).unwrap(),
+                Value::Int(rgb as i32)
+            );
+            let stripped = HostRef::new(crate::runtime::HostKind::GameValue, handle.key());
+            assert_eq!(stripped.chat_value_class(), None);
+            assert!(!host.is_strongly_reachable_handle(&stripped));
+        }
+        assert!(host.unknown_host_calls().is_empty());
+        assert_eq!(
+            text_static(&method(COLOUR_CLASS, "black", COLOUR_DESC)),
+            None
+        );
+        assert_eq!(text_static(&method(COLOUR_CLASS, "BLACK", "I")), None);
+        assert_eq!(
+            text_static(&method(COLOUR_CLASS, "CODEC", COLOUR_DESC)),
+            None
+        );
+        assert_eq!(
+            text_static(&method(STYLE_CLASS, "EMPTY", COLOUR_DESC)),
+            None
+        );
+    }
+
+    #[test]
+    fn typed_chat_builders_preserve_objects_and_distinguish_equal_constructions() {
+        let host = crate::runtime::StdHost::new();
+        let empty = text_static(&method(STYLE_CLASS, "EMPTY", STYLE_DESC)).unwrap();
+        let gold = text_static(&method(COLOUR_CLASS, "GOLD", COLOUR_DESC)).unwrap();
+        let rgb = || {
+            text_invoke(
+                &method(
+                    COLOUR_CLASS,
+                    "fromRgb",
+                    "(I)Lnet/minecraft/network/chat/TextColor;",
+                ),
+                &[Value::Int(0xffaa00)],
+            )
+            .unwrap()
+        };
+        let rgb1 = rgb();
+        let rgb2 = rgb();
+        let build = |style: &Value, name: &str, param: &str, value: &Value| {
+            text_call(
+                chat(style).key(),
+                style,
+                &method(STYLE_CLASS, name, &format!("({param}){STYLE_DESC}")),
+                std::slice::from_ref(value),
+            )
+            .unwrap()
+        };
+        let flag = Value::Boxed(crate::runtime::Boxed::Boolean(true));
+        let bold = |style: &Value| build(style, "withBold", "Ljava/lang/Boolean;", &flag);
+        let b1 = bold(&empty);
+        let b2 = bold(&empty);
+        let colour = |style: &Value, arg: &Value| build(style, "withColor", COLOUR_DESC, arg);
+        let styled = colour(&empty, &rgb1);
+        let inherited = build(&b1, "applyTo", STYLE_DESC, &styled);
+        assert!(host.is_strongly_reachable_handle(chat(&empty)));
+        for v in [&rgb1, &b1, &styled, &inherited] {
+            let h = chat(v);
+            assert!(!host.is_strongly_reachable_handle(h));
+            assert_eq!(h.same_object(&h.clone()), Some(true));
+            let stripped = HostRef::new(crate::runtime::HostKind::GameValue, h.key());
+            assert_eq!(stripped.class(), None);
+            assert_eq!(stripped.same_object(h), None);
+        }
+        for (left, right) in [(&rgb1, &rgb2), (&b1, &b2), (&inherited, &bold(&styled))] {
+            assert_eq!(left, right);
+            assert_eq!(chat(left).same_object(chat(right)), Some(false));
+        }
+        for (left, right) in [
+            (&b1, bold(&b1)),
+            (&b1, build(&empty, "applyTo", STYLE_DESC, &b1)),
+            (&b1, build(&b1, "applyTo", STYLE_DESC, &empty)),
+            (
+                &empty,
+                build(&b1, "withBold", "Ljava/lang/Boolean;", &Value::Ref(None)),
+            ),
+            (&empty, colour(&styled, &Value::Ref(None))),
+            (&styled, colour(&styled, &rgb2)),
+            (&styled, colour(&styled, &gold)),
+        ] {
+            assert_eq!(chat(left).same_object(chat(&right)), Some(true));
+        }
+        for style in [&styled, &bold(&styled), &inherited] {
+            let returned = text_call(
+                chat(style).key(),
+                style,
+                &method(
+                    STYLE_CLASS,
+                    "getColor",
+                    "()Lnet/minecraft/network/chat/TextColor;",
+                ),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(chat(&returned).same_object(chat(&rgb1)), Some(true));
+            assert_eq!(chat(&returned).same_object(chat(&rgb2)), Some(false));
+        }
+        let reset = apply_formats(
+            &styled,
+            &[
+                marker("enum/net/minecraft/ChatFormatting/RESET"),
+                marker("enum/net/minecraft/ChatFormatting/RED"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chat(&reset).same_object(chat(&empty)), Some(true));
+        let reconstructed = style_of(&serde_json::json!({"bold":true}));
+        assert_eq!(reconstructed, b1);
+        assert_eq!(chat_handle(&reconstructed, STYLE_CLASS), None);
+        let decoded_colour = marker("client/text-color/§#00000a");
+        let decoded_style = colour(&empty, &decoded_colour);
+        assert_eq!(chat_handle(&decoded_style, STYLE_CLASS), None);
+        let recovered = text_call(
+            &format!("{STYLE}§#00000a"),
+            &decoded_style,
+            &method(
+                STYLE_CLASS,
+                "getColor",
+                "()Lnet/minecraft/network/chat/TextColor;",
+            ),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(recovered, decoded_colour);
+        assert_eq!(chat_handle(&recovered, COLOUR_CLASS), None);
+        let inherited = build(
+            &b1,
+            "applyTo",
+            STYLE_DESC,
+            &style_of(&serde_json::json!({"italic":true})),
+        );
+        assert_eq!(inherited, marker(format!("{STYLE}§l§o")));
+        assert_eq!(chat_handle(&inherited, STYLE_CLASS), None);
+        for bad in [
+            Value::Ref(Some(chat(&rgb1).key().into())),
+            marker("client/text-color/§l"),
+            marker("client/text-color/§#FFAA00"),
+        ] {
+            assert_eq!(
+                text_call(
+                    STYLE,
+                    &empty,
+                    &method(
+                        STYLE_CLASS,
+                        "withColor",
+                        "(Lnet/minecraft/network/chat/TextColor;)Lnet/minecraft/network/chat/Style;",
+                    ),
+                    &[bad]
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_component_updates_preserve_colour_identity_and_json() {
+        let mut state = ComponentState::default();
+        component_rgb(&mut state, 0x123456).unwrap();
+        let initial = current_style(&state).unwrap();
+        let colour = chat(&initial).style_colour().unwrap();
+        let bold = marker(format!("{FORMATTING_MARKER}BOLD"));
+        component_formats(&mut state, &[bold]).unwrap();
+        let styled = current_style(&state).unwrap();
+        assert_eq!(
+            chat(&styled).style_colour().unwrap().same_object(colour),
+            Some(true)
+        );
+        assert_eq!(state.base["bold"], true);
+        component_rgb(&mut state, 0x123456).unwrap();
+        assert_eq!(
+            chat(&current_style(&state).unwrap()).same_object(chat(&styled)),
+            Some(true)
+        );
+        let gold = marker(format!("{FORMATTING_MARKER}GOLD"));
+        component_formats(&mut state, std::slice::from_ref(&gold)).unwrap();
+        let named = current_style(&state).unwrap();
+        component_rgb(&mut state, 0xffaa00).unwrap();
+        assert_eq!(
+            chat(&current_style(&state).unwrap()).same_object(chat(&named)),
+            Some(true)
+        );
+        assert_eq!(state.base["color"], "gold");
+        component_formats(
+            &mut state,
+            &[marker(format!("{FORMATTING_MARKER}RESET")), gold],
+        )
+        .unwrap();
+        assert!(state.base.is_empty());
+        assert_eq!(chat(&current_style(&state).unwrap()).key(), STYLE);
+        state.style = None;
+        state.base.insert("bold".into(), true.into());
+        assert_eq!(component_rgb(&mut state, 0x123456), None);
+        assert_eq!(current_style(&state), None);
     }
 
     #[test]
@@ -540,7 +1037,7 @@ mod tests {
         );
         assert_eq!(
             apply_formats(
-                "",
+                &empty,
                 &[
                     marker("enum/net/minecraft/ChatFormatting/BOLD"),
                     marker("enum/net/minecraft/ChatFormatting/RED"),

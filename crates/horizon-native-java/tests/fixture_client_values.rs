@@ -107,18 +107,21 @@ fn client_values_answer_as_java() {
         fixture.text_on(&mut host, "randomChains"),
         "-22923262620280,-7553391633733,7373"
     );
+    assert_eq!(
+        fixture.text_on(&mut host, "parsedStyle"),
+        "10,10,true,false"
+    );
+    assert_eq!(fixture.text_on(&mut host, "twoBold"), "false");
     assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
 }
 
 /// What the model cannot know is counted, never answered as Java's opposite
-/// silently: two styles built alike may be one object or two (Java: two);
-/// a jar's own `new Category(id)` is no handle (Java: `equals` the
+/// silently: a jar's own `new Category(id)` is no handle (Java: `equals` the
 /// registered one); a second registration of an id throws in Java.
 #[test]
 fn identities_the_model_cannot_know_are_counted() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, "twoBold");
     fixture.text_on(&mut host, "newCategory");
     assert_eq!(fixture.text_on(&mut host, "nullCategory"), "null");
     let own_set = fixture.jar.invoke_method_with_args(
@@ -156,7 +159,6 @@ fn identities_the_model_cannot_know_are_counted() {
     assert_eq!(
         counted,
         [
-            "java/lang/Object#if_acmp(Ljava/lang/Object;Ljava/lang/Object;)Z",
             "net/minecraft/client/KeyMapping#getCategory()Lnet/minecraft/client/KeyMapping$Category;",
             "net/minecraft/client/KeyMapping$Category#equals(Ljava/lang/Object;)Z",
         ]

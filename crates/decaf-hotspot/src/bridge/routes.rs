@@ -1279,6 +1279,12 @@ impl Routes {
         self.append(spec)
     }
 
+    /// An alias appended at runtime cannot prove that the shim declared a field.
+    pub(super) fn fact_static_field(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        self.lookup(RouteKind::StaticField, owner, name, descriptor)
+            .is_some_and(|id| id >= 0 && (id as usize) < self.fact_len)
+    }
+
     /// The table's first row for a declared method, static or virtual: the ID a
     /// generated stub carries. Used when an inherited call's site is linked.
     pub(super) fn declared(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {

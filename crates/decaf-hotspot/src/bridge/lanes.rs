@@ -94,6 +94,22 @@ pub(super) fn invoke<const N: usize>(
     // A route linked since the model session was built binds now, before the
     // route is read.
     state.ensure_models_bound()?;
+    if let Some(route) = state.routes.get(id)
+        && matches!(
+            route.member.owner.as_str(),
+            super::STYLE | super::TEXT_COLOR
+        )
+    {
+        state.check_chat_route(id)?;
+    }
+    if N == 0
+        && recv != 0
+        && let Some(env) = env.as_deref_mut()
+        && let Some(hash) = state.block_items.hash(env, state.route(id)?, recv)?
+    {
+        state.backend.host_calls += 1;
+        return Ok(i64::from(hash));
+    }
     // The tables are read while the backend answers; nothing is cloned on this path.
     let (answer, result_code, keeps, is_constructor) = {
         let State {
@@ -160,6 +176,9 @@ macro_rules! lane {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
                 }
                 let args = [$($arg),*];
+                if super::chat_values::is_chat_route(&route, &s.facts) {
+                    s.check_lane_chat(env, id, &route, &args)?;
+                }
                 let captures = s.stream_captures(env, id, &route)?;
                 let mut copied = false;
                 let answer = if route.shape_union {
@@ -294,6 +313,16 @@ macro_rules! lane {
                     && s.deferred_lookup_source(env, id, &route, &answer, *list)?
                 {
                     return Ok(Produced::CountedEnumLookup(answer, s.session_id));
+                }
+                if route.member.owner == super::block_items::RESOURCE_KEY
+                    && let Some(result) = s.block_item_key_result(
+                        &route,
+                        (recv != 0).then_some(recv),
+                        args.get(1).and_then(|&id| s.handles.get(id)),
+                        &answer,
+                    )?
+                {
+                    return Ok(result);
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(&route, id, Some(recv), answer))

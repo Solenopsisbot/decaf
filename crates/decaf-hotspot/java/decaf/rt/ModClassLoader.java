@@ -798,7 +798,7 @@ public class ModClassLoader extends URLClassLoader {
                                 if (wrapCallback) {
                                     wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
                                 } else {
-                                    mb.transformCode(code, loaderQueries(cm, code, cls, offset, (cob, coe) -> {
+                                    var transform = loaderQueries(cm, code, cls, offset, (cob, coe) -> {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
@@ -814,7 +814,9 @@ public class ModClassLoader extends URLClassLoader {
                                             InitializerCaller.guard(cob);
                                         }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
-                                    }));
+                                    });
+                                    mb.transformCode(code, localImplementation(cls)
+                                            ? implementationGuard(cm, mm, transform) : transform);
                                 }
                             } else {
                                 mb.with(me);
@@ -1220,13 +1222,22 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    /** A loader-local implementation of a type otherwise present in the shim index. */
+    protected boolean localImplementation(String internal) { return false; }
+
+    /** Additional operand checks at the original method entry, outside its handlers. */
+    protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
+        return next;
+    }
+
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
         String caller = cm.thisClass().asInternalName();
+        boolean local = localImplementation(caller);
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean found = pluginCallback(mm);
+            boolean found = local || pluginCallback(mm);
             if (!found) {
                 for (CodeElement e : opt.get()) {
                     if (sandbox.fastNeeds(e)

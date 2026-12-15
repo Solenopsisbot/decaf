@@ -136,8 +136,8 @@ fn components_answer_as_java_25_or_count() {
         // Equality reads the state now: a changed component no longer equals what it was made
         // as, and a copy equals its source.
         ("changedEquals", Exact("truefalsetruefalse")),
-        // Styled components compare their `Style`s (Java `falsetrue`): counted.
-        ("styledEquals", Counted),
+        // Simple styles participate in equality, including after copy.
+        ("styledEquals", Exact("falsetrue")),
         // An interface a Mixin could add to a game class is counted; Java's case is `M`.
         ("typeSwitch", CountedAs("M")),
         // A hash set's answers follow from `equals` alone (equal objects hash alike).

@@ -90,6 +90,15 @@ public class Probe {
         + named.result().get().toString() + "," + bad.isError() + "," + bad.result().isEmpty();
   }
 
+  /** A decoded colour still supplies fields through a style builder. */
+  public static String parsedStyle() {
+    TextColor parsed = TextColor.parseColor("#000a").result().get();
+    Style decoded = Style.EMPTY.withColor(parsed);
+    Style inherited = Style.EMPTY.withBold(true).applyTo(decoded);
+    return decoded.getColor().getValue() + "," + inherited.getColor().getValue() + ","
+        + inherited.isBold() + "," + inherited.isItalic();
+  }
+
   /** 50,000 deterministic builder chains against the real 26.3 Style. */
   public static String randomChains() {
     long hashes = 0;

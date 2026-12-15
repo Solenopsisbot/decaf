@@ -32,11 +32,12 @@
 //!   `getString()` (the text with translation keys as they are: the
 //!   interpreter has no language table, as before).
 //!
-//! A style object (`Style.EMPTY.withColor(...)`, `TextColor`) is not
-//! modelled: those calls still reach the host's surface and refuse there.
+//! The host's shared chat model handles Style objects. A JSON-only
+//! mutation loses any previously stored Style reference.
 
 use serde_json::{Map, Value as Json, json};
 
+use crate::runtime::client_surface::text::{component_formats, component_rgb};
 use crate::runtime::host_component::{CODEC_STYLE_KEYS, CodecJson, ComponentState, MAX_JSON_BYTES, States};
 use crate::runtime::{Boxed, Host, MethodRef, NativeError, Runtime, Value, expect_ref};
 
@@ -403,6 +404,7 @@ impl<H: Host> Runtime<'_, H> {
                     crate::runtime::host_component::marker(handle).to_owned(),
                     ComponentState {
                         base: object,
+                        style: None,
                         siblings: Vec::new(),
                         args: (!values.is_empty()).then_some(values),
                     },
@@ -445,7 +447,10 @@ impl<H: Host> Runtime<'_, H> {
                 };
                 apply_format(&mut Map::new(), &format).map_err(NativeError::Metadata)?;
                 self.change_component(r, receiver, |state| {
-                    let _ = apply_format(&mut state.base, &format);
+                    if component_formats(state, args).is_none() {
+                        state.style = None;
+                        let _ = apply_format(&mut state.base, &format);
+                    }
                 })
             }
             (
@@ -455,18 +460,26 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(array) = args.first() else {
                     return Ok(None);
                 };
-                let mut formats = Vec::new();
-                for format in self.array(array)?.into_owned() {
-                    let Some(format) = formatting(&format) else {
+                let formats = self.array(array)?.into_owned();
+                let mut names = Vec::with_capacity(formats.len());
+                for format in &formats {
+                    let Some(format) = formatting(format) else {
                         return Ok(None);
                     };
                     apply_format(&mut Map::new(), format).map_err(NativeError::Metadata)?;
-                    formats.push(format.to_owned());
+                    names.push(format);
+                    if format == "RESET" {
+                        break;
+                    }
                 }
                 self.change_component(r, receiver, |state| {
+                    if component_formats(state, &formats[..names.len()]).is_some() {
+                        return;
+                    }
                     // `Style.applyFormats` returns `Style.EMPTY` immediately on `RESET`,
                     // ignoring any remaining formats in the varargs array.
-                    for format in &formats {
+                    state.style = None;
+                    for format in names {
                         let _ = apply_format(&mut state.base, format);
                         if format == "RESET" {
                             break;
@@ -478,9 +491,12 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(Value::Int(rgb)) = args.first() else {
                     return Ok(None);
                 };
-                let colour = json!(format!("#{:06X}", rgb & 0xFF_FFFF));
                 self.change_component(r, receiver, |state| {
-                    state.base.insert("color".into(), colour);
+                    if component_rgb(state, *rgb).is_none() {
+                        state.style = None;
+                        let colour = json!(format!("#{:06X}", rgb & 0xFF_FFFF));
+                        state.base.insert("color".into(), colour);
+                    }
                 })
             }
             (

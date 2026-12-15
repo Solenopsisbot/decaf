@@ -85,6 +85,14 @@ fn server_kind(rest: &str) -> HostKind {
     match family {
         "player" | "entity" | "original-player" => HostKind::GameEntity,
         "level" => HostKind::GameLevel,
+        "fluid"
+            if matches!(
+                rest,
+                "fluid/minecraft:empty" | "fluid/minecraft:water" | "fluid/minecraft:lava"
+            ) =>
+        {
+            HostKind::GameRegistryObject
+        }
         "server" | "player-list" | "commands" | "rules" | "registries" | "saved-data"
         | "world-border" | "recipe-manager" => HostKind::GameSingleton,
         "item"
@@ -416,6 +424,20 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (false, "player-list") => &["net/minecraft/server/players/PlayerList"],
         (false, "commands") => &["net/minecraft/commands/Commands"],
         (false, "world-border") => &["net/minecraft/world/level/border/WorldBorder"],
+        (false, "fluid") if key == "game/fluid/minecraft:empty" => {
+            &["net/minecraft/world/level/material/Fluid"]
+        }
+        (false, "fluid")
+            if matches!(
+                key,
+                "game/fluid/minecraft:water" | "game/fluid/minecraft:lava"
+            ) =>
+        {
+            &[
+                "net/minecraft/world/level/material/FlowingFluid",
+                "net/minecraft/world/level/material/Fluid",
+            ]
+        }
         (false, "item") => &[
             "net/minecraft/world/item/Item",
             "net/minecraft/world/level/ItemLike",

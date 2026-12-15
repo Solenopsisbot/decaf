@@ -27,12 +27,12 @@
 //! counted, a class other than its own and `Object` is a proved `false`.
 //!
 //! **Object methods** (`MutableComponent`, 26.3 bytecode): `equals` compares contents, style and
-//! siblings, as they are now. A component equals itself; two trees of plain texts and bare keys
-//! (no style or arguments, any siblings) are equal exactly when their JSON is. Anything else is
-//! counted: the JSON prints some different values one way (a translation argument `1` and `1L`)
-//! and some equal ones two ways (a colour by name or by value).
-//! `hashCode` is `31 * (31 * (31 + contents) + style) + siblings`: exact for a plain tree (its
-//! value computed from the state now; an empty text is `PlainTextContents.EMPTY`, an identity
+//! siblings as they are now. Plain texts and bare keys can carry simple styles.
+//! Compare the fields with Style.equals, since named and RGB colours may compare
+//! equal despite serializing differently. Translation arguments still require
+//! more than their JSON to distinguish, for example, an Integer from a Long.
+//! `hashCode` is `31 * (31 * (31 + contents) + style) + siblings`, with the
+//! current Style hash (an empty text is `PlainTextContents.EMPTY`, an identity
 //! hash), counted otherwise. A hash collection keeps the hash an element had when it was added
 //! (`hash_table.rs`), so a component changed after it went in is missed by `contains`/`get`, as in
 //! Java; one whose hash is unknown makes a lookup among components counted. `toString` is the
@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value as Json};
 
+use crate::client_values::{Colour, FLAGS, Style};
 use crate::host_ref::{
     ClassHierarchy, ClassSide, HostKind, HostRef, Methods, Nested, exact_class_rules_out,
 };
@@ -111,6 +112,9 @@ const MAX_SIBLINGS: usize = 16 * 1024;
 pub struct ComponentState {
     /// Contents and style; its own `extra` (a component decoded from JSON) comes first.
     pub(crate) base: Map<String, Json>,
+    /// The exact Style supplied to setStyle or built by withStyle(Style).
+    /// A key or component JSON cannot reconstruct its Java identity.
+    pub(crate) style: Option<Value>,
     /// Siblings appended in place (`MutableComponent.append`), each a component handle.
     pub(crate) siblings: Vec<Value>,
     /// The translation arguments as values, when one is a component (`with` resolves them).
@@ -305,90 +309,134 @@ fn normalize_codec_json(json: Json) -> Json {
     }
 }
 
-fn resolve_component(
-    value: &Value,
-    states: Option<&States>,
-    argument: &dyn Fn(&Value) -> Option<Json>,
-    collapse_plain: bool,
-    depth: usize,
-    budget: &mut usize,
-) -> Option<Json> {
-    if depth > MAX_DEPTH {
-        return None;
+/// Both views traverse the same live graph. Only codec output collapses
+/// bare literals and preserves Java-formatted non-finite numbers.
+trait Resolved: Sized {
+    fn existing(value: Json) -> Self;
+    fn argument_len(&self) -> usize;
+    fn assemble(base: Map<String, Json>, with: Option<Vec<Self>>, extra: Option<Vec<Self>>)
+    -> Self;
+}
+
+impl Resolved for Json {
+    fn existing(value: Json) -> Self {
+        value
     }
-    let state = state_of(value, states)?;
-    // The node's own contents and style, as written (its children are charged below).
-    let own: usize = state
-        .base
-        .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "extra" | "with"))
-        .map(|(key, value)| key.len() + value.to_string().len() + 4)
-        .sum();
-    *budget = budget.checked_sub(own + 2)?;
-    let mut base = state.base;
-    let with = if let Some(args) = &state.args {
-        if args.is_empty() {
-            None
-        } else {
-            let mut with = Vec::with_capacity(args.len());
-            for arg in args {
-                with.push(if is_component(arg) {
-                    resolve_component(arg, states, argument, collapse_plain, depth + 1, budget)?
-                } else {
-                    let arg = argument(arg)?;
-                    *budget = budget.checked_sub(arg.to_string().len() + 1)?;
-                    arg
-                });
+
+    fn argument_len(&self) -> usize {
+        self.to_string().len()
+    }
+
+    fn assemble(
+        base: Map<String, Json>,
+        with: Option<Vec<Self>>,
+        extra: Option<Vec<Self>>,
+    ) -> Self {
+        Json::Object(order_codec_fields(base, with, extra))
+    }
+}
+
+/// One unfinished component. Borrow its direct children from the state
+/// table, so a deep path never clones lists of yet-unvisited siblings.
+struct Frame<'a, T> {
+    marker: &'a str,
+    base: Map<String, Json>,
+    args: std::slice::Iter<'a, Value>,
+    siblings: std::slice::Iter<'a, Value>,
+    with: Vec<T>,
+    extra: Vec<T>,
+    as_argument: bool,
+}
+
+/// Walk the component graph in Java order without consuming one native
+/// stack frame per level. A reference to an active ancestor is a cycle.
+/// A shared child outside that path is resolved and charged anew.
+fn resolve_component<'a, T: Resolved>(
+    value: &'a Value,
+    states: Option<&'a States>,
+    argument: &dyn Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    let mut budget = MAX_JSON_BYTES;
+    let mut path: Vec<Frame<'a, T>> = Vec::new();
+    let mut next = Some((value, false));
+    loop {
+        if let Some((child, as_argument)) = next.take() {
+            let key = marker(handle_of(child)?);
+            if path.len() > MAX_DEPTH || path.iter().any(|frame| frame.marker == key) {
+                return None;
             }
-            Some(with)
+            let state = states.and_then(|states| states.get(key));
+            let mut base = match state {
+                Some(state) => state.base.clone(),
+                None => state_of(child, None)?.base,
+            };
+            let args = state.and_then(|state| state.args.as_deref());
+            let siblings = state
+                .map(|state| state.siblings.as_slice())
+                .unwrap_or_default();
+            // Keep the existing per-node budget. Dynamic arguments and
+            // siblings pay as they are visited, decoded arrays pay here.
+            let own: usize = base
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "extra" | "with"))
+                .map(|(key, value)| key.len() + value.to_string().len() + 4)
+                .sum();
+            budget = budget.checked_sub(own + 2)?;
+            if args.is_none()
+                && let Some(existing) = base.get("with")
+            {
+                budget = budget.checked_sub(existing.to_string().len())?;
+            }
+            if let Some(existing) = base.get("extra") {
+                budget = budget.checked_sub(existing.to_string().len())?;
+            }
+            let extra = match base.remove("extra") {
+                Some(Json::Array(items)) => items.into_iter().map(T::existing).collect(),
+                _ => Vec::new(),
+            };
+            path.push(Frame {
+                marker: key,
+                base,
+                args: args.unwrap_or_default().iter(),
+                siblings: siblings.iter(),
+                with: Vec::new(),
+                extra,
+                as_argument,
+            });
         }
-    } else if let Some(existing) = base.get("with") {
-        *budget = budget.checked_sub(existing.to_string().len())?;
-        if collapse_plain && let Some(Json::Array(items)) = base.remove("with") {
-            Some(items.into_iter().map(normalize_codec_json).collect())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(extra) = base.get("extra") {
-        *budget = budget.checked_sub(extra.to_string().len())?;
-    }
-    let mut extra = match base.remove("extra") {
-        Some(Json::Array(existing)) => {
-            if collapse_plain {
-                existing.into_iter().map(normalize_codec_json).collect()
+        let frame = path.last_mut()?;
+        if let Some(arg) = frame.args.next() {
+            if is_component(arg) {
+                next = Some((arg, true));
             } else {
-                existing
+                let item = argument(arg)?;
+                budget = budget.checked_sub(item.argument_len() + 1)?;
+                frame.with.push(item);
             }
+            continue;
         }
-        _ => Vec::new(),
-    };
-    for sibling in &state.siblings {
-        extra.push(resolve_component(
-            sibling,
-            states,
-            argument,
-            collapse_plain,
-            depth + 1,
-            budget,
-        )?);
+        if let Some(sibling) = frame.siblings.next() {
+            next = Some((sibling, false));
+            continue;
+        }
+        let finished = path.pop()?;
+        let with = (!finished.with.is_empty()).then_some(finished.with);
+        let extra = (!finished.extra.is_empty()).then_some(finished.extra);
+        let node = T::assemble(finished.base, with, extra);
+        let Some(parent) = path.last_mut() else {
+            return Some(node);
+        };
+        if finished.as_argument {
+            parent.with.push(node);
+        } else {
+            parent.extra.push(node);
+        }
     }
-    let extra = (!extra.is_empty()).then_some(extra);
-    let ordered = order_codec_fields(base, with, extra);
-    if collapse_plain
-        && ordered.len() == 1
-        && let Some(Json::String(text)) = ordered.get("text")
-    {
-        return Some(Json::String(text.clone()));
-    }
-    Some(Json::Object(ordered))
 }
 
 /// The structured object JSON `value` stands for now, its siblings and component
 /// arguments as they are now (each component node kept as a JSON object for
-/// internal readers such as `plain_tree`, `tree_hash`, and `bare_literal`);
+/// internal readers such as `simple_node`, `tree_hash`, and `bare_literal`);
 /// `None` for any other value, an unsupported translation argument, or a tree
 /// past [`MAX_JSON_BYTES`] as rendered or nested past [`MAX_DEPTH`].
 pub(crate) fn json_in(
@@ -396,8 +444,7 @@ pub(crate) fn json_in(
     states: Option<&States>,
     argument: &dyn Fn(&Value) -> Option<Json>,
 ) -> Option<Json> {
-    let mut budget = MAX_JSON_BYTES;
-    resolve_component(value, states, argument, false, 0, &mut budget)
+    resolve_component(value, states, argument)
 }
 
 /// One JSON node produced by vanilla's `ComponentSerialization.CODEC` +
@@ -531,84 +578,29 @@ fn order_codec_entries(
     ordered
 }
 
-fn resolve_codec_component(
-    value: &Value,
-    states: Option<&States>,
-    argument: &dyn Fn(&Value) -> Option<CodecJson>,
-    depth: usize,
-    budget: &mut usize,
-) -> Option<CodecJson> {
-    if depth > MAX_DEPTH {
-        return None;
+impl Resolved for CodecJson {
+    fn existing(value: Json) -> Self {
+        Self::from_normalized_json(value)
     }
-    let state = state_of(value, states)?;
-    let own: usize = state
-        .base
-        .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "extra" | "with"))
-        .map(|(key, value)| key.len() + value.to_string().len() + 4)
-        .sum();
-    *budget = budget.checked_sub(own + 2)?;
-    let mut base = state.base;
-    let with = if let Some(args) = &state.args {
-        if args.is_empty() {
-            None
-        } else {
-            let mut with = Vec::with_capacity(args.len());
-            for arg in args {
-                with.push(if is_component(arg) {
-                    resolve_codec_component(arg, states, argument, depth + 1, budget)?
-                } else {
-                    let arg = argument(arg)?;
-                    *budget = budget.checked_sub(arg.estimated_len() + 1)?;
-                    arg
-                });
-            }
-            Some(with)
+
+    fn argument_len(&self) -> usize {
+        self.estimated_len()
+    }
+
+    fn assemble(
+        base: Map<String, Json>,
+        with: Option<Vec<Self>>,
+        extra: Option<Vec<Self>>,
+    ) -> Self {
+        let ordered = order_codec_entries(base, with, extra);
+        if ordered.len() == 1
+            && let Some((key, CodecJson::Json(Json::String(text)))) = ordered.first()
+            && key == "text"
+        {
+            return CodecJson::Json(Json::String(text.clone()));
         }
-    } else if let Some(existing) = base.get("with") {
-        *budget = budget.checked_sub(existing.to_string().len())?;
-        if let Some(Json::Array(items)) = base.remove("with") {
-            Some(
-                items
-                    .into_iter()
-                    .map(CodecJson::from_normalized_json)
-                    .collect(),
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some(extra) = base.get("extra") {
-        *budget = budget.checked_sub(extra.to_string().len())?;
+        CodecJson::Object(ordered)
     }
-    let mut extra: Vec<CodecJson> = match base.remove("extra") {
-        Some(Json::Array(existing)) => existing
-            .into_iter()
-            .map(CodecJson::from_normalized_json)
-            .collect(),
-        _ => Vec::new(),
-    };
-    for sibling in &state.siblings {
-        extra.push(resolve_codec_component(
-            sibling,
-            states,
-            argument,
-            depth + 1,
-            budget,
-        )?);
-    }
-    let extra = (!extra.is_empty()).then_some(extra);
-    let ordered = order_codec_entries(base, with, extra);
-    if ordered.len() == 1
-        && let Some((key, CodecJson::Json(Json::String(text)))) = ordered.first()
-        && key == "text"
-    {
-        return Some(CodecJson::Json(Json::String(text.clone())));
-    }
-    Some(CodecJson::Object(ordered))
 }
 
 /// The vanilla `ComponentSerialization.CODEC` + `JsonOps.INSTANCE` JSON `value`
@@ -623,8 +615,7 @@ pub(crate) fn codec_json_in(
     states: Option<&States>,
     argument: &dyn Fn(&Value) -> Option<CodecJson>,
 ) -> Option<CodecJson> {
-    let mut budget = MAX_JSON_BYTES;
-    resolve_codec_component(value, states, argument, 0, &mut budget)
+    resolve_component(value, states, argument)
 }
 
 /// Change the component `receiver` in place: `change` its state, then keep it in `states`. The
@@ -663,10 +654,11 @@ pub(crate) fn copy(states: Option<&mut States>, receiver: &Value, plain: bool) -
             .base
             .retain(|key, _| matches!(key.as_str(), "text" | "translate" | "with" | "fallback"));
         state.siblings.clear();
+        state.style = None;
     }
     let made = component(&Json::Object(state.base.clone()));
     if let (Some(states), Some(handle)) = (states, handle_of(&made))
-        && (!state.siblings.is_empty() || state.args.is_some())
+        && (!state.siblings.is_empty() || state.args.is_some() || state.style.is_some())
     {
         states.insert(marker(handle).to_owned(), state);
     }
@@ -684,28 +676,61 @@ fn bare(json: &Json, field: &str) -> Option<String> {
     }
 }
 
-/// Whether `json` is a component of literal texts and bare translation keys alone: each node an
-/// object with one `text` or `translate` string and, optionally, an `extra` array of such nodes
-/// (no style, arguments, fallback or other contents). Two such trees are equal in Java
-/// (`MutableComponent.equals`: contents, an empty style, siblings in order) exactly when their
-/// JSON is.
-fn plain_tree(json: &Json) -> bool {
-    let Json::Object(object) = json else {
-        return false;
+/// Only literal texts, bare translation keys and the simple style fields
+/// can be compared from JSON alone. Reject invalid fields and rich styles
+/// instead of silently dropping them or equating serialized arguments.
+#[derive(PartialEq)]
+enum Contents<'a> {
+    Literal(&'a str),
+    Translation(&'a str),
+}
+
+struct SimpleNode<'a> {
+    contents: Contents<'a>,
+    style: Style,
+    siblings: &'a [Json],
+}
+
+fn simple_node(json: &Json) -> Option<SimpleNode<'_>> {
+    let object = json.as_object()?;
+    let contents = match (object.get("text"), object.get("translate")) {
+        (Some(Json::String(text)), None) => Contents::Literal(text),
+        (None, Some(Json::String(key))) => Contents::Translation(key),
+        _ => return None,
     };
-    let contents = ["text", "translate"]
-        .iter()
-        .filter(|key| matches!(object.get(**key), Some(Json::String(_))))
-        .count();
-    contents == 1
-        && object
-            .keys()
-            .all(|key| matches!(key.as_str(), "text" | "translate" | "extra"))
-        && match object.get("extra") {
-            None => true,
-            Some(Json::Array(extra)) => extra.iter().all(plain_tree),
-            Some(_) => false,
+    let mut style = Style::default();
+    let mut siblings: &[Json] = &[];
+    for (field, value) in object {
+        match field.as_str() {
+            "text" | "translate" => {}
+            "extra" => siblings = value.as_array()?,
+            "color" => style.colour = Some(Colour::from_text(value.as_str()?)?),
+            key => {
+                let at = FLAGS.iter().position(|(_, flag)| *flag == key)?;
+                style.flags[at] = Some(value.as_bool()?);
+            }
         }
+    }
+    Some(SimpleNode {
+        contents,
+        style,
+        siblings,
+    })
+}
+
+fn tree_equals(a: &Json, b: &Json) -> Option<bool> {
+    let a = simple_node(a)?;
+    let b = simple_node(b)?;
+    if a.contents != b.contents || !a.style.same(&b.style)? || a.siblings.len() != b.siblings.len()
+    {
+        return Some(false);
+    }
+    for (left, right) in a.siblings.iter().zip(b.siblings) {
+        if !tree_equals(left, right)? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// The text of a bare literal component's JSON (no style, no siblings).
@@ -741,65 +766,37 @@ fn component_to_string(
         }))
 }
 
-/// `Style.EMPTY.hashCode()`: `Objects.hash` of its ten null fields, `31^10`.
-const EMPTY_STYLE_HASH: i32 = 31_i32
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31)
-    .wrapping_mul(31);
-
-/// `MutableComponent.hashCode()` of a plain tree ([`plain_tree`]): `31 * (31 * (31 +
-/// contents) + style) + siblings` (26.3 bytecode), the contents a `LiteralContents` record
-/// (its text's hash) or a `TranslatableContents` without arguments (`(31 * key + 0) * 31 +
-/// Arrays.hashCode(NO_ARGS)`), the style `Style.EMPTY`'s, the siblings `List.hashCode`. An
-/// empty text is `PlainTextContents.EMPTY`, an identity hash: `None`.
+/// `MutableComponent.hashCode()` in 26.3 uses the LiteralContents record
+/// hash or the TranslatableContents key and empty argument array hash, the
+/// Style hash and the list hash. An empty text has an unknown identity hash.
 fn tree_hash(json: &Json) -> Option<i32> {
-    let Json::Object(object) = json else {
-        return None;
-    };
-    let contents = match (object.get("text"), object.get("translate")) {
-        (Some(Json::String(text)), None) if !text.is_empty() => {
-            crate::jdk_model::java_string_hash(text)
-        }
-        (None, Some(Json::String(key))) => crate::jdk_model::java_string_hash(key)
+    let node = simple_node(json)?;
+    let contents = match node.contents {
+        Contents::Literal("") => return None,
+        Contents::Literal(text) => crate::jdk_model::java_string_hash(text),
+        Contents::Translation(key) => crate::jdk_model::java_string_hash(key)
             .wrapping_mul(31)
             .wrapping_mul(31)
             .wrapping_add(1),
-        _ => return None,
     };
     let mut siblings = 1_i32;
-    if let Some(Json::Array(extra)) = object.get("extra") {
-        for sibling in extra {
-            siblings = siblings.wrapping_mul(31).wrapping_add(tree_hash(sibling)?);
-        }
+    for sibling in node.siblings {
+        siblings = siblings.wrapping_mul(31).wrapping_add(tree_hash(sibling)?);
     }
     Some(
         31_i32
             .wrapping_add(contents)
             .wrapping_mul(31)
-            .wrapping_add(EMPTY_STYLE_HASH)
+            .wrapping_add(node.style.hash()?)
             .wrapping_mul(31)
             .wrapping_add(siblings),
     )
 }
 
-/// `hashCode` of a component as it is now: exact for a plain tree, counted otherwise.
 fn component_hash(handle: &HostRef, nested: &mut dyn Nested) -> Result<Option<i32>, NativeError> {
     Ok(nested
         .component_json(&Value::Host(handle.clone()))
-        .filter(plain_tree)
-        .and_then(|json| {
-            if json == serde_json::json!({"text": ""}) {
-                None
-            } else {
-                tree_hash(&json)
-            }
-        }))
+        .and_then(|json| tree_hash(&json)))
 }
 
 /// `MutableComponent.equals`: contents, style and siblings.
@@ -820,7 +817,7 @@ fn component_equals(
     ) else {
         return Ok(None);
     };
-    Ok((plain_tree(&a) && plain_tree(&b)).then_some(a == b))
+    Ok(tree_equals(&a, &b))
 }
 
 /// `instanceof` for an object of exactly `MutableComponent`.
@@ -864,3 +861,39 @@ pub(crate) const COMPONENT_CLASS_SIDE: ClassSide = ClassSide {
 #[cfg(test)]
 #[path = "host_component_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod simple_styles {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn styled_component_fields_keep_java_colour_and_boolean_semantics() {
+        let named = json!({"text":"x", "color":"gold"});
+        let rgb = json!({"text":"x", "color":"#FFAA00"});
+        assert_eq!(tree_equals(&named, &rgb), Some(true));
+        assert_ne!(tree_hash(&named).unwrap(), tree_hash(&rgb).unwrap());
+        let parent = |node: &Json| json!({"translate":"key","extra":[node]});
+        assert_eq!(tree_equals(&parent(&named), &parent(&rgb)), Some(true));
+        assert_ne!(
+            tree_hash(&parent(&named)).unwrap(),
+            tree_hash(&parent(&rgb)).unwrap()
+        );
+        let unset = json!({"text":"x"});
+        let explicit = json!({"text":"x","bold":false});
+        assert_eq!(tree_equals(&unset, &explicit), Some(false));
+        assert_eq!(tree_equals(&explicit, &explicit), Some(true));
+        assert_eq!(tree_equals(&unset, &json!({"translate":"x"})), Some(false));
+        assert_eq!(tree_hash(&json!({"text":"","bold":true})), None);
+        for unsupported in [
+            json!({"text":"x","color":"not_a_colour"}),
+            json!({"text":"x","bold":"true"}),
+            json!({"text":"x","shadow_color":-1}),
+            json!({"text":"x","insertion":"y"}),
+            json!({"translate":"key","with":[1]}),
+        ] {
+            assert_eq!(tree_equals(&unsupported, &unsupported), None);
+            assert_eq!(tree_hash(&parent(&unsupported)), None);
+        }
+    }
+}

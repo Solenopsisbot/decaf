@@ -226,7 +226,7 @@ impl Style {
 
     /// `Objects.hash(color, shadowColor, bold, italic, underlined,
     /// strikethrough, obfuscated, clickEvent, hoverEvent, insertion)`.
-    fn hash(&self) -> Option<i32> {
+    pub(crate) fn hash(&self) -> Option<i32> {
         if self.extra {
             return None;
         }
@@ -242,7 +242,7 @@ impl Style {
 
     /// `Style.equals`: the colours by `TextColor.equals` (the value), the
     /// flags by `Boolean`.
-    fn same(&self, other: &Self) -> Option<bool> {
+    pub(crate) fn same(&self, other: &Self) -> Option<bool> {
         if self.extra || other.extra {
             return None;
         }

@@ -803,8 +803,16 @@ mod tests {
             return None;
         }
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let out = crate_dir.join(format!("../../scratch/bridge-test-{}", std::process::id()));
-        std::fs::create_dir_all(&out).unwrap();
+        // A failed probe or a recycled guest PID can leave another probe's
+        // classes in scratch. In particular the ordinary Component stub has
+        // no literal(String) and must never shadow the pinned fixture.
+        let scratch = crate_dir.join("../../scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let output = tempfile::Builder::new()
+            .prefix("bridge-test-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let out = output.path().to_owned();
         let mut javac = Command::new("javac");
         javac.arg("--release").arg("25").arg("-d").arg(&out);
         // Fixture stubs sit in their API's package, such as `net/minecraft/core`. H7's
@@ -825,26 +833,61 @@ mod tests {
             }
         }
         let mut sources = Vec::new();
-        for dir in ["java/decaf/rt", "src/bridge/fixtures"] {
-            java_sources(&crate_dir.join(dir), &mut sources);
+        java_sources(&crate_dir.join("java/decaf/rt"), &mut sources);
+        // These probes need the pinned Identifier and chat classes.
+        // Keep the ordinary bridge stubs out of their class paths.
+        match test {
+            "transfer_sessions" => {
+                sources.push(crate_dir.join("tests/oracle/TransferSessions.java"))
+            }
+            "chat_value_identity" => {
+                sources.push(crate_dir.join("tests/fixtures/chat/ChatValues.java"))
+            }
+            _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
             javac.arg(path);
         }
-        if test == "typed_registration" {
+        if matches!(
+            test,
+            "typed_registration" | "transfer_sessions" | "chat_value_identity"
+        ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
             ))
             .unwrap();
-            javac
-                .arg("-cp")
-                .arg(cp)
-                .arg(crate_dir.join("tests/fixtures/registration/TypedRegistration.java"));
+            javac.arg("-cp").arg(cp);
+            if test == "typed_registration" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/TypedRegistration.java"));
+            }
         }
         assert!(javac.status().unwrap().success());
+        if test == "chat_value_identity" {
+            assert!(
+                !out.join("net/minecraft/network/chat").exists(),
+                "compiled chat stubs"
+            );
+        }
         use decaf_hotspot::vm::{Vm, VmConfig};
         let mut cp = vec![out.clone()];
-        if let Some(dir) = shims {
+        if test == "transfer_sessions" {
+            // The real Fabric lookup classes use LoggerFactory. Keep the complete
+            // runtime logging stack and binding, replacing only the build's
+            // shim jar by the audited release, as in tests/fabric_api_audit.rs.
+            let runtime = std::env::var_os("DECAF_FABRIC_CP").expect("set DECAF_FABRIC_CP");
+            let release = shims.unwrap().join("shims.jar");
+            for entry in std::env::split_paths(&runtime) {
+                if entry.ends_with("shims-fabric.jar") {
+                    cp.push(release.clone());
+                } else if !entry.as_os_str().is_empty() {
+                    cp.push(entry);
+                }
+            }
+            assert!(
+                cp.contains(&release),
+                "DECAF_FABRIC_CP lacks shims-fabric.jar"
+            );
+        } else if let Some(dir) = shims {
             cp.push(dir.join("shims.jar"));
             let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
             // This isolated loader test compiles no logging/impl (see
@@ -867,7 +910,7 @@ mod tests {
         config
             .options
             .push("--enable-native-access=ALL-UNNAMED".into());
-        Some((Vm::create(&config).unwrap(), out))
+        Some((Vm::create(&config).unwrap(), output.keep()))
     }
 
     // Only the pinned Fabric facts admit these statics and the registration record. Other
@@ -882,6 +925,10 @@ mod tests {
                     super::super::PROVIDER_CHECK
                         | super::super::ENUM_PROPERTY
                         | super::super::BOOLEAN_PROPERTY
+                        | super::super::INTEGER_PROPERTY
+                        | super::super::COLOR_COLLECTION
+                        | super::super::STYLE
+                        | super::super::TEXT_COLOR
                 ) || facts.pinned_fabric_surface()
             })
             .collect()
@@ -1221,6 +1268,247 @@ mod tests {
     }
 
     #[test]
+    fn chat_values_require_pinned_facts_and_fresh_identity_evidence() {
+        let mut facts = Facts::default();
+        let style = super::super::STYLE;
+        let colour = super::super::TEXT_COLOR;
+        facts.insert_class(style, Shim::default());
+        facts.insert_class(colour, Shim::default());
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        for class in [style, colour] {
+            assert!(!audited_object_classes(&facts).contains(&class));
+        }
+        let mut s = State::new(StdHost::with_counted_history(), facts);
+        for (class, name) in [(style, "EMPTY"), (colour, "BLACK")] {
+            let field = route(class, name, &format!("L{class};"), RouteKind::StaticField);
+            let value = s.backend.host().get_static(&field.member).unwrap();
+            let Value::Host(h) = &value else {
+                panic!("not a chat handle")
+            };
+            assert_eq!(h.chat_value_class(), Some(class));
+            assert!(s.exact_shim_class(h).is_none());
+            assert!(!s.should_session_pin(&value));
+        }
+        let rgb = route(
+            colour,
+            "fromRgb",
+            &format!("(I)L{colour};"),
+            RouteKind::Static,
+        );
+        let mut fresh = || {
+            s.backend
+                .host()
+                .invoke(&rgb.member, &[Value::Int(7)])
+                .unwrap()
+        };
+        let left = fresh();
+        let right = fresh();
+        assert_eq!(left, right);
+        s.handles.insert(1, left.clone(), false);
+        s.handles.insert(2, right.clone(), false);
+        assert_eq!(s.handles.id(&left), Some(1));
+        assert_eq!(s.handles.id(&right), Some(2));
+        s.handles.remove(1);
+        assert_eq!(s.handles.id(&left), None);
+        assert_eq!(s.handles.id(&right), Some(2));
+        let untrusted = Value::Host(HostRef::new(
+            HostKind::GameValue,
+            "client/text-color/§#000007",
+        ));
+        assert_eq!(s.handles.id(&untrusted), None);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn chat_value_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("chat_value_identity", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::<jni::objects::GlobalRef>::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                for class in [super::super::STYLE, super::super::TEXT_COLOR] {
+                    assert!(audited_object_classes(&facts).contains(&class));
+                }
+                let host = StdHost::with_counted_history().with_environment_type("SERVER");
+                let _session = install(State::try_new(host, facts)?);
+                let result = env.call_static_method(
+                    "decaf/rt/ChatValues", "exercise", "()[Ljava/lang/Object;", &[],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let array = JObjectArray::from(result);
+                let len = env.get_array_length(&array).unwrap();
+                assert_eq!(len, 8);
+                let component = env.get_object_array_element(&array, 7).unwrap();
+                let get = "()Lnet/minecraft/network/chat/Style;";
+                let prior = env.call_method(&component, "getStyle", get, &[]).and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                super::super::collection_point()?;
+                assert!(with(|s| s.backend.host().collection_count()) > 0);
+                let after = env.call_method(&component, "getStyle", get, &[]).and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&prior, &after).unwrap());
+                assert!(env.call_method(&after, "isItalic", "()Z", &[]).and_then(|v| v.z()).unwrap());
+                let mut held = Vec::new();
+                for index in 0..len {
+                    let obj = env.get_object_array_element(&array, index).unwrap();
+                    if let Some(old) = previous.get(index as usize) {
+                        assert!(!env.is_same_object(&obj, old).unwrap());
+                        with(|s| assert!(matches!(
+                            s.decode_value(env, old.as_obj(), "Ljava/lang/Object;"),
+                            Err(Fail::Refuse(reason)) if reason.contains("stale cross-session exact shim")
+                        )));
+                    }
+                    with(|s| {
+                        let value = s.decode_value(env, &obj, "Ljava/lang/Object;").unwrap();
+                        let id = s.handles.id(&value).unwrap();
+                        assert_eq!(s.session_pins.contains_key(&id), index < 2);
+                        let erased = s.encode_value(env, value, "Ljava/lang/Object;").unwrap();
+                        assert!(env.is_same_object(&obj, &erased).unwrap());
+                    });
+                    held.push(env.new_global_ref(&obj).unwrap());
+                }
+                let style = super::super::STYLE;
+                let colour = super::super::TEXT_COLOR;
+                let styles = "Lnet/minecraft/network/chat/Style;";
+                let colours = "Lnet/minecraft/network/chat/TextColor;";
+                let (with_color, factory, get_value) = with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 0);
+                    assert!(s.refusals.is_empty());
+                    // Includes collisions with already-live trusted singletons.
+                    for (key, desc) in [
+                        ("client/style/", styles),
+                        ("client/style/§l", styles),
+                        ("client/style/§?", styles),
+                        ("client/style/junk§l", styles),
+                        ("client/style/§l§l", styles),
+                        ("client/text-color/§6", colours),
+                        ("client/text-color/§l", colours),
+                        ("client/text-color/§#FFAA00", colours),
+                    ] {
+                        let untrusted = HostRef::new(HostKind::GameValue, key);
+                        assert!(s.exact_shim_class(&untrusted).is_none());
+                        assert!(!s.should_session_pin(&Value::Host(untrusted.clone())));
+                        for value in [Value::Host(untrusted), Value::Ref(Some(key.into()))] {
+                            assert!(matches!(s.encode_value(env, value, desc), Err(Fail::Refuse(_))));
+                        }
+                    }
+                    for class in [style, colour] {
+                        let other = HostRef::new(HostKind::JarObject, format!("{class}#1"));
+                        assert!(s.exact_shim_class(&other).is_none());
+                        assert!(!s.should_session_pin(&Value::Host(other)));
+                    }
+                    (
+                        s.routes.declared(style, "withColor", &format!("(Lnet/minecraft/ChatFormatting;){styles}")).unwrap(),
+                        s.routes.declared(colour, "fromRgb", &format!("(I){colours}")).unwrap(),
+                        s.routes.declared(colour, "getValue", "()I").unwrap(),
+                    )
+                });
+                // Also exercise the handle lanes and a hostile boxed call
+                // passing a String whose text spells an enum marker.
+                let rgb = env.call_static_method(
+                    "decaf/rt/Bridge", "object1", "(IJJ)Ljava/lang/Object;",
+                    &[JValue::Int(factory), JValue::Long(0), JValue::Long(234)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                with(|s| {
+                    let value = s.decode_value(env, &rgb, colours).unwrap();
+                    let id = s.handles.id(&value).unwrap();
+                    assert_eq!(lanes::invoke(s, None, get_value, id, []).unwrap(), 234);
+                });
+                let marker = env.new_string("enum/net/minecraft/ChatFormatting/WHITE").unwrap();
+                let args = env.new_object_array(1, "java/lang/Object", &marker).unwrap();
+                let calls = with(|s| s.backend.host_calls);
+                assert!(env.call_static_method("decaf/rt/Bridge", "call",
+                    "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Int(with_color), JValue::Object(held[0].as_obj()), JValue::Object(&args)]
+                ).is_err());
+                let error = crate::java_error(env);
+                assert!(error.contains("wrong chat argument"), "{error}");
+                with(|s| {
+                    assert_eq!(s.backend.host_calls, calls);
+                    assert_eq!(s.refusals.len(), 1);
+                    let value = s.decode_value(env, held[0].as_obj(), styles).unwrap();
+                    let routes = std::mem::take(&mut s.routes);
+                    assert!(matches!(s.encode_value(env, value, styles), Err(Fail::Refuse(_))));
+                    s.routes = routes;
+                });
+
+                // Empty varargs have no construction evidence. Refuse
+                // before mutation and preserve the prior stored Style.
+                let empty_formats = env.new_object_array(0, "net/minecraft/ChatFormatting", JObject::null()).unwrap();
+                let calls = with(|s| s.backend.host_calls);
+                assert!(env.call_method(&component, "withStyle",
+                    "([Lnet/minecraft/ChatFormatting;)Lnet/minecraft/network/chat/MutableComponent;",
+                    &[JValue::Object(&empty_formats)]).is_err());
+                let error = crate::java_error(env);
+                assert!(error.contains("unknown empty formatting array identity"), "{error}");
+                with(|s| {
+                    assert_eq!(s.backend.host_calls, calls);
+                    assert_eq!(s.refusals.len(), 2);
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 0);
+                });
+                let retained = env.call_method(&component, "getStyle", get, &[]).and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&prior, &retained).unwrap());
+
+                // Empty text's hash depends on an unmodelled identity.
+                // Translation argument equality cannot be inferred from
+                // serialized numbers. Neither observation may return zero.
+                let mutable = "net/minecraft/network/chat/MutableComponent";
+                let result = format!("()L{mutable};");
+                let component = env.call_static_method("decaf/rt/ChatValues", "unknownHash", &result, &[])
+                    .and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                assert!(env.call_method(&component, "hashCode", "()I", &[]).is_err());
+                let error = crate::java_error(env);
+                assert!(error.contains("counted opaque result"), "{error}");
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 1);
+                    let route = s.routes.declared(mutable, "hashCode", "()I").unwrap();
+                    let value = s.decode_value(env, &component, "Ljava/lang/Object;").unwrap();
+                    let recv = s.handles.id(&value).unwrap();
+                    assert!(matches!(lanes::invoke(s, None, route, recv, []), Err(Fail::Counted)));
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 2);
+                });
+                let left = env.call_static_method("decaf/rt/ChatValues", "unknownEquality", &result, &[])
+                    .and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let right = env.call_static_method("decaf/rt/ChatValues", "unknownEquality", &result, &[])
+                    .and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let equals = "(Ljava/lang/Object;)Z";
+                assert!(env.call_method(&left, "equals", equals, &[JValue::Object(&right)]).is_err());
+                let error = crate::java_error(env);
+                assert!(error.contains("counted opaque result"), "{error}");
+                with(|s| {
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 3);
+                    let route = s.routes.declared(mutable, "equals", equals).unwrap();
+                    let identity = |s: &mut State, env: &mut JNIEnv, obj: &JObject| {
+                        let value = s.decode_value(env, obj, "Ljava/lang/Object;").unwrap();
+                        s.handles.id(&value).unwrap()
+                    };
+                    let recv = identity(s, env, &left);
+                    let arg = identity(s, env, &right);
+                    assert!(matches!(lanes::invoke(s, None, route, recv, [arg]), Err(Fail::Counted)));
+                    assert_eq!(s.backend.host().unknown_host_call_count(), 4);
+                    assert_eq!(s.refusals.len(), 2);
+                });
+                previous = held;
+                Ok(())
+            }).unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: both sessions have closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn block_state_property_needs_the_verified_fabric_table() {
         let mut facts = Facts::default();
         facts.insert_class(super::super::ENUM_PROPERTY, Shim::default());
@@ -1236,6 +1524,7 @@ mod tests {
             "HALF",
             "OPEN",
             "HAS_BOTTLE_0",
+            "LayeredCauldronBlock.LEVEL",
         ] {
             let handle = HostRef::new(HostKind::BlockStateProperty, key);
             assert!(state.exact_shim_class(&handle).is_none());
@@ -1266,13 +1555,16 @@ mod tests {
                 let package = "net/minecraft/world/level/block/state/properties";
                 let owner = format!("{package}/BlockStateProperties");
                 with(|s| {
-                    for class in [super::super::ENUM_PROPERTY, super::super::BOOLEAN_PROPERTY] {
+                    for class in [
+                        super::super::ENUM_PROPERTY, super::super::BOOLEAN_PROPERTY,
+                        super::super::INTEGER_PROPERTY, super::super::COLOR_COLLECTION,
+                    ] {
                         let other = HostRef::new(HostKind::JarObject, format!("{class}#1"));
                         assert_eq!(other.class(), Some(class));
                         assert!(s.exact_shim_class(&other).is_none());
                         assert!(!s.should_session_pin(&Value::Host(other)));
                     }
-                    for key in ["AGE_7", "HAS_BOTTLE_3", "half"] {
+                    for key in ["AGE_7", "HAS_BOTTLE_3", "half", "LEVEL_CAULDRON"] {
                         let other = HostRef::new(HostKind::BlockStateProperty, key);
                         assert!(s.exact_shim_class(&other).is_none());
                         assert!(!s.should_session_pin(&Value::Host(other)));
@@ -1342,7 +1634,7 @@ mod tests {
                     }
                 });
                 assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 2 * held.len());
-                // IntegerProperty remains outside the verified class set.
+                // AGE_7 remains outside the separately audited cauldron property root.
                 assert!(env.call_static_method(&owner, "$decaf$get$AGE_7", format!("()L{package}/IntegerProperty;"), &[]).is_err());
                 let error = crate::java_error(env);
                 assert!(error.contains("no shim class"), "{error}");
@@ -1354,6 +1646,89 @@ mod tests {
         drop(previous);
         attachment.detach().unwrap();
         // SAFETY: both sessions have closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned DECAF_MODMETA_SHIMS, DECAF_FABRIC_API_JAR, DECAF_SCAN_LIBS_CP and DECAF_FABRIC_CP"]
+    fn transfer_sessions() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("transfer_sessions", Some(&dir)) else {
+            return;
+        };
+        let api = std::env::var_os("DECAF_FABRIC_API_JAR").unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(api).unwrap()).unwrap();
+        let mut paths = Vec::new();
+        for id in [
+            "fabric-api-base",
+            "fabric-api-lookup-api-v1",
+            "fabric-transfer-api-v1",
+        ] {
+            let (file, sha) = &crate::fabric_api_audit::audit().modules[id];
+            let mut member = archive.by_name(&format!("META-INF/jars/{file}")).unwrap();
+            let path = out.join(file);
+            std::io::copy(&mut member, &mut std::fs::File::create(&path).unwrap()).unwrap();
+            let digest = crate::file_digest::hash(std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(
+                &digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                sha
+            );
+            paths.push(path.to_str().unwrap().to_owned());
+        }
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        for iteration in 0..3 {
+            if iteration == 2 {
+                // The selected modules are intact, but the classpath winner is not.
+                use std::io::Write;
+                let path = out.join("shadow.jar");
+                let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+                jar.start_file(
+                    "net/fabricmc/fabric/api/transfer/v1/item/ItemStorage.class",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                jar.write_all(b"wrong input").unwrap();
+                jar.finish().unwrap();
+                paths.insert(0, path.to_str().unwrap().to_owned());
+            }
+            super::super::scope(&mut env, |env| {
+                let file = dir.join("facts.txt");
+                let path = file.to_str().unwrap();
+                let facts = Facts::read(path)?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let jars = crate::jstrings(env, &paths)?;
+                let facts = env.new_string(path).map_err(|e| e.to_string())?;
+                env.call_static_method(
+                    "decaf/rt/fabric/TransferSessions",
+                    "run",
+                    "([Ljava/lang/String;Ljava/lang/String;I)V",
+                    &[
+                        JValue::Object(&jars),
+                        JValue::Object(&facts),
+                        JValue::Int(iteration),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+                with(|state| {
+                    assert_eq!(state.backend.host().unknown_host_call_count(), 0);
+                    assert!(state.session_pins.keys().all(|&id| {
+                        let value = state.handles.get(id).unwrap();
+                        !state.is_bound_color_record(value)
+                    }));
+                });
+                Ok(())
+            })
+            .unwrap();
+        }
+        attachment.detach().unwrap();
+        // SAFETY: all three sessions have closed and the owner detached.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }
@@ -2724,6 +3099,11 @@ public final class B4B5Scanner {
                 if (s != Record.class && !Carriers.isShim(s)) {
                     throw new AssertionError("Allowlist non-shim super: " + internal + " -> " + s.getName());
                 }
+            }
+            if ((internal.equals("net/minecraft/network/chat/Style")
+                    || internal.equals("net/minecraft/network/chat/TextColor"))
+                    && !Carriers.isChatValueShim(cls)) {
+                throw new AssertionError("Unaudited chat value shim: " + internal);
             }
             boolean registration = internal.equals("net/minecraft/server/permissions/PermissionProviderCheck");
             if (registration ? !Carriers.isRegistrationShim(cls)

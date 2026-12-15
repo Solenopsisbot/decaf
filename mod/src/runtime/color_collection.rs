@@ -197,3 +197,254 @@ pub(crate) const COLOR_COLLECTION: Methods = Methods {
     // Not `Comparable`.
     compare_to: None,
 };
+
+// The two Items statics used by Fabric transfer. The captured item tags
+// contain the undyed item, then the 16 record components in DyeColor order.
+// Require every id and position, not just the shape of the field name.
+pub(super) const CAULDRON_LEVEL: &str = "LayeredCauldronBlock.LEVEL";
+const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+
+impl StdHost {
+    /// (DyeColor constant, serialized name, record component) in declaration order.
+    pub const DYE_COMPONENTS: [(&'static str, &'static str, &'static str); 16] = COLORS;
+
+    /// Only these public static final fields are supported. Called from the
+    /// pinned Fabric bridge, never as a fallback for other shim surfaces.
+    pub fn transfer_static_field(r: &MethodRef) -> Option<Value> {
+        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            (
+                "net/minecraft/world/item/Items",
+                field @ ("DYED_BUNDLE" | "DYED_SHULKER_BOX"),
+                DESCRIPTOR,
+            ) => {
+                let value = Value::Host(HostRef::new(
+                    HostKind::ColorCollection,
+                    format!("Items.{field}"),
+                ));
+                Self::dyed_items(&value)?;
+                Some(value)
+            }
+            (
+                "net/minecraft/world/level/block/LayeredCauldronBlock",
+                "LEVEL",
+                "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;",
+            ) if Self::typed_property_class(CAULDRON_LEVEL) == Some(INTEGER_PROPERTY)
+                && Self::cauldron_levels().is_some() =>
+            {
+                Some(Value::Host(HostRef::new(
+                    HostKind::BlockStateProperty,
+                    CAULDRON_LEVEL,
+                )))
+            }
+            (
+                "net/minecraft/world/level/material/Fluids",
+                "EMPTY",
+                "Lnet/minecraft/world/level/material/Fluid;",
+            )
+            | (
+                "net/minecraft/world/level/material/Fluids",
+                "WATER" | "LAVA",
+                "Lnet/minecraft/world/level/material/FlowingFluid;",
+            ) => Some(crate::runtime::game_object::server_value(format!(
+                "game/fluid/minecraft:{}",
+                r.name.to_ascii_lowercase()
+            ))),
+            _ => None,
+        }
+    }
+
+    pub fn dyed_items(value: &Value) -> Option<Vec<Value>> {
+        let Value::Host(h) = value else {
+            return None;
+        };
+        if h.kind() != HostKind::ColorCollection {
+            return None;
+        }
+        let (tag, suffix) = match h.key() {
+            "Items.DYED_SHULKER_BOX" => ("minecraft:shulker_boxes", "shulker_box"),
+            "Items.DYED_BUNDLE" => ("minecraft:bundles", "bundle"),
+            _ => return None,
+        };
+        let (plain, ids) = crate::runtime::vanilla_item_data::vanilla_item_tag(tag)?.split_first()?;
+        if *plain != format!("minecraft:{suffix}") || ids.len() != COLORS.len() {
+            return None;
+        }
+        COLORS
+            .iter()
+            .zip(ids)
+            .map(|((_, name, _), &id)| {
+                (id == format!("minecraft:{name}_{suffix}")
+                    && crate::runtime::vanilla_items::is_vanilla_item_id(id))
+                .then(|| crate::runtime::game_object::server_value(format!("game/item/{id}")))
+            })
+            .collect()
+    }
+
+    /// Reduces only a record component call or this property's list accessor.
+    /// No alias with an independently read BlockStateProperties field is needed.
+    pub fn transfer_accessor(value: &Value, r: &MethodRef) -> Option<Value> {
+        if r.owner == OWNER && r.descriptor == "()Ljava/lang/Object;" {
+            let i = COLORS
+                .iter()
+                .position(|(_, _, accessor)| *accessor == r.name)?;
+            return Self::dyed_items(value)?.get(i).cloned();
+        }
+        if matches!(value, Value::Host(h) if h.kind() == HostKind::BlockStateProperty && h.key() == CAULDRON_LEVEL && h.canonical())
+            && matches!(
+                r.owner.as_str(),
+                INTEGER_PROPERTY | "net/minecraft/world/level/block/state/properties/Property"
+            )
+            && r.name == "getPossibleValues"
+            && r.descriptor == "()Ljava/util/List;"
+            && Self::cauldron_levels().is_some()
+        {
+            return Some(Value::Host(HostRef::new(HostKind::CauldronLevels, "")));
+        }
+        None
+    }
+
+    // The 26.3 capture gives the ordered domain, including its lower bound.
+    fn cauldron_levels() -> Option<Vec<Value>> {
+        crate::runtime::vanilla_block_state_properties::TABLE.lines()
+            .any(|line| line == "LEVEL_CAULDRON|level|integer|[1, 2, 3]|net/minecraft/world/level/block/state/properties/IntegerProperty")
+            .then(|| (1..=3).map(|i| Value::Boxed(Boxed::Integer(i))).collect())
+    }
+
+    pub(super) fn cauldron_levels_call(&mut self, r: &MethodRef) -> Option<Value> {
+        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            ("java/util/List" | "java/util/Collection", "size", "()I") => Some(Value::Int(
+                i32::try_from(Self::cauldron_levels()?.len()).ok()?,
+            )),
+            (
+                "java/util/List" | "java/util/Collection" | "java/lang/Iterable",
+                "iterator",
+                "()Ljava/util/Iterator;",
+            ) => self.new_host_iterator(Self::cauldron_levels()?, None),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn member(owner: &str, name: &str, desc: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: desc.into(),
+        }
+    }
+
+    #[test]
+    fn dyed_items_are_ordered_existing_items_only() {
+        for (field, suffix) in [
+            ("DYED_BUNDLE", "bundle"),
+            ("DYED_SHULKER_BOX", "shulker_box"),
+        ] {
+            let mut r = member("net/minecraft/world/item/Items", field, DESCRIPTOR);
+            let collection = StdHost::transfer_static_field(&r).unwrap();
+            let items = StdHost::dyed_items(&collection).unwrap();
+            assert_eq!(items.len(), 16);
+            for ((_, name, accessor), value) in COLORS.iter().zip(items) {
+                let component = member(OWNER, accessor, "()Ljava/lang/Object;");
+                assert_eq!(
+                    StdHost::transfer_accessor(&collection, &component),
+                    Some(value.clone())
+                );
+                assert_eq!(
+                    value,
+                    crate::runtime::game_object::server_value(format!(
+                        "game/item/minecraft:{name}_{suffix}"
+                    ))
+                );
+            }
+            r.descriptor = "Ljava/lang/Object;".into();
+            assert_eq!(StdHost::transfer_static_field(&r), None);
+        }
+        assert!(StdHost::dyed_items(&Value::Ref(Some("Items.DYED_BUNDLE".into()))).is_none());
+        assert!(
+            StdHost::dyed_items(&Value::Host(HostRef::new(
+                HostKind::ColorCollection,
+                "color-collection#1"
+            )))
+            .is_none()
+        );
+        assert!(
+            StdHost::transfer_static_field(&member(
+                "net/minecraft/world/item/Items",
+                "WOOL",
+                DESCRIPTOR
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn level_domain_and_fluids_do_not_admit_other_properties_or_flowing_variants() {
+        let r = member(
+            "net/minecraft/world/level/block/LayeredCauldronBlock",
+            "LEVEL",
+            &format!("L{INTEGER_PROPERTY};"),
+        );
+        let level = StdHost::transfer_static_field(&r).unwrap();
+        let read = member(INTEGER_PROPERTY, "getPossibleValues", "()Ljava/util/List;");
+        let levels = StdHost::transfer_accessor(&level, &read).unwrap();
+        let mut host = StdHost::new();
+        assert_eq!(
+            host.invoke_instance(&member("java/util/List", "size", "()I"), &levels, &[])
+                .unwrap(),
+            Value::Int(3)
+        );
+        let iterator = host
+            .invoke_instance(
+                &member("java/util/Collection", "iterator", "()Ljava/util/Iterator;"),
+                &levels,
+                &[],
+            )
+            .unwrap();
+        let Value::Host(it) = iterator else {
+            panic!("expected iterator");
+        };
+        assert_eq!(
+            host.host_iterator_values(it.key()),
+            Some(vec![
+                Value::Boxed(Boxed::Integer(1)),
+                Value::Boxed(Boxed::Integer(2)),
+                Value::Boxed(Boxed::Integer(3))
+            ])
+        );
+        assert_eq!(
+            StdHost::transfer_accessor(
+                &Value::Host(HostRef::new(HostKind::BlockStateProperty, "AGE_7")),
+                &read
+            ),
+            None
+        );
+        assert_eq!(
+            StdHost::transfer_static_field(&member(
+                "net/minecraft/world/level/block/state/properties/BlockStateProperties",
+                "LEVEL_CAULDRON",
+                &r.descriptor
+            )),
+            None
+        );
+        for field in ["WATER", "LAVA", "EMPTY", "FLOWING_WATER", "FLOWING_LAVA"] {
+            let mut r = member(
+                "net/minecraft/world/level/material/Fluids",
+                field,
+                "Lnet/minecraft/world/level/material/FlowingFluid;",
+            );
+            assert_eq!(
+                StdHost::transfer_static_field(&r).is_some(),
+                matches!(field, "WATER" | "LAVA")
+            );
+            r.descriptor = "Lnet/minecraft/world/level/material/Fluid;".into();
+            assert_eq!(
+                StdHost::transfer_static_field(&r).is_some(),
+                field == "EMPTY"
+            );
+        }
+    }
+}

@@ -8271,8 +8271,12 @@ impl StdHost {
 
     // The 26.3 public static final fields of these two final classes have
     // distinct (name, kind, ordered values) tuples. A field therefore names
-    // exactly one object. IntegerProperty has no audited exact shim.
+    // exactly one object. Of the integer properties only the separately
+    // rooted LayeredCauldronBlock.LEVEL is admitted (see color_collection).
     fn typed_property_class(field: &str) -> Option<&'static str> {
+        if field == color_collection::CAULDRON_LEVEL {
+            return Self::captured_property_type("LEVEL_CAULDRON");
+        }
         Self::captured_property_type(field).filter(|class| {
             matches!(
                 *class,
@@ -14122,6 +14126,14 @@ impl Host for StdHost {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if let Value::Host(handle) = receiver
+            && handle.kind() == HostKind::CauldronLevels
+            && handle.canonical()
+            && args.is_empty()
+            && let Some(value) = self.cauldron_levels_call(r)
+        {
+            return Ok(value);
+        }
         if let Some(result) = self.server_view_call(r, receiver, args) {
             return result;
         }

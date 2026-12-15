@@ -113,7 +113,60 @@ pub struct Plan {
     /// Realpack-r20: selected inputs, scan and declaration slots. A veto affects only
     /// file-epoch eligibility. [`Plan::open`] rechecks the inputs before installation.
     audit: Result<crate::fabric_api_audit::PlanAudit, String>,
+    // Three selected source positions. The files are hashed at open, before
+    // this launch can use the implementations in place of the parent shims.
+    transfer_modules: Option<[usize; 3]>,
     _archives: std::sync::Arc<Archives>,
+}
+
+const TRANSFER_MODULES: [&str; 3] = [
+    "fabric-api-base",
+    "fabric-api-lookup-api-v1",
+    "fabric-transfer-api-v1",
+];
+
+fn transfer_modules<'a>(providers: impl Iterator<Item = Option<&'a str>>) -> Option<[usize; 3]> {
+    let mut positions = [None; 3];
+    for (i, id) in providers.enumerate() {
+        if let Some(slot) = TRANSFER_MODULES.iter().position(|&name| Some(name) == id)
+            && positions[slot].replace(i).is_some()
+        {
+            return None;
+        }
+    }
+    let [Some(base), Some(lookup), Some(transfer)] = positions else {
+        return None;
+    };
+    Some([base, lookup, transfer])
+}
+
+// Independent from the file epoch exemption. Loading these classes follows
+// ordinary mod selection, weaving and rewriting. Verify all modules again
+// after prepare. The loader also verifies the actual class path winners.
+fn pinned_transfer_modules(paths: &[String], modules: [usize; 3]) -> bool {
+    let pins = &crate::fabric_api_audit::audit().modules;
+    TRANSFER_MODULES
+        .into_iter()
+        .zip(modules)
+        .all(|(id, index)| {
+            let (Some(path), Some((_, expected))) = (paths.get(index), pins.get(id)) else {
+                return false;
+            };
+            fs::File::open(path)
+                .and_then(crate::file_digest::hash)
+                .is_ok_and(|sha| Some(sha) == parse_transfer_digest(expected))
+        })
+}
+
+fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (slot, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(bytes)
 }
 
 impl Plan {
@@ -152,6 +205,7 @@ impl Plan {
             dormant: self.dormant,
             game_logging_ms: self.game_logging_ms,
             audit: self.audit.clone(),
+            transfer_modules: self.transfer_modules,
             _archives: self._archives,
         }
     }
@@ -251,20 +305,30 @@ impl Plan {
         ];
         let digest;
         let late;
-        let key = self.config_key.as_deref().or(pinned_server.then_some(""));
+        let transfer = self.side == "SERVER"
+            && crate::bridge::try_with(|s| s.supports_transfer_api())
+                .map_err(|e| format!("checking transfer API surface: {e:?}"))?
+            && self
+                .transfer_modules
+                .is_some_and(|m| pinned_transfer_modules(&self.paths, m));
+        let key = self
+            .config_key
+            .as_deref()
+            .or((pinned_server || transfer).then_some(""));
         let suffix = if let Some(key) = key {
             digest = env.new_string(key).map_err(|e| e.to_string())?;
             args.push(JValue::Object(&digest));
-            if pinned_server || self.load_late.is_some() {
+            if pinned_server || transfer || self.load_late.is_some() {
                 late = match &self.load_late {
                     Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
                     None => JObject::null(),
                 };
                 args.push(JValue::Object(&late));
-                if pinned_server {
-                    args.push(JValue::Bool(1));
+                if pinned_server || transfer {
+                    args.push(JValue::Bool(u8::from(pinned_server)));
                     args.push(JValue::Bool(u8::from(self.empty_server_arguments)));
-                    "Ljava/lang/String;Ljava/lang/String;ZZ"
+                    args.push(JValue::Bool(u8::from(transfer)));
+                    "Ljava/lang/String;Ljava/lang/String;ZZZ"
                 } else {
                     "Ljava/lang/String;Ljava/lang/String;"
                 }
@@ -1441,6 +1505,7 @@ fn resolve(
     let dormant = host.make_linked_classes_dormant();
     // lazyparse: the root jar outlives resolve (the bridge keeps it). A class of it that
     // resolve parsed again goes back to its summary and bytes, like the linked classes.
+    let transfer_modules = transfer_modules(providers.iter().map(|p| p.fabric_id.as_deref()));
     let mut root = providers.swap_remove(0);
     root.make_classes_dormant();
     steps.mark("dormant");
@@ -1471,6 +1536,7 @@ fn resolve(
             dormant,
             game_logging_ms: 0.0,
             audit,
+            transfer_modules,
             _archives: archives,
         },
     ))
@@ -3686,5 +3752,34 @@ mod tests {
             "must report first failing nested jar (index 1), got: {}",
             err.reason
         );
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn transfer_requires_unambiguous_selected_modules_and_matching_bytes() {
+        let mut ids = vec![
+            None,
+            Some(TRANSFER_MODULES[2]),
+            Some("other"),
+            Some(TRANSFER_MODULES[0]),
+        ];
+        assert_eq!(transfer_modules(ids.iter().copied()), None);
+        ids.push(Some(TRANSFER_MODULES[1]));
+        assert_eq!(transfer_modules(ids.iter().copied()), Some([3, 4, 1]));
+        ids.push(Some(TRANSFER_MODULES[0]));
+        assert_eq!(transfer_modules(ids.into_iter()), None);
+        assert!(!pinned_transfer_modules(&[], [0, 1, 2]));
+        let other = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(!pinned_transfer_modules(&[other.to_owned()], [0, 0, 0]));
+        for id in TRANSFER_MODULES {
+            assert!(
+                parse_transfer_digest(&crate::fabric_api_audit::audit().modules[id].1).is_some()
+            );
+        }
+        assert_eq!(parse_transfer_digest(&"x".repeat(64)), None);
     }
 }

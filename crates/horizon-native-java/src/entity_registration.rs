@@ -21,6 +21,7 @@ struct Builder {
     fire_immune: bool,
     summon: bool,
     serialize: bool,
+    explicit_no_loot: bool,
     far_from_player: bool,
     peaceful: bool,
     track_deltas: bool,
@@ -36,6 +37,7 @@ struct Entity {
     fire_immune: bool,
     summon: bool,
     serialize: bool,
+    explicit_no_loot: bool,
     far_from_player: bool,
     peaceful: bool,
     track_deltas: bool,
@@ -345,6 +347,9 @@ pub(crate) fn static_call(
                 fire_immune: false,
                 summon: true,
                 serialize: true,
+                // Only an explicit noLootTable() proves absence. The default is
+                // key-dependent and is not modelled here.
+                explicit_no_loot: false,
                 far_from_player,
                 peaceful: true,
                 track_deltas: true,
@@ -401,6 +406,7 @@ pub(crate) fn instance_call(
                     fire_immune: b.fire_immune,
                     summon: b.summon,
                     serialize: b.serialize,
+                    explicit_no_loot: b.explicit_no_loot,
                     far_from_player: b.far_from_player,
                     peaceful: b.peaceful,
                     track_deltas: b.track_deltas,
@@ -424,12 +430,26 @@ pub(crate) fn instance_call(
             "fireImmune" => b.fire_immune = true,
             "noSummon" => b.summon = false,
             "noSave" => b.serialize = false,
+            "noLootTable"
+                if r.owner == BUILDER
+                    && r.descriptor == "()Lnet/minecraft/world/entity/EntityType$Builder;"
+                    && args.is_empty() =>
+            {
+                b.explicit_no_loot = true;
+            }
             "canSpawnFarFromPlayer" => b.far_from_player = true,
             "notInPeaceful" => b.peaceful = false,
             "dontTrackDeltas" => b.track_deltas = false,
             "eyeHeight" => b.eye_height = expect_float(r, args.first()?).ok()?,
             "noUpdateInterval" => b.interval = i32::MAX,
-            _ => return None,
+            _ => {
+                // A caller can discard a counted setter's result and reuse the
+                // original builder. Its loot setting is no longer proven.
+                if r.owner == BUILDER {
+                    b.explicit_no_loot = false;
+                }
+                return None;
+            }
         }
         return Some(Ok(receiver.clone()));
     }
@@ -491,6 +511,11 @@ pub(crate) fn instance_call(
             return category_constant(state, numbers, &category);
         }
         let out = match (r.name.as_str(), r.descriptor.as_str()) {
+            ("getDefaultLootTable", "()Ljava/util/Optional;")
+                if r.owner == ENTITY && args.is_empty() && e.explicit_no_loot =>
+            {
+                crate::host_optional::empty_optional()
+            }
             ("canSerialize", "()Z") => Value::Int(e.serialize as i32),
             ("canSpawnFarFromPlayer", "()Z") => Value::Int(e.far_from_player as i32),
             ("isAllowedInPeaceful", "()Z") => Value::Int(e.peaceful as i32),
@@ -590,6 +615,185 @@ pub(crate) fn accessor_id(state: &State, value: &Value) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Host, StdHost, host_ids, host_registry};
+
+    fn method(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn builder_method(name: &str, parameters: &str) -> MethodRef {
+        method(BUILDER, name, &format!("({parameters})L{BUILDER};"))
+    }
+
+    fn builder(host: &mut StdHost, next: &mut usize) -> Value {
+        let category = host
+            .allocating_static_field(
+                &method(
+                    MOB_CATEGORY,
+                    "MISC",
+                    "Lnet/minecraft/world/entity/MobCategory;",
+                ),
+                next,
+            )
+            .unwrap()
+            .unwrap();
+        let of = builder_method(
+            "of",
+            "Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;",
+        );
+        host.allocating_call(
+            &of,
+            None,
+            &[crate::callback_marker::test_token("factory"), category],
+            next,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn build(host: &mut StdHost, next: &mut usize, builder: &Value, id: &str) -> Value {
+        let build = method(
+            BUILDER,
+            "build",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;",
+        );
+        let key = host_ids::resource_key_named("minecraft:entity_type", id);
+        host.allocating_call(&build, Some(builder), &[key], next)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn counted(host: &mut StdHost, method: &MethodRef, receiver: &Value, args: &[Value]) {
+        let before = host.unknown_host_call_count();
+        assert!(
+            matches!(
+                host.invoke_instance(method, receiver, args),
+                Err(NativeError::UnknownHostCall(ref call)) if call == method
+            ),
+            "{method:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    #[test]
+    fn explicit_no_loot_survives_sizing_build_and_registration() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        let other = builder(&mut host, &mut next);
+        let clear = builder_method("noLootTable", "");
+        let get = method(ENTITY, "getDefaultLootTable", "()Ljava/util/Optional;");
+        for (setter, args) in [
+            (clear.clone(), vec![]),
+            (clear.clone(), vec![]),
+            (
+                builder_method("sized", "FF"),
+                vec![Value::Float(0.5), Value::Float(0.5)],
+            ),
+            (
+                builder_method("clientTrackingRange", "I"),
+                vec![Value::Int(8)],
+            ),
+            (builder_method("updateInterval", "I"), vec![Value::Int(2)]),
+        ] {
+            assert_eq!(host.invoke_instance(&setter, &b, &args).unwrap(), b);
+        }
+        let entity = build(&mut host, &mut next, &b, "demo:one");
+        let default = build(&mut host, &mut next, &other, "demo:two");
+        assert_eq!(next, 5);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        counted(&mut host, &clear, &b, &[]);
+        counted(&mut host, &get, &entity, &[]);
+        let register = method(
+            "net/minecraft/core/Registry",
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        for (id, value) in [("one", &entity), ("two", &default)] {
+            let registry = host_registry::registry("minecraft:entity_type");
+            let identifier = host_ids::identifier("demo", id);
+            assert_eq!(
+                host.invoke(&register, &[registry, identifier, value.clone()])
+                    .unwrap(),
+                *value
+            );
+        }
+        assert_eq!(
+            host.invoke_instance(&get, &entity, &[]).unwrap(),
+            crate::host_optional::empty_optional()
+        );
+        assert_eq!(
+            host.invoke_instance(&method(ENTITY, "getWidth", "()F"), &entity, &[])
+                .unwrap(),
+            Value::Float(0.5)
+        );
+        assert_eq!(
+            host.invoke_instance(&method(ENTITY, "canSerialize", "()Z"), &entity, &[])
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(host.unknown_host_call_count(), 2);
+        counted(&mut host, &get, &default, &[]);
+        counted(
+            &mut host,
+            &method(ENTITY, "getDefaultLootTable", "()Ljava/lang/Object;"),
+            &entity,
+            &[],
+        );
+        counted(
+            &mut host,
+            &method(BUILDER, "getDefaultLootTable", "()Ljava/util/Optional;"),
+            &entity,
+            &[],
+        );
+        counted(&mut host, &get, &entity, &[Value::Int(0)]);
+    }
+
+    #[test]
+    fn no_loot_requires_an_exact_call_and_a_live_builder() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        let clear = builder_method("noLootTable", "");
+        let text = Value::Ref(key(&b));
+        let foreign = jar_object::handle(format!("{BUILDER}#99"));
+        counted(&mut host, &clear, &text, &[]);
+        counted(&mut host, &clear, &foreign, &[]);
+        counted(
+            &mut host,
+            &method(ENTITY, "noLootTable", &clear.descriptor),
+            &b,
+            &[],
+        );
+        counted(
+            &mut host,
+            &builder_method("noLootTable", "I"),
+            &b,
+            &[Value::Int(0)],
+        );
+        counted(&mut host, &clear, &b, &[Value::Int(0)]);
+        assert!(!host.entity_registration.builders[&key(&b).unwrap()].explicit_no_loot);
+        assert_eq!(host.invoke_instance(&clear, &b, &[]).unwrap(), b);
+        counted(
+            &mut host,
+            &builder_method("ridingOffset", "F"),
+            &b,
+            &[Value::Float(0.25)],
+        );
+        let entity = build(&mut host, &mut next, &b, "demo:unknown");
+        assert!(host.entity_registration.register_entity_type(&entity));
+        counted(
+            &mut host,
+            &method(ENTITY, "getDefaultLootTable", "()Ljava/util/Optional;"),
+            &entity,
+            &[],
+        );
+    }
+
     #[test]
     fn captured_subclass_pool_rows_match_java25() {
         let mut state = State::default();

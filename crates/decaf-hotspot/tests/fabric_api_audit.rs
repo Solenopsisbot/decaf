@@ -913,3 +913,40 @@ fn client_without_weaver() {
 fn server_without_weaver() {
     without_weaver("main", "mixins are unknown");
 }
+
+/// Exercise a real selected module set. Each mode needs a fresh loader because
+/// a failed <clinit> must stay failed for the rest of that launch.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn transfer_initialization() {
+    let inputs = inputs();
+    for mode in ["Forward", "Reverse", "Conflict", "EarlyConflict"] {
+        let work = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            work.path(),
+            &inputs,
+            "transferfixture",
+            None,
+            Some((
+                "fx/TransferProbe.java",
+                include_str!("fixtures/TransferProbe.java"),
+            )),
+            json!({"main":[format!("fx.TransferProbe${mode}"), "fx.Main"]}),
+        );
+        let result = launch(&inputs, work.path(), mode, &inputs.api, &jar, "fabric");
+        result.assert_all_counted(mode);
+        assert_eq!(result.counted(PROBE), 1, "fixture must have run");
+        for row in result.report["unknown_host_calls"].as_array().unwrap() {
+            let key = row[0].as_str().unwrap();
+            assert!(
+                !key.starts_with("net/fabricmc/fabric/api/lookup/")
+                    && !key.starts_with("net/fabricmc/fabric/api/transfer/v1/item/ItemStorage#")
+                    && !key.starts_with("net/fabricmc/fabric/api/transfer/v1/fluid/FluidStorage#")
+                    && !key.starts_with("net/minecraft/world/level/block/ColorCollection#")
+                    && !key
+                        .starts_with("net/minecraft/world/level/block/LayeredCauldronBlock#LEVEL"),
+                "{mode}: {row}"
+            );
+        }
+    }
+}

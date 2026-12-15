@@ -2023,7 +2023,10 @@ impl StdHost {
                     &mut self.component_states,
                     receiver,
                     &crate::facade_text::argument,
-                    |state| text::apply_style(&mut state.base, &codes, replace),
+                    |state| {
+                        state.style = None;
+                        text::apply_style(&mut state.base, &codes, replace);
+                    },
                 )
                 .map(|()| receiver.clone()),
             });

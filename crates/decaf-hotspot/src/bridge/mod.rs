@@ -15,16 +15,22 @@
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
 pub(crate) mod bench;
+mod block_items;
+mod chat_values;
+mod colors;
 mod handles;
 mod lanes;
 mod routes;
 mod server_views;
 mod stream_captures;
+mod transfer;
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
 
 use crate::facts::Facts;
+use block_items::BLOCK_ITEM_ID;
+use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
@@ -215,6 +221,7 @@ pub struct State {
     /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
     /// by receiver handle and route: `(route, bits, double)`.
     stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
+    block_items: block_items::References,
     /// H6 review round 2 (docs/hotspot/sandbox.md, "File streams"): the streams one of whose
     /// calls was counted, by marker, with the file each may write. What such a stream holds
     /// (its position, its buffer, whether it is open) is unknown, so every later call on it
@@ -401,6 +408,8 @@ struct PlayerPin {
 struct Carrier {
     class: String,
     jclass: GlobalRef,
+    /// Set only after checking the pinned MutableComponent.style field.
+    style_field: bool,
 }
 
 pub struct Backend {
@@ -2191,6 +2200,7 @@ impl State {
             report_refused: None,
             stored_strings: HashMap::new(),
             stored_doubles: HashMap::new(),
+            block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
             fabric_api_audit: Default::default(),
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2986,12 +2996,22 @@ impl State {
             return handle.kind() == HostKind::GameRuleCategory
                 && self.exact_shim_class(handle).is_some();
         }
+        if is_chat_handle(handle) {
+            return self.exact_shim_class(handle).is_some()
+                && self.backend.host().is_strongly_reachable_handle(handle);
+        }
         // Neither a fresh set nor a jar object naming a property class
         // may acquire a static pin.
         if handle.kind() == HostKind::FeatureFlagSet
-            || matches!(handle.class(), Some(ENUM_PROPERTY | BOOLEAN_PROPERTY))
+            || matches!(
+                handle.class(),
+                Some(ENUM_PROPERTY | BOOLEAN_PROPERTY | INTEGER_PROPERTY | COLOR_COLLECTION)
+            )
         {
             return self.exact_shim_class(handle).is_some();
+        }
+        if self.supports_transfer_api() && transfer::static_root(handle) {
+            return true;
         }
         if session_pinned_kind(self.loader_exact, handle.kind())
             || is_identity_hashed_registry_object(handle)
@@ -3086,6 +3106,7 @@ impl State {
         self.live_lambdas.remove(&id);
         self.stored_strings.remove(&id);
         self.stored_doubles.remove(&id);
+        self.block_items.release(id);
         self.attachment_handlers
             .retain(|(builder, _), _| *builder != id);
     }
@@ -3303,6 +3324,19 @@ impl State {
                     )));
                 }
             };
+            // Cache only the audited parent-loaded class, for this session.
+            if matches!(carrier, STYLE | TEXT_COLOR)
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isChatValueShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(&jclass)],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse(format!("unaudited chat shim {carrier}")));
+            }
             let global = env.new_global_ref(&jclass)?;
             env.delete_local_ref(jclass)?;
             self.carriers.insert(
@@ -3310,6 +3344,7 @@ impl State {
                 Carrier {
                     class,
                     jclass: global,
+                    style_field: false,
                 },
             );
         }
@@ -3704,6 +3739,14 @@ impl State {
                 "stale cross-session host carrier {cls}"
             )));
         }
+        if cls == BLOCK_ITEM_ID && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse("direct BlockItemId construction".into()));
+        }
+        if matches!(cls.as_str(), STYLE | TEXT_COLOR) && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(format!(
+                "direct chat value construction {cls}"
+            )));
+        }
         if cls == PROVIDER_CHECK && allow_unlinked_exact_shim {
             return Err(Fail::Refuse(
                 "direct PermissionProviderCheck construction".into(),
@@ -3787,7 +3830,13 @@ impl State {
             self.handle_string_field(env, h, |f| f.enum_name.0)?,
             self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
-            self.enum_constant(&cls, &name)?
+            if self.live_tab_constant(env, obj, &cls, &name)? {
+                // The JVM already supplies the actual value. Keep this handle
+                // Java-origin, including its usual type, GC and stale-ID checks.
+                self.backend.java_object(&cls)?
+            } else {
+                self.enum_constant(&cls, &name)?
+            }
         } else if cls.starts_with('[') {
             let n = self.next_java_array;
             self.next_java_array = n
@@ -3826,6 +3875,50 @@ impl State {
         }
     }
 
+    /// A creative tab can receive these real enum singletons in its constructor.
+    /// The interpreter has no verified enum universe for either class. Keep only
+    /// the incoming Java identity, with no invented ordinal, text or reverse lookup.
+    fn live_tab_constant(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+        owner: &str,
+        name: &str,
+    ) -> Result<bool, Fail> {
+        if !self.tab_constant_declared(owner, name) {
+            return Ok(false);
+        }
+        // Release the state before any possible initializer. A matching name
+        // in another loader does not establish identity with the parent field.
+        self.require_initialized(owner)?;
+        let held = env
+            .get_static_field(owner, name, format!("L{owner};"))?
+            .l()?;
+        let same = !held.is_null() && env.is_same_object(obj, &held)?;
+        env.delete_local_ref(held)?;
+        if !same {
+            return Err(Fail::Refuse(format!(
+                "wrong creative tab enum identity {owner}.{name}"
+            )));
+        }
+        Ok(true)
+    }
+
+    fn tab_constant_declared(&self, owner: &str, name: &str) -> bool {
+        matches!(
+            (owner, name),
+            ("net/minecraft/world/item/CreativeModeTab$Row", "TOP")
+                | ("net/minecraft/world/item/CreativeModeTab$Type", "CATEGORY")
+        ) && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.facts.class(owner).is_some_and(|class| {
+                class.is_enum && class.constants().any(|constant| constant == name)
+            })
+            && self
+                .routes
+                .fact_static_field(owner, name, &format!("L{owner};"))
+    }
+
     /// A shim enum's constant as the host models it (its `getstatic`).
     fn enum_constant(&mut self, owner: &str, name: &str) -> Result<Value, Fail> {
         if let Some(v) = self.enum_values.get(&(owner.to_owned(), name.to_owned())) {
@@ -3854,6 +3947,14 @@ impl State {
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
         let exact = handle.class()?;
+        if matches!(exact, STYLE | TEXT_COLOR)
+            && (handle.kind() != HostKind::GameValue
+                || handle.chat_value_class() != Some(exact)
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
         if matches!(exact, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
@@ -3865,7 +3966,14 @@ impl State {
         {
             return None;
         }
-        if matches!(exact, ENUM_PROPERTY | BOOLEAN_PROPERTY)
+        if exact == COLOR_COLLECTION
+            && (!self.supports_transfer_api()
+                || handle.kind() != HostKind::ColorCollection
+                || !matches!(handle.key(), "Items.DYED_SHULKER_BOX" | "Items.DYED_BUNDLE"))
+        {
+            return None;
+        }
+        if matches!(exact, ENUM_PROPERTY | BOOLEAN_PROPERTY | INTEGER_PROPERTY)
             && (handle.kind() != HostKind::BlockStateProperty
                 || !handle.canonical()
                 || !self.facts.pinned_fabric_surface()
@@ -3880,6 +3988,13 @@ impl State {
                 || !matches!(handle.key(), "vanilla:1" | "empty:0")
                 || !self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        if exact == BLOCK_ITEM_ID
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || hotspot_api::block_item_components(handle).is_none())
         {
             return None;
         }
@@ -4269,7 +4384,8 @@ impl State {
         answer: Value,
     ) -> Result<Value, Fail> {
         if let Value::Host(handle) = &answer
-            && requires_exact_shim(handle.kind())
+            && (requires_exact_shim(handle.kind()) || is_chat_handle(handle))
+            && !self.is_bound_color_record(&answer)
             && self.exact_shim_class(handle).is_none()
             && !(matches!(handle.kind(), HostKind::DfuCodec | HostKind::OpaqueCodec)
                 && self.is_exact_dfu_codec(env, handle)?)
@@ -4320,6 +4436,14 @@ impl State {
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
         let value = self.checked_output(value)?;
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::Component
+        {
+            let component = handle.clone();
+            let object = self.encode_admitted_value(env, value, ty)?;
+            self.sync_component_style(env, &component, &object)?;
+            return Ok(object);
+        }
         self.encode_admitted_value(env, value, ty)
     }
 
@@ -4423,10 +4547,16 @@ impl State {
             return Err(Fail::Refuse("unregistered game rule".into()));
         }
         if let Value::Host(handle) = &value
-            && handle.kind() == HostKind::BlockStateProperty
+            && matches!(
+                handle.kind(),
+                HostKind::BlockStateProperty | HostKind::ColorCollection
+            )
+            && !self.is_bound_color_record(&value)
             && self.exact_shim_class(handle).is_none()
         {
-            return Err(Fail::Refuse("unverified block state property".into()));
+            return Err(Fail::Refuse(
+                "unverified block property or color collection".into(),
+            ));
         }
         if let Value::Host(handle) = &value
             && handle.kind() == HostKind::CommandRequirement
@@ -4434,9 +4564,26 @@ impl State {
         {
             return Err(Fail::Refuse("unverified command requirement".into()));
         }
+        if let Value::Host(handle) = &value
+            && handle.class() == Some(BLOCK_ITEM_ID)
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified BlockItemId".into()));
+        }
+        let chat = self.require_chat_value(env, &value, ty)?;
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() {
+                if let Some(class) = chat
+                    && (!matches!(self.handles.get(id), Some(Value::Host(old))
+                        if old.chat_value_class() == Some(class))
+                        || !env.is_instance_of(
+                            &obj,
+                            <&JClass>::from(self.carriers[class].jclass.as_obj()),
+                        )?)
+                {
+                    return Err(Fail::Refuse("invalid existing chat carrier".into()));
+                }
                 if let (Value::Host(new), Some(Value::Host(old))) = (&value, self.handles.get(id))
                     && new.same_object(old) != Some(true)
                 {
@@ -4652,8 +4799,29 @@ impl State {
                 "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
             )));
         }
+        // A ColorCollection is a JVM record with genuine private components.
+        // Only its audited constructor can create one, including the two Items roots.
+        if carrier == COLOR_COLLECTION {
+            return Err(Fail::Refuse("unmaterialized ColorCollection".into()));
+        }
         // Allocating from the class may run its initializer.
         self.require_carrier(env, carrier, &value, declared)?;
+        let keys = if carrier == BLOCK_ITEM_ID {
+            Some(self.block_item_keys(env, &value)?)
+        } else {
+            None
+        };
+        // Preserve the style -> colour edge in the JVM heap too. A weak
+        // handle alone would let GC collect an RGB object while its style
+        // was still live. Resolve it before allocating a style on a retry.
+        let colour = if carrier == STYLE
+            && let Value::Host(handle) = &value
+            && let Some(colour) = handle.style_colour()
+        {
+            Some(self.encode_value(env, Value::Host(colour.clone()), chat_values::COLOUR_DESC)?)
+        } else {
+            None
+        };
         let (obj, same_class) = {
             let class = &self.carriers[carrier];
             debug_assert!(
@@ -4673,7 +4841,7 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited game rule shim".into()));
             }
-            if matches!(carrier, ENUM_PROPERTY | BOOLEAN_PROPERTY)
+            if matches!(carrier, ENUM_PROPERTY | BOOLEAN_PROPERTY | INTEGER_PROPERTY)
                 && !env
                     .call_static_method(
                         "decaf/rt/Carriers",
@@ -4712,6 +4880,15 @@ impl State {
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
+        if let Some(colour) = colour {
+            env.set_field(
+                &obj,
+                "color",
+                chat_values::COLOUR_DESC,
+                JValue::Object(&colour),
+            )?;
+            env.delete_local_ref(colour)?;
+        }
         if !same_class && !self.is_instance_of(env, &obj, declared)? {
             let class_name = &self.carriers[carrier].class;
             return Err(Fail::Refuse(format!(
@@ -4721,6 +4898,9 @@ impl State {
         let pin = self.should_session_pin(&value);
         self.pin_current_player(env, &value, &obj)?;
         let id = self.adopt(env, &obj, value)?;
+        if let Some(keys) = keys {
+            self.block_items.hold(id, keys);
+        }
         if pin {
             self.pin_for_session(env, id, &obj)?;
         }
@@ -5486,6 +5666,19 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        if route.member.owner == BLOCK_ITEM_ID {
+            let n = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))?;
+            if n as usize != route.params.len()
+                || (route.kind == RouteKind::Static && !recv.is_null())
+            {
+                return Err(Fail::Refuse("invalid BlockItemId invocation".into()));
+            }
+        }
+        if chat_values::is_chat_route(&route, &self.facts) {
+            self.check_boxed_chat(env, id, &route, recv, args)?;
+        }
         // The scalar entry validates the receiver and arity before dispatch. Check the
         // boxed factory here, before dropping a static receiver or decoding only a prefix.
         if route.kind == RouteKind::Static && route.command_permission_factory() {
@@ -5513,6 +5706,15 @@ impl State {
             }
             _ => None,
         };
+        if route.member.owner == COLOR_COLLECTION
+            && self.supports_transfer_api()
+            && let Some(answer) = self.color_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.transfer_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if route.dfu_static_codec {
             let key = (route.member.owner.clone(), route.member.name.clone());
             if let Some(cached) = self.dfu_static_codecs.get(&key) {
@@ -5623,6 +5825,15 @@ impl State {
         {
             return Ok(Produced::Imc(read));
         }
+        if route.member.owner == BLOCK_ITEM_ID
+            && args.is_empty()
+            && let Some(value) = &receiver
+            && let Some(id) = self.handles.id(value)
+            && let Some(hash) = self.block_items.hash(env, &route, id)?
+        {
+            self.backend.host_calls += 1;
+            return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
+        }
         if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
@@ -5703,6 +5914,16 @@ impl State {
             && self.deferred_lookup_source(env, id, &route, &answer, source)?
         {
             return Ok(Produced::CountedEnumLookup(answer, self.session_id));
+        }
+        if route.member.owner == block_items::RESOURCE_KEY
+            && let Some(result) = self.block_item_key_result(
+                &route,
+                receiver.as_ref().and_then(|v| self.handles.id(v)),
+                args.get(1),
+                &answer,
+            )?
+        {
+            return Ok(result);
         }
         Ok(produced(&route, id, stored, answer))
     }
@@ -6189,6 +6410,27 @@ impl Backend {
                 .map_err(native_fail)?;
             return Err(Fail::Counted);
         }
+        // Only FluidStorage's real initializer may publish this field.
+        // A parent shim getter cannot use the generic Fabric field-event
+        // model: doing so would skip both lookups and the cauldron cycle.
+        if route.kind == RouteKind::StaticField
+            && r.owner == "net/fabricmc/fabric/api/transfer/v1/fluid/FluidStorage"
+            && r.name == "GENERAL_COMBINED_PROVIDER"
+            && r.descriptor == "Lnet/fabricmc/fabric/api/event/Event;"
+        {
+            self.host_calls += 1;
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Ok(placeholder_value(r));
+        }
+        if matches!(r.owner.as_str(), STYLE | TEXT_COLOR)
+            && matches!(route.kind, RouteKind::Virtual | RouteKind::InstanceField)
+            && !matches!(receiver, Some(Value::Host(h)) if h.chat_value_class() == Some(r.owner.as_str()))
+        {
+            return Err(Fail::Refuse("unverified chat value receiver".into()));
+        }
         // Shared by boxed and scalar transports. Never return a neutral
         // boolean that a Predicate default could invert, or bind a constructor.
         if r.owner == PROVIDER_CHECK
@@ -6226,13 +6468,22 @@ impl Backend {
                 r.descriptor.as_str(),
                 "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
             );
-        // A counted property observation must not leak a neutral primitive
-        // (hashCode, equals or getInternalIndex) on either transport.
-        let property = matches!(receiver, Some(Value::Host(h)) if matches!(h.kind(),
-            HostKind::BlockStateProperty | HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder)
-            || self.host().verified_rule_handle(h));
-        let before =
-            (route.reference_result() || predicate_test || property).then_some(counted_before);
+        // A counted property or component observation must not leak a
+        // neutral primitive (e.g. hashCode or equals) on either transport.
+        let guarded_receiver = matches!(receiver, Some(Value::Host(h))
+            if matches!(h.kind(), HostKind::BlockStateProperty
+                | HostKind::CauldronLevels
+                | HostKind::ColorCollection
+                | HostKind::GameRuleCategory
+                | HostKind::FabricBooleanRuleBuilder
+                | HostKind::Component)
+                || transfer::static_root(h)
+                || self.host().verified_rule_handle(h));
+        let before = (route.reference_result()
+            || predicate_test
+            || guarded_receiver
+            || matches!(r.owner.as_str(), STYLE | TEXT_COLOR))
+        .then_some(counted_before);
         let (door, result) = match route.kind {
             RouteKind::Static if literal_rule && receiver.is_none() => {
                 Door::Host.refuse_placeholder_arguments(args)?;
@@ -6652,6 +6903,8 @@ pub(crate) enum Produced<'l> {
         receiver: i64,
         route: i32,
     },
+    /// A dynamic block/item key and its caller's location, kept on the first intern.
+    BlockItemKey(Value, Value),
     Imc(ImcRead<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
@@ -6660,6 +6913,8 @@ pub(crate) enum Produced<'l> {
     GlobalObject(JObject<'l>),
     /// Counted static field alongside its original canonical host value.
     StreamLeaf(Value, Arc<str>, Value),
+    /// A lookup factory or dyed item consumer which must run without the state borrow.
+    Transfer(transfer::Call<'l>),
     /// Static `final` DFU `Codec`/`MapCodec` field to materialize via `DfuCodecs.build` with the
     /// bridge lock released, then pin in `State::dfu_static_codecs`.
     DfuStaticCodec {
@@ -7505,6 +7760,17 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::BlockItemKey(key, identifier)) => {
+                return match retrying(env, |state, env| {
+                    state.encode_block_item_key(env, &key, &identifier)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             // The predicate is mod code and may call into the bridge, so the
             // read finishes here with the state released.
             Ok(Produced::Imc(read)) => {
@@ -7554,6 +7820,15 @@ fn native_object<'l>(
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::Transfer(call)) => {
+                return match call.run(env) {
+                    Ok(obj) => obj.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, site);
                         std::ptr::null_mut()
                     }
                 };
@@ -7811,12 +8086,14 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::StreamCodecOperation
             | HostKind::Registry
             | HostKind::ResourceKey
+            | HostKind::BlockItemId
             | HostKind::FabricVersion
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::BlockStateProperty
             | HostKind::GameRuleCategory
             | HostKind::FabricBooleanRuleBuilder
+            | HostKind::ColorCollection
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -7887,9 +8164,33 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         why: "Fabric fdcd7c055 only, Record, no interfaces, all Object overrides routed and byte-pinned by Carriers.isGameRuleShim",
     },
     ExactShimEntry {
+        class: STYLE,
+        pin: PinPolicy::WhenHostStronglyReachable("only Style.EMPTY is a static root"),
+        why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces, all three Object methods routed, verified by Carriers.isChatValueShim",
+    },
+    ExactShimEntry {
+        class: TEXT_COLOR,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "only the sixteen named colours are static roots",
+        ),
+        why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces, all three Object methods routed, verified by Carriers.isChatValueShim",
+    },
+    ExactShimEntry {
         class: ENUM_PROPERTY,
         pin: PinPolicy::Always("captured static final BlockStateProperties enum fields"),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property and EnumProperty route Object methods, verified by Carriers.isBlockStatePropertyShim",
+    },
+    ExactShimEntry {
+        class: INTEGER_PROPERTY,
+        pin: PinPolicy::Always("LayeredCauldronBlock.LEVEL only"),
+        why: "Fabric fdcd7c055 only, final, no interfaces, Property routes Object methods, verified by Carriers.isBlockStatePropertyShim",
+    },
+    ExactShimEntry {
+        class: COLOR_COLLECTION,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "only Items.DYED_BUNDLE and Items.DYED_SHULKER_BOX, never an instance created by a constructor, create, map or prefixWithColor",
+        ),
+        why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods, verified by Carriers.isColorCollectionShim",
     },
     ExactShimEntry {
         class: BOOLEAN_PROPERTY,
@@ -7928,6 +8229,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: BLOCK_ITEM_ID,
+        pin: PinPolicy::ValueObject("fresh per create, holds its two interned keys while live"),
+        why: "Fabric fdcd7c055 final Record, no interfaces, routed Object methods and ResourceKey identity verified by Carriers.isBlockItemIdShim",
     },
     ExactShimEntry {
         class: "net/minecraft/tags/TagKey",
@@ -8052,6 +8358,8 @@ const FABRIC_BOOLEAN_BUILDER: &str =
     "net/fabricmc/fabric/api/gamerule/v1/GameRuleBuilder$BooleanRuleBuilder";
 const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
 const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
+const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
 /// Audited exact shims that inherit at least one Object method. Most inherit
@@ -10448,6 +10756,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
         ),
         native("release", "(J)V", release as *mut std::ffi::c_void),
         native(
+            "checkApiOperand",
+            "(Ljava/lang/Object;)V",
+            transfer::check_operand as *mut std::ffi::c_void,
+        ),
+        native(
             "checkAdmitted",
             "()V",
             check_admitted as *mut std::ffi::c_void,
@@ -11033,6 +11346,9 @@ mod server_class_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod creative_tab_enum_tests;
 
 #[cfg(test)]
 mod upcall_allocation_floor_tests {

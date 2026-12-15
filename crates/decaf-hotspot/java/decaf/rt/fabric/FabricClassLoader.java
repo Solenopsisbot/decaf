@@ -12,9 +12,8 @@ import java.lang.classfile.*;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
-import java.util.List;
-import java.util.Set;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -147,6 +146,9 @@ final class FabricClassLoader extends ModClassLoader {
     final Weaving weaving;
     final boolean emptyServerArguments;
     private final long optionsSession;
+    // Zero means the module set was not selected. A negative value refuses
+    // a selected but shadowed set. Neither can enable a launch-local factory.
+    final long transferEpoch;
 
     // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
     // application class (see docs/hotspot/shims.md). Scope the negative lookup to
@@ -207,15 +209,15 @@ final class FabricClassLoader extends ModClassLoader {
      */
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
-            boolean pinnedServer, boolean emptyServerArguments) throws IOException {
+            boolean pinnedServer, boolean emptyServerArguments, boolean transfer) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                configKey, pinnedServer, emptyServerArguments, Tweaks.read(jars, facts));
+                configKey, pinnedServer, emptyServerArguments, transfer, Tweaks.read(jars, facts));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side,
             String[] mixinRows, String configKey, boolean pinnedServer, boolean emptyServerArguments,
-            Tweaks.Table table) throws IOException {
+            boolean transfer, Tweaks.Table table) throws IOException {
         // The five guards can change independently of class resources and the tweak table.
         // A newly guarded package needs the original load and its normal guard accounting.
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
@@ -227,12 +229,15 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
+                        + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
                 && isShim(CLIENT_APP) && findResource(CLIENT_RESOURCE) == null;
         optionsSession = this.emptyServerArguments && localOptions ? decaf.rt.Bridge.serverOptionSession() : 0;
+        transferEpoch = !transfer ? 0
+                : TransferApi.verify(this) && decaf.rt.Bridge.apiEpoch() > 0 ? decaf.rt.Bridge.apiEpoch() : -1;
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -270,13 +275,16 @@ final class FabricClassLoader extends ModClassLoader {
     private int owner(String name) {
         if (absentOnSide(name)) return Weaving.ABSENT;
         String path = name.replace('.', '/') + ".class";
-        if (!parentFirst(name) && findResource(path) != null) return Weaving.MOD;
+        if ((!parentFirst(name) || transferClass(name)) && findResource(path) != null) return Weaving.MOD;
         if (getParent().getResource(path) != null) return Weaving.PARENT;
         return findResource(path) != null ? Weaving.MOD : Weaving.ABSENT;
     }
 
     @Override
     protected byte[] weave(String name, byte[] bytes) {
+        if (transferClass(name) && !TransferApi.matches(name, bytes)) {
+            throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
+        }
         return weaving == null ? bytes : weaving.weave(name, bytes);
     }
 
@@ -502,6 +510,21 @@ final class FabricClassLoader extends ModClassLoader {
         super.rewrite(code, element, source, siteOffset, sandboxPass);
     }
 
+    private boolean transferClass(String name) {
+        return transferEpoch != 0 && TransferApi.contains(name);
+    }
+
+    @Override
+    protected boolean localImplementation(String internal) {
+        return transferEpoch != 0 && internal.startsWith("net/fabricmc/fabric/")
+                && transferClass(internal.replace('/', '.'));
+    }
+
+    @Override
+    protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
+        return TransferApi.guard(owner, method, next);
+    }
+
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
     public java.util.Enumeration<URL> getResources(String name) throws IOException {
@@ -512,7 +535,8 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     public URL getResource(String name) {
         if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return null;
-        if (name.endsWith(".class") && !parentFirstResource(name)) {
+        if (name.endsWith(".class") && (!parentFirstResource(name) || (transferEpoch != 0
+                && localImplementation(name.substring(0, name.length() - 6))))) {
             URL selected = findResource(name);
             if (selected != null) return selected;
         }
@@ -522,7 +546,7 @@ final class FabricClassLoader extends ModClassLoader {
     // The rewrite cache fingerprints the copy this loader would define, not just a local one.
     @Override
     protected boolean childFirst(String name) {
-        return !parentFirstInternal(name);
+        return !parentFirstInternal(name) || localImplementation(name);
     }
 
     @Override
@@ -557,11 +581,17 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private Class<?> select(String name, boolean resolve) throws ClassNotFoundException {
-        if (parentFirst(name)) return super.loadClass(name, resolve);
+        if (transferEpoch < 0 && transferClass(name)) {
+            throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
+        }
+        if (parentFirst(name) && !transferClass(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {
             Class<?> type = findLoadedClass(name);
             if (type == null) {
-                if (findResource(name.replace('.', '/') + ".class") == null) return super.loadClass(name, resolve);
+                if (findResource(name.replace('.', '/') + ".class") == null) {
+                    if (transferClass(name)) throw decaf.rt.Bridge.refuse(name + ": missing transfer implementation");
+                    return super.loadClass(name, resolve);
+                }
                 type = findClass(name);
             }
             if (resolve) resolveClass(type);

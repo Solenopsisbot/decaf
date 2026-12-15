@@ -1689,18 +1689,19 @@ impl StdHost {
                 _ => None,
             };
         }
-        // Styling a command's message with a style object (`withStyle(ChatFormatting)`/
-        // `withColor(int)` are `facade_text.rs`'s).
+        // Shared component style operations, including on server hosts.
+        // ChatFormatting and integer overloads run in facade_text.rs.
+        if let Some(result) = self.typed_component_style(r, receiver, args) {
+            return Some(result);
+        }
         if matches!(
             r.owner.as_str(),
             "net/minecraft/network/chat/MutableComponent" | "net/minecraft/network/chat/Component"
         ) && crate::runtime::host_component::is_component(receiver)
             && matches!(name, "withStyle" | "withColor" | "setStyle")
         {
-            // A `Style` or a `UnaryOperator<Style>` is not modelled on the
-            // command surface: answering the receiver unstyled would send
-            // the wrong text, so the call is counted (a running command
-            // refuses it).
+            // Keep unsupported styles and UnaryOperator<Style> counted.
+            // Returning the receiver unstyled would send the wrong text.
             return Some(self.unknown_host_call(r));
         }
         if let Value::Host(_) = receiver {

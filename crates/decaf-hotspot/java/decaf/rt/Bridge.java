@@ -226,6 +226,12 @@ public final class Bridge {
     /** Monotonic table epoch bumped by {@link #resetHandles} and {@link #shutdown}. */
     private static volatile long tableEpoch;
 
+    /** A class defined in a prior installation must never answer a new launch. */
+    public static long apiEpoch() { return tableEpoch; }
+
+    /** Only the loader's checked API method-entry guard uses this. */
+    public static native void checkApiOperand(Object operand);
+
     /**
      * Called by Rust on session open / register so the hot path avoids a JNI check, and
      * sets the dispatch thread's Java name to {@code "main"} (matching stock Fabric Loader 0.20.1

@@ -7758,6 +7758,142 @@ public class CountedLookup {{
     }
 }
 
+/// Pinned 26.3 shim bodies. A fresh record holds two interned keys. Its
+/// factories and accessors do not register anything on their own.
+#[test]
+fn pinned_block_item_id_holds_the_original_keys_and_registers_each_component() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "block-item-id";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |id, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            id,
+            &cp,
+            "fabric",
+            "probe/BlockItemKeys.java",
+            &format!(
+                r#"package probe;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.references.BlockItemId;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+public class BlockItemKeys {{
+    static Identifier id(String path) {{ return Identifier.fromNamespaceAndPath("fixture", path); }}
+    static void check(boolean ok, String name) {{ if (!ok) throw new AssertionError(name); }}
+    static WeakReference<Object> temporary() {{
+        return new WeakReference<>(BlockItemId.create(id("short"), id("short")));
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off -Xmx192m",
+            &jar,
+        )
+    };
+    let report = launch(
+        "block_item_keys",
+        r#"
+        var first = id("tile");
+        var earlier = ResourceKey.create(Registries.BLOCK, first);
+        var second = id("tile");
+        var location = id("tile_item");
+        var pair = BlockItemId.create(second, location);
+        var other = BlockItemId.create(id("tile"), id("tile_item"));
+        check(pair.getClass() == BlockItemId.class && pair.getClass().isRecord(), "record");
+        check(pair != other && pair.equals(other) && other.equals(pair), "fresh equal records");
+        check(!pair.equals(null) && !pair.equals(earlier), "foreign equals");
+        check(!pair.equals(BlockItemId.create(second, second)), "item matters");
+        check(!pair.equals(BlockItemId.create(location, location)), "block matters");
+        var records = new IdentityHashMap<BlockItemId, Boolean>();
+        records.put(pair, true);
+        records.put(other, true);
+        check(records.size() == 2, "factory interning");
+        check(pair.block() == earlier && earlier == other.block(), "block key");
+        check(pair.item() == other.item() && pair.item() == ResourceKey.create(Registries.ITEM, id("tile_item")), "item key");
+        check(first != second && pair.block().identifier() == first && pair.item().identifier() == location, "first locations");
+        check(pair.block().isFor(Registries.BLOCK) && pair.item().isFor(Registries.ITEM), "registries");
+        check(("BlockItemId[block=ResourceKey[minecraft:block / fixture:tile], "
+               + "item=ResourceKey[minecraft:item / fixture:tile_item]]").equals(pair.toString()), "text");
+        check(pair.hashCode() == other.hashCode()
+                && pair.hashCode() == 31 * System.identityHashCode(earlier) + System.identityHashCode(pair.item()), "hash");
+        check(BlockItemId.create("lamp").equals(BlockItemId.create("lamp", "lamp")), "string factories");
+        var retained = BlockItemId.create(id("kept"), id("kept"));
+        var key = new WeakReference<>(retained.item());
+        var shortLived = temporary();
+        var junk = new ArrayList<byte[]>();
+        for (int i = 0; i < 4 && shortLived.get() != null; ++i) {
+            junk.clear();
+            for (int j = 0; j < 192 && shortLived.get() != null; ++j) junk.add(new byte[256 * 1024]);
+        }
+        junk.clear();
+        check(shortLived.get() == null, "no permanent record root");
+        check(key.get() != null && retained.item() == key.get(), "live record keeps key");
+        var block = new Block(BlockBehaviour.Properties.of().setId(pair.block()));
+        var item = new Item(new Item.Properties().setId(pair.item()));
+        check(Registry.register(BuiltInRegistries.BLOCK, pair.block(), block) == block, "registered block");
+        check(Registry.register(BuiltInRegistries.ITEM, pair.item(), item) == item, "registered item");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        report["registrations"],
+        serde_json::json!([
+            {"registry":"minecraft:block","id":"fixture:tile","typed":true,"type":"block"},
+            {"registry":"minecraft:item","id":"fixture:tile_item","typed":true,"type":"item"}
+        ]),
+        "{report}"
+    );
+
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut bytes = fs::read(&facts).unwrap();
+    bytes.push(b'\n');
+    fs::write(&altered, bytes).unwrap();
+    let report = launch(
+        "block_item_unpinned",
+        r#"BlockItemId.create(id("tile"), id("tile_item")).item();"#,
+        &altered,
+    );
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["registrations"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 1, "{report}");
+    assert!(counts[0].0.contains("BlockItemId#create"), "{report}");
+    assert_eq!(counts[0].1, 1, "{report}");
+}
+
 /// Codecs R1: `RegistryCodecs.holderSet`, `HolderSetCodec.create`, `GenerationStep$Decoration.CODEC`,
 /// `MobSpawnSettings$SpawnerData.CODEC`, and `EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL`
 /// build exact DFU/shim codec objects with 0 counts for construction and combinators, and count+refuse
