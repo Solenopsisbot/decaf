@@ -344,6 +344,14 @@ impl Prepared {
 /// a thread HotSpot has not attached (detach after [`select_fabric`]): the bootstrap injectors
 /// and config plugins it runs are Decaf's interpreter.
 pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result<Prepared, String> {
+    prepare_fabric_with_config(launch, selection, &Default::default())
+}
+
+pub(crate) fn prepare_fabric_with_config(
+    launch: &FabricLaunch<'_>,
+    selection: Selection,
+    config: &crate::fabric_config::FabricConfig,
+) -> Result<Prepared, String> {
     let facts = facts::Facts::read(launch.facts)?;
     // A stale shim surface throws where it should count (r21 review F5): refused before any
     // of the pack is seeded, as `decaf-hotspot run` refuses it.
@@ -359,6 +367,7 @@ pub fn prepare_fabric(launch: &FabricLaunch<'_>, selection: Selection) -> Result
         &game_classes,
         loader_exact,
         selection.0,
+        config,
     )?;
     horizon_native_java::release_unused_pool_text();
     crate::scale::trim_malloc();

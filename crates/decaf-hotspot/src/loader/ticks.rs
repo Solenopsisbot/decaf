@@ -139,7 +139,7 @@ pub(crate) fn run<'vm>(
     // The mod's order: the real selection attached, the preparation detached, the start
     // attached again (`engine_hotspot::owner_main`).
     let selection = crate::attached(vm, |env| embed::select_fabric(env, &launch))?;
-    let prepared = embed::prepare_fabric(&launch, selection)?;
+    let prepared = embed::prepare_fabric_with_config(&launch, selection, &args.fabric_config)?;
     // As for run, publish the result before a potentially blocked JNI detach.
     let attachment = command_attachment.insert(vm.attach().map_err(|e| e.to_string())?);
     {

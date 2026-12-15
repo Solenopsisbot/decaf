@@ -60,6 +60,13 @@ public final class Entrypoints {
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, "");
+    }
+
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey) throws Exception {
         declarations = new Declaration[rows.length / 6];
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
@@ -79,7 +86,7 @@ public final class Entrypoints {
         decaf.rt.sandbox.SystemProperties.useLaunchModel(
                 "SERVER".equals(side) ? "fabric-server" : "fabric-client");
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
-                pluginCounted, side, mixinRows);
+                pluginCounted, side, mixinRows, configKey);
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);

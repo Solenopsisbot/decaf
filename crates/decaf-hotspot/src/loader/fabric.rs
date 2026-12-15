@@ -96,6 +96,7 @@ pub struct Plan {
     plugin_counted: Vec<String>,
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).
     mixin_rows: Vec<String>,
+    config_key: Option<String>,
     side: &'static str,
     query_entries: Vec<String>,
     pub slots: Vec<i32>,
@@ -133,6 +134,7 @@ impl Plan {
             weave_counted: self.weave_counted.to_vec(),
             plugin_counted: self.plugin_counted.to_vec(),
             mixin_rows: self.mixin_rows.to_vec(),
+            config_key: self.config_key.clone(),
             side: self.side,
             query_entries: self.query_entries.to_vec(),
             slots: self.slots.clone(),
@@ -214,19 +216,32 @@ impl Plan {
         let side = env.new_string(self.side).map_err(|e| e.to_string())?;
         let mixin_rows = crate::jstrings(env, &self.mixin_rows)?;
         let declared = crate::jstrings(env, &self.query_entries)?;
+        // Keep the original JNI entry for unconfigured embeds and runtimes.
+        let mut args = vec![
+            JValue::Object(&jars),
+            JValue::Object(facts),
+            JValue::Object(&refused),
+            JValue::Object(&counted),
+            JValue::Object(&weave_refused),
+            JValue::Object(&weave_counted),
+            JValue::Object(&plugin_counted),
+            JValue::Object(&side),
+            JValue::Object(&mixin_rows),
+            JValue::Object(&declared),
+        ];
+        let digest;
+        let suffix = if let Some(key) = &self.config_key {
+            digest = env.new_string(key).map_err(|e| e.to_string())?;
+            args.push(JValue::Object(&digest));
+            "Ljava/lang/String;"
+        } else {
+            ""
+        };
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
-            "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V",
-            &[
-                JValue::Object(&jars),
-                JValue::Object(facts),
-                JValue::Object(&refused), JValue::Object(&counted),
-                JValue::Object(&weave_refused), JValue::Object(&weave_counted),
-                JValue::Object(&plugin_counted),
-                JValue::Object(&side), JValue::Object(&mixin_rows),
-                JValue::Object(&declared),
-            ],
+            format!("([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;{suffix})V"),
+            &args,
         )
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
@@ -577,8 +592,9 @@ pub fn prepare(
     game_classes: &[&str],
     loader_exact: bool,
     selection: super::real::Selection,
+    config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), String> {
-    prepare_staged(paths, kind, game_classes, loader_exact, selection).map_err(String::from)
+    prepare_staged(paths, kind, game_classes, loader_exact, selection, config).map_err(String::from)
 }
 
 /// The side `kind` launches, as the real resolver takes it (`loader::real`).
@@ -598,6 +614,7 @@ pub fn prepare_staged(
     game_classes: &[&str],
     loader_exact: bool,
     selection: super::real::Selection,
+    config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     // Allocate the archive guard on the caller thread so nothing owned by `Plan`
     // pins pages in the ephemeral resolve thread's glibc arena, while deferring
@@ -616,6 +633,7 @@ pub fn prepare_staged(
                         loader_exact,
                         archives.clone(),
                         selection,
+                        config,
                     )
                 })?;
                 // Sweep global interners and trim freed parse/resolve arenas before the
@@ -921,6 +939,7 @@ fn resolve(
     loader_exact: bool,
     archives: std::sync::Arc<Archives>,
     selection: super::real::Selection,
+    config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
     let mut steps = crate::scale::Steps::default();
     let (client, stages) = stages(kind);
@@ -1128,6 +1147,7 @@ fn resolve(
     let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
+    config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -1333,6 +1353,7 @@ fn resolve(
             weave_counted: weave_counted.into_iter().collect(),
             plugin_counted: plugin_counted.into_iter().collect(),
             mixin_rows,
+            config_key: config.cache_key(),
             side: if client { "CLIENT" } else { "SERVER" },
             query_entries,
             slots,
@@ -1512,7 +1533,14 @@ mod tests {
         game_classes: &[&str],
     ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
         let selection = crate::loader::real::tests::select(paths, side(kind))?;
-        super::prepare_staged(paths, kind, game_classes, false, selection)
+        super::prepare_staged(
+            paths,
+            kind,
+            game_classes,
+            false,
+            selection,
+            &Default::default(),
+        )
     }
 
     /// [`prepare_staged`] with the stage dropped.

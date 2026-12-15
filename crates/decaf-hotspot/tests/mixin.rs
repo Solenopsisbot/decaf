@@ -256,7 +256,7 @@ impl Runtime {
     }
 
     fn run(&self, cwd: &Path, jars: &[&Path], stage: &str, parent: &[&Path], opts: &str) -> Value {
-        self.run_output(cwd, jars, stage, parent, opts).0
+        self.run_output(cwd, jars, stage, parent, opts, &[]).0
     }
 
     /// [`Runtime::launch_with`], with the process's stdout and stderr as well as its report.
@@ -270,7 +270,7 @@ impl Runtime {
         let mut parent = vec![self.classes.as_path()];
         parent.extend(self.libs.iter().map(PathBuf::as_path));
         parent.extend(extra.iter().map(PathBuf::as_path));
-        self.run_output(cwd, jars, stage, &parent, "")
+        self.run_output(cwd, jars, stage, &parent, "", &[])
     }
 
     fn run_output(
@@ -280,6 +280,7 @@ impl Runtime {
         stage: &str,
         parent: &[&Path],
         opts: &str,
+        config: &[&str],
     ) -> (Value, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
             .current_dir(cwd)
@@ -290,6 +291,7 @@ impl Runtime {
             .arg("--facts")
             .arg(&self.facts)
             .env("DECAF_SPIKE_FACTS", "1")
+            .args(config.iter().flat_map(|file| ["--fabric-config", *file]))
             .args(jars)
             .output()
             .unwrap();
@@ -783,6 +785,72 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
         "java/io/File#createNewFile",
     ] {
         assert!(!calls.contains(call), "{call}: {report}");
+    }
+}
+
+/// The launch takes UTF-8 content, never a host path. Both passes must see
+/// the initial bytes even though the plugin overwrites the virtual file.
+#[test]
+fn fabric_config_reaches_the_jvm_before_plugin_selection() {
+    let work = work("plugin-seed");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let on_load = r#"try {
+        java.nio.file.Path p = java.nio.file.Path.of("config", "options.properties");
+        Main.CONFIG = java.nio.file.Files.readString(p);
+        java.nio.file.Files.writeString(p, "modified");
+    } catch (java.io.IOException e) { throw new AssertionError(e); }"#;
+    rt.compile(&[
+        ("demo/Main.java", r#"package demo;
+public class Main {
+    public static String CONFIG;
+    public static void run() throws Exception {
+        String current = java.nio.file.Files.readString(java.nio.file.Path.of("config/options.properties"));
+        throw new AssertionError("OBSERVED " + CONFIG + "/" + current);
+    }
+}"#),
+        ("demo/Plug.java", &plugin(on_load, "return true;")),
+        ("demo/Worker.java", "package demo; public class Worker { public static int value() { return 1; } }"),
+        ("demo/mixin/KeepMixin.java", r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+@Mixin(demo.Worker.class)
+public class KeepMixin { /** @author d @reason t */ @Overwrite public static int value() { return 2; } }"#),
+    ]);
+    let jar = rt.jar(
+        "seed.jar",
+        json!({"schemaVersion":1,"id":"seed","version":"1","mixins":["files.mixins.json"],
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Worker", "demo/Plug", "demo/mixin/KeepMixin"],
+        vec![("files.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["KeepMixin"]}"#.to_vec())],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(cwd.join("config")).unwrap();
+    let real_file = cwd.join("config/options.properties");
+    fs::write(&real_file, "host").unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cached = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for (setting, opts) in [
+        ("feature=false", cached.as_str()),
+        ("feature=true", cached.as_str()),
+        ("feature=true", "-Ddecaf.rewrite.cache=off"),
+        ("feature=false", cached.as_str()),
+    ] {
+        let (report, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &[&format!("options.properties={setting}")],
+        );
+        assert_eq!(observed(&report), format!("{setting}/modified"), "{report}");
+        assert_eq!(report["fabric_config"][0]["name"], "options.properties");
+        assert_eq!(report["fabric_config"][0]["bytes"], setting.len());
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), "host");
     }
 }
 

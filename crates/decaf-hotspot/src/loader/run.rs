@@ -102,6 +102,7 @@ pub(crate) fn run<'vm>(
                     &game_classes,
                     loader_exact,
                     selection,
+                    &args.fabric_config,
                 )
             })
             .and_then(|(jar, host, plan)| {
@@ -154,7 +155,7 @@ pub(crate) fn run<'vm>(
             read.verify_integrity()?;
         }
         let plan = fabric.as_ref().expect("fabric plan");
-        let report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
+        let mut report = json!({"status": "resolved", "entrypoints": entrypoints.len(),
             "entry_failures": plan.entry_failures.len(), "seed_ms": seed_ms, "real_select_ms": select_ms,
             "resolve_steps": plan.steps.json(), "rss_kib": rss().0, "hwm_kib": rss().1,
             "dormant": plan.dormant, "revived": horizon_native_java::linked_class_revivals(),
@@ -163,6 +164,7 @@ pub(crate) fn run<'vm>(
             "jar_source_refusals": horizon_native_java::jar_source_refusals() - jar_refusals_start,
             "malloc_bytes": crate::scale::malloc_in_use(),
             "memory": std::env::var_os("DECAF_RESOLVE_SMAPS").map(|_| crate::scale::memory_breakdown())});
+        args.fabric_config.annotate(&mut report);
         // realpack-r6: the report goes where every other report goes. `driver` has already
         // created `--report-file` (empty), and this path exits without returning to it.
         match &args.report_file {
@@ -173,6 +175,7 @@ pub(crate) fn run<'vm>(
         if let Some(path) = std::env::var_os("DECAF_RESOLVE_DECISIONS") {
             // The host's own counts so far (bootstrap, checks) and the plan, for diffing.
             let mut decisions = plan.decisions_json();
+            args.fabric_config.annotate(&mut decisions);
             decisions["host_counted"] = json!(host.unknown_host_call_count());
             decisions["host_calls"] = json!(format!("{:?}", host.unknown_host_calls()));
             decisions["registrations"] =
@@ -575,6 +578,8 @@ mod stale_surface_tests {
             n: 1,
             jars: vec![dir.join("absent-mod.jar").display().to_string()],
             links: Vec::new(),
+            fabric_config: Default::default(),
+            config_error: None,
         }
     }
 

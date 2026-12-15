@@ -658,6 +658,8 @@ mod stale_surface_tests {
             n: 1,
             jars: vec![dir.join("absent-mod.jar").display().to_string()],
             links: Vec::new(),
+            fabric_config: Default::default(),
+            config_error: None,
         }
     }
 

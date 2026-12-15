@@ -169,17 +169,18 @@ final class FabricClassLoader extends ModClassLoader {
      *     weaveCounted, pluginCounted.
      */
     FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
-            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows) throws IOException {
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                Tweaks.read(jars));
+                configKey, Tweaks.read(jars));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side,
-            String[] mixinRows, Tweaks.Table table) throws IOException {
+            String[] mixinRows, String configKey, Tweaks.Table table) throws IOException {
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
         super(jars, facts, FabricClassLoader.class.getClassLoader(),
-                tweakContext(Weaving.context(side, mixinRows), table.digest()), table);
+                tweakContext(Weaving.context(side, mixinRows), table.digest())
+                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
         int total = 0;
         for (String[] list : lists) total += list.length;

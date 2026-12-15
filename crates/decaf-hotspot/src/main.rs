@@ -20,6 +20,7 @@
 extern crate self as decaf_hotspot;
 mod archive;
 pub mod embed;
+mod fabric_config;
 mod file_digest;
 pub mod native;
 #[doc(hidden)]
@@ -90,6 +91,8 @@ struct Args {
     jars: Vec<String>,
     /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
     links: Vec<String>,
+    fabric_config: fabric_config::FabricConfig,
+    config_error: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -110,10 +113,17 @@ fn parse_args() -> Args {
         use_block: false,
         jars: Vec::new(),
         links: Vec::new(),
+        fabric_config: Default::default(),
+        config_error: None,
     };
     while let Some(x) = it.next() {
         match x.as_str() {
             "--report-file" => a.report_file = Some(it.next().unwrap_or_default().into()),
+            "--fabric-config" => {
+                if let Err(error) = a.fabric_config.add(&it.next().unwrap_or_default()) {
+                    a.config_error = Some(error);
+                }
+            }
             "--facts-json" => a.facts_json = true,
             "--link" => a.links.push(it.next().unwrap_or_default()),
             "--facts" => a.facts = it.next().unwrap_or_default(),
@@ -132,6 +142,14 @@ fn parse_args() -> Args {
             "--use-block" => a.use_block = true,
             _ => a.jars.push(x),
         }
+    }
+    if !a.fabric_config.is_empty()
+        && (!matches!(a.cmd.as_str(), "run" | "ticks")
+            || a.kind.starts_with("neoforge")
+            || a.facts_json)
+    {
+        a.config_error =
+            Some("--fabric-config requires Fabric run or ticks without --facts-json".into());
     }
     a
 }
@@ -288,21 +306,28 @@ fn driver(
 ) -> u8 {
     let mut owner = None;
     let mut attachment = None;
-    let result = match args.cmd.as_str() {
-        "bare" => bare(&args, &mut owner),
-        "bridge-bench" => create_vm(&mut owner, &args.cp)
-            .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
-        "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
-        "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
-        "run" => loader::run(&args, &mut owner, &mut attachment),
-        "ticks" => loader::ticks(&args, &mut owner, &mut attachment),
-        "copies" => copies(&args, &mut owner),
-        other => Err(format!("unknown command {other:?}")),
+    let result = if let Some(error) = args.config_error.as_ref() {
+        Err(error.clone())
+    } else {
+        match args.cmd.as_str() {
+            "bare" => bare(&args, &mut owner),
+            "bridge-bench" => create_vm(&mut owner, &args.cp)
+                .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
+            "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
+            "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
+            "run" => loader::run(&args, &mut owner, &mut attachment),
+            "ticks" => loader::ticks(&args, &mut owner, &mut attachment),
+            "copies" => copies(&args, &mut owner),
+            other => Err(format!("unknown command {other:?}")),
+        }
     };
-    let (report, status) = match result {
+    let (mut report, status) = match result {
         Ok(report) => (report, 0),
         Err(e) => (json!({"status": "error", "error": e}), 1),
     };
+    if args.config_error.is_none() {
+        args.fabric_config.annotate(&mut report);
+    }
     publish.send(report).expect("CLI report receiver");
     if let Err(e) = attachment.map(vm::ThreadAttachment::detach).transpose() {
         eprintln!("Decaf: {e}");

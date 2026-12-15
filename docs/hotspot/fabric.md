@@ -2,6 +2,40 @@
 
 Ordered registrations match the interpreter for 40/40 corpus jars on `aca4eb799`, which merges H1, H3, H4, H6 and H8. Runes contributes 17 registrations, Architectury contributes one and the other 38 jars register nothing on either runtime. Verdicts agree for 22/40 jars, and verdict and counted-call histogram together for 16/40. All three measures agree for 16/40.
 
+## Supplying a virtual config file
+
+On the Fabric CLI, repeat `--fabric-config NAME=TEXT` to seed files in
+`/horizon/game/config` before plugin selection. Both `run` and `ticks` accept the
+option. The shell example uses Bash quoting for the final newline.
+
+```bash
+unshare -rn "$BIN" run --kind fabric --facts "$FACTS" --cp "$CP" \
+  --fabric-config $'vmp.properties=use_async_logging=false\n' \
+  --report-file configured.json "${JARS[@]}"
+```
+
+The first equals sign separates a single filename from its UTF-8 content. Use
+1–255 ASCII letters, digits, dots, underscores or dashes. The names `.` and `..`,
+duplicate names and path separators are invalid. No host config file is read or
+written. Shell arguments can be visible to other processes, so keep secrets out
+of this option. NeoForge, `--facts-json` and commands other than `run` and
+`ticks` reject it. Embedded game launches keep their existing inputs.
+
+The interpreter and the JVM each see the original bytes at the start of their
+plugin pass. Changes during JVM execution follow the usual virtual filesystem
+rules, including the unknown-file checks. A configured launch reports the
+sorted names, byte lengths and SHA-256 digests in `fabric_config`. The rewrite
+cache includes a digest of that manifest because plugins can change a target
+without changing the names of the selected mixins. Omitting the option leaves
+the previous cache context and report shape intact.
+
+For the pinned 26.3 pack, the example turns off VMP's asynchronous logging
+through VMP's own setting. In the settled order with C2ME and Distant Horizons
+removed, this lets 196 inputs reach entrypoints. The same inputs with the
+default setting or explicit `true` stop at `LogManager.getContext(false)`.
+The full 198 hit Kiwi's filtered listing earlier in selection. Keep configured
+measurements separate from default results.
+
 ## Loader contract
 
 The real Fabric Loader 0.20.1 selects every Fabric launch's mods ("The real resolver", below). Decaf does not choose among candidates, versions or aliases itself: it reads the jars Fabric selected, roots and nested, and refuses when its own reading of one differs from Fabric's (another id or version). The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader. That loader finds a class or resource through a package index (`decaf.rt.JarIndex`) that returns `URLClassLoader`'s own answer in `URLClassPath`'s order, and after resolve the host keeps the linked classes' bytes rather than their parsed form ([scale.md](scale.md), scale-2).
