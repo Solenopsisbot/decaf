@@ -294,6 +294,26 @@ CreativeCore registered `creativecore:container` and then failed to load
 of registries. These advances added one menu, bringing the total to 280 registrations.
 Both entrypoints still failed, leaving 115 failures.
 
+### Fabric registration and callbacks
+
+The built-in root `BuiltInRegistries.REGISTRY` has a separate, session-pinned
+identity. A positive lookup by identifier or matching root key can return a
+captured built-in registry. The capture cannot prove missing entries, ordering
+or the identity of the root's own key. These operations and root writes stay
+counted. A jar-created registry with the same name has its own entries and
+its own Fabric registry event.
+
+For `Registry.register` with an identifier or resource key, the JVM can return
+the original object if the host confirms the same origin and the argument kind
+matches the overload. This preserves identity even when the host had to count
+a gap in the object's settings. Such a registration can remain untyped.
+
+The boxed `Optionull.mapOrDefault` route retains the original Java references.
+It checks all three operands, releases the host borrow, and calls the mapper
+once for a present input. It checks the result in the same session. The null
+case returns the fallback without invoking the mapper. Closed levels and
+unknown placeholders remain subject to the bridge's checks.
+
 ### Static block properties on Fabric
 
 The pinned 26.3 bridge returns typed handles for the 51 boolean and 41 enum

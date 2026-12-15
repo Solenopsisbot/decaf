@@ -90,18 +90,31 @@ existing inputs.
 
 Check `booted`, `verdict` and `failed` together. In the tested launch,
 `booted: true` means the loader reached the main and server stages. Of 229
-entrypoint declarations, 113 succeeded and 116 failed. A separate
-`--kind preLaunch,main,server` probe recorded eight additional failures.
+entrypoint declarations, 119 succeeded and 110 failed on the configured
+ARM64 run at `9239cf9eb`. The same slots succeeded in the fresh-cache
+launch and warm replay. Three error strings differed only in loader identity.
+All 113 previous successes held. The six additional successes were
+`explorerscompass`, `modernfix`, `naturescompass`, `structure_layout_optimizer`,
+`tslatentitystatus` and `wover-tag`. All six are main entrypoints. The server
+stage still has nine failures out of 20.
+
+The launch recorded 597 registrations, including 36 typed registrations.
+A failed entrypoint can leave registrations behind. For example, Naturalist
+recorded 295 untyped registrations before its food builder failed. File reads
+remain uncertain after Netty platform detection during JVM setup.
+
+An earlier separate `--kind preLaunch,main,server` probe recorded eight additional failures.
 Seven class declarations lack an invocation mapping, and the loader supplies
 MixinExtras outside the selected mod set. The client probe still refused
 during Mixin selection.
 
-The synthetic `ticks` harness recorded 114 successful entrypoints and 115
-failures. The extra success was ModernFix. In three runs of 200 ticks each,
-3,799 of 3,800 callbacks succeeded each time. The first server tick had one
-failed callback and five counted calls. Later ticks had none. These timings
-cover synthetic listener dispatch and collection only. They cannot establish
-live game MSPT.
+The synthetic `ticks` harness also recorded 119 successful entrypoints and
+110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
+succeeded each time. The first server tick had one failed callback and five
+counted calls. Later ticks had none. Each run retained 6,515 host values
+after collection, up from 5,721. Tick medians ranged from 230 to 237 µs.
+These timings cover synthetic listener dispatch and collection only. They
+cannot establish live game MSPT.
 
 ## Loader contract
 
@@ -128,7 +141,7 @@ Since realpack-r6 both queries are rewritten in both spellings a mod can compile
 
 **Adapters at setup (realpack-r6).** Fabric Loader 0.20.1's `setupMods` stores every entrypoint of every selected mod before Mixin starts, and `EntrypointStorage.add` throws `Could not find adapter '<name>' (mod <id>!)` for a name that is neither its own `default` nor a key of a selected mod's `languageAdapters`. A declaration without `adapter` is `default`; an explicit `"adapter": ""` is the name `""`, which no mod can declare usefully. `loader::fabric` makes the same check after resolution and refuses the launch at the `setup` stage with that message. Decaf still never instantiates the adapter classes themselves (`setupLanguageAdapters`), so a declared adapter whose class would fail to load is not caught here. MixinSquared's adjuster and canceller loop (Do a Barrel Roll) is the use this was built for.
 
-**The legacy `FabricLoader.INSTANCE` (realpack-r5).** `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `FabricLoader.getInstance()` returns: on 0.20.1 its static initializer stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does, and `getInstance()` reads `FabricLoaderImpl.INSTANCE`. The host answers the legacy field with the one loader handle, so a call through it (SuperMartijn642's Core Lib config plugin calls `isDevelopmentEnvironment()` on it) gets the API's answer. The loader carrier subclasses the abstract legacy class and cannot inhabit the final `FabricLoaderImpl` class. When `GETSTATIC FabricLoaderImpl.INSTANCE` immediately feeds `INVOKEVIRTUAL isDevelopmentEnvironment()` or `getEnvironmentType()` on that class, the rewriter emits the same query through `FabricLoader.getInstance()`. A label, store or any other intervening element leaves the implementation field read counted.
+**The legacy `FabricLoader.INSTANCE` (realpack-r5).** `net.fabricmc.loader.FabricLoader.INSTANCE` is the loader `FabricLoader.getInstance()` returns: on 0.20.1 its static initializer stores `FabricLoaderImpl.InitHelper.get()`, as `FabricLoaderImpl`'s does, and `getInstance()` reads `FabricLoaderImpl.INSTANCE`. The host answers the legacy field with the one loader handle, so a call through it (SuperMartijn642's Core Lib config plugin calls `isDevelopmentEnvironment()` on it) gets the API's answer. The loader carrier subclasses the abstract legacy class and cannot inhabit the final `FabricLoaderImpl` class. In Fabric classes with class file version 52 or newer, when `GETSTATIC FabricLoaderImpl.INSTANCE` immediately feeds `INVOKEVIRTUAL isDevelopmentEnvironment()` or `getEnvironmentType()` on that class, the rewriter emits the same query through `FabricLoader.getInstance()`. A label, store or any other intervening element leaves the implementation field read counted.
 
 ### Why a launch refuses, and in which stage
 
