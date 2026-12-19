@@ -15810,6 +15810,11 @@ public class CodecFields {{
             .dispatch("id", x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); }).stable();
         Codec<?> blockReference = Codec.either(net.minecraft.core.registries.BuiltInRegistries.BLOCK.byNameCodec(), full)
             .xmap(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        String direct = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString();
+        String holder = net.minecraft.sounds.SoundEvent.CODEC.fieldOf("event").toString();
+        String expectedSound = "Field[event: RegistryFileCodec[" + net.minecraft.core.registries.Registries.SOUND_EVENT
+                + " " + direct.substring("Field[event: ".length(), direct.length() - 1) + "]]";
+        if (!holder.equals(expectedSound)) throw new AssertionError(holder + " != " + expectedSound);
         String template = net.minecraft.world.item.ItemStackTemplate.CODEC.toString();
         String components = net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").toString();
         if (!template.contains(item.fieldOf("id").toString())
@@ -15836,7 +15841,13 @@ public class CodecFields {{
     );
     assert_eq!(names["failed"], serde_json::json!([]), "{names}");
     let counts = hotspot_counts(&names);
-    assert_eq!(counts.len(), 7, "{names}");
+    assert_eq!(counts.len(), 8, "{names}");
+    assert!(
+        counts
+            .iter()
+            .any(|(k, n)| k.contains("SoundEvent#CODEC") && *n == 2),
+        "{names}"
+    );
     for key in [
         "DataComponentPatch#CODEC",
         "Item#CODEC",
@@ -15844,7 +15855,7 @@ public class CodecFields {{
         "BlockState#CODEC",
         "MaterialRule#CODEC",
         "MaterialCondition#CODEC",
-        "SoundEvent#CODEC",
+        "SoundEvent#DIRECT_CODEC",
     ] {
         assert!(
             counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
