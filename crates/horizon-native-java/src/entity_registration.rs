@@ -819,7 +819,7 @@ mod tests {
             &mut host,
             &builder_method("ridingOffset", "D"),
             &other,
-            &[Value::Double(0.25)],
+            &[Value::Float(0.25)],
         );
         counted(
             &mut host,

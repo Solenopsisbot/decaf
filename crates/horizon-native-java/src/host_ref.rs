@@ -3377,17 +3377,17 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::UNKNOWN_VALUE_METHODS,
     },
     KindInfo {
-        kind: HostKind::SoundType,
-        tag: "soundtype",
-        class: ClassRule::Fixed(crate::bootstrap_constants::SOUND_TYPE),
-        canonical: crate::bootstrap_constants::captured_sound,
-        methods: &crate::game_object::IDENTITY_METHODS,
-    },
-    KindInfo {
         kind: HostKind::MapColor,
         tag: "mapcolor",
         class: ClassRule::Fixed(crate::bootstrap_constants::MAP_COLOR),
         canonical: |key| crate::bootstrap_constants::map_color(key).is_some(),
+        methods: &crate::game_object::IDENTITY_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::SoundType,
+        tag: "soundtype",
+        class: ClassRule::Fixed(crate::bootstrap_constants::SOUND_TYPE),
+        canonical: crate::bootstrap_constants::captured_sound,
         methods: &crate::game_object::IDENTITY_METHODS,
     },
     KindInfo {
