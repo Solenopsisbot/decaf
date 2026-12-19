@@ -1372,7 +1372,10 @@ public final class Boundary {
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
                     yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
-                case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
+                case REFUSE -> {
+                    if (owner.equals("java/lang/invoke/MethodHandleProxies")) GameMixins.combinator(name, args);
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
                 // the same call on a mod's own dispatcher or node runs as written.
                 case MODEL -> GameCommands.member(owner, name)
@@ -1665,10 +1668,11 @@ public final class Boundary {
                     }
                     return handler;
                 }
-            } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
+            } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles") && name.equals("privateLookupIn")) {
                 Class<?> target = (Class<?>) args[0];
-                if (name.equals("arrayConstructor")) GameMixins.requireWoven(target, name);
-                else if (!isRealMixinLookupTarget(target)) requireLocal(target);
+                if (!isRealMixinLookupTarget(target)) requireLocal(target);
+            } else if (owner.equals("java/lang/invoke/MethodHandles") || owner.equals("java/lang/invoke/MethodHandle")) {
+                GameMixins.combinator(name, args);
             } else if (receiver instanceof Module module && name.equals("addReads")) {
                 // docs/hotspot/sandbox.md ("Reflection and module reads"): only the caller's own
                 // mod-loader unnamed module (matches Fabric Knot's single unnamed module, where

@@ -514,8 +514,14 @@ final class Policy {
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;
-            case "java/lang/invoke/MethodHandles" -> name.equals("privateLookupIn") || name.equals("arrayConstructor")
-                    ? Action.GUARD : Action.PASS;
+            case "java/lang/invoke/MethodHandles" -> switch (name) {
+                case "privateLookupIn", "arrayConstructor", "explicitCastArguments", "spreadInvoker" -> Action.GUARD;
+                default -> Action.PASS;
+            };
+            case "java/lang/invoke/MethodHandle" -> switch (name) {
+                case "asSpreader", "asCollector", "asVarargsCollector", "withVarargs" -> Action.GUARD;
+                default -> other(owner, name, type);
+            };
             case "java/lang/invoke/MethodHandles$Lookup" -> {
                 if (name.startsWith("define")) yield Action.COUNT;
                 if (name.equals("lookupClass")) yield Action.COUNT;

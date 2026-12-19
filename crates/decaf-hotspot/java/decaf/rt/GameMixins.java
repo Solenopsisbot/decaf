@@ -91,6 +91,21 @@ public final class GameMixins {
         }
     }
 
+    // Combinators can hide the original signature behind an erased handle.
+    public static void combinator(String name, Object[] arguments) {
+        if (index.direct.isEmpty()) return;
+        for (Object argument : arguments) {
+            if (argument instanceof Class<?> type) requireWoven(type, name);
+            if (argument instanceof MethodHandle handle) signature(handle.type(), name);
+            if (argument instanceof MethodType type) signature(type, name);
+        }
+    }
+
+    private static void signature(MethodType type, String name) {
+        requireWoven(type.returnType(), name);
+        for (Class<?> parameter : type.parameterList()) requireWoven(parameter, name);
+    }
+
     public static void receiver(Object value, String iface) {
         if (value != null) checkName(value.getClass(), iface);
     }
@@ -163,6 +178,10 @@ public final class GameMixins {
     public static MethodHandle adapt(MethodHandle handle, MethodType requested) {
         if (handle == null || requested == null || index.direct.isEmpty()) return handle;
         MethodType actual = handle.type();
+        if (handle.isVarargsCollector()) {
+            signature(actual, "varargs");
+            signature(requested, "varargs");
+        }
         if (actual.equals(requested) || actual.parameterCount() != requested.parameterCount()) return handle;
         MethodHandle result = handle;
         if (narrows(actual.returnType(), requested.returnType())) {
@@ -178,7 +197,11 @@ public final class GameMixins {
     }
 
     public static MethodHandle generic(MethodHandle handle) {
-        if (handle == null || index.direct.isEmpty() || handle.isVarargsCollector()) return handle;
+        if (handle == null || index.direct.isEmpty()) return handle;
+        if (handle.isVarargsCollector()) {
+            signature(handle.type(), "varargs");
+            return handle;
+        }
         return adapt(handle, MethodType.genericMethodType(handle.type().parameterCount()));
     }
 

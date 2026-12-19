@@ -9604,6 +9604,26 @@ public class Check {
         java.util.function.Function<MinecraftServerExt, Integer> ref = x -> x.bar();
         ((java.util.function.Function)ref).apply(server);
     }
+    public static void explicit() throws Throwable {
+        MethodHandles.explicitCastArguments(MethodHandles.identity(ext), MethodType.genericMethodType(1)).invoke(server);
+    }
+    public static void spread() throws Throwable {
+        MethodHandles.identity(ext).asSpreader(Object[].class, 1).invoke(new Object[]{server});
+    }
+    public static void collect() {
+        MethodHandles.identity(Object[].class).asCollector(ext.arrayType(), 1);
+    }
+    public static void varargs() throws Throwable {
+        MethodHandles.identity(ext.arrayType()).asVarargsCollector(ext.arrayType()).invokeWithArguments(server);
+    }
+    public static void acceptMany(MinecraftServerExt... values) {}
+    public static void implicitVarargs() throws Throwable {
+        MethodHandles.lookup().findStatic(Check.class, "acceptMany",
+            MethodType.methodType(void.class, ext.arrayType())).invokeWithArguments(server);
+    }
+    public static void proxy() {
+        MethodHandleProxies.asInterfaceInstance(ext, MethodHandles.identity(Object.class));
+    }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
         if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
@@ -9653,6 +9673,12 @@ public class Check {
         "dynamicCopy",
         "erasedReference",
         "erasedLambda",
+        "explicit",
+        "spread",
+        "collect",
+        "varargs",
+        "implicitVarargs",
+        "proxy",
         "caught",
     ];
     let entries: Vec<_> = checks
