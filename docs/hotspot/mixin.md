@@ -770,6 +770,51 @@ a server subclass and a level carrier. It exercises bytecode casts, tests, patte
 queries, method references, reflection, handle conversions and typed array stores. The interpreter's
 model of a game interface does not establish JVM interface identity on a parent shim.
 
+### Same-loader experiment on tag serialization
+
+**Stopped before class definition.** The 198-root server inventory at `e8172e2ab` had 18 providers
+whose entire game mixin set used only accessors, invokers or structural changes. For each provider,
+take all its targets and check every other declaration on those targets. Six providers survive that
+check. Only `cardinal-components-base` and `fabric-serialization-api-v1` share a target among those
+six. This gives two complete candidates and zero proven implementations.
+
+* On `TagValueInput`, Cardinal's `getInput` and Naturalist's `naturalist$getInput` both expose the
+  same private final `input`. Naturalist also has out-of-scope targets. The Fabric mixin reads
+  `input` for `keySet`, `contains`, `getOptionalByteArray` and `getOptionalLongArray`.
+* On `TagValueOutput`, Fabric writes through `output` in `putByteArray` and `putLongArray`.
+  The other two mixins extend `ValueInput` and `ValueOutput` with Fabric's value interfaces.
+  The pinned Fabric shim facts already include those superinterfaces. Their codec-based defaults
+  cannot replace the six concrete overrides. There are no invokers or cancellable injectors here.
+
+Local 26.3 `javap` inspection shows the input factory passes the caller's compound through to
+the constructor. Both output factories allocate a compound. `buildResult` returns that same
+object. A saved key set is a live map view. The array tags store and return the caller's arrays
+by reference. Later mutations through any of these aliases matter.
+
+The generated constructors delegate through `Bridge.call` without storing either tag field.
+There is no verified host route for these factories and fields. The existing
+[attachment NBT model](../../crates/horizon-native-java/src/java_nbt.rs) handles `contains`
+on its own compounds but lacks the key view and four array methods. This alone stops the
+experiment, independently of plugin choices.
+
+There is a second constraint on the output allocation. C2ME's allocation plugin vetoes its NBT
+mixins when Lithium is present. Lithium ships `mixin.alloc.nbt=true`. Its `CompoundTagMixin`
+redirects the `HashMap` allocation, changes the map argument to the delegating constructor and
+overwrites `copy`. Neither constructor site exists in the shim. A default setting is insufficient
+to prove final selection. Applying those changes would also exceed the approved tier.
+
+Defining four child copies would split identity. In the pinned Fabric facts, 450 member descriptors
+on 194 other game classes mention these types directly, including `Entity.load` and `Entity.save`.
+`ValueInputContextHelper$3` also implements `ValueInput`. A future loader would have to settle
+selection and conflicts before defining targets or descendants and route descriptor resolution, host
+allocation, reflection and array components to one definition. These counts measure references,
+not how many classes a launch loads.
+
+Sunrise `814d486` exposes no verified path for these shared objects and calls. The existing
+[attachment bridge](../../mod/src/attachments.rs) converts saved data and clones arrays.
+The CLI prerequisite failed, so neither a Fabric parity run nor a live run was attempted.
+The observation refusal remains in force.
+
 ### Game target categories
 
 Game classes are never woven in phase 1, because a game class's body is a native into Decaf's host. The game itself
