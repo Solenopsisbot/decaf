@@ -1521,34 +1521,58 @@ public final class ModList {
     );
 }
 
-/// Both 26.3 targets already contain built-in mappings before these TAILs.
-/// Count the complete unavailable operation. Never convert an actual throw
-/// in another handler on the same target to a successful bootstrap.
+/// Both vanilla mappers are unavailable. Run the handler through argument
+/// evaluation, and count only a rejected terminal put with discarded result.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn client_mapper_bootstrap_counts_only_unsupported_registrations() {
-    let i = inputs();
-    for (target, throws) in [
-        (
-            "net.minecraft.client.renderer.special.SpecialModelRenderers",
-            false,
-        ),
-        (
-            "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
-            false,
-        ),
-        (
-            "net.minecraft.client.renderer.special.SpecialModelRenderers",
-            true,
-        ),
+    for target in [
+        "net.minecraft.client.renderer.special.SpecialModelRenderers",
+        "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
     ] {
-        let w = tempfile::tempdir().unwrap();
-        let body = if throws {
-            "throw new IllegalStateException(\"real failure\");"
-        } else {
-            "ID_MAPPER.put(Identifier.withDefaultNamespace(\"test\"), Fixture.VALUE);"
-        };
-        let probe = r#"package fx.mixin;
+        mapper_probe(
+            target,
+            r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"), fx.Fixture.VALUE);"#,
+            false,
+            false,
+        );
+    }
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"throw new IllegalStateException("real failure");"#,
+        false,
+        true,
+    );
+}
+
+const SPECIAL_RENDERERS: &str = "net.minecraft.client.renderer.special.SpecialModelRenderers";
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_mod_factory() {
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"ID_MAPPER.put(fx.Factory.factory("test"), Boolean.TRUE);"#,
+        false,
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_mod_initializer() {
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"), fx.Fixture.VALUE);"#,
+        true,
+        true,
+    );
+}
+
+fn mapper_probe(target: &str, body: &str, initializer: bool, throws: bool) {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx.mixin;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -1559,54 +1583,78 @@ public class Mapper {
     @Shadow @Final private static LateBoundIdMapper ID_MAPPER;
     @Inject(method="bootstrap", at=@At("TAIL"))
     private static void tail(CallbackInfo info) { BODY }
-}
-class Fixture { static Object VALUE = new Object(); }"#
-            .replace("TARGET", target)
-            .replace("BODY", body);
-        let source = write(&w.path().join("src/fx/mixin/Mapper.java"), &probe);
-        let classes = w.path().join("classes");
-        javac(&i.cp, &[source], &classes);
-        let jar = w.path().join("probe.jar");
-        let files = vec![
-            (
-                "fabric.mod.json".into(),
-                json!({"schemaVersion":1,"id":"mapperprobe","version":"1","mixins":["probe.json"]})
-                    .to_string()
-                    .into_bytes(),
-            ),
-            (
-                "probe.json".into(),
-                json!({"package":"fx.mixin","client":["Mapper"],"compatibilityLevel":"JAVA_25"})
-                    .to_string()
-                    .into_bytes(),
-            ),
-            (
-                "fx/mixin/Mapper.class".into(),
-                fs::read(classes.join("fx/mixin/Mapper.class")).unwrap(),
-            ),
-            (
-                "fx/mixin/Fixture.class".into(),
-                fs::read(classes.join("fx/mixin/Fixture.class")).unwrap(),
-            ),
-        ];
-        fs::write(&jar, zip(files)).unwrap();
-        let r = client_report(&i, w.path(), &[&jar]);
-        assert_eq!(r["booted"], !throws, "{}", r["failed"]);
-        if throws {
-            assert!(
-                r["failed"].to_string().contains("real failure"),
-                "{}",
-                r["failed"]
-            );
-        } else {
-            let key = format!("{}#bootstrap", target.replace('.', "/"));
-            assert!(
-                r["unknown_host_calls"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!([key, 1]))
-            );
-        }
+}"#
+    .replace("TARGET", target)
+    .replace("BODY", body);
+    let extra = r#"package fx;
+public class Fixture { public static Object VALUE = INIT; }"#
+        .replace(
+            "INIT",
+            if initializer {
+                "Factory.factory(\"initializer\")"
+            } else {
+                "new Object()"
+            },
+        );
+    let source = write(&w.path().join("src/fx/mixin/Mapper.java"), &probe);
+    let fixture = write(&w.path().join("src/fx/Fixture.java"), &extra);
+    let factory = write(
+        &w.path().join("src/fx/Factory.java"),
+        r#"package fx;
+public class Factory {
+    public static net.minecraft.resources.Identifier factory(String name) { throw new IllegalStateException("real failure"); }
+}"#,
+    );
+    let classes = w.path().join("classes");
+    javac(&i.cp, &[source, fixture, factory], &classes);
+    let jar = w.path().join("probe.jar");
+    let files = vec![
+        (
+            "fabric.mod.json".into(),
+            json!({"schemaVersion":1,"id":"mapperprobe","version":"1","mixins":["probe.json"]})
+                .to_string()
+                .into_bytes(),
+        ),
+        (
+            "probe.json".into(),
+            json!({"package":"fx.mixin","client":["Mapper"],"compatibilityLevel":"JAVA_25"})
+                .to_string()
+                .into_bytes(),
+        ),
+        (
+            "fx/mixin/Mapper.class".into(),
+            fs::read(classes.join("fx/mixin/Mapper.class")).unwrap(),
+        ),
+        (
+            "fx/Factory.class".into(),
+            fs::read(classes.join("fx/Factory.class")).unwrap(),
+        ),
+        (
+            "fx/Fixture.class".into(),
+            fs::read(classes.join("fx/Fixture.class")).unwrap(),
+        ),
+    ];
+    fs::write(&jar, zip(files)).unwrap();
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["booted"], !throws, "{}", r["failed"]);
+    if throws {
+        assert!(
+            r["failed"].to_string().contains(if initializer {
+                "java/lang/ExceptionInInitializerError"
+            } else {
+                "real failure"
+            }),
+            "{}",
+            r["failed"]
+        );
+    } else {
+        let key = format!("{}#bootstrap", target.replace('.', "/"));
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([key, 1]))
+        );
     }
 }
 

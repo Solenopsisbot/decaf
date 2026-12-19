@@ -208,79 +208,124 @@ struct Pending {
     plan: MixinInjectionPlan,
 }
 
-/// 26.3 ClientBootstrap calls both bootstrap methods before Hooks.startClient.
-/// Each private static final mapper already contains vanilla entries. Neither
-/// its HashBiMap nor its codec graph is available on this host. Count the
-/// entire registration callback, just as for other unsupported bootstrap
-/// shapes. Do not start it, invent an empty mapper or swallow a thrown error.
-/// A different body or a different target still runs normally.
-fn unsupported_client_mapper(jar: &NativeJar, plan: &MixinInjectionPlan) -> bool {
-    if plan.target.name != "bootstrap"
-        || !matches!(
-            plan.target.owner.as_str(),
-            "net/minecraft/client/renderer/special/SpecialModelRenderers"
-                | "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties"
-        )
-    {
-        return false;
-    }
-    let callback = &plan.callback;
-    let Some(class) = jar.classes.get(&callback.owner) else {
-        return false;
-    };
-    let Some(method) = class.method(&callback.name, &callback.descriptor) else {
-        return false;
-    };
-    // javap: shadow, id literal, id factory, static codec/type, put, pop, return.
-    let Some(code) = method.code.as_deref() else {
-        return false;
-    };
-    if !matches!(
-        code,
-        [
-            0xb2,
-            _,
-            _,
-            0x12,
-            _,
-            0xb8,
-            _,
-            _,
-            0xb2,
-            _,
-            _,
-            0xb6,
-            _,
-            _,
-            0x57,
-            0xb1
-        ]
-    ) {
-        return false;
-    }
-    let index = |i: usize| u16::from_be_bytes([code[i], code[i + 1]]);
-    let Ok(field) = class.field_ref(index(1)) else {
-        return false;
-    };
-    let Ok(put) = class.method_ref(index(12)) else {
-        return false;
-    };
-    field.owner == callback.owner
-        && field.name == "ID_MAPPER"
-        && field.descriptor == "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"
-        && put.owner == "net/minecraft/util/ExtraCodecs$LateBoundIdMapper"
-        && put.name == "put"
-        && put.descriptor
-            == "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"
-        && crate::runtime::game_hooks::member_annotations(class).is_ok_and(|(fields, _)| {
-            fields
-                .get(&format!("{}|{}", field.name, field.descriptor))
-                .is_some_and(|annotations| {
-                    annotations
-                        .iter()
-                        .any(|a| a == crate::runtime::game_hooks::MIXIN_SHADOW_DESCRIPTOR)
-                })
+/// The selected client pass runs the whole callback, including any mod ID
+/// factory and class initializers that supply arguments. Only a refusal at
+/// the actual final put on a missing vanilla mapper can end in a count.
+/// No map or result is manufactured. A nested refusal or a throw still
+/// stops bootstrap, even if it came from evaluating the same expression.
+#[derive(Clone, Debug)]
+pub(super) struct MapperWrite {
+    callback: MethodRef,
+    owner: String,
+    refused: bool,
+    enum_codecs: Vec<Value>,
+}
+
+impl MapperWrite {
+    fn watch(plan: &MixinInjectionPlan) -> Option<Self> {
+        (plan.target.name == "bootstrap"
+            && matches!(
+                plan.target.owner.as_str(),
+                "net/minecraft/client/renderer/special/SpecialModelRenderers"
+                    | "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties"
+            ))
+        .then(|| Self {
+            callback: plan.callback.clone(),
+            owner: plan.target.owner.clone(),
+            refused: false,
+            enum_codecs: Vec::new(),
         })
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        caller: (&str, &str, &str),
+        put: &MethodRef,
+        error: &NativeError,
+    ) {
+        let NativeError::UnknownValueUsed { call } = error else {
+            return;
+        };
+        self.refused = caller
+            == (
+                self.callback.owner.as_str(),
+                self.callback.name.as_str(),
+                self.callback.descriptor.as_str(),
+            )
+            && call.owner == self.owner
+            && call.name == "ID_MAPPER"
+            && call.descriptor == "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"
+            && put.owner == "net/minecraft/util/ExtraCodecs$LateBoundIdMapper"
+            && put.name == "put"
+            && put.descriptor
+                == "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
+    }
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// 26.3 StringRepresentable.fromEnumWithMapping first runs Supplier.get.
+    /// createNameLookup only calls getSerializedName eagerly above 16 entries.
+    /// For a small enum, track the fresh EnumCodec by identity for this handler.
+    pub(super) fn mapper_enum_codec(
+        &mut self,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        if r.owner != "net/minecraft/util/StringRepresentable"
+            || r.name != "fromEnum"
+            || r.descriptor
+                != "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;"
+            || self
+                .host
+                .as_std_host()
+                .is_none_or(|host| host.mapper_write.is_none())
+        {
+            return Ok(None);
+        }
+        if let [supplier] = args
+            && let Some(values) = self.invoke_callback(supplier, &[])?
+            && let Some(component) = value_class::array_component(&values)
+            && self.class_is_instance(&component, "java/lang/Enum")
+            && self.class_is_instance(&component, "net/minecraft/util/StringRepresentable")
+            && self.owned_array(&values).is_some_and(|a| a.len() <= 16)
+            && let Some(codec) = self.invoke_game_codec_factory(r)
+            && let Some(write) = self
+                .host
+                .as_std_host_mut()
+                .and_then(|host| host.mapper_write.as_mut())
+        {
+            write.enum_codecs.push(codec.clone());
+            return Ok(Some(codec));
+        }
+        self.host.unknown_operand_call(r)?;
+        Err(NativeError::UnknownValueUsed { call: r.clone() })
+    }
+
+    /// javap 26.3 Type.create builds a RecordCodecBuilder from MapCodec.forGetter
+    /// and SwitchCase.codec (compactListCodec, nonEmptyList and fieldOf).
+    /// With DFU's own unit and the small EnumCodec above this only composes
+    /// codecs. No user getter, validation or encoding runs until codec use.
+    /// Keep the count and refused result, but no file effect for this pair.
+    pub(super) fn mapper_codec_composition(&self, r: &MethodRef, args: &[Value]) -> bool {
+        if r.owner
+            == "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type"
+            && r.name == "create"
+            && r.descriptor
+                == "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;"
+            && let [map, codec] = args
+            && let Some(write) = self
+                .host
+                .as_std_host()
+                .and_then(|host| host.mapper_write.as_ref())
+            && write.enum_codecs.contains(codec)
+            && dfu_codec::is_unit_map(map)
+            && !self.has_class(&r.owner)
+            && !self.linked.contains_key(&r.owner)
+        {
+            return true;
+        }
+        false
+    }
 }
 
 /// The callbacks into game classes' static initializers of one unit's mods, each with its turn or
@@ -343,10 +388,7 @@ fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>, include_nested: bool) 
                 && plan.slice.is_none()
                 && plan.shift.is_none()
                 && plan.callback.descriptor == TAIL_HANDLER_DESCRIPTOR
-                && handler
-                && (include_nested
-                    || side != MixinSide::Client
-                    || !unsupported_client_mapper(jar, &plan));
+                && handler;
             // The server's bootstrap loads the class before mods only if Fabric's does; on the
             // client, the list ends where Fabric runs the first entrypoint.
             let loaded = side == MixinSide::Client
@@ -463,11 +505,26 @@ fn run_bootstrap(
             entry.plan.target.owner,
             entry.plan.target.name
         );
-        if let Err(error) =
+        if !include_nested && unit.host.mixin_side() == MixinSide::Client {
+            unit.host.mapper_write = MapperWrite::watch(&entry.plan);
+        }
+        let result =
             unit.runner
-                .invoke_persistent(&entry.plan.callback, None, &[info], unit.host, budget)
-        {
-            return vec![format!("{site}: {error}")];
+                .invoke_persistent(&entry.plan.callback, None, &[info], unit.host, budget);
+        let write = unit.host.mapper_write.take();
+        if let Err(error) = result {
+            if matches!(error, NativeError::UnknownValueUsed { .. })
+                && write.is_some_and(|w| w.refused)
+            {
+                unit.host
+                    .unknown_host_calls
+                    .count(format!("{}#bootstrap", entry.plan.target.owner));
+                unit.host.unknown_host_calls.count(
+                    "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
+                );
+            } else {
+                return vec![format!("{site}: {error}")];
+            }
         }
         if frozen && built_in_registrations(unit.host) > built_in_rows {
             unit.host.unknown_host_calls.count(format!(
@@ -546,6 +603,50 @@ mod tests {
             slice: None,
             shift: None,
         }
+    }
+
+    #[test]
+    fn mapper_codec_count_only_spares_the_verified_pair() {
+        let mut handler = plan("bootstrap", "()V", "TAIL");
+        handler.target.owner =
+            "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties".into();
+        let create = MethodRef {
+            owner: "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type".into(),
+            name: "create".into(),
+            descriptor: "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;".into(),
+        };
+        let unit = MethodRef {
+            owner: "com/mojang/serialization/MapCodec".into(),
+            name: "unit".into(),
+            descriptor: "(Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;".into(),
+        };
+        let mut host = StdHost::new();
+        let map = dfu_codec::invoke(&mut host, &unit, None, &[Value::Int(1)]).unwrap();
+        let mut write = MapperWrite::watch(&handler).unwrap();
+        NativeJar::default()
+            .with_persistent_runtime(&mut host, &[], |rt| {
+                let codec = rt.new_object("net/minecraft/util/StringRepresentable$EnumCodec");
+                let args = [map.clone(), codec.clone()];
+                assert!(!rt.mapper_codec_composition(&create, &args));
+                write.enum_codecs.push(codec.clone());
+                rt.host.mapper_write = Some(write);
+                rt.post_dispatch_counted_taint(&create, false, true, None, &args, &Value::Void);
+                assert!(!rt.io_file_unknown("/"));
+                let other = rt.new_object("mod/CustomMapCodec");
+                assert!(!rt.mapper_codec_composition(&create, &[other, codec]));
+                let fresh = rt.new_object("net/minecraft/util/StringRepresentable$EnumCodec");
+                rt.post_dispatch_counted_taint(
+                    &create,
+                    false,
+                    true,
+                    None,
+                    &[map, fresh],
+                    &Value::Void,
+                );
+                assert!(rt.io_file_unknown("/"));
+                Ok(Value::Void)
+            })
+            .unwrap();
     }
 
     fn decided(name: &str, descriptor: &str) -> Decision {
