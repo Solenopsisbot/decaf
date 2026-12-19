@@ -4683,7 +4683,11 @@ mod tests {
             .into_iter()
             .map(|id| {
                 let jar = Arc::new(NativeJar::from_bytes(fixture_jar_bytes()).unwrap());
-                let mut host = jar.seed_host(StdHost::new().with_environment_type("SERVER"));
+                let mut host = jar.seed_host(
+                    StdHost::new()
+                        .with_property("line.separator", "\n")
+                        .with_environment_type("SERVER"),
+                );
                 jar.invoke_persistent(
                     &MethodRef {
                         owner: "demo/BusDemo".into(),
