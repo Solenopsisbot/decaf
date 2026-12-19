@@ -1147,3 +1147,71 @@ public class Reg {
         refused.report
     );
 }
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn root_registry_stream() {
+    const STREAM: &str = "net/minecraft/core/Registry#stream()Ljava/util/stream/Stream;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public class Roots {
+    public static void probe() {
+        var root = BuiltInRegistries.REGISTRY;
+        var stream = root.stream();
+        if (stream.isParallel() || stream == root.stream()) throw new AssertionError("fresh sequential stream");
+        var split = stream.spliterator();
+        if (split.characteristics() != 0 || split.estimateSize() != Long.MAX_VALUE)
+            throw new AssertionError("Iterable spliterator");
+        int[] visited = {0};
+        var entries = root.stream().map(r -> { visited[0]++; return r; });
+        if (visited[0] != 0) throw new AssertionError("eager root traversal");
+        var values = entries.toList();
+        String[] ids = "ORDER".split(",");
+        if (visited[0] != ids.length || values.size() != ids.length) throw new AssertionError("root size");
+        for (int i = 0; i < ids.length; i++) {
+            var id = Identifier.parse(ids[i]);
+            if (values.get(i) != root.getValue(id) || !values.get(i).key().identifier().equals(id))
+                throw new AssertionError("wrong registry at " + i + " " + ids[i]);
+        }
+        if (values.get(0) != BuiltInRegistries.GAME_EVENT || values.get(4) != BuiltInRegistries.BLOCK
+                || values.getLast() != BuiltInRegistries.TEST_FUNCTION)
+            throw new AssertionError("static field identity");
+        var source = root.stream();
+        var provider = net.minecraft.core.HolderLookup.Provider.create((java.util.stream.Stream) source);
+        if (provider.lookup(net.minecraft.core.registries.Registries.BLOCK).orElseThrow() != BuiltInRegistries.BLOCK
+                || provider.lookup(net.minecraft.core.registries.Registries.BIOME).isPresent()
+                || provider.listRegistryKeys().count() != values.size())
+            throw new AssertionError("provider identity");
+        try { source.count(); throw new AssertionError("unconsumed stream"); }
+        catch (IllegalStateException expected) {}
+        var ops = com.mojang.serialization.JsonOps.INSTANCE;
+        com.mojang.serialization.DynamicOps<com.google.gson.JsonElement> context = provider.createSerializationContext(ops);
+        if (context == null || context == provider.createSerializationContext(ops))
+            throw new AssertionError("registry ops identity");
+        var list = context.listBuilder();
+        var record = context.mapBuilder();
+        if (list.ops() != context || record.ops() != context || context.compressMaps() != ops.compressMaps()
+                || context.empty() != ops.empty() || list.add(context.createInt(5)) != list
+                || record.add("test", context.createInt(6)) != record
+                || !list.build(context.empty()).getOrThrow().toString().equals("[5]")
+                || !record.build(context.empty()).getOrThrow().toString().equals("{\"test\":6}"))
+            throw new AssertionError("registry ops builder");
+    }
+}"#.replace("ORDER", &include_str!("fixtures/root-registry-order.txt").lines().collect::<Vec<_>>().join(","));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "rootprobe",
+        None,
+        Some(("fx/Roots.java", &source)),
+        json!({"main":["fx.Roots::probe"],"server":["fx.Roots::probe"]}),
+    );
+    let main = launch(&i, w.path(), "roots", &i.api, &jar, "main");
+    assert_eq!(main.counted(STREAM), 0);
+    let server = launch_report(&i, w.path(), "rootslate", &i.api, &jar, "server");
+    assert!(server.counted(STREAM) > 0);
+}

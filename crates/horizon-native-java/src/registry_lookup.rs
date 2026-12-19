@@ -2,6 +2,48 @@
 
 use crate::{MethodRef, NativeError, StdHost, Value, host_ids, host_registry};
 
+impl StdHost {
+    /// Only installed from the verified Fabric <clinit> plan. These
+    /// registries have known identity, but their contents are not assumed.
+    pub fn install_root_additions(&mut self, ids: &[&str]) {
+        self.root_additions = ids.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    pub fn is_registry_root(value: &Value) -> bool {
+        host_registry::is_root_registry(value)
+    }
+
+    /// Before any subsequent root writes, byId agrees with bootstrap
+    /// order. Never substitute the alphabetical field table or a set of
+    /// registry ids for that walk.
+    pub fn initial_registry_values(&self, root: &Value) -> Option<Vec<Value>> {
+        use crate::vanilla_registries::{ROOT_ORDER, registry_id};
+        if !host_registry::is_root_registry(root)
+            || !self.jar_registries.is_empty()
+            || !self.simple_registries.is_empty()
+            || self
+                .registrations
+                .iter()
+                .any(|r| r.registry == "minecraft:root")
+        {
+            return None;
+        }
+        let mut values = ROOT_ORDER
+            .iter()
+            .map(|field| {
+                registry_id("net/minecraft/core/registries/BuiltInRegistries", field)
+                    .map(host_registry::registry)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        values.extend(
+            self.root_additions
+                .iter()
+                .map(|id| host_registry::built_registry(host_registry::MAPPED, id)),
+        );
+        Some(values)
+    }
+}
+
 pub(crate) fn instance_call(
     host: &mut StdHost,
     r: &MethodRef,
@@ -60,6 +102,8 @@ pub(crate) fn instance_call(
     }
     let registry = if crate::vanilla_registries::is_built_in(&id) {
         host_registry::registry(&id)
+    } else if host.root_additions.contains(&id) {
+        host_registry::built_registry(host_registry::MAPPED, &id)
     } else if let Some(entry) = host.simple_registry(&id) {
         if keyed && entry.key != *arg {
             return Some(host.unknown_host_call(r));
@@ -79,6 +123,37 @@ pub(crate) fn instance_call(
 mod tests {
     use super::*;
     use crate::Host;
+
+    #[test]
+    fn initial_root_appends_verified_additions_in_order_and_rejects_later_growth() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let root = host_registry::root_registry();
+        let vanilla = host.initial_registry_values(&root).unwrap();
+        assert_eq!(vanilla.len(), 95);
+        assert!(
+            host.initial_registry_values(&host_registry::built_registry(
+                host_registry::MAPPED,
+                "minecraft:root"
+            ))
+            .is_none()
+        );
+        host.install_root_additions(&["repurposed_structures:json_conditions"]);
+        let values = host.initial_registry_values(&root).unwrap();
+        assert_eq!(values[..95], vanilla);
+        assert_eq!(values.len(), 96);
+        let lookup = MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: "getValue".into(),
+            descriptor: "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;".into(),
+        };
+        let id = host_ids::identifier_of_text("repurposed_structures:json_conditions");
+        assert_eq!(
+            host.invoke_linked_instance(&lookup, &root, &[id]).unwrap(),
+            values[95]
+        );
+        host.jar_registries.insert("example:later".to_owned());
+        assert!(host.initial_registry_values(&root).is_none());
+    }
 
     #[test]
     fn root_and_same_named_jar_registry_do_not_share_entries() {

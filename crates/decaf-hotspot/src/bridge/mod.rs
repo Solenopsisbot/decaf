@@ -22,6 +22,7 @@ mod colors;
 mod file_to_id;
 mod handles;
 mod lanes;
+mod root_stream;
 mod routes;
 mod server_views;
 mod stream_captures;
@@ -140,6 +141,7 @@ pub struct State {
     /// None without pinned registry sync. Some(true) only while inside
     /// a server-side Fabric main initializer.
     registry_initialization: Option<bool>,
+    root_walk: root_stream::Walk,
     /// The exact class of the running server's object (`game/server`), once an embedder has
     /// said which server runs ([`State::set_server_class`]): `IntegratedServer` in a single
     /// player game, `DedicatedServer` on a dedicated server. Until then the server has no
@@ -2207,6 +2209,7 @@ impl State {
             loader_exact,
             empty_server_arguments: false,
             registry_initialization: None,
+            root_walk: root_stream::Walk::Unknown,
             server_class: None,
             session_pins: BTreeMap::new(),
             counted_holder_fields: BTreeMap::new(),
@@ -6569,6 +6572,43 @@ impl State {
             }
             _ => None,
         };
+        if self.root_walk == root_stream::Walk::Issued
+            && root_stream::delegating(&route)
+            && let Some(answer) = self.root_forward(env, &route, recv, args)?
+        {
+            return Ok(answer);
+        }
+        if self.root_walk == root_stream::Walk::Issued && root_stream::provider(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            if arity != route.params.len() {
+                return Err(Fail::Refuse("wrong registry provider arity".into()));
+            }
+            let arg = if let Some(a) = args.filter(|_| arity > 0) {
+                env.get_object_array_element(a, 0)?
+            } else {
+                JObject::null()
+            };
+            if let Some(answer) = self.root_lookup(env, &route, recv, arg)? {
+                return Ok(answer);
+            }
+        }
+        if self.root_walk != root_stream::Walk::Unknown && root_stream::candidate(&route) {
+            let arity = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            let first = if route.simple_registry_insertion() && arity > 0 {
+                let arg = env.get_object_array_element(args.unwrap(), 0)?;
+                Some(self.decode_value(env, &arg, "Ljava/lang/Object;")?)
+            } else {
+                None
+            };
+            if let Some(stream) =
+                self.root_route(env, &route, receiver.as_ref().or(first.as_ref()), arity)?
+            {
+                return Ok(stream);
+            }
+        }
         if route.member.owner == COLOR_COLLECTION
             && self.supports_transfer_api()
             && let Some(answer) = self.color_answer(env, &route, receiver.as_ref(), recv, args)?
@@ -7915,6 +7955,8 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
 /// encode as its declared type, or a read of the IMC queue that must finish
 /// with the state released.
 pub(crate) enum Produced<'l> {
+    RootLookup(root_stream::Lookup<'l>),
+    RootForward(root_stream::Forward<'l>),
     /// The answer and its declared type, shared with the route.
     Value(Value, Arc<str>),
     /// The exact fresh codec owns these references for its Java lifetime.
@@ -9081,6 +9123,24 @@ fn native_object<'l>(
             Ok(Produced::Imc(read)) => {
                 return match read.stream(env) {
                     Ok(stream) => stream.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::RootForward(lookup)) => {
+                return match lookup.run(env) {
+                    Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::RootLookup(lookup)) => {
+                return match lookup.run(env) {
+                    Ok(pair) => pair.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
                         std::ptr::null_mut()

@@ -4917,6 +4917,8 @@ pub struct StdHost {
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
     jar_registries: BTreeSet<String>,
+    /// Verified root additions made by class initialization mixins.
+    root_additions: Vec<String>,
     /// Root entries and deferred loaders installed by registerSimple, in
     /// insertion order. Never mix these with a jar registry named minecraft:root.
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
@@ -5414,6 +5416,7 @@ impl StdHost {
             deferred_bus_registered: BTreeSet::new(),
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
+            root_additions: Vec::new(),
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,

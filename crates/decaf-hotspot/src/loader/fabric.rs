@@ -267,6 +267,7 @@ impl Plan {
         let pinned_facts = crate::bridge::try_with(|s| {
             s.fabric_api_audit.install(audit);
             s.install_registry_sync(false);
+            s.install_root_walk(None);
             self.side == "SERVER" && s.pinned_fabric_surface()
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
@@ -380,8 +381,24 @@ impl Plan {
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            crate::bridge::try_with(|s| s.install_registry_sync(true))
-                .map_err(|e| format!("installing registry sync: {e:?}"))?;
+            let additions: Option<&[&str]> =
+                match root_plan(&self.paths, &self.mixin_rows).as_deref() {
+                    // Fabric API 0.168.0, server.
+                    Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
+                        Some(&[])
+                    }
+                    // 26.3 settled server. Repurposed Structures 7.8.5 injects at
+                    // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
+                    Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
+                        Some(&["repurposed_structures:json_conditions"])
+                    }
+                    _ => None,
+                };
+            crate::bridge::try_with(|s| {
+                s.install_registry_sync(true);
+                s.install_root_walk(additions)
+            })
+            .map_err(|e| format!("installing registry sync: {e:?}"))?;
         }
         Ok(())
     }
@@ -603,6 +620,43 @@ fn delayed_registry_freeze(id: &str, bytes: &[u8]) -> bool {
     id == "fabric-registry-sync-v0"
         && format!("{:x}", Sha256::digest(bytes))
             == "b1045a1888b237af3c673d2a52bb68e1e1f0a8b65ba85b87aa266a41c913f229"
+}
+
+// A root walk also sees <clinit> injections. Pin every selected mixin
+// provider and its ordered server config rows, including nested jars.
+// Archive indices and extraction paths are incidental.
+fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let (configs, remainder) = rows.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    let mut archives = std::collections::BTreeMap::new();
+    for [provider, config, compatibility, index] in configs {
+        if index == "-1"
+            && provider == "mixinextras"
+            && config == "mixinextras.init.mixins.json"
+            && compatibility == "10000"
+        {
+            continue;
+        }
+        let path = paths.get(index.parse::<usize>().ok()?)?;
+        let archive = match archives.entry(path) {
+            std::collections::btree_map::Entry::Occupied(o) => *o.get(),
+            std::collections::btree_map::Entry::Vacant(v) => *v.insert(
+                fs::File::open(path)
+                    .and_then(crate::file_digest::hash)
+                    .ok()?,
+            ),
+        };
+        digest.update(archive);
+        for value in [provider, config, compatibility] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+    }
+    Some(format!("{:x}", digest.finalize()))
 }
 
 // A matching mod id alone does not identify the hash-verified source.
@@ -3745,6 +3799,24 @@ mod tests {
         // On a client it loads.
         let (_, _, plan) = prepare(&[client_only, main], "fabric-client", &[]).unwrap();
         assert_eq!(plan.entries.len(), 2);
+    }
+
+    #[test]
+    fn root_plan_pins_selected_bytes_and_config_order() {
+        let w = tempfile::tempdir().unwrap();
+        let path = w.path().join("selected.jar");
+        fs::write(&path, b"first").unwrap();
+        let paths = [path.to_string_lossy().into_owned()];
+        let mut rows = ["a", "a.json", "10000", "0", "a", "b.json", "10000", "0"].map(String::from);
+        let digest = root_plan(&paths, &rows).unwrap();
+        assert_eq!(root_plan(&paths, &rows[..7]), None);
+        rows.swap(1, 5);
+        assert_ne!(root_plan(&paths, &rows).unwrap(), digest);
+        rows.swap(1, 5);
+        fs::write(&path, b"second").unwrap();
+        assert_ne!(root_plan(&paths, &rows).unwrap(), digest);
+        rows[3] = "1".into();
+        assert_eq!(root_plan(&paths, &rows), None);
     }
 
     #[test]

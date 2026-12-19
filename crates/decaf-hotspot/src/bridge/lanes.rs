@@ -312,6 +312,19 @@ macro_rules! lane {
                         let supplier = object_for_id(env, raw)?;
                         return Ok(Produced::FromEnum(s.enum_carrier()?, Arc::clone(&route.result), supplier));
                     }
+                    if s.root_walk == super::root_stream::Walk::Issued && super::root_stream::provider(&route)
+                        && args.len()==route.params.len() {
+                        let receiver = if recv==0 { jni::objects::JObject::null() } else {object_for_id(env,recv)?};
+                        let arg=match args.as_slice(){ [id] if *id!=0=>object_for_id(env,*id)?, _=>jni::objects::JObject::null() };
+                        if let Some(answer)=s.root_lookup(env,&route,&receiver,arg)? {return Ok(answer);}
+                    }
+                    if s.root_walk != super::root_stream::Walk::Unknown && super::root_stream::candidate(&route) {
+                        let target = if route.simple_registry_insertion() { args.first().copied().unwrap_or_default() } else { recv };
+                        let receiver = if target == 0 { None } else { Some(handle(&s.handles,target)?.clone()) };
+                        if let Some(stream) = s.root_route(env,&route,receiver.as_ref(),args.len())? {
+                            return Ok(stream);
+                        }
+                    }
                     if super::block_entities::constructor(&route) && s.registry_initialization == Some(true)
                         && s.supports_transfer_api() {
                         s.require_initialized("net/minecraft/core/Holder$Reference")?;
