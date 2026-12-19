@@ -627,6 +627,9 @@ fn registry_call(
         return None;
     }
     let registry = crate::host_registry::registry_id(receiver)?;
+    if let Some(answer) = crate::facade_server::built_in_query(host, registry, r, args) {
+        return Some(answer);
+    }
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {

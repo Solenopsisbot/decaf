@@ -347,6 +347,35 @@ pub(crate) fn key_set(
         .collect()))
 }
 
+/// Preserve the firing's observations when a built-in is reached via either
+/// its static field or RegistryAccess. Other methods use the registry model.
+pub(crate) fn built_in_query(
+    host: &mut crate::runtime::StdHost,
+    id: &str,
+    r: &MethodRef,
+    args: &[Value],
+) -> Option<Result<Value, NativeError>> {
+    let facts = &host.game_event.as_ref()?.facade.server;
+    if !facts.registries.contains_key(id) || !crate::runtime::vanilla_registries::is_built_in(id) {
+        return None;
+    }
+    match (r.name.as_str(), r.descriptor.as_str()) {
+        ("size", "()I") => Some(answer(facts, &format!("{REGISTRY}{id}"), r, args)),
+        ("keySet", "()Ljava/util/Set;") => {
+            let ids = key_set(facts, &format!("{REGISTRY}{id}"), r)?;
+            Some(ids.map(|ids| {
+                host.factory_unmodifiable("java/util/Collections", "unmodifiableSet", "set", ids)
+            }))
+        }
+        ("containsKey", "(Lnet/minecraft/resources/Identifier;)Z")
+            if facts.registries[id].contains(&identifier_text(args.first()?)?) =>
+        {
+            Some(Ok(Value::Int(1)))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn answer(
     facts: &ServerFacts,
     text: &str,
@@ -430,7 +459,13 @@ pub(crate) fn answer(
                 "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/HolderLookup$RegistryLookup;",
             ) => match args.first().and_then(registry_key) {
                 Some(id) if facts.registries.contains_key(&id) => {
-                    Ok(marker(format!("{REGISTRY}{id}")))
+                    // RegistryLayer.STATIC contains the actual BuiltInRegistries
+                    // instances. Only dynamic registries belong to this world.
+                    if crate::runtime::vanilla_registries::is_built_in(&id) {
+                        Ok(crate::runtime::host_registry::registry(&id))
+                    } else {
+                        Ok(marker(format!("{REGISTRY}{id}")))
+                    }
                 }
                 _ => refuse(r),
             },
@@ -849,28 +884,57 @@ mod tests {
             &[crate::runtime::host_ids::registry_key_of("minecraft:block")],
         )
         .unwrap();
-        let blocks = crate::runtime::game_object::text(&blocks).unwrap().clone();
+        assert_eq!(blocks, crate::runtime::host_registry::registry("minecraft:block"));
+        use crate::runtime::Host as _;
+        let mut host = crate::runtime::StdHost::with_counted_history();
+        let mut world = facts.clone();
+        world
+            .registries
+            .insert("minecraft:item".into(), Arc::default());
+        let items = answer(
+            &world,
+            &access,
+            &lookup,
+            &[crate::runtime::host_ids::registry_key_of("minecraft:item")],
+        )
+        .unwrap();
+        let field = call(
+            "net/minecraft/core/registries/BuiltInRegistries",
+            "ITEM",
+            "Lnet/minecraft/core/DefaultedRegistry;",
+        );
+        assert_eq!(items, host.get_static(&field).unwrap());
+        host.game_event = Some(Box::new(crate::runtime::events::EventFiring::new(
+            crate::runtime::events::GameEvent::LevelTickStart,
+            crate::runtime::events::EventFacade {
+                server: world.into(),
+                ..Default::default()
+            }
+            .into(),
+            Default::default(),
+        )));
         let registry =
             |name: &str, descriptor: &str| call("net/minecraft/core/Registry", name, descriptor);
         assert_eq!(
-            answer(&facts, &blocks, &registry("size", "()I"), &[]).unwrap(),
+            host.invoke_instance(&registry("size", "()I"), &blocks, &[])
+                .unwrap(),
             Value::Int(2)
         );
         let contains = registry("containsKey", "(Lnet/minecraft/resources/Identifier;)Z");
         assert_eq!(
-            answer(
-                &facts,
-                &blocks,
+            host.invoke_instance(
                 &contains,
+                &blocks,
                 &[crate::runtime::host_ids::identifier_of_text("minecraft:dirt")]
             )
             .unwrap(),
             Value::Int(1)
         );
+        assert_eq!(host.unknown_host_call_count(), 0);
         assert!(
             answer(
                 &facts,
-                &blocks,
+                "game/registry/minecraft:block",
                 &contains,
                 &[crate::runtime::host_ids::identifier_of_text("minecraft:not_a_block")]
             )
