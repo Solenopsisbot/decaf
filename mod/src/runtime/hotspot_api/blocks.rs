@@ -20,6 +20,8 @@ const ADD: &str = "([Lnet/minecraft/world/level/block/state/properties/Property;
 const ANY: &str = "()Lnet/minecraft/world/level/block/state/StateHolder;";
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const SET: &str = "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
+const ENTITY_BASE: &str = "net/minecraft/world/level/block/BaseEntityBlock";
+const GET_DEFINITION: &str = "()Lnet/minecraft/world/level/block/state/StateDefinition;";
 const MAX_STATES: usize = 128;
 
 /// Each reference names the actual field to read, including the declared
@@ -34,11 +36,13 @@ pub enum PropertySource {
 pub(crate) struct JvmBlockOwner {
     block: HostRef,
     vanilla_base: String,
+    inherits_getter: bool,
 }
 
 pub struct BlockDeclaration {
     owner: HostRef,
     vanilla_base: String,
+    inherits_getter: bool,
     fields: Vec<PropertySource>,
 }
 
@@ -133,6 +137,7 @@ impl BlockDeclaration {
             JvmBlockOwner {
                 block: self.owner,
                 vanilla_base: self.vanilla_base,
+                inherits_getter: self.inherits_getter,
             },
         );
         true
@@ -473,6 +478,16 @@ impl HostContext<'_, '_> {
         Some(BlockDeclaration {
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
+            // 26.3 BaseEntityBlock extends Block without a getter. Block's
+            // overridable getter reads stateDefinition directly (0..4).
+            inherits_getter: ctor.owner == ENTITY_BASE
+                && !self.runtime.has_mixin_for_target(ENTITY_BASE)
+                && classes.iter().all(|class| {
+                    !class
+                        .methods
+                        .iter()
+                        .any(|m| m.name == "getStateDefinition" && m.descriptor == GET_DEFINITION)
+                }),
             fields,
         })
     }
@@ -579,18 +594,23 @@ impl StdHost {
             }
             // SymbolicCall may carry the immediate vanilla superclass,
             // already verified at construction. Only these methods are
-            // final in 26.3. The field and overridable getter stay exact.
+            // final in 26.3. Resolve the non-final getter only on a
+            // construction path that established its inheritance.
             let call = if r.owner == actual.vanilla_base
-                && matches!(
-                    (call.1, call.2),
-                    (
-                        "registerDefaultState",
-                        "(Lnet/minecraft/world/level/block/state/BlockState;)V"
-                    ) | (
-                        "defaultBlockState",
-                        "()Lnet/minecraft/world/level/block/state/BlockState;"
-                    )
-                ) {
+                && ((actual.inherits_getter
+                    && r.owner == ENTITY_BASE
+                    && call.1 == "getStateDefinition"
+                    && call.2 == GET_DEFINITION)
+                    || matches!(
+                        (call.1, call.2),
+                        (
+                            "registerDefaultState",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;)V"
+                        ) | (
+                            "defaultBlockState",
+                            "()Lnet/minecraft/world/level/block/state/BlockState;"
+                        )
+                    )) {
                 (BLOCK_CLASS, call.1, call.2, args)
             } else {
                 call
@@ -753,7 +773,8 @@ mod tests {
     fn plan(owner: &str, fields: &[&str]) -> BlockDeclaration {
         BlockDeclaration {
             owner: HostRef::new(HostKind::JarObject, owner),
-            vanilla_base: "net/minecraft/world/level/block/BaseEntityBlock".to_owned(),
+            vanilla_base: ENTITY_BASE.to_owned(),
+            inherits_getter: false,
             fields: fields
                 .iter()
                 .map(|field| PropertySource::Captured(property(field)))
@@ -1279,6 +1300,19 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+        host.jvm_block_owners
+            .get_mut(owner)
+            .unwrap()
+            .inherits_getter = true;
+        assert_eq!(
+            host.jvm_block_call(
+                &member(ENTITY_BASE, "getStateDefinition", GET_DEFINITION),
+                &block,
+                &[]
+            )
+            .unwrap(),
+            Some(def.clone())
         );
         assert_eq!(
             host.jvm_block_call(&register, &block, std::slice::from_ref(&changed))

@@ -341,6 +341,7 @@ mod tests {
         let declaration = BlockDeclaration {
             owner,
             vanilla_base: BLOCK_CLASS.into(),
+            inherits_getter: false,
             fields: vec![PropertySource::Captured(property.clone())],
         };
         assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));
