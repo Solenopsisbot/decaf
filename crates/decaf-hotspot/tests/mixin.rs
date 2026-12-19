@@ -9587,6 +9587,15 @@ public class Check {
     public static void reflectedArray() { java.lang.reflect.Array.set(new MinecraftServerExt[1], 0, server); }
     public static void store() { Object[] a = new MinecraftServerExt[1]; a[0] = server; }
     public static void copy() { System.arraycopy(new Object[]{server}, 0, new MinecraftServerExt[1], 0, 1); }
+    public static void listArray() { java.util.List.of(server).toArray(new MinecraftServerExt[0]); }
+    public static void typedCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, MinecraftServerExt[].class); }
+    public static void streamArray() { java.util.stream.Stream.of(server).toArray(MinecraftServerExt[]::new); }
+    public static void fill() { java.util.Arrays.fill(new MinecraftServerExt[1], server); }
+    public static void multi() { Object a = new MinecraftServerExt[1][2]; }
+    public static void partial() { Object a = new MinecraftServerExt[1][]; }
+    public static void dynamicArray() { java.lang.reflect.Array.newInstance(ext, 1); }
+    public static void dimensions() { java.lang.reflect.Array.newInstance(ext, 1, 2); }
+    public static void dynamicCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, ext.arrayType().asSubclass(Object[].class)); }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
         if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
@@ -9625,6 +9634,15 @@ public class Check {
         "reflectedArray",
         "store",
         "copy",
+        "listArray",
+        "typedCopy",
+        "streamArray",
+        "fill",
+        "multi",
+        "partial",
+        "dynamicArray",
+        "dimensions",
+        "dynamicCopy",
         "caught",
     ];
     let entries: Vec<_> = checks

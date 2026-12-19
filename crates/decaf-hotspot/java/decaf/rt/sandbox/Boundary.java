@@ -1633,6 +1633,10 @@ public final class Boundary {
                         return MixinNodes.getter((MethodHandle) (Object) originalArray.invokeExact(args));
                     }
                 }
+            } else if (isStatic && owner.equals("java/lang/reflect/Array") && name.equals("newInstance")) {
+                GameMixins.requireWoven((Class<?>) args[0], name);
+            } else if (isStatic && owner.equals("java/util/Arrays")) {
+                GameMixins.requireWoven((Class<?>) args[args.length - 1], name);
             } else if (isStatic && owner.equals("java/lang/reflect/Array") && name.equals("set")) {
                 if (args[0] instanceof Object[] array && (int) args[1] >= 0 && (int) args[1] < array.length)
                     GameMixins.check(array.getClass().componentType(), args[2]);
@@ -1663,7 +1667,8 @@ public final class Boundary {
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 Class<?> target = (Class<?>) args[0];
-                if (!isRealMixinLookupTarget(target)) requireLocal(target);
+                if (name.equals("arrayConstructor")) GameMixins.requireWoven(target, name);
+                else if (!isRealMixinLookupTarget(target)) requireLocal(target);
             } else if (receiver instanceof Module module && name.equals("addReads")) {
                 // docs/hotspot/sandbox.md ("Reflection and module reads"): only the caller's own
                 // mod-loader unnamed module (matches Fabric Knot's single unnamed module, where

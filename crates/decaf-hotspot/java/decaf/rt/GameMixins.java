@@ -8,6 +8,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -34,7 +35,7 @@ public final class GameMixins {
         Map<String, Missing> direct = new HashMap<>();
         for (Missing row : rows) {
             for (String iface : row.interfaces) {
-                byInterface.computeIfAbsent(iface, k -> new HashMap<>()).putIfAbsent(row.target, row);
+                byInterface.computeIfAbsent(iface, k -> new LinkedHashMap<>()).putIfAbsent(row.target, row);
                 direct.putIfAbsent(row.target, row);
             }
         }
@@ -74,6 +75,20 @@ public final class GameMixins {
     private static boolean added(Class<?> type) {
         while (type.isArray()) type = type.componentType();
         return type.isInterface() && added(type.getName().replace('.', '/'));
+    }
+
+    // JDK code may perform the eventual store or cast without a mod frame.
+    // Attribute the refusal to the first selected contributor for this interface.
+    public static void requireWoven(String iface, String operation) {
+        var targets = index.byInterface.get(iface);
+        if (targets != null) throw targets.values().iterator().next().refusal(operation + " " + iface);
+    }
+
+    public static void requireWoven(Class<?> type, String operation) {
+        if (type != null && added(type)) {
+            while (type.isArray()) type = type.componentType();
+            requireWoven(type.getName().replace('.', '/'), operation);
+        }
     }
 
     public static void receiver(Object value, String iface) {
