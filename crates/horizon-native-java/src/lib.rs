@@ -9383,6 +9383,27 @@ impl StdHost {
         const TOOL_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;Lnet/minecraft/tags/TagKey;FFF)Lnet/minecraft/world/item/Item$Properties;";
         const SWORD_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;FF)Lnet/minecraft/world/item/Item$Properties;";
         match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            // 26.3 ArmorType.getSlot reads the final field assigned by
+            // <clinit> at offsets 7, 27, 47, 67 and 87, in declaration order.
+            (
+                "net/minecraft/world/item/equipment/ArmorType",
+                "getSlot",
+                "()Lnet/minecraft/world/entity/EquipmentSlot;",
+            ) if args.is_empty() => {
+                let slot = match expect_ref(receiver)?
+                    .strip_prefix("enum/net/minecraft/world/item/equipment/ArmorType/")?
+                {
+                    "HELMET" => "HEAD",
+                    "CHESTPLATE" => "CHEST",
+                    "LEGGINGS" => "LEGS",
+                    "BOOTS" => "FEET",
+                    "BODY" => "BODY",
+                    _ => return None,
+                };
+                Some(Ok(Value::Ref(Some(format!(
+                    "enum/net/minecraft/world/entity/EquipmentSlot/{slot}"
+                )))))
+            }
             ("net/minecraft/world/item/equipment/ArmorType", "getDurability", "(I)I") => {
                 let unit = match expect_ref(receiver)?
                     .strip_prefix("enum/net/minecraft/world/item/equipment/ArmorType/")?
@@ -71277,6 +71298,44 @@ mandatory = true
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn equipment_armor_slot_returns_the_actual_enum_constant() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let get = r14_call(
+            R18_ARMOR_TYPE,
+            "getSlot",
+            "()Lnet/minecraft/world/entity/EquipmentSlot;",
+        );
+        for (name, slot) in [
+            ("HELMET", "HEAD"),
+            ("CHESTPLATE", "CHEST"),
+            ("LEGGINGS", "LEGS"),
+            ("BOOTS", "FEET"),
+            ("BODY", "BODY"),
+        ] {
+            let armor = r18_armor_type(&mut host, name);
+            let expected = host
+                .get_static(&r14_call(
+                    "net/minecraft/world/entity/EquipmentSlot",
+                    slot,
+                    "Lnet/minecraft/world/entity/EquipmentSlot;",
+                ))
+                .unwrap();
+            assert_eq!(host.invoke_instance(&get, &armor, &[]).unwrap(), expected);
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert!(
+            host.invoke_instance(
+                &get,
+                &Value::Ref(Some(
+                    "enum/net/minecraft/world/item/equipment/ArmorType/OTHER".into()
+                )),
+                &[]
+            )
+            .is_err()
+        );
     }
 
     /// Round 18 (review17 F2): `ArmorType.getDurability(unit)` is `unit * unitDurability` (26.3

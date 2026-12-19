@@ -1101,7 +1101,7 @@ impl Routes {
                     route.food_declaration = matches!((route.kind, m.owner, m.name),
                         (RouteKind::Virtual, "net/minecraft/world/food/FoodProperties$Builder"
                            | "net/minecraft/world/item/component/Consumable$Builder", _)
-                        | (RouteKind::Virtual, "net/minecraft/world/item/Item$Properties", "food")
+                        | (RouteKind::Virtual, "net/minecraft/world/item/Item$Properties", "food" | "attributes")
                         | (RouteKind::Virtual, "net/minecraft/world/effect/MobEffectInstance"
                            | "net/minecraft/world/item/consume_effects/ApplyStatusEffectsConsumeEffect", "<init>")
                         | (RouteKind::Static, "net/minecraft/world/item/component/Consumables", "defaultFood")

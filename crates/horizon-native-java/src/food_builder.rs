@@ -136,6 +136,9 @@ impl StdHost {
             return None;
         }
         if r.owner == ITEM_PROPERTIES_CLASS {
+            if r.name == "attributes" {
+                return self.store_armor_attributes(r, receiver, args);
+            }
             return self.store_food_inputs(r, receiver, args);
         }
         if r.owner == CONSUMABLE_BUILDER {
@@ -386,6 +389,40 @@ impl StdHost {
             .then_some(snapshot.product)
     }
 
+    // 26.3 Item.Properties.attributes only forwards to component.
+    // Initializer.add captures this value without inspecting it. The
+    // attributes producer and inferred declaration omission both count.
+    fn store_armor_attributes(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let [attributes] = args else { return None };
+        let source = unknown_value_call(attributes)?;
+        let marker = jar_object::object_key(receiver)?;
+        if r.descriptor
+            != "(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;"
+            || source.owner != "net/minecraft/world/item/equipment/ArmorMaterial"
+            || source.name != "createAttributes"
+            || source.descriptor
+                != "(Lnet/minecraft/world/item/equipment/ArmorType;)Lnet/minecraft/world/item/component/ItemAttributeModifiers;"
+            || self.counted_unknown_method_calls(&source) == 0
+            || !self.item_property_builders.contains_key(marker)
+            || self.constructed_items.contains(marker)
+            || item_setter_effect(&self.tool_material, &r.name, &r.descriptor, args)
+                != SetterEffect::none()
+            || item_setter_uncarried(&r.name, &r.descriptor, args) != uncarried::ATTRIBUTES
+        {
+            return None;
+        }
+        self.record(r, Some(receiver), args);
+        Some(
+            self.apply_builder_effect(true, marker, SetterEffect::none(), uncarried::ATTRIBUTES, r)
+                .map(|()| receiver.clone()),
+        )
+    }
+
     fn store_food_inputs(
         &mut self,
         r: &MethodRef,
@@ -500,6 +537,42 @@ mod tests {
         );
         assert_eq!(alias, builder);
         (host, builder, item)
+    }
+
+    #[test]
+    fn armor_attribute_store_keeps_counted_producer_opaque() {
+        let (mut host, _, item) = chain();
+        let source = member(
+            "net/minecraft/world/item/equipment/ArmorMaterial",
+            "createAttributes",
+            "(Lnet/minecraft/world/item/equipment/ArmorType;)Lnet/minecraft/world/item/component/ItemAttributeModifiers;",
+        );
+        let store = member(
+            ITEM_PROPERTIES_CLASS,
+            "attributes",
+            "(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;",
+        );
+        assert!(
+            host.capture_food_call(&store, &item, &[unknown_value(&source)])
+                .is_none()
+        );
+        let attributes = host.unknown_host_call(&source).unwrap();
+        let before = host.unknown_host_call_count();
+        assert_eq!(
+            host.capture_food_call(&store, &item, std::slice::from_ref(&attributes))
+                .unwrap()
+                .unwrap(),
+            item
+        );
+        assert_eq!(
+            host.item_property_builders[jar_object::object_key(&item).unwrap()].uncarried(),
+            uncarried::ATTRIBUTES
+        );
+        assert_eq!(host.unknown_host_call_count(), before);
+        assert!(refuse_unknown_value(&attributes).is_err());
+        let wrong = member(&source.owner, "other", &source.descriptor);
+        let wrong = host.unknown_host_call(&wrong).unwrap();
+        assert!(host.capture_food_call(&store, &item, &[wrong]).is_none());
     }
 
     #[test]
