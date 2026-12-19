@@ -3842,6 +3842,24 @@ mod tests {
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
             eprintln!("H6REVIEW {grade} {method}");
         }
+        // Explicit Java 25 metafactory calls. A direct implementation and
+        // Piston's captured signature-polymorphic invoker both stay lazy.
+        // Reuse the exact link site with unsupported handles afterwards.
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        assert_eq!(
+            hotspot(&mut env, &class, "localConverter"),
+            Ok(Some("a!b!2".into()))
+        );
+        assert_eq!(bridge::with(|s| s.host().unknown_host_calls()), before);
+        for method in ["nonLocalConverter", "adaptedConverter"] {
+            let n = bridge::with(|s| s.refusals.len());
+            let error = hotspot(&mut env, &class, method).unwrap_err();
+            assert!(
+                error.contains("java/lang/invoke/LambdaMetafactory#metafactory("),
+                "{method}: {error}"
+            );
+            assert_eq!(bridge::with(|s| s.refusals.len()), n + 1);
+        }
         // A discarded runAsync result needs no Java carrier. The callback stays
         // blocked and every invocation still charges the original key, the calling
         // context and the file epoch. Reuse discardRun with different operands to

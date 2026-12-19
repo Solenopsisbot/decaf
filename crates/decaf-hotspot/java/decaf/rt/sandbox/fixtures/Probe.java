@@ -297,6 +297,41 @@ public final class Probe {
         return "continued";
     }
 
+    public interface Convert { String convert(String value); }
+
+    private static int conversions;
+    private static String convert(String value) { conversions++; return value + "!"; }
+
+    private static java.lang.invoke.CallSite link(MethodType factory, java.lang.invoke.MethodHandle target)
+            throws Throwable {
+        var sam = MethodType.methodType(String.class, String.class);
+        return java.lang.invoke.LambdaMetafactory.metafactory(MethodHandles.lookup(), "convert",
+                factory, sam, target, sam);
+    }
+
+    public static String localConverter() throws Throwable {
+        var sam = MethodType.methodType(String.class, String.class);
+        var implementation = MethodHandles.lookup().findStatic(Probe.class, "convert", sam);
+        var direct = link(MethodType.methodType(Convert.class), implementation);
+        var factory = link(MethodType.methodType(Convert.class, java.lang.invoke.MethodHandle.class),
+                MethodHandles.invoker(sam));
+        Convert a = (Convert) direct.dynamicInvoker().invokeExact();
+        Convert b = (Convert) factory.dynamicInvoker().invokeExact(implementation);
+        if (conversions != 0) throw new AssertionError("eager converter");
+        return a.convert("a") + b.convert("b") + conversions;
+    }
+
+    public static String nonLocalConverter() throws Throwable {
+        link(MethodType.methodType(Convert.class),
+                MethodHandles.lookup().findVirtual(String.class, "trim", MethodType.methodType(String.class)));
+        return "unreachable";
+    }
+
+    public static String adaptedConverter() throws Throwable {
+        link(MethodType.methodType(Convert.class), MethodHandles.identity(String.class));
+        return "unreachable";
+    }
+
     public static String localLookup() throws Exception {
         return MethodHandles.privateLookupIn(Probe.class, MethodHandles.lookup()).lookupClass() == Probe.class
                 ? "local" : "unexpected";

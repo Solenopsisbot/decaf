@@ -522,7 +522,12 @@ final class Policy {
                             ? Action.GUARD
                             : name.startsWith("add") || name.equals("getResourceAsStream")
                             ? Action.REFUSE : Action.PASS;
-            case "java/lang/ModuleLayer$Controller", "java/lang/invoke/LambdaMetafactory",
+            case "java/lang/invoke/LambdaMetafactory" ->
+                    name.equals("metafactory") && type.equals("(Ljava/lang/invoke/MethodHandles$Lookup;"
+                            + "Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;"
+                            + "Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+                            ? Action.GUARD : Action.REFUSE;
+            case "java/lang/ModuleLayer$Controller",
                     "java/lang/invoke/MethodHandleProxies", "java/lang/invoke/ConstantBootstraps",
                     "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",
                     "java/lang/constant/MethodHandleDesc" -> Action.REFUSE;

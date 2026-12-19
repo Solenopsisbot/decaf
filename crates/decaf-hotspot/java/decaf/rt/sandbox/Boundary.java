@@ -1649,6 +1649,8 @@ public final class Boundary {
                     }
                     return handler;
                 }
+            } else if (isStatic && owner.equals("java/lang/invoke/LambdaMetafactory")) {
+                if (!localLambda(args)) throw Bridge.refuse(owner + "#" + name + desc);
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 Class<?> target = (Class<?>) args[0];
                 if (!isRealMixinLookupTarget(target)) requireLocal(target);
@@ -2302,6 +2304,46 @@ public final class Boundary {
 
         private boolean shim(Class<?> type) {
             return lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader && loader.isShim(internal(type));
+        }
+
+        // Explicit metafactory calls have runtime operands. Unlike a normal
+        // invokedynamic bootstrap, no rewrite pass can inspect the implementation
+        // in advance. Keep this check per invocation, including on warm sites.
+        private boolean localLambda(Object[] args) {
+            if (!(lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader)
+                    || !(args[0] instanceof MethodHandles.Lookup caller)
+                    || caller.lookupClass() != lookup.lookupClass() || !caller.hasFullPrivilegeAccess()
+                    || !(args[1] instanceof String method) || !(args[2] instanceof MethodType factory)
+                    || !(args[3] instanceof MethodType sam) || !(args[4] instanceof MethodHandle impl)
+                    || !(args[5] instanceof MethodType instantiated)) return false;
+            Class<?> iface = factory.returnType();
+            if (!iface.isInterface() || iface.getClassLoader() != loader || shim(iface)
+                    || Policy.internal(internal(iface))) return false;
+            try {
+                Method declaration = iface.getDeclaredMethod(method, sam.parameterArray());
+                if (!Modifier.isAbstract(declaration.getModifiers())
+                        || declaration.getReturnType() != sam.returnType()
+                        || memberAction(declaration) != Action.PASS) return false;
+
+                // Piston binds a MethodHandle supplied later by its caller. The
+                // JDK 25 invoker is exactly MethodHandle.invoke at that signature.
+                // It neither resolves a member nor grants access to a new handle.
+                if (factory.parameterCount() == 1 && factory.parameterType(0) == MethodHandle.class
+                        && sam.equals(instantiated) && impl == MethodHandles.invoker(sam)) return true;
+
+                var info = caller.revealDirect(impl);
+                Class<?> target = info.getDeclaringClass();
+                if (target.getClassLoader() != loader || shim(target) || Policy.internal(internal(target))
+                        || target.isHidden()) return false;
+                int kind = info.getReferenceKind();
+                if (kind != java.lang.invoke.MethodHandleInfo.REF_invokeStatic
+                        && !(kind == java.lang.invoke.MethodHandleInfo.REF_invokeVirtual
+                            && (Modifier.isFinal(target.getModifiers()) || Modifier.isFinal(info.getModifiers()))))
+                    return false;
+                return action(target, info.getName(), info.getMethodType().toMethodDescriptorString()) == Action.PASS;
+            } catch (NoSuchMethodException | IllegalArgumentException | LinkageError unavailable) {
+                return false;
+            }
         }
 
         private void requireLocal(Class<?> target) {

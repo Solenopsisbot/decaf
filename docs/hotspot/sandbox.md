@@ -1940,3 +1940,7 @@ bench off "$COLLECTIVE" "$P/facts/fabric.txt" "$B/probe"
 java -Xmx384m -cp "$B/rt" decaf.rt.sandbox.Sweep "$CORPUS"/{fabric,neoforge}/*.jar |
     awk -F '\t' '{ sites += $2 } END { print sites }'
 ```
+
+### Explicit lambda conversion
+
+A direct Java 25 `LambdaMetafactory.metafactory` call checks its lookup and implementation each time. The lookup must belong to the rewritten caller and retain full access. The interface must declare the requested abstract method in the mod loader. A direct mod implementation needs a passable static method or a virtual method with no override possible. A second supported shape captures one `MethodHandle` using the JDK's own `MethodHandles.invoker` for the same SAM and instantiated signature. This adapter only invokes a handle already held by the caller. JVM linkage, invocation, argument conversion and target exceptions remain Java's. Parent implementations, shims, arbitrary adapters, unrelated lookups and explicit `altMetafactory` calls remain refused.
