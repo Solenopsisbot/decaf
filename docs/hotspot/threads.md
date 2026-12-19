@@ -731,7 +731,14 @@ N's threads remain alive:
        target class (so a mixin from mod X that starts a thread inside mod Y's class attributes to
        X, not Y!); otherwise look up the frame's declaring class in `CLASS_OWNER_MODS` (with shared
        JiJ jars returning the sorted set of all surviving root ancestors, **M13′**).
-   - Store the **attribution set** `modIds = sortedUnion(dispatchingMods, constructingClassMods)`.
+   - For executor submissions and tracked future callbacks also include the original callback's
+     class owners, captured before any JDK or supervisor adapter. For a lambda or method reference
+     these are the owners of the bootstrap lookup class, even when the method target lives in a
+     different jar. A callback without mod class metadata contributes no additional IDs.
+   - Store the **attribution set** as the sorted union of the dispatch, submitting or constructing
+     frame, and callback owners. A pool retains its own creation origin for pool lifecycle events.
+     A real `TimerTask` cannot be wrapped without changing its cancellation and clock semantics.
+     Count and refuse a submission that needs a different origin from the timer's fixed worker tag.
    - **Greedy consequence stated plainly (M13′):** When an off-thread refusal occurs, **every mod in
      `modIds` fails**. For a single-parent library L called by mod A, greedy drops both L and A
      instead of cascading through L's users one launch at a time. For a **shared nested JiJ jar**
@@ -1309,11 +1316,17 @@ A ticker cannot spend the whole launch budget. Ordinary future tasks in the same
 full drain. Only an observed untimed edge grants completion. The drain grants no poll permission
 and makes no file writes visible by assumption.
 
-The lifecycle keys, ownership and poison decision for unjoined work are independent of park and
-exit timing. Details of a refusal or write beyond the bound, a later clock-driven tick, or code
-branching on a counted poll can still vary. A post-close event goes to the old session's late
-ledger and may miss the final report snapshot. The submission remains counted and unjoined work
-blocks JVM reuse. The [timing test](../../crates/decaf-hotspot/tests/threads_timing.rs) compares
+For unjoined work the lifecycle keys, ownership and JVM poison decision are independent of
+park and exit timing. **The drain cannot guarantee a complete event history.** A body that runs
+past the cutoff, a later tick, or a branch on a counted poll can still change per-mod results.
+A refusal published before close is attributed normally. After close, the old session's ledger
+records late events. The launcher's `fold_late_events` snapshot adds the failures it sees under
+the separate `bridge: hotspot: late mod-thread event: …` count key. Events arriving after that
+snapshot stay in the old ledger and never appear in the returned report. Consequently the
+affected stages, keys and frequencies can still vary across this boundary. The unjoined work
+remains counted and blocks JVM reuse.
+
+The [timing test](../../crates/decaf-hotspot/tests/threads_timing.rs) compares
 full count keys and attributed refusals for finite bodies released before and during the drain.
 
 ### 7.2 Formal File-Epoch Rules (E1–E5 — M1)
