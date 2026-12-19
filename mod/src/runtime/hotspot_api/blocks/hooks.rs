@@ -18,10 +18,18 @@ impl BlockHooks {
         if self.graph {
             1
         } else if self.register {
-            // The two specialized defaults we model make one more
-            // registerDefaultState call after Block.<init> at offset 61.
-            // FenceBlock invokes it at 91 and TurtleEggBlock at 42.
-            1 + usize::from(matches!(ctor.owner.as_str(), FENCE | TURTLE_EGG))
+            // 26.3 javap: Block.<init> at 61, then these constructors
+            // at 91, 42, 35, 22, 90, 30 and 29 respectively.
+            1 + usize::from(matches!(
+                ctor.owner.as_str(),
+                FENCE
+                    | TURTLE_EGG
+                    | "net/minecraft/world/level/block/SlabBlock"
+                    | "net/minecraft/world/level/block/RotatedPillarBlock"
+                    | "net/minecraft/world/level/block/WallBlock"
+                    | "net/minecraft/world/level/block/CropBlock"
+                    | "net/minecraft/world/level/block/SnowLayerBlock"
+            ))
         } else {
             0
         }

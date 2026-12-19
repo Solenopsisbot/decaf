@@ -9125,6 +9125,12 @@ impl StdHost {
             "minecraft:block" => {
                 self.block_property_builders.get(marker).map(|builder| {
                     let mut properties = block_declaration_properties(builder);
+                    // An intercepted write has already counted. Keep the verified
+                    // domains, but never publish any() as an unknown default.
+                    let default_known = self
+                        .jvm_block_owners
+                        .get(marker)
+                        .is_none_or(|owner| owner.default_known());
                     if !self.unknown_block_state_definitions.contains(marker)
                         && let Some(state) = self.block_state_properties.get(marker)
                     {
@@ -9137,12 +9143,13 @@ impl StdHost {
                             // state: every property at its first possible value (a
                             // `BooleanProperty` is `[true, false]`), unless the class
                             // calls `registerDefaultState` itself (below).
-                            if let Some(default) = property.values.first().cloned() {
+                            if default_known && let Some(default) = property.values.first().cloned()
+                            {
                                 properties.insert(format!("default_state:{name}"), default);
                             }
                         }
                     }
-                    if let Some(defaults) = self.block_default_states.get(marker) {
+                    if default_known && let Some(defaults) = self.block_default_states.get(marker) {
                         for (name, value) in defaults {
                             properties.insert(format!("default_state:{name}"), value.clone());
                         }
