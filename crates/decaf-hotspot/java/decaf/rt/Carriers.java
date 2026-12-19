@@ -247,6 +247,61 @@ public final class Carriers {
         }
     }
 
+    // Only the audited Fabric surface has these exact inheritance and
+    // storage edges. The two interfaces are shims whose defaults route
+    // to Bridge.call. No library default can observe a bare instance.
+    static boolean isBlockStateSurface() {
+        try {
+            String prefix = "net/minecraft/world/level/block/state/";
+            Class<?> block = load("net/minecraft/world/level/block/Block");
+            Class<?> definition = load(prefix + "StateDefinition");
+            Class<?> state = load(prefix + "BlockState");
+            Class<?> base = load(prefix + "BlockBehaviour$BlockStateBase");
+            Class<?> holder = load(prefix + "StateHolder");
+            Class<?> typed = load("net/minecraft/core/TypedInstance");
+            Class<?> fabric = load("net/fabricmc/fabric/api/block/v1/FabricBlockState");
+            if (!isShim(block) || !isShim(definition) || !isShim(state) || !isShim(base)
+                    || !isShim(holder) || !isShim(typed) || !isShim(fabric)
+                    || definition.getSuperclass() != Object.class || definition.getInterfaces().length != 0
+                    || state.getSuperclass() != base || base.getSuperclass() != holder
+                    || holder.getSuperclass() != Object.class || holder.getInterfaces().length != 0
+                    || !Arrays.equals(state.getInterfaces(), new Class<?>[]{fabric})
+                    || !Arrays.equals(base.getInterfaces(), new Class<?>[]{typed})
+                    || typed.getInterfaces().length != 0 || fabric.getInterfaces().length != 0
+                    || !shimChainDeclares(definition, "toString", "()Ljava/lang/String;")
+                    || !shimChainDeclares(state, "equals", "(Ljava/lang/Object;)Z")
+                    || !shimChainDeclares(state, "hashCode", "()I")
+                    || !shimChainDeclares(state, "toString", "()Ljava/lang/String;")) return false;
+            for (Class<?> iface : new Class<?>[]{typed, fabric}) {
+                for (Method m : iface.getDeclaredMethods()) {
+                    if (m.isDefault() && !shimDeclaresMethod(internal(iface), m.getName(), descriptor(m))) return false;
+                }
+            }
+            return pinnedClass(block, "4f2faa33b2d62239e5615d6b7aee9afa2ca80dcb4722e99c7ad2978319e6beee")
+                    && pinnedClass(definition, "afeeba012657f00ab727ed1b176a1ea1f7d2930ea09a6de668226871b6fedf76")
+                    && pinnedClass(state, "2791c794824fbbbc2a0b788758a62c17c423c54b2ee5ba76d40252d78e5e71b7")
+                    && pinnedClass(base, "520e951f8d73e2e96bff9465ecb1fec7fc3f7529c82500719af00ca6bc22ba9e")
+                    && pinnedClass(holder, "673dad021ce7ce2985343e04b4428c2aba58b687a0bc1943f35b91dd35e1e274")
+                    && pinnedClass(typed, "f5f0754eb6e916e9ac0c9aa8b5526d4bd3484eeec95c4450c1e87fd01c046df9")
+                    && pinnedClass(fabric, "e4b872f4282b9cacfd24e704a797120cd56335fa5b61de43856e9eaedf7161d3");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // A constructor may reference a captured BlockStateProperties field
+    // before a getter ever needs its Java object. Apply the same digest
+    // and inheritance checks here, without triggering class initialization.
+    static boolean isCapturedBlockStateProperty(String type) {
+        return switch (type) {
+            case "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                 "net/minecraft/world/level/block/state/properties/IntegerProperty",
+                 "net/minecraft/world/level/block/state/properties/EnumProperty" ->
+                isBlockStatePropertyShim(load(type));
+            default -> false;
+        };
+    }
+
     // The Fabric fdcd7c055 concrete class, its routed superclass and the
     // static field getters are all part of this identity contract.
     static boolean isBlockStatePropertyShim(Class<?> cls) {

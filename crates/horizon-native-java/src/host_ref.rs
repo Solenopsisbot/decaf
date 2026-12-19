@@ -115,6 +115,8 @@ pub struct HostRef {
 enum Payload {
     Callback(crate::callback_marker::Row),
     ServerScope(u64),
+    BlockOwner(String, u64),
+    CreatedProperty(crate::hotspot_api::blocks::created::Created),
     FoodBuild(crate::food_builder::Snapshot),
     // A typed producer, never a parse of a key. A style holds the actual
     // TextColor it stores. This chain has at most one edge.
@@ -771,6 +773,13 @@ pub enum HostKind {
     /// The ordered levels returned by LayeredCauldronBlock.LEVEL.getPossibleValues.
     /// No assumption about the concrete List class.
     CauldronLevels,
+    /// The StateDefinition constructed for one verified JVM block.
+    JvmBlockDefinition,
+    /// One canonical state of a verified JVM block.
+    JvmBlockState,
+    /// One validated BooleanProperty or IntegerProperty factory result,
+    /// distinct even from a same-named static final property.
+    JvmProperty,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3491,7 +3500,50 @@ const KINDS: &[KindInfo] = &[
         canonical: canonical_when_empty,
         methods: &crate::host_events::DECLARED_TYPE_METHODS,
     },
+    KindInfo {
+        kind: HostKind::JvmBlockDefinition,
+        tag: "jvmblockdef",
+        class: ClassRule::Fixed(crate::hotspot_api::blocks::DEFINITION),
+        canonical: always_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::JvmBlockState,
+        tag: "jvmblockstate",
+        class: ClassRule::Fixed(crate::hotspot_api::blocks::STATE),
+        canonical: always_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::JvmProperty,
+        tag: "jvmproperty",
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::hotspot_api::blocks::created::class,
+            declared: |_| &[],
+        },
+        canonical: never_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
 ];
+
+const JVM_BLOCK_METHODS: Methods = Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |h, other, _| {
+        Ok(match other {
+            Value::Host(other)
+                if h.canonical() && other.canonical() && h.same_object(other) == Some(true) =>
+            {
+                Some(true)
+            }
+            Value::Ref(None) => Some(false),
+            _ => None,
+        })
+    },
+    instance_of: instance_of_class,
+    crosses_jars: |_, _| false,
+    compare_to: None,
+};
 
 impl HostKind {
     /// The kind's row: `KINDS` is in declaration order, so the discriminant
@@ -3779,8 +3831,57 @@ impl HostRef {
         }
     }
 
+    pub(crate) fn new_property(row: crate::hotspot_api::blocks::created::Created) -> Self {
+        let mut handle = Self::new(HostKind::JvmProperty, String::new());
+        handle.key = Arc::new(format!("{}:{}", row.tag(), handle.origin()));
+        handle.payload = Some(Arc::new(Payload::CreatedProperty(row)));
+        handle
+    }
+
+    pub(crate) fn created_property(&self) -> Option<&crate::hotspot_api::blocks::created::Created> {
+        match self.payload.as_deref() {
+            Some(Payload::CreatedProperty(row)) if self.kind == HostKind::JvmProperty => Some(row),
+            _ => None,
+        }
+    }
+
+    /// Only a factory result carries the original value domain and session.
+    pub fn property_created_in(&self, session: u64) -> bool {
+        self.created_property()
+            .is_some_and(|row| row.session == session)
+    }
+
+    pub(crate) fn for_block(kind: HostKind, key: impl Into<String>, owner: &HostRef) -> Self {
+        let mut result = Self::new(kind, key);
+        result.payload = Some(Arc::new(Payload::BlockOwner(
+            owner.key().to_owned(),
+            owner.origin(),
+        )));
+        result
+    }
+
+    pub(crate) fn block_origin(&self) -> Option<u64> {
+        match self.payload.as_deref() {
+            Some(Payload::BlockOwner(_, origin)) => Some(*origin),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn block_owner(&self) -> Option<&str> {
+        match self.payload.as_deref() {
+            Some(Payload::BlockOwner(owner, _)) => Some(owner),
+            _ => None,
+        }
+    }
+
     /// Whether two handles equal to this one are the same object.
     pub fn canonical(&self) -> bool {
+        if matches!(
+            self.kind,
+            HostKind::JvmBlockDefinition | HostKind::JvmBlockState
+        ) {
+            return self.block_owner().is_some();
+        }
         (self.kind.info().canonical)(&self.key)
     }
 
@@ -3805,6 +3906,10 @@ impl HostRef {
         }
         if self != other {
             return Some(false);
+        }
+        if self.block_owner() != other.block_owner() || self.block_origin() != other.block_origin()
+        {
+            return None;
         }
         match (self.server_scope(), other.server_scope()) {
             (Some(a), Some(b)) => return Some(a == b),

@@ -346,6 +346,40 @@ once for a present input. It checks the result in the same session. The null
 case returns the fallback without invoking the mapper. Closed levels and
 unknown placeholders remain subject to the bridge's checks.
 
+### Block state definitions
+
+On the pinned Fabric boxed bridge, a JVM block constructor may establish a
+verified state definition. The model checks a single side-effect-free
+`StateDefinition.Builder.add` in the most specific linked override, and
+checks that every static field resolves to a live, captured property.
+An explicit superclass call is accepted only when the 26.3 capture proves
+that the direct vanilla superclass inherits Block's empty implementation.
+The existing constructor route still runs and retains its original counts.
+Unsupported overrides or properties, duplicate names, unknown sources
+and more than 128 combinations keep the original counted boundary.
+
+A verified definition and its states are exact shims. The Java block holds
+its definition, which holds all canonical states. Reverse owner fields keep
+the block alive from any state. This graph needs no session pin. The list
+is for reachability, with no modeled iteration or ordering promise.
+`any()` returns the first combination in the captured value domains, even
+after `registerDefaultState`. Setters use the existing state model with
+validated Boolean, Integer or JVM enum operands. Unmodeled observations still count.
+
+For `BooleanProperty.create(name)` and `IntegerProperty.create(name,min,max)`
+the boxed bridge admits simple names and domains found in the captured value
+table. Every admitted call receives its own unpinned Java object. The model
+uses the allocation identity of the object actually read from the declaring
+field. A property with the same name or range cannot substitute for it.
+Invalid ranges, uncertain property equality and unmodeled property methods
+remain counted.
+
+The initial default is known for Block, BaseEntityBlock,
+HorizontalDirectionalBlock and AbstractChestBlock. Their constructors
+leave the state registered by Block intact. Other verified graphs require
+an explicit accepted default before this getter can answer. Unknown defaults
+and rejected writes count on both transports.
+
 ### Block properties with counted settings
 
 A prepared bridge route can pass a `BlockBehaviour.Properties` builder

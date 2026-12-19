@@ -4859,6 +4859,9 @@ pub struct StdHost {
     pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
+    /// A complete verified declaration belongs to the original JVM object.
+    /// Allocation keys may recur in another session.
+    jvm_block_owners: BTreeMap<String, hotspot_api::blocks::JvmBlockOwner>,
     state_definition_builders: BTreeMap<String, String>,
     block_states: BTreeMap<String, (String, BTreeMap<String, String>)>,
     block_default_states: BTreeMap<String, BTreeMap<String, String>>,
@@ -5383,6 +5386,7 @@ impl StdHost {
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
             block_state_properties: BTreeMap::new(),
+            jvm_block_owners: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
             block_default_states: BTreeMap::new(),
@@ -8286,21 +8290,73 @@ impl StdHost {
         }
     }
 
-    // The 26.3 public static final fields of these two final classes have
-    // distinct (name, kind, ordered values) tuples. A field therefore names
-    // exactly one object. Of the integer properties only the separately
-    // rooted LayeredCauldronBlock.LEVEL is admitted (see color_collection).
+    // The captured object fields below have distinct (name, kind,
+    // ordered values) tuples. The four integer fields below each use
+    // their own captured spelling and ordered domain.
+    // LayeredCauldronBlock.LEVEL has its own audited root in color_collection.
+    // Its captured domain does not establish a LEVEL_CAULDRON alias.
     fn typed_property_class(field: &str) -> Option<&'static str> {
         if field == color_collection::CAULDRON_LEVEL {
             return Self::captured_property_type("LEVEL_CAULDRON");
         }
         Self::captured_property_type(field).filter(|class| {
-            matches!(
-                *class,
-                "net/minecraft/world/level/block/state/properties/BooleanProperty"
-                    | "net/minecraft/world/level/block/state/properties/EnumProperty"
-            )
+            (*class == "net/minecraft/world/level/block/state/properties/IntegerProperty"
+                && matches!(field, "HATCH" | "EGGS" | "AGE_3" | "ROTATION_16"))
+                || matches!(
+                    *class,
+                    "net/minecraft/world/level/block/state/properties/BooleanProperty"
+                        | "net/minecraft/world/level/block/state/properties/EnumProperty"
+                )
         })
+    }
+
+    // Only 26.3 aliases with direct evidence of reference identity.
+    // The Java 25 probe in horizon-java #7 compared FACING by ==. WallBlock.<clinit>
+    // copies the five leading fields at offsets 0..27 and WATERLOGGED at 66..69.
+    // NORTH, for example, uses the EnumProperty<WallSide> value.
+    fn block_property_alias(&self, r: &MethodRef) -> Option<Value> {
+        const SOURCE: &str =
+            "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+        let field = match (r.owner.as_str(), r.name.as_str()) {
+            ("net/minecraft/world/level/block/HorizontalDirectionalBlock", "FACING") => {
+                "HORIZONTAL_FACING"
+            }
+            // CrossCollisionBlock.<clinit> 0..21 copies PipeBlock's
+            // cardinal fields. PipeBlock.<clinit> 0..21 copies these
+            // directly from BlockStateProperties.
+            (
+                "net/minecraft/world/level/block/CrossCollisionBlock",
+                "NORTH" | "EAST" | "SOUTH" | "WEST",
+            ) => {
+                let pipe = "net/minecraft/world/level/block/PipeBlock";
+                if self.linked_classes.contains_key(pipe)
+                    || !self.pack_mixin_configs(pipe).is_empty()
+                {
+                    return None;
+                }
+                r.name.as_str()
+            }
+            ("net/minecraft/world/level/block/WallBlock", "NORTH") => "NORTH_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "EAST") => "EAST_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "WEST") => "WEST_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "SOUTH") => "SOUTH_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "UP" | "WATERLOGGED") => r.name.as_str(),
+            _ => return None,
+        };
+        let class = Self::typed_property_class(field)?;
+        if r.descriptor != format!("L{class};")
+            || self.is_neoforge_game_classes()
+            || [r.owner.as_str(), SOURCE].iter().any(|&owner| {
+                self.linked_classes.contains_key(owner)
+                    || !self.pack_mixin_configs(owner).is_empty()
+            })
+        {
+            return None;
+        }
+        Some(Value::Host(HostRef::new(
+            HostKind::BlockStateProperty,
+            field,
+        )))
     }
 
     fn property_field(value: &Value) -> Option<&str> {
@@ -12103,6 +12159,9 @@ impl Host for StdHost {
                 "property/BlockStateProperties.{}",
                 r.name
             ))));
+        }
+        if let Some(value) = self.block_property_alias(r) {
+            return Ok(value);
         }
         if let Some(value) = self.client_static(r) {
             return value;
@@ -53502,7 +53561,9 @@ mod tests {
         for row in vanilla_block_state_properties::TABLE.lines() {
             let (field, domain) = row.split_once('|').unwrap();
             let class = domain.rsplit_once('|').unwrap().1;
-            if class.ends_with("/IntegerProperty") {
+            if class.ends_with("/IntegerProperty")
+                && !matches!(field, "HATCH" | "EGGS" | "AGE_3" | "ROTATION_16")
+            {
                 assert!(StdHost::typed_property_class(field).is_none());
                 continue;
             }
@@ -53530,8 +53591,104 @@ mod tests {
                 Err(NativeError::UnknownHostCall(_))
             ));
         }
-        assert_eq!(domains.len(), 92);
+        // 51 BooleanProperty, 41 EnumProperty and 4 IntegerProperty.
+        assert_eq!(domains.len(), 96);
         assert!(StdHost::typed_property_class("HAS_BOTTLE_3").is_none());
+    }
+
+    #[test]
+    fn block_property_aliases_keep_the_source_identity_and_record_the_requested_member() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut neo = StdHost::new()
+            .with_neoforge_game_classes(true)
+            .with_strict_unknown_host_calls();
+        let package = "net/minecraft/world/level/block";
+        let source = format!("{package}/state/properties/BlockStateProperties");
+        for (owner, name, target, class) in [
+            (
+                "HorizontalDirectionalBlock",
+                "FACING",
+                "HORIZONTAL_FACING",
+                "EnumProperty",
+            ),
+            ("CrossCollisionBlock", "NORTH", "NORTH", "BooleanProperty"),
+            ("CrossCollisionBlock", "EAST", "EAST", "BooleanProperty"),
+            ("CrossCollisionBlock", "SOUTH", "SOUTH", "BooleanProperty"),
+            ("CrossCollisionBlock", "WEST", "WEST", "BooleanProperty"),
+            ("WallBlock", "UP", "UP", "BooleanProperty"),
+            ("WallBlock", "NORTH", "NORTH_WALL", "EnumProperty"),
+            ("WallBlock", "EAST", "EAST_WALL", "EnumProperty"),
+            ("WallBlock", "WEST", "WEST_WALL", "EnumProperty"),
+            ("WallBlock", "SOUTH", "SOUTH_WALL", "EnumProperty"),
+            ("WallBlock", "WATERLOGGED", "WATERLOGGED", "BooleanProperty"),
+        ] {
+            let alias = MethodRef {
+                owner: format!("{package}/{owner}"),
+                name: name.into(),
+                descriptor: format!("L{package}/state/properties/{class};"),
+            };
+            let direct = MethodRef {
+                owner: source.clone(),
+                name: target.into(),
+                descriptor: alias.descriptor.clone(),
+            };
+            let Value::Host(first) = host.get_static(&alias).unwrap() else {
+                panic!()
+            };
+            assert_eq!(host.calls().last(), Some(&alias));
+            let Value::Host(again) = host.get_static(&alias).unwrap() else {
+                panic!()
+            };
+            let Value::Host(original) = host.get_static(&direct).unwrap() else {
+                panic!()
+            };
+            assert_eq!(first.key(), target);
+            assert_eq!(first.same_object(&again), Some(true));
+            assert_eq!(first.same_object(&original), Some(true));
+            assert!(
+                matches!(neo.get_static(&alias), Err(NativeError::UnknownHostCall(r)) if r == alias)
+            );
+            for owner in [&alias.owner, &source] {
+                let mut mixed = StdHost::new()
+                    .with_strict_unknown_host_calls()
+                    .with_pack_mixin_targets(BTreeMap::from([(
+                        owner.clone(),
+                        vec![("sample.mixins.json".into(), true)],
+                    )]));
+                assert!(
+                    matches!(mixed.get_static(&alias), Err(NativeError::UnknownHostCall(r)) if r == alias)
+                );
+            }
+        }
+        assert_eq!(host.recorded_call_count(), 33);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert_eq!(neo.unknown_host_call_count(), 11);
+
+        for (owner, name, class) in [
+            ("WallBlock", "NORTH", "BooleanProperty"),
+            ("WallBlock", "UP", "EnumProperty"),
+            ("WallBlock", "WATERLOGGED", "Property"),
+            ("WallBlock", "NORTH_WALL", "EnumProperty"),
+            ("WallBlock", "DOWN", "BooleanProperty"),
+            ("HorizontalDirectionalBlock", "FACING", "BooleanProperty"),
+            (
+                "HorizontalDirectionalBlock",
+                "HORIZONTAL_FACING",
+                "EnumProperty",
+            ),
+            ("DirectionalBlock", "FACING", "EnumProperty"),
+            ("CrossCollisionBlock", "NORTH", "EnumProperty"),
+        ] {
+            let member = MethodRef {
+                owner: format!("{package}/{owner}"),
+                name: name.into(),
+                descriptor: format!("L{package}/state/properties/{class};"),
+            };
+            assert!(
+                matches!(host.get_static(&member), Err(NativeError::UnknownHostCall(r)) if r == member)
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 9);
     }
 
     #[test]

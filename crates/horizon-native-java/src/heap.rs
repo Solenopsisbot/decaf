@@ -758,6 +758,7 @@ impl StdHost {
             .chain(self.fabric_rules.builders.keys())
             .chain(self.block_property_builders.keys())
             .chain(self.block_state_properties.keys())
+            .chain(self.jvm_block_owners.keys())
             .chain(self.state_definition_builders.keys())
             .chain(self.block_default_states.keys())
             .chain(self.unknown_block_state_definitions.iter())
@@ -800,6 +801,7 @@ impl StdHost {
         self.fabric_rules.builders.retain(|key, _| keep(key));
         self.block_property_builders.retain(|key, _| keep(key));
         self.block_state_properties.retain(|key, _| keep(key));
+        self.jvm_block_owners.retain(|key, _| keep(key));
         self.state_definition_builders.retain(|key, _| keep(key));
         self.block_default_states.retain(|key, _| keep(key));
         self.unknown_block_state_definitions.retain(|key| keep(key));
@@ -3642,6 +3644,7 @@ mod tests {
             "fabric_rules",
             "block_property_builders",
             "block_state_properties",
+            "jvm_block_owners",
             "state_definition_builders",
             "block_states",
             "block_default_states",

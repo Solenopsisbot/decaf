@@ -3,6 +3,8 @@
 //! calls. Class initialization, handle allocation, and counted answers all
 //! belong to that same runtime. There is no JVM or JNI dependency here.
 
+pub mod blocks;
+
 use super::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
