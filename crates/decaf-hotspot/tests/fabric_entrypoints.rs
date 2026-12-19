@@ -3027,14 +3027,17 @@ public class Stpe {
         "{census}"
     );
 
-    // Scheduling a task on the exact class still counts.
+    // Scheduling on the exact class runs under supervision. The delayed
+    // submission counts, and the unobserved task poisons session reuse.
     let sched = mod_jar("sched.jar", "n.Stpe::schedule");
     let census = launch(&rt, &[&sched], "main", true);
     assert_eq!(census["verdict"], "hollow", "{census}");
     assert_eq!(
         census["counted_calls"],
         json!({
-            "java/util/concurrent/ScheduledThreadPoolExecutor#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;": 1,
+            "hotspot#scheduled delayed/periodic task()V": 1,
+            "hotspot#mod thread not joined()V": 1,
+            "hotspot#mod thread outlived session()V": 1,
         }),
         "{census}"
     );
@@ -3843,10 +3846,15 @@ public class WorkerReport {
     )
     .unwrap();
     let cli = launch(&rt, &[&root], "main", false);
-    let failures = if late {
-        ["mod-thread reportmod late (main): late-worker"]
+    let failures: &[&str] = if late {
+        &["mod-thread reportmod late (main): late-worker"]
     } else {
-        ["mod-thread reportmod (main): worker-caught"]
+        // An already-counted placeholder use fails its owning stage, without
+        // adding a second bridge refusal or charging the host again.
+        &[
+            "mod-thread reportmod (main): worker-caught",
+            "mod-thread reportmod (main): diagnostic-only",
+        ]
     };
     let census = late.then(|| launch(&rt, &[&root], "main", true));
     if !late {
