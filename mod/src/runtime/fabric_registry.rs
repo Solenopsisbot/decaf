@@ -28,6 +28,8 @@ pub(crate) struct SimpleRegistry {
     pub(crate) registry: Value,
     pub(crate) bootstrap: Value,
     counted_at_creation: usize,
+    uninterrupted: Arc<std::sync::atomic::AtomicBool>,
+    add_hooks_exposed: bool,
 }
 
 impl StdHost {
@@ -37,11 +39,42 @@ impl StdHost {
             .find(|row| host_registry::registry_id(&row.registry) == Some(id))
     }
 
+    /// MappedRegistryMixin.init installs the alias check on a new empty
+    /// alias map. It runs before mod listeners. Once the event escapes or
+    /// aliases might exist, neither that check nor listener effects are
+    /// proven. This is per instance and independent of the call log.
+    pub(crate) fn expose_registry_hooks(&mut self, registry: &Value) {
+        if host_registry::is_root_registry(registry) {
+            self.root_add_hooks_exposed = true;
+        } else if let Some(row) = self
+            .simple_registries
+            .iter_mut()
+            .find(|r| r.registry == *registry)
+        {
+            row.add_hooks_exposed = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn register_simple_registry(&mut self, key: &Value, bootstrap: &Value) -> Option<Value> {
+        self.install_simple_registry(
+            key,
+            bootstrap,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    }
+
     /// The HotSpot caller establishes the pinned Fabric registration
     /// phase and verifies the Java SAM. A second creation or an existing
     /// registry with this name is never coalesced with the first.
-    pub fn register_simple_registry(&mut self, key: &Value, bootstrap: &Value) -> Option<Value> {
-        if !self.real_fabric_selection
+    pub fn install_simple_registry(
+        &mut self,
+        key: &Value,
+        bootstrap: &Value,
+        uninterrupted: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Value> {
+        if self.root_add_hooks_exposed
+            || !self.real_fabric_selection
             || self.is_neoforge_game_classes()
             || !matches!(bootstrap, Value::Host(callback) if callback.kind() == HostKind::Callback)
         {
@@ -82,6 +115,8 @@ impl StdHost {
             bootstrap: bootstrap.clone(),
             registry: registry.clone(),
             counted_at_creation: self.unknown_host_call_count(),
+            uninterrupted,
+            add_hooks_exposed: false,
         });
         Some(registry)
     }
@@ -100,7 +135,9 @@ impl StdHost {
         host_registry::registry_id(value)
             .and_then(|id| self.simple_registry(id))
             .is_some_and(|row| {
-                row.registry == *value && self.unknown_host_call_count() == row.counted_at_creation
+                row.registry == *value
+                    && row.uninterrupted.load(std::sync::atomic::Ordering::Acquire)
+                    && self.unknown_host_call_count() == row.counted_at_creation
             })
     }
 
@@ -129,6 +166,12 @@ impl StdHost {
         let Some(registry) = host_registry::registry_id(registry) else {
             return false;
         };
+        if self
+            .simple_registry(registry)
+            .is_none_or(|row| row.add_hooks_exposed)
+        {
+            return false;
+        }
         let location = match (r.name.as_str(), r.descriptor.as_str()) {
             (
                 "register",
@@ -326,6 +369,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn simple_registry_refusal_invalidates_absence_without_a_host_count() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let callback = crate::runtime::callback_marker::test_token("bootstrap");
+        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let registry = host
+            .install_simple_registry(
+                &host_ids::registry_key_of("demo:types"),
+                &callback,
+                valid.clone(),
+            )
+            .unwrap();
+        assert!(host.simple_registry_complete(&registry));
+        valid.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let contains = MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: "containsKey".into(),
+            descriptor: "(Lnet/minecraft/resources/Identifier;)Z".into(),
+        };
+        assert!(matches!(
+            host.invoke_linked_instance(
+                &contains,
+                &registry,
+                &[host_ids::identifier_of_text("demo:a")]
+            ),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+    }
+
+    #[test]
+    fn simple_registry_add_hooks_revoke_target_and_root_writes() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let callback = crate::runtime::callback_marker::test_token("bootstrap");
+        let reg = host
+            .register_simple_registry(&host_ids::registry_key_of("demo:types"), &callback)
+            .unwrap();
+        let expose = |host: &mut StdHost, target: &Value| {
+            let event = host
+                .invoke(
+                    &MethodRef {
+                        owner: "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback"
+                            .into(),
+                        name: "event".into(),
+                        descriptor:
+                            "(Lnet/minecraft/core/Registry;)Lnet/fabricmc/fabric/api/event/Event;"
+                                .into(),
+                    },
+                    std::slice::from_ref(target),
+                )
+                .unwrap();
+            host.invoke_instance(
+                &MethodRef {
+                    owner: "net/fabricmc/fabric/api/event/Event".into(),
+                    name: "register".into(),
+                    descriptor: "(Ljava/lang/Object;)V".into(),
+                },
+                &event,
+                &[crate::runtime::callback_marker::test_token("listener")],
+            )
+            .unwrap();
+        };
+        expose(&mut host, &reg);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        for (name, ret) in [
+            ("register", "java/lang/Object"),
+            ("registerForHolder", "net/minecraft/core/Holder$Reference"),
+        ] {
+            let call = MethodRef {
+                owner: "net/minecraft/core/Registry".into(),
+                name: name.into(),
+                descriptor: format!(
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)L{ret};"
+                ),
+            };
+            assert!(matches!(
+                host.invoke(
+                    &call,
+                    &[
+                        reg.clone(),
+                        host_ids::identifier_of_text("demo:a"),
+                        Value::Host(HostRef::new(HostKind::JarObject, "demo/Item#1"))
+                    ]
+                ),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        assert_eq!(host.unknown_host_call_count(), 2);
+        assert!(host.registrations().is_empty());
+        assert!(
+            host.register_simple_registry(&host_ids::registry_key_of("demo:sibling"), &callback)
+                .is_some()
+        );
+        expose(&mut host, &host_registry::root_registry());
+        assert!(
+            host.register_simple_registry(&host_ids::registry_key_of("demo:last"), &callback)
+                .is_none()
+        );
+        assert_eq!(host.simple_registries.len(), 2);
+    }
+
+    #[test]
     fn simple_registry_has_no_implicit_default_and_keeps_entry_identity() {
         let mut host = StdHost::new()
             .with_real_fabric_selection()
@@ -424,6 +572,11 @@ mod tests {
             host.invoke_instance(&reverse, &registry, std::slice::from_ref(&first)),
             Err(NativeError::UnknownHostCall(_))
         ));
+        let reverse = method("getResourceKey", "(Ljava/lang/Object;)Ljava/util/Optional;");
+        assert!(matches!(
+            host.invoke_instance(&reverse, &registry, std::slice::from_ref(&first)),
+            Err(NativeError::UnknownHostCall(_))
+        ));
         for args in [
             [registry.clone(), id.clone(), second],
             [
@@ -451,13 +604,13 @@ mod tests {
             ),
             Err(NativeError::UnknownHostCall(_))
         ));
-        assert_eq!(host.unknown_host_call_count(), 4);
+        assert_eq!(host.unknown_host_call_count(), 5);
         let display = method("toString", "()Ljava/lang/String;");
         assert!(matches!(
             host.invoke_instance(&display, &registry, &[]),
             Err(NativeError::UnknownHostCall(_))
         ));
-        assert_eq!(host.unknown_host_call_count(), 5);
+        assert_eq!(host.unknown_host_call_count(), 6);
     }
 
     #[test]

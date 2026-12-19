@@ -4915,6 +4915,7 @@ pub struct StdHost {
     /// Root entries and deferred loaders installed by registerSimple, in
     /// insertion order. Never mix these with a jar registry named minecraft:root.
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
+    root_add_hooks_exposed: bool,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5408,6 +5409,7 @@ impl StdHost {
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             simple_registries: Vec::new(),
+            root_add_hooks_exposed: false,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -12907,11 +12909,17 @@ impl Host for StdHost {
                 self.next_fabric_event = self.next_fabric_event.saturating_add(1);
                 Ok(event)
             }
-            // Fabric's per-registry entry-added event: `event(registry)` names
-            // the one event for that registry (the loader keeps a map of them;
-            // this host names the registry in the marker). The game does not
-            // fire it here, so a listener on it is recorded as an event the
-            // game never fires rather than invented.
+            // allEntries registers its callback before walking existing entries.
+            (
+                "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback",
+                "allEntries",
+                _,
+            ) => {
+                if let Some(registry) = args.first() {
+                    self.expose_registry_hooks(registry);
+                }
+                self.unknown_host_call(r)
+            }
             (
                 "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback",
                 "event",
@@ -12924,6 +12932,7 @@ impl Host for StdHost {
                     if registry.kind() == HostKind::Registry
                         && host_registry::registry_class(registry.key()).is_some() =>
                 {
+                    self.expose_registry_hooks(&args[0]);
                     Ok(host_events::fabric_registry_event(registry.key()))
                 }
                 _ => self.unknown_host_call(r),
@@ -14143,6 +14152,9 @@ impl Host for StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
+            self.expose_registry_hooks(receiver);
+        }
         unknown_observation::check_host(self, r, Some(receiver), args)?;
         if let Value::Host(handle) = receiver
             && handle.kind() == HostKind::CauldronLevels

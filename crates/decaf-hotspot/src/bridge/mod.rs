@@ -291,6 +291,9 @@ pub struct SessionLedger {
     teardown_targets: Option<HashSet<u64>>,
     /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
     pub context_refusals: HashMap<ExecContextId, Vec<String>>,
+    // Unlike the per-task windows, a registry observation must survive
+    // destructive reads, task completion and off-thread refusals.
+    registry_window: Option<Arc<AtomicBool>>,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
     pub context_counted: HashMap<ExecContextId, u64>,
     /// Attributed off-thread refusals raised during the active session.
@@ -310,6 +313,19 @@ pub struct SessionLedger {
 }
 
 impl SessionLedger {
+    fn registry_window(&mut self) -> Arc<AtomicBool> {
+        Arc::clone(
+            self.registry_window
+                .get_or_insert_with(|| Arc::new(AtomicBool::new(true))),
+        )
+    }
+
+    fn close_registry_window(&mut self) {
+        if let Some(valid) = self.registry_window.take() {
+            valid.store(false, Ordering::Release);
+        }
+    }
+
     fn teardown_diagnostic(&self) -> bool {
         self.teardown_in_progress
             && self.teardown_targets.as_ref().is_none_or(|targets| {
@@ -334,6 +350,7 @@ impl SessionLedger {
             teardown_in_progress: false,
             teardown_targets: None,
             context_refusals: HashMap::new(),
+            registry_window: None,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
             off_thread_counts: BTreeMap::new(),
@@ -1113,6 +1130,7 @@ pub fn merge_context_outcome(session_id: u64, counted_delta: u64, refusals: Vec<
     if refusals.is_empty() {
         return 0;
     }
+    l.close_registry_window();
     let window = l.context_refusals.entry(exec_ctx).or_default();
     let start = window.len();
     window.extend(refusals);
@@ -1584,6 +1602,7 @@ fn log_diagnostic(text: String, counted: bool) {
         current_exec_context()
     };
     let record_ledger = |l: &mut SessionLedger, active: bool| {
+        l.close_registry_window();
         l.context_refusals
             .entry(exec_ctx)
             .or_default()
@@ -2610,7 +2629,16 @@ impl State {
         }
         let key_root = env.new_global_ref(&key_obj)?;
         let loader_root = env.new_global_ref(&loader_obj)?;
-        let Some(registry) = self.backend.host().register_simple_registry(key, loader) else {
+        let window = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry_window();
+        let Some(registry) = self
+            .backend
+            .host()
+            .install_simple_registry(key, loader, window)
+        else {
             return Ok(None);
         };
         self.backend.host_calls += 1;
@@ -2805,6 +2833,10 @@ impl State {
             }
         }
         if second {
+            self.ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close_registry_window();
             self.refusals
                 .push(horizon_native_java::SECOND_SERVER.to_owned());
         }
@@ -2815,6 +2847,10 @@ impl State {
     /// Count a refusal the bridge itself makes for an embedder's call, and give its reason
     /// back.
     fn counted_refusal(&mut self, reason: String) -> String {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_registry_window();
         self.refusals.push(reason.clone());
         reason
     }
@@ -10389,6 +10425,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
         // never to whatever session happens to be CURRENT_LEDGER.
         if let Some(ledger) = ledger_for_session(tag_sid) {
             let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.close_registry_window();
             let event = AttributedEvent {
                 mod_ids,
                 stage,
@@ -10420,6 +10457,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     }
     let ledger = active_or_bootstrap_ledger();
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    l.close_registry_window();
     if is_reentrant {
         l.reentrant_refusals += 1;
     } else {

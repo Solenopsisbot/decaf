@@ -709,6 +709,10 @@ fn registry_call(
             Some(host.unknown_host_call(r))
         }
         ("getResourceKey", "(Ljava/lang/Object;)Ljava/util/Optional;") => {
+            // Rebuilding the key from entry text loses its original Identifier.
+            if host.is_simple_registry(receiver) {
+                return Some(host.unknown_host_call(r));
+            }
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
