@@ -440,7 +440,9 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "TEMPLATE_CODEC",
                 "Lcom/mojang/serialization/Codec;",
             ) | (
+                // DyeColor.<clinit> at 630..638 stores fromEnum(values).
                 "net/minecraft/core/Direction"
+                    | "net/minecraft/world/item/DyeColor"
                     | "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
                 "CODEC",
                 "Lnet/minecraft/util/StringRepresentable$EnumCodec;",

@@ -142,6 +142,7 @@ public final class DfuCodecs {
     private static final String INGREDIENT = "net/minecraft/world/item/crafting/Ingredient";
     private static final String ITEM_STACK_TEMPLATE = "net/minecraft/world/item/ItemStackTemplate";
     private static final String COMPONENT_SERIALIZATION = "net/minecraft/network/chat/ComponentSerialization";
+    private static final String DYE_COLOR = "net/minecraft/world/item/DyeColor";
     private static final String DIRECTION = "net/minecraft/core/Direction";
     private static final String DECORATION = "net/minecraft/world/level/levelgen/GenerationStep$Decoration";
     private static final String SPAWNER_DATA = "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData";
@@ -724,7 +725,7 @@ public final class DfuCodecs {
                 requireRecordCodecBuilderP1(parent);
                 return true;
             }
-            if ((DECORATION.equals(owner) || DIRECTION.equals(owner)) && "CODEC".equals(name)) {
+            if ((DECORATION.equals(owner) || DIRECTION.equals(owner) || DYE_COLOR.equals(owner)) && "CODEC".equals(name)) {
                 return isShimCodecAvailable(ENUM_CODEC, codecCls, parent);
             }
             if (INGREDIENT.equals(owner) && "CODEC".equals(name)) {
@@ -1066,7 +1067,7 @@ public final class DfuCodecs {
             if (COMMON_INFO.equals(owner) && "MAP_CODEC".equals(name)) {
                 return buildCommonInfoMapCodec(codecCls, parent);
             }
-            if ((DECORATION.equals(owner) || DIRECTION.equals(owner)) && "CODEC".equals(name)) {
+            if ((DECORATION.equals(owner) || DIRECTION.equals(owner) || DYE_COLOR.equals(owner)) && "CODEC".equals(name)) {
                 return allocateShimCodec(ENUM_CODEC, codecCls, parent);
             }
             if (INGREDIENT.equals(owner) && "CODEC".equals(name)) {

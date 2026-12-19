@@ -4425,9 +4425,10 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
-        // Fabric fdcd7c055 declares Direction.CODEC as EnumCodec<Direction>
+        // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
+            || owner == "net/minecraft/world/item/DyeColor"
             || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
@@ -10302,7 +10303,7 @@ pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/util/StringRepresentable$EnumCodec",
         pin: PinPolicy::Always(
-            "pinned for static final Direction.CODEC, GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
+            "pinned for static final Direction.CODEC, DyeColor.CODEC, GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
         ),
         why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
     },

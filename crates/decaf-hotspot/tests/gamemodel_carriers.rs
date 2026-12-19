@@ -15711,6 +15711,54 @@ fn rgb_color_alternative_formats_both_operands_with_dfu() {
 }
 
 #[test]
+fn dye_codec_is_a_distinct_pinned_enum_with_lazy_fields() {
+    registration_probe("dye-codec", |launch, facts| {
+        let result = launch(
+            "dye_enum",
+            r#"
+            Codec<?> dye = net.minecraft.world.item.DyeColor.CODEC;
+            if (dye != net.minecraft.world.item.DyeColor.CODEC || dye == net.minecraft.core.Direction.CODEC
+                    || dye.getClass() != net.minecraft.util.StringRepresentable.EnumCodec.class)
+                throw new AssertionError("static dye codec identity");
+            String expected = dye.getClass().getName() + "@" + Integer.toHexString(dye.hashCode());
+            if (!("Field[color: " + expected + "]").equals(dye.fieldOf("color").toString())
+                    || dye.optionalFieldOf("color").codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent())
+                throw new AssertionError("dye codec fields");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (tag, body, surface, expected) in [
+            (
+                "dye_unpinned",
+                r#"net.minecraft.world.item.DyeColor.CODEC.optionalFieldOf("color");"#,
+                altered.as_path(),
+                "DyeColor#CODEC",
+            ),
+            (
+                "dye_parse",
+                r#"net.minecraft.world.item.DyeColor.CODEC.parse(JavaOps.INSTANCE, "white").result();"#,
+                facts,
+                "StringRepresentable$StringRepresentableCodec#decode",
+            ),
+        ] {
+            let report = launch(tag, body, surface);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(
+                report["failed"][0].as_str().unwrap().contains(expected),
+                "{report}"
+            );
+        }
+    });
+}
+
+#[test]
 fn loot_table_key_uses_resource_key_registration_defaults() {
     registration_probe("loot-key", |launch, facts| {
         let result = launch(
