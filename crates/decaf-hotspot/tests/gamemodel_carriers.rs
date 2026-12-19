@@ -15218,6 +15218,18 @@ public class EnumFields {{
     );
     assert_eq!(values["failed"], serde_json::json!([]), "{values}");
     assert!(hotspot_counts(&values).is_empty(), "{values}");
+    let larger = launch(
+        "large_values",
+        "StringRepresentable.fromValues(() -> new Mode[8]);",
+        &facts,
+    );
+    assert_eq!(larger["failed"].as_array().unwrap().len(), 1, "{larger}");
+    assert!(
+        hotspot_counts(&larger)
+            .iter()
+            .any(|(key, count)| key.contains("StringRepresentable#fromValues") && *count == 1),
+        "{larger}"
+    );
     let unused = launch("enum_unused_unpinned", "mode();", &changed);
     assert_eq!(unused["failed"], serde_json::json!([]), "{unused}");
     assert!(
