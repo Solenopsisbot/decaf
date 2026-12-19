@@ -212,56 +212,19 @@ fn rewrite_cache_mutation_mid_launch_poisons_session() {
     };
     let dir = work("mutate");
     let cache_dir = dir.0.join("cache");
-    let rw_cache = dir.0.join("rewrites");
     let tmp = dir.0.join("tmp");
     fs::create_dir_all(&cache_dir).unwrap();
-    fs::create_dir_all(&rw_cache).unwrap();
     fs::create_dir_all(&tmp).unwrap();
 
     // Pure arithmetic loop (~500-900 ms) inside Main.init gives our harness a clean window
     // right after JarCache.read() touches the `.jarcache` file to mutate it before launch end.
     let jar = compile_main_jar(&dir.0, "rwmut", 400_000_000);
 
-    // 1. Prime the rewrite cache cleanly.
-    let prime = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
-        .env("TMPDIR", &tmp)
-        .env("DECAF_CACHE_DIR", &cache_dir)
-        .env(
-            "DECAF_JVM_OPTS",
-            format!("-Ddecaf.rewrite.cache={}", rw_cache.display()),
-        )
-        .args(["run", "--kind", "fabric", "--facts"])
-        .arg(&inputs.facts)
-        .env("DECAF_SPIKE_FACTS", "1")
-        .arg("--cp")
-        .arg(&inputs.cp)
-        .arg(&jar)
-        .output()
-        .unwrap();
-    assert!(
-        prime.status.success(),
-        "prime failed: {}",
-        String::from_utf8_lossy(&prime.stderr)
-    );
-    let cache_file = fs::read_dir(&rw_cache)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "jarcache"))
-        .expect("primed .jarcache file");
-    let original_bytes = fs::read(&cache_file).unwrap();
-    let old_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-
-    // 2. On warm launches (both normal report and --facts-json), wait for JarCache.read() to
-    //    touch the cache file, mutate it in place, and assert the run is poisoned as `refused`.
+    // --facts-json changes the server arguments and thus the rewrite context.
+    // Prime each mode with the exact command we will run again for the mutation.
     for census in [false, true] {
-        fs::write(&cache_file, &original_bytes).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&cache_file)
-            .unwrap()
-            .set_modified(old_mtime)
-            .unwrap();
+        let rw_cache = dir.0.join(if census { "census" } else { "ordinary" });
+        fs::create_dir(&rw_cache).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
         cmd.env("TMPDIR", &tmp)
             .env("DECAF_CACHE_DIR", &cache_dir)
@@ -280,10 +243,32 @@ fn rewrite_cache_mutation_mid_launch_poisons_session() {
         if census {
             cmd.arg("--facts-json");
         }
+        let prime = cmd.output().unwrap();
+        assert!(
+            prime.status.success(),
+            "census={census}: prime failed: {}",
+            String::from_utf8_lossy(&prime.stderr)
+        );
+        let files: Vec<_> = fs::read_dir(&rw_cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jarcache"))
+            .collect();
+        let [cache_file] = files.as_slice() else {
+            panic!("census={census}: expected one primed .jarcache file: {files:?}");
+        };
+        let mut mutated = fs::read(cache_file).unwrap();
+        let old_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(cache_file)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
         let mut child = cmd.spawn().unwrap();
         let started = std::time::Instant::now();
         loop {
-            let mtime = fs::metadata(&cache_file).unwrap().modified().unwrap();
+            let mtime = fs::metadata(cache_file).unwrap().modified().unwrap();
             if mtime > old_mtime {
                 break;
             }
@@ -301,9 +286,8 @@ fn rewrite_cache_mutation_mid_launch_poisons_session() {
             child.try_wait().unwrap().is_none(),
             "child exited before mid-launch cache mutation"
         );
-        let mut mutated = original_bytes.clone();
         *mutated.last_mut().unwrap() ^= 0x5A;
-        fs::write(&cache_file, &mutated).unwrap();
+        fs::write(cache_file, &mutated).unwrap();
 
         let out = child.wait_with_output().unwrap();
         assert!(
