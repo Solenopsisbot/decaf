@@ -682,6 +682,13 @@ impl StdHost {
                     .map(|(_, value)| value.as_str()),
             );
         }
+        // A live block can still be copied. Keep its original builder only
+        // if a later opaque write is absent from the construction snapshot.
+        if let Some(snapshot) = self.block_property_builders.get(marker)
+            && let Some((builder, _)) = self.later_block_omissions(snapshot)
+        {
+            out.push(builder);
+        }
         // The `ResourceKey` a builder's `setId` stored (or its block/item was built with).
         if let Some(v) = self
             .item_property_builders
@@ -4276,6 +4283,60 @@ mod tests {
         }
         row.set_id(id);
         std::sync::Arc::new(row)
+    }
+
+    #[test]
+    fn only_a_live_block_needing_later_omissions_keeps_its_builder() {
+        use crate::runtime::builder_settings::uncarried;
+        let mut host = StdHost::new();
+        let mut heap = JavaHeap {
+            next_object: 3,
+            ..Default::default()
+        };
+        let factory = |name: &str, args: &str| crate::runtime::MethodRef {
+            owner: crate::runtime::BLOCK_PROPERTIES_CLASS.to_owned(),
+            name: name.to_owned(),
+            descriptor: format!("({args}){}", crate::runtime::BLOCK_PROPERTIES_DESC),
+        };
+        for serial in 0..3 {
+            let key = format!("block/properties/{serial}");
+            assert_eq!(host.invoke(&factory("of", ""), &[]).unwrap(), text(&key));
+            let rows = &mut host.block_property_builders;
+            rows.insert(format!("demo/Block#{serial}"), rows[&key].clone());
+            if serial != 1 {
+                std::sync::Arc::make_mut(rows.get_mut(&key).unwrap())
+                    .mark_uncarried(uncarried::OPAQUE_SOUND_TYPE);
+            }
+        }
+        collect(
+            &mut heap,
+            &mut host,
+            &["demo/Block#0".into(), "demo/Block#1".into()],
+        );
+        let rows = &host.block_property_builders;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows["demo/Block#0"].uncarried(), 0);
+        assert_eq!(rows["demo/Block#1"].uncarried(), 0);
+        assert_eq!(
+            host.later_block_omissions(&rows["demo/Block#0"]),
+            Some(("block/properties/0", uncarried::OPAQUE_SOUND_TYPE))
+        );
+        assert!(!rows.contains_key("block/properties/1"));
+        assert!(!rows.contains_key("block/properties/2"));
+        // A post-collection copy reads the live builder and owns a fresh serial.
+        for name in ["ofFullCopy", "ofLegacyCopy"] {
+            let method = factory(
+                name,
+                "Lnet/minecraft/world/level/block/state/BlockBehaviour;",
+            );
+            let copy = host.invoke(&method, &[text("demo/Block#0")]).unwrap();
+            let row = &host.block_property_builders[crate::runtime::expect_ref(&copy).unwrap()];
+            assert_eq!(row.uncarried(), uncarried::OPAQUE_SOUND_TYPE);
+            assert!(row.block_factory.unwrap().get() > 3);
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        collect(&mut heap, &mut host, &[]);
+        assert!(host.block_property_builders.is_empty());
     }
 
     /// Round 16 (review15 F2): the resident bound charges a builder row what it takes, its key,

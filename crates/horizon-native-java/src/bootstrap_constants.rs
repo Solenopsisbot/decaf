@@ -8,10 +8,91 @@ pub(crate) const PERMISSION_TYPE: &str =
 
 // `MapColor.<clinit>` in the 26.3 server. Other entries still go to the
 // ordinary unknown field policy until their values are modelled.
-fn map_color(name: &str) -> Option<(i32, i32)> {
+pub(crate) fn map_color(name: &str) -> Option<(i32, i32)> {
     match name {
         "ICE" => Some((5, 10_526_975)),
         "WATER" => Some((12, 4_210_943)),
+        _ => None,
+    }
+}
+
+/// Exact field-to-setter pairs used in 26.3 block declarations. These
+/// constant-pool references identify the source of a counted value only.
+/// They do not establish its class, nullness, identity or numeric fields.
+pub(crate) fn opaque_block_setting(setter: &MethodRef, field: &MethodRef) -> Option<u32> {
+    use crate::builder_settings::uncarried;
+
+    if setter.owner != crate::BLOCK_PROPERTIES_CLASS {
+        return None;
+    }
+    match (
+        setter.name.as_str(),
+        setter.descriptor.as_str(),
+        field.owner.as_str(),
+        field.name.as_str(),
+        field.descriptor.as_str(),
+    ) {
+        (
+            "mapColor",
+            "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            MAP_COLOR,
+            "COLOR_BLACK"
+            | "COLOR_BLUE"
+            | "COLOR_BROWN"
+            | "COLOR_CYAN"
+            | "COLOR_GRAY"
+            | "COLOR_GREEN"
+            | "COLOR_LIGHT_BLUE"
+            | "COLOR_LIGHT_GRAY"
+            | "COLOR_LIGHT_GREEN"
+            | "COLOR_MAGENTA"
+            | "COLOR_ORANGE"
+            | "COLOR_PINK"
+            | "COLOR_PURPLE"
+            | "COLOR_RED"
+            | "COLOR_YELLOW"
+            | "GRASS"
+            | "METAL"
+            | "NONE"
+            | "PLANT"
+            | "QUARTZ"
+            | "STONE"
+            | "TERRACOTTA_BLACK"
+            | "TERRACOTTA_BLUE"
+            | "TERRACOTTA_BROWN"
+            | "TERRACOTTA_CYAN"
+            | "TERRACOTTA_GRAY"
+            | "TERRACOTTA_GREEN"
+            | "TERRACOTTA_LIGHT_BLUE"
+            | "TERRACOTTA_LIGHT_GRAY"
+            | "TERRACOTTA_MAGENTA"
+            | "TERRACOTTA_ORANGE"
+            | "TERRACOTTA_PINK"
+            | "TERRACOTTA_PURPLE"
+            | "TERRACOTTA_RED"
+            | "TERRACOTTA_WHITE"
+            | "TERRACOTTA_YELLOW"
+            | "WOOD"
+            | "WOOL",
+            "Lnet/minecraft/world/level/material/MapColor;",
+        ) => Some(uncarried::OPAQUE_MAP_COLOR),
+        (
+            "sound",
+            "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            "net/minecraft/world/level/block/SoundType",
+            "AZALEA_LEAVES" | "BAMBOO" | "BAMBOO_WOOD" | "CALCITE" | "CHAIN" | "CHERRY_LEAVES"
+            | "CHERRY_WOOD" | "CORAL_BLOCK" | "DECORATED_POT" | "DEEPSLATE" | "GLASS" | "GRASS"
+            | "HONEY_BLOCK" | "LANTERN" | "METAL" | "NETHER_WOOD" | "POPLAR_LEAVES" | "ROOTED_DIRT"
+            | "SCAFFOLDING" | "STONE" | "WET_GRASS" | "WOOD" | "WOOL",
+            "Lnet/minecraft/world/level/block/SoundType;",
+        ) => Some(uncarried::OPAQUE_SOUND_TYPE),
+        (
+            "pushReaction",
+            "(Lnet/minecraft/world/level/material/PushReaction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            "net/minecraft/world/level/material/PushReaction",
+            "POPPED",
+            "Lnet/minecraft/world/level/material/PushReaction;",
+        ) => Some(uncarried::OPAQUE_PUSH_REACTION),
         _ => None,
     }
 }

@@ -1509,6 +1509,152 @@ mod tests {
     }
 
     #[test]
+    fn only_captured_map_color_keys_are_canonical_and_pinned() {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default());
+        for key in ["ICE", "WATER", "ice", "WOOD", "UNKNOWN", ""] {
+            let color = HostRef::new(HostKind::MapColor, key);
+            let captured = matches!(key, "ICE" | "WATER");
+            assert_eq!(color.canonical(), captured);
+            assert_eq!(state.should_session_pin(&Value::Host(color)), captured);
+        }
+    }
+
+    /// Exercise generated static getters and the real setter descriptors in
+    /// two bridge sessions. A field without captured identity stays opaque.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_builder_opaque_stores_and_captured_color_pins() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "block_builder_opaque_stores_and_captured_color_pins",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let color = "net/minecraft/world/level/material/MapColor";
+                let sound = "net/minecraft/world/level/block/SoundType";
+                let props = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+                let mut held = Vec::new();
+                for field in ["ICE", "WATER"] {
+                    let mut get = || {
+                        env.call_static_method(
+                            color,
+                            format!("$decaf$get${field}"),
+                            format!("()L{color};"),
+                            &[],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))
+                    };
+                    let first = get()?;
+                    let second = get()?;
+                    assert!(env.is_same_object(&first, &second).unwrap());
+                    for other in previous.iter().chain(&held) {
+                        assert!(!env.is_same_object(&first, other).unwrap());
+                    }
+                    with(|s| {
+                        let value = s
+                            .decode_value(env, &first, &format!("L{color};"))
+                            .ok()
+                            .unwrap();
+                        assert_eq!(value, Value::Host(HostRef::new(HostKind::MapColor, field)));
+                        assert!(s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
+                    });
+                    held.push(env.new_global_ref(&first).unwrap());
+                }
+                previous = held;
+                with(|s| {
+                    let forged = Value::Host(HostRef::new(HostKind::MapColor, "WOOD"));
+                    assert!(matches!(
+                        s.encode_value(env, forged, &format!("L{color};")),
+                        Err(Fail::Refuse(_))
+                    ));
+                });
+                let builder = env
+                    .call_static_method(props, "of", format!("()L{props};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                for (owner, method) in [(color, "mapColor"), (sound, "sound")] {
+                    let value = env
+                        .call_static_method(owner, "$decaf$get$WOOD", format!("()L{owner};"), &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(
+                        env.call_static_method(
+                            "decaf/rt/Placeholders",
+                            "isPlaceholder",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&value)]
+                        )
+                        .and_then(|v| v.z())
+                        .map_err(|_| crate::java_error(env))?
+                    );
+                    let answer = env
+                        .call_method(
+                            &builder,
+                            method,
+                            format!("(L{owner};)L{props};"),
+                            &[JValue::Object(&value)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&builder, &answer).unwrap());
+                    let site = env.new_string("java/lang/Object#hashCode()I").unwrap();
+                    assert!(
+                        env.call_static_method(
+                            "decaf/rt/Placeholders",
+                            "check",
+                            "(Ljava/lang/Object;Ljava/lang/String;)V",
+                            &[JValue::Object(&value), JValue::Object(&site)]
+                        )
+                        .is_err()
+                    );
+                    let error = crate::java_error(env);
+                    assert!(error.contains(&format!("{owner}#WOOD")), "{error}");
+                }
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 2);
+                // Enum constants are real JVM objects. The conversion to a
+                // host argument counts this field once and caches the result.
+                let reaction = "net/minecraft/world/level/material/PushReaction";
+                let popped = env
+                    .get_static_field(reaction, "POPPED", format!("L{reaction};"))
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                for _ in 0..2 {
+                    let answer = env
+                        .call_method(
+                            &builder,
+                            "pushReaction",
+                            format!("(L{reaction};)L{props};"),
+                            &[JValue::Object(&popped)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&builder, &answer).unwrap());
+                    assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 3);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: both sessions have closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn block_state_property_needs_the_verified_fabric_table() {
         let mut facts = Facts::default();
         facts.insert_class(super::super::ENUM_PROPERTY, Shim::default());

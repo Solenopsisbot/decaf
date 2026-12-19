@@ -8071,6 +8071,19 @@ impl StdHost {
             .map(|row| row.to_map())
     }
 
+    /// A constructed block retains the builder it read (26.3
+    /// `BlockBehaviour.<init>`, offset 110). Copy factories consult that
+    /// builder. Keep the link only while it supplies additional omissions.
+    /// The snapshot's id, collision and other facets stay independent.
+    fn later_block_omissions(&self, snapshot: &BuilderSettings) -> Option<(&str, u32)> {
+        let serial = snapshot.block_factory?.get() - 1;
+        let (key, row) = self
+            .block_property_builders
+            .get_key_value(&format!("block/properties/{serial}"))?;
+        let additional = row.uncarried() & uncarried::BLOCK_SETTINGS & !snapshot.uncarried();
+        (additional != 0).then_some((key.as_str(), additional))
+    }
+
     /// Decode a canonical Java `BlockState` into the registered block id and
     /// serialized property values for a game adapter.
     pub fn block_state_content(&self, state: &Value) -> Option<(String, BTreeMap<String, String>)> {
@@ -8890,6 +8903,19 @@ impl StdHost {
         if registry == "minecraft:item" {
             self.count_unencoded_lore(&value, declaration.as_ref());
             self.count_uncarried_item_components(&value, declaration.as_ref());
+        } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
+            && let Some(row) =
+                expect_ref(&value).and_then(|marker| self.block_property_builders.get(marker))
+        {
+            // The native SDK inherits omitted values from the template. Count
+            // each affected setting once per inferred declaration, separately
+            // from the original field reads. An explicit adapter or a refused
+            // inference has no inferred block here.
+            for (kind, key) in uncarried::BLOCK_KEYS {
+                if row.uncarried() & kind != 0 {
+                    self.unknown_host_calls.count(key);
+                }
+            }
         }
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
@@ -14059,10 +14085,17 @@ impl Host for StdHost {
                     });
                 }
                 let marker = format!("block/properties/{}", self.next_property_builder);
-                self.next_property_builder = self.next_property_builder.saturating_add(1);
+                self.next_property_builder = self
+                    .next_property_builder
+                    .checked_add(1)
+                    .ok_or_else(|| allocation_numbers_exhausted(BLOCK_PROPERTIES_CLASS))?;
                 // Past the backstop the builder is untracked for life: counted here (review15 F1).
                 if !open_inferred_builder(&mut self.block_property_builders, &marker) {
                     self.unknown_host_call(r)?;
+                } else if let Some(row) =
+                    builder_row_mut(&mut self.block_property_builders, &marker)
+                {
+                    row.block_factory = std::num::NonZeroUsize::new(self.next_property_builder);
                 }
                 // A copy holds its source block's fields, which the host cannot read (a vanilla
                 // block's live in the game's registry; a jar block's builder may have changed
@@ -14072,10 +14105,26 @@ impl Host for StdHost {
                     "ofFullCopy" => facet::FULL_COPY,
                     _ => 0,
                 };
-                if copied != 0
-                    && let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker)
-                {
-                    row.mark_unknown(copied);
+                if copied != 0 {
+                    // Retain possible omissions from a tracked source. A copy
+                    // reads the original properties, which may have changed
+                    // since construction. We can certify no copied value from
+                    // the snapshot, even if later writes restore every facet
+                    // the declaration does carry.
+                    let omissions = args
+                        .first()
+                        .and_then(expect_ref)
+                        .and_then(|key| self.block_property_builders.get(key))
+                        .map_or(0, |row| {
+                            let later = self
+                                .later_block_omissions(row)
+                                .map_or(0, |(_, kinds)| kinds);
+                            (row.uncarried() & uncarried::BLOCK_SETTINGS) | later
+                        });
+                    if let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker) {
+                        row.mark_unknown(copied);
+                        row.mark_uncarried(omissions);
+                    }
                 }
                 Ok(Value::Ref(Some(marker)))
             }
@@ -35049,6 +35098,89 @@ impl<H: Host> Runtime<'_, H> {
         answer
     }
 
+    /// The 26.3 mapColor(MapColor) setter captures its argument. sound(SoundType)
+    /// and pushReaction(PushReaction) store their references. None of these
+    /// setters compares the argument, calls it, or reads through it. Their only
+    /// result is the original builder. Keep the counted source opaque, including
+    /// on a subsequent read, and change only the affected setting. In particular
+    /// the DyeColor overload, which must read its operand, cannot take this path.
+    #[inline(never)]
+    fn store_opaque_block_property(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<bool, NativeError> {
+        let (Value::Ref(Some(marker)), [arg]) = (receiver, args) else {
+            return Ok(false);
+        };
+        let Some(source) = unknown_value_call(arg) else {
+            return Ok(false);
+        };
+        let Some(setting) = bootstrap_constants::opaque_block_setting(r, &source) else {
+            return Ok(false);
+        };
+        // Only the standard host's own factory builders, with no jar
+        // definition, injection, or override in the path of this store.
+        if self.modify_hooks.is_some()
+            || self.anchor_hooks.is_some()
+            || self.invoke_hooks.is_some()
+            || self.check_shape_probes
+            || ["java/lang/Object", r.owner.as_str(), source.owner.as_str()]
+                .iter()
+                .any(|&class| {
+                    self.classes.contains_key(class)
+                        || self.linked.contains_key(class)
+                        || self.is_unloadable_by_name(class)
+                        || (self.has_mixin_for_target(class)
+                            && (class != BLOCK_PROPERTIES_CLASS
+                                || !self.block_property_mixins_are_accessors()))
+                })
+        {
+            return Ok(false);
+        }
+        let before = self.host.counted_unknown_calls();
+        let Some(host) = self.host.as_std_host_mut() else {
+            return Ok(false);
+        };
+        if host.strict_unknown_host_calls
+            || host.counted_unknown_method_calls(&source) == 0
+            || marker
+                .strip_prefix("block/properties/")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(|n| n >= host.next_property_builder)
+            || !host.block_property_builders.contains_key(marker)
+        {
+            return Ok(false);
+        }
+        // The normal setter audit in block_setter_effect must also agree that
+        // this changes none of the settings read by the declaration or collision.
+        if block_setter_effect(&r.name, &r.descriptor, args) != SetterEffect::none() {
+            return Ok(false);
+        }
+        let (name, descriptor) = match setting {
+            uncarried::OPAQUE_MAP_COLOR => ("mapColor", "Ljava/util/function/Function;"),
+            uncarried::OPAQUE_SOUND_TYPE => ("soundType", source.descriptor.as_str()),
+            uncarried::OPAQUE_PUSH_REACTION => ("pushReaction", source.descriptor.as_str()),
+            _ => return Ok(false),
+        };
+        let field = MethodRef {
+            owner: r.owner.clone(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let Some(key) = instance_field_key(receiver, &field) else {
+            return Ok(false);
+        };
+        host.record(r, Some(receiver), args);
+        host.apply_builder_effect(false, marker, SetterEffect::none(), setting, r)?;
+        // A prior putfield must not answer a stale value after this write.
+        // Fall through to the host's counted getfield for this member only.
+        self.fields.remove(&key);
+        self.invalidate_static_graph_after_known_call(before, args);
+        Ok(true)
+    }
+
     /// Host models cannot inspect an opaque argument. Forward it through a
     /// counted boundary before any model can branch, throw or commit effects.
     /// Jar bodies may forward it through bytecode until an observing opcode.
@@ -35061,6 +35193,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
         stack: &mut Vec<Value>,
+        prepared_site: bool,
     ) -> Result<bool, NativeError> {
         let opaque_argument = args.iter().any(is_unknown_value);
         if !opaque_argument
@@ -35094,6 +35227,20 @@ impl<H: Host> Runtime<'_, H> {
         self.check_unknown_array_observation(r, receiver, args)?;
         if !opaque_argument {
             return Ok(false);
+        }
+        // Restrict this operation to HostContext's prepared routes. The
+        // bridge supplies a JVM-checked receiver. An interpreted jar frame
+        // can present a String spelling a live builder marker, so it keeps
+        // the normal opaque-argument policy even if it copies a site name.
+        if prepared_site
+            && opcode == 0xb6
+            && r.owner == BLOCK_PROPERTIES_CLASS
+            && let Some(receiver) = receiver
+            && self.store_opaque_block_property(r, receiver, args)?
+        {
+            self.calls += 1;
+            stack.push(receiver.clone());
+            return Ok(true);
         }
         // A modelled primitive predicate must not turn an opaque reference
         // into a neutral boolean or integer that bytecode can branch on.
@@ -45771,6 +45918,7 @@ impl<H: Host> Runtime<'_, H> {
     fn invoke_method_instruction(
         &mut self,
         op: u8,
+        prepared_site: bool,
         file: &ClassFile,
         class: &str,
         method: &str,
@@ -45865,7 +46013,14 @@ impl<H: Host> Runtime<'_, H> {
         {
             frame_modified_identity = true;
         }
-        if self.dispatch_unknown_arguments(&r, op, receiver.as_ref(), &args, stack)? {
+        if self.dispatch_unknown_arguments(
+            &r,
+            op,
+            receiver.as_ref(),
+            &args,
+            stack,
+            prepared_site,
+        )? {
             return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
         }
         if self.check_shape_probes
@@ -49069,6 +49224,7 @@ impl<H: Host> Runtime<'_, H> {
                     primitive_origin::take_return_unproven();
                     let invoked = self.invoke_method_instruction(
                         op,
+                        prepared.is_some(),
                         file,
                         class,
                         method,

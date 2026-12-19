@@ -346,6 +346,34 @@ once for a present input. It checks the result in the same session. The null
 case returns the fallback without invoking the mapper. Closed levels and
 unknown placeholders remain subject to the bridge's checks.
 
+### Block properties with counted settings
+
+A prepared bridge route can pass a `BlockBehaviour.Properties` builder
+a counted static
+`MapColor`, `SoundType` or `PushReaction.POPPED` field on the single-argument
+overloads that store the value without inspecting it. Ordinary interpreted
+jar frames retain the counted boundary. The runtime checks the producing
+field, the setter descriptor and the live factory builder. The call returns
+that same builder with its other settings intact. The static read still
+counts, and observing the placeholder still refuses. A later read of the
+affected builder field counts even if a direct write preceded the setter.
+
+The inferred block declaration omits these settings, so the native SDK
+uses the template values. Each successful inference counts each affected
+kind once, even after repeated writes. A copy retains possible omissions
+from the source block's construction settings and any later counted
+writes on its original builder. Later writes leave the already constructed
+block's own declaration unchanged. The usual refusal to infer a block
+with unknown required settings still applies.
+
+For the piston reaction, a real enum constant comes from the
+generated JVM initializer. The host counts its conversion to a model
+argument and makes no assumption about the enum's ordinal.
+
+The captured `MapColor.ICE` and `MapColor.WATER` fields keep one Java
+object each throughout a bridge session. No other color or sound acquires
+a static identity from a block declaration.
+
 ### Static block properties on Fabric
 
 The pinned 26.3 bridge returns typed handles for the 51 boolean and 41 enum

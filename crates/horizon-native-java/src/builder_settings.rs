@@ -123,7 +123,7 @@ pub(crate) mod facet {
     }
 }
 
-/// What an item record holds that its inferred declaration cannot carry (review17 F5). The
+/// Settings outside the inferred declaration's vocabulary. The item (review17 F5)
 /// declaration is `minecraft:stick` plus `max_stack_size`, `rarity`, the crafting remainder, the
 /// lore and the jar's own component types; anything else the builder set (a `FOOD`, an
 /// `EQUIPPABLE`, a tool's `MAX_DAMAGE`, a description id) is missing from the declared item, so
@@ -141,7 +141,31 @@ pub(crate) mod uncarried {
     pub(crate) const FIRE_RESISTANT: u32 = 1 << 8;
     pub(crate) const OTHER: u32 = 1 << 9;
 
-    /// Every kind with the unknown-call key its declaration is counted under.
+    // A block builder accepted a counted setting outside the declaration's
+    // vocabulary. Keep omissions separate from facet::ALL, which an unrelated
+    // unmodelled method can set. An ordinary later setter still leaves that
+    // setting absent from the declaration, whatever its final value.
+    pub(crate) const OPAQUE_MAP_COLOR: u32 = 1 << 10;
+    pub(crate) const OPAQUE_SOUND_TYPE: u32 = 1 << 11;
+    pub(crate) const OPAQUE_PUSH_REACTION: u32 = 1 << 12;
+    pub(crate) const BLOCK_SETTINGS: u32 =
+        OPAQUE_MAP_COLOR | OPAQUE_SOUND_TYPE | OPAQUE_PUSH_REACTION;
+    pub(crate) const BLOCK_KEYS: [(u32, &str); 3] = [
+        (
+            OPAQUE_MAP_COLOR,
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested map color",
+        ),
+        (
+            OPAQUE_SOUND_TYPE,
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds",
+        ),
+        (
+            OPAQUE_PUSH_REACTION,
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested push reaction",
+        ),
+    ];
+
+    /// Every item kind with the unknown-call key its declaration is counted under.
     pub(crate) const KEYS: [(u32, &str); 10] = [
         (
             MAX_DAMAGE,
@@ -222,6 +246,10 @@ pub(crate) struct BuilderSettings {
     unknown: u32,
     /// The [`uncarried`] kinds the builder set: what an inferred declaration would drop.
     uncarried: u32,
+    /// One-based serial of the original block factory builder, preserved by
+    /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
+    /// An ordinary registration still sees only the constructor snapshot.
+    pub(crate) block_factory: Option<std::num::NonZeroUsize>,
 }
 
 impl BuilderSettings {
@@ -261,7 +289,7 @@ impl BuilderSettings {
         self.uncarried
     }
 
-    /// Note that the builder set components of the [`uncarried`] `kinds`.
+    /// Note that the builder set values of the [`uncarried`] `kinds`.
     pub(crate) fn mark_uncarried(&mut self, kinds: u32) {
         self.uncarried |= kinds;
     }

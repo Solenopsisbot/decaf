@@ -1922,8 +1922,8 @@ impl HostContext<'_, '_> {
         // model that counts (an unmodelled shape in `Shapes.or`) taints what the
         // counted call could reach (#718) and marks its result (#705) exactly as
         // the general route would. Every pattern below requires concrete model
-        // operands, so an unknown-value argument always takes the general route,
-        // which refuses it.
+        // operands, so an unknown-value argument always takes the general route.
+        // Only that route may store a counted block setting without observing it.
         if let Some(fast) = route.fast
             && rt.can_direct_dispatch(route, fast, receiver, args)
         {
@@ -2290,6 +2290,826 @@ mod tests {
             StdHost::new(),
             Arc::new(Routes::default()),
         )
+    }
+
+    #[test]
+    fn counted_block_fields_can_be_stored_but_not_observed() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let properties = |name: &str, parameters: &str| {
+            member(
+                BLOCK_PROPERTIES_CLASS,
+                name,
+                &format!("({parameters}){BLOCK_PROPERTIES_DESC}"),
+            )
+        };
+        let builder = ctx
+            .call_member(Access::Static, properties("of", ""), None, &[])
+            .unwrap();
+        let marker = expect_ref(&builder).unwrap();
+        let strength = properties("strength", "FF");
+        assert_eq!(
+            ctx.call_member(
+                Access::Virtual,
+                strength,
+                Some(&builder),
+                &[Value::Float(2.0), Value::Float(3.0)]
+            )
+            .unwrap(),
+            builder
+        );
+        let mut expected = 0;
+        let sound = "net/minecraft/world/level/block/SoundType";
+        for (owner, name, method, kind) in [
+            (sound, "WET_GRASS", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "CORAL_BLOCK", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "ROOTED_DIRT", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "HONEY_BLOCK", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (
+                bootstrap_constants::MAP_COLOR,
+                "WOOD",
+                "mapColor",
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                "net/minecraft/world/level/block/SoundType",
+                "WOOD",
+                "sound",
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
+            (
+                "net/minecraft/world/level/material/PushReaction",
+                "POPPED",
+                "pushReaction",
+                uncarried::OPAQUE_PUSH_REACTION,
+            ),
+            (
+                bootstrap_constants::MAP_COLOR,
+                "COLOR_GRAY",
+                "mapColor",
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+        ] {
+            let desc = format!("L{owner};");
+            let source = member(owner, name, &desc);
+            let value = ctx
+                .call_member(Access::GetStatic, source.clone(), None, &[])
+                .unwrap();
+            assert_eq!(unknown_value_call(&value).as_ref(), Some(&source));
+            let before = ctx.host().unknown_host_call_count();
+            let setter = properties(method, &desc);
+            let result = ctx
+                .call_member(
+                    Access::Virtual,
+                    setter.clone(),
+                    Some(&builder),
+                    std::slice::from_ref(&value),
+                )
+                .unwrap();
+            assert_eq!(result, builder);
+            assert_eq!(ctx.host().calls().last(), Some(&setter));
+            expected |= kind;
+            let row = &ctx.host().block_property_builders[marker];
+            assert_eq!(row.uncarried(), expected);
+            assert_eq!(row.unknown_bits(), 0);
+            assert!(matches!(
+                ctx.call_member(Access::Virtual, member("java/lang/Object", "hashCode", "()I"), Some(&value), &[]),
+                Err(NativeError::UnknownValueUsed { call }) if call == source
+            ));
+            assert_eq!(ctx.host().unknown_host_call_count(), before);
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 8);
+        assert_eq!(
+            ctx.host().block_properties(marker).unwrap()["destroyTime"],
+            "2"
+        );
+        assert_eq!(
+            ctx.host().block_properties(marker).unwrap()["explosionResistance"],
+            "3"
+        );
+        assert_eq!(
+            ctx.call_member(
+                Access::Virtual,
+                properties("noOcclusion", ""),
+                Some(&builder),
+                &[]
+            )
+            .unwrap(),
+            builder
+        );
+        assert_eq!(
+            ctx.host().block_properties(marker).unwrap()["noOcclusion"],
+            "true"
+        );
+        let field = member(
+            BLOCK_PROPERTIES_CLASS,
+            "soundType",
+            "Lnet/minecraft/world/level/block/SoundType;",
+        );
+        let answer = ctx
+            .call_member(Access::GetField, field.clone(), Some(&builder), &[])
+            .unwrap();
+        assert_eq!(unknown_value_call(&answer), Some(field));
+        assert_eq!(ctx.host().unknown_host_call_count(), 9);
+    }
+
+    fn block_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn block_properties_method(name: &str, params: &str) -> MethodRef {
+        block_member(
+            BLOCK_PROPERTIES_CLASS,
+            name,
+            &format!("({params}){BLOCK_PROPERTIES_DESC}"),
+        )
+    }
+
+    #[test]
+    fn opaque_block_stores_invalidate_only_the_written_field() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let builder = ctx
+            .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+            .unwrap();
+        let id = block_member(
+            BLOCK_PROPERTIES_CLASS,
+            "id",
+            "Lnet/minecraft/resources/ResourceKey;",
+        );
+        ctx.call_member(
+            Access::PutField,
+            id.clone(),
+            Some(&builder),
+            &[Value::Ref(None)],
+        )
+        .unwrap();
+        for (owner, name, setter, field, field_type) in [
+            (
+                bootstrap_constants::MAP_COLOR,
+                "WOOD",
+                "mapColor",
+                "mapColor",
+                "Ljava/util/function/Function;",
+            ),
+            (
+                "net/minecraft/world/level/block/SoundType",
+                "WOOD",
+                "sound",
+                "soundType",
+                "Lnet/minecraft/world/level/block/SoundType;",
+            ),
+            (
+                "net/minecraft/world/level/material/PushReaction",
+                "POPPED",
+                "pushReaction",
+                "pushReaction",
+                "Lnet/minecraft/world/level/material/PushReaction;",
+            ),
+        ] {
+            let field = block_member(BLOCK_PROPERTIES_CLASS, field, field_type);
+            let desc = format!("L{owner};");
+            ctx.call_member(
+                Access::PutField,
+                field.clone(),
+                Some(&builder),
+                &[Value::Ref(None)],
+            )
+            .unwrap();
+            assert_eq!(
+                ctx.call_member(Access::GetField, field.clone(), Some(&builder), &[])
+                    .unwrap(),
+                Value::Ref(None)
+            );
+            let arg = ctx
+                .call_member(
+                    Access::GetStatic,
+                    block_member(owner, name, &desc),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                ctx.call_member(
+                    Access::Virtual,
+                    block_properties_method(setter, &desc),
+                    Some(&builder),
+                    &[arg]
+                )
+                .unwrap(),
+                builder
+            );
+            let answer = ctx
+                .call_member(Access::GetField, field.clone(), Some(&builder), &[])
+                .unwrap();
+            assert_eq!(unknown_value_call(&answer), Some(field));
+            assert_eq!(
+                ctx.call_member(Access::GetField, id.clone(), Some(&builder), &[])
+                    .unwrap(),
+                Value::Ref(None)
+            );
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 6);
+    }
+
+    #[test]
+    fn inferred_blocks_count_omitted_settings_per_snapshot() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let registry = ctx
+            .runtime
+            .host
+            .get_static(&block_member(
+                "net/minecraft/core/registries/BuiltInRegistries",
+                "BLOCK",
+                "Lnet/minecraft/core/DefaultedRegistry;",
+            ))
+            .unwrap();
+        let build = |host: &mut StdHost, builder: &Value, id: &str, serial: usize| {
+            let block = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("demo/Block#{serial}"),
+            ));
+            host.invoke_instance(
+                &block_properties_method("setId", "Lnet/minecraft/resources/ResourceKey;"),
+                builder,
+                &[host_ids::resource_key_named(
+                    "minecraft:block",
+                    &format!("demo:{id}"),
+                )],
+            )
+            .unwrap();
+            host.invoke_instance(
+                &block_member(
+                    BLOCK_CLASS,
+                    "<init>",
+                    &format!("({BLOCK_PROPERTIES_DESC})V"),
+                ),
+                &block,
+                std::slice::from_ref(builder),
+            )
+            .unwrap();
+            block
+        };
+        let register = |host: &mut StdHost, id: &str, block: &Value| {
+            let method = block_member(
+                "net/minecraft/core/Registry",
+                "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            );
+            assert_eq!(
+                host.invoke(
+                    &method,
+                    &[
+                        registry.clone(),
+                        identifier_value("demo", id),
+                        block.clone()
+                    ]
+                )
+                .unwrap(),
+                *block
+            );
+            matches!(
+                host.registrations().last().unwrap().declaration,
+                Some(RegistryDeclaration::Block { .. })
+            )
+        };
+        let check = |host: &StdHost, expected: [usize; 3]| {
+            let actual = uncarried::BLOCK_KEYS
+                .map(|(_, key)| host.unknown_host_calls.get(key).copied().unwrap_or(0));
+            assert_eq!(actual, expected, "{:?}", host.unknown_host_calls());
+        };
+
+        let builder = ctx
+            .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+            .unwrap();
+        let color_desc = format!("L{};", bootstrap_constants::MAP_COLOR);
+        let ice = ctx
+            .call_member(
+                Access::GetStatic,
+                block_member(bootstrap_constants::MAP_COLOR, "ICE", &color_desc),
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            ctx.call_member(
+                Access::Virtual,
+                block_properties_method("mapColor", &color_desc),
+                Some(&builder),
+                std::slice::from_ref(&ice)
+            )
+            .unwrap(),
+            builder
+        );
+        let known = build(ctx.runtime.host, &builder, "known", 1);
+        for (owner, name, setter) in [
+            (bootstrap_constants::MAP_COLOR, "WOOD", "mapColor"),
+            (bootstrap_constants::MAP_COLOR, "COLOR_GRAY", "mapColor"),
+            ("net/minecraft/world/level/block/SoundType", "WOOD", "sound"),
+            (
+                "net/minecraft/world/level/material/PushReaction",
+                "POPPED",
+                "pushReaction",
+            ),
+        ] {
+            let desc = format!("L{owner};");
+            let arg = ctx
+                .call_member(
+                    Access::GetStatic,
+                    block_member(owner, name, &desc),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                ctx.call_member(
+                    Access::Virtual,
+                    block_properties_method(setter, &desc),
+                    Some(&builder),
+                    &[arg]
+                )
+                .unwrap(),
+                builder
+            );
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 4);
+        let host = &mut *ctx.runtime.host;
+        let opaque = build(host, &builder, "opaque", 2);
+        // The first block retains its earlier row when the builder changes.
+        assert!(register(host, "known", &known));
+        check(host, [0, 0, 0]);
+        assert!(register(host, "opaque", &opaque));
+        check(host, [1, 1, 1]);
+        assert_eq!(host.unknown_host_call_count(), 7);
+
+        // An explicit adapter and an unknown required facet both leave no
+        // inferred declaration. The unknown facet keeps its own count.
+        host.declared_registrations
+            .insert("minecraft:block/demo:explicit".into());
+        let explicit = build(host, &builder, "explicit", 3);
+        assert!(!register(host, "explicit", &explicit));
+        check(host, [1, 1, 1]);
+        assert_eq!(host.unknown_host_call_count(), 7);
+        let params = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
+        for (serial, factory, source) in [(4, "ofFullCopy", &opaque), (6, "ofLegacyCopy", &known)] {
+            let copy = host
+                .invoke(
+                    &block_properties_method(factory, params),
+                    // Both copies have all three omissions, including one
+                    // from a block built before the opaque stores.
+                    std::slice::from_ref(source),
+                )
+                .unwrap();
+            let before = host.unknown_host_call_count();
+            let id = format!("unknown_{serial}");
+            let block = build(host, &copy, &id, serial);
+            assert!(!register(host, &id, &block));
+            assert_eq!(host.unknown_host_call_count(), before + 1);
+            // Restore just the facets needed for inference. Rewriting the
+            // color still cannot add it to the declaration's vocabulary.
+            for (name, args, values) in [
+                ("noCollision", "", vec![]),
+                ("strength", "F", vec![Value::Float(1.0)]),
+                ("friction", "F", vec![Value::Float(0.6)]),
+                ("requiresCorrectToolForDrops", "", vec![]),
+                ("mapColor", color_desc.as_str(), vec![ice.clone()]),
+            ] {
+                host.invoke_instance(&block_properties_method(name, args), &copy, &values)
+                    .unwrap();
+            }
+            let id = format!("restored_{serial}");
+            let restored = build(host, &copy, &id, serial + 1);
+            assert!(register(host, &id, &restored));
+            assert_eq!(host.unknown_host_call_count(), before + 4);
+        }
+        check(host, [3, 3, 3]);
+        // An unknown setter sets facet::ALL, never an omission bit.
+        let unrelated = host
+            .invoke(&block_properties_method("of", ""), &[])
+            .unwrap();
+        host.invoke_instance(
+            &block_properties_method("setFlammable", ""),
+            &unrelated,
+            &[],
+        )
+        .unwrap();
+        let row = &host.block_property_builders[expect_ref(&unrelated).unwrap()];
+        assert_eq!(row.unknown_bits(), facet::ALL);
+        assert_eq!(row.uncarried(), 0);
+    }
+
+    /// Produce an actual CLASS-retained @Mixin plus a concrete getter,
+    /// an @Accessor interface or an adversarial variant. No fixture names
+    /// enter the production selection.
+    fn property_mixin_bytes(field: &str, method: &str, interface: bool, injector: bool) -> Vec<u8> {
+        let mut out = mixin_class_bytes("demo/mixin/Extras", BLOCK_PROPERTIES_CLASS);
+        let annotation = out.split_off(out.len() - 20);
+        out.truncate(out.len() - 14);
+        // Additional UTF8s #9..#18, name/type #19 and fieldref #20.
+        out[8..10].copy_from_slice(&21u16.to_be_bytes());
+        for s in [
+            field,
+            "Ljava/lang/Object;",
+            method,
+            "()Ljava/lang/Object;",
+            "Code",
+            "RuntimeVisibleAnnotations",
+            "Lorg/spongepowered/asm/mixin/Unique;",
+            "Lorg/spongepowered/asm/mixin/gen/Accessor;",
+            if injector {
+                "Lorg/spongepowered/asm/mixin/injection/Inject;"
+            } else {
+                "unused"
+            },
+            "RuntimeInvisibleAnnotations",
+        ] {
+            out.push(1);
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        out.extend_from_slice(&[12, 0, 9, 0, 10, 9, 0, 2, 0, 19]);
+        if interface {
+            out.extend_from_slice(&[
+                6, 1, 0, 2, 0, 4, 0, 0, 0, 0, 0, 1, // public abstract interface, one method
+                4, 1, 0, 11, 0, 12, 0, 1, 0, 14, 0, 0, 0, 11, 0, 1, 0, 16, 0, 1, 0, 7, b's', 0,
+                9, // @Accessor(field)
+            ]);
+        } else {
+            out.extend_from_slice(&[
+                0,
+                0x21,
+                0,
+                2,
+                0,
+                4,
+                0,
+                0,
+                0,
+                1, // class with one @Unique field
+                0,
+                2,
+                0,
+                9,
+                0,
+                10,
+                0,
+                1,
+                0,
+                14,
+                0,
+                0,
+                0,
+                6,
+                0,
+                1,
+                0,
+                15,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+                0,
+                11,
+                0,
+                12,
+                0,
+                if injector { 2 } else { 1 }, // getter
+                0,
+                13,
+                0,
+                0,
+                0,
+                17,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                0,
+                5,
+                0x2a,
+                0xb4,
+                0,
+                20,
+                0xb0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            if injector {
+                // A method with an invisible injection annotation cannot
+                // qualify even if its bytecode has the shape of a getter.
+                out.extend_from_slice(&[0, 18, 0, 0, 0, 6, 0, 1, 0, 17, 0, 0]);
+            }
+        }
+        out.extend_from_slice(&[0, 1]);
+        out.extend_from_slice(&annotation);
+        out
+    }
+
+    #[test]
+    fn opaque_block_stores_accept_only_disjoint_accessor_mixins() {
+        for (field, method, interface, injector, allowed) in [
+            ("extra", "getExtra", false, false, true),
+            ("extra", "getExtra", true, false, true),
+            ("soundType", "getExtra", false, false, false),
+            ("mapColor", "getExtra", true, false, false),
+            ("extra", "pushReaction", false, false, false),
+            ("extra", "getExtra", false, true, false),
+        ] {
+            let bytes = property_mixin_bytes(field, method, interface, injector);
+            let jar=jar_from_entries(&[
+                ("demo/mixin/Extras.class",&bytes),
+                ("demo.mixins.json",br#"{"package":"demo.mixin","mixins":["Extras"]}"#),
+                ("fabric.mod.json",br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#)
+            ]);
+            let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+            let mut ctx = session.enter();
+            assert!(ctx.runtime.has_mixin_for_target(BLOCK_PROPERTIES_CLASS));
+            assert_eq!(
+                ctx.runtime.block_property_mixins_are_accessors(),
+                allowed,
+                "{field} {method} {interface} {injector}"
+            );
+            let builder = ctx
+                .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+                .unwrap();
+            let desc = format!("L{};", bootstrap_constants::MAP_COLOR);
+            let color = ctx
+                .call_member(
+                    Access::GetStatic,
+                    block_member(bootstrap_constants::MAP_COLOR, "NONE", &desc),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let setter = block_properties_method("mapColor", &desc);
+            let result = ctx
+                .call_member(Access::Virtual, setter.clone(), Some(&builder), &[color])
+                .unwrap();
+            if allowed {
+                assert_eq!(result, builder);
+                assert_eq!(ctx.host().unknown_host_call_count(), 1);
+            } else {
+                assert_eq!(unknown_value_call(&result), Some(setter));
+                assert_eq!(ctx.host().unknown_host_call_count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn only_prepared_routes_store_opaque_fields_and_preserve_registration_identity() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let factory = block_properties_method("of", "");
+        let desc = "Lnet/minecraft/world/level/material/PushReaction;";
+        let reaction = block_properties_method("pushReaction", desc);
+        let source = block_member(
+            "net/minecraft/world/level/material/PushReaction",
+            "POPPED",
+            desc,
+        );
+        let popped = ctx
+            .call_member(Access::GetStatic, source.clone(), None, &[])
+            .unwrap();
+
+        // An untrusted jar frame may hold text spelling the very same
+        // tracked marker. It keeps the ordinary counted boundary.
+        let plain = ctx
+            .call_member(Access::Static, factory.clone(), None, &[])
+            .unwrap();
+        let mut stack = Vec::new();
+        assert!(
+            ctx.runtime
+                .dispatch_unknown_arguments(
+                    &reaction,
+                    0xb6,
+                    Some(&plain),
+                    std::slice::from_ref(&popped),
+                    &mut stack,
+                    false
+                )
+                .unwrap()
+        );
+        assert_eq!(unknown_value_call(&stack[0]), Some(reaction.clone()));
+        assert_eq!(
+            ctx.host().block_property_builders[expect_ref(&plain).unwrap()].uncarried(),
+            0
+        );
+
+        let registry = ctx
+            .call_member(
+                Access::GetStatic,
+                block_member(
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "BLOCK",
+                    "Lnet/minecraft/core/DefaultedRegistry;",
+                ),
+                None,
+                &[],
+            )
+            .unwrap();
+        for (id, kind) in [("lever", "Identifier"), ("button", "ResourceKey")] {
+            let key = host_ids::resource_key_named("minecraft:block", &format!("demo:{id}"));
+            let builder = ctx
+                .call_member(Access::Static, factory.clone(), None, &[])
+                .unwrap();
+            assert_eq!(
+                ctx.call_member(
+                    Access::Virtual,
+                    reaction.clone(),
+                    Some(&builder),
+                    std::slice::from_ref(&popped)
+                )
+                .unwrap(),
+                builder
+            );
+            ctx.call_member(
+                Access::Virtual,
+                block_properties_method("setId", "Lnet/minecraft/resources/ResourceKey;"),
+                Some(&builder),
+                std::slice::from_ref(&key),
+            )
+            .unwrap();
+            let block = ctx
+                .call_member(
+                    Access::Constructor,
+                    block_member(
+                        BLOCK_CLASS,
+                        "<init>",
+                        &format!("({BLOCK_PROPERTIES_DESC})V"),
+                    ),
+                    None,
+                    &[builder],
+                )
+                .unwrap();
+            assert!(jar_object::is_object(&block));
+            let register = block_member(
+                "net/minecraft/core/Registry",
+                "register",
+                &format!(
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/{kind};Ljava/lang/Object;)Ljava/lang/Object;"
+                ),
+            );
+            let name = if kind == "Identifier" {
+                identifier_value("demo", id)
+            } else {
+                key
+            };
+            let before = ctx.host().unknown_host_call_count();
+            let returned = ctx
+                .call_member(
+                    Access::Static,
+                    register.clone(),
+                    None,
+                    &[registry.clone(), name, block.clone()],
+                )
+                .unwrap();
+            assert_eq!(returned, block);
+            assert_eq!(ctx.host().counted_unknown_method_calls(&register), 0);
+            assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+            let entry = ctx.host().registrations().last().unwrap();
+            assert_eq!(entry.id, format!("demo:{id}"));
+            assert!(matches!(
+                entry.declaration,
+                Some(RegistryDeclaration::Block { .. })
+            ));
+        }
+        assert_eq!(ctx.host().counted_unknown_method_calls(&source), 1);
+        assert_eq!(ctx.host().counted_unknown_method_calls(&reaction), 1);
+        let other = ctx
+            .call_member(
+                Access::GetStatic,
+                MethodRef {
+                    name: "PUSH_PULL".into(),
+                    ..source
+                },
+                None,
+                &[],
+            )
+            .unwrap();
+        let builder = ctx.call_member(Access::Static, factory, None, &[]).unwrap();
+        let result = ctx
+            .call_member(Access::Virtual, reaction.clone(), Some(&builder), &[other])
+            .unwrap();
+        assert_eq!(unknown_value_call(&result), Some(reaction));
+    }
+
+    #[test]
+    fn opaque_block_stores_require_the_exact_source_receiver_and_overload() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let color = MethodRef {
+            owner: bootstrap_constants::MAP_COLOR.into(),
+            name: "WOOD".into(),
+            descriptor: "Lnet/minecraft/world/level/material/MapColor;".into(),
+        };
+        let setter = MethodRef {
+            owner: BLOCK_PROPERTIES_CLASS.into(),
+            name: "mapColor".into(),
+            descriptor: format!("({}){BLOCK_PROPERTIES_DESC}", color.descriptor),
+        };
+        let factory = MethodRef {
+            name: "of".into(),
+            descriptor: format!("(){BLOCK_PROPERTIES_DESC}"),
+            ..setter.clone()
+        };
+        let builder = ctx.call_member(Access::Static, factory, None, &[]).unwrap();
+        // An opaque value from another host cannot stand for a read counted here.
+        assert!(
+            !ctx.runtime
+                .store_opaque_block_property(&setter, &builder, &[unknown_value(&color)])
+                .unwrap()
+        );
+        let value = ctx
+            .call_member(Access::GetStatic, color.clone(), None, &[])
+            .unwrap();
+        let operand = std::slice::from_ref(&value);
+        for wrong in [
+            MethodRef {
+                name: "MISSING".into(),
+                ..color.clone()
+            },
+            MethodRef {
+                owner: "other/MapColor".into(),
+                ..color.clone()
+            },
+            MethodRef {
+                descriptor: "Ljava/lang/Object;".into(),
+                ..color.clone()
+            },
+            MethodRef {
+                descriptor: format!("(){}", color.descriptor),
+                ..color.clone()
+            },
+        ] {
+            let wrong = ctx.runtime.host.unknown_host_call(&wrong).unwrap();
+            assert!(
+                !ctx.runtime
+                    .store_opaque_block_property(&setter, &builder, &[wrong])
+                    .unwrap()
+            );
+        }
+        for wrong in [
+            MethodRef {
+                name: "sound".into(),
+                ..setter.clone()
+            },
+            MethodRef {
+                owner: "other/Properties".into(),
+                ..setter.clone()
+            },
+            MethodRef {
+                descriptor: format!("(Lnet/minecraft/world/item/DyeColor;){BLOCK_PROPERTIES_DESC}"),
+                ..setter.clone()
+            },
+            MethodRef {
+                descriptor: format!("(Ljava/util/function/Function;){BLOCK_PROPERTIES_DESC}"),
+                ..setter.clone()
+            },
+        ] {
+            assert!(
+                !ctx.runtime
+                    .store_opaque_block_property(&wrong, &builder, operand)
+                    .unwrap()
+            );
+        }
+        for wrong in [
+            Value::Ref(None),
+            Value::Ref(Some("block/properties/9999".into())),
+            Value::Host(HostRef::new(HostKind::JarObject, "example/Properties#1")),
+        ] {
+            assert!(
+                !ctx.runtime
+                    .store_opaque_block_property(&setter, &wrong, operand)
+                    .unwrap()
+            );
+        }
+        let marker = expect_ref(&builder).unwrap();
+        assert_eq!(ctx.host().block_property_builders[marker].unknown_bits(), 0);
+        assert_eq!(ctx.host().block_property_builders[marker].uncarried(), 0);
+        ctx.runtime.host.block_property_builders.remove(marker);
+        let before = ctx.host().unknown_host_call_count();
+        let result = ctx
+            .call_member(Access::Virtual, setter.clone(), Some(&builder), operand)
+            .unwrap();
+        assert_eq!(unknown_value_call(&result), Some(setter));
+        assert_eq!(ctx.host().unknown_host_call_count(), before + 1);
+        assert!(!ctx.host().block_property_builders.contains_key(marker));
     }
 
     #[test]

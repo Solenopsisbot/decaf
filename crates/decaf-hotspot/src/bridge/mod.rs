@@ -4531,6 +4531,12 @@ impl State {
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::MapColor
+            && !handle.canonical()
+        {
+            return Err(Fail::Refuse("unverified map color".into()));
+        }
+        if let Value::Host(handle) = &value
             && matches!(
                 handle.kind(),
                 HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder

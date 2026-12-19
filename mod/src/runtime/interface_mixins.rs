@@ -1408,6 +1408,101 @@ fn field_modifiers(access: u16) -> String {
     .join(" ")
 }
 
+/// A block builder can have an interface Mixin adding plain field accessors
+/// without changing any of the three fluent setters. Check the exact bodies,
+/// including invisible annotations. No static code, injection, overwrite,
+/// method alias, or access to a protected field is part of this shape.
+fn block_property_accessor_mixin(class: &ClassFile) -> bool {
+    let target = crate::runtime::BLOCK_PROPERTIES_CLASS;
+    if !class.meta.reparsable
+        || class.super_name != "java/lang/Object"
+        || class.methods.is_empty()
+        || !matches!(class.annotations.as_slice(), [mixin]
+            if mixin.descriptor == crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR
+                && mixin.values.keys().all(|key| key == "value")
+                && mixin_target_owners(mixin) == [target])
+    {
+        return false;
+    }
+    let Ok((fields, methods)) = member_annotation_values(class) else {
+        return false;
+    };
+    let protected =
+        |name: &str| matches!(name, "mapColor" | "sound" | "soundType" | "pushReaction");
+    // An invisible annotation table can lose a malformed member during
+    // parsing. Refuse even pool references to any other Mixin annotations.
+    if class.pool.iter().any(|cp| {
+        matches!(cp, crate::runtime::Cp::Utf8(s)
+            if (s.starts_with("Lorg/spongepowered/asm/mixin/")
+                || s.starts_with("Lcom/llamalad7/mixinextras/"))
+                && !matches!(s.as_str(),
+                    crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR | MIXIN_SHADOW_DESCRIPTOR
+                    | MIXIN_UNIQUE_DESCRIPTOR | crate::runtime::MIXIN_ACCESSOR_DESCRIPTOR))
+    }) {
+        return false;
+    }
+    if class.fields.iter().any(|field| {
+        field.is_static()
+            || protected(&field.name)
+            || !matches!(fields.get(&format!("{}|{}", field.name, field.descriptor)).map(Vec::as_slice),
+                Some([ann]) if matches!(ann.descriptor.as_str(), MIXIN_SHADOW_DESCRIPTOR | MIXIN_UNIQUE_DESCRIPTOR)
+                    && ann.values.is_empty())
+    }) {
+        return false;
+    }
+    let interface = class_access(class).is_some_and(|flags| flags & ACC_INTERFACE != 0);
+    class.methods.iter().all(|method| {
+        if method.is_static() || protected(&method.name) {
+            return false;
+        }
+        let annotations = methods.get(&format!("{}|{}", method.name, method.descriptor));
+        if interface {
+            return method.access & ACC_ABSTRACT != 0
+                && method.code.is_none()
+                && matches!(annotations.map(Vec::as_slice), Some([ann])
+                    if ann.descriptor == crate::runtime::MIXIN_ACCESSOR_DESCRIPTOR)
+                && resolve_mixin_accessor(class, method).is_some_and(|plan| {
+                    plan.target.owner == target && !protected(&plan.target.name)
+                });
+        }
+        if annotations.is_some() || !method.annotations.is_empty() {
+            return false;
+        }
+        let (index, setter) = match method.code.as_deref() {
+            // aload_0; invokespecial Object.<init>(); return
+            Some([0x2a, 0xb7, hi, lo, 0xb1]) => {
+                return method.name == "<init>"
+                    && method.descriptor == "()V"
+                    && class
+                        .method_site(u16::from_be_bytes([*hi, *lo]))
+                        .is_ok_and(|site| {
+                            site.method.owner == "java/lang/Object"
+                                && site.method.name == "<init>"
+                                && site.method.descriptor == "()V"
+                        });
+            }
+            // aload_0; getfield; areturn / aload_0; aload_1; putfield; return
+            Some([0x2a, 0xb4, hi, lo, 0xb0]) => (u16::from_be_bytes([*hi, *lo]), false),
+            Some([0x2a, 0x2b, 0xb5, hi, lo, 0xb1]) => (u16::from_be_bytes([*hi, *lo]), true),
+            _ => return false,
+        };
+        class.field_ref_cached(index).is_ok_and(|field| {
+            field.owner == class.name
+                && !method.name.starts_with('<')
+                && field.descriptor.starts_with('L')
+                && class.fields.iter().any(|f| {
+                    f.name.as_str() == field.name && f.descriptor.as_str() == field.descriptor
+                })
+                && method.descriptor.as_str()
+                    == if setter {
+                        format!("({})V", field.descriptor)
+                    } else {
+                        format!("(){}", field.descriptor)
+                    }
+        })
+    })
+}
+
 fn is_planned_method_annotation(descriptor: &str) -> bool {
     PLANNED_INJECTOR_ANNOTATIONS.contains(&descriptor)
         || MixinExtrasKind::from_descriptor(descriptor).is_some()
@@ -2412,6 +2507,42 @@ impl<H: Host> Runtime<'_, H> {
 
     pub(super) fn has_game_member_mixins(&self) -> bool {
         self.runtime_mixin_index().has_any_meta()
+    }
+
+    /// Only the opaque builder store can use this exception. In particular
+    /// keep the blanket Mixin check for the producing class and Object.
+    #[inline(never)]
+    pub(super) fn block_property_mixins_are_accessors(&self) -> bool {
+        let target = crate::runtime::BLOCK_PROPERTIES_CLASS;
+        let index = self.runtime_mixin_index();
+        let mixins = index.mixins_targeting(target);
+        !mixins.is_empty()
+            && index
+                .interface_mixins_targeting(target)
+                .iter()
+                .all(|active| mixins.contains(&active.mixin))
+            && mixins.iter().all(|name| {
+                self.class(name).is_some_and(|class| {
+                    block_property_accessor_mixin(class)
+                        && class.interfaces().iter().all(|name| {
+                            // An injected interface must itself be a leaf with
+                            // no competing declaration or initializer.
+                            !self.has_mixin_for_target(name)
+                                && !self.is_unloadable_by_name(name)
+                                && self.class(name).is_some_and(|iface| {
+                                    class_access(iface).is_some_and(|a| a & ACC_INTERFACE != 0)
+                                        && iface.interfaces().is_empty()
+                                        && iface.fields.is_empty()
+                                        && iface.methods.iter().all(|m| {
+                                            !matches!(
+                                                m.name.as_str(),
+                                                "<clinit>" | "mapColor" | "sound" | "pushReaction"
+                                            )
+                                        })
+                                })
+                        })
+                })
+            })
     }
 
     /// Whether any active `@Mixin` or interface-injection mixin targets `target`.

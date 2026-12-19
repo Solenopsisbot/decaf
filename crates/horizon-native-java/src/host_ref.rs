@@ -3368,7 +3368,7 @@ const KINDS: &[KindInfo] = &[
         kind: HostKind::MapColor,
         tag: "mapcolor",
         class: ClassRule::Fixed(crate::bootstrap_constants::MAP_COLOR),
-        canonical: always_canonical,
+        canonical: |key| crate::bootstrap_constants::map_color(key).is_some(),
         methods: &crate::game_object::IDENTITY_METHODS,
     },
     KindInfo {
