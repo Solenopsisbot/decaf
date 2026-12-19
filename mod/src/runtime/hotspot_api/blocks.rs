@@ -274,10 +274,25 @@ fn property_source(
         // superinterfaces, so it cannot shadow a superclass property.
         const ENTITY_BLOCK: &str = "net/minecraft/world/level/block/EntityBlock";
         if current.meta.interfaces.iter().any(|name| {
-            name != ENTITY_BLOCK
-                || host.is_neoforge_game_classes()
-                || host.linked_classes.contains_key(ENTITY_BLOCK)
-                || !host.pack_mixin_configs(ENTITY_BLOCK).is_empty()
+            if name == ENTITY_BLOCK {
+                return host.is_neoforge_game_classes()
+                    || host.linked_classes.contains_key(ENTITY_BLOCK)
+                    || !host.pack_mixin_configs(ENTITY_BLOCK).is_empty();
+            }
+            // A linked leaf interface declaring no fields cannot
+            // intercept getstatic. Reject unresolved or injected sources.
+            !host.pack_mixin_configs(name).is_empty()
+                || host.linked_classes.get(name).is_none_or(|iface| {
+                    !iface.meta.reparsable
+                        || iface.name != *name
+                        || iface
+                            .meta
+                            .access_flags
+                            .is_none_or(|access| access & 0x0200 == 0)
+                        || !iface.meta.interfaces.is_empty()
+                        || !iface.fields.is_empty()
+                        || iface.methods.iter().any(|m| m.name == "<clinit>")
+                })
         }) {
             return None;
         }
@@ -376,7 +391,14 @@ impl HostContext<'_, '_> {
                 return None;
             }
             let file = self.runtime.linked.get(class)?;
-            if !file.meta.reparsable || file.name != class {
+            if !file.meta.reparsable
+                || file.name != class
+                || file
+                    .meta
+                    .interfaces
+                    .iter()
+                    .any(|iface| self.runtime.has_mixin_for_target(iface))
+            {
                 return None;
             }
             if selected.is_none()

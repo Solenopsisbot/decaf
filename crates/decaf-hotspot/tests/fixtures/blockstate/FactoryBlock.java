@@ -70,7 +70,11 @@ public final class FactoryBlock extends Block {
         }
     }
 
-    public static final class Child extends Parent implements net.minecraft.world.level.block.EntityBlock {
+    public interface Leaf {
+        default boolean visible() { return true; }
+    }
+
+    public static final class Child extends Parent implements net.minecraft.world.level.block.EntityBlock, Leaf {
         public Child(BlockBehaviour.Properties properties) {
             super(properties);
             BlockState first = getStateDefinition().any();

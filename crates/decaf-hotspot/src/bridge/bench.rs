@@ -963,7 +963,10 @@ mod tests {
             let sample = "fixture/blocks/FactoryBlock";
             env.call_static_method("decaf/rt/IntegerBoundsProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env))?;
-            let classes = ["", "$Mode", "$Axis", "$Impure", "$Parent", "$Child"].map(|suffix| {
+            let classes = [
+                "", "$Mode", "$Axis", "$Impure", "$Parent", "$Leaf", "$Child",
+            ]
+            .map(|suffix| {
                 horizon_native_java::ClassFile::parse(
                     &std::fs::read(out.join(format!("{sample}{suffix}.class"))).unwrap(),
                 )
