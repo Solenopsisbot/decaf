@@ -15338,6 +15338,14 @@ public class EnumFields {{
           if (calls[0] != 3 || names != 0) throw new AssertionError("transport supplier timing");
           Codec<Mode> codec = mode();
           if (codec == mode()) throw new AssertionError("shared factory result");
+          String first = codec.toString();
+          String next = codec.toString();
+          if (!first.equals(StringRepresentable.EnumCodec.class.getName() + "@"
+                          + Integer.toHexString(System.identityHashCode(codec)))
+                  || !first.equals(next) || first == next || codec.hashCode() != System.identityHashCode(codec))
+              throw new AssertionError("inherited enum Object methods");
+          if (!codec.optionalFieldOf("where", Mode.AUTO).toString().contains(first))
+              throw new AssertionError("optional field lost its original enum codec");
           MapCodec<Mode> required = codec.fieldOf("must");
           MapCodec<java.util.Optional<Mode>> absent = codec.optionalFieldOf("maybe");
           // DFU can expose the same key from both its encoder and decoder.

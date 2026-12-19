@@ -1142,7 +1142,8 @@ public final class Carriers {
             }
 
             Set<String> emitted = new HashSet<>();
-            if (verifiedEnumCodec(spec)) {
+            boolean fromEnum = verifiedEnumCodec(spec);
+            if (fromEnum) {
                 ClassDesc carrier = ClassDesc.of(name);
                 ClassDesc parent = ClassDesc.of(spec.superclass.getName());
                 cb.withField(ENUM_SOURCE, CD_Object, java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
@@ -1150,13 +1151,21 @@ public final class Carriers {
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_FIELD);
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_OPTIONAL);
             }
-            // 1. Always route Object's toString, equals, hashCode to the host model unless final.
+            // 1. Route Object methods to the host unless the exact inherited
+            // method and a live factory origin have both been established.
             if (!finals.contains(TO_STRING)) {
                 emitted.add(TO_STRING);
-                cb.withMethodBody("toString", MethodTypeDesc.of(CD_String), ACC_PUBLIC, code -> code
-                        .aload(0)
-                        .invokestatic(BRIDGE, "hostToString", HOST_TO_STRING)
-                        .areturn());
+                cb.withMethodBody("toString", MethodTypeDesc.of(CD_String), ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    if (fromEnum) {
+                        code.aload(0).getfield(ClassDesc.of(name), ENUM_SOURCE, CD_Object)
+                                .invokestatic(ClassDesc.of("decaf.rt.Carriers"), "enumText",
+                                        MethodTypeDesc.of(CD_String, CD_Object, CD_Object));
+                    } else {
+                        code.invokestatic(BRIDGE, "hostToString", HOST_TO_STRING);
+                    }
+                    code.areturn();
+                });
             }
             if (!finals.contains(EQUALS)) {
                 emitted.add(EQUALS);
@@ -1168,10 +1177,17 @@ public final class Carriers {
             }
             if (!finals.contains(HASH_CODE)) {
                 emitted.add(HASH_CODE);
-                cb.withMethodBody("hashCode", MethodTypeDesc.of(CD_int), ACC_PUBLIC, code -> code
-                        .aload(0)
-                        .invokestatic(BRIDGE, "hostHashCode", HOST_HASH_CODE)
-                        .ireturn());
+                cb.withMethodBody("hashCode", MethodTypeDesc.of(CD_int), ACC_PUBLIC, code -> {
+                    code.aload(0);
+                    if (fromEnum) {
+                        code.aload(0).getfield(ClassDesc.of(name), ENUM_SOURCE, CD_Object)
+                                .invokestatic(ClassDesc.of("decaf.rt.Carriers"), "enumHash",
+                                        MethodTypeDesc.of(CD_int, CD_Object, CD_Object));
+                    } else {
+                        code.invokestatic(BRIDGE, "hostHashCode", HOST_HASH_CODE);
+                    }
+                    code.ireturn();
+                });
             }
 
             // 2. Superclass methods: decide per-ancestor from Facts (isShim).
@@ -1263,10 +1279,27 @@ public final class Carriers {
 
     /** The generated field overrides run only on a live factory result.
      * Other receivers take the original callNamed path with its thread gate. */
+    // Neither 26.3 EnumCodec nor its parent overrides Object.hashCode
+    // or Object.toString. Use the identity of this actual, linked instance.
+    public static String enumText(Object receiver, Object source) {
+        if (!liveEnum(receiver, source)) return Bridge.hostToString(receiver);
+        return receiver.getClass().getSuperclass().getName() + "@"
+                + Integer.toHexString(System.identityHashCode(receiver));
+    }
+
+    public static int enumHash(Object receiver, Object source) {
+        if (!liveEnum(receiver, source)) return Bridge.hostHashCode(receiver);
+        return System.identityHashCode(receiver);
+    }
+
     public static boolean enumField(Object receiver, Object source, String name) {
+        return name != null && liveEnum(receiver, source);
+    }
+
+    private static boolean liveEnum(Object receiver, Object source) {
         if (!Bridge.isDispatchThread() || decaf.rt.sandbox.ModThreads.inTaskWindow()
                 || !(source instanceof EnumSource origin)
-                || Driver.loader == null || origin.loader() != Driver.loader || name == null
+                || Driver.loader == null || origin.loader() != Driver.loader
                 || !(receiver instanceof UnknownClassCarrier)) return false;
         Class<?> carrier = receiver.getClass();
         Spec spec = NAME_OWNERS.get(carrier.getName());
