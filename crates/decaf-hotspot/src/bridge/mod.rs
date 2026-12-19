@@ -6597,6 +6597,13 @@ impl Backend {
         // fallback, including the scalar transport, can turn an unsupported
         // observation on a live state into a neutral primitive or void.
         if matches!(receiver,Some(Value::Host(handle)) if block_states::state_handle(handle)||handle.kind()==HostKind::JvmProperty)
+            // A Java subclass can have an unverified declaration. Falling
+            // through to an empty textual default invents a state and can
+            // throw a spurious missing-property exception on the next call.
+            || (r.name == "defaultBlockState"
+                && r.descriptor == "()Lnet/minecraft/world/level/block/state/BlockState;"
+                && r.owner.starts_with("net/minecraft/world/level/block/")
+                && receiver.is_some_and(java_allocated))
             || (r.name == "registerDefaultState"
                 && matches!(args,[Value::Host(h)] if block_states::state_handle(h)))
             || (matches!(

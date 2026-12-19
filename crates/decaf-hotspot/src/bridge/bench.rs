@@ -1158,6 +1158,24 @@ mod tests {
     }
 
     #[test]
+    fn verified_block_default_cannot_fall_back_to_an_empty_definition() {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default());
+        let getter = route(
+            "net/minecraft/world/level/block/Block",
+            "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;",
+            RouteKind::Virtual,
+        );
+        let id = state.routes.link(getter).unwrap();
+        let route = Arc::clone(state.routes.get(id).unwrap());
+        state.ensure_models_bound().unwrap();
+        let block = Value::Host(HostRef::new(HostKind::JarObject, "demo/WallBlock#01"));
+        let result = state.backend.dispatch(&route, Some(&block), &[], &[]);
+        assert!(matches!(result, Err(Fail::Counted)), "{result:?}");
+        assert_eq!(state.unknown_count(), 1);
+    }
+
+    #[test]
     fn verified_block_carriers_require_real_graphs() {
         use horizon_native_java::hotspot_api::blocks::{DEFINITION, STATE};
         let mut facts = Facts::default();
