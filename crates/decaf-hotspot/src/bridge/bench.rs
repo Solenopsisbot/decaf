@@ -961,8 +961,10 @@ mod tests {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let mut host = StdHost::with_counted_history();
             let sample = "fixture/blocks/FactoryBlock";
-            env.call_static_method("decaf/rt/IntegerBoundsProbe", "verify", "()V", &[])
-                .map_err(|_| crate::java_error(env))?;
+            let bounds = env
+                .call_static_method("decaf/rt/IntegerBoundsProbe", "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(bounds.is_ok(), "literal bounds: {bounds:?}");
             let classes = [
                 "", "$Mode", "$Axis", "$Impure", "$Parent", "$Leaf", "$Child", "$Dyed",
             ]
@@ -1008,8 +1010,10 @@ mod tests {
                 )
                 .unwrap();
             });
-            env.new_object(sample, format!("(L{props};)V"), &[JValue::Object(&builder)])
-                .map_err(|_| crate::java_error(env))?;
+            let factory = env
+                .new_object(sample, format!("(L{props};)V"), &[JValue::Object(&builder)])
+                .map_err(|_| crate::java_error(env));
+            assert!(factory.is_ok(), "factory property graph: {factory:?}");
             let dyed = env
                 .new_object(
                     format!("{sample}$Dyed"),
@@ -1018,12 +1022,14 @@ mod tests {
                 )
                 .map_err(|_| crate::java_error(env));
             assert!(dyed.is_ok(), "verified dye graph must construct: {dyed:?}");
-            env.new_object(
-                format!("{sample}$Child"),
-                format!("(L{props};)V"),
-                &[JValue::Object(&builder)],
-            )
-            .map_err(|_| crate::java_error(env))?;
+            let child = env
+                .new_object(
+                    format!("{sample}$Child"),
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env));
+            assert!(child.is_ok(), "inherited property graph: {child:?}");
             for (name, class) in [
                 ("ACTIVE", super::super::BOOLEAN_PROPERTY),
                 ("PHASE", super::super::INTEGER_PROPERTY),
@@ -2687,7 +2693,9 @@ mod tests {
                 let actual = env
                     .call_method(&raw, "getName", "()Ljava/lang/String;", &[])
                     .and_then(|v| v.l())
-                    .map_err(|_| crate::java_error(env))?;
+                    .map_err(|_| crate::java_error(env));
+                assert!(actual.is_ok(), "ArmorType.getName for {field}: {actual:?}");
+                let actual = actual?;
                 assert!(env.is_same_object(&actual, &expected).unwrap(), "{field}");
             }
             let variant = "net/minecraft/data/BlockFamily$Variant";
