@@ -1148,7 +1148,7 @@ mod tests {
     #[test]
     fn r7_b1_exact_static_field_reachability_and_loader_scoping() {
         let mut fabric = StdHost::new();
-        let neoforge = StdHost::new().with_neoforge_game_classes(true);
+        let mut neoforge = StdHost::new().with_neoforge_game_classes(true);
 
         let key = |reg: &str, loc: &str| match crate::runtime::host_ids::resource_key_named(reg, loc) {
             Value::Host(h) => h,
@@ -1304,11 +1304,6 @@ mod tests {
                 "ARMOR_MATERIAL",
                 "Lnet/minecraft/resources/ResourceKey;",
             ),
-            (
-                "net/minecraft/core/registries/BuiltInRegistries",
-                "REGISTRY",
-                "Lnet/minecraft/core/Registry;",
-            ),
         ] {
             let before = fabric.unknown_host_call_count();
             let _ = fabric.get_static(&method(owner, name, desc));
@@ -1317,6 +1312,22 @@ mod tests {
                 before + 1,
                 "{owner}.{name} must be counted (not in 26.3)"
             );
+        }
+
+        // Both pinned 26.3 surfaces declare this static final Registry.
+        let field = method(
+            "net/minecraft/core/registries/BuiltInRegistries",
+            "REGISTRY",
+            "Lnet/minecraft/core/Registry;",
+        );
+        for host in [&mut fabric, &mut neoforge] {
+            let before = host.unknown_host_call_count();
+            let root = host.get_static(&field).unwrap();
+            assert_eq!(root, super::root_registry());
+            assert_eq!(host.get_static(&field).unwrap(), root);
+            assert_eq!(host.unknown_host_call_count(), before);
+            let Value::Host(handle) = root else { panic!() };
+            assert!(host.is_strongly_reachable_handle(&handle));
         }
 
         // 7. R8 NB1: ValueObject static final singletons (CommonComponents.EMPTY,
