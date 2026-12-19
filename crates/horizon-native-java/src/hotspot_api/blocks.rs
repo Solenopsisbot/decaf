@@ -90,6 +90,25 @@ impl BlockDeclaration {
                 return false;
             }
         }
+        if self.vanilla_base == FENCE {
+            if rows.len() != FENCE_FIELDS.len()
+                || FENCE_FIELDS.iter().any(|field| {
+                    !rows.values().any(|info| {
+                        info.field == *field
+                            && info.kind == "boolean"
+                            && info.values == ["true", "false"]
+                    })
+                })
+            {
+                return false;
+            }
+            host.block_default_states.insert(
+                owner.to_owned(),
+                rows.keys()
+                    .map(|name| (name.clone(), "false".to_owned()))
+                    .collect(),
+            );
+        }
         host.block_state_properties.insert(owner.to_owned(), rows);
         host.jvm_block_owners.insert(
             owner.to_owned(),
@@ -274,6 +293,27 @@ fn property_source(
         .map(PropertySource::Captured)
 }
 
+const FENCE: &str = "net/minecraft/world/level/block/FenceBlock";
+// 26.3 FenceBlock.createBlockStateDefinition 0..39. The constructor
+// sets these same five fields false before registering its default.
+const FENCE_FIELDS: [&str; 5] = ["NORTH", "EAST", "WEST", "SOUTH", "WATERLOGGED"];
+
+fn inherited_fence(host: &StdHost) -> Option<Vec<PropertySource>> {
+    FENCE_FIELDS
+        .into_iter()
+        .map(|name| {
+            let field = MethodRef {
+                owner: FENCE.into(),
+                name: name.into(),
+                descriptor: "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;"
+                    .into(),
+            };
+            host.block_property_alias(&field)
+                .map(PropertySource::Captured)
+        })
+        .collect()
+}
+
 const CHEST: &str = "net/minecraft/world/level/block/AbstractChestBlock";
 const PROPS_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;Ljava/util/function/Supplier;)V";
@@ -350,8 +390,16 @@ impl HostContext<'_, '_> {
             classes.push(file);
             class = &file.super_name;
         }
-        let (depth, method) = selected?;
-        let fields = declaration_fields(self.runtime.host, &classes, depth, method)?;
+        let fields = if ctor.owner == FENCE {
+            if classes.is_empty() || selected.is_some() || self.runtime.has_mixin_for_target(FENCE)
+            {
+                return None;
+            }
+            inherited_fence(self.runtime.host)?
+        } else {
+            let (depth, method) = selected?;
+            declaration_fields(self.runtime.host, &classes, depth, method)?
+        };
         Some(BlockDeclaration {
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
@@ -907,6 +955,48 @@ mod tests {
             .insert(owner.to_owned());
         assert!(!pair().finish(&mut host, &[facing, lit]));
         assert!(!host.block_state_properties.contains_key(owner));
+    }
+
+    #[test]
+    fn verified_block_fence_inherits_five_fields_and_an_all_false_default() {
+        let owner = "sample/Fence#01";
+        let mut host = StdHost::new();
+        let mut declaration = plan(owner, &[]);
+        declaration.vanilla_base = FENCE.into();
+        declaration.fields = inherited_fence(&host).unwrap();
+        assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let default = member(
+            FENCE,
+            "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;",
+        );
+        let default = host.jvm_block_call(&default, &block, &[]).unwrap().unwrap();
+        let Value::Host(h) = &default else { panic!() };
+        let (_, def, states) = host.jvm_block_graph(h).unwrap();
+        assert_eq!(states.len(), 32);
+        let first = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, default);
+        let mut changed = first;
+        for name in FENCE_FIELDS {
+            changed = host
+                .jvm_block_call(
+                    &member(STATE, "setValue", SET),
+                    &changed,
+                    &[property(name), Value::Boxed(Boxed::Boolean(false))],
+                )
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(changed, default);
+        let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+            FENCE.into(),
+            vec![("test".into(), true)],
+        )]));
+        assert!(inherited_fence(&mixed).is_none());
     }
 
     #[test]

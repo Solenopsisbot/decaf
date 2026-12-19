@@ -8317,6 +8317,18 @@ impl StdHost {
     fn block_property_alias(&self, r: &MethodRef) -> Option<Value> {
         const SOURCE: &str =
             "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+        // FenceBlock inherits its five static properties unchanged.
+        if r.owner == "net/minecraft/world/level/block/FenceBlock" {
+            if self.linked_classes.contains_key(&r.owner)
+                || !self.pack_mixin_configs(&r.owner).is_empty()
+            {
+                return None;
+            }
+            return self.block_property_alias(&MethodRef {
+                owner: "net/minecraft/world/level/block/CrossCollisionBlock".into(),
+                ..r.clone()
+            });
+        }
         let field = match (r.owner.as_str(), r.name.as_str()) {
             ("net/minecraft/world/level/block/HorizontalDirectionalBlock", "FACING") => {
                 "HORIZONTAL_FACING"
