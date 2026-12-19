@@ -261,8 +261,9 @@ pub(crate) fn run<'vm>(
                 verify_tmpdir(env)?;
             }
             if let Some(proofs) = &args.fabric_config.game_effects {
+                let selection = crate::game_file_effects::selection();
                 let changes = crate::mixin::strings(env, "gameFileChanges")?;
-                let active = proofs.activate(&changes);
+                let active = proofs.activate(&changes, selection);
                 bridge::try_with(|s| s.backend.game_effects = active)
                     .map_err(|e| format!("{e:?}"))?;
             }
@@ -465,6 +466,10 @@ pub(crate) fn run<'vm>(
                     .into();
             }
             if args.fabric_config.game_effects.is_some() {
+                report["game_file_selection_sha256"] =
+                    bridge::try_with(|s| s.backend.game_effects.digest.clone())
+                        .map_err(|e| format!("{e:?}"))?
+                        .into();
                 report["game_file_proofs_active"] =
                     bridge::try_with(|s| s.backend.game_effects.len())
                         .map_err(|e| format!("{e:?}"))?

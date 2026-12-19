@@ -10713,6 +10713,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             carrier_check_cast as *mut std::ffi::c_void,
         ),
         native(
+            "gameFileReselected",
+            "()V",
+            crate::game_file_effects::reselected as *mut std::ffi::c_void,
+        ),
+        native(
             "serverOptionSession",
             "()J",
             server_option_session as *mut std::ffi::c_void,

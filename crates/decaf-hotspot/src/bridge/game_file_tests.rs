@@ -104,6 +104,13 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
             ("viaReflection", "", true),
             ("clean", "", false),
             ("clean", "net/minecraft/Probe$Leaf", true),
+            ("clean", "net/minecraft/Probe#clean()V", true),
+            ("clean", "net/minecraft/Probe$Leaf#clean", true),
+            ("clean", "net/minecraft/Probe$Leaf#clean()V", true),
+            ("clean", "net/minecraft/Probe$Leaf#clean(I)V", false),
+            ("clean", "net/minecraft/Probe$Leaf#write()V", false),
+            ("clean", "net/minecraft/Probe$Leaf#<clinit>()V", true),
+            ("clean", "net/minecraft/Probe$Leaf#<init>", true),
             ("clean", "?", true),
         ] {
             let member = MethodRef {
@@ -119,11 +126,14 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
             let route = routes.get(0).unwrap();
             let mut state = State::try_new(StdHost::new(), Facts::default()).unwrap();
             state.backend.host_only = host_only;
-            state.backend.game_effects = proofs.activate(&if change.is_empty() {
-                vec![]
-            } else {
-                vec![change.into()]
-            });
+            state.backend.game_effects = proofs.activate(
+                &if change.is_empty() {
+                    vec![]
+                } else {
+                    vec![change.into()]
+                },
+                crate::game_file_effects::selection(),
+            );
             state.backend.dispatch(route, None, &[], &[]).unwrap();
             assert_eq!(state.host().unknown_host_call_count(), 1, "{name}");
             assert_eq!(
@@ -137,6 +147,9 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
             assert!(state.model_context().file_epoch().0);
         }
     }
+    let selection = crate::game_file_effects::selection();
+    let stale = proofs.activate(&[], selection.wrapping_sub(1));
+    assert_eq!(stale.len(), 0);
     let mut config = crate::fabric_config::FabricConfig::default();
     let old = config.cache_key();
     config.game_effects = Some(proofs);

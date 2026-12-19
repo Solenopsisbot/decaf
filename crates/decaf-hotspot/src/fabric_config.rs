@@ -95,7 +95,12 @@ impl FabricConfig {
             } else {
                 manifest
             };
-            format!("{:x}", Sha256::digest(manifest.to_string()))
+            let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
+            if self.game_effects.is_some() {
+                format!("game-file-effects-v2:{digest}")
+            } else {
+                digest
+            }
         })
     }
 

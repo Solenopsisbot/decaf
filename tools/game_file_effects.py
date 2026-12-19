@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compute file-effect proofs from a local dedicated-server jar, without loading its classes.
 
-The compact output contains only positive proofs and their class dependencies. All
+The compact output contains only positive proofs and their transitive method dependencies. All
 missing entries mean may-touch. --explain writes the first blocker for each method.
 """
 import argparse
@@ -154,7 +154,7 @@ def classify(classes):
                 target = work.pop()
                 if target not in seen:
                     seen.add(target)
-                    touched.add(target[0])
+                    touched.add('#'.join(target))
                     work.extend(edges[target])
         yield '#'.join(node), blocked.get(node), sorted(touched)
 
@@ -166,7 +166,7 @@ def main():
     parser.add_argument('--explain', type=Path)
     args = parser.parse_args()
     sha, classes = read_server(args.server)
-    rows = ['game-file-effects-v1\t' + sha]
+    rows = ['game-file-effects-v2\t' + sha]
     explanations = []
     for key, reason, touched in classify(classes):
         if reason is None and not key.endswith('#' + INIT):

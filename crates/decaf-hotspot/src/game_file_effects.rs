@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const SERVER: &str = "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
-const PROOFS: &str = "eef4def1ef2536cb6c4f791d6fe57f1fc9115970cc935be7dbf9d7ab78af6703";
+const PROOFS: &str = "39660052c2be452fb049e9318cd62d45ac4b13ff5a4f8e358aa6df42729d1fba";
 
 pub fn identity() -> Value {
     json!({"game_sha256": SERVER, "effects_sha256": PROOFS})
@@ -31,15 +31,17 @@ impl Proofs {
         let mut rows = std::str::from_utf8(bytes)
             .map_err(|e| e.to_string())?
             .lines();
-        if rows.next() != Some(format!("game-file-effects-v1\t{sha}").as_str()) {
+        if rows.next() != Some(format!("game-file-effects-v2\t{sha}").as_str()) {
             return Err("wrong file-effect format or game jar".into());
         }
         let mut members = HashMap::new();
         for row in rows {
-            let (member, classes) = row.split_once('\t').ok_or("missing file-effect closure")?;
-            let deps: Vec<_> = classes.split(',').map(String::from).collect();
-            let (owner, _) = member.split_once('#').ok_or("missing owner")?;
-            if !deps.iter().any(|s| s == owner) || members.insert(member.into(), deps).is_some() {
+            let (member, closure) = row.split_once('\t').ok_or("missing file-effect closure")?;
+            let deps: Vec<_> = closure.split(',').map(String::from).collect();
+            if deps.iter().any(|s| !s.contains('#') || !s.contains('('))
+                || !deps.iter().any(|s| s == member)
+                || members.insert(member.into(), deps).is_some()
+            {
                 return Err("invalid file-effect closure".into());
             }
         }
@@ -69,35 +71,68 @@ impl Proofs {
         summary
     }
 
-    pub fn activate(&self, changed: &[String]) -> Active {
-        if changed.iter().any(|c| c.is_empty() || c == "?") {
-            return Active::default();
+    pub fn activate(&self, changed: &[String], selection: u64) -> Active {
+        let veto: HashSet<_> = changed.iter().map(String::as_str).collect();
+        let hooked = |member: &String| {
+            // Parsed v2 closures always include the method itself and every
+            // active-use initializer, even a currently empty one.
+            let (owner, _) = member.split_once('#').unwrap();
+            let (name, _) = member.split_once('(').unwrap();
+            veto.contains(owner) || veto.contains(name) || veto.contains(member.as_str())
+        };
+        let mut active = Active {
+            selection,
+            digest: format!("{:x}", Sha256::digest(changed.join("\n"))),
+            ..Default::default()
+        };
+        if !veto.contains("") && !veto.contains("?") {
+            active.members.extend(
+                self.members
+                    .iter()
+                    .filter(|(_, deps)| !deps.iter().any(hooked))
+                    .map(|(member, _)| member.clone()),
+            );
         }
-        let veto: HashSet<_> = changed.iter().collect();
-        Active(
-            self.members
-                .iter()
-                .filter(|(_, deps)| !deps.iter().any(|c| veto.contains(c)))
-                .map(|(member, _)| member.clone())
-                .collect(),
-        )
+        active
     }
 }
 
+// A late Mixin selection can happen during reentrant Java work or on
+// a worker. Revocation must not require borrowing the live bridge state.
+use std::sync::atomic::{AtomicU64, Ordering};
+static SELECTION: AtomicU64 = AtomicU64::new(0);
+
+pub fn selection() -> u64 {
+    SELECTION.load(Ordering::SeqCst)
+}
+
+pub extern "system" fn reselected(_: jni::JNIEnv, _: jni::objects::JClass) {
+    SELECTION.fetch_add(1, Ordering::SeqCst);
+}
+
 #[derive(Default)]
-pub struct Active(HashSet<String>);
+pub struct Active {
+    members: HashSet<String>,
+    selection: u64,
+    pub digest: String,
+}
 
 impl Active {
     pub fn len(&self) -> usize {
-        self.0.len()
+        if self.selection == selection() {
+            self.members.len()
+        } else {
+            0
+        }
     }
 
     pub fn permits(&self, r: &MethodRef) -> bool {
-        !self.0.is_empty()
+        !self.members.is_empty()
+            && self.selection == selection()
             && r.owner.starts_with("net/minecraft/")
             && bridge::current_exec_context() == ExecContextId::Thread(0)
             && self
-                .0
+                .members
                 .contains(&format!("{}#{}{}", r.owner, r.name, r.descriptor))
     }
 }
