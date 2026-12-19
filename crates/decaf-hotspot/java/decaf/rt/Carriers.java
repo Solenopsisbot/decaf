@@ -304,6 +304,20 @@ public final class Carriers {
         }
     }
 
+    static boolean isCopperSurface() {
+        try {
+            var blocks = load("net/minecraft/world/level/block/Blocks");
+            var pair = load("net/minecraft/world/level/block/WeatheringCopperCollection");
+            var group = load("net/minecraft/world/level/block/WeatheringCopperCollection$ByState");
+            return isShim(blocks) && isShim(pair) && isShim(group) && pair.isRecord() && group.isRecord()
+                    && pinnedClass(blocks, "8c8aabf355b01b19304f1e79e08123dffe32b5abf20bc58f09e479f7169fdd01")
+                    && pinnedClass(pair, "b9fe7d7ecbde8c6dfb8e8e7bb5dc680f1118fd769be3ccd4417a3e8f9c2e7822")
+                    && pinnedClass(group, "c184889b1ba26d75392ff5e3697504ba56e146a56d112d75ceebc88909a98465");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     static boolean isWoodSurface() {
         try {
             var set = load("net/minecraft/world/level/block/state/properties/BlockSetType");

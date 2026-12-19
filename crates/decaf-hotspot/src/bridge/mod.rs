@@ -17,6 +17,7 @@
 pub(crate) mod bench;
 mod block_enums;
 mod block_items;
+mod block_records;
 mod block_states;
 mod chat_values;
 mod colors;
@@ -27,7 +28,6 @@ mod routes;
 mod server_views;
 mod stream_captures;
 mod transfer;
-mod wood;
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -176,7 +176,7 @@ pub struct State {
     /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
     /// reference identity (`==`) under GC and are released when `State` drops.
     dfu_static_codecs: HashMap<(String, String), GlobalRef>,
-    wood_roots: HashMap<(&'static str, &'static str), i64>,
+    block_record_roots: HashMap<(&'static str, &'static str), i64>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -2189,7 +2189,7 @@ impl State {
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
             dfu_static_codecs: HashMap::new(),
-            wood_roots: HashMap::new(),
+            block_record_roots: HashMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -4770,7 +4770,13 @@ impl State {
                 // `UnknownClassCarrier` — never bare `alloc_object`.
                 needs_dynamic_carrier = true;
                 unknown_class = true;
-                if let Some(exact) = handle.class() {
+                if let Some(exact) = handle.class().or_else(|| {
+                    if self.facts.pinned_fabric_surface() && self.routes.uses_facts(&self.facts) {
+                        handle.copper_chest_class()
+                    } else {
+                        None
+                    }
+                }) {
                     // Pass `exact` as an extra candidate so `Carriers.make` subclasses `exact`
                     // when `exact` is carrierable (e.g. `Holder$Reference`, `FMLCommonSetupEvent`),
                     // and falls back to `declared` when `exact` is package-private (e.g.
@@ -5803,7 +5809,9 @@ impl State {
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
-        if let Some(answer) = self.wood_answer(env, &route, receiver.as_ref(), recv, args)? {
+        if let Some(answer) =
+            self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
             return Ok(answer);
         }
         if route.member.owner == COLOR_COLLECTION
@@ -7090,7 +7098,7 @@ pub(crate) enum Produced<'l> {
     Imc(ImcRead<'l>),
     /// Read a verified enum with the session released.
     EnumProperty(block_states::EnumProperty<'l>),
-    Wood(wood::Read),
+    BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
@@ -7966,7 +7974,7 @@ fn native_object<'l>(
                     }
                 };
             }
-            Ok(Produced::Wood(read)) => {
+            Ok(Produced::BlockRecord(read)) => {
                 return match read.run(env) {
                     Ok(record) => record.into_raw(),
                     Err(fail) => {

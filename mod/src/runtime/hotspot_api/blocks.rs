@@ -770,6 +770,82 @@ impl StdHost {
     }
 }
 
+// Blocks.<clinit> 29121: registerBlocks returns a pair of ByState records.
+// These are not eight public Blocks fields. In the JDK 25 bootstrap the
+// registry lookup at each of these keys returned the identical component.
+const COPPER_CHESTS: [&str; 8] = [
+    "minecraft:copper_chest",
+    "minecraft:exposed_copper_chest",
+    "minecraft:weathered_copper_chest",
+    "minecraft:oxidized_copper_chest",
+    "minecraft:waxed_copper_chest",
+    "minecraft:waxed_exposed_copper_chest",
+    "minecraft:waxed_weathered_copper_chest",
+    "minecraft:waxed_oxidized_copper_chest",
+];
+
+impl StdHost {
+    pub(crate) fn copper_chest(&self, id: &str) -> Option<Value> {
+        (!self.is_neoforge_game_classes()
+            && COPPER_CHESTS.contains(&id)
+            && self
+                .observed_registry_entry("minecraft:block", id)
+                .is_none())
+        .then(|| game_object::server_value(format!("game/block/{id}")))
+    }
+
+    pub fn copper_chest_components(&self) -> Option<Vec<Value>> {
+        COPPER_CHESTS
+            .iter()
+            .map(|id| self.copper_chest(id))
+            .collect()
+    }
+}
+
+impl HostRef {
+    pub fn copper_chest_class(&self) -> Option<&'static str> {
+        if self.kind() != HostKind::GameRegistryObject || !self.canonical() {
+            return None;
+        }
+        let id = self.key().strip_prefix("game/block/")?;
+        let i = COPPER_CHESTS.iter().position(|&key| key == id)?;
+        Some(if i < 4 {
+            "net/minecraft/world/level/block/WeatheringCopperChestBlock"
+        } else {
+            "net/minecraft/world/level/block/CopperChestBlock"
+        })
+    }
+}
+
+#[test]
+fn verified_block_copper_chests_use_registry_identity() {
+    let mut host = StdHost::with_counted_history();
+    let blocks = host.copper_chest_components().unwrap();
+    let registry = host_registry::registry("minecraft:block");
+    let get = MethodRef {
+        owner: "net/minecraft/core/Registry".into(),
+        name: "getValue".into(),
+        descriptor: "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;".into(),
+    };
+    for (i, value) in blocks.iter().enumerate() {
+        let id = host_ids::identifier_of_text(COPPER_CHESTS[i]);
+        assert_eq!(
+            &host.invoke_instance(&get, &registry, &[id]).unwrap(),
+            value
+        );
+        assert!(!blocks[..i].contains(value));
+        let Value::Host(h) = value else { panic!() };
+        assert_eq!(
+            h.copper_chest_class()
+                .unwrap()
+                .ends_with("/CopperChestBlock"),
+            i >= 4
+        );
+    }
+    assert_eq!(host.unknown_host_call_count(), 0);
+    assert!(host.copper_chest("minecraft:not_a_copper_chest").is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,10 +1,21 @@
 //! Static record graph captured in a JDK 25 run of vanilla 26.3 after bootstrap.
 //! Each edge names a public static final field found by **identity**, including
-//! WoodType.setType. The names are interned string constants. Only the two
+//! WoodType.setType. The names are interned string constants. Only the four
 //! canonical constructors (plain field stores in javap) may restore components.
 //! No registry enumeration, custom type registration or codec is inferred.
 use super::*;
 
+const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+const COLLECTION: &str = "net/minecraft/world/level/block/WeatheringCopperCollection";
+const GROUP: &str = "net/minecraft/world/level/block/WeatheringCopperCollection$ByState";
+const OBJECT: &str = "java/lang/Object";
+const GROUP_FIELDS: Fields = &[
+    ("unaffected", OBJECT),
+    ("exposed", OBJECT),
+    ("weathered", OBJECT),
+    ("oxidized", OBJECT),
+];
+const PAIR: Fields = &[("weathering", GROUP), ("waxed", GROUP)];
 const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
 const WOOD: &str = "net/minecraft/world/level/block/state/properties/WoodType";
 const PRESSURE: &str =
@@ -52,7 +63,7 @@ fn constructor(fields: Fields) -> String {
     format!("({params})V")
 }
 
-pub(crate) struct Read {
+pub(crate) struct Wood {
     owner: &'static str,
     name: &'static str,
     fields: Fields,
@@ -60,7 +71,7 @@ pub(crate) struct Read {
     session: u64,
 }
 
-impl Read {
+impl Wood {
     pub(super) fn run<'l>(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         // No state borrow across an initializer, a generated static getter or
         // the canonical constructor. Each component uses its normal JVM route.
@@ -113,7 +124,7 @@ impl Read {
                 return Err(Fail::Refuse("wood record changed session".into()));
             }
             let key = (self.owner, self.name);
-            if let Some(id) = state.wood_roots.get(&key) {
+            if let Some(id) = state.block_record_roots.get(&key) {
                 return Ok(env.new_local_ref(state.session_pins[id].as_obj())?);
             }
             let object = state.decode_value(env, &record, "Ljava/lang/Object;")?;
@@ -123,14 +134,80 @@ impl Read {
                 .filter(|_| java_allocated(&object))
                 .ok_or_else(|| Fail::Refuse("unlinked wood record".into()))?;
             state.pin_for_session(env, id, &record)?;
-            state.wood_roots.insert(key, id);
+            state.block_record_roots.insert(key, id);
+            Ok(env.new_local_ref(&record)?)
+        })
+    }
+}
+
+pub(crate) enum Read {
+    Wood(Wood),
+    Copper { blocks: Vec<Value>, session: u64 },
+}
+impl Read {
+    pub(super) fn run<'l>(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        let (blocks, session) = match self {
+            Self::Wood(wood) => return wood.run(env),
+            Self::Copper { blocks, session } => (blocks, session),
+        };
+        let mut groups = Vec::new();
+        for group in blocks.chunks_exact(4) {
+            let mut components = Vec::new();
+            for block in group {
+                let Value::Host(h) = block else {
+                    return Err(Fail::Refuse("unverified copper component".into()));
+                };
+                let class = h
+                    .copper_chest_class()
+                    .ok_or_else(|| Fail::Refuse("unknown copper block".into()))?;
+                components.push(retrying(env, |state, env| {
+                    if state.session_id != session {
+                        return Err(Fail::Refuse("copper record changed session".into()));
+                    }
+                    let object = state.encode_value(env, block.clone(), &descriptor(class))?;
+                    if !state.is_instance_of(env, &object, class)? {
+                        return Err(Fail::Refuse("wrong copper component class".into()));
+                    }
+                    Ok(object)
+                })?);
+            }
+            let args: Vec<_> = components.iter().map(JValue::Object).collect();
+            groups.push(env.new_object(GROUP, constructor(GROUP_FIELDS), &args)?);
+        }
+        let args: Vec<_> = groups.iter().map(JValue::Object).collect();
+        let record = env.new_object(COLLECTION, constructor(PAIR), &args)?;
+        retrying(env, |state, env| {
+            if state.session_id != session {
+                return Err(Fail::Refuse("copper record changed session".into()));
+            }
+            let key = (BLOCKS, "COPPER_CHEST");
+            if let Some(id) = state.block_record_roots.get(&key) {
+                return Ok(env.new_local_ref(state.session_pins[id].as_obj())?);
+            }
+            let mut ids = Vec::new();
+            for obj in groups.iter().chain([&record]) {
+                let value = state.decode_value(env, obj, "Ljava/lang/Object;")?;
+                let id = state
+                    .handles
+                    .id(&value)
+                    .filter(|_| java_allocated(&value))
+                    .ok_or_else(|| Fail::Refuse("unlinked copper record".into()))?;
+                ids.push(id);
+            }
+            state.pin_for_session(env, ids[2], &record)?;
+            // The outer record owns both ByState records. Keep their
+            // generation numbers for accessor checks, no extra global pins.
+            for ((name, _), id) in PAIR.iter().zip(&ids) {
+                state.block_record_roots.insert((COLLECTION, name), *id);
+            }
+            state.block_record_roots.insert(key, ids[2]);
             Ok(env.new_local_ref(&record)?)
         })
     }
 }
 
 impl State {
-    pub(super) fn wood_answer<'l>(
+    pub(super) fn block_record_answer<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         route: &Route,
@@ -140,6 +217,9 @@ impl State {
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let (owner, fields) = match r.owner.as_str() {
+            BLOCKS if r.name == "COPPER_CHEST" => (BLOCKS, PAIR),
+            COLLECTION => (COLLECTION, PAIR),
+            GROUP => (GROUP, GROUP_FIELDS),
             SET => (SET, SET_FIELDS),
             WOOD => (WOOD, WOOD_FIELDS),
             _ => return Ok(None),
@@ -147,7 +227,16 @@ impl State {
         if !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
             || !env
-                .call_static_method("decaf/rt/Carriers", "isWoodSurface", "()Z", &[])?
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    if matches!(owner, SET | WOOD) {
+                        "isWoodSurface"
+                    } else {
+                        "isCopperSurface"
+                    },
+                    "()Z",
+                    &[],
+                )?
                 .z()?
         {
             return Ok(None);
@@ -155,7 +244,30 @@ impl State {
         let arity = args
             .filter(|v| !v.is_null())
             .map_or(Ok(0), |a| env.get_array_length(a))?;
+        if owner == BLOCKS
+            && route.kind == RouteKind::StaticField
+            && recv.is_null()
+            && arity == 0
+            && r.descriptor == descriptor(COLLECTION)
+            && self.routes.fact_static_field(owner, &r.name, &r.descriptor)
+        {
+            if let Some(id) = self.block_record_roots.get(&(BLOCKS, "COPPER_CHEST")) {
+                self.backend.host_calls += 1;
+                return Ok(Some(Produced::GlobalObject(
+                    env.new_local_ref(self.session_pins[id].as_obj())?,
+                )));
+            }
+            let Some(blocks) = self.backend.host().copper_chest_components() else {
+                return Ok(None);
+            };
+            self.backend.host_calls += 1;
+            return Ok(Some(Produced::BlockRecord(Read::Copper {
+                blocks,
+                session: self.session_id,
+            })));
+        }
         if route.kind == RouteKind::StaticField
+            && matches!(owner, SET | WOOD)
             && recv.is_null()
             && arity == 0
             && r.descriptor == descriptor(owner)
@@ -175,23 +287,24 @@ impl State {
                 return Ok(None);
             }
             self.backend.host_calls += 1;
-            if let Some(id) = self.wood_roots.get(&(owner, name)) {
+            if let Some(id) = self.block_record_roots.get(&(owner, name)) {
                 return Ok(Some(Produced::GlobalObject(
                     env.new_local_ref(self.session_pins[id].as_obj())?,
                 )));
             }
-            return Ok(Some(Produced::Wood(Read {
+            return Ok(Some(Produced::BlockRecord(Read::Wood(Wood {
                 owner,
                 name,
                 fields,
                 values,
                 session: self.session_id,
-            })));
+            }))));
         }
         let Some(object) = receiver else {
             return Ok(None);
         };
-        if route.kind != RouteKind::Virtual
+        if owner == BLOCKS
+            || route.kind != RouteKind::Virtual
             || !java_allocated(object)
             || !self.is_instance_of(env, recv, owner)?
         {
@@ -240,7 +353,7 @@ impl State {
             && self
                 .handles
                 .id(object)
-                .is_some_and(|id| self.wood_roots.values().any(|&root| root == id))
+                .is_some_and(|id| self.block_record_roots.values().any(|&root| root == id))
             && let Some(&(field, ty)) = fields.iter().find(|&&(field, ty)| {
                 field == r.name && r.descriptor == format!("(){}", descriptor(ty))
             })

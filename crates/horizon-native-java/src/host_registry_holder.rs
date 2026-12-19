@@ -702,6 +702,11 @@ fn registry_call(
             if let Some(entry) = host.observed_registry_entry(registry, &id) {
                 return Some(Ok(entry.value.clone()));
             }
+            if registry == "minecraft:block"
+                && let Some(block) = host.copper_chest(&id)
+            {
+                return Some(Ok(block));
+            }
             if matches!(registry, "minecraft:block" | "minecraft:item") {
                 if let Some(value) = vanilla_value(registry, &id) {
                     return Some(Ok(value));

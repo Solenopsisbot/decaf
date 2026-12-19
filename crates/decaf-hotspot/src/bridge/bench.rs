@@ -2243,6 +2243,109 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn copper_record_initializer_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("copper_record_initializer_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+
+            let blocks = "net/minecraft/world/level/block/Blocks";
+            let pair = "net/minecraft/world/level/block/WeatheringCopperCollection";
+            let group = "net/minecraft/world/level/block/WeatheringCopperCollection$ByState";
+            let mut read = || {
+                env.call_static_method(
+                    blocks,
+                    "$decaf$get$COPPER_CHEST",
+                    format!("()L{pair};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            };
+            let first = read()?;
+            let second = read()?;
+            assert!(!is_placeholder(env, &first));
+            assert!(env.is_same_object(&first, &second).unwrap());
+            let registry = env
+                .call_static_method(
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "$decaf$get$BLOCK",
+                    "()Lnet/minecraft/core/DefaultedRegistry;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let mut all = Vec::new();
+            for (access, prefix) in [("weathering", ""), ("waxed", "waxed_")] {
+                let mut get = || {
+                    env.call_method(&first, access, format!("()L{group};"), &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))
+                };
+                let by = get()?;
+                let repeat = get()?;
+                assert!(env.is_same_object(&by, &repeat).unwrap());
+                for (name, step) in [
+                    ("unaffected", ""),
+                    ("exposed", "exposed_"),
+                    ("weathered", "weathered_"),
+                    ("oxidized", "oxidized_"),
+                ] {
+                    let value = env
+                        .call_method(&by, name, "()Ljava/lang/Object;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(!value.is_null() && !is_placeholder(env, &value));
+                    let path = env
+                        .new_string(format!("{prefix}{step}copper_chest"))
+                        .unwrap();
+                    let id = env
+                        .call_static_method(
+                            "net/minecraft/resources/Identifier",
+                            "withDefaultNamespace",
+                            "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                            &[JValue::Object(&path)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let registered = env
+                        .call_method(
+                            &registry,
+                            "getValue",
+                            "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                            &[JValue::Object(&id)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&value, &registered).unwrap());
+                    assert!(
+                        all.iter()
+                            .all(|other: &JObject| !env.is_same_object(&value, other).unwrap())
+                    );
+                    all.push(value);
+                }
+            }
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn wood_record_initializer_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
         let Some((vm, out)) =
