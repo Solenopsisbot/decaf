@@ -85,6 +85,8 @@ fn server_kind(rest: &str) -> HostKind {
     match family {
         "player" | "entity" | "original-player" => HostKind::GameEntity,
         "level" => HostKind::GameLevel,
+        // Stats.<clinit> holds this registered StatType as a static final.
+        "stat-type" if rest == "stat-type/minecraft:custom" => HostKind::GameRegistryObject,
         "fluid"
             if matches!(
                 rest,

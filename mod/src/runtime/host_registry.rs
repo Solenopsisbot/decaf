@@ -1100,6 +1100,7 @@ impl crate::runtime::StdHost {
             // fresh object with the same text.
             HostKind::Identifier => !neoforge && self.fabric_rules.holds_identifier(handle),
             HostKind::GameRuleCategory => self.verified_rule_handle(handle),
+            HostKind::GameRegistryObject => handle.key() == "game/stat-type/minecraft:custom",
             // GameRuleEventsImpl.VALUE_UPDATES retains the event for the session.
             HostKind::FabricEvent => !neoforge && crate::runtime::host_events::is_rule_event(handle),
             // Exact `public static final TagKey` fields in `vanilla_values.rs`.

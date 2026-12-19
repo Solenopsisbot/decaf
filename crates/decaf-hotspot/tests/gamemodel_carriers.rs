@@ -15653,6 +15653,34 @@ public class CodecFields {{
 }
 
 #[test]
+fn custom_stat_type_is_static_and_the_cache_lookup_counts() {
+    registration_probe("custom-stat", |launch, facts| {
+        let custom = launch(
+            "custom_stat_type",
+            r#"
+        var type = net.minecraft.stats.Stats.CUSTOM;
+        if (type == null || type != net.minecraft.stats.Stats.CUSTOM
+                || type == (Object) net.minecraft.stats.Stats.ITEM_USED)
+            throw new AssertionError("wrong custom stat type");
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("test","count");
+        net.minecraft.core.Registry.register(net.minecraft.core.registries.BuiltInRegistries.CUSTOM_STAT, id, id);
+        type.get(id, net.minecraft.stats.StatFormatter.DEFAULT);
+        "#,
+            facts,
+        );
+        assert_eq!(custom["failed"], serde_json::json!([]), "{custom}");
+        let counts = hotspot_counts(&custom);
+        assert_eq!(counts.len(), 2, "{custom}");
+        for member in ["StatFormatter#DEFAULT", "StatType#get("] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+                "{custom}"
+            );
+        }
+    });
+}
+
+#[test]
 fn loot_condition_list_defers_its_element() {
     registration_probe("condition-list", |launch, facts| {
         let result = launch(
