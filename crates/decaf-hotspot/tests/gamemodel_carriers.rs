@@ -14419,7 +14419,7 @@ public class EnumFields {{
             "enum_optional_data",
             r#"mode().optionalFieldOf("mode", Mode.AUTO).codec().parse(
             JavaOps.INSTANCE, java.util.Map.of("mode", "auto"));"#,
-            "StringRepresentable$StringRepresentableCodec#decode(",
+            "com/mojang/serialization/Decoder#parse(",
             &facts,
         ),
     ] {
