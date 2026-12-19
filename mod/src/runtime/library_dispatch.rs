@@ -21,6 +21,19 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Option<Value>, NativeError> {
         // Gate default filesystem operations before the attribute, copy,
         // move and writer models, including calls through method references.
+        let file_arg = r.descriptor.starts_with("(Ljava/io/File;");
+        let filename = file_arg || r.descriptor.starts_with("(Ljava/lang/String;");
+        // These overloads open a file, unlike PrintStream(OutputStream)
+        // and Formatter(Appendable). They have no sandbox implementation.
+        if r.name == "<init>"
+            && filename
+            && matches!(
+                r.owner.as_str(),
+                "java/io/RandomAccessFile" | "java/io/PrintStream" | "java/util/Formatter"
+            )
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         if !self.host.sandbox_paths()
             && match r.owner.as_str() {
                 "java/nio/file/Files" => true,
@@ -39,8 +52,10 @@ impl<H: Host> Runtime<'_, H> {
                 | "java/io/FileOutputStream"
                 | "java/io/FileReader"
                 | "java/io/FileWriter" => r.name == "<init>",
+                "java/io/PrintWriter" => r.name == "<init>" && filename,
                 "java/util/Scanner" => {
-                    r.name == "<init>" && r.descriptor.starts_with("(Ljava/io/File;")
+                    r.name == "<init>"
+                        && (file_arg || r.descriptor.starts_with("(Ljava/nio/file/Path;"))
                 }
                 _ => false,
             }

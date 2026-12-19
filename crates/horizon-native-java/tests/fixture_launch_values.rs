@@ -546,3 +546,65 @@ public class Probe {
         assert_eq!(run(&mut seeded).unwrap(), string("aXY"));
     }
 }
+
+#[test]
+fn file_opening_constructors_require_a_filesystem_and_writers_require_a_parent() {
+    let constructors = [
+        ("PrintWriter", "java/io/PrintWriter", ""),
+        ("FileWriter", "java/io/FileWriter", ""),
+        ("FileOutputStream", "java/io/FileOutputStream", ""),
+        ("FileInputStream", "java/io/FileInputStream", ""),
+        ("FileReader", "java/io/FileReader", ""),
+        ("RandomAccessFile", "java/io/RandomAccessFile", ", \"rw\""),
+        ("PrintStream", "java/io/PrintStream", ""),
+        ("Formatter", "java/util/Formatter", ""),
+        ("Scanner", "java/util/Scanner", ""),
+    ];
+    let mut source =
+        String::from("package demo; import java.util.*; import java.io.*; public class Probe {");
+    let mut probes = Vec::new();
+    for (name, owner, extra) in constructors {
+        for (suffix, arg) in [
+            ("File", "new File(\"missing/x\")"),
+            ("Name", "\"missing/x\""),
+        ] {
+            if name == "Scanner" && suffix == "Name" {
+                continue;
+            }
+            let method = format!("open{name}{suffix}");
+            source.push_str(&format!(
+                "static void {method}() throws Exception {{ new {name}({arg}{extra}); }}"
+            ));
+            probes.push((method, owner));
+        }
+    }
+    source.push('}');
+    let fixture =
+        javac_fixture::Fixture::build("file-constructors", &[("demo/Probe.java", &source)]);
+    let mut failures = vec![];
+    for (name, owner) in probes {
+        for sandbox in [false, true] {
+            if sandbox
+                && !matches!(
+                    owner,
+                    "java/io/FileWriter" | "java/io/PrintWriter" | "java/io/FileOutputStream"
+                )
+            {
+                continue;
+            }
+            let mut host = StdHost::new().with_strict_unknown_host_calls();
+            if sandbox {
+                host = host.with_sandbox_paths();
+            }
+            let mut host = fixture.jar.seed_host(host);
+            let result = fixture
+                .jar
+                .invoke_method("demo/Probe", &name, "()V", None, &mut host);
+            if !matches!(&result, Err(NativeError::UnknownHostCall(call)) if call.owner == owner && call.name == "<init>")
+            {
+                failures.push(format!("{name} sandbox={sandbox}: {result:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

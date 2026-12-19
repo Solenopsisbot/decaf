@@ -34838,6 +34838,16 @@ impl<H: Host> Runtime<'_, H> {
         Some(host_path::sandbox_canonical(text))
     }
 
+    /// FileOutputStream and the file-opening writers fail on directories or
+    /// missing parents. Count the FileNotFoundException path because its
+    /// diagnostic includes the operating system's error message.
+    fn can_open_output_file(&mut self, path: &str) -> bool {
+        self.file_kind(path) != file_attributes::FileKind::Directory
+            && path.rsplit_once('/').is_some_and(|(parent, _)| {
+                parent.is_empty() || self.file_kind(parent) == file_attributes::FileKind::Directory
+            })
+    }
+
     /// The path of a `java.io.File` object, as `UnixFileSystem.normalize`
     /// kept it.
     pub(crate) fn file_path(&self, value: &Value) -> Option<&str> {
@@ -35901,8 +35911,18 @@ impl<H: Host> Runtime<'_, H> {
                         self.io_open_writer(&marker, path, false)?;
                     }
                 } else {
-                    let path = args.first().and_then(|value| self.io_path_of(value));
-                    self.io_open_writer(&marker, path, !appending)?;
+                    if !(r.descriptor.starts_with("(Ljava/io/File;")
+                        || r.descriptor.starts_with("(Ljava/lang/String;"))
+                    {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
+                    let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    if !self.can_open_output_file(&path) {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
+                    self.io_open_writer(&marker, Some(path), !appending)?;
                 }
                 self.io_set_writer_charset(&marker, args);
                 Ok(Some(Value::Void))
@@ -35971,16 +35991,7 @@ impl<H: Host> Runtime<'_, H> {
                 if r.owner == "java/io/FileInputStream" {
                     self.io_open_reader(r, &marker, &path, true)?;
                 } else {
-                    // Opening below a parent that isn't a directory fails with a
-                    // FileNotFoundException whose text is the OS's (`strerror` on Unix,
-                    // a Windows system message there), so the call is counted rather
-                    // than answered with Linux's wording. The check still keeps the
-                    // model from silently creating a file below an absent parent.
-                    let canonical = host_path::sandbox_canonical(&path);
-                    if let Some((parent, _)) = canonical.rsplit_once('/')
-                        && !parent.is_empty()
-                        && self.file_kind(parent) != file_attributes::FileKind::Directory
-                    {
+                    if !self.can_open_output_file(&path) {
                         return self.host.unknown_operand_call(r).map(Some);
                     }
                     let appending = r.descriptor.ends_with("Z)V")
