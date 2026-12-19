@@ -2462,6 +2462,11 @@ impl StdHost {
                 // name still needs the listed record, and a dimension is not
                 // part of `PlayerRef` at the pinned mod API (`sunrise-org/sunrise#2747`).
                 match (name, returns) {
+                    // Entity.getId reads this object's field. The current player
+                    // with the same UUID may be a different login.
+                    ("getId", "I") if r.descriptor == "()I" => {
+                        return crate::game_object::entity_id_of(receiver_marker).map(Value::Int);
+                    }
                     ("getUUID", _) => return uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => return Some(marker(uuid_text(*uuid))),
                     _ => {}
@@ -2484,7 +2489,6 @@ impl StdHost {
                 match (name, returns) {
                     ("getScoreboardName" | "getPlainTextName", _) => Some(marker(p.name.clone())),
                     ("getName" | "getDisplayName", _) => Some(component_value("literal", &p.name)),
-                    ("getId", "I") => Some(Value::Int(p.entity_id?)),
                     ("isAlive", "Z") => flag(true),
                     ("level" | "serverLevel", _) => {
                         p.level.as_deref().map(|id| self.view_level(id))
@@ -3851,6 +3855,39 @@ mod tests {
             mask | event.bit()
         });
         assert_eq!(mask.count_ones() as usize, GameEvent::ALL.len());
+    }
+
+    #[test]
+    fn retained_player_id_survives_relogin() {
+        let login = |session, entity_id| EventFacade {
+            players: vec![FacadePlayer {
+                uuid: 7,
+                session,
+                entity_id: Some(entity_id),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let old = player_marker(&login(1, 42), 7);
+        let current = login(2, 57);
+        let new = player_marker(&current, 7);
+        let mut host = StdHost::new();
+        host.game_event = Some(Box::new(EventFiring::new(
+            GameEvent::LevelTickStart,
+            current.into(),
+            EventContext::default(),
+        )));
+        let get_id = MethodRef {
+            owner: "net/minecraft/world/entity/Entity".into(),
+            name: "getId".into(),
+            descriptor: "()I".into(),
+        };
+        for (player, expected) in [(new, 57), (old, 42)] {
+            assert_eq!(
+                host.game_event_call(&get_id, &player, &[]).unwrap().unwrap(),
+                Value::Int(expected)
+            );
+        }
     }
 
     /// `PlayerRef` carries a player's UUID even when the server has already
