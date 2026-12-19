@@ -84,10 +84,16 @@ public final class Tweaks {
     /** Only the one-shot command reserves a private game surface. The loader's
      * ordinary table and that surface must come from exactly the same reads. */
     public static Table read(String[] jars, String facts) throws IOException {
+        return read(jars, facts, false);
+    }
+
+    public static Table read(String[] jars, String facts, boolean recipeCandidate) throws IOException {
         var builder = new Builder();
         builder.launch = LaunchAccess.begin(facts);
+        builder.recipeCandidate = recipeCandidate && builder.launch != null;
         var table = read(builder, jars);
         if (builder.launch == null) return table;
+        if (builder.recipeCandidate) builder.launch.recipeStub(table);
         String applied = builder.launch.install();
         if (applied.isEmpty()) return table;
         return new Table(table.classes(), table.methods(), table.fields(), table.injected(),
@@ -98,10 +104,21 @@ public final class Tweaks {
         for (String jar : jars) {
             try (var file = new JarFile(jar)) {
                 ZipEntry meta = file.getEntry("fabric.mod.json");
-                if (meta == null) continue;
+                if (meta == null) {
+                    builder.recipeCandidate = false;
+                    continue;
+                }
                 String json;
                 try (InputStream in = file.getInputStream(meta)) {
                     json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+                // The Loader visitor alone creates a null stub. Don't publish it
+                // if a Mixin could replace it. Even when the weave is disabled,
+                // reject declarations, escaped keys and alternate class sources.
+                if (builder.recipeCandidate && (json.indexOf('\\') >= 0 || json.contains("\"mixins\"")
+                        || json.contains("\"preLaunch\"") || file.isMultiRelease()
+                        || file.getEntry(LaunchAccess.RECIPE + ".class") != null)) {
+                    builder.recipeCandidate = false;
                 }
                 String path = topLevelString(json, "accessWidener");
                 if (path == null) continue;
@@ -139,6 +156,7 @@ public final class Tweaks {
      */
     static final class Builder {
         LaunchAccess launch;
+        boolean recipeCandidate;
         final Map<String, Integer> classes = new HashMap<>(), methods = new HashMap<>(), fields = new HashMap<>();
         final Map<String, Set<String>> injected = new HashMap<>(), enums = new HashMap<>();
         final Set<String> memberNames = new HashSet<>();

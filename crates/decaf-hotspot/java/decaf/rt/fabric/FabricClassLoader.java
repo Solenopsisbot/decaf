@@ -220,7 +220,8 @@ final class FabricClassLoader extends ModClassLoader {
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
             boolean pinnedServer, boolean emptyServerArguments, boolean transfer) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                configKey, pinnedServer, emptyServerArguments, transfer, Tweaks.read(jars, facts));
+                configKey, pinnedServer, emptyServerArguments, transfer, Tweaks.read(jars, facts,
+                        pinnedServer && "SERVER".equals(side) && mixinRows.length == 0));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,

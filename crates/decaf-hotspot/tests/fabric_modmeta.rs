@@ -4520,3 +4520,75 @@ public class SideRecipes {
     let client = launch(&inputs, "client", &[side]);
     assert_eq!(client["verdict"], "ran-clean", "{client}");
 }
+
+/// Reader.java runs the pinned Loader visitor itself. A stub is a field,
+/// not an initialized entry in the enum's values array.
+#[test]
+fn recipe_book_extension_without_a_mixin_only_adds_a_stub() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("recipe-stub");
+    let src = work.0.join("Cook.java");
+    let stub = work.0.join("RecipeBookType.java");
+    fs::write(
+        &stub,
+        r#"package net.minecraft.world.inventory;
+public enum RecipeBookType { CRAFTING, FURNACE, BLAST_FURNACE, SMOKER, EXTRA }"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import net.minecraft.world.inventory.RecipeBookType;
+import static net.minecraft.world.inventory.RecipeBookType.*;
+public class Cook {
+    static int select(RecipeBookType t) {
+        return switch (t) { case SMOKER -> 1; case CRAFTING -> 2; default -> 3; };
+    }
+    public static void server() throws Exception {
+        var field = RecipeBookType.class.getField("EXTRA");
+        if (!field.isEnumConstant() || field.getModifiers() != 16409 || EXTRA != null)
+            throw new AssertionError("invalid stub");
+        var v = RecipeBookType.values();
+        if (v == RecipeBookType.values() || v.length != 4 || v[0] != CRAFTING || v[1] != FURNACE
+                || v[2] != BLAST_FURNACE || v[3] != SMOKER || select(SMOKER) != 1
+                || select(CRAFTING) != 2 || select(FURNACE) != 3) throw new AssertionError("enum order");
+        var constants = RecipeBookType.class.getEnumConstants();
+        if (constants.length != 4) throw new AssertionError();
+        for (int i = 0; i < v.length; i++) {
+            if (v[i].ordinal() != i || constants[i] != v[i] || RecipeBookType.valueOf(v[i].name()) != v[i])
+                throw new AssertionError("identity");
+        }
+        try {
+            RecipeBookType.valueOf("EXTRA");
+            throw new AssertionError("initialized the stub");
+        } catch (IllegalArgumentException expected) {
+            if (!"No enum constant net.minecraft.world.inventory.RecipeBookType.EXTRA".equals(expected.getMessage()))
+                throw expected;
+        }
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[stub, src], &classes);
+    let mut entries = vec![
+        ("fabric.mod.json", br#"{"schemaVersion":1,"id":"cook","version":"1","accessWidener":"cook.ct","entrypoints":{"server":["Cook::server"]}}"#.to_vec()),
+        ("cook.ct", b"classTweaker v2 official\ntransitive-extend-enum net/minecraft/world/inventory/RecipeBookType EXTRA\n".to_vec()),
+        ("Cook.class", fs::read(classes.join("Cook.class")).unwrap()),
+    ];
+    if let Ok(map) = fs::read(classes.join("Cook$1.class")) {
+        entries.push(("Cook$1.class", map));
+    }
+    let cook = work.0.join("cook.jar");
+    fs::write(&cook, jar(&entries)).unwrap();
+    let server = launch(&inputs, "server", std::slice::from_ref(&cook));
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+
+    // No proof about the post-Mixin enum in this case. Keep the guard.
+    entries[0].1 = br#"{"schemaVersion":1,"id":"cook","version":"1","mixins":[],"accessWidener":"cook.ct","entrypoints":{"server":["Cook::server"]}}"#.to_vec();
+    fs::write(&cook, jar(&entries)).unwrap();
+    let guarded = launch(&inputs, "server", &[cook]);
+    assert!(
+        guarded["failed"].to_string().contains("extend-enum"),
+        "{guarded}"
+    );
+}
