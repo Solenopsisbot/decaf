@@ -3842,7 +3842,7 @@ impl State {
             self.handle_string_field(env, h, |f| f.enum_name.0)?,
             self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
-            if self.live_tab_constant(env, obj, &cls, &name)? {
+            if self.live_constructor_constant(env, obj, &cls, &name)? {
                 // The JVM already supplies the actual value. Keep this handle
                 // Java-origin, including its usual type, GC and stale-ID checks.
                 self.backend.java_object(&cls)?
@@ -3887,17 +3887,17 @@ impl State {
         }
     }
 
-    /// A creative tab can receive these real enum singletons in its constructor.
-    /// The interpreter has no verified enum universe for either class. Keep only
+    /// Creative tabs and stained blocks receive real enum singletons.
+    /// The interpreter has no verified enum universe for these classes. Keep only
     /// the incoming Java identity, with no invented ordinal, text or reverse lookup.
-    fn live_tab_constant(
+    fn live_constructor_constant(
         &mut self,
         env: &mut JNIEnv,
         obj: &JObject,
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
-        if !self.tab_constant_declared(owner, name) {
+        if !self.constructor_constant_declared(owner, name) {
             return Ok(false);
         }
         // Release the state before any possible initializer. A matching name
@@ -3910,17 +3910,18 @@ impl State {
         env.delete_local_ref(held)?;
         if !same {
             return Err(Fail::Refuse(format!(
-                "wrong creative tab enum identity {owner}.{name}"
+                "wrong constructor enum identity {owner}.{name}"
             )));
         }
         Ok(true)
     }
 
-    fn tab_constant_declared(&self, owner: &str, name: &str) -> bool {
+    fn constructor_constant_declared(&self, owner: &str, name: &str) -> bool {
         matches!(
             (owner, name),
             ("net/minecraft/world/item/CreativeModeTab$Row", "TOP")
                 | ("net/minecraft/world/item/CreativeModeTab$Type", "CATEGORY")
+                | ("net/minecraft/world/item/DyeColor", _)
         ) && self.facts.pinned_fabric_surface()
             && self.routes.uses_facts(&self.facts)
             && self.facts.class(owner).is_some_and(|class| {
