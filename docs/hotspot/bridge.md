@@ -431,7 +431,10 @@ sound objects, sensitivity constants and interned names. The two ByState
 records in Blocks.COPPER_CHEST retain the eight registered blocks in their
 original order. Only these keys qualify for the two concrete copper chest
 classes. The bridge checks all 16 class and interface digests before exact
-allocation. These identities give no permission to infer block settings.
+allocation. For BlockBehaviour a second digest covers LaunchAccess clearing
+only ACC_FINAL on getLootTable and getDescriptionId. These identities
+give no permission to infer block settings. A JVM block without a verified
+definition cannot fall back to an empty default state.
 
 ArmorMaterial stores the mod's original map, tag, holder and asset references.
 Equippable builders retain the generic equipment sound and registered shear

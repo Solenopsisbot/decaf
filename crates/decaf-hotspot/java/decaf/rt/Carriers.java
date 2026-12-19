@@ -328,8 +328,15 @@ public final class Carriers {
             case "net/minecraft/world/flag/FeatureElement" -> "bc58105190856a2ee756cdb2b797a5793c16688b31b7b06509ea8ba94dbdae46";
             default -> null;
         };
-        if (digest == null || !isShim(cls) || !pinnedClass(cls, digest)
-                || !copperChain(cls.getSuperclass())) return false;
+        if (digest == null || !isShim(cls)) return false;
+        // LaunchAccess removes only ACC_FINAL on getLootTable and
+        // getDescriptionId for the selected Fabric access rows (offsets
+        // 19677 and 19731 in fdcd7c055). Neither method is overridden by
+        // these concrete classes. No change to code, fields or hierarchy.
+        if (!pinnedClass(cls, digest)
+                && !(internal(cls).equals("net/minecraft/world/level/block/state/BlockBehaviour")
+                    && pinnedClass(cls, "55ed275a83e828c9d24878271b636bba015122d2f66f7e1a875bebd07ce49862"))) return false;
+        if (!copperChain(cls.getSuperclass())) return false;
         for (var iface : cls.getInterfaces()) {
             if (!copperChain(iface)) return false;
         }
