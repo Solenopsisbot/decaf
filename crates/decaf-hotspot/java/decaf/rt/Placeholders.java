@@ -657,6 +657,7 @@ public final class Placeholders {
                     case "net/minecraft/util/ExtraCodecs#VECTOR3FLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.vectorText();
                     case RGB_FIELD,
+                         "net/minecraft/core/UUIDUtil#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/storage/loot/predicates/LootItemCondition#DIRECT_CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType#LIST_CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",

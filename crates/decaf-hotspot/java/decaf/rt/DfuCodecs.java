@@ -320,7 +320,9 @@ public final class DfuCodecs {
         Object identifierCodec;
         Object soundNameCodec;
         Object structureSetNameCodec;
+        Object globalPosCodec;
         Object vectorCodec;
+        Object uuidNameCodec;
         Object itemNameCodec;
         Object levelNameCodec;
         Object lootTableNameCodec;
@@ -702,6 +704,13 @@ public final class DfuCodecs {
                 codecCls.getMethod("stable");
                 return true;
             }
+            if (GLOBAL_POS.equals(owner) && ("CODEC".equals(name) || "MAP_CODEC".equals(name))) {
+                Class<?> type = Driver.classFor(owner);
+                return Carriers.isShim(type)
+                        && Carriers.pinnedClass(type, "3ce055c0ef6e673f223e2dd320e4c8cf722a306e1f129c3e8f801db0b1d62594")
+                        && recordPairAvailable(parent) && isAvailable(BLOCK_POS, "CODEC")
+                        && isAvailable(IDENTIFIER, "CODEC");
+            }
             if ("net/minecraft/core/BlockPos".equals(owner) && "CODEC".equals(name)) {
                 if (Driver.loader == null) return false;
                 Class<?> posCls = Driver.classFor("net/minecraft/core/BlockPos");
@@ -1070,6 +1079,10 @@ public final class DfuCodecs {
             }
             if ("net/minecraft/resources/Identifier".equals(owner) && "CODEC".equals(name)) {
                 return getOrBuildIdentifierCodec(codecCls, dataResultCls);
+            }
+            if (GLOBAL_POS.equals(owner) && ("CODEC".equals(name) || "MAP_CODEC".equals(name))) {
+                if (!isAvailable(owner, name)) return null;
+                return globalPosCodec(codecCls, dataResultCls, "MAP_CODEC".equals(name));
             }
             if ("net/minecraft/core/BlockPos".equals(owner) && "CODEC".equals(name)) {
                 return buildBlockPosCodec(codecCls, dataResultCls);
@@ -4615,6 +4628,15 @@ public final class DfuCodecs {
             throw Bridge.countAndRefuse(owner, "CODEC", desc, "codec name conversion");
         };
         switch (owner) {
+            case "net/minecraft/core/UUIDUtil" -> {
+                // UUIDUtil.<clinit> 0..18. Codec$2 keeps the same name
+                // string for all reads, even through ListCodec.xmap.
+                if (state.uuidNameCodec == null) {
+                    state.uuidNameCodec = invokeUnwrapped(codec.getMethod("comapFlatMap", Function.class, Function.class),
+                            codec.getField("INT_STREAM").get(null), unused, unused);
+                }
+                return state.uuidNameCodec.toString();
+            }
             case "net/minecraft/util/ExtraCodecs" -> {
                 // STRING_RGB_COLOR, 26.3 <clinit> bci 53..76, 221..235,
                 // 289..315 and hexColor. The Codec$2 name is computed
@@ -4714,6 +4736,26 @@ public final class DfuCodecs {
             throw Bridge.countAndRefuse("net/minecraft/util/ExtraCodecs", "VECTOR3F",
                     "Lcom/mojang/serialization/Codec;", "vector codec conversion");
         }).toString();
+    }
+
+    private static final String GLOBAL_POS = "net/minecraft/core/GlobalPos";
+
+    // GlobalPos.<clinit> builds its map once and stores MAP_CODEC.codec().
+    // The ResourceKey leaf still refuses conversions. Do not materialize
+    // a game position or evaluate its getters during registration.
+    private static Object globalPosCodec(Class<?> codec, Class<?> result, boolean map) throws Throwable {
+        SessionState state = session();
+        synchronized (state) {
+            if (state.globalPosCodec == null) {
+                resourceKeyText(false);
+                Object pos = buildBlockPosCodec(codec, result);
+                state.globalPosCodec = recordConstructor(codec, GLOBAL_POS,
+                        "dimension", Driver.classFor("net/minecraft/resources/ResourceKey"), state.levelNameCodec,
+                        "pos", Driver.classFor(BLOCK_POS), pos);
+            }
+            Object wrapper = state.globalPosCodec;
+            return map ? invokeUnwrapped(wrapper.getClass().getMethod("codec"), wrapper) : wrapper;
+        }
     }
 
     private static final String STRUCTURES = "net/minecraft/world/level/levelgen/structure/";

@@ -6776,19 +6776,32 @@ public class UuidLists {{
     assert_eq!(ordinary["failed"], serde_json::json!([]), "{ordinary}");
     assert!(hotspot_counts(&ordinary).is_empty(), "{ordinary}");
 
+    let uuid = launch(
+        "dfu_uuid_sibling",
+        "UUIDUtil.CODEC.listOf()",
+        r#"
+        java.util.function.Function unused = value -> { throw new AssertionError(); };
+        Codec expected = Codec.INT_STREAM.comapFlatMap(unused, unused);
+        if (calls != 0 || !saved.toString().equals(expected.listOf().xmap(unused,unused).toString())
+                || !UUIDUtil.CODEC.fieldOf("in").toString().equals(expected.fieldOf("in").toString()))
+            throw new AssertionError("UUID field and list mapping");
+        "#,
+        &facts,
+    );
+    assert_eq!(uuid["failed"], serde_json::json!([]), "{uuid}");
+    let count = hotspot_counts(&uuid);
+    assert_eq!(count.len(), 1, "{uuid}");
+    assert!(
+        count[0].0.contains("UUIDUtil#CODEC") && count[0].1 == 2,
+        "{uuid}"
+    );
+
     let changed = s.dir.join(tag).join("changed.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
     fs::write(&changed, text).unwrap();
     for (name, source, body, member, surface) in [
         ("dfu_uuid_unpinned", init, "", leaf, &changed),
-        (
-            "dfu_uuid_sibling",
-            "UUIDUtil.CODEC.listOf()",
-            "",
-            "UUIDUtil#CODEC",
-            &facts,
-        ),
         (
             "dfu_uuid_bounded",
             "Codec.list(UUIDUtil.AUTHLIB_CODEC, 1, 2)",
@@ -7276,12 +7289,6 @@ public class CodecFields {{
             "dfu_sibling",
             r#"BlockState.FULL_CODEC.fieldOf("in");"#,
             "BlockState#FULL_CODEC",
-            &facts,
-        ),
-        (
-            "dfu_name",
-            r#"UUIDUtil.CODEC.fieldOf("in").toString();"#,
-            "UUIDUtil#CODEC",
             &facts,
         ),
         (
@@ -15660,6 +15667,15 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
         return;
     };
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    if tag == "global-position" {
+        for name in [
+            "joml-1.10.9.jar",
+            "netty-buffer-4.2.16.Final.jar",
+            "netty-common-4.2.16.Final.jar",
+        ] {
+            cp.push(real_libs_dir().unwrap().join(name));
+        }
+    }
     cp.push(dir.join("shims.jar"));
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
     run_cp.extend(cp.iter().cloned());
@@ -16225,5 +16241,29 @@ fn nested_structure_set_names_and_holder_set_capture() {
                 .any(|(k, _)| k.contains("RegistryCodecs#holderSet")),
             "{result}"
         );
+    });
+}
+
+#[test]
+fn global_pos_shares_its_pinned_record_and_builder_input() {
+    registration_probe("global-position", |launch, facts| {
+        let result = launch(
+            "position_record",
+            r#"
+            var codec = net.minecraft.core.GlobalPos.CODEC;
+            var map = net.minecraft.core.GlobalPos.MAP_CODEC;
+            if (codec != net.minecraft.core.GlobalPos.CODEC || map != net.minecraft.core.GlobalPos.MAP_CODEC
+                    || ((MapCodec.MapCodecCodec<?>)codec).codec() != map
+                    || !map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("dimension", "pos"))
+                    || !codec.toString().contains("net.minecraft.core.GlobalPos$$Lambda"))
+                throw new AssertionError("position codec " + codec);
+            var builder = net.minecraft.core.component.DataComponentType.<net.minecraft.core.GlobalPos>builder();
+            if (builder.persistent(codec) != builder || builder.build().codec() != codec)
+                throw new AssertionError("captured position");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
     });
 }

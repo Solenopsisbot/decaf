@@ -4434,6 +4434,7 @@ impl State {
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
+            || owner == "net/minecraft/core/GlobalPos"
             || owner == "net/minecraft/world/item/DyeColor"
             || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
