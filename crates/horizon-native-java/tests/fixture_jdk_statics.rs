@@ -158,6 +158,8 @@ impl Fixture {
         let mut host = self.jar.seed_host(
             StdHost::new()
                 .with_property("path.separator", ":")
+                .with_property("file.separator", "/")
+                .with_property("line.separator", "\n")
                 .with_sandbox_paths(),
         );
         let text = match self

@@ -4987,10 +4987,7 @@ impl StdHost {
         Self {
             // Stock Java 25 on the interpreter's Unix target. Patch level,
             // vendor, OS name, home and working directory are launch inputs.
-            properties: BTreeMap::from([
-                ("java.specification.version".into(), "25".into()),
-                ("file.separator".into(), "/".into()),
-            ]),
+            properties: BTreeMap::from([("java.specification.version".into(), "25".into())]),
             properties_complete: false,
             environment_complete: false,
             resources_complete: false,
@@ -11012,17 +11009,21 @@ impl Host for StdHost {
             return Ok(value);
         }
         if r.owner == "java/io/File"
-            && matches!(r.name.as_str(), "pathSeparator" | "pathSeparatorChar")
+            && let Some(property) = match r.name.as_str() {
+                "separator" | "separatorChar" => Some("file.separator"),
+                "pathSeparator" | "pathSeparatorChar" => Some("path.separator"),
+                _ => None,
+            }
         {
             let Some(first) = self
                 .properties
-                .get("path.separator")
+                .get(property)
                 .and_then(|s| s.chars().next())
                 .filter(|c| c.len_utf16() == 1)
             else {
                 return self.missing_launch_value(r);
             };
-            return Ok(if r.name == "pathSeparator" {
+            return Ok(if !r.name.ends_with("Char") {
                 Value::Ref(Some(first.to_string()))
             } else {
                 Value::Int(first as i32)
@@ -36289,11 +36290,7 @@ impl<H: Host> Runtime<'_, H> {
                         // `return this`: the writer itself.
                         jar_object::stored_value(&marker)
                     }
-                    ("newLine", "()V") => {
-                        self.io_write(&marker, "\n")?;
-                        Value::Void
-                    }
-                    ("print", _) | ("println", _) => {
+                    ("newLine", "()V") | ("print", _) | ("println", _) => {
                         let mut text = match args.first() {
                             Some(value) => {
                                 let argument = descriptor_arguments(&r.descriptor)
@@ -36310,8 +36307,12 @@ impl<H: Host> Runtime<'_, H> {
                             }
                             None => String::new(),
                         };
-                        if r.name == "println" {
-                            text.push('\n');
+                        if r.name != "print" {
+                            let Some(separator) = self.host.initial_line_separator() else {
+                                self.mark_counted_io_sink(&marker);
+                                return self.counted_unknown(r).map(Some);
+                            };
+                            text.push_str(separator);
                         }
                         self.io_write(&marker, &text)?;
                         Value::Void

@@ -108,6 +108,7 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
         "java.version",
         "java.vm.name",
         "os.name",
+        "file.separator",
         "line.separator",
         "path.separator",
         "user.home",
@@ -427,6 +428,7 @@ public class Probe {
 fn stock_properties_and_partial_seeds_answer_only_known_keys() {
     let mut host = StdHost::new()
         .with_property("known", "true")
+        .with_property("file.separator", "Z")
         .with_property("line.separator", "X")
         .with_property("path.separator", ";")
         .with_environment_variable("KEY", "value")
@@ -447,6 +449,7 @@ fn stock_properties_and_partial_seeds_answer_only_known_keys() {
     for (key, value) in [
         ("java.specification.version", "25"),
         ("path.separator", ";"),
+        ("file.separator", "Z"),
         ("known", "true"),
     ] {
         assert_eq!(host.invoke(&get, &[string(key)]).unwrap(), string(value));
@@ -472,4 +475,74 @@ fn stock_properties_and_partial_seeds_answer_only_known_keys() {
         string("value")
     );
     assert_eq!(host.unknown_host_call_count(), 0);
+}
+
+#[test]
+fn file_constants_and_writer_lines_use_launch_properties() {
+    for (name, desc, expected) in [
+        ("separator", "Ljava/lang/String;", string("X")),
+        ("separatorChar", "C", Value::Int('X' as i32)),
+    ] {
+        let field = method("java/io/File", name, desc);
+        let mut unknown = StdHost::new().with_strict_unknown_host_calls();
+        assert!(matches!(
+            unknown.get_static(&field),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        let mut seeded = StdHost::new().with_property("file.separator", "X");
+        assert_eq!(seeded.get_static(&field).unwrap(), expected);
+    }
+    let fixture = javac_fixture::Fixture::build(
+        "writer-lines",
+        &[(
+            "demo/Probe.java",
+            r#"
+package demo;
+import java.io.*;
+public class Probe {
+    public static String printed() {
+        StringWriter s = new StringWriter();
+        new PrintWriter(s).println("a");
+        return s.toString();
+    }
+    public static String buffered() throws Exception {
+        StringWriter s = new StringWriter();
+        BufferedWriter b = new BufferedWriter(s);
+        b.write("a");
+        b.newLine();
+        b.flush();
+        return s.toString();
+    }
+}"#,
+        )],
+    );
+    for (name, producer) in [
+        ("printed", "PrintWriter#println"),
+        ("buffered", "BufferedWriter#newLine"),
+    ] {
+        let run = |host: &mut StdHost| {
+            fixture
+                .jar
+                .invoke_method("demo/Probe", name, "()Ljava/lang/String;", None, host)
+        };
+        let mut unknown = fixture.jar.seed_host(StdHost::new());
+        let result = run(&mut unknown);
+        let calls = unknown.unknown_host_calls();
+        assert!(
+            calls.iter().any(|(call, _)| call.contains(producer)),
+            "{name}: {result:?} {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(call, _)| call.contains("StringWriter#toString")),
+            "{name}: {result:?} {calls:?}"
+        );
+        let mut seeded = fixture.jar.seed_host(
+            StdHost::new()
+                .with_property("line.separator", "XY")
+                .with_strict_unknown_host_calls(),
+        );
+        assert_eq!(run(&mut seeded).unwrap(), string("aXY"));
+    }
 }

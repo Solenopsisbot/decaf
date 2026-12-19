@@ -146,12 +146,6 @@ pub(crate) fn static_field(owner: &str, name: &str) -> Option<Value> {
             .iter()
             .find(|(field, _)| *field == name)
             .map(|(_, canonical)| charset_value(canonical)),
-        // Unix file separators. Path-list separators depend on launch properties.
-        "java/io/File" => match name {
-            "separator" => Some(Value::Ref(Some("/".into()))),
-            "separatorChar" => Some(Value::Int('/' as i32)),
-            _ => None,
-        },
         // A `WatchEvent.Kind` is only ever a token handed back to `register`
         // or compared with `==` against the event a key reports
         // (`watch_service.rs`). The marker keeps its enum name so
