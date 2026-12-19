@@ -13,6 +13,19 @@ pub struct BlockHooks {
 }
 
 impl BlockHooks {
+    pub fn intercepted_calls(self, ctor: &MethodRef) -> usize {
+        if self.graph {
+            1
+        } else if self.register {
+            // The two specialized defaults we model make one more
+            // registerDefaultState call after Block.<init> at offset 61.
+            // FenceBlock invokes it at 91 and TurtleEggBlock at 42.
+            1 + usize::from(matches!(ctor.owner.as_str(), FENCE | TURTLE_EGG))
+        } else {
+            0
+        }
+    }
+
     fn selector(&mut self, raw: &str) {
         // Only simple names and literal method descriptors. Qualified,
         // dynamic, wildcard, slice-like or remapped forms fail closed.
@@ -95,7 +108,7 @@ impl BlockHooks {
                 {
                     continue;
                 }
-                if tag.values.get("target").is_some() {
+                if tag.values.contains_key("target") {
                     return None;
                 }
                 let AnnotationValue::Array(names) = tag.values.get("method")? else {
@@ -147,14 +160,14 @@ impl HostContext<'_, '_> {
         }
         if hooks.graph {
             self.record_unknown_host_call(ctor)?;
-        } else if hooks.register {
-            // Block.<init> 55..61 invokes the selected hook once before
-            // control returns to the mod constructor.
-            self.record_unknown_host_call(&MethodRef {
-                owner: BLOCK_CLASS.into(),
-                name: "registerDefaultState".into(),
-                descriptor: format!("({STATE_DESC})V"),
-            })?;
+        } else {
+            for _ in 0..hooks.intercepted_calls(ctor) {
+                self.record_unknown_host_call(&MethodRef {
+                    owner: BLOCK_CLASS.into(),
+                    name: "registerDefaultState".into(),
+                    descriptor: format!("({STATE_DESC})V"),
+                })?;
+            }
         }
         Ok(hooks)
     }

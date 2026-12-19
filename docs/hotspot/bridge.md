@@ -404,6 +404,13 @@ that same builder with its other settings intact. The static read still
 counts, and observing the placeholder still refuses. A later read of the
 affected builder field counts even if a direct write preceded the setter.
 
+Other unsupported settings also count on inference. These include map
+color functions, light callbacks, instruments, offsets, push reactions
+and flags such as replaceable. A live DyeColor can supply a verified
+state property or the audited block constructors. Generic host dispatch
+counts and refuses it, including the mapColor(DyeColor) overload.
+A direct host call to this setter counts the unmodeled function.
+
 The inferred block declaration omits these settings, so the native SDK
 uses the template values. Each successful inference counts each affected
 kind once, even after repeated writes. A copy retains possible omissions

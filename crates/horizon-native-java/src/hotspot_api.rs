@@ -4716,6 +4716,14 @@ mod tests {
                 usize::from(selector != "playerDestroy"),
                 "{target} {selector}"
             );
+            if selector == "registerDefaultState" {
+                for base in ["FenceBlock", "TurtleEggBlock"] {
+                    let sub = block_member(&format!("{block}{base}"), "<init>", &ctor.descriptor);
+                    let before = ctx.host().unknown_host_call_count();
+                    assert_eq!(ctx.block_hooks(&sub, &bases).unwrap(), hooks);
+                    assert_eq!(ctx.host().unknown_host_call_count(), before + 2, "{base}");
+                }
+            }
         }
     }
 

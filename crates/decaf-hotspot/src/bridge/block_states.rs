@@ -139,9 +139,7 @@ impl State {
             .model_context()
             .block_hooks(ctor, &bases)
             .map_err(native_fail)?;
-        if hooks.graph || hooks.register {
-            self.backend.host_calls += 1;
-        }
+        self.backend.host_calls += hooks.intercepted_calls(ctor) as u64;
         Ok(hooks)
     }
 

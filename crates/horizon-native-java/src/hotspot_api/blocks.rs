@@ -117,12 +117,14 @@ impl BlockDeclaration {
                     return false;
                 }
             }
-            host.block_default_states.insert(
-                owner.to_owned(),
-                rows.iter()
-                    .map(|(name, info)| (name.clone(), info.values[0].clone()))
-                    .collect(),
-            );
+            if !self.register_hook {
+                host.block_default_states.insert(
+                    owner.to_owned(),
+                    rows.iter()
+                        .map(|(name, info)| (name.clone(), info.values[0].clone()))
+                        .collect(),
+                );
+            }
         }
         if self.vanilla_base == FENCE {
             if rows.len() != FENCE_FIELDS.len()
@@ -136,12 +138,14 @@ impl BlockDeclaration {
             {
                 return false;
             }
-            host.block_default_states.insert(
-                owner.to_owned(),
-                rows.keys()
-                    .map(|name| (name.clone(), "false".to_owned()))
-                    .collect(),
-            );
+            if !self.register_hook {
+                host.block_default_states.insert(
+                    owner.to_owned(),
+                    rows.keys()
+                        .map(|name| (name.clone(), "false".to_owned()))
+                        .collect(),
+                );
+            }
         }
         host.block_state_properties.insert(owner.to_owned(), rows);
         host.jvm_block_owners.insert(
