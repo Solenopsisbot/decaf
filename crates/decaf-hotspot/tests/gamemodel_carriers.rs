@@ -7051,6 +7051,35 @@ public class CodecFields {{
         );
         run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
     };
+    let text = launch(
+        "dfu_leaf_names",
+        r#"
+        String stack = net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").toString();
+        if (!stack.matches("Field\\[filter: net\\.minecraft\\.util\\.ExtraCodecs\\$7@[0-9a-f]+\\[xmapped\\]\\]")
+                || !stack.equals(net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").toString()))
+            throw new AssertionError(stack);
+        String sound = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString();
+        String reference = RecordCodecBuilder.<Object>create(i -> i.group(
+               net.minecraft.resources.Identifier.CODEC.fieldOf("sound_id").forGetter(v -> null),
+               Codec.FLOAT.lenientOptionalFieldOf("range").forGetter(v -> null)
+            ).apply(i, (id, range) -> new Object())).fieldOf("event").toString();
+        String shape = "[a-zA-Z0-9_.$]+\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+";
+        if (!sound.contains("net.minecraft.sounds.SoundEvent$$Lambda/")
+                || !sound.replaceAll(shape, "ctor").equals(reference.replaceAll(shape, "ctor"))
+                || !sound.equals(net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString()))
+            throw new AssertionError(sound + " != " + reference);
+        "#,
+        &facts,
+    );
+    assert_eq!(text["failed"], serde_json::json!([]), "{text}");
+    let counts = hotspot_counts(&text);
+    assert_eq!(counts.len(), 2, "{text}");
+    for key in ["SoundEvent#DIRECT_CODEC", "ItemStack#OPTIONAL_CODEC"] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 2),
+            "{text}"
+        );
+    }
     let report = launch(
         "dfu_registration",
         r#"
@@ -7223,8 +7252,8 @@ public class CodecFields {{
             &facts,
         ),
         (
-            "dfu_stack_name",
-            r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").toString();"#,
+            "dfu_stack_data",
+            r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").codec().parse(JavaOps.INSTANCE, Map.of("filter", 1));"#,
             "ItemStack#OPTIONAL_CODEC",
             &facts,
         ),

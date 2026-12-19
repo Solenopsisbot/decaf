@@ -317,6 +317,8 @@ public final class DfuCodecs {
         Object jsonCodec;
         long tagEpoch;
         Object identifierCodec;
+        Object soundNameCodec;
+        String optionalStackName;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
         Object floatCodec;
@@ -4367,6 +4369,77 @@ public final class DfuCodecs {
             }
             return st.nonNegativeIntCodec;
         }
+    }
+
+    // SoundEvent.<clinit> constructs this record once. Only its name is
+    // exposed. The original leaf still owns all counts and all conversions.
+    static String soundRecordText() throws Throwable {
+        SessionState state = session();
+        if (state.soundNameCodec == null) {
+            String owner = "net/minecraft/sounds/SoundEvent";
+            Class<?> event = Driver.classFor(owner);
+            Class<?> id = Driver.classFor(IDENTIFIER);
+            ClassLoader parent = DfuCodecs.class.getClassLoader();
+            String pkg = "com.mojang.serialization.";
+            Class<?> codec = Class.forName(pkg + "Codec", false, parent);
+            Class<?> record = Class.forName(pkg + "codecs.RecordCodecBuilder", false, parent);
+            Class<?> inst = Class.forName(pkg + "codecs.RecordCodecBuilder$Instance", false, parent);
+            Class<?> p2 = Class.forName("com.mojang.datafixers.Products$P2", false, parent);
+            Class<?> app = Class.forName("com.mojang.datafixers.kinds.App", false, parent);
+            Class<?> applicative = Class.forName("com.mojang.datafixers.kinds.Applicative", false, parent);
+            if (!Carriers.isShim(event) || !Carriers.isShim(id)
+                    || !Carriers.pinnedClass(event, "908d62f2e78a07c8b5bd47dea2ca6f94cf7c156950954f3c8e54d2895e1d4485")
+                    || !Carriers.pinnedClass(record, "2e9444a76586d507872d354f6e00f6c4bde6d897ca4e8d5d2cd73928d9978ed8")
+                    || !Carriers.pinnedClass(inst, "694823519364866636d3bc6f1a34fe900433eebb7f0e173a16588abdcdf390a0")
+                    || !Carriers.pinnedClass(p2, "67b6e91c804227e0da48bad761f2ada8284d48a96d4ce59e15810019ab081b15")
+                    || !Carriers.pinnedClass(Class.forName(pkg + "codecs.RecordCodecBuilder$2", false, parent),
+                            "3be88fe2a606851a8dc6524755346dbee183be172d014c31fae07cce8397d565")
+                    || !Carriers.pinnedClass(Class.forName(pkg + "MapCodec$MapCodecCodec", false, parent),
+                            "3f318987c98601f968c275a694dcb642312a5ba36a412fa840ea022fc8b35bab")
+                    || !isAvailable(IDENTIFIER, "CODEC")) return null;
+            // Re-link the three original direct references with the game owner as
+            // caller. UnitDecoder prints the BiFunction's actual hidden identity.
+            MethodHandles.Lookup lookup = ownerLookup(owner);
+            MethodType unary = MethodType.methodType(Object.class, Object.class);
+            MethodType binary = MethodType.methodType(Object.class, Object.class, Object.class);
+            Class<?> opt = java.util.Optional.class;
+            Object location = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "apply",
+                    MethodType.methodType(Function.class), unary,
+                    lookup.findVirtual(event, "location", MethodType.methodType(id)),
+                    MethodType.methodType(id, event)).getTarget().invoke();
+            Object range = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "apply",
+                    MethodType.methodType(Function.class), unary,
+                    lookup.findVirtual(event, "fixedRange", MethodType.methodType(opt)),
+                    MethodType.methodType(opt, event)).getTarget().invoke();
+            MethodType factory = MethodType.methodType(event, id, opt);
+            Object create = java.lang.invoke.LambdaMetafactory.metafactory(lookup, "apply",
+                    MethodType.methodType(BiFunction.class), binary,
+                    lookup.findStatic(event, "create", factory), factory).getTarget().invoke();
+            Object identifier = getOrBuildIdentifierCodec(codec, Class.forName(pkg + "DataResult", true, parent));
+            Object soundId = codec.getMethod("fieldOf", String.class).invoke(identifier, "sound_id");
+            Object optional = codec.getMethod("lenientOptionalFieldOf", String.class)
+                    .invoke(codec.getField("FLOAT").get(null), "range");
+            Method getter = Class.forName(pkg + "MapCodec", false, parent).getMethod("forGetter", Function.class);
+            Object instance = record.getMethod("instance").invoke(null);
+            Object pair = inst.getMethod("group", app, app).invoke(instance,
+                    getter.invoke(soundId, location), getter.invoke(optional, range));
+            Object result = p2.getMethod("apply", applicative, BiFunction.class).invoke(pair, instance, create);
+            Object map = record.getMethod("build", app).invoke(null, result);
+            state.soundNameCodec = Class.forName(pkg + "MapCodec", false, parent).getMethod("codec").invoke(map);
+        }
+        return state.soundNameCodec.toString();
+    }
+
+    static String optionalStackText() throws Throwable {
+        SessionState state = session();
+        if (state.optionalStackName == null) {
+            String name = Placeholders.optionalMapIdentity();
+            if (name == null) return null;
+            // Codec.xmap bci 14..23 stores the result of this exact concat
+            // in Codec$2. Subsequent toString calls return that very String.
+            state.optionalStackName = name + "[xmapped]";
+        }
+        return state.optionalStackName;
     }
 
     private static Object getOrBuildIdentifierCodec(Class<?> codecCls, Class<?> dataResultCls) throws Throwable {

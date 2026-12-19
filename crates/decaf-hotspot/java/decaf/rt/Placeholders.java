@@ -610,6 +610,40 @@ public final class Placeholders {
                 && DfuCodecs.admittedCodecField(m.source(), true);
     }
 
+    // ExtraCodecs.optionalEmptyMap returns a fresh ExtraCodecs$7 with
+    // inherited Object methods. Its constructor only stores the wrapped
+    // codec, which Object.toString never reads. Only the name escapes.
+    static String optionalMapIdentity() throws Throwable {
+        Class<?> type = Driver.classFor("net/minecraft/util/ExtraCodecs$7");
+        if (!Carriers.isShim(type) || !Carriers.pinnedClass(type,
+                    "65b8e570d833888be7d76bbf78e09a662cbafdbe57c7cdc15634c9f05b314a82")
+                || type.getSuperclass() != Object.class
+                || type.getMethod("toString").getDeclaringClass() != Object.class
+                || type.getMethod("hashCode").getDeclaringClass() != Object.class) return null;
+        Object identity = (Object) ALLOCATE.invokeExact(type);
+        return identity.toString();
+    }
+
+    public static String codecText(Object self, String site) {
+        if (Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()
+                && DfuCodecs.admittedCodecField(self, false)) {
+            try {
+                String name = switch (callOf(self)) {
+                    case "net/minecraft/sounds/SoundEvent#DIRECT_CODECLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.soundRecordText();
+                    case "net/minecraft/world/item/ItemStack#OPTIONAL_CODECLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.optionalStackText();
+                    default -> null;
+                };
+                if (name != null) return name;
+            } catch (Throwable unavailable) {
+                if (unavailable instanceof VirtualMachineError fatal) throw fatal;
+                // Unavailable parent implementation. Preserve the counted refusal.
+            }
+        }
+        throw used(self, site);
+    }
+
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
                 && !mappedJsonField(self, data, site) && !mappedListField(self, data, site)
@@ -1542,6 +1576,13 @@ public final class Placeholders {
                             code.aload(0).ldc(site).invokestatic(SELF, "checkWeightedBuilder",
                                     MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String))
                                     .aload(0).invokespecial(declared, "build", signature).areturn());
+                    continue;
+                }
+                if (mapping && method.getName().equals("toString") && descriptor.equals("()Ljava/lang/String;")) {
+                    cb.withMethodBody("toString", MethodTypeDesc.of(CD_String),
+                            ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code.aload(0).ldc(site)
+                                    .invokestatic(SELF, "codecText", MethodTypeDesc.of(CD_String, CD_Object, CD_String))
+                                    .areturn());
                     continue;
                 }
                 if (codec && DfuCodecs.registrationDefault(type, method, descriptor)) {
