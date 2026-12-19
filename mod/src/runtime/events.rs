@@ -411,7 +411,7 @@ macro_rules! client_lifecycle {
     };
 }
 
-/// The Fabric API 26.3 (`fabric-api-0.165.0+26.3`) fields, read from its
+/// The Fabric API 26.3 (`fabric-api-0.168.0+26.3`) fields, read from its
 /// class files with `javap`. Ordered by how many corpus jars use them.
 const FABRIC_FIELDS: &[FabricField] = &[
     fabric(
@@ -1232,7 +1232,7 @@ pub fn creative_tab_listeners(
 }
 
 /// Collect and phase-sort creative-tab listeners for `target`, following Fabric's
-/// `ArrayBackedEvent.update()` / `NodeSorting.sort` (`fabric-api-base` 2.0.6 offsets 0..662).
+/// `ArrayBackedEvent.update()` / `NodeSorting.sort` (`fabric-api-base` 2.1.0 offsets 0..662).
 fn sorted_creative_tab_listeners<'a>(
     invocations: impl Iterator<Item = (usize, &'a HostInvocation)>,
     jar: &NativeJar,

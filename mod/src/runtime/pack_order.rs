@@ -1,13 +1,11 @@
-//! Fabric 26.3 (`fabric-resource-loader-v1` 3.1.0 + `fabric-api-base` 2.0.6) and Minecraft 26.3
-//! (`PackRepository`) server data-pack ordering.
+//! Fabric API 0.168.0+26.3 and Minecraft 26.3 server data-pack ordering.
 //!
-//! ## Bytecode-verified two-stage pipeline (MC 26.3 `server-26.3.jar` + Fabric API 0.166.2+26.3)
+//! ## Two-stage pipeline
 //!
-//! All bytecode offsets below were verified with `javap -c -p` against:
-//! - `fabric-resource-loader-v1-3.1.0+5af7744b5d.jar` (bytecode-identical in these classes to
-//!   `3.0.4+ba0d6c0d5d` from `fabric-api-0.162.0+26.3` and `3.1.0` from `0.165.0+26.3`),
-//! - `fabric-api-base-2.0.6+fcdff87f5d.jar`, and
-//! - Minecraft 26.3 `server-26.3.jar` (SHA-256 `a362163...`).
+//! Fabric offsets below refer to the ordering methods in the pinned
+//! `fabric-resource-loader-v1-3.1.2+5d24f3835d.jar` and
+//! `fabric-api-base-2.1.0+83db0abb5d.jar`. The game offsets and live
+//! capture are from the original Minecraft 26.3 server verification.
 //!
 //! ### Stage 1 — `ModPackResourcesUtil.getModResourcePacks` + `ModPackResourcesSorter` + `NodeSorting`
 //! - `ModPackResourcesUtil.getModResourcePacks(FabricLoader, PackType, String)` (offsets `0..233`):
@@ -41,7 +39,7 @@
 //!     adds edge `modId -> targetId` (putting `modId` earlier and `targetId` later in `sortedPhases`).
 //!   - Calls `NodeSorting.sort(sortedPhases, "event phases", Comparator.comparing(p -> p.modId))`
 //!     (`109..126`) and rebuilds `packs` (`127..136`).
-//! - `NodeSorting.sort` (`fabric-api-base-2.0.6`, offsets `0..662`):
+//! - `NodeSorting.sort` (`fabric-api-base-2.1.0`, offsets `0..662`):
 //!   - Kosaraju strongly connected components (`forwardVisit` `0..60`, reverse `58..59`,
 //!     `backwardVisit` `0..57`), sorting each SCC's nodes by `modId` (`String::compareTo`, UTF-16
 //!     code unit order, `125..128`), followed by Kahn's topological sort using a `PriorityQueue`
@@ -69,7 +67,7 @@
 //!     visiting `"vanilla"`, iterates `available.values()` (`121..201`) and inserts every hidden
 //!     mod pack immediately after `"vanilla"` and before world/external datapacks (`file/*`).
 //! - Because `available` is `ImmutableMap.copyOf(TreeMap)`, real MC 26.3 + `fabric-resource-loader-v1`
-//!   `3.0.4`..`3.1.0` loads mod data packs into `MultiPackResourceManager` in ascending `modId`
+//!   `3.0.4`..`3.1.2` loads mod data packs into `MultiPackResourceManager` in ascending `modId`
 //!   (`TreeMap`) order, between `vanilla` (lowest) and world/external datapacks (highest). This was
 //!   confirmed directly on a live Fabric 26.3 server (`tests/oracles/recipes/FabricPackOrderOracle.java`,
 //!   `tests/fixtures/recipes/fabric263_pack_order.txt`).
@@ -165,7 +163,7 @@ pub(crate) struct SorterResult {
     pub(crate) acyclic: bool,
 }
 
-/// Result of the full two-stage MC 26.3 + Fabric 3.1.0 `PackRepository` ordering.
+/// Result of the full two-stage MC 26.3 + Fabric 3.1.2 `PackRepository` ordering.
 pub(crate) struct OrderedDataPacks<'a> {
     /// Effective `data/` layers from lowest to highest priority (above vanilla):
     /// mod packs in MC 26.3 `PackRepository` + `refreshAutoEnabledPacks` order, followed by
@@ -574,7 +572,7 @@ pub(crate) fn sort_mod_pack_resources(
 }
 
 /// Exact port of `net.fabricmc.fabric.impl.base.toposort.NodeSorting.sort`
-/// (`fabric-api-base-2.0.6+fcdff87f5d.jar`, offsets `0..662`).
+/// (`fabric-api-base-2.1.0+83db0abb5d.jar`, offsets `0..662`).
 fn node_sorting_sort(phases: &mut [PhaseNode], sorted_phases: &mut Vec<usize>) -> bool {
     // 1. Forward post-order DFS (`offsets 0..51`, `forwardVisit:0..60`).
     fn forward_visit(idx: usize, phases: &mut [PhaseNode], out: &mut Vec<usize>) {
@@ -793,7 +791,7 @@ pub(crate) fn resolve_data_pack_order<'a>(
 
     // Stage 2: MC 26.3 PackRepository.discoverAvailable (`Maps.newTreeMap()`, server-26.3.jar:0..52)
     // + PackRepositoryMixin.handleAutoEnableDisable -> ModPackResourcesUtil.refreshAutoEnabledPacks
-    // (`fabric-resource-loader-v1-3.1.0:31..42, 121..201`), which places all hidden mod packs
+    // (`fabric-resource-loader-v1-3.1.2:31..42, 121..201`), which places all hidden mod packs
     // immediately after `"vanilla"` in `available.values()` (`TreeMap`, UTF-16 `modId` ascending)
     // order, before world/external datapacks.
     let mut tree_available: BTreeMap<

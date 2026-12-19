@@ -10,8 +10,9 @@
 //! (split back at `/`), `fabric-entrypoint-instance/<class>`,
 //! `fabric-payload-types/<direction>` and `fabric-resource-loader/<kind>`.
 //!
-//! What Fabric Loader 0.19.5 and Fabric API 0.165.0 do (bytecode, and the
-//! oracle in `tests/fixture_host_fabric_runtime.rs`):
+//! Handle semantics for the surface modelled on Loader 0.20.1 and Fabric API
+//! 0.168.0. The older fixture in `tests/fixture_host_fabric_runtime.rs`
+//! covers shared calls only. New EventFactory overloads are unmodelled.
 //!
 //! * **loader**: `FabricLoader.getInstance()` is `FabricLoaderImpl.INSTANCE`,
 //!   a final class: one object, canonical (key `""`).

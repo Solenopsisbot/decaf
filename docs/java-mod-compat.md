@@ -1108,9 +1108,10 @@ reading, dispatch thread name or VM thread id. A missing input does not establis
 | `System.currentTimeMillis()` | Wall-clock milliseconds since the Unix epoch, as a signed long | Counted unless `with_current_time_millis` supplies the real reading. The seed is constant and is suitable for a single reading or a fixed-clock test. Explicit zero means the epoch. |
 | `System.nanoTime()` | Elapsed nanoseconds from an arbitrary origin shared by the whole VM | A real monotonic clock with one process-wide origin shared by all mod hosts. Only differences have meaning. |
 | `System.getenv(key)`, `getenv()` | Process value or null, and the entire unmodifiable environment | `with_environment_variable` establishes just one key. Unknown keys and the full map count. Only `with_environment` supplies a complete snapshot. A null key counts. |
-| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 and the target Unix separators are known. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
-| `System.identityHashCode` | Zero for null and a VM identity hash otherwise | Zero for null, counted otherwise. |
-| `Thread.currentThread()` | A non-daemon launch or server thread with the Knot context loader | A handle for the running callback, shared with the server thread façade during dispatch. Startup runs on `main` and server callbacks run on `Server thread`. Name, VM-assigned ids (including constructed threads), and changing the running thread's daemon status count. |
+| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 and the Unix file separator are known. The launch can override `line.separator` and `path.separator`. They count unless supplied, as do `System.lineSeparator()`, formatter `%n` and the `File.pathSeparator` fields. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
+| `System.identityHashCode`, identity-based `Object.hashCode` | A VM identity hash | `identityHashCode(null)` is zero. Other identity hashes count and refuse observation. |
+| Netty `isLinux`, `isOsx`, `isWindows` | Cached platform predicates | Counted because the launch OS is unknown. |
+| `Thread.currentThread()` | A non-daemon launch or server thread with the Knot context loader | Startup on `main` and dedicated dispatch on `Server thread` have distinct handles. Server callbacks share the handle returned by `getRunningThread()`. Name, VM-assigned ids (including constructed threads), and changing the running thread's daemon status count. |
 | `Runtime.availableProcessors()` | JVM processor count subject to VM options and resource limits | Counted. Rust's parallelism estimate cannot establish the JVM value. |
 | `UUID.randomUUID()`, `RandomSource.create()` | Secure random version-4 UUID, or a game-generated random seed | Counted. Explicit seeds still drive the modelled random algorithms. |
 
@@ -1124,7 +1125,9 @@ actual values before the first query. The complete snapshot builders also let te
 environment or property table without changing production defaults.
 
 A mod class and the dispatch thread share a Knot loader handle. Bootstrap classes such as
-`String` have a null defining loader. An unresolved loader, class or resource lookup counts.
+`String` have a null defining loader. Loader-owned classes, Mixin, ASM and logging libraries
+come from the parent loader. Requests for their defining loader count. A classpath name
+present in multiple jars counts when Knot’s first source cannot be established.
 `NativeJar::seed_host` supplies bundled resources and their available bytes. Class-relative names
 resolve against the class package. A missing name cannot prove absence from the whole class path,
 and a marker alone cannot supply stream bytes. The system loader has a different search path.
@@ -1157,8 +1160,7 @@ factory; every vanilla `Registries`/`BuiltInRegistries` field answers its regist
 `ResourceKey.createRegistryKey` and `FabricRegistryBuilder` carries its id.
 `NativeJar::resource_names` exposes sorted bundled paths. Bundled non-class files retain bounded
 bytes (4 MiB per file and 32 MiB per jar) for `getResourceAsStream`. The native stream supports
-`read`, `available`, `skip`, `skipNBytes`, `mark/reset` and `close`. The virtual filesystem probes
-its own resource table independently of Java class-loader calls.
+`read`, `available`, `skip`, `skipNBytes`, `mark/reset` and `close`. A classpath entry does not create a file on the default filesystem.
 
 `ServiceLoader.load` uses provider rows from the mod, linked and nested jars, or
 `with_service_provider`. A mod-defined service without any provider in that set has an empty
@@ -1218,8 +1220,9 @@ runtime `byte[]`, byte-exact `readAllBytes`/`read(byte[]...)` of a jar resource,
 `Arrays.asList` (a copy, not a write-through view), `AbstractMap.SimpleEntry`/`SimpleImmutableEntry`, fastutil
 collections as `java.util` maps, lists and sets with their primitive overloads (`put(K, int)`, `getInt`,
 `addTo`; a missing key answers `0`), and `instanceof`/`toString` on a box the runtime keeps unboxed.
-`Files.newBufferedReader`/`newInputStream` on a path nothing wrote reads the jar resource `Files.exists` answers
-for that name, or raises `NoSuchFileException`.
+Default filesystem operations on `Files` and `File`, including attribute reads and watch
+registration, require the explicit fixture filesystem. In that model a missing file stays
+missing even if a jar has an entry with the same name. A mod root has its own class listing.
 For native client paths that mirror bootstrap-visible `NumberFormat.getIntegerInstance(Locale.US)`,
 `horizon_client::java_text::format_integer_us` provides deterministic ASCII digit grouping (including negative
 values) without emulating arbitrary locale or formatter patterns.
@@ -1227,7 +1230,7 @@ values) without emulating arbitrary locale or formatter patterns.
 `with_mod` supplies an id and version. Missing metadata such as the name, type, description or icon
 counts when there is no corresponding document. The game and probe supply the side with
 `with_environment_type` (`SERVER` on a dedicated launch). Development mode defaults to false.
-Fabric game, config and mods directories, direct jar origins and container roots depend on the
+Fabric and NeoForge game, config and mods directories, direct jar origins and container roots depend on the
 launch layout and count. Only fixtures that choose `with_sandbox_paths` use the virtual
 `/horizon` layout for these answers and for resolving a relative path against the working directory.
 Fabric's `getMappingResolver` returns an identity mapping marker for bounded
@@ -1430,7 +1433,9 @@ Horizon does not have an object for.
 
 `FabricLoader.getAllMods` (`fabric_mods.rs`) lists the run's containers. The built-in metadata
 uses the pinned Fabric Loader 0.20.1 and its bundled MixinExtras 0.5.5. The host-provided Fabric API
-modules use their versions from `fabric-api-0.168.0+26.3`. The Java 25 version parser capture
+modules use their versions from `fabric-api-0.168.0+26.3`. The event field table and pack
+ordering use the pinned modules. New `EventFactory.create` overloads and `invokerUntil`
+are outside the model and count. The Java 25 version parser capture
 covers these exact texts. The built-in `java` reports specification version 25 and counts its
 vendor-dependent name. `minecraft` uses the supplied game version and counts a missing one.
 
