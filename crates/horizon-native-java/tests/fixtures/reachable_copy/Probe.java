@@ -23,8 +23,8 @@ public class Probe {
  public static String lazyUnreachable(){var x=new ArrayList<String>(List.of("a"));Mutator.lazy(kotlin.LazyKt.lazyOf(new ArrayList<String>()));return ""+x.size();}
  public static kotlin.Lazy<ArrayList<String>> lazyRoot;
  public static String lazyStaticReach(){lazyRoot=kotlin.LazyKt.lazy(()->new ArrayList<String>(List.of("a")));Mutator.nothing();var x=lazyRoot.getValue();Mutator.lazyStatic();return ""+x.size();}
- public static String hashMapUnknownValueUnreachable(){var u=Collections.newSetFromMap(new IdentityHashMap<Object,Boolean>());var m=new HashMap<String,Object>();m.put("k",u);return ""+m.containsKey("k");}
- public static String hashMapUnknownKeyReach(){var u=Collections.newSetFromMap(new IdentityHashMap<Object,Boolean>());var m=new HashMap<Object,String>();m.put(u,"v");return ""+m.containsKey(u);}
+ public static String hashMapUnknownValueUnreachable(){var u=Collections.newSetFromMap(new WeakHashMap<Object,Boolean>());var m=new HashMap<String,Object>();m.put("k",u);return ""+m.containsKey("k");}
+ public static String hashMapUnknownKeyReach(){var u=Collections.newSetFromMap(new WeakHashMap<Object,Boolean>());var m=new HashMap<Object,String>();m.put(u,"v");return ""+m.containsKey(u);}
  public static String hashMapTaintedValueUnreachable(){var u=new ArrayList<String>(List.of("a"));Mutator.lazy(kotlin.LazyKt.lazyOf(u));var m=new HashMap<String,Object>();m.put("k",u);return ""+m.containsKey("k");}
  public static String hashMapTaintedKeyReach(){var u=new ArrayList<String>(List.of("a"));Mutator.lazy(kotlin.LazyKt.lazyOf(u));var m=new HashMap<Object,String>();m.put(u,"v");return ""+m.containsKey(u);}
  private static List<String> privateRoot;

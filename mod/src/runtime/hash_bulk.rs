@@ -64,6 +64,11 @@ impl<H: Host> Runtime<'_, H> {
                 if self.host_collection_kind(&source).is_none() {
                     return Ok(None);
                 }
+                // Each element's `hashCode`/`equals` runs in the source's own
+                // order: an identity set has no reproducible order.
+                if self.identity_set_order_unknown(&source) {
+                    return self.count_and_continue(r);
+                }
                 for element in self.collection_elements(&source)? {
                     match self.get_node(table, &element)? {
                         Lookup::Found(_) => {}
@@ -662,6 +667,11 @@ impl<H: Host> Runtime<'_, H> {
         let theirs = self.collection_elements(other)?;
         if mine.len() != theirs.len() {
             return Ok(Some(Value::Int(0)));
+        }
+        // `containsAll(o)` walks `o` in its own order, calling the elements'
+        // `hashCode`/`equals`: an identity set has no reproducible order.
+        if !kind.map && self.identity_set_order_unknown(other) {
+            return self.count_and_continue(r);
         }
         if kind.map {
             for pair in mine.chunks(2) {

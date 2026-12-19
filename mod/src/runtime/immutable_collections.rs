@@ -1135,8 +1135,14 @@ impl<H: Host> Runtime<'_, H> {
         &self,
         value: &Value,
     ) -> Result<Option<Option<i32>>, NativeError> {
-        let Some(kind) = self.identity_collection_kind(value) else {
-            return Ok(None);
+        // A `newSetFromMap(new IdentityHashMap<>())` set is `IdentityHashMap.keySet()`
+        // to `hashCode`: the keys' identity hashes, summed.
+        let kind = match self.identity_collection_kind(value) {
+            Some(kind) => kind,
+            None => match self.identity_set_from_map_root(value) {
+                Some(root) => IdentityCollectionKind::Set(root),
+                None => return Ok(None),
+            },
         };
         match kind {
             IdentityCollectionKind::Values(_) => Ok(Some(None)),
@@ -1623,6 +1629,235 @@ impl<H: Host> Runtime<'_, H> {
             .note_identity_token_table_len(self.identity_collections.tokens.len());
     }
 
+    /// `Collections.newSetFromMap(new IdentityHashMap<>())`: the set is a view
+    /// of its map, so `add`, `contains` and `remove` are the map's `put`,
+    /// `containsKey` and `remove` (JDK 25 answers `put(e, TRUE) == null`,
+    /// `containsKey(o)` and `remove(o) != null`), which this module's identity
+    /// model runs with the call site's argument identities. `size`, `isEmpty`
+    /// and `clear` are the map's own and are answered by the host from the
+    /// map's entries. Every other call (iteration, `toString`, `hashCode`,
+    /// the bulk operations, streams) depends on identity hashes or on
+    /// equality the host's value comparison does not reproduce, and is
+    /// counted. `equals` is answered before this hook, by
+    /// `invoke_set_from_map_equals` (`abstract_set_equals` over this model's
+    /// `size` and `contains`): an element equal by value to a member but with
+    /// no allocation token is counted there, as in `contains`. `equals`
+    /// reaches this hook only when an operand is uncertain, and is counted.
+    /// `Ok(None)` leaves the call to the rest of the dispatch.
+    pub(crate) fn invoke_identity_set_from_map(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+        identity_args: &[reference_identity::CallIdentity],
+    ) -> Result<Option<Value>, NativeError> {
+        if !self.host.is_set_from_map(receiver) {
+            return Ok(None);
+        }
+        let Some(map) = self.host.set_from_map_source(receiver) else {
+            return Ok(None);
+        };
+        if self.host_collection_class(&map).as_deref() != Some(IDENTITY_MAP) {
+            return Ok(None);
+        }
+        // `Object` members that never read the elements.
+        if r.name == "getClass" && r.descriptor == "()Ljava/lang/Class;" {
+            return Ok(None);
+        }
+        // A counted call may have changed the set or its map: unknown contents.
+        if self.has_any_uncertain_collection()
+            && (self.collection_uncertain(receiver) || self.collection_uncertain(&map))
+        {
+            return self.count_identity_set_call(r, receiver, &map).map(Some);
+        }
+        let first_identity = identity_args.first().cloned().flatten();
+        let map_call = |name: &str, descriptor: &str| MethodRef {
+            owner: "java/util/Map".to_owned(),
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+        };
+        match (r.name.as_str(), r.descriptor.as_str(), args) {
+            ("size", "()I", []) | ("isEmpty", "()Z", []) => {
+                let Some(entries) = self.host.mutable_collection_entries(&map) else {
+                    return self.count_identity_set_call(r, receiver, &map).map(Some);
+                };
+                let keys = entries.len() / 2;
+                Ok(Some(if r.name == "size" {
+                    Value::Int(keys as i32)
+                } else {
+                    Value::Int(i32::from(keys == 0))
+                }))
+            }
+            // `IdentityHashMap.keySet().hashCode()`: the keys' identity hashes,
+            // summed. Exact only while no key has one (none, or only `null`).
+            ("hashCode", "()I", []) => match self.identity_collection_hash(receiver)? {
+                Some(Some(hash)) => Ok(Some(Value::Int(hash))),
+                _ => self.count_identity_set_call(r, receiver, &map).map(Some),
+            },
+            ("clear", "()V", []) => {
+                // The map's token table goes with its entries.
+                if let Some(marker) = crate::runtime::jar_object::object_key(&map) {
+                    self.identity_collections.tokens.remove(marker);
+                }
+                Ok(None)
+            }
+            ("add", "(Ljava/lang/Object;)Z", [element]) => {
+                let put = map_call(
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                );
+                let present = Value::Boxed(Boxed::Boolean(true));
+                let Some(previous) = self.identity_map_member(
+                    &put,
+                    &map,
+                    &[element.clone(), present],
+                    &[first_identity, None],
+                )?
+                else {
+                    return self.count_identity_set_call(r, receiver, &map).map(Some);
+                };
+                if unknown_value_call(&previous).is_some() {
+                    return Ok(Some(previous));
+                }
+                Ok(Some(Value::Int(i32::from(previous == Value::Ref(None)))))
+            }
+            ("contains", "(Ljava/lang/Object;)Z", [element]) => {
+                let contains = map_call("containsKey", "(Ljava/lang/Object;)Z");
+                match self.identity_map_member(
+                    &contains,
+                    &map,
+                    std::slice::from_ref(element),
+                    &[first_identity],
+                )? {
+                    Some(answer) => Ok(Some(answer)),
+                    None => self.count_identity_set_call(r, receiver, &map).map(Some),
+                }
+            }
+            ("remove", "(Ljava/lang/Object;)Z", [element]) => {
+                let remove = map_call("remove", "(Ljava/lang/Object;)Ljava/lang/Object;");
+                let Some(previous) = self.identity_map_member(
+                    &remove,
+                    &map,
+                    std::slice::from_ref(element),
+                    &[first_identity],
+                )?
+                else {
+                    return self.count_identity_set_call(r, receiver, &map).map(Some);
+                };
+                if unknown_value_call(&previous).is_some() {
+                    return Ok(Some(previous));
+                }
+                Ok(Some(Value::Int(i32::from(previous != Value::Ref(None)))))
+            }
+            _ => self.count_identity_set_call(r, receiver, &map).map(Some),
+        }
+    }
+
+    /// Count `r` on an identity-backed `newSetFromMap` set and taint the set
+    /// and its map, since a counted call may have changed either.
+    fn count_identity_set_call(
+        &mut self,
+        r: &MethodRef,
+        set: &Value,
+        map: &Value,
+    ) -> Result<Value, NativeError> {
+        // Reads that only show the elements leave both contents known.
+        let shows_only = matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            ("toString", "()Ljava/lang/String;")
+                | ("hashCode", "()I")
+                | ("equals", "(Ljava/lang/Object;)Z")
+                | ("containsAll", "(Ljava/util/Collection;)Z")
+                | ("toArray", "()[Ljava/lang/Object;")
+                | ("toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;")
+        );
+        if !shows_only {
+            self.mark_collection_uncertain(map);
+        }
+        self.count_identity_call(r, set)
+    }
+
+    /// `value` when it is a `newSetFromMap` set over an `IdentityHashMap`,
+    /// seen through the synchronized and unmodifiable views over it.
+    pub(crate) fn identity_set_from_map_root(&self, value: &Value) -> Option<Value> {
+        let (root, _) = self.root_map_of_view(value.clone());
+        if !self.host.is_set_from_map(&root) {
+            return None;
+        }
+        let map = self.host.set_from_map_source(&root)?;
+        (self.host_collection_class(&map).as_deref() == Some(IDENTITY_MAP)).then_some(root)
+    }
+
+    /// A call that hands an identity-backed `newSetFromMap` set to code that
+    /// looks elements up in it, or keeps a live view of it, is counted:
+    /// `removeAll`/`retainAll`/`Collections.disjoint` ask the argument set's
+    /// own `contains` (`==` for an identity set, not the value comparison the
+    /// host collection models run), and an unmodifiable or checked view made
+    /// while the set held fewer than two keys would keep iterating in
+    /// insertion order after the set grew. The receiver's own calls are
+    /// answered or counted by `invoke_identity_set_from_map`.
+    pub(crate) fn count_identity_set_operand(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        if args.is_empty() {
+            return Ok(None);
+        }
+        // `containsAll` walks its argument in the argument's order, asking the
+        // receiver's own `contains` (value hashes, `equals`) of each element:
+        // an identity set of two or more keys has no reproducible order.
+        if matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            ("containsAll", "(Ljava/util/Collection;)Z")
+        ) && let [set] = args
+            && receiver.is_some_and(|receiver| self.identity_set_from_map_root(receiver).is_none())
+            && self.identity_set_order_unknown(set)
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        let lookup = matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            ("removeAll" | "retainAll", "(Ljava/util/Collection;)Z")
+        ) || (r.owner == "java/util/Collections"
+            && matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                (
+                    "disjoint",
+                    "(Ljava/util/Collection;Ljava/util/Collection;)Z"
+                )
+            ));
+        let view = r.owner == "java/util/Collections"
+            && matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                (
+                    "unmodifiableSet" | "unmodifiableCollection",
+                    "(Ljava/util/Set;)Ljava/util/Set;"
+                        | "(Ljava/util/Collection;)Ljava/util/Collection;"
+                ) | (
+                    "checkedSet" | "checkedCollection",
+                    "(Ljava/util/Set;Ljava/lang/Class;)Ljava/util/Set;"
+                        | "(Ljava/util/Collection;Ljava/lang/Class;)Ljava/util/Collection;"
+                )
+            );
+        if !lookup && !view {
+            return Ok(None);
+        }
+        let Some(root) = args
+            .iter()
+            .find_map(|arg| self.identity_set_from_map_root(arg))
+        else {
+            return Ok(None);
+        };
+        if matches!(r.name.as_str(), "removeAll" | "retainAll")
+            && let Some(receiver) = receiver
+        {
+            self.mark_collection_uncertain(receiver);
+        }
+        self.count_identity_call(r, &root).map(Some)
+    }
+
     /// Count `r`, an identity-collection call whose answer depends on an identity the runtime
     /// doesn't keep, and answer its neutral value. Never fall through to the rest of the
     /// dispatch: a counted call must not also run (#464). A counted mutation leaves `changed`
@@ -1766,6 +2001,14 @@ impl<H: Host> Runtime<'_, H> {
                         if handle.equals(stored, &mut object_methods::RuntimeNested::new(self))?
                             == Some(true)
                         {
+                            // Equal elements hash alike, unless one of them is
+                            // or holds an identity set: a set equal to it by
+                            // value hashes by value, the identity set by its
+                            // keys' identity hashes, and the probe from the
+                            // key's slot may or may not meet it.
+                            if hash.is_some() != self.java_hash(stored)?.is_some() {
+                                return Ok(Probe::Unknown);
+                            }
                             return Ok(Probe::Found(slot));
                         }
                     }
@@ -2008,9 +2251,33 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// Whether `value` is a `newSetFromMap` set over an `IdentityHashMap` of
+    /// two or more keys, itself or seen through a synchronized or unmodifiable
+    /// view: it iterates in the keys' identity-hash order, which no run
+    /// reproduces. The host keeps the keys in insertion order, so every path
+    /// that walks, prints or copies the set in that order counts instead.
+    pub(crate) fn identity_set_order_unknown(&mut self, value: &Value) -> bool {
+        if self.host.set_from_map_order_unknown_value(value)
+            || self
+                .host
+                .set_from_map_order_unknown_value(&self.root_map_of_view(value.clone()).0)
+        {
+            self.host
+                .mark_nondeterministic("java-identity-hash-iteration");
+            return true;
+        }
+        false
+    }
+
     /// Whether `value` is a `Set.of`/`Map.of` of two or more elements, whose
-    /// iteration order is random per JVM run.
+    /// iteration order is random per JVM run, or a `newSetFromMap` set over
+    /// an `IdentityHashMap` of two or more keys (identity hashes).
     pub(crate) fn random_order(&mut self, value: &Value) -> bool {
+        // A `newSetFromMap(new IdentityHashMap<>())` set of two or more
+        // elements iterates in identity-hash order, random per JVM run too.
+        if self.identity_set_order_unknown(value) {
+            return true;
+        }
         let Some(marker) = expect_ref(value).cloned() else {
             return false;
         };
@@ -2416,6 +2683,11 @@ impl<H: Host> Runtime<'_, H> {
                 let theirs = self.collection_elements(other)?;
                 if theirs.len() != size {
                     return Ok(boolean(false));
+                }
+                // The elements' `hashCode`/`equals` run in the other set's
+                // order: an identity set has no reproducible one.
+                if self.identity_set_order_unknown(other) {
+                    return self.host.unknown_operand_call(r).map(|_| None);
                 }
                 for element in &theirs {
                     if *element == Value::Ref(None) {
