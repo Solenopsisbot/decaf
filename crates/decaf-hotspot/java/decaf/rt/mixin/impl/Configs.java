@@ -79,6 +79,9 @@ final class Configs {
     /** One config Mixin is given: the resource path, Fabric's decorations and the filtered document. */
     record Selected(String path, String modId, int compat, byte[] document, int woven, int excluded) {}
 
+    // Preserve vetoed declarations as well as Mixin's eventual prepared targets.
+    final Map<String, Set<String>> declarations = new LinkedHashMap<>();
+    final Map<String, Set<String>> offered = new LinkedHashMap<>();
     final List<Selected> selected = new ArrayList<>();
     /** Mod classes a mixin left out of the weave also targets: every load counts. */
     final Set<String> unwoven = new LinkedHashSet<>();
@@ -198,6 +201,7 @@ final class Configs {
                     continue;
                 }
                 String name = pkg.isEmpty() ? entry.getAsString() : pkg + "." + entry.getAsString();
+                if (applies) declarations.computeIfAbsent(path, k -> new LinkedHashSet<>()).add(name);
                 if (applies && !auditMixins.containsKey(name)) {
                     List<String> listed = targets(name);
                     auditMixins.put(name, Map.entry(modId, listed == null ? List.of("?")
@@ -213,6 +217,7 @@ final class Configs {
                         keptHere++;
                         List<String> targets = targets(name);
                         if (targets != null) {
+                            offered.computeIfAbsent(path, k -> new LinkedHashSet<>()).addAll(targets);
                             for (String target : targets) {
                                 keptBy.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(name);
                             }

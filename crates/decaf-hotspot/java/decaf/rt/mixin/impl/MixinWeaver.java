@@ -63,9 +63,8 @@ import org.spongepowered.asm.service.MixinService;
  *   <li>every class whose weave ran a counted host call: a plugin's {@code preApply} or
  *       {@code postApply}, or a handler Mixin evaluates, answered from a counted placeholder,
  *       so the woven bytes may differ from Fabric's;</li>
- *   <li>when selection itself ran a counted call (a plugin's {@code onLoad} or
- *       {@code shouldApplyMixin}), every target of every mixin Mixin was given: which of them
- *       apply was decided from a placeholder.</li>
+ *   <li>the offered and prepared targets of plugins with counted selection calls or
+ *       possible dependencies on those calls. An unassigned count covers all targets.</li>
  * </ul>
  */
 public final class MixinWeaver implements Weaving {
@@ -87,6 +86,7 @@ public final class MixinWeaver implements Weaving {
     private final Set<String> uncertain = ConcurrentHashMap.newKeySet();
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
+    private final Selection selection;
     /** B1: whether a non-builtin IExtension + game/parent-target mixin was counted for this launch. */
     private boolean h5aExtensionCounted;
     /** N1: whether {@link #readSelection} saw any selected mixin with a game or parent target. */
@@ -118,6 +118,7 @@ public final class MixinWeaver implements Weaving {
 
     private MixinWeaver(Configs configs, Object processor) throws ReflectiveOperationException {
         this.configs = configs;
+        selection = new Selection(configs);
         this.processor = processor;
         this.configsField = processor.getClass().getDeclaredField("configs");
         this.configsField.setAccessible(true);
@@ -172,6 +173,7 @@ public final class MixinWeaver implements Weaving {
         // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
         MixinFiles.install(MixinBootstrap.class.getClassLoader());
         MixinNodes.install(loader, MixinBootstrap.class);
+        SelectionHooks.install(MixinBootstrap.class);
         MixinBootstrap.init();
 
         Map<String, Configs.Selected> byName = new HashMap<>();
@@ -258,6 +260,7 @@ public final class MixinWeaver implements Weaving {
     public void start() {
         byte[] probe = CLASS_FILE.build(ClassDesc.of(PROBE), builder -> {});
         int before = Boundary.refusalCount();
+        selection.start();
         long counted = countedHere();
         try {
             Service.transformer.transformClassBytes(PROBE, PROBE, probe);
@@ -271,6 +274,8 @@ public final class MixinWeaver implements Weaving {
         } catch (Throwable t) {
             failure = Weaving.describe(t);
             throw t;
+        } finally {
+            Selection.active.remove();
         }
         // Mixin catches some failures itself: PluginHandle catches any Throwable while it
         // instantiates a plugin, logs it and runs the config without the plugin. A Decaf
@@ -286,13 +291,10 @@ public final class MixinWeaver implements Weaving {
             failure = "reading Mixin's selection: " + Weaving.describe(e);
             throw new IllegalStateException(failure, e);
         }
-        if (countedHere() != counted) {
-            // A plugin decided after a counted call or load: which mixins apply is unknown,
-            // so every class any of them targets is. Loads made before now are counted once.
-            selectionCounted = true;
-            for (String target : candidates) {
-                if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
-            }
+        selectionCounted = countedHere() != counted;
+        selection.finish(selectionCounted, candidates);
+        for (String target : candidates) {
+            if (selection.uncertain(target) && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
         }
         // A game library class a left-out mixin targets: the parent loader may use it
         // without any mod loading it, so its missing weave counts at least once.
@@ -402,6 +404,8 @@ public final class MixinWeaver implements Weaving {
                         modTargets.add(name);
                     }
                 }
+                selection.selected((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig,
+                        mixin.getClassName(), modTargets);
                 for (String target : modTargets) {
                     kept.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(mixin.getClassName());
                     if (partial && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
@@ -491,8 +495,10 @@ public final class MixinWeaver implements Weaving {
      * mark this thread's selection or weave.
      */
     private static long countedHere() {
-        return Counted.total() + Service.owners.countedLoads() + OWN_COUNTS.get()[0];
+        return Counted.total() + Service.owners.countedLoads() + ownCounts();
     }
+
+    static long ownCounts() { return OWN_COUNTS.get()[0]; }
 
     @Override
     public String failure() {
@@ -549,7 +555,7 @@ public final class MixinWeaver implements Weaving {
         }
         // The weave ran a counted call, or selection did and this class is woven: the bytes
         // may differ from Fabric's. loaded() counts this load and every later one.
-        if (changed || (selectionCounted && out != bytes)) uncertain.add(name);
+        if (changed || (selection.uncertain(name) && out != bytes)) uncertain.add(name);
         return out;
     }
 
@@ -660,7 +666,7 @@ public final class MixinWeaver implements Weaving {
         return result;
     }
 
-    private static String plugin(byte[] document) {
+    static String plugin(byte[] document) {
         try {
             var config = com.google.gson.JsonParser.parseString(new String(document, java.nio.charset.StandardCharsets.UTF_8));
             var plugin = config.isJsonObject() ? config.getAsJsonObject().get("plugin") : null;
@@ -728,6 +734,7 @@ public final class MixinWeaver implements Weaving {
         out.append(",\"unwoven_targets\":").append(list(configs.unwoven));
         out.append(",\"unwoven_library_targets\":").append(list(configs.unwovenParents));
         out.append(",\"selection_counted\":").append(selectionCounted);
+        out.append(",\"selection\":").append(selection.report());
         out.append(",\"woven_classes\":").append(woven);
         out.append(",\"generated_classes\":").append(generated);
         out.append(",\"failed_transformations\":").append(failed);

@@ -2936,6 +2936,171 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
         "{report}"
     );
     assert!(counted(&report, "demo/Target"), "{report}");
+    assert_eq!(
+        report["mixin"]["selection"]["configs"]["cp.mixins.json"]["counts"]["shouldApplyMixin"]["calls"],
+        1
+    );
+}
+
+/// A miss in one plugin reaches a different plugin through a static, even across
+/// configs. Independent selectors and declarative configs still weave exactly.
+#[test]
+fn scoped_selection_counts_follow_shared_state() {
+    let work = work("selection-scope");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let writer = plugin(
+        r#"if (mixinPackage.startsWith("writer.")) demo.State.enabled = new Date().getTime() == 0;"#,
+        "return true;",
+    )
+    .replace("class Plug", "class Writer");
+    let reader = plugin("", "return demo.State.enabled;").replace("class Plug", "class Reader");
+    let clean = plugin("", r#"return target.startsWith("clean.");"#);
+    let later = plugin("", "return true;")
+        .replace("class Plug", "class Later")
+        .replace(
+            "IMixinInfo i) {}",
+            "IMixinInfo i) { if (!demo.State.enabled) throw new AssertionError(); }",
+        );
+    let accept = plugin("", "return true;")
+        .replace("class Plug", "class Accept")
+        .replace("getMixins() { return", "getMixins() { new Date(); return")
+        .replace("others) {}", "others) { new Date(); }");
+    let mut sources = vec![
+        (
+            "demo/State.java".to_string(),
+            "package demo; public class State { public static boolean enabled; }".to_string(),
+        ),
+        ("demo/Writer.java".to_string(), writer),
+        ("demo/Reader.java".to_string(), reader),
+        ("demo/Later.java".to_string(), later),
+        ("demo/Plug.java".to_string(), clean),
+        ("demo/Accept.java".to_string(), accept),
+    ];
+    let mut classes: Vec<_> = sources
+        .iter()
+        .map(|(p, _)| p.trim_end_matches(".java").to_string())
+        .collect();
+    let mut documents = Vec::new();
+    let mut calls = String::new();
+    for (name, selector) in [
+        ("writer", "Writer"),
+        ("reuse", "Writer"),
+        ("reader", "Reader"),
+        ("later", "Later"),
+        ("clean", "Plug"),
+        ("plain", ""),
+        ("accept", "Accept"),
+    ] {
+        let mut config =
+            json!({"required":true,"package":format!("{name}.mixin"),"mixins":["OnlyMixin"]});
+        if !selector.is_empty() {
+            config["plugin"] = json!(format!("demo.{selector}"));
+        }
+        documents.push((format!("{name}.json"), config.to_string().into_bytes()));
+        for (suffix, text) in [("Target", COUNT_TARGET), ("mixin/OnlyMixin", COUNT_MIXIN)] {
+            classes.push(format!("{name}/{suffix}"));
+            sources.push((format!("{name}/{suffix}.java"), text.replace("demo", name)));
+        }
+        calls.push_str(&format!("+ {name}.Target.count()"));
+    }
+    sources.push((
+        "demo/Observe.java".to_string(),
+        OBSERVE.replace("+ Target.count()", &calls),
+    ));
+    classes.push("demo/Observe".to_string());
+    rt.compile(
+        &sources
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let configs: Vec<_> = documents.iter().map(|(k, _)| k.as_str()).collect();
+    let jar = rt.jar(
+        "scope.jar",
+        json!({"schemaVersion":1,"id":"scope","version":"1","mixins":configs,"entrypoints":{"main":["demo.Observe::run"]}}),
+        &classes.iter().map(String::as_str).collect::<Vec<_>>(),
+        documents.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    let selection = &report["mixin"]["selection"];
+    let rows = &selection["configs"];
+    assert_eq!(
+        selection["global"],
+        json!({"calls":0,"loads":0,"weaves":0}),
+        "{report}"
+    );
+    assert_eq!(
+        rows["writer.json"]["counts"]["onLoad"]["calls"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        rows["accept.json"]["counts"]["acceptTargets"]["calls"], 1,
+        "{report}"
+    );
+    assert_eq!(rows["reuse.json"]["reason"], "same plugin", "{report}");
+    assert_eq!(
+        rows["accept.json"]["counts"]["getMixins"]["calls"], 1,
+        "{report}"
+    );
+    assert_eq!(rows["reader.json"]["reason"], "shared state", "{report}");
+    assert_eq!(rows["later.json"]["reason"], "shared state", "{report}");
+    for name in [
+        "writer", "reuse", "reader", "later", "accept", "clean", "plain",
+    ] {
+        let uncertain = matches!(name, "writer" | "reuse" | "reader" | "later" | "accept");
+        assert_eq!(
+            counted(&report, &format!("{name}/Target")),
+            uncertain,
+            "{report}"
+        );
+        assert_eq!(
+            rows[format!("{name}.json")]["reason"].is_string(),
+            uncertain,
+            "{report}"
+        );
+    }
+    assert!(observed(&report).contains("42424242424242"), "{report}");
+}
+
+/// An exception dropped by Sponge leaves no reliable callback boundary. Reconcile
+/// the entire delta to the global bucket, including counts from earlier phases.
+#[test]
+fn scoped_selection_unbalanced_callback_keeps_global_fallback() {
+    let work = work("selection-global");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        (
+            "demo/Plug.java",
+            &plugin(
+                "new Date(); throw new IllegalStateException();",
+                "return true;",
+            ),
+        ),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "global.jar",
+        json!({"schemaVersion":1,"id":"global","version":"1","mixins":["broken.json","ok.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target","demo/Observe","demo/Plug","demo/mixin/OnlyMixin"],
+        vec![
+            ("broken.json",br#"{"package":"demo.broken","plugin":"demo.Plug","mixins":[]}"#.to_vec()),
+            ("ok.json",br#"{"package":"demo.mixin","mixins":["OnlyMixin"]}"#.to_vec()),
+        ],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    let selection = &report["mixin"]["selection"];
+    assert_eq!(selection["global"]["calls"], 1, "{report}");
+    assert_eq!(
+        selection["configs"]["ok.json"]["reason"], "global",
+        "{report}"
+    );
+    assert!(counted(&report, "demo/Target"), "{report}");
 }
 
 /// A plugin's `shouldApplyMixin` reads a counted reference call: `Integer.getInteger` answers
