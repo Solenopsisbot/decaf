@@ -8336,6 +8336,8 @@ impl StdHost {
             ("net/minecraft/world/level/block/HorizontalDirectionalBlock", "FACING") => {
                 "HORIZONTAL_FACING"
             }
+            // TurtleEggBlock.<clinit> 0..9 copies the two integer fields.
+            ("net/minecraft/world/level/block/TurtleEggBlock", "HATCH" | "EGGS") => r.name.as_str(),
             // CrossCollisionBlock.<clinit> 24..27 reads this one directly.
             ("net/minecraft/world/level/block/CrossCollisionBlock", "WATERLOGGED") => "WATERLOGGED",
             // CrossCollisionBlock.<clinit> 0..21 copies PipeBlock's

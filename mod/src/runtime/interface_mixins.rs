@@ -2545,6 +2545,12 @@ impl<H: Host> Runtime<'_, H> {
             })
     }
 
+    pub(super) fn only_class_mixins(&self, target: &str) -> bool {
+        let index = self.runtime_mixin_index();
+        !index.mixins_targeting(target).is_empty()
+            && index.interface_mixins_targeting(target).is_empty()
+    }
+
     /// Whether any active `@Mixin` or interface-injection mixin targets `target`.
     pub(super) fn has_mixin_for_target(&self, target: &str) -> bool {
         let index = self.runtime_mixin_index();

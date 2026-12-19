@@ -112,7 +112,7 @@ impl HostContext<'_, '_> {
             return None;
         }
         let owner = literal.key();
-        if self.runtime.has_mixin_for_target(owner)
+        if !self.state_mixins_verified(owner)
             || self.runtime.has_mixin_for_target(REPRESENTABLE)
             || !self.runtime.host.pack_mixin_configs(owner).is_empty()
             || !self

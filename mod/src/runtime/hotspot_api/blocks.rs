@@ -6,6 +6,7 @@
 use super::*;
 
 pub(crate) mod created;
+mod mixins;
 pub use created::{EnumPlan, factory};
 
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
@@ -52,7 +53,7 @@ impl BlockDeclaration {
         let Some(owner) = java_block(&self.owner) else {
             return false;
         };
-        if properties.is_empty()
+        if (properties.is_empty() && self.vanilla_base != BLOCK_CLASS)
             || properties.len() != self.fields.len()
             || host.jvm_block_owners.contains_key(owner)
             || host.block_state_properties.contains_key(owner)
@@ -89,6 +90,23 @@ impl BlockDeclaration {
             {
                 return false;
             }
+        }
+        // TurtleEggBlock.<init> applies HATCH=0 and EGGS=1 to any().
+        // Both are the first values. Preserve any subclass properties.
+        if self.vanilla_base == TURTLE_EGG {
+            for (field, first) in [("HATCH", "0"), ("EGGS", "1")] {
+                if !rows.values().any(|info| {
+                    info.field == field && info.kind == "integer" && info.values[0] == first
+                }) {
+                    return false;
+                }
+            }
+            host.block_default_states.insert(
+                owner.to_owned(),
+                rows.iter()
+                    .map(|(name, info)| (name.clone(), info.values[0].clone()))
+                    .collect(),
+            );
         }
         if self.vanilla_base == FENCE {
             if rows.len() != FENCE_FIELDS.len()
@@ -185,6 +203,8 @@ fn declaration_fields(
                 .iter()
                 .find(|m| m.name == call.name && m.descriptor == OVERRIDE)?;
             fields = declaration_fields(host, classes, depth + 1, inherited)?;
+        } else if call.owner == TURTLE_EGG {
+            fields = inherited_eggs(host)?;
         } else if !vanilla_block_state_definers::is_block_class(&call.owner)
             || vanilla_block_state_definers::adds_properties(&call.owner)
         {
@@ -308,6 +328,23 @@ fn property_source(
         .map(PropertySource::Captured)
 }
 
+const TURTLE_EGG: &str = "net/minecraft/world/level/block/TurtleEggBlock";
+
+fn inherited_eggs(host: &StdHost) -> Option<Vec<PropertySource>> {
+    ["HATCH", "EGGS"]
+        .into_iter()
+        .map(|name| {
+            host.block_property_alias(&MethodRef {
+                owner: TURTLE_EGG.into(),
+                name: name.into(),
+                descriptor: "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;"
+                    .into(),
+            })
+            .map(PropertySource::Captured)
+        })
+        .collect()
+}
+
 const FENCE: &str = "net/minecraft/world/level/block/FenceBlock";
 // 26.3 FenceBlock.createBlockStateDefinition 0..39. The constructor
 // sets these same five fields false before registering its default.
@@ -412,9 +449,20 @@ impl HostContext<'_, '_> {
             classes.push(file);
             class = &file.super_name;
         }
-        let fields = if ctor.owner == FENCE {
-            if classes.is_empty() || selected.is_some() || self.runtime.has_mixin_for_target(FENCE)
-            {
+        if matches!(ctor.owner.as_str(), TURTLE_EGG | FENCE)
+            && !self.state_mixins_verified(&ctor.owner)
+        {
+            return None;
+        }
+        let fields = if ctor.owner == BLOCK_CLASS
+            && selected.is_none()
+            && !classes.is_empty()
+            && !self.runtime.has_mixin_for_target(BLOCK_CLASS)
+        {
+            // The entire linked superclass chain inherits the bare return.
+            Vec::new()
+        } else if ctor.owner == FENCE {
+            if classes.is_empty() || selected.is_some() {
                 return None;
             }
             inherited_fence(self.runtime.host)?
@@ -977,6 +1025,50 @@ mod tests {
             .insert(owner.to_owned());
         assert!(!pair().finish(&mut host, &[facing, lit]));
         assert!(!host.block_state_properties.contains_key(owner));
+    }
+
+    #[test]
+    fn verified_block_turtle_eggs_and_plain_block_defaults() {
+        for (base, fields, count) in [
+            (TURTLE_EGG, &["HATCH", "EGGS", "LIT"][..], 24),
+            (BLOCK_CLASS, &[][..], 1),
+        ] {
+            let owner = "sample/Egg#01";
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, fields);
+            declaration.vanilla_base = base.into();
+            if base == TURTLE_EGG {
+                declaration.fields = inherited_eggs(&host).unwrap();
+                declaration
+                    .fields
+                    .push(PropertySource::Captured(property("LIT")));
+                let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+                    TURTLE_EGG.into(),
+                    vec![("test".into(), true)],
+                )]));
+                assert!(inherited_eggs(&mixed).is_none());
+            }
+            assert!(declaration.finish(
+                &mut host,
+                &fields.iter().map(|n| property(n)).collect::<Vec<_>>()
+            ));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let default = member(
+                base,
+                "defaultBlockState",
+                "()Lnet/minecraft/world/level/block/state/BlockState;",
+            );
+            let default = host.jvm_block_call(&default, &block, &[]).unwrap().unwrap();
+            let Value::Host(h) = &default else { panic!() };
+            let (_, def, states) = host.jvm_block_graph(h).unwrap();
+            assert_eq!(states.len(), count);
+            assert_eq!(
+                host.jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+                    .unwrap()
+                    .unwrap(),
+                default
+            );
+        }
     }
 
     #[test]
