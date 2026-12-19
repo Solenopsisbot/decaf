@@ -649,7 +649,8 @@ public final class Placeholders {
 
     // DFU 10.0.21's ListCodec inherits Codec.xmap and Codec.validate.
     // Codec$2.toString would expose its eager name. Keep this result a #705.
-    private record ListMapping(Object result, Object source, Object encoder, Object decoder) {}
+    private record ListMapping(Object result, Object source, Object encoder, Object decoder,
+            boolean copiesSet) {}
 
     private record ListPlan(Class<?> codec, Class<?> list, MethodHandle element, MethodHandle min,
             MethodHandle max, MethodHandle comap, MethodHandle map,
@@ -688,6 +689,57 @@ public final class Placeholders {
                 return null;
             }
         }
+    }
+
+    private static final String ENCODE_START = "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)"
+            + "Lcom/mojang/serialization/DataResult;";
+
+    /** Empty input keeps ListCodec.encode's element loop unreachable. */
+    private record EmptySetPlan(Object json, Class<?> capture, MethodHandle encodeStart) {
+        static final EmptySetPlan PLAN = plan();
+
+        private static EmptySetPlan plan() {
+            String pkg = "com.mojang.serialization.";
+            ClassLoader parent = Placeholders.class.getClassLoader();
+            try {
+                Class<?> ops = Class.forName(pkg + "DynamicOps", false, parent);
+                Class<?> json = Class.forName(pkg + "JsonOps", false, parent);
+                Class<?> encoder = Class.forName(pkg + "Encoder", false, parent);
+                Class<?> capture = Class.forName(pkg + "Encoder$1", false, parent);
+                Class<?> result = Class.forName(pkg + "DataResult", false, parent);
+                Class<?> mapped = Class.forName(pkg + "Codec$2", false, parent);
+                if (ListPlan.PLAN == null
+                        || !Carriers.pinnedClass(Class.forName("com.google.common.collect.Lists", false, parent),
+                                "4dfe33e67024674be051f2650d6e0ab569ee04d18166e909fe8ad9a175cde4ff")
+                        || !Carriers.pinnedClass(ops, "e56bf64b34948dbf49bffcee2bd77c53814334ebd878766861b7989031d22248")
+                        || !Carriers.pinnedClass(json, "ce4d7acda943591fad22e0e0617acca5e455a038d6e7447aef33c124fa779de7")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "JsonOps$ArrayBuilder", false, parent),
+                                "bc13937cad8dbe4692d5739c1c6aebbf1e00cddd76ac1bf97dd144362ff3eb1e")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "ListBuilder", false, parent),
+                                "9dc8fa2e48d5366cb117645e2fa7d319b6a22f1ee73571077917654423eecf41")
+                        || !Carriers.pinnedClass(result, "cc5e7cab95ea72d5758986711b8ee804111c1bb3a1ec4e9e679d0a35ba439147")
+                        || mapped.getMethod("encodeStart", ops, Object.class).getDeclaringClass() != encoder
+                        || capture.getMethod("encodeStart", ops, Object.class).getDeclaringClass() != encoder) return null;
+                return new EmptySetPlan(json.getField("INSTANCE").get(null), capture,
+                        MethodHandles.publicLookup().findVirtual(encoder, "encodeStart",
+                                MethodType.methodType(result, ops, Object.class)));
+            } catch (Exception | LinkageError unsupported) {
+                return null;
+            }
+        }
+    }
+
+    public static Object encodeEmptySet(Object self, Object data, Object ops, Object value, String site)
+            throws Throwable {
+        if (!(data instanceof ListMapping m) || m.result() != self || !m.copiesSet()
+                || !DfuCodecs.admittedAuthlib(m.source()) || value != java.util.Set.of()
+                || ops == null || ops.getClass().getClassLoader() != Placeholders.class.getClassLoader()
+                || !ops.getClass().getName().equals("com.mojang.serialization.JsonOps")) throw used(self, site);
+        EmptySetPlan p = EmptySetPlan.PLAN;
+        if (p == null || ops != p.json() || m.encoder().getClass() != p.capture()) throw used(self, site);
+        // Codec$2.encode forwards its three arguments to this exact encoder.
+        // Run DFU and the original method reference. Never manufacture a result.
+        return p.encodeStart().invoke(m.encoder(), ops, value);
     }
 
     private static final class PairPlan {
@@ -739,7 +791,8 @@ public final class Placeholders {
         String owner = "com/mojang/serialization/Codec";
         decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
         Object result = forCall(p.codec(), owner, "xmap", MAP_SIG);
-        p.data().set(result, new ListMapping(result, leaf, encoder, decoder));
+        p.data().set(result, new ListMapping(result, leaf, encoder, decoder,
+                pairLeaf == null && Lambdas.copiesSet(from)));
         return result;
     }
 
@@ -768,7 +821,7 @@ public final class Placeholders {
         String desc = "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
         decaf.rt.sandbox.Boundary.countTrusted(owner, "nonEmptyList", desc);
         Object result = forCall(p.codec(), owner, "nonEmptyList", desc);
-        p.data().set(result, new ListMapping(result, leaf, encoder, decoder));
+        p.data().set(result, new ListMapping(result, leaf, encoder, decoder, false));
         return result;
     }
 
@@ -1278,6 +1331,19 @@ public final class Placeholders {
                                 if (signature.parameterCount() == 1) code.aload(1);
                                 code.invokespecial(declared, method.getName(), signature, true).areturn();
                             });
+                    continue;
+                }
+                if (mapping && method.isDefault() && !method.isBridge()
+                        && method.getDeclaringClass().getName().equals("com.mojang.serialization.Encoder")
+                        && method.getName().equals("encodeStart") && descriptor.equals(ENCODE_START)) {
+                    MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
+                    cb.withMethodBody(method.getName(), signature,
+                            ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code
+                                    .aload(0).aload(0).getfield(carrier, MAPPING, CD_Object)
+                                    .aload(1).aload(2).ldc(site)
+                                    .invokestatic(SELF, "encodeEmptySet", MethodTypeDesc.of(CD_Object,
+                                            CD_Object, CD_Object, CD_Object, CD_Object, CD_String))
+                                    .checkcast(signature.returnType()).areturn());
                     continue;
                 }
                 if (mapping && method.getDeclaringClass() == type && method.isDefault() && !method.isBridge()

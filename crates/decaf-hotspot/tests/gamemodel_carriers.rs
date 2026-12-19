@@ -6546,6 +6546,138 @@ public class PairMapping {{
     }
 }
 
+/// A pinned, non-capturing set copy and the empty Set.of() singleton cannot
+/// reach a UUID element. Exercise the actual parent JSON encoder and field.
+#[test]
+fn counted_uuid_set_encodes_only_the_empty_json_default() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-uuid-set";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let copy = "Lists::newArrayList";
+    let encode = "saved.encodeStart(JsonOps.INSTANCE, Set.of());";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    for (name, from, body, accepted) in [
+        (
+            "dfu_uuid_default",
+            copy,
+            r#"
+            var array = saved.encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
+            var field = saved.fieldOf("uuids").codec().encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
+            if (!array.isJsonArray() || array.getAsJsonArray().size() != 0
+                    || !field.isJsonObject() || field.getAsJsonObject().size() != 1
+                    || !array.equals(field.getAsJsonObject().get("uuids")))
+                throw new AssertionError("empty set JSON does not match");
+            "#,
+            true,
+        ),
+        (
+            "dfu_uuid_nonempty",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, Set.of(new UUID(0, 1)));",
+            false,
+        ),
+        (
+            "dfu_uuid_mutable",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, new HashSet<>());",
+            false,
+        ),
+        (
+            "dfu_uuid_compressed",
+            copy,
+            "saved.encodeStart(JsonOps.COMPRESSED, Set.of());",
+            false,
+        ),
+        (
+            "dfu_uuid_custom",
+            r#"set -> { throw new AssertionError("unexpected callback"); }"#,
+            encode,
+            false,
+        ),
+        (
+            "dfu_uuid_set_decode",
+            copy,
+            "saved.parse(JsonOps.INSTANCE, new com.google.gson.JsonArray());",
+            false,
+        ),
+        (
+            "dfu_uuid_set_observe",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow(); saved.toString();",
+            false,
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/UuidSet.java",
+            &format!(
+                r#"package probe;
+import com.google.common.collect.Lists;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.UUIDUtil;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+public class UuidSet {{
+    private static class Registry {{
+        private static final Codec<UUID> source = UUIDUtil.AUTHLIB_CODEC;
+        static final Codec<Set<UUID>> values = source.listOf().xmap(HashSet::new, {from});
+    }}
+    public void onInitialize() {{
+        Codec<Set<UUID>> saved = Registry.values;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failed = report["failed"].as_array().unwrap();
+        if accepted {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let error = failed[0].as_str().unwrap();
+            assert!(
+                error.contains(xmap) && error.contains("unknown value from counted host call"),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 2, "{name}: {report}");
+        for key in ["UUIDUtil#AUTHLIB_CODEC", xmap] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// ListCodec.xmap keeps its two captures alive without supplying a name.
 /// Static registration is counted. An actual observation must still fail.
 #[test]
