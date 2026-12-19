@@ -287,7 +287,7 @@ impl Fixture {
     fn call(&self, method: &str) -> Result<Value, NativeError> {
         // Seed the jar and link its META-INF/jars child exactly as the loader
         // does before invoking an entrypoint.
-        let mut host = self.jar.seed_host(StdHost::new());
+        let mut host = self.jar.seed_host(StdHost::new().with_sandbox_paths());
         self.jar.invoke_method_with_args(
             "demo/Probe",
             method,

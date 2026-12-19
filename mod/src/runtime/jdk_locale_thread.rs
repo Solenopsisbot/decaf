@@ -10,28 +10,10 @@
 //!   registered. A `Locale` is an exact (language, country) pair here, with
 //!   the JDK's normalisation (language lower-case, country upper-case) and its
 //!   `toString`/`toLanguageTag` spellings.
-//! * `Thread#getId()` — spark's `ThreadDumper$Specific(Thread)` records the
-//!   game thread's id. The runtime is single-threaded, so the one thread a
-//!   callback runs on is the JVM's main thread: id 1. A `Thread` object a jar
-//!   constructs keeps a stable id of its own, because it never runs (nothing
-//!   here starts a thread) and two distinct objects must not compare equal.
-//!
-//! `Thread.currentThread()` already answers that main thread through the
-//! host (`host_jdk.rs`); this module only gives it an id.
+//! * Thread ids are allocated by the JVM. Neither the dispatch thread's
+//!   id nor a constructed thread's id follows from a jar allocation number.
 
 use crate::runtime::{MethodRef, NativeError, StdHost, Value, expect_ref};
-
-/// Whether `thread` is a thread this runtime knows: the main thread, or a
-/// `Thread` object a jar constructed (`java/lang/Thread#<n>`).
-fn thread_id(thread: &Value) -> Option<i64> {
-    if crate::runtime::host_jdk::is_main_thread(thread) {
-        return Some(1);
-    }
-    let object = expect_ref(thread)?.strip_prefix("java/lang/Thread#")?;
-    // `new_object` numbers every object of the invocation, so the id is
-    // distinct from the main thread's 1 and stable for the object's lifetime.
-    object.parse::<i64>().ok().map(|id| id.saturating_add(2))
-}
 
 /// The language tag the JDK's `Locale.toLanguageTag` builds for a
 /// language/country pair: the language, `und` when it is empty, then the
@@ -180,8 +162,8 @@ impl StdHost {
         ) {
             return None;
         }
-        let id = thread_id(receiver?)?;
-        Some(Ok(Value::Long(id)))
+        receiver?;
+        Some(self.missing_launch_value(r))
     }
 }
 

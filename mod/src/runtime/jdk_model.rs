@@ -342,10 +342,7 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value,
         ("java/util/logging/Logger", "getAnonymousLogger", _) => {
             Some(Ok(logger_value("jul-anonymous", "")))
         }
-        // The single runtime object. `availableProcessors` and the memory
-        // reads already answer on it (a single-threaded bounded runtime is one
-        // processor); only the static factory was missing, so a mod sizing a
-        // pool from it read a null and stopped.
+        // The singleton is known. Processor and memory readings depend on the JVM.
         ("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;") => {
             Some(Ok(Value::Ref(Some("runtime/bootstrap".into()))))
         }

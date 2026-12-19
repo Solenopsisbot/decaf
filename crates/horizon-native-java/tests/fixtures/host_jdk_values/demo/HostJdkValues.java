@@ -118,7 +118,7 @@ public final class HostJdkValues {
   /** A parsed UUID's fields; `fromString`'s legacy form. */
   public static String uuidFields() {
     UUID p = UUID.fromString(U);
-    UUID r = UUID.randomUUID();
+    UUID r = UUID.fromString("12345678-1234-4321-abcd-123456789abc");
     return p.version() + "," + p.variant() + "," + p.getMostSignificantBits() + "," + p.getLeastSignificantBits()
         + "|" + r.version() + r.variant() + "|" + UUID.fromString("1-2-3-4-5") + "|"
         + UUID.fromString("ffffffff-ffff-1fff-cfff-ffffffffffff").variant() + UUID.fromString("00000000-0000-0000-0000-000000000000").variant()

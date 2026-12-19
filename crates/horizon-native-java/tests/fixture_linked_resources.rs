@@ -41,7 +41,9 @@ fn a_linked_jars_resources_follow_the_running_jars() {
         ("lib-defaults.properties", b"from=lib\n"),
         ("shared.properties", b"from=lib\n"),
     ]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_complete_resources());
     host.link_jar("lib", &lib).unwrap();
     let answer = fixture
         .jar

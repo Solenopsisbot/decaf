@@ -15,5 +15,24 @@ fn randomsource_create_rows_match_java25() {
         ],
     );
     let mut h = f.jar.seed_host(StdHost::new());
-    assert_eq!(f.text_on(&mut h, "rows"), ORACLE);
+    let result = f
+        .jar
+        .invoke_method("demo/Probe", "rows", "()Ljava/lang/String;", None, &mut h);
+    assert!(
+        matches!(result, Err(horizon_native_java::NativeError::UnknownValueUsed { ref call }) if call.name == "create"),
+        "{result:?}"
+    );
+    assert_eq!(
+        h.unknown_host_calls(),
+        vec![(
+            "net/minecraft/util/RandomSource#create()Lnet/minecraft/util/RandomSource;".into(),
+            2
+        )]
+    );
+    let mut seeded = f.jar.seed_host(StdHost::new());
+    assert_eq!(
+        f.text_on(&mut seeded, "seeded"),
+        ORACLE.lines().last().unwrap()
+    );
+    assert_eq!(seeded.unknown_host_call_count(), 0);
 }

@@ -153,13 +153,6 @@ impl State {
 }
 
 impl StdHost {
-    pub(crate) fn generate_unique_seed(&mut self) -> i64 {
-        self.random_seed_uniquifier = self
-            .random_seed_uniquifier
-            .wrapping_mul(1_181_783_497_276_652_981);
-        (self.random_seed_uniquifier as i64) ^ self.random_time_origin.elapsed().as_nanos() as i64
-    }
-
     /// The host's object for a `new` of a modelled random class. A `java.util.Random` is a
     /// jar object (`java/util/Random#n`, its `Object` methods and identity the runtime's), so
     /// its number is the running heap's next one (`next_object`), never a counter of the
@@ -302,9 +295,10 @@ impl StdHost {
             ("create", "(J)Lnet/minecraft/util/RandomSource;", [seed]) => {
                 Some(self.random_seeded(LEGACY, as_long(seed)?))
             }
+            // RandomSupport's seed depends on the game's process-wide
+            // uniquifier and clock. Neither is a per-mod host property.
             ("create", "()Lnet/minecraft/util/RandomSource;", []) => {
-                let seed = self.generate_unique_seed();
-                Some(self.random_seeded(LEGACY, seed))
+                Some(self.unknown_host_call(r))
             }
             ("createThreadLocalInstance", "(J)Lnet/minecraft/util/RandomSource;", [seed]) => {
                 Some(self.random_seeded(SINGLE, as_long(seed)?))

@@ -1,5 +1,4 @@
-//! Unmodifiable collections, `UUID.randomUUID`, `Runtime` and
-//! `FabricLoader.isModLoaded` answer what the platform answers.
+//! Unmodifiable collections and mod presence, with JVM-dependent readings counted.
 //!
 //! The stubs exist only for `javac`: only `demo/` ships, so every call reaches
 //! the host's model.
@@ -7,7 +6,7 @@
 /// The expected strings, one `method=text` line per `Probe` method: the
 /// output of `java` (OpenJDK 27, Guava 33.6.0 from the 26.3 server libraries)
 /// running the same `Probe`, pasted verbatim. On that JVM `processors` printed
-/// `16`, this machine's `nproc`; it is compared with the host's count below.
+/// `16`. The interpreter cannot infer that value from its own CPU count.
 const EXPECTED: &str = "\
 lists=UnsupportedOperationException|UnsupportedOperationException|UnsupportedOperationException|UnsupportedOperationException|b|2|true|[a, b]\n\
 setsAndMaps=UnsupportedOperationException|IllegalArgumentException:duplicate element: a|UnsupportedOperationException|IllegalArgumentException:duplicate key: k|1|true|{k=1}|[a]\n\
@@ -160,15 +159,32 @@ fn copies_do_not_follow_their_source_and_equality_reads_contents() {
 }
 
 #[test]
-fn random_uuids_are_distinct_version_4() {
-    check(&["uuids"]);
+fn vm_randomness_and_processor_count_are_counted() {
+    let fixture = fixture();
+    for (method, producer) in [
+        ("uuids", "randomUUID"),
+        ("processors", "availableProcessors"),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        );
+        assert!(
+            matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call })
+                if call.name == producer),
+            "{result:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
 }
 
 #[test]
-fn runtime_reports_the_host_processors_and_counts_the_heap() {
+fn runtime_counts_the_heap() {
     let fixture = fixture();
-    let host_processors = std::thread::available_parallelism().unwrap().get();
-    assert_eq!(fixture.text("processors"), host_processors.to_string());
     // There is no Java heap: `maxMemory` is counted as unknown rather than
     // answered with an invented size.
     let mut host = fixture.jar.seed_host(StdHost::new());

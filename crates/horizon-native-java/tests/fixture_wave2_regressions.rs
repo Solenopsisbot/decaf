@@ -159,7 +159,11 @@ fn run(test: &str, method: &str) -> String {
     zip.finish().unwrap();
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let _ = fs::remove_dir_all(&root);
-    let mut host = jar.seed_host(StdHost::new());
+    let mut host = jar.seed_host(
+        StdHost::new()
+            .with_property("user.dir", "/srv/game")
+            .with_property("user.home", "/home/test"),
+    );
     match jar
         .invoke_method_with_args(
             "demo/Probe",

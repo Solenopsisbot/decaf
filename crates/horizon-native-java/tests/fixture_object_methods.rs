@@ -162,7 +162,18 @@ fn objects_helpers_call_the_jar_members() {
 fn identity_hashes_are_counted() {
     let fixture = Fixture::build("object-methods-identity", &[("demo/Probe.java", PROBE)]);
     let mut host = fixture.jar.seed_host(StdHost::new());
-    fixture.text_on(&mut host, "identityHashes");
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "identityHashes",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(
+        matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call })
+            if call.name == "identityHashCode"),
+        "{result:?}"
+    );
     let mut counted = host.unknown_host_calls();
     counted.sort();
     assert_eq!(

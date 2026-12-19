@@ -3666,6 +3666,17 @@ pub trait Host {
         Vec::new()
     }
 
+    /// Whether this invocation explicitly models the virtual sandbox layout.
+    fn sandbox_paths(&self) -> bool {
+        false
+    }
+
+    /// Read a virtual file without making a Java class-loader call. A miss in
+    /// this private table says nothing about the JVM's class path.
+    fn virtual_resource_text(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// A Fabric origin's stored singleton root list, when this host models it.
     fn origin_paths(&mut self, _receiver: &Value, _path: &str) -> Option<Value> {
         None
@@ -4368,7 +4379,7 @@ pub struct UnknownCallsMark {
     erroneous: std::collections::BTreeSet<String>,
 }
 
-/// Deterministic, game-independent mappings for the small standard-library
+/// Game-independent mappings for the small standard-library
 /// surface commonly reached during mod bootstrap.
 #[derive(Debug, Clone)]
 pub struct StdHost {
@@ -4381,7 +4392,7 @@ pub struct StdHost {
     /// process classpath.
     resources: BTreeMap<String, String>,
     /// Bounded bytes for resources explicitly supplied by a loaded jar or
-    /// adapter. Marker-only resources keep an empty stream.
+    /// adapter. Reading a marker without its payload counts.
     resource_bytes: BTreeMap<String, ResourceBytes>,
     /// `data/` resources seeded directly on this host (`seed_host` / `with_resource_bytes`),
     /// kept separate from `resource_bytes` (which also merges linked-jar classpath resources
@@ -4459,14 +4470,12 @@ pub struct StdHost {
     /// the host classpath; callers must supply the service and provider class
     /// names they want visible to `ServiceLoader`.
     service_providers: BTreeMap<String, Vec<String>>,
-    /// Deterministic epoch value returned by `System.currentTimeMillis`.
-    ///
-    /// The native interpreter represents wide primitives with its bounded
-    /// integer value, so this is intentionally an `i32` rather than a host
-    /// clock read.  Keeping the value seeded makes bootstrap replayable.
-    current_time_millis: i32,
-    /// Monotonic origin for `System.nanoTime`; each host gets its own clock.
-    nano_time_origin: Instant,
+    /// Explicit wall-clock reading for this invocation, in epoch milliseconds.
+    current_time_millis: Option<i64>,
+    properties_complete: bool,
+    environment_complete: bool,
+    resources_complete: bool,
+    sandbox_paths: bool,
     mods: BTreeMap<String, String>,
     /// Each mod of a linked NeoForge jar: its own version, its file's first
     /// mod and that mod's version (`ModList`, `LoadingModList.getModFileById`,
@@ -4650,8 +4659,6 @@ pub struct StdHost {
     /// The next random source's number (`random_source.rs`): only ever grows, so a source
     /// made after another was collected or forgotten never takes a live one's key.
     next_random_source: u64,
-    random_seed_uniquifier: u64,
-    random_time_origin: std::time::Instant,
     /// The collections Java hands out as the same object on every call (a
     /// map's views, `System.getProperties()`), by what they are of: their
     /// keys (`StdHost::cached_collection`).
@@ -4975,26 +4982,18 @@ impl StdHost {
 
     pub fn new() -> Self {
         Self {
+            // Stock Java 25 on the interpreter's Unix target. Patch level,
+            // vendor, OS name, home and working directory are launch inputs.
             properties: BTreeMap::from([
+                ("java.specification.version".into(), "25".into()),
                 ("line.separator".into(), "\n".into()),
-                // Gson's `JavaVersion` and several mod bootstraps parse the
-                // runtime version during `<clinit>`. On the JVM these are
-                // always present; the bounded host answers a stable version
-                // instead of a null that turns into an NPE in `String.split`.
-                ("java.version".into(), "21.0.0".into()),
-                ("java.specification.version".into(), "21".into()),
-                ("java.vm.name".into(), "Horizon native Java".into()),
-                ("os.name".into(), "Linux".into()),
                 ("file.separator".into(), "/".into()),
-                // The JVM always sets the working directory and home. Config
-                // libraries build their file from them
-                // (`Path.of(System.getProperty("user.dir"), "config", name)`
-                // in tcdcommons), and a null first part is an NPE in
-                // `Path.of`. The working directory is the game directory
-                // `FabricLoader.getGameDir()` answers, as under a loader.
-                ("user.dir".into(), "/horizon/game".into()),
-                ("user.home".into(), "/horizon/home".into()),
+                ("path.separator".into(), ":".into()),
             ]),
+            properties_complete: false,
+            environment_complete: false,
+            resources_complete: false,
+            sandbox_paths: false,
             environment: BTreeMap::new(),
             resources: BTreeMap::new(),
             resource_bytes: BTreeMap::new(),
@@ -5018,8 +5017,7 @@ impl StdHost {
             item_required_features: BTreeMap::new(),
             fired_creative_tab_registrations: BTreeSet::new(),
             service_providers: BTreeMap::new(),
-            current_time_millis: 0,
-            nano_time_origin: Instant::now(),
+            current_time_millis: None,
             mods: BTreeMap::new(),
             neoforge_mod_files: BTreeMap::new(),
             run_loader: class_precedence::RunLoader::default(),
@@ -5094,8 +5092,6 @@ impl StdHost {
             unmodifiable_collections: BTreeMap::new(),
             random_sources: BTreeMap::new(),
             next_random_source: 0,
-            random_seed_uniquifier: 8_682_522_807_148_012,
-            random_time_origin: std::time::Instant::now(),
             empty_collections: std::collections::BTreeSet::new(),
             shared_empties: BTreeMap::new(),
             cached_collections: BTreeMap::new(),
@@ -5551,6 +5547,18 @@ impl StdHost {
         }
     }
 
+    /// Unlike the general census fallback, a missing launch reading must
+    /// never enter arithmetic or a branch as a plausible zero. Keep the
+    /// producing call even for primitive results until the bytecode uses it.
+    fn missing_launch_value(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.record_counted_host_call(r);
+        if self.strict_unknown_host_calls {
+            return Err(NativeError::UnknownHostCall(r.clone()));
+        }
+        self.has_unknown_values = true;
+        Ok(unknown_value(r))
+    }
+
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         self.record_counted_host_call(r);
         if self.strict_unknown_host_calls {
@@ -5892,6 +5900,15 @@ impl StdHost {
         }
     }
 
+    /// Supply the entire initial JVM property table before the first call.
+    /// Only a complete snapshot can establish that a key is absent.
+    pub fn with_system_properties(mut self, properties: BTreeMap<String, String>) -> Self {
+        self.properties = properties;
+        self.properties_complete = true;
+        self
+    }
+
+    /// Supply one known JVM property. Other keys remain unknown.
     pub fn with_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
@@ -5925,8 +5942,14 @@ impl StdHost {
         Ok(self)
     }
 
-    /// Seed a deterministic environment value returned by `System.getenv`.
-    /// Unseeded keys remain absent; this method never reads the process environment.
+    /// Supply the entire Java process environment, including known absence.
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        self.environment = environment;
+        self.environment_complete = true;
+        self
+    }
+
+    /// Supply one real variable. This does not establish absence of other keys.
     pub fn with_environment_variable(
         mut self,
         key: impl Into<String>,
@@ -5936,16 +5959,25 @@ impl StdHost {
         self
     }
 
-    /// Seed a deterministic classpath resource marker. `ClassLoader` resource
-    /// queries return this marker when `name` is requested; absent names stay
-    /// null. This is metadata only and never reads a host file.
+    /// Use the fixture filesystem layout (working directory /horizon/game,
+    /// mods under /horizon/mods). Never inferred from a running mod's id.
+    pub fn with_sandbox_paths(mut self) -> Self {
+        self.sandbox_paths = true;
+        self
+    }
+
+    /// Declare the supplied fixture class path exhaustive, with at most one
+    /// URL per name. Real mod jars alone cannot establish this.
+    pub fn with_complete_resources(mut self) -> Self {
+        self.resources_complete = true;
+        self
+    }
+
+    /// Seed a resource marker. Only supplied bytes can back a stream.
     pub fn with_resource(mut self, name: impl Into<String>, marker: impl Into<String>) -> Self {
         let name = name.into().trim_start_matches('/').to_owned();
         let marker = marker.into();
-        self.resources.insert(name, marker.clone());
-        self.resource_streams
-            .entry(marker)
-            .or_insert((ResourceBytes::from(Vec::new()), 0));
+        self.resources.insert(name, marker);
         self
     }
 
@@ -6009,24 +6041,41 @@ impl StdHost {
         host_iterator::enumeration(marker)
     }
 
-    fn resource_stream(&mut self, name: &str) -> Value {
-        let name = name.strip_prefix('/').unwrap_or(name);
-        let Some(marker) = self.resource(name).map(|value| value.to_owned()) else {
-            return Value::Ref(None);
-        };
-        let bytes = self.resource_bytes.get(name).cloned().or_else(|| {
-            (!self.resources.contains_key(name))
-                .then(|| self.linked_classes.resource_payload(name).cloned())
-                .flatten()
-        });
-        if let Some(bytes) = bytes {
-            self.resource_streams.insert(marker.clone(), (bytes, 0));
+    fn resource_payload(&self, name: &str) -> Option<&ResourceBytes> {
+        if self.resources.contains_key(name) {
+            self.resource_bytes.get(name)
         } else {
-            self.resource_streams
-                .entry(marker.clone())
-                .or_insert((ResourceBytes::from(Vec::new()), 0));
+            self.linked_classes.resource_payload(name)
         }
-        Value::Ref(Some(marker))
+    }
+
+    fn resource_query(&mut self, r: &MethodRef, name: &str) -> Result<Value, NativeError> {
+        // The system class loader is not Knot. Nor can a first-hit table
+        // establish an exhaustive enumeration or an absent classpath name.
+        if name.starts_with('/') || (r.name.starts_with("getSystem") && !self.resources_complete) {
+            return self.unknown_host_call(r);
+        }
+        if r.name.ends_with("Resources") {
+            return if self.resources_complete {
+                Ok(self.resource_enumeration(name))
+            } else {
+                self.unknown_host_call(r)
+            };
+        }
+        let Some(marker) = self.resource(name).map(str::to_owned) else {
+            return if self.resources_complete {
+                Ok(Value::Ref(None))
+            } else {
+                self.unknown_host_call(r)
+            };
+        };
+        if r.name.ends_with("AsStream") {
+            let Some(bytes) = self.resource_payload(name).cloned() else {
+                return self.unknown_host_call(r);
+            };
+            self.resource_streams.insert(marker.clone(), (bytes, 0));
+        }
+        Ok(Value::Ref(Some(marker)))
     }
 
     /// Seed one deterministic class marker for the bounded
@@ -6299,12 +6348,10 @@ impl StdHost {
         providers
     }
 
-    /// Set the deterministic value returned by `System.currentTimeMillis`.
-    ///
-    /// Native probes must not read the machine clock; callers that need a
-    /// stable non-zero epoch can seed one explicitly for the invocation.
-    pub fn with_current_time_millis(mut self, value: i32) -> Self {
-        self.current_time_millis = value;
+    /// Supply the real epoch milliseconds for a single reading, or a fixed
+    /// clock for tests. This constant does not advance between invocations.
+    pub fn with_current_time_millis(mut self, value: impl Into<i64>) -> Self {
+        self.current_time_millis = Some(value.into());
         self
     }
 
@@ -9528,6 +9575,11 @@ impl Host for StdHost {
     }
 
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        // The bytecode identity-hash path in object_methods.rs reaches
+        // this hook before static host dispatch. Keep its int opaque too.
+        if r.owner == "java/lang/System" && r.name == "identityHashCode" {
+            return self.missing_launch_value(r);
+        }
         self.unknown_host_call(r)
     }
 
@@ -10527,6 +10579,15 @@ impl Host for StdHost {
 
     fn service_providers(&self, service: &str) -> Vec<String> {
         self.merged_service_providers(service)
+    }
+
+    fn sandbox_paths(&self) -> bool {
+        self.sandbox_paths
+    }
+
+    fn virtual_resource_text(&self, name: &str) -> Option<String> {
+        self.resource_payload(name)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn origin_paths(&mut self, receiver: &Value, path: &str) -> Option<Value> {
@@ -11590,6 +11651,9 @@ impl Host for StdHost {
             return Ok(value);
         }
         match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            // Installed providers belong to the platform loader. A service
+            // table from mod jars cannot answer this lookup.
+            ("java/util/ServiceLoader", "loadInstalled", _) => self.unknown_host_call(r),
             // ServiceLoader is deterministic only when its provider set is
             // explicitly seeded. Never inspect the host JVM class path.
             //
@@ -11600,12 +11664,18 @@ impl Host for StdHost {
             // an empty one is the JVM's answer, an empty loader. A JDK or game
             // service could have providers the native path never sees, so it
             // is still refused.
-            ("java/util/ServiceLoader", "load" | "loadInstalled", descriptor)
+            ("java/util/ServiceLoader", "load", descriptor)
                 if descriptor.starts_with("(Ljava/lang/Class;") =>
             {
-                let service = host_class::class_name(Self::argument(r, args, 0)?)
-                    .unwrap_or_default()
-                    .replace('.', "/");
+                let Some(service) = host_class::class_name(Self::argument(r, args, 0)?) else {
+                    return self.unknown_host_call(r);
+                };
+                if args.get(1).is_some_and(|loader| {
+                    expect_ref(loader).map(String::as_str) != Some("classloader/bootstrap")
+                }) {
+                    return self.unknown_host_call(r);
+                }
+                let service = service.replace('.', "/");
                 if !self.merged_service_providers(&service).is_empty()
                     || !host_models_class(&service)
                 {
@@ -11616,9 +11686,7 @@ impl Host for StdHost {
                     self.next_iterator = self.next_iterator.saturating_add(1);
                     Ok(loader)
                 } else {
-                    Err(NativeError::Metadata(format!(
-                        "java/util/ServiceLoader has no explicitly seeded providers for {service}; host classpath scanning is disabled"
-                    )))
+                    self.unknown_host_call(r)
                 }
             }
             // The factories with a `Locale` are `number_format.rs`'s: a locale it holds is a
@@ -11914,12 +11982,8 @@ impl Host for StdHost {
                 }
                 Ok(Value::Ref(Some(format!("enum/{class}/{name}"))))
             }
-            // UUIDs are common in loader metadata, player identity, and
-            // registration diagnostics. Keep them as canonical markers so
-            // equality/string formatting is deterministic without a JVM.
-            ("java/util/UUID", "randomUUID", "()Ljava/util/UUID;") => {
-                Ok(uuid_value(&random_uuid())?)
-            }
+            // RandomState hashes are not Java's SecureRandom source.
+            ("java/util/UUID", "randomUUID", "()Ljava/util/UUID;") => self.unknown_host_call(r),
             ("java/util/UUID", "fromString", "(Ljava/lang/String;)Ljava/util/UUID;") => {
                 // A null name throws a NullPointerException whose helpful message names the
                 // JDK's own code: counted, not answered.
@@ -12635,44 +12699,41 @@ impl Host for StdHost {
                 }
                 Ok(host_jdk_value::uri(text))
             }
-            ("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;") => {
-                let key = match Self::argument(r, args, 0)? {
-                    Value::Ref(Some(key)) => key,
-                    _ => return Ok(Value::Ref(None)),
-                };
-                Ok(Value::Ref(self.system_property(key)))
-            }
-            // `Boolean.getBoolean(name)`: whether the system property `name`
-            // is `true`, ignoring case; an unset property or null name is
-            // `false` (a plugin's `-Dmod.disable...` switch).
-            ("java/lang/Boolean", "getBoolean", "(Ljava/lang/String;)Z") => {
-                let set = match Self::argument(r, args, 0)? {
-                    Value::Ref(Some(key)) => self
-                        .system_property(key)
-                        .is_some_and(|value| value.eq_ignore_ascii_case("true")),
-                    _ => false,
-                };
-                Ok(Value::Int(set as i32))
-            }
             (
                 "java/lang/System",
                 "getProperty",
-                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            ) => {
+                "(Ljava/lang/String;)Ljava/lang/String;"
+                | "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            )
+            | ("java/lang/Boolean", "getBoolean", "(Ljava/lang/String;)Z") => {
+                let boolean = r.name == "getBoolean";
                 let key = match Self::argument(r, args, 0)? {
-                    Value::Ref(Some(key)) => key,
-                    _ => return Ok(Value::Ref(None)),
+                    Value::Ref(Some(key)) if !key.is_empty() => key,
+                    // Boolean.getBoolean catches both invalid-name exceptions.
+                    _ if boolean => return Ok(Value::Int(0)),
+                    _ => return self.unknown_host_call(r),
                 };
-                let default = match Self::argument(r, args, 1)? {
-                    Value::Ref(value) => value.clone(),
-                    _ => None,
-                };
-                Ok(Value::Ref(self.system_property(key).or(default)))
+                let value = self.system_property(key);
+                if value.is_none() && !self.properties_complete {
+                    return self.missing_launch_value(r);
+                }
+                if boolean {
+                    return Ok(Value::Int(i32::from(
+                        value.is_some_and(|text| text.eq_ignore_ascii_case("true")),
+                    )));
+                }
+                Ok(value.map_or_else(
+                    || args.get(1).cloned().unwrap_or(Value::Ref(None)),
+                    |text| Value::Ref(Some(text)),
+                ))
             }
             // One `Properties` object for the run, holding the properties
             // now (`System.getProperties() == System.getProperties()`). Its
             // class stands in for `Properties`, as the text literal's did.
             ("java/lang/System", "getProperties", "()Ljava/util/Properties;") => {
+                if !self.properties_complete {
+                    return self.missing_launch_value(r);
+                }
                 let values = self
                     .properties
                     .iter()
@@ -12692,16 +12753,22 @@ impl Host for StdHost {
                 ))
             }
             ("java/lang/System", "getenv", "(Ljava/lang/String;)Ljava/lang/String;") => {
-                let key = match Self::argument(r, args, 0)? {
-                    Value::Ref(Some(key)) => key,
-                    _ => return Ok(Value::Ref(None)),
+                let Some(key) = expect_ref(Self::argument(r, args, 0)?) else {
+                    return self.missing_launch_value(r);
                 };
-                Ok(Value::Ref(self.environment.get(key).cloned()))
+                match self.environment.get(key) {
+                    Some(value) => Ok(Value::Ref(Some(value.clone()))),
+                    None if self.environment_complete => Ok(Value::Ref(None)),
+                    None => self.missing_launch_value(r),
+                }
             }
             // `ProcessEnvironment.theUnmodifiableEnvironment`: one
             // `Collections$UnmodifiableMap` for the run, whose mutators
             // throw `UnsupportedOperationException`.
             ("java/lang/System", "getenv", "()Ljava/util/Map;") => {
+                if !self.environment_complete {
+                    return self.missing_launch_value(r);
+                }
                 let values = self
                     .environment
                     .iter()
@@ -12719,53 +12786,34 @@ impl Host for StdHost {
                 ))
             }
             ("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I") => {
-                let value = Self::argument(r, args, 0)?;
-                if expect_ref(value)
-                    .is_some_and(|marker| crate::stream_pipeline::is_stream_marker(marker))
-                {
-                    return self.unknown_host_call(r);
+                match Self::argument(r, args, 0)? {
+                    Value::Ref(None) => Ok(Value::Int(0)),
+                    _ => self.missing_launch_value(r),
                 }
-                self.mark_nondeterministic("java-identity-hash");
-                Ok(Value::Int(match value {
-                    Value::Ref(None) => 0,
-                    _ => stable_hash(&value_text(value)),
-                }))
             }
-            ("java/lang/System", "currentTimeMillis", "()J") => {
-                Ok(Value::Long(i64::from(self.current_time_millis)))
+            ("java/lang/System", "currentTimeMillis", "()J") => match self.current_time_millis {
+                Some(millis) => Ok(Value::Long(millis)),
+                None => self.missing_launch_value(r),
+            },
+            // Java permits any monotonic origin, but all mods in one VM
+            // must share it. In particular, creating a host cannot reset it.
+            ("java/lang/System", "nanoTime", "()J") => {
+                static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                Ok(Value::Long(
+                    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as i64,
+                ))
             }
-            // Unlike the host-seeded currentTimeMillis, nanoTime has Java’s arbitrary origin.
-            // It is intentionally a real monotonic clock and therefore is not replay-deterministic.
-            ("java/lang/System", "nanoTime", "()J") => Ok(Value::Long(
-                self.nano_time_origin.elapsed().as_nanos() as i64,
-            )),
             ("java/lang/System", "lineSeparator", "()Ljava/lang/String;") => {
                 Ok(Value::Ref(Some("\n".into())))
             }
             (
                 "java/lang/ClassLoader",
-                "getSystemResource",
-                "(Ljava/lang/String;)Ljava/net/URL;",
-            ) => {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(Value::Ref(self.resource(name).map(str::to_owned)))
-            }
-            (
-                "java/lang/ClassLoader",
-                "getSystemResourceAsStream",
-                "(Ljava/lang/String;)Ljava/io/InputStream;",
-            ) => {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(self.resource_stream(name))
-            }
-            (
-                "java/lang/ClassLoader",
-                "getResources" | "getSystemResources",
-                "(Ljava/lang/String;)Ljava/util/Enumeration;",
-            ) => {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(self.resource_enumeration(name))
-            }
+                "getSystemResource" | "getSystemResourceAsStream" | "getSystemResources",
+                _,
+            ) => match args.first().and_then(expect_ref) {
+                Some(name) => self.resource_query(r, name),
+                None => self.unknown_host_call(r),
+            },
             ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
                 Ok(host_jdk::main_thread())
             }
@@ -13550,11 +13598,14 @@ impl Host for StdHost {
                 }
                 // The current thread's; a constructed thread's are its own
                 // (`parked_threads.rs`), counted where not known.
+                // Startup and dedicated-server dispatch run on different
+                // non-daemon threads. Neither a name nor a VM id is seeded.
                 ("getName", "()Ljava/lang/String;") if marker == "main" => {
-                    Ok(Value::Ref(Some("main".into())))
+                    self.unknown_host_call(r)
                 }
                 ("isDaemon", "()Z") if marker == "main" => Ok(Value::Int(0)),
-                ("setDaemon", "(Z)V") if marker == "main" => Ok(Value::Void),
+                // setDaemon on the running thread throws.
+                ("setDaemon", "(Z)V") if marker == "main" => self.unknown_host_call(r),
                 // The bounded runtime has one thread and `<init>` keeps no
                 // `Runnable`, so a started thread's body never runs. That is
                 // not a success to report: the call is counted (and refused
@@ -13568,12 +13619,8 @@ impl Host for StdHost {
                     self.note_thread_parked(&marker);
                     self.unknown_host_call(r)
                 }
-                // Loader diagnostics and IDE detection scan the current
-                // thread's frames. The bounded runtime has no Java stack to
-                // hand out, so the truthful answer is an empty owned array.
-                ("getStackTrace", "()[Ljava/lang/StackTraceElement;") => {
-                    Ok(host_array::shared_empty("[Ljava/lang/StackTraceElement;"))
-                }
+                // The runtime supplies real jar frames. A bare host has none to report.
+                ("getStackTrace", "()[Ljava/lang/StackTraceElement;") => self.unknown_host_call(r),
                 ("getContextClassLoader", "()Ljava/lang/ClassLoader;") => {
                     Ok(Value::Ref(Some("classloader/bootstrap".into())))
                 }
@@ -13590,11 +13637,9 @@ impl Host for StdHost {
                 }
                 ("addShutdownHook", "(Ljava/lang/Thread;)V") => Ok(Value::Void),
                 ("removeShutdownHook", "(Ljava/lang/Thread;)Z") => Ok(Value::Int(1)),
-                // The host's own processor count, which is what the JVM reports
-                // (both honour the process's CPU affinity and cgroup quota).
-                ("availableProcessors", "()I") => Ok(Value::Int(
-                    std::thread::available_parallelism().map_or(1, |n| n.get() as i32),
-                )),
+                // The JVM's effective processor count can differ from Rust's
+                // parallelism estimate (VM flags and container CPU quotas).
+                ("availableProcessors", "()I") => self.missing_launch_value(r),
                 // There is no Java heap to measure: counted, not invented.
                 ("freeMemory" | "totalMemory" | "maxMemory", "()J") => self.unknown_host_call(r),
                 ("gc", "()V") | ("runFinalization", "()V") => Ok(Value::Void),
@@ -13605,14 +13650,8 @@ impl Host for StdHost {
             };
         }
         if r.owner == "java/lang/ClassLoader" {
-            if r.name == "getSystemClassLoader" && r.descriptor == "()Ljava/lang/ClassLoader;" {
-                return Ok(Value::Ref(Some("classloader/bootstrap".into())));
-            }
-            if r.name == "getSystemResourceAsStream"
-                && r.descriptor == "(Ljava/lang/String;)Ljava/io/InputStream;"
-            {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return Ok(self.resource_stream(name));
+            if r.name.starts_with("getSystem") {
+                return self.unknown_host_call(r);
             }
             let marker = expect_ref(receiver).ok_or_else(|| {
                 NativeError::Metadata("malformed java/lang/ClassLoader marker".into())
@@ -13629,37 +13668,23 @@ impl Host for StdHost {
                         | "(Ljava/lang/String;Z)Ljava/lang/Class;"
                 )
             {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return self
-                    .class_marker(name)
-                    .map(host_class::class_value)
-                    .ok_or_else(|| {
-                        NativeError::Metadata(format!(
-                            "java/lang/ClassLoader.loadClass {name} was not explicitly seeded; host classpath scanning is disabled"
-                        ))
-                    });
+                return match args
+                    .first()
+                    .and_then(expect_ref)
+                    .and_then(|name| self.class_marker(name))
+                {
+                    Some(class) => Ok(host_class::class_value(class)),
+                    None => self.unknown_host_call(r),
+                };
             }
-            if matches!(r.name.as_str(), "getResource" | "getResourceAsStream")
-                && r.descriptor == "(Ljava/lang/String;)Ljava/lang/Object;"
-            {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return Ok(Value::Ref(self.resource(name).map(str::to_owned)));
-            }
-            if r.name == "getResource" && r.descriptor == "(Ljava/lang/String;)Ljava/net/URL;" {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return Ok(Value::Ref(self.resource(name).map(str::to_owned)));
-            }
-            if r.name == "getResourceAsStream"
-                && r.descriptor == "(Ljava/lang/String;)Ljava/io/InputStream;"
-            {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return Ok(self.resource_stream(name));
-            }
-            if r.name == "getResources"
-                && r.descriptor == "(Ljava/lang/String;)Ljava/util/Enumeration;"
-            {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                return Ok(self.resource_enumeration(name));
+            if matches!(
+                r.name.as_str(),
+                "getResource" | "getResourceAsStream" | "getResources"
+            ) {
+                return match args.first().and_then(expect_ref) {
+                    Some(name) => self.resource_query(r, name),
+                    None => self.unknown_host_call(r),
+                };
             }
         }
         if (r.owner == "java/io/InputStream" || r.owner == "java/io/ByteArrayInputStream")
@@ -15208,9 +15233,17 @@ impl Host for StdHost {
                     _ => self.unknown_host_call(r),
                 }
             }
-            ("java/nio/file/Path", "toAbsolutePath", "()Ljava/nio/file/Path;") => Ok(path_value(
-                &host_path::sandbox_absolute(path_text(receiver)),
-            )),
+            ("java/nio/file/Path", "toAbsolutePath", "()Ljava/nio/file/Path;") => {
+                if path_text(receiver).starts_with('/') {
+                    Ok(receiver.clone())
+                } else if self.sandbox_paths {
+                    Ok(path_value(&host_path::sandbox_absolute(path_text(
+                        receiver,
+                    ))))
+                } else {
+                    self.unknown_host_call(r)
+                }
+            }
             ("java/nio/file/Path", "normalize", "()Ljava/nio/file/Path;") => {
                 let path = path_text(receiver);
                 let abs = path.starts_with('/');
@@ -15353,23 +15386,41 @@ impl Host for StdHost {
                         .to_owned(),
                 )))
             }
-            // The probe runs on one host class loader. Answering its marker is
-            // what lets a jar's own `Class.getResourceAsStream` reach the
-            // resources `seed_host` copied from the jar.
             ("java/lang/Class", "getClassLoader", "()Ljava/lang/ClassLoader;") => {
-                Ok(Value::Ref(Some("classloader/bootstrap".into())))
+                let Some(class) = host_class::class_name(receiver) else {
+                    return self.unknown_host_call(r);
+                };
+                let array = host_class::array_element(class);
+                let element = array.as_ref().map_or(class, |(_, name)| name.as_str());
+                if host_class::is_primitive(element) || element.starts_with("java/lang/") {
+                    Ok(Value::Ref(None))
+                } else if jdk_closure::in_jdk_package(element) {
+                    self.unknown_host_call(r)
+                } else {
+                    // Knot, shared with the dispatch thread's context loader.
+                    Ok(Value::Ref(Some("classloader/bootstrap".into())))
+                }
             }
-            ("java/lang/Class", "getResource", "(Ljava/lang/String;)Ljava/net/URL;") => {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(Value::Ref(self.resource(name).map(str::to_owned)))
-            }
-            (
-                "java/lang/Class",
-                "getResourceAsStream",
-                "(Ljava/lang/String;)Ljava/io/InputStream;",
-            ) => {
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(self.resource_stream(name))
+            ("java/lang/Class", "getResource" | "getResourceAsStream", _) => {
+                let Some(name) = args.first().and_then(expect_ref) else {
+                    return self.unknown_host_call(r);
+                };
+                let Some(class) = host_class::class_name(receiver) else {
+                    return self.unknown_host_call(r);
+                };
+                if class.starts_with('[')
+                    || jdk_closure::in_jdk_package(class)
+                    || host_class::is_primitive(class)
+                {
+                    return self.unknown_host_call(r);
+                }
+                if let Some(absolute) = name.strip_prefix('/') {
+                    self.resource_query(r, absolute)
+                } else if let Some((package, _)) = class.rsplit_once('/') {
+                    self.resource_query(r, &format!("{package}/{name}"))
+                } else {
+                    self.resource_query(r, name)
+                }
             }
             ("java/lang/Class", "isPrimitive", "()Z") => {
                 Ok(Value::Int(class_is_primitive(receiver) as i32))
@@ -17161,6 +17212,11 @@ impl Host for StdHost {
                 }
                 Ok(self.fresh_list(values))
             }
+            (
+                "net/fabricmc/loader/api/FabricLoader",
+                "getGameDir" | "getConfigDir" | "getModsDir",
+                "()Ljava/nio/file/Path;",
+            ) if !self.sandbox_paths => self.unknown_host_call(r),
             ("net/fabricmc/loader/api/FabricLoader", "getGameDir", "()Ljava/nio/file/Path;") => {
                 Ok(path_value("/horizon/game"))
             }
@@ -17267,7 +17323,14 @@ impl Host for StdHost {
                 // Fabric Loader's own origin for a jar container is a `PATH`
                 // origin over the container's root (`mod_origin.rs`).
                 let id = host_fabric_loader::container_id(receiver).unwrap_or_default();
-                Ok(self.fabric_origin(&id))
+                let origin = self.fabric_origin(&id);
+                if !self.sandbox_paths
+                    && host_fabric_loader::origin_parts(&origin)
+                        .is_some_and(|(kind, _)| kind == "path")
+                {
+                    return self.unknown_host_call(r);
+                }
+                Ok(origin)
             }
             (
                 "net/fabricmc/loader/api/ModContainer",
@@ -17275,6 +17338,9 @@ impl Host for StdHost {
                 // Fabric Loader declares `List<Path> getRootPaths()`.
                 "()Ljava/util/List;" | "()Ljava/util/Collection;",
             ) if host_fabric_loader::container_id(receiver).is_some() => {
+                if !self.sandbox_paths {
+                    return self.unknown_host_call(r);
+                }
                 // The container keeps its root paths: one list per container.
                 let id = host_fabric_loader::container_id(receiver).unwrap_or_default();
                 let roots = vec![path_value(&format!("/horizon/mods/{id}"))];
@@ -17288,11 +17354,9 @@ impl Host for StdHost {
             // The metadata of a mod with no `fabric.mod.json` and no built-in
             // model (`fabric_mods.rs` answers the rest): its id, and the
             // version the run's mod list has for it.
-            (
-                "net/fabricmc/loader/api/metadata/ModMetadata",
-                "getId" | "getName",
-                "()Ljava/lang/String;",
-            ) if host_fabric_loader::metadata_id(receiver).is_some() => {
+            ("net/fabricmc/loader/api/metadata/ModMetadata", "getId", "()Ljava/lang/String;")
+                if host_fabric_loader::metadata_id(receiver).is_some() =>
+            {
                 Ok(Value::Ref(host_fabric_loader::metadata_id(receiver)))
             }
             (
@@ -17313,14 +17377,11 @@ impl Host for StdHost {
                     None => self.unknown_host_call(r),
                 }
             }
-            ("net/fabricmc/loader/api/metadata/ModMetadata", "getType", "()Ljava/lang/String;") => {
-                Ok(Value::Ref(Some("release".into())))
-            }
             (
                 "net/fabricmc/loader/api/metadata/ModMetadata",
-                "getDescription",
+                "getName" | "getType" | "getDescription",
                 "()Ljava/lang/String;",
-            ) => Ok(Value::Ref(Some(String::new()))),
+            ) => self.unknown_host_call(r),
             // Metadata handles without a recorded V1 document are the
             // bounded opaque-loader fallback. Keep the old per-receiver
             // collection identity for this unknown path; V0 and builtin
@@ -17334,7 +17395,7 @@ impl Host for StdHost {
                 "net/fabricmc/loader/api/metadata/ModMetadata",
                 "getIconPath",
                 "(I)Ljava/util/Optional;",
-            ) => Ok(empty_optional()),
+            ) => self.unknown_host_call(r),
             (
                 "net/fabricmc/loader/api/metadata/ModMetadata",
                 "getDependencies",
@@ -18374,39 +18435,6 @@ fn long_or_overflow(value: i128) -> Result<Value, NativeError> {
 
 fn saturating_long(value: i128) -> Value {
     Value::Long(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
-}
-
-/// A version-4 UUID's text, from 122 random bits.
-///
-/// The bits come from `std`'s `RandomState`, whose keys are seeded from the
-/// operating system's RNG, hashed with the time and a process-wide counter,
-/// so every call answers a distinct UUID, as `UUID.randomUUID` does.
-fn random_uuid() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_nanos());
-    let half = |salt: u64| {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(salt);
-        hasher.write_u64(count);
-        hasher.write_u128(now);
-        hasher.finish()
-    };
-    let bits = (u128::from(half(1)) << 64) | u128::from(half(2));
-    // Version 4 in bits 76..80, the IETF variant (`10`) in bits 62..64.
-    let bits = (bits & !(0xF << 76) & !(0b11 << 62)) | (0x4 << 76) | (0b10 << 62);
-    let hex = format!("{bits:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
 }
 
 fn uuid_value(text: &str) -> Result<Value, NativeError> {
@@ -31901,6 +31929,17 @@ impl<H: Host> Runtime<'_, H> {
         }
         if opaque_argument {
             self.host.note_unknown_values();
+            // An opaque primitive cannot be converted, boxed or consumed by
+            // a host call, even one returning a reference (String.valueOf).
+            // Jar bodies above may still forward or discard it untouched.
+            for arg in args {
+                if is_unknown_value(arg)
+                    && let Some(call) = unknown_value_call(arg)
+                    && !result_descriptor(&call.descriptor).starts_with(['L', '['])
+                {
+                    return Err(NativeError::UnknownValueUsed { call });
+                }
+            }
         }
         unknown_observation::check(&mut *self.host, r, receiver, args)?;
         self.check_unknown_array_observation(r, receiver, args)?;
@@ -35419,6 +35458,11 @@ impl<H: Host> Runtime<'_, H> {
                     },
                     ("getPath" | "toString", "()Ljava/lang/String;") => {
                         Value::Ref(Some(display_path))
+                    }
+                    ("getAbsolutePath" | "getCanonicalPath", "()Ljava/lang/String;")
+                        if !display_path.starts_with('/') && !self.host.sandbox_paths() =>
+                    {
+                        return self.host.unknown_operand_call(r).map(Some);
                     }
                     ("getAbsolutePath", "()Ljava/lang/String;") => {
                         Value::Ref(Some(host_path::sandbox_absolute(&display_path)))
@@ -43838,8 +43882,12 @@ fn pop_int(
     method: &str,
     pc: usize,
 ) -> Result<i32, NativeError> {
-    match pop(stack, class, method, pc)? {
+    let value = pop(stack, class, method, pc)?;
+    match value {
         Value::Int(value) => Ok(value),
+        Value::Host(handle) if handle.kind() == HostKind::UnknownValue => {
+            Err(unknown_handle_error(&handle))
+        }
         _ => Err(NativeError::TypeMismatch {
             class: class.to_owned(),
             method: method.to_owned(),
@@ -43857,6 +43905,9 @@ fn pop_long(
     pc: usize,
 ) -> Result<i64, NativeError> {
     let value = pop(stack, class, method, pc)?;
+    if matches!(&value, Value::Host(handle) if handle.kind() == HostKind::UnknownValue) {
+        refuse_unknown_value(&value)?;
+    }
     boxed_long(&value).ok_or_else(|| NativeError::TypeMismatch {
         class: class.to_owned(),
         method: method.to_owned(),
@@ -43952,6 +44003,9 @@ fn pop_float(
 /// something javac emits.
 fn is_category_2(value: &Value) -> bool {
     matches!(value, Value::Long(_) | Value::Float(_))
+        || (matches!(value, Value::Host(handle) if handle.kind() == HostKind::UnknownValue)
+            && unknown_value_call(value)
+                .is_some_and(|call| result_descriptor(&call.descriptor) == "J"))
 }
 
 /// Collapse a floating-point comparison to the JVM's `-1`/`0`/`1`, where a
@@ -49524,12 +49578,13 @@ modId="minecraft"
         );
         let stream = MethodRef {
             owner: "java/lang/ClassLoader".into(),
-            name: "getSystemResourceAsStream".into(),
+            name: "getResourceAsStream".into(),
             descriptor: "(Ljava/lang/String;)Ljava/io/InputStream;".into(),
         };
         let stream_value = host
-            .invoke(
+            .invoke_instance(
                 &stream,
+                &Value::Ref(Some("classloader/bootstrap".into())),
                 &[Value::Ref(Some(
                     "assets/resource-fixture/lang/en_us.json".into(),
                 ))],
@@ -50893,13 +50948,10 @@ mandatory = true
             };
             // A JDK service could have providers on a real class path the
             // native runtime never sees, so it stays refused.
-            let error = host.invoke(&method, &[host_class::class_value("java/sql/Driver")]);
-            assert!(matches!(
-                error,
-                Err(NativeError::Metadata(message))
-                    if message.contains("ServiceLoader")
-                        && message.contains("host classpath scanning is disabled")
-            ));
+            let before = host.unknown_host_call_count();
+            host.invoke(&method, &[host_class::class_value("java/sql/Driver")])
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before + 1);
         }
     }
 
@@ -50914,7 +50966,7 @@ mandatory = true
             descriptor: "(Ljava/lang/Class;)Ljava/util/ServiceLoader;".into(),
         };
         let loader = host
-            .invoke(&load, &[Value::Ref(Some("demo/api/Integration".into()))])
+            .invoke(&load, &[host_class::class_value("demo/api/Integration")])
             .unwrap();
         let iterator = host
             .invoke_instance(
@@ -51005,7 +51057,9 @@ mandatory = true
 
     #[test]
     fn standard_host_maps_common_queries_and_records_calls() {
-        let mut host = StdHost::new().with_property("demo.mode", "native");
+        let mut host = StdHost::new()
+            .with_system_properties(BTreeMap::new())
+            .with_property("demo.mode", "native");
         let property = MethodRef {
             owner: "java/lang/System".into(),
             name: "getProperty".into(),
@@ -51141,7 +51195,9 @@ mandatory = true
 
     #[test]
     fn standard_host_classloader_resources_are_explicit_and_host_local() {
-        let mut host = StdHost::new().with_resource("assets/demo.txt", "resource/demo");
+        let mut host = StdHost::new()
+            .with_complete_resources()
+            .with_resource("assets/demo.txt", "resource/demo");
         assert_eq!(host.resource("assets/demo.txt"), Some("resource/demo"));
         assert_eq!(host.resource("/assets/demo.txt"), Some("resource/demo"));
         assert_eq!(host.resource("missing.txt"), None);
@@ -51235,7 +51291,7 @@ mandatory = true
             .invoke_instance(
                 &stream,
                 &loader,
-                &[Value::Ref(Some("/assets/bytes.bin".into()))],
+                &[Value::Ref(Some("assets/bytes.bin".into()))],
             )
             .unwrap();
         host.invoke_instance(&mark, &marked_stream, &[Value::Int(0)])
@@ -51325,15 +51381,13 @@ mandatory = true
                 .unwrap(),
             host_class::class_value("demo/Provider")
         );
-        let missing = host
-            .invoke_instance(
-                &load,
-                &loader,
-                &[Value::Ref(Some("missing.Provider".into()))],
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(missing.contains("not explicitly seeded"), "{missing}");
+        host.invoke_instance(
+            &load,
+            &loader,
+            &[Value::Ref(Some("missing.Provider".into()))],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     #[test]
@@ -52400,46 +52454,17 @@ mandatory = true
             .unwrap(),
             Value::Int(0)
         );
-        let random = host
-            .invoke(
-                &MethodRef {
-                    owner: "java/util/UUID".into(),
-                    name: "randomUUID".into(),
-                    descriptor: "()Ljava/util/UUID;".into(),
-                },
-                &[],
-            )
-            .unwrap();
-        assert_eq!(
-            host.invoke_instance(
-                &MethodRef {
-                    owner: "java/util/UUID".into(),
-                    name: "toString".into(),
-                    descriptor: "()Ljava/lang/String;".into(),
-                },
-                &random,
-                &[],
-            )
-            .unwrap(),
-            {
-                // A distinct version-4 UUID per call, as `UUID.randomUUID`.
-                let text = host_jdk_value::uuid_text(&random).unwrap().to_owned();
-                assert_eq!((text.len(), &text[14..15]), (36, "4"));
-                assert!("89ab".contains(&text[19..20]));
-                Value::Ref(Some(text))
-            }
-        );
-        let again = host
-            .invoke(
-                &MethodRef {
-                    owner: "java/util/UUID".into(),
-                    name: "randomUUID".into(),
-                    descriptor: "()Ljava/util/UUID;".into(),
-                },
-                &[],
-            )
-            .unwrap();
-        assert_ne!(random, again);
+        let before = host.unknown_host_call_count();
+        host.invoke(
+            &MethodRef {
+                owner: "java/util/UUID".into(),
+                name: "randomUUID".into(),
+                descriptor: "()Ljava/util/UUID;".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
         assert!(
             host.invoke(&from_string, &[Value::Ref(Some("not-a-uuid".into()))],)
                 .is_err()
@@ -54374,7 +54399,9 @@ mandatory = true
 
     #[test]
     fn standard_host_exposes_system_properties_as_a_map() {
-        let mut host = StdHost::new().with_property("demo.mode", "native");
+        let mut host = StdHost::new()
+            .with_system_properties(BTreeMap::new())
+            .with_property("demo.mode", "native");
         let get_properties = MethodRef {
             owner: "java/lang/System".into(),
             name: "getProperties".into(),
@@ -54396,8 +54423,8 @@ mandatory = true
             name: "size".into(),
             descriptor: "()I".into(),
         };
-        // The seeded property adds one entry to the JVM-like defaults.
-        let mut defaults = StdHost::new();
+        // The complete test snapshot was initially empty.
+        let mut defaults = StdHost::new().with_system_properties(BTreeMap::new());
         let default_properties = defaults.invoke(&get_properties, &[]).unwrap();
         let Value::Int(default_size) = defaults
             .invoke_instance(&size, &default_properties, &[])
@@ -54416,7 +54443,7 @@ mandatory = true
         // A jar that saves its config with `props.store(out, ..)` and reads it
         // back must see the call counted, not a silent `void` (#4 of the
         // 2026-11-13 census: the four writers were no-ops).
-        let mut host = StdHost::new();
+        let mut host = StdHost::new().with_system_properties(BTreeMap::new());
         let properties = host
             .invoke(
                 &MethodRef {
@@ -54495,9 +54522,19 @@ mandatory = true
 
     #[test]
     fn properties_load_from_a_resource_stream_still_answers() {
-        let mut host =
-            StdHost::new().with_resource_bytes("mod.properties", b"mod.version=1.2.0\n".to_vec());
-        let stream = host.resource_stream("mod.properties");
+        let mut host = StdHost::new()
+            .with_system_properties(BTreeMap::new())
+            .with_resource_bytes("mod.properties", b"mod.version=1.2.0\n".to_vec());
+        let stream = host
+            .resource_query(
+                &MethodRef {
+                    owner: "java/lang/ClassLoader".into(),
+                    name: "getResourceAsStream".into(),
+                    descriptor: "(Ljava/lang/String;)Ljava/io/InputStream;".into(),
+                },
+                "mod.properties",
+            )
+            .unwrap();
         let properties = host
             .invoke(
                 &MethodRef {
@@ -54529,7 +54566,7 @@ mandatory = true
 
     #[test]
     fn standard_host_uses_seeded_current_time_millis() {
-        let mut host = StdHost::new().with_current_time_millis(1_700_000_000);
+        let mut host = StdHost::new().with_current_time_millis(1_700_000_000_123_i64);
         let current_time_millis = MethodRef {
             owner: "java/lang/System".into(),
             name: "currentTimeMillis".into(),
@@ -54537,15 +54574,26 @@ mandatory = true
         };
         assert_eq!(
             host.invoke(&current_time_millis, &[]).unwrap(),
-            Value::Long(1_700_000_000)
+            Value::Long(1_700_000_000_123)
         );
 
-        // The default is deterministic too; no host clock is consulted.
+        assert_eq!(host.unknown_host_call_count(), 0);
         let mut default_host = StdHost::new();
+        let missing = default_host.invoke(&current_time_millis, &[]).unwrap();
         assert_eq!(
-            default_host.invoke(&current_time_millis, &[]).unwrap(),
+            unknown_value_call(&missing),
+            Some(current_time_millis.clone())
+        );
+        assert_eq!(
+            default_host.unknown_host_calls(),
+            vec![("java/lang/System#currentTimeMillis()J".into(), 1)]
+        );
+        let mut epoch = StdHost::new().with_current_time_millis(0);
+        assert_eq!(
+            epoch.invoke(&current_time_millis, &[]).unwrap(),
             Value::Long(0)
         );
+        assert_eq!(epoch.unknown_host_call_count(), 0);
         let identity_hash = MethodRef {
             owner: "java/lang/System".into(),
             name: "identityHashCode".into(),
@@ -54555,11 +54603,10 @@ mandatory = true
             host.invoke(&identity_hash, &[Value::Ref(None)]).unwrap(),
             Value::Int(0)
         );
-        assert_eq!(
-            host.invoke(&identity_hash, &[Value::Ref(Some("demo".into()))])
-                .unwrap(),
-            Value::Int(stable_hash("demo"))
-        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.invoke(&identity_hash, &[Value::Ref(Some("demo".into()))])
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
     }
 
     #[test]
@@ -54574,11 +54621,6 @@ mandatory = true
         assert_eq!(thread, host_jdk::main_thread());
 
         for (name, descriptor, expected) in [
-            (
-                "getName",
-                "()Ljava/lang/String;",
-                Value::Ref(Some("main".into())),
-            ),
             ("isDaemon", "()Z", Value::Int(0)),
             (
                 "getContextClassLoader",
@@ -54615,13 +54657,18 @@ mandatory = true
                 .unwrap(),
             Value::Ref(Some("native".into()))
         );
-        // Arbitrary process variables are deliberately invisible to StdHost.
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.invoke(&getenv, &[Value::Ref(Some("PATH".into()))])
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
+        let mut host = StdHost::new()
+            .with_environment(BTreeMap::from([("DEMO_MODE".into(), "native".into())]));
         assert_eq!(
             host.invoke(&getenv, &[Value::Ref(Some("PATH".into()))])
                 .unwrap(),
             Value::Ref(None)
         );
-
+        assert_eq!(host.unknown_host_call_count(), 0);
         let getenv_all = MethodRef {
             owner: "java/lang/System".into(),
             name: "getenv".into(),
@@ -54752,7 +54799,9 @@ mandatory = true
 
     #[test]
     fn standard_host_maps_fabric_loader_metadata_and_paths() {
-        let mut host = StdHost::new().with_mod("demo", "1.2.3");
+        let mut host = StdHost::new()
+            .with_sandbox_paths()
+            .with_mod("demo", "1.2.3");
         let loader = host_fabric_runtime::loader();
         let environment = MethodRef {
             owner: "net/fabricmc/loader/api/FabricLoader".into(),
@@ -54878,7 +54927,7 @@ mandatory = true
             .unwrap();
         assert_eq!(
             first,
-            host_fabric_loader::container("fabric-api", Some("0.165.0+26.3"))
+            host_fabric_loader::container("fabric-api", Some("0.168.0+26.3"))
         );
         let present = MethodRef {
             owner: "java/util/Optional".into(),
@@ -54950,26 +54999,20 @@ mandatory = true
             .unwrap(),
             Value::Int(1)
         );
-        let name = MethodRef {
-            owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
-            name: "getName".into(),
-            descriptor: "()Ljava/lang/String;".into(),
-        };
-        assert_eq!(
-            host.invoke_instance(&name, &host_fabric_loader::metadata("demo"), &[])
-                .unwrap(),
-            Value::Ref(Some("demo".into()))
-        );
-        let metadata_type = MethodRef {
-            owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
-            name: "getType".into(),
-            descriptor: "()Ljava/lang/String;".into(),
-        };
-        assert_eq!(
-            host.invoke_instance(&metadata_type, &host_fabric_loader::metadata("demo"), &[],)
-                .unwrap(),
-            Value::Ref(Some("release".into()))
-        );
+        for name in ["getName", "getDescription", "getType"] {
+            let before = host.unknown_host_call_count();
+            host.invoke_instance(
+                &MethodRef {
+                    owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
+                    name: name.into(),
+                    descriptor: "()Ljava/lang/String;".into(),
+                },
+                &host_fabric_loader::metadata("demo"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(host.unknown_host_call_count(), before + 1, "{name}");
+        }
         let provides = MethodRef {
             owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
             name: "getProvides".into(),
@@ -55018,18 +55061,18 @@ mandatory = true
                 "{method_name} should be a bounded empty collection"
             );
         }
-        let icon = host
-            .invoke_instance(
-                &MethodRef {
-                    owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
-                    name: "getIconPath".into(),
-                    descriptor: "(I)Ljava/util/Optional;".into(),
-                },
-                &host_fabric_loader::metadata("demo"),
-                &[Value::Int(64)],
-            )
-            .unwrap();
-        assert_eq!(icon, empty_optional());
+        let before = host.unknown_host_call_count();
+        host.invoke_instance(
+            &MethodRef {
+                owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
+                name: "getIconPath".into(),
+                descriptor: "(I)Ljava/util/Optional;".into(),
+            },
+            &host_fabric_loader::metadata("demo"),
+            &[Value::Int(64)],
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
         let dependencies = MethodRef {
             owner: "net/fabricmc/loader/api/metadata/ModMetadata".into(),
             name: "getDependencies".into(),

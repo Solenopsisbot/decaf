@@ -1,5 +1,5 @@
 //! `FabricLoader.getAllMods` and each container's own `ModMetadata`, as Fabric
-//! Loader 0.19.5 reports them.
+//! Loader 0.20.1 reports them.
 //!
 //! **The list.** `FabricLoaderImpl.getAllMods` is
 //! `Collections.unmodifiableList(mods)`, and `setup` adds a container for each
@@ -26,20 +26,15 @@
 //! string or a list; `custom` values keep their JSON types.
 //!
 //! **`fabricloader` and `mixinextras`** are the containers Fabric Loader
-//! 0.19.5 builds for itself and for the MixinExtras 0.5.5 jar it bundles: V1
+//! 0.20.1 builds for itself and for the MixinExtras 0.5.5 jar it bundles: V1
 //! metadata from those jars' own `fabric.mod.json` ([`LOADER_METADATA`],
-//! [`MIXINEXTRAS_METADATA`]). Named departure: Horizon has no real Fabric
-//! Loader; it reports the version whose behaviour the runtime reproduces
-//! (0.19.5, the loader this runtime is ported from and checked against). A jar
-//! in the run that ships its own MixinExtras keeps its own metadata, where
+//! [`MIXINEXTRAS_METADATA`]). A jar in the run that ships its own MixinExtras keeps its own metadata, where
 //! Fabric would pick the newest version.
 //!
 //! **The Fabric API modules the host provides** (`fabric-api`,
 //! `fabric-api-base`, `fabric-command-api-v2`, `fabric-lifecycle-events-v1`,
 //! `fabric-resource-loader-v1`, `fabric-resource-loader-v0`) answer the metadata those modules carry in
-//! `fabric-api-0.165.0+26.3`, the release the host's Fabric API model
-//! reproduces (`events.rs`): the same named departure, Horizon reports the
-//! release whose behaviour it reproduces. A jar in the run that ships its own
+//! `fabric-api-0.168.0+26.3`. A jar in the run that ships its own
 //! copy of one of these keeps its own metadata.
 //!
 //! **`java` and `minecraft`** are the loader's `BuiltinModMetadata` (see
@@ -76,29 +71,28 @@ const CV_TYPES: &[&str] = &["OBJECT", "ARRAY", "STRING", "NUMBER", "BOOLEAN", "N
 /// Fabric Loader's built-in mods beside the host-provided ids.
 const BUILTIN_MODS: &[&str] = &["java", "minecraft", "fabricloader", "mixinextras"];
 
-/// Fabric Loader 0.19.5's own `fabric.mod.json` (Apache-2.0), less its
+/// Fabric Loader 0.20.1's own `fabric.mod.json` (Apache-2.0), less its
 /// `jars` list: the metadata its `fabricloader` container reports.
-const LOADER_METADATA: &str = r#"{"schemaVersion":1,"id":"fabricloader","name":"Fabric Loader","version":"0.19.5","environment":"*","description":"The base mod loader.","contact":{"homepage":"https://fabricmc.net","irc":"ircs://irc.esper.net:6697/fabric","issues":"https://github.com/FabricMC/fabric-loader/issues","sources":"https://github.com/FabricMC/fabric-loader"},"license":"Apache-2.0","icon":"assets/fabricloader/icon.png","authors":["FabricMC"]}"#;
+const LOADER_METADATA: &str = r#"{"schemaVersion":1,"id":"fabricloader","name":"Fabric Loader","version":"0.20.1","environment":"*","description":"The base mod loader.","contact":{"homepage":"https://fabricmc.net","irc":"ircs://irc.esper.net:6697/fabric","issues":"https://github.com/FabricMC/fabric-loader/issues","sources":"https://github.com/FabricMC/fabric-loader"},"license":"Apache-2.0","icon":"assets/fabricloader/icon.png","authors":["FabricMC"]}"#;
 
-/// MixinExtras 0.5.5's `fabric.mod.json` (MIT), the jar Fabric Loader 0.19.5
+/// MixinExtras 0.5.5's `fabric.mod.json` (MIT), the jar Fabric Loader 0.20.1
 /// bundles, less its `mixins` list.
 const MIXINEXTRAS_METADATA: &str = r#"{"schemaVersion":1,"id":"mixinextras","provides":["com_github_llamalad7_mixinextras"],"version":"0.5.5","name":"MixinExtras","description":"Companion library to Mixin with lots of features to improve the compatibility and concision of your mixins!","authors":["LlamaLad7"],"contact":{"homepage":"https://github.com/LlamaLad7/MixinExtras","sources":"https://github.com/LlamaLad7/MixinExtras"},"license":"MIT","environment":"*","depends":{"fabricloader":">=0.14.25"},"custom":{"modmenu":{"badges":["library"]}}}"#;
 
-/// The Fabric API modules the host provides, as `fabric-api-0.165.0+26.3`
+/// The Fabric API modules the host provides, as `fabric-api-0.168.0+26.3`
 /// (Apache-2.0) ships them: the umbrella jar's and its nested module jars'
 /// own `fabric.mod.json`, less their `depends`, `entrypoints`, `mixins`,
-/// `accessWidener` and `jars`. That is the release the host's Fabric API
-/// event model reproduces (`events.rs`).
-const FABRIC_API_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-api","name":"Fabric API","version":"0.165.0+26.3","environment":"*","description":"Core API module providing key hooks and intercompatibility features.","license":"Apache-2.0","icon":"assets/fabric/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"]}"#;
-const FABRIC_API_BASE_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-api-base","name":"Fabric API Base","version":"2.0.6+fcdff87f5d","environment":"*","description":"Contains the essentials for Fabric API modules.","license":"Apache-2.0","icon":"assets/fabric-api-base/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
-const FABRIC_COMMAND_API_V2_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-command-api-v2","name":"Fabric Command API (v2)","version":"3.1.2+fcdff87f5d","environment":"*","description":"Adds command-related hooks.","license":"Apache-2.0","icon":"assets/fabric-command-api-v2/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
-const FABRIC_LIFECYCLE_EVENTS_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-lifecycle-events-v1","name":"Fabric Lifecycle Events (v1)","version":"4.1.9+ffef5f675d","environment":"*","description":"Events for the game's lifecycle.","license":"Apache-2.0","icon":"assets/fabric-lifecycle-events-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
-const FABRIC_RESOURCE_LOADER_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v1","name":"Fabric Resource Loader (v1)","version":"3.1.0+5af7744b5d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
-/// `fabric-resource-loader-v0` is the deprecated module `fabric-api-0.165.0+26.3` still
+/// `accessWidener` and `jars`.
+const FABRIC_API_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-api","name":"Fabric API","version":"0.168.0+26.3","environment":"*","description":"Core API module providing key hooks and intercompatibility features.","license":"Apache-2.0","icon":"assets/fabric/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"]}"#;
+const FABRIC_API_BASE_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-api-base","name":"Fabric API Base","version":"2.1.0+83db0abb5d","environment":"*","description":"Contains the essentials for Fabric API modules.","license":"Apache-2.0","icon":"assets/fabric-api-base/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
+const FABRIC_COMMAND_API_V2_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-command-api-v2","name":"Fabric Command API (v2)","version":"3.1.4+fcdff87f5d","environment":"*","description":"Adds command-related hooks.","license":"Apache-2.0","icon":"assets/fabric-command-api-v2/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
+const FABRIC_LIFECYCLE_EVENTS_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-lifecycle-events-v1","name":"Fabric Lifecycle Events (v1)","version":"4.1.11+ffef5f675d","environment":"*","description":"Events for the game's lifecycle.","license":"Apache-2.0","icon":"assets/fabric-lifecycle-events-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
+const FABRIC_RESOURCE_LOADER_V1_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v1","name":"Fabric Resource Loader (v1)","version":"3.1.2+5d24f3835d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v1/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"stable"}}"#;
+/// `fabric-resource-loader-v0` is the deprecated module `fabric-api-0.168.0+26.3` still
 /// bundles (`custom` carries `fabric-api:module-lifecycle: deprecated`). It is kept the same
 /// way as the others; it differs only in version, lifecycle and its `depends` on
 /// `fabric-resource-loader-v1` (dropped here, like every module's).
-const FABRIC_RESOURCE_LOADER_V0_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v0","name":"Fabric Resource Loader (v0)","version":"3.3.27+4fc5413f5d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v0/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"deprecated"}}"#;
+const FABRIC_RESOURCE_LOADER_V0_METADATA: &str = r#"{"schemaVersion":1,"id":"fabric-resource-loader-v0","name":"Fabric Resource Loader (v0)","version":"3.3.29+4fc5413f5d","environment":"*","description":"Asset and data resource loading.","license":"Apache-2.0","icon":"assets/fabric-resource-loader-v0/icon.png","contact":{"homepage":"https://fabricmc.net","irc":"irc://irc.esper.net:6667/fabric","issues":"https://github.com/FabricMC/fabric/issues","sources":"https://github.com/FabricMC/fabric"},"authors":["FabricMC"],"custom":{"fabric-api:module-lifecycle":"deprecated"}}"#;
 
 /// `java.specification.version` on the Java 25 that Minecraft 26.3 requires
 /// (`ModDiscoverer.createJavaMod` strips a leading `1.`; there is none).

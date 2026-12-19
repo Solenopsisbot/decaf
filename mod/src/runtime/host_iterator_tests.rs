@@ -137,7 +137,7 @@ fn iterators_answer_as_java_25_or_count() {
     ];
     let mut failures = Vec::new();
     for (method, outcome) in &cases {
-        let mut host = StdHost::new();
+        let mut host = StdHost::new().with_complete_resources();
         let answer = jar()
             .invoke_method_with_args(
                 "demo/HostIterators",

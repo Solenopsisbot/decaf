@@ -2465,23 +2465,9 @@ impl<H: Host> Runtime<'_, H> {
     }
 }
 
-/// The text of the jar resource the host's virtual filesystem answers for
-/// `path` (`Files.exists` checks the same table), opened the way
-/// `ClassLoader.getResourceAsStream` opens it; `None` when there is none.
+/// The virtual filesystem probes the sandbox, not the Java classpath.
 pub(super) fn resource_text<H: Host + ?Sized>(host: &mut H, path: &str) -> Option<String> {
-    let name = path.trim_start_matches('/');
-    let stream = host
-        .invoke_instance(
-            &MethodRef {
-                owner: "java/lang/ClassLoader".into(),
-                name: "getResourceAsStream".into(),
-                descriptor: "(Ljava/lang/String;)Ljava/io/InputStream;".into(),
-            },
-            &Value::Ref(Some("classloader/bootstrap".into())),
-            &[Value::Ref(Some(name.to_owned()))],
-        )
-        .ok()?;
-    host.resource_stream_text(expect_ref(&stream)?)
+    host.virtual_resource_text(path.trim_start_matches('/'))
 }
 
 /// Whether `Class.forName` finds `internal` in the JDK the game runs on.

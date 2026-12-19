@@ -4,11 +4,7 @@
 //! JVM (JDK 27, `--release 21`): language, country, `toString`, language tag
 //! and `hashCode` for a constructed locale and the three constants.
 //!
-//! `threadIds` is this runtime's contract, not a JVM value: `Thread.getId` is
-//! opaque and implementation-defined (JDK 27's main thread is 3, older
-//! HotSpot's was 1). This runtime runs one thread, so its main thread is 1;
-//! a `Thread` object a jar constructs never runs and gets its own stable id,
-//! because two distinct objects must not compare equal.
+//! The JVM allocates thread ids. A jar allocation index cannot supply them.
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -182,7 +178,20 @@ fn a_constructed_locale_answers_the_jdks_fields_and_hash() {
 }
 
 #[test]
-fn the_runtimes_one_thread_has_a_stable_distinct_id() {
+fn vm_assigned_thread_ids_are_counted() {
     let fixture = Fixture::build("threads");
-    assert_eq!(fixture.text("threadIds"), "1:true:true");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "threadIds",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call == "java/lang/Thread#getId()J")
+    );
 }

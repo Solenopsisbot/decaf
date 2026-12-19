@@ -3407,7 +3407,10 @@ mod tests {
             "game_block_classes",
             "service_providers",
             "current_time_millis",
-            "nano_time_origin",
+            "properties_complete",
+            "environment_complete",
+            "resources_complete",
+            "sandbox_paths",
             "mods",
             "neoforge_mod_files",
             "run_loader",
@@ -3454,8 +3457,6 @@ mod tests {
             // Registry ids the jar built (`registry_contents.rs`): names, no objects.
             "jar_registries",
             "registry_lifecycles",
-            "random_seed_uniquifier",
-            "random_time_origin",
             "fired_creative_tab_registrations",
             "peak_identity_tokens",
             // Whether the bootstrap Mixin callbacks ran (`bootstrap_mixins.rs`): a flag.

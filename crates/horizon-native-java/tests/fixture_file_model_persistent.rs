@@ -115,7 +115,7 @@ public final class Probe {
 #[test]
 fn virtual_files_persist_between_callbacks_but_not_fresh_hosts() {
     let fixture = Fixture::build("file-model-persistent", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "write"),
         "/horizon/game/audit.txt|2"
@@ -126,7 +126,7 @@ fn virtual_files_persist_between_callbacks_but_not_fresh_hosts() {
     );
 
     assert_eq!(host.unknown_host_call_count(), 0);
-    let mut fresh = fixture.jar.seed_host(StdHost::new());
+    let mut fresh = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(fixture.text_on(&mut fresh, "missing"), "missing");
 }
 
@@ -136,7 +136,7 @@ fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
         "file-model-persistent-canonical",
         &[("demo/Probe.java", PROBE)],
     );
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "canonical"),
         "/horizon/game/a/../b|/horizon/game/b|/horizon/game/a/../b|/horizon/game/b|/horizon/game/b|x"

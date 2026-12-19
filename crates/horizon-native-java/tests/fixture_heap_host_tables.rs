@@ -99,6 +99,8 @@ fn what_a_jar_keeps_in_cached_collections_survives_collections() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(
         StdHost::new()
+            .with_sandbox_paths()
+            .with_system_properties(Default::default())
             .with_environment_type("SERVER")
             .with_mod("moda", "1.0"),
     );

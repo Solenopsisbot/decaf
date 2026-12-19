@@ -137,11 +137,8 @@ const CASES: &[(&str, Outcome)] = &[
     ("stackTwo", Counted),
     // Java 25: `true5RUNNABLEfalsefalse`; unmodelled Thread members are counted, not a MissingMethod stop.
     ("threadMembers", Counted),
-    // One thread: canonical, so an IdentityHashMap holds it once.
-    (
-        "threadReal",
-        Exact(r#"main|truetruefalse|truetruefalsejava.lang.Thread|1"#),
-    ),
+    // The caller's name depends on the dispatch phase.
+    ("threadReal", Counted),
     // A String spelled like the old markers stays a String (equals, concat, toString, HashMap key); getClass/instanceof of `word/` text wait for #156 P17 (`wordedClasses`).
     (
         "threadSpelled",

@@ -279,11 +279,9 @@ JDK classpath discovery is reported with the same bounded rule. References to `S
 to `ServiceLoader.load`/`loadInstalled` or `ClassLoader.getResource*`/`loadClass` mark a jar as dynamic,
 with the exact owner and method in its diagnostic list. The census does not emulate providers or resource
 lookup; jar reports now expose stable unique `native_declaration_kinds` from explicit metadata without
-validating the declarations at census time. Native execution accepts `ServiceLoader.load` and `loadInstalled` only for providers explicitly
-seeded through the host contract, and `ClassLoader.loadClass` only for explicitly seeded class markers, and `Class.forName` only for classes
-already loaded from the current jar. These surfaces report an unsupported or empty result for unseeded
-names and never scan the host class path; the embedded JVM remains responsible for arbitrary provider and
-class discovery.
+validating the declarations at census time. Native execution uses jar and adapter data for classes, providers and
+resources. It counts lookups that require an unseen class path. The interpreter never scans the
+process class path.
 
 ## Phase 1, first slice (measured 1 November 2026)
 
@@ -1071,12 +1069,12 @@ matching overload already loaded from the jar. Bounded `Method.getName`, `getPar
 metadata accessors expose that marker without loading classes. The bounded runtime also
 handles `java.lang.reflect.Array` `newInstance`, `getLength`, `get`, and `set` against arrays it owns during the
 current invocation. The crate
-also exposes a deterministic `StdHost` adapter for a small set of side-effect-free
-queries (`System.getProperty` including its explicit default overload, deterministic `System.currentTimeMillis`/`identityHashCode`, primitive parsing, line separators, string receivers, and math helpers); every
-external call is recorded with its receiver and arguments for later dispatch. The standalone CLI seeds a
-`StdHost` from the jar's declared identity and required mod ids, while callers that need a neutral probe
-can use `NullHost`; a game-facing host can opt into Horizon-owned mappings without coupling the
-interpreter crate to `horizon-client`. Unknown calls keep the neutral return contract.
+also exposes a `StdHost` adapter for primitive parsing, line separators, string receivers, math
+helpers and launch queries. It records external calls with their receiver and arguments. The CLI
+seeds the jar identity and dependencies. An unmodelled call is counted, so its run cannot be clean.
+Strict hosts refuse the call immediately. During interpretation an unknown reference or a missing
+launch reading carries the producing call and refuses observation, even when the reading is a
+primitive used in arithmetic or a branch. Discarding the result leaves the count in place.
 The standard-library surface also includes deterministic `Integer.compare`/`toHexString`, integer
 `Math.floorDiv`/`floorMod`/`addExact`, and
 bounded `Long.compare`/`toHexString`,
@@ -1099,27 +1097,43 @@ flow remain outside this surface. The embedded JVM runner labels
 `UnsupportedOperationException`, dynamic classpath failures, and missing façade members such as
 `NoSuchMethodError`/`NoSuchFieldError`/`AbstractMethodError`/`IncompatibleClassChangeError` as explicit
 fallback diagnostics instead of opaque entrypoint errors.
-`System.getProperties()` exposes the seeded properties as a bounded `Properties` map, so bootstrap code
-can use the same key/value queries as `getProperty` without crossing the host boundary.
-`System.getenv(String)` and the no-argument `System.getenv()` map are likewise backed only by values explicitly
-seeded with `StdHost::with_environment_variable`; unknown keys return null and the process environment is never read.
-`System.currentTimeMillis()` returns a seeded deterministic value (zero by default, configurable with
-`StdHost::with_current_time_millis`); it never reads the machine clock, and follows the interpreter's bounded
-wide-primitive representation.
-Thread bootstrap queries are likewise deterministic: `Thread.currentThread()` returns the `thread/main`
-marker, whose `getName()` is `main`, `isDaemon()` is false, and `getContextClassLoader()` returns the
-`classloader/bootstrap` marker. These markers keep common loader initialization paths alive without exposing
-native worker threads or a host class loader.
-That bootstrap class-loader marker supports bounded `getResource(String)` and
-`getResourceAsStream(String)` queries against resources explicitly seeded with
-`StdHost::with_resource`; `NativeJar::seed_host` now seeds every non-class file
-bundled in the loaded jar with a deterministic `jar-resource/{path}` marker. Missing names return null, and `getResources`/`getSystemResources` return empty
-explicit enumerations; the native host never opens files or consults the process classpath; `StdHost::resource` exposes the
-same marker lookup to a game-owned adapter. `StdHost::with_class` supplies the matching bounded
-`ClassLoader.loadClass` marker for a known binary or internal class name; missing classes remain explicit
-errors. `Class.forName` resolves only names already loaded from the current jar, preserving a useful
-reflection path without opening the process classpath.
-The native reflection surface also retains declared fields and exposes bounded
+
+### Launch values and class loaders
+
+Neither the game adapter nor the CLI supplies a JVM property table, process environment, clock
+reading, dispatch thread name or VM thread id. A missing input does not establish absence.
+
+| Member | Java 25 on a stock dedicated launch | Interpreter |
+|---|---|---|
+| `System.currentTimeMillis()` | Wall-clock milliseconds since the Unix epoch, as a signed long | Counted unless `with_current_time_millis` supplies the real reading. The seed is constant and is suitable for a single reading or a fixed-clock test. Explicit zero means the epoch. |
+| `System.nanoTime()` | Elapsed nanoseconds from an arbitrary origin shared by the whole VM | A real monotonic clock with one process-wide origin shared by all mod hosts. Only differences have meaning. |
+| `System.getenv(key)`, `getenv()` | Process value or null, and the entire unmodifiable environment | `with_environment_variable` establishes just one key. Unknown keys and the full map count. Only `with_environment` supplies a complete snapshot. A null key counts. |
+| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 and the target Unix separators are known. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
+| `System.identityHashCode` | Zero for null and a VM identity hash otherwise | Zero for null, counted otherwise. |
+| `Thread.currentThread()` | A non-daemon launch or server thread with the Knot context loader | A handle for the running callback, shared with the server thread façade during dispatch. Startup runs on `main` and server callbacks run on `Server thread`. Name, VM-assigned ids (including constructed threads), and changing the running thread's daemon status count. |
+| `Runtime.availableProcessors()` | JVM processor count subject to VM options and resource limits | Counted. Rust's parallelism estimate cannot establish the JVM value. |
+| `UUID.randomUUID()`, `RandomSource.create()` | Secure random version-4 UUID, or a game-generated random seed | Counted. Explicit seeds still drive the modelled random algorithms. |
+
+The [Java 25 System contract](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.html)
+specifies both clocks. A [26.3 dedicated launch log](https://www.ucartz.com/clients/knowledgebase/9312/How-to-Install-Fabric-for-Minecraft-Client-and-Server.html)
+shows the two thread names. Loader 0.20.1's `Knot.init` installs the context loader with
+`Thread.setContextClassLoader`.
+
+The interpreter never reads process variables to fill gaps. A real embedder must supply the launch's
+actual values before the first query. The complete snapshot builders also let tests specify an empty
+environment or property table without changing production defaults.
+
+A mod class and the dispatch thread share a Knot loader handle. Bootstrap classes such as
+`String` have a null defining loader. An unresolved loader, class or resource lookup counts.
+`NativeJar::seed_host` supplies bundled resources and their available bytes. Class-relative names
+resolve against the class package. A missing name cannot prove absence from the whole class path,
+and a marker alone cannot supply stream bytes. The system loader has a different search path.
+Only a fixture that explicitly declares its single-hit table complete with `with_complete_resources`
+can use it for absence, enumeration or system lookups. `with_class` supplies known class identities.
+
+### Reflection and library models
+
+The native reflection surface retains declared fields and exposes bounded
 `getFields`/`getDeclaredFields`, `getField`/`getDeclaredField`, and
 `Field.getName`/`getType`/`getModifiers` markers.
 Settings and platform libraries reach a little further before their first registration, and the class-file model
@@ -1141,25 +1155,21 @@ pattern, input or group outside that subset is counted instead of guessed. Game 
 does not model them: codecs, steps of a `...$Builder` chain and its `build()`, and a game type's own `create*`
 factory; every vanilla `Registries`/`BuiltInRegistries` field answers its registry id, and a mod registry made with
 `ResourceKey.createRegistryKey` and `FabricRegistryBuilder` carries its id.
-`NativeJar::resource_names` exposes the sorted bundled paths for game-owned adapters; the native host never
-opens resource bytes or arbitrary filesystem paths. The same seeded resource table backs `ClassLoader.getResources` and `getSystemResources` through a
-bounded `Enumeration`; missing names are empty, and the host never scans additional classpath locations.
-Bundled non-class files also retain bounded bytes (4 MiB per file and 32 MiB per jar) for
-`getResourceAsStream`/`getSystemResourceAsStream`. The native `InputStream` marker supports deterministic
-`read()`, `available()`, `skip(long)`, `skipNBytes(long)`, `mark/reset`, and `close()` cursors; marker-only resources remain empty streams.
-The native host also exposes `StdHost::with_service_provider` for deterministic `ServiceLoader`
-fixtures. `ServiceLoader.load`/`loadInstalled` return a seeded service marker, `iterator()` yields the
-seeded provider class markers, and `reload()` is a bounded no-op. The seeded set is every `META-INF/services` row
-of the running jar, of the pack's linked jars and of the jars nested in them (JiJ/JarJar, which a loader puts on
-the class path too), so for a service type no host root models (a mod's own API interface) an empty set is the
-JVM's answer: an empty loader, and `findFirst()` is empty. A JDK or game service type with no seeded row is still
-refused, because its providers could live where the native path never looks.
+`NativeJar::resource_names` exposes sorted bundled paths. Bundled non-class files retain bounded
+bytes (4 MiB per file and 32 MiB per jar) for `getResourceAsStream`. The native stream supports
+`read`, `available`, `skip`, `skipNBytes`, `mark/reset` and `close`. The virtual filesystem probes
+its own resource table independently of Java class-loader calls.
+
+`ServiceLoader.load` uses provider rows from the mod, linked and nested jars, or
+`with_service_provider`. A mod-defined service without any provider in that set has an empty
+loader. A JDK or game service whose providers are unavailable counts. `loadInstalled` counts
+because the platform loader has its own provider set.
 
 The JDK and logging values a config bootstrap reaches before the game live in `src/jdk_model.rs` and
 `src/jdk_stream.rs` (fixture: `tests/fixture_jdk_model.rs`, whose expected strings are what `java` prints for the
 same probe). `StandardCharsets` and `Charset.forName` answer `charset/<name>` markers (six standard charsets;
 any other name raises `UnsupportedCharsetException`); log4j, slf4j, `java.util.logging` and Mojang `LogUtils`
-factories answer a named logger whose levels are all disabled. `Path.resolveSibling`, `List.subList` (a copy, not a
+factories answer logger handles. Output is discarded and level checks count because no logging configuration is supplied. `Path.resolveSibling`, `List.subList` (a copy, not a
 view), `Collectors.toMap` (duplicate keys throw, merge functions apply), `StreamSupport.stream` over a jar
 spliterator (drained eagerly through `tryAdvance`, at most 4,096 elements), `IntStream`/`LongStream` ranges,
 `sorted`/`max`/`min`/`findFirst`/`reduce`/`iterator`, and `Comparator`'s factories and combinators are modelled;
@@ -1213,13 +1223,14 @@ for that name, or raises `NoSuchFileException`.
 For native client paths that mirror bootstrap-visible `NumberFormat.getIntegerInstance(Locale.US)`,
 `horizon_client::java_text::format_integer_us` provides deterministic ASCII digit grouping (including negative
 values) without emulating arbitrary locale or formatter patterns.
-`StdHost` also exposes deterministic Fabric loader values for mod-presence checks, metadata ids, names,
-versions, empty `getProvides` and `getDependencies` collections (including
-`ModMetadata.getType` as the deterministic `release` marker, bounded authors/contributors/license collections, and `Version.getRaw`/`getFriendlyString`), environment type (`CLIENT` by default, or
-`SERVER` via `with_environment_type`, including `EnvType.isClient`, `name`, and `ordinal`), and the
-game/config/mods paths, Fabric `ModContainer.getRootPaths` (a bounded mod-root marker), and a configurable
-`isDevelopmentEnvironment` marker (off by default), plus a deterministic `getAllMods` list backed by the seeded containers; callers seed the loaded-mod map with
-`with_mod`. Fabric's `getMappingResolver` returns an identity mapping marker for bounded
+`StdHost` uses the loaded jars for Fabric mod presence, entrypoints and metadata.
+`with_mod` supplies an id and version. Missing metadata such as the name, type, description or icon
+counts when there is no corresponding document. The game and probe supply the side with
+`with_environment_type` (`SERVER` on a dedicated launch). Development mode defaults to false.
+Fabric game, config and mods directories, direct jar origins and container roots depend on the
+launch layout and count. Only fixtures that choose `with_sandbox_paths` use the virtual
+`/horizon` layout for these answers and for resolving a relative path against the working directory.
+Fabric's `getMappingResolver` returns an identity mapping marker for bounded
 `mapClassName`, `mapFieldName`, `mapMethodName`, `mapDescriptor`, and `unmapClassName` calls;
 the native path does not invent intermediary or obfuscated names. NeoForge's `ModList.get().isLoaded`, `getMods`, and `getModContainerById` use the same seeded map and
 return deterministic container markers, and `ModContainer.getModId` exposes the seeded id for
@@ -1233,7 +1244,7 @@ value semantics for loader bootstrap code, while unresolved callbacks remain exp
 `OptionalInt.empty`/`of`, `OptionalLong.empty`/`of`, and `OptionalDouble.empty`/`of` expose deterministic
 primitive-optional paths with `isPresent`, `isEmpty`, extraction, `orElse`, `equals`, `hashCode`, and `toString`. Common
 `java.nio.file.Paths.get` and `Path.resolve`, `toString`, `normalize`, and
-`toAbsolutePath` calls use deterministic path markers. Common `List.of`, `Set.of`, `Map.of`, empty/singleton
+absolute-path operations on already absolute paths use path handles. Common `List.of`, `Set.of`, `Map.of`, empty/singleton
 `Collections` factories, and bounded `size`, `isEmpty`, `contains`, `containsAll`, `get`, `Map.get`, `Map.getOrDefault`, and
 key/value queries use escaped value markers; `Map.keySet`, `Map.values`, and `Map.entrySet`/`Map.Entry` project bounded key/value views with `getKey`, `getValue`, equality, and hashing, while `Collection.iterator` projects those markers into bounded
 set/list views; `Iterator.forEachRemaining` drains a bounded iterator through the callback bridge, while `Collection.forEach` invokes bounded `Consumer` callbacks, so bootstrap code can inspect
@@ -1243,8 +1254,8 @@ instead of exposing runtime-owned array storage.
 `Integer` and `Boolean` values preserve deterministic markers through `valueOf`, unboxing,
 equality, hashing, and string conversion. Bounded `Double` and `Float` parsing, boxing, unboxing,
 `isNaN`/`isInfinite`, and Java-style string conversion use deterministic floating-point markers;
-malformed values remain explicit metadata errors. `java.util.UUID.fromString`, deterministic `randomUUID`,
-`toString`, `equals`, and `hashCode` preserve canonical UUID identity markers without process randomness;
+malformed values remain explicit metadata errors. `java.util.UUID.fromString`,
+`toString`, `equals` and `hashCode` preserve UUID values.
 `fromString` of text Java 25 refuses throws its exact `IllegalArgumentException` or
 `NumberFormatException` (captured in `tests/fixtures/uuid_from_string/java25.txt`), and the text it
 cannot judge (a non-ASCII field past the dash check, a null name) is counted.
@@ -1417,18 +1428,11 @@ Horizon does not have an object for.
 
 ### The Fabric Loader Horizon reports
 
-`FabricLoader.getAllMods` (`fabric_mods.rs`) lists the run's containers as Fabric Loader 0.19.5
-builds them. **Intended departure: Horizon has no real Fabric Loader; it reports the version whose
-behaviour the runtime reproduces.** The `fabricloader` container answers Fabric Loader 0.19.5's
-own `fabric.mod.json` (version `0.19.5`, name `Fabric Loader`, ...), and `mixinextras` the
-MixinExtras 0.5.5 that loader bundles, because 0.19.5 is the loader this runtime is ported from
-and checked against. `java` is Loader's built-in for Java 25 (version `25`; its `java.vm.name`
-depends on the JDK vendor and is counted). `minecraft` is the game version the host was seeded
-with, and is counted without one (the game's mod has no API for it at the pinned fork). The
-Fabric API modules the host provides (`fabric-api`, `fabric-api-base`, `fabric-command-api-v2`,
-`fabric-lifecycle-events-v1`, `fabric-resource-loader-v1`, `fabric-resource-loader-v0`) report their own metadata from
-`fabric-api-0.165.0+26.3`, the release the host's Fabric API model reproduces (`events.rs`): the
-same departure, for the same reason.
+`FabricLoader.getAllMods` (`fabric_mods.rs`) lists the run's containers. The built-in metadata
+uses the pinned Fabric Loader 0.20.1 and its bundled MixinExtras 0.5.5. The host-provided Fabric API
+modules use their versions from `fabric-api-0.168.0+26.3`. The Java 25 version parser capture
+covers these exact texts. The built-in `java` reports specification version 25 and counts its
+vendor-dependent name. `minecraft` uses the supplied game version and counts a missing one.
 
 ## The mapping
 

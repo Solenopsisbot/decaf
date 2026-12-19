@@ -1,0 +1,391 @@
+//! A partial host snapshot cannot prove absence or supply VM/process state.
+use horizon_native_java::{Host, MethodRef, NativeError, StdHost, Value};
+
+fn method(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+    MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    }
+}
+
+fn string(s: &str) -> Value {
+    Value::Ref(Some(s.into()))
+}
+
+#[test]
+fn missing_launch_values_are_counted_and_strictly_refused() {
+    let mut host = StdHost::new()
+        .with_property("known", "value")
+        .with_mod("demo", "1.0")
+        .with_environment_variable("KNOWN", "value")
+        .with_resource("marker", "resource/marker")
+        .with_strict_unknown_host_calls();
+    let thread = host
+        .invoke(
+            &method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;"),
+            &[],
+        )
+        .unwrap();
+    let loader = host
+        .invoke(
+            &method(
+                "net/fabricmc/loader/api/FabricLoader",
+                "getInstance",
+                "()Lnet/fabricmc/loader/api/FabricLoader;",
+            ),
+            &[],
+        )
+        .unwrap();
+    let container = host
+        .invoke_instance(
+            &method(
+                "net/fabricmc/loader/api/FabricLoader",
+                "getModContainer",
+                "(Ljava/lang/String;)Ljava/util/Optional;",
+            ),
+            &loader,
+            &[string("demo")],
+        )
+        .unwrap();
+    let container = host
+        .invoke_instance(
+            &method("java/util/Optional", "get", "()Ljava/lang/Object;"),
+            &container,
+            &[],
+        )
+        .unwrap();
+    let metadata = host
+        .invoke_instance(
+            &method(
+                "net/fabricmc/loader/api/ModContainer",
+                "getMetadata",
+                "()Lnet/fabricmc/loader/api/metadata/ModMetadata;",
+            ),
+            &container,
+            &[],
+        )
+        .unwrap();
+    let mut failures = vec![];
+    let mut check =
+        |owner: &str, name: &str, desc: &str, receiver: Option<&Value>, args: &[Value]| {
+            let r = method(owner, name, desc);
+            let before = host.unknown_host_call_count();
+            let answer = match receiver {
+                None => host.invoke(&r, args),
+                Some(value) => host.invoke_instance(&r, value, args),
+            };
+            if !matches!(&answer, Err(NativeError::UnknownHostCall(call)) if *call == r)
+                || host.unknown_host_call_count() != before + 1
+            {
+                failures.push(format!("{owner}.{name}{desc} {args:?} => {answer:?}"));
+            }
+        };
+    let system = "java/lang/System";
+    let key = "(Ljava/lang/String;)Ljava/lang/String;";
+    check(system, "currentTimeMillis", "()J", None, &[]);
+    check(system, "getenv", key, None, &[string("PATH")]);
+    check(system, "getenv", key, None, &[Value::Ref(None)]);
+    check(system, "getenv", "()Ljava/util/Map;", None, &[]);
+    for name in [
+        "java.version",
+        "java.vm.name",
+        "os.name",
+        "user.home",
+        "user.dir",
+        "unknown",
+        "",
+    ] {
+        check(system, "getProperty", key, None, &[string(name)]);
+    }
+    check(system, "getProperty", key, None, &[Value::Ref(None)]);
+    check(
+        system,
+        "getProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        None,
+        &[string("unknown"), string("fallback")],
+    );
+    check(
+        system,
+        "getProperties",
+        "()Ljava/util/Properties;",
+        None,
+        &[],
+    );
+    check(
+        "java/lang/Boolean",
+        "getBoolean",
+        "(Ljava/lang/String;)Z",
+        None,
+        &[string("unknown")],
+    );
+    check(
+        system,
+        "identityHashCode",
+        "(Ljava/lang/Object;)I",
+        None,
+        &[string("text")],
+    );
+    check(
+        "java/util/UUID",
+        "randomUUID",
+        "()Ljava/util/UUID;",
+        None,
+        &[],
+    );
+    check(
+        "java/lang/Runtime",
+        "availableProcessors",
+        "()I",
+        Some(&string("runtime/bootstrap")),
+        &[],
+    );
+    for (name, desc) in [
+        ("getName", "()Ljava/lang/String;"),
+        ("getId", "()J"),
+        ("threadId", "()J"),
+        ("setDaemon", "(Z)V"),
+        ("getStackTrace", "()[Ljava/lang/StackTraceElement;"),
+    ] {
+        let args = if name == "setDaemon" {
+            vec![Value::Int(1)]
+        } else {
+            vec![]
+        };
+        check("java/lang/Thread", name, desc, Some(&thread), &args);
+    }
+    for name in ["getGameDir", "getConfigDir", "getModsDir"] {
+        check(
+            "net/fabricmc/loader/api/FabricLoader",
+            name,
+            "()Ljava/nio/file/Path;",
+            Some(&loader),
+            &[],
+        );
+    }
+    check(
+        "net/fabricmc/loader/api/ModContainer",
+        "getRootPaths",
+        "()Ljava/util/List;",
+        Some(&container),
+        &[],
+    );
+    check(
+        "net/fabricmc/loader/api/ModContainer",
+        "getOrigin",
+        "()Lnet/fabricmc/loader/api/metadata/ModOrigin;",
+        Some(&container),
+        &[],
+    );
+    for name in ["load", "loadInstalled"] {
+        check(
+            "java/util/ServiceLoader",
+            name,
+            "(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
+            None,
+            &[Value::Host(horizon_native_java::HostRef::new(
+                horizon_native_java::HostKind::Class,
+                "java/sql/Driver",
+            ))],
+        );
+    }
+    check(
+        "net/minecraft/util/RandomSource",
+        "create",
+        "()Lnet/minecraft/util/RandomSource;",
+        None,
+        &[],
+    );
+    let meta = "net/fabricmc/loader/api/metadata/ModMetadata";
+    for name in ["getType", "getDescription", "getName"] {
+        check(meta, name, "()Ljava/lang/String;", Some(&metadata), &[]);
+    }
+    check(
+        meta,
+        "getIconPath",
+        "(I)Ljava/util/Optional;",
+        Some(&metadata),
+        &[Value::Int(32)],
+    );
+    let cl = "java/lang/ClassLoader";
+    for (name, desc, path) in [
+        (
+            "getResource",
+            "(Ljava/lang/String;)Ljava/net/URL;",
+            "missing",
+        ),
+        (
+            "getResourceAsStream",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            "marker",
+        ),
+        (
+            "getResourceAsStream",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            "missing",
+        ),
+        (
+            "getResources",
+            "(Ljava/lang/String;)Ljava/util/Enumeration;",
+            "marker",
+        ),
+        (
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            "missing.Provider",
+        ),
+    ] {
+        check(
+            cl,
+            name,
+            desc,
+            Some(&string("classloader/bootstrap")),
+            &[string(path)],
+        );
+    }
+    check(
+        cl,
+        "getSystemResource",
+        "(Ljava/lang/String;)Ljava/net/URL;",
+        None,
+        &[string("missing")],
+    );
+    check(
+        cl,
+        "getSystemResourceAsStream",
+        "(Ljava/lang/String;)Ljava/io/InputStream;",
+        None,
+        &[string("missing")],
+    );
+    check(
+        cl,
+        "getSystemResources",
+        "(Ljava/lang/String;)Ljava/util/Enumeration;",
+        None,
+        &[string("missing")],
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn monotonic_time_has_one_origin_across_mod_hosts() {
+    let nano = method("java/lang/System", "nanoTime", "()J");
+    let mut first = StdHost::new();
+    first.invoke(&nano, &[]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let Value::Long(before) = first.invoke(&nano, &[]).unwrap() else {
+        panic!()
+    };
+    let Value::Long(after) = StdHost::new().invoke(&nano, &[]).unwrap() else {
+        panic!()
+    };
+    assert!(after.wrapping_sub(before) >= 0, "{before} -> {after}");
+}
+
+#[path = "support/javac_fixture.rs"]
+mod javac_fixture;
+
+#[test]
+fn launch_values_refuse_on_observation_and_allow_discard() {
+    let fixture = javac_fixture::Fixture::build(
+        "launch-values",
+        &[(
+            "demo/Probe.java",
+            r#"package demo;
+public class Probe {
+    static long clock() { long t = System.currentTimeMillis(); return t + 1; }
+    static int hash() { return System.identityHashCode(new Object()) + 1; }
+    static long id() { return new Thread().threadId() + 1; }
+    static boolean env() { return System.getenv("PATH") == null; }
+    static boolean flag() { return Boolean.getBoolean("example") ? false : true; }
+    static boolean prop() { return System.getProperty("foo", "bar").isEmpty(); }
+    static boolean dir() { return java.nio.file.Path.of("x").toAbsolutePath().isAbsolute(); }
+    static boolean file() { return new java.io.File("x").getAbsolutePath().isEmpty(); }
+    static boolean canonical() throws Exception { return new java.io.File("x").getCanonicalPath().isEmpty(); }
+    static boolean real() throws Exception { return java.nio.file.Path.of(".").toRealPath().isAbsolute(); }
+    static boolean resource() { return Probe.class.getResourceAsStream("/missing") == null; }
+    static boolean url() { return Probe.class.getResource("missing") == null; }
+    static boolean boot() { return String.class.getClassLoader() == null; }
+    static int discard() { System.currentTimeMillis(); System.getenv("PATH"); return 7; }
+}"#,
+        )],
+    );
+    let mut failures = vec![];
+    for (name, desc, producer) in [
+        ("clock", "()J", "currentTimeMillis"),
+        ("hash", "()I", "identityHashCode"),
+        ("id", "()J", "threadId"),
+        ("env", "()Z", "getenv"),
+        ("flag", "()Z", "getBoolean"),
+        ("prop", "()Z", "getProperty"),
+        ("dir", "()Z", "toAbsolutePath"),
+        ("file", "()Z", "getAbsolutePath"),
+        ("canonical", "()Z", "getCanonicalPath"),
+        ("real", "()Z", "toRealPath"),
+        ("resource", "()Z", "getResourceAsStream"),
+        ("url", "()Z", "getResource"),
+        ("boot", "()Z", ""),
+        ("discard", "()I", ""),
+    ] {
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let result = fixture
+            .jar
+            .invoke_method("demo/Probe", name, desc, None, &mut host);
+        let count = host.unknown_host_call_count();
+        let ok = match name {
+            "boot" => matches!(result, Ok(Value::Int(1))) && count == 0,
+            "discard" => matches!(result, Ok(Value::Int(7))) && count == 2,
+            _ => {
+                matches!(&result, Err(NativeError::UnknownValueUsed { call }) if call.name == producer)
+                    && count == 1
+            }
+        };
+        if !ok {
+            failures.push(format!(
+                "{name}: {result:?}, {:?}",
+                host.unknown_host_calls()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn stock_properties_and_partial_seeds_answer_only_known_keys() {
+    let mut host = StdHost::new()
+        .with_property("known", "true")
+        .with_environment_variable("KEY", "value")
+        .with_strict_unknown_host_calls();
+    let get = method(
+        "java/lang/System",
+        "getProperty",
+        "(Ljava/lang/String;)Ljava/lang/String;",
+    );
+    for (key, value) in [("java.specification.version", "25"), ("known", "true")] {
+        assert_eq!(host.invoke(&get, &[string(key)]).unwrap(), string(value));
+    }
+    assert_eq!(
+        host.invoke(
+            &method("java/lang/Boolean", "getBoolean", "(Ljava/lang/String;)Z"),
+            &[string("known")]
+        )
+        .unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(
+        host.invoke(
+            &method(
+                "java/lang/System",
+                "getenv",
+                "(Ljava/lang/String;)Ljava/lang/String;"
+            ),
+            &[string("KEY")]
+        )
+        .unwrap(),
+        string("value")
+    );
+    assert_eq!(host.unknown_host_call_count(), 0);
+}

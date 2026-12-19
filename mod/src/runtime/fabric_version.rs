@@ -82,6 +82,13 @@ const SEMANTIC: &[Row] = &[
     row("4.1.9+ffef5f675d", &[4, 1, 9], None, Some("ffef5f675d")),
     row("3.1.0+5af7744b5d", &[3, 1, 0], None, Some("5af7744b5d")),
     row("3.3.27+4fc5413f5d", &[3, 3, 27], None, Some("4fc5413f5d")),
+    row("0.20.1", &[0, 20, 1], None, None),
+    row("0.168.0+26.3", &[0, 168, 0], None, Some("26.3")),
+    row("2.1.0+83db0abb5d", &[2, 1, 0], None, Some("83db0abb5d")),
+    row("3.1.4+fcdff87f5d", &[3, 1, 4], None, Some("fcdff87f5d")),
+    row("4.1.11+ffef5f675d", &[4, 1, 11], None, Some("ffef5f675d")),
+    row("3.1.2+5d24f3835d", &[3, 1, 2], None, Some("5d24f3835d")),
+    row("3.3.29+4fc5413f5d", &[3, 3, 29], None, Some("4fc5413f5d")),
 ];
 
 fn lookup(text: &str) -> Option<&'static Row> {

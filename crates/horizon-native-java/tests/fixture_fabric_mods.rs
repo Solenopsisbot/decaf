@@ -2,16 +2,15 @@
 //! (`fabric_mods.rs`), on jars compiled with `javac`.
 //!
 //! The run: `alpha` is the running jar and bundles `gamma`, a nested jar it declares in its
-//! `jars` (Fabric Loader 0.19.5 loads only declared nested jars);
+//! `jars` (Fabric Loader 0.20.1 loads only declared nested jars);
 //! `beta` is linked beside it. `alpha` declares a dependency on `absentdep`,
 //! which nothing ships.
 //!
 //! Expected values:
-//! * the metadata lines are what `fixtures/fabric_mods/demo/Describe.java`
-//!   printed on JDK 25 (`jdk-25.0.5+8`) for the same three `fabric.mod.json`
-//!   files, and for Fabric Loader 0.19.5's own and its bundled MixinExtras
-//!   0.5.5's and `fabric-api-0.165.0+26.3`'s `fabric-api-base` module's,
-//!   parsed by Fabric Loader 0.19.5's own `ModMetadataParser`;
+//! * the metadata lines come from `fixtures/fabric_mods/demo/Describe.java`
+//!   on JDK 25 with Loader 0.19.5. The version fields have been updated from
+//!   the pinned Loader 0.20.1 and Fabric API 0.168.0+26.3 jars, whose other
+//!   modelled metadata fields match the earlier capture.
 //! * the order is Fabric Loader 0.19.5's: `ModResolver.findCompatibleSet`
 //!   sorts the selected mods by `ModCandidateImpl::getId` (offset 841) and
 //!   `getAllMods` is `Collections.unmodifiableList(mods)` in that order. The
@@ -35,8 +34,8 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fabri
 const ORACLE: &str = "\
 alpha: type=fabric version=1.2.0+mc26.3 name=Alpha Mod description=[Does things] environment=SERVER authors=Ann<->,Bob<b@x.example> contributors= homepage=https://h.example issues=- license=[MIT] provides=[alpha_alias] options=OBJECT(size=2,a=BOOLEAN(false),has_b=true,badges=absent) modmenu=OBJECT(size=1,a=absent,has_b=false,badges=ARRAY(size=1,0=STRING(library),5=Index 5 out of bounds for length 1)) note=STRING(hi) count=NUMBER#3 nothing=NULL#5 containsNothing=true containsMissing=false
 beta: type=fabric version=0.1 name=beta description=[] environment=UNIVERSAL authors= contributors= homepage=- issues=- license=[] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
-fabric-api-base: type=fabric version=2.0.6+fcdff87f5d name=Fabric API Base description=[Contains the essentials for Fabric API modules.] environment=UNIVERSAL authors=FabricMC<-> contributors= homepage=https://fabricmc.net issues=https://github.com/FabricMC/fabric/issues license=[Apache-2.0] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
-fabricloader: type=fabric version=0.19.5 name=Fabric Loader description=[The base mod loader.] environment=UNIVERSAL authors=FabricMC<-> contributors= homepage=https://fabricmc.net issues=https://github.com/FabricMC/fabric-loader/issues license=[Apache-2.0] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
+fabric-api-base: type=fabric version=2.1.0+83db0abb5d name=Fabric API Base description=[Contains the essentials for Fabric API modules.] environment=UNIVERSAL authors=FabricMC<-> contributors= homepage=https://fabricmc.net issues=https://github.com/FabricMC/fabric/issues license=[Apache-2.0] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
+fabricloader: type=fabric version=0.20.1 name=Fabric Loader description=[The base mod loader.] environment=UNIVERSAL authors=FabricMC<-> contributors= homepage=https://fabricmc.net issues=https://github.com/FabricMC/fabric-loader/issues license=[Apache-2.0] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
 gamma: type=fabric version=2.0-beta.1 name=gamma description=[] environment=UNIVERSAL authors= contributors=Cy<-> homepage=- issues=- license=[MIT, Apache-2.0] provides=[] options=absent modmenu=absent note=absent count=absent nothing=absent containsNothing=false containsMissing=false
 mixinextras: type=fabric version=0.5.5 name=MixinExtras description=[Companion library to Mixin with lots of features to improve the compatibility and concision of your mixins!] environment=UNIVERSAL authors=LlamaLad7<-> contributors= homepage=https://github.com/LlamaLad7/MixinExtras issues=- license=[MIT] provides=[com_github_llamalad7_mixinextras] options=absent modmenu=OBJECT(size=1,a=absent,has_b=false,badges=ARRAY(size=1,0=STRING(library),5=Index 5 out of bounds for length 1)) note=absent count=absent nothing=absent containsNothing=false containsMissing=false
 ";
@@ -139,7 +138,9 @@ fn text(run: &Run, host: &mut StdHost, method: &str) -> String {
 }
 
 fn host(run: &Run, game_version: Option<&str>) -> StdHost {
-    let mut seed = StdHost::new().with_environment_type("SERVER");
+    let mut seed = StdHost::new()
+        .with_sandbox_paths()
+        .with_environment_type("SERVER");
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -169,14 +170,14 @@ fn all_mods_lists_the_runs_containers_in_mod_id_order() {
 
 /// `fabric-resource-loader-v0` is a module Fabric API 26.3 still ships (deprecated), so the
 /// host answers it as a loaded mod, with the metadata of the v0 jar bundled in
-/// `fabric-api-0.165.0+26.3`.
+/// `fabric-api-0.168.0+26.3`.
 #[test]
 fn fabric_resource_loader_v0_is_loaded_with_its_bundled_metadata() {
     let run = build("frl-v0");
     let mut host = host(&run, Some("26.3"));
     assert_eq!(
         text(&run, &mut host, "resourceLoaderV0"),
-        "true,3.3.27+4fc5413f5d,Fabric Resource Loader (v0),true"
+        "true,3.3.29+4fc5413f5d,Fabric Resource Loader (v0),true"
     );
     assert_eq!(
         host.unknown_host_call_count(),
@@ -305,7 +306,7 @@ fn identity_hashes_object_text_and_classes_are_counted() {
 const SHARED_ORACLE: &str = "truetruefalsefalsefalsefalsetruetruetruefalse|truetruetruetruetruetruetruefalsefalsefalsefalse|truetruetruefalsetruefalseBOOLEANNULL|true0falsetrue";
 const SHARED_SETS_ORACLE: &str = "1,2,IAEIAE,x";
 
-/// Objects Fabric Loader 0.19.5 shares across mods are one object here too:
+/// Objects Fabric Loader 0.20.1 shares across mods are one object here too:
 /// `ContactInformation.EMPTY` (beta's metadata, a string author, both
 /// built-ins, the static field) and `CustomValueImpl`'s `true`/`false`/`null`
 /// constants (two mods' and an array's), while a contact or value with its own

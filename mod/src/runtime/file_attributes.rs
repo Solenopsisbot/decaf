@@ -260,7 +260,9 @@ impl<H: Host> Runtime<'_, H> {
         if display_path.starts_with(library_dispatch::MOD_ROOT_PREFIX) {
             return Ok(None);
         }
-        if !self.no_link_options(options) {
+        if !self.no_link_options(options)
+            || (!display_path.starts_with('/') && !self.host.sandbox_paths())
+        {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let path = host_path::sandbox_canonical(&display_path);

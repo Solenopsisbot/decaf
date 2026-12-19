@@ -50,7 +50,11 @@ fn host_answered_collections_are_objects() {
         "properties",
         "objectProperty",
     ] {
-        let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
+        let mut host = fixture.jar.seed_host(
+            horizon_native_java::StdHost::new()
+                .with_system_properties(Default::default())
+                .with_environment(Default::default()),
+        );
         let answer = fixture.jar.invoke_method_with_args(
             "demo/Probe",
             method,

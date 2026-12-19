@@ -1963,6 +1963,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.service_providers(service)
     }
 
+    fn sandbox_paths(&self) -> bool {
+        self.inner.sandbox_paths()
+    }
+
+    fn virtual_resource_text(&self, name: &str) -> Option<String> {
+        self.inner.virtual_resource_text(name)
+    }
+
     fn resource_stream_text(&mut self, marker: &str) -> Option<String> {
         self.inner.resource_stream_text(marker)
     }

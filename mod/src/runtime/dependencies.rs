@@ -1219,8 +1219,8 @@ mod tests {
             ));
             fabric_refusal(&[("n.jar", &jar)], "SERVER", game)
         };
-        // minecraft 26.3 (seeded or the target default), fabricloader 0.19.5
-        // (`LOADER_METADATA`), java 25, fabric-api 0.165.0+26.3.
+        // minecraft 26.3 (seeded or the target default), fabricloader 0.20.1
+        // (`LOADER_METADATA`), java 25, fabric-api 0.168.0+26.3.
         assert_eq!(
             refusal(
                 r#"{"minecraft":">=26.3","fabricloader":">=0.14","java":">=21","fabric-api":">=0.100.0"}"#,
@@ -1244,13 +1244,13 @@ mod tests {
         );
         assert_eq!(
             refusal(r#"{"fabric-api":">=0.200.0"}"#, None).as_deref(),
-            Some("n requires fabric-api >=0.200.0 but fabric-api is 0.165.0+26.3")
+            Some("n requires fabric-api >=0.200.0 but fabric-api is 0.168.0+26.3")
         );
         // A Fabric API module is held to its own version, not the umbrella's.
         assert!(
             refusal(r#"{"fabric-resource-loader-v0":">=9.0.0"}"#, None)
                 .unwrap()
-                .contains("fabric-resource-loader-v0 is 3.3.27")
+                .contains("fabric-resource-loader-v0 is 3.3.29")
         );
         assert_eq!(
             refusal(r#"{"fabric-resource-loader-v0":">=3.0.0"}"#, None),

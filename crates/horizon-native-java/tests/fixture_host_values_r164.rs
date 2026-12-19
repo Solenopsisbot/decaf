@@ -148,7 +148,8 @@ const CASES: &[(&str, Outcome)] = &[
     ("iSameLocal", Exact(r#"truetrue12true"#)),
     // #156 P14a: a list hands its stored element back (origin kept).
     ("iThroughList", Exact("true")),
-    ("iToAbsSame", Counted),
+    // UnixPath.toAbsolutePath returns this when the path is already absolute.
+    ("iToAbsSame", Exact("true")),
     ("iTwoPaths", Counted),
     ("iTwoPathsNe", Counted),
     ("pAbsOne", Exact(r#"[/a]1554,true,a,/,1,/"#)),

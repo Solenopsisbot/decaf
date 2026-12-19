@@ -167,6 +167,7 @@ fn each_mod_container_keeps_its_own_collections() {
     for (method, expected) in CONTAINERS_ORACLE {
         let mut host = fixture.jar.seed_host(
             StdHost::new()
+                .with_sandbox_paths()
                 .with_environment_type("SERVER")
                 .with_mod("moda", "1.0")
                 .with_mod("modb", "1.0"),
@@ -212,6 +213,7 @@ fn metadata_collections_reject_mutation() {
     let fixture = javac_fixture::Fixture::build("metadata-mutators", &sources);
     let mut host = fixture.jar.seed_host(
         StdHost::new()
+            .with_sandbox_paths()
             .with_environment_type("SERVER")
             .with_mod("moda", "1.0")
             .with_mod("modb", "1.0"),
@@ -250,6 +252,7 @@ fn unmodifiable_collection_keeps_object_equality_and_delegates_text() {
     let fixture = javac_fixture::Fixture::build("metadata-wrapper", &sources);
     let mut host = fixture.jar.seed_host(
         StdHost::new()
+            .with_sandbox_paths()
             .with_environment_type("SERVER")
             .with_mod("moda", "1.0")
             .with_mod("modb", "1.0"),
@@ -324,9 +327,11 @@ fn a_jar_origin_paths_are_the_cached_singleton_list() {
         &sources,
         r#"{"id":"probe-fixture","version":"1.0","schemaVersion":1}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = fixture.jar.seed_host(
+        StdHost::new()
+            .with_sandbox_paths()
+            .with_environment_type("SERVER"),
+    );
     let result = fixture.jar.invoke_method_with_args(
         "demo/Containers",
         "originPaths",

@@ -553,7 +553,7 @@ impl Fixture {
 
     /// Run `<class>.<method>()` and answer the string it returns.
     fn text_of(&self, class: &str, method: &str) -> String {
-        let mut host = self.jar.seed_host(StdHost::new());
+        let mut host = self.jar.seed_host(StdHost::new().with_sandbox_paths());
         match self
             .jar
             .invoke_method_with_args(class, method, "()Ljava/lang/String;", None, &[], &mut host)

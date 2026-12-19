@@ -74,6 +74,13 @@ const SEMANTIC: &[&str] = &[
     "4.1.9+ffef5f675d",
     "3.1.0+5af7744b5d",
     "3.3.27+4fc5413f5d",
+    "0.20.1",
+    "0.168.0+26.3",
+    "2.1.0+83db0abb5d",
+    "3.1.4+fcdff87f5d",
+    "4.1.11+ffef5f675d",
+    "3.1.2+5d24f3835d",
+    "3.3.29+4fc5413f5d",
 ];
 
 /// The texts `java25.txt` parses to a `StringVersion` (`instanceof SemanticVersion` is false).
