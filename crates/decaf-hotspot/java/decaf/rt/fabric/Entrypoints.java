@@ -164,11 +164,14 @@ public final class Entrypoints {
         return ((FabricClassLoader) Driver.loader).refusedCounts();
     }
 
-    private static synchronized Object instance(int slot, MethodHandles.Lookup lookup, Class<?> cls) throws Throwable {
-        if (instances[slot] == null) {
-            instances[slot] = lookup.findConstructor(cls, MethodType.methodType(void.class)).invoke();
+    private static Object instance(int slot, MethodHandles.Lookup lookup, Class<?> cls) throws Throwable {
+        synchronized (declarations[slot]) {
+            if (instances[slot] == null) {
+                Object made = lookup.findConstructor(cls, MethodType.methodType(void.class)).invoke();
+                if (instances[slot] == null) instances[slot] = made;
+            }
+            return instances[slot];
         }
-        return instances[slot];
     }
 
     /**
@@ -541,7 +544,15 @@ public final class Entrypoints {
      * (Fabric's {@code LanguageAdapterException} in an {@code EntrypointException}, which Decaf
      * does not build) refuse.
      */
-    private static synchronized Object entrypoint(int slot, Class<?> type) throws Throwable {
+    private static Object entrypoint(int slot, Class<?> type) throws Throwable {
+        // NewEntry.getOrCreate locks one declaration, including across requested
+        // types. A constructor can query another entry on a different thread.
+        synchronized (declarations[slot]) {
+            return getOrCreate(slot, type);
+        }
+    }
+
+    private static Object getOrCreate(int slot, Class<?> type) throws Throwable {
         var row = declarations[slot];
         String where = "getEntrypoint() of " + row.kind + " " + row.className
                 + (row.method.isEmpty() ? "" : "::" + row.method);
@@ -980,8 +991,15 @@ public final class Entrypoints {
                     if (problem != null) {
                         return problem;
                     }
-                    Object receiver = field.get(null);
-                    instances[slot] = receiver;
+                    Object receiver;
+                    synchronized (row) {
+                        receiver = instances[slot];
+                        if (receiver == null) {
+                            Object value = field.get(null);
+                            if (instances[slot] == null) instances[slot] = value;
+                            receiver = instances[slot];
+                        }
+                    }
                     MethodHandles.publicLookup()
                             .findVirtual(stageType, stageCall, MethodType.methodType(void.class))
                             .invoke(receiver);

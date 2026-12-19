@@ -303,6 +303,75 @@ public class Early implements PreLaunchEntrypoint {
     assert!(failures[1].as_str().unwrap().contains("loadLibrary"));
 }
 
+/// NewEntry.getOrCreate synchronizes on the individual entry. Two constructors
+/// for distinct entries can rendezvous, even when the class is the same.
+#[test]
+fn pre_launch_queries_lock_each_declaration_independently() {
+    let work = work("pre-launch-lock");
+    let rt = runtime(&work);
+    let probe = write(
+        &work.0.join("LockProbe.java"),
+        r#"import decaf.rt.fabric.Entrypoints;
+import java.util.concurrent.*;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+public class LockProbe {
+    private static final CyclicBarrier barrier = new CyclicBarrier(2);
+    public static void meet() throws Exception { barrier.await(5, TimeUnit.SECONDS); }
+    private static Object query(String key) {
+        try {
+            return Entrypoints.getEntrypoints(FabricLoader.getInstance(), key, PreLaunchEntrypoint.class).getFirst();
+        } catch (Throwable t) { throw new AssertionError(t); }
+    }
+    public static void main(String[] args) throws Exception {
+        String[] none = {};
+        String[] rows = {"preLaunch", "Rendezvous", "", "default", "test", "Rendezvous",
+                         "other", "Rendezvous", "", "default", "test", "Rendezvous"};
+        Entrypoints.open(new String[]{args[0]}, args[1], none, none, none, none, none, "SERVER", none, rows);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> query("preLaunch"));
+            var b = pool.submit(() -> query("other"));
+            if (a.get() == b.get() || a.get() != query("preLaunch") || b.get() != query("other"))
+                throw new AssertionError("slot identities");
+        }
+    }
+}"#,
+    );
+    let entry = write(
+        &work.0.join("Rendezvous.java"),
+        r#"public class Rendezvous implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public Rendezvous() throws Exception { LockProbe.meet(); }
+    public void onPreLaunch() {}
+}"#,
+    );
+    let flags = ["-cp", rt.classes.to_str().unwrap()];
+    javac(&flags, &[probe], &rt.classes);
+    javac(&flags, &[entry], &rt.fixture);
+    let root = work.0.join("lock.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"test","version":"1"}),
+            vec![("Rendezvous.class", class(&rt.fixture, "Rendezvous.class"))],
+        ),
+    )
+    .unwrap();
+    let output = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.classes)
+        .env("DECAF_SPIKE_FACTS", "1")
+        .arg("LockProbe")
+        .arg(root)
+        .arg(&rt.facts)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Loader 0.20.1 finishModLoading adds aardvark before zulu even when the former
 /// is nested. Both paths supply Winner, so the class actually defined is observable.
 #[test]
