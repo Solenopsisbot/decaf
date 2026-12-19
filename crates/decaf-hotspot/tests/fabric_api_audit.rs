@@ -1208,6 +1208,217 @@ public class State {
     }
 }
 
+/// An optional local overlay after the runtime but ahead of fdcd7c055. Expected
+/// registrations, numeric switch arms and messages come from local javap facts.
+/// The oracle never loads game classes. Also check mod field rewrites vs direct
+/// reads in a test-only observer on the parent classpath.
+#[test]
+#[ignore = "requires local DECAF_INPUT_TABLE and DECAF_INPUT_OVERLAY"]
+fn local_input_registry() {
+    check_input_registry(&std::env::var("DECAF_INPUT_OVERLAY").unwrap(), true);
+    if let Ok(vanilla) = std::env::var("DECAF_INPUT_VANILLA") {
+        check_input_registry(&vanilla, false);
+    }
+}
+
+fn check_input_registry(overlay: &str, fabric: bool) {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let release = i.facts.with_file_name("shims.jar").display().to_string();
+    i.cp = i.cp.replacen(&release, &format!("{overlay}:{release}"), 1);
+    let table: Value =
+        serde_json::from_slice(&fs::read(std::env::var("DECAF_INPUT_TABLE").unwrap()).unwrap())
+            .unwrap();
+    let categories = table["categories"].as_array().unwrap();
+    let keys = table["keys"].as_array().unwrap();
+    let numeric = table["numeric"].as_array().unwrap();
+    assert_eq!((categories.len(), keys.len(), numeric.len()), (8, 255, 20));
+    let mut category_cases = String::new();
+    for (index, row) in categories.iter().enumerate() {
+        category_cases.push_str(&format!(
+            "builtin({index}, Category.{}, {});\n",
+            row[0].as_str().unwrap(),
+            row[1]
+        ));
+    }
+    let mut key_cases = String::new();
+    for row in keys {
+        let digit = numeric
+            .iter()
+            .find(|n| n[0] == row[1])
+            .map_or(-1, |n| n[1].as_i64().unwrap());
+        key_cases.push_str(&format!(
+            "key(Type.{}, {}, {}, {digit});\n",
+            row[0].as_str().unwrap(),
+            row[1],
+            row[2]
+        ));
+    }
+    let observer = write(
+        &w.path().join("observer/Order.java"),
+        r#"package observer;
+import java.util.List;
+import net.minecraft.client.KeyMapping.Category;
+public class Order {
+    public static List<?> categories() throws Exception {
+        var field = Category.class.getDeclaredField("SORT_ORDER");
+        field.setAccessible(true);
+        return (List<?>) field.get(null);
+    }
+}"#,
+    );
+    let support = w.path().join("support");
+    javac(&i.cp, &[observer], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
+    let source = r#"package fx;
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.InputConstants.Key;
+import com.mojang.blaze3d.platform.InputConstants.Type;
+import java.util.*;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+public class Inputs {
+    static void check(boolean value) { if (!value) throw new AssertionError(); }
+
+    static void duplicate(Identifier id) {
+        try { Category.register(id); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) {
+            check(ex.getMessage().equals(String.format(Locale.ROOT, @DUPLICATE@, id)));
+        }
+    }
+
+    static void builtin(int index, Category c, String path) throws Exception {
+        check(observer.Order.categories().get(index) == c);
+        check(c.id() == c.id() && c.id().equals(Identifier.withDefaultNamespace(path)));
+        duplicate(Identifier.withDefaultNamespace(path));
+    }
+
+    public static void categories() throws Exception {
+        @CATEGORIES@
+        List<?> order = observer.Order.categories();
+        check(order.size() == 8);
+        Identifier id = Identifier.parse("test:z");
+        Category first = Category.register(id);
+        check(first.id() == id && first == order.get(8));
+        Category empty = new Category(null);
+        check(empty.id() == null && empty.hashCode() == 0 && empty.equals(new Category(null)));
+        check(empty.toString().equals("Category[id=null]"));
+        Category equal = new Category(Identifier.parse("test:z"));
+        check(first != equal && first.equals(equal) && equal.equals(first));
+        check(!first.equals(null) && !first.equals(id) && !first.equals(Category.INVENTORY));
+        check(first.hashCode() == 31 * "test".hashCode() + "z".hashCode());
+        check(first.toString().equals("Category[id=test:z]"));
+        duplicate(equal.id());
+        check(order.size() == 9 && order.get(8) == first);
+        Category second = Category.register(Identifier.parse("aaa:z"));
+        Category third = Category.register(Identifier.parse("test:a"));
+        Category fourth = Category.register(Identifier.withDefaultNamespace("later"));
+        if (@FABRIC@) {
+            check(order.get(8) == fourth && order.get(9) == second);
+            check(order.get(10) == third && order.get(11) == first);
+        } else {
+            check(order.get(8) == first && order.get(9) == second);
+            check(order.get(10) == third && order.get(11) == fourth);
+        }
+        check(order == observer.Order.categories() && order.size() == 12);
+    }
+
+    static void key(Type type, int code, String name, int digit) {
+        Key k = InputConstants.getKey(name);
+        check(k == type.getOrCreate(code) && k == InputConstants.getKey(new String(name)));
+        check(k.getName() == name && k.toString() == name);
+        check(k.getValue() == code && k.getType() == type && k.equals(k));
+        check(k.hashCode() == Objects.hash(type, code));
+        check(k.getNumericKeyValue().orElse(-1) == digit);
+    }
+
+    public static void keys() {
+        check(InputConstants.UNKNOWN == Type.KEYBOARD.getOrCreate(0));
+        check(Type.values() != Type.values() && Type.values().length == 2);
+        check(Type.valueOf("MOUSE") == Type.values()[1] && Type.KEYBOARD == Type.values()[0]);
+        @KEYS@
+        Key a = Type.KEYBOARD.getOrCreate(-1234);
+        Key b = Type.MOUSE.getOrCreate(-1234);
+        check(a != b && !a.equals(b) && !a.equals(null));
+        check(a.getName() == a.toString() && a.getName().equals(@K@ + ".-1234"));
+        check(InputConstants.getKey(@K@ + ".-1234") == a);
+        check(InputConstants.getKey(@M@ + "?-1234") == b);
+        check(Type.MOUSE.getOrCreate(30).getNumericKeyValue().orElse(-1) == 1);
+        // A dynamic code can replace a built-in name without replacing its code entry.
+        Key one = InputConstants.getKey(@K@ + ".1");
+        check(one == Type.KEYBOARD.getOrCreate(30));
+        Key replacement = Type.KEYBOARD.getOrCreate(1);
+        check(one != replacement && InputConstants.getKey(@K@ + ".1") == replacement);
+        check(Type.KEYBOARD.getOrCreate(30) == one);
+        try { InputConstants.getKey(@K@ + ".oops"); throw new AssertionError(); }
+        catch (NumberFormatException ex) { check(ex.getMessage().equals("For input string: \"oops\"")); }
+        try { InputConstants.getKey((String) null); throw new AssertionError(); }
+        catch (NullPointerException ex) {
+            check(ex.getMessage().equals("Cannot invoke \"String.startsWith(String)\" because \"name\" is null"));
+        }
+        try { InputConstants.getKey("bogus"); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) { check(ex.getMessage().equals(@UNKNOWN@ + "bogus")); }
+    }
+
+    public static void display() { InputConstants.UNKNOWN.getDisplayName(); }
+    public static void mouse() { Type.MOUSE.getOrCreate(1).getDisplayName(); }
+    public static void label() { Category.INVENTORY.label(); }
+    public static void client() { net.minecraft.client.Minecraft.getInstance(); }
+}"#
+        .replace("@FABRIC@", if fabric { "true" } else { "false" })
+        .replace("@DUPLICATE@", &table["duplicate"].to_string())
+        .replace("@UNKNOWN@", &table["unknown"].to_string())
+        .replace("@CATEGORIES@", &category_cases)
+        .replace("@KEYS@", &key_cases)
+        .replace("@K@", &table["prefixes"][0].to_string())
+        .replace("@M@", &table["prefixes"][1].to_string());
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "localkeys",
+        None,
+        Some(("fx/Inputs.java", &source)),
+        json!({"main":["fx.Inputs::categories","fx.Inputs::keys","fx.Inputs::display",
+                       "fx.Inputs::mouse","fx.Inputs::label","fx.Inputs::client"]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
+    for row in r["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        if key.starts_with("com/mojang/blaze3d/platform/InputConstants")
+            || key.starts_with("net/minecraft/client/KeyMapping$Category#")
+        {
+            assert!(
+                key.contains("#getDisplayName(") || key.contains("#label("),
+                "{row}"
+            );
+        }
+    }
+    for (expected, count) in [
+        (
+            "com/mojang/blaze3d/platform/InputConstants$Key#getDisplayName()Lnet/minecraft/network/chat/Component;",
+            2,
+        ),
+        (
+            "net/minecraft/client/KeyMapping$Category#label()Lnet/minecraft/network/chat/Component;",
+            1,
+        ),
+        (
+            "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+            1,
+        ),
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([expected, count])),
+            "{}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
 /// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
 /// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
 /// The plugin should choose only the highest applicable version.
