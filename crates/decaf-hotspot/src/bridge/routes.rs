@@ -125,7 +125,7 @@ pub(super) enum DfuCodecCall {
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
-    RegistryByNameCodec { defaulted: bool },
+    RegistryByNameCodec { defaulted: bool, holder: bool },
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
@@ -197,10 +197,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             ) => Some(DfuCodecCall::StreamCodecApply),
             (
                 "net/minecraft/core/Registry" | "net/minecraft/core/DefaultedRegistry",
-                "byNameCodec",
+                "byNameCodec" | "holderByNameCodec",
                 "()Lcom/mojang/serialization/Codec;",
             ) => Some(DfuCodecCall::RegistryByNameCodec {
                 defaulted: m.owner == "net/minecraft/core/DefaultedRegistry",
+                holder: m.name == "holderByNameCodec",
             }),
             _ => None,
         };

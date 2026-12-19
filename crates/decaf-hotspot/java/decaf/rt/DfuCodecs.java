@@ -1393,15 +1393,34 @@ public final class DfuCodecs {
         return buildRegistryByNameLazyCodec(codecCls, dataResultCls, parent, owner, name, desc, null);
     }
 
-    /** Fresh wrapper for the inherited Registry default method. Keep the actual
+    static boolean exactMappedRegistry(Object registry, boolean defaulted) {
+        if (registry == null) return false;
+        try {
+            Class<?> cls = registry.getClass();
+            if (!Carriers.isShim(cls)) return false;
+            if (cls == Driver.classFor("net/minecraft/core/MappedRegistry")) {
+                return !defaulted && Carriers.pinnedClass(cls,
+                        "7f7c180537153efa534dd1299c3d133c83c16b740bfdba2dcda841182058643a");
+            }
+            return cls == Driver.classFor("net/minecraft/core/DefaultedMappedRegistry")
+                    && Carriers.pinnedClass(cls,
+                        "e94fecc160da3109fa3b2425a2a6c9dcbad87b412523d6cecf983922a4531677");
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    /** Both 26.3 Registry defaults use referenceHolderWithLifecycle and
+     * flatComapMap. Only their deferred lookup functions differ.
+     * Fresh wrapper for the inherited Registry default method. Keep the actual
      * registry in the lifecycle function, just as its capturing lambda does.
      * The existing registry leaf counts and refuses any encode or decode. */
-    public static Object registryByNameCodec(Object registry, boolean defaulted) throws Throwable {
+    public static Object registryByNameCodec(Object registry, boolean defaulted, boolean holder) throws Throwable {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
         Class<?> result = Class.forName("com.mojang.serialization.DataResult", true, parent);
         String owner = defaulted ? "net/minecraft/core/DefaultedRegistry" : REGISTRY;
-        return buildRegistryByNameLazyCodec(codec, result, parent, owner, "byNameCodec",
+        return buildRegistryByNameLazyCodec(codec, result, parent, owner, holder ? "holderByNameCodec" : "byNameCodec",
                 "()Lcom/mojang/serialization/Codec;", registry);
     }
 

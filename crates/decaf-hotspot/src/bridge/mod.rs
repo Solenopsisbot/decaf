@@ -4415,12 +4415,22 @@ impl State {
     /// The pinned mapped implementations inherit it unchanged. Never
     /// substitute it for an override on a mod-supplied implementation.
     fn dfu_receiver_matches(&mut self, call: DfuCodecCall, receiver: Option<&Value>) -> bool {
-        let DfuCodecCall::RegistryByNameCodec { defaulted } = call else {
+        let DfuCodecCall::RegistryByNameCodec { defaulted, .. } = call else {
             return true;
         };
         let Some(Value::Host(handle)) = receiver else {
             return false;
         };
+        // A mod may own a MappedRegistry outside the built-in root. The
+        // inherited defaults capture this object without reading any entries
+        // or its lifecycle. Check the actual parent class in supports_inputs.
+        // Its constructor stays counted and no host registry is installed.
+        if !defaulted
+            && handle.kind() == HostKind::JarObject
+            && handle.class() == Some("net/minecraft/core/MappedRegistry")
+        {
+            return receiver.is_some_and(java_allocated);
+        }
         if handle.kind() != HostKind::Registry
             || !handle.canonical()
             || !self.backend.host().is_strongly_reachable_handle(handle)
@@ -8052,6 +8062,19 @@ impl<'l> DfuCodecCallOp<'l> {
     /// The preflight copies the array and never invokes the supplied callback.
     /// Other inputs keep the ordinary counted-call and placeholder path.
     fn supports_inputs(&mut self, env: &mut JNIEnv<'l>) -> Result<bool, Fail> {
+        if let DfuCodecCall::RegistryByNameCodec { defaulted, .. } = self.call {
+            let [registry] = self.objs.as_slice() else {
+                return Ok(false);
+            };
+            return Ok(env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "exactMappedRegistry",
+                    "(Ljava/lang/Object;Z)Z",
+                    &[JValue::Object(registry), JValue::Bool(defaulted.into())],
+                )?
+                .z()?);
+        }
         if !matches!(self.call, DfuCodecCall::ByIdMapContinuous) {
             return Ok(true);
         }
@@ -8246,15 +8269,19 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
-            DfuCodecCall::RegistryByNameCodec { defaulted } => {
+            DfuCodecCall::RegistryByNameCodec { defaulted, holder } => {
                 let [registry] = self.objs.as_slice() else {
                     return Err(Fail::Refuse("byNameCodec expects a registry".into()));
                 };
                 env.call_static_method(
                     "decaf/rt/DfuCodecs",
                     self.call.factory_name(),
-                    "(Ljava/lang/Object;Z)Ljava/lang/Object;",
-                    &[JValue::Object(registry), JValue::Bool(defaulted.into())],
+                    "(Ljava/lang/Object;ZZ)Ljava/lang/Object;",
+                    &[
+                        JValue::Object(registry),
+                        JValue::Bool(defaulted.into()),
+                        JValue::Bool(holder.into()),
+                    ],
                 )?
                 .l()?
             }

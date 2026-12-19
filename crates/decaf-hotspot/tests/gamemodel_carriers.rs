@@ -8931,7 +8931,12 @@ public class RegistryCodec {{
         if (codec == next || codec.equals(next) || codec == defaulted)
             throw new AssertionError("byNameCodec reused a wrapper");
         String shape = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]";
-        for (Codec value : new Codec[] {codec, next, defaulted}) {
+        Codec holders = BuiltInRegistries.SOUND_EVENT.holderByNameCodec();
+        Codec other = BuiltInRegistries.ITEM.holderByNameCodec();
+        if (holders == other || holders == codec || other == defaulted
+                || holders == BuiltInRegistries.SOUND_EVENT.holderByNameCodec())
+            throw new AssertionError("holderByNameCodec reused wrapper");
+        for (Codec value : new Codec[] {codec, next, defaulted, holders, other}) {
             String text = value.toString();
             if (!text.matches(shape) || !("Field[id: " + text + "]").equals(value.fieldOf("id").toString()))
                 throw new AssertionError(text);
@@ -8941,6 +8946,40 @@ public class RegistryCodec {{
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let local = launch(
+        "registry_capture",
+        r#"
+        var key = net.minecraft.resources.ResourceKey.createRegistryKey(
+                net.minecraft.resources.Identifier.parse("test:captured"));
+        net.minecraft.core.Registry registry = new net.minecraft.core.MappedRegistry(key,
+                com.mojang.serialization.Lifecycle.stable());
+        Codec first = registry.byNameCodec();
+        if (first == registry.byNameCodec() || first.getClass() != codec.getClass())
+            throw new AssertionError("expected fresh wrapper");
+        Codec dispatch = first.dispatch(x -> { throw new AssertionError("eager type"); },
+                x -> { throw new AssertionError("eager codec"); });
+        if (!dispatch.fieldOf("type").keys(com.mojang.serialization.JavaOps.INSTANCE)
+                .distinct().toList().equals(java.util.List.of("type")))
+            throw new AssertionError("dispatch field");
+        "#,
+        &facts,
+    );
+    assert_eq!(local["failed"], serde_json::json!([]), "{local}");
+    let counts = hotspot_counts(&local);
+    assert_eq!(counts.len(), 1, "{local}");
+    assert!(counts[0].0.contains("MappedRegistry#<init>"), "{local}");
+    let holder = launch(
+        "holder_decode",
+        r#"BuiltInRegistries.ITEM.holderByNameCodec().parse(JsonOps.INSTANCE, new JsonPrimitive("demo:type"));"#,
+        &facts,
+    );
+    assert_eq!(holder["failed"].as_array().unwrap().len(), 1, "{holder}");
+    let counts = hotspot_counts(&holder);
+    assert_eq!(counts.len(), 1, "{holder}");
+    assert!(
+        counts[0].0.contains("DefaultedRegistry#holderByNameCodec"),
+        "{holder}"
+    );
     for (name, body) in [
         (
             "registry_decode",
@@ -15801,13 +15840,12 @@ public class CodecFields {{
     let placement = launch(
         "spreading_defaults",
         r#"
-        for (Object[] row : new Object[][] {
-            {FrequencyReductionMethod.CODEC, FrequencyReductionMethod.DEFAULT},
-            {RandomSpreadType.CODEC, RandomSpreadType.LINEAR}
-        }) {
-            MapCodec m = ((Codec)row[0]).optionalFieldOf("key", row[1]);
+        Codec[] codecs = {FrequencyReductionMethod.CODEC, RandomSpreadType.CODEC};
+        Object[] defaults = {FrequencyReductionMethod.DEFAULT, RandomSpreadType.LINEAR};
+        for (int i = 0; i < codecs.length; ++i) {
+            MapCodec m = codecs[i].optionalFieldOf("key", defaults[i]);
             if (!m.keys(JavaOps.INSTANCE).toList().equals(Codec.INT.optionalFieldOf("key", 4).keys(JavaOps.INSTANCE).toList())
-                    || m.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != row[1])
+                    || m.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != defaults[i])
                 throw new AssertionError("wrong enum default");
         }
         for (Codec codec : new Codec[]{ExclusionZone.CODEC, StructureProcessorType.LIST_CODEC}) {
