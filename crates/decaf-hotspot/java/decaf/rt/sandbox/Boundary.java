@@ -433,6 +433,12 @@ public final class Boundary {
         JulErrors.contain(handler);
     }
 
+    public static void checkManifestURL(String spec) {
+        if (CALLER_WALKER.getCallerClass().getClassLoader() instanceof ModClassLoader mod
+                && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return;
+        throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
+    }
+
     public static void checkInlineConstructor(String key) {
         if (InlineExecutor.inTask()) throw Bridge.refuse(key);
     }

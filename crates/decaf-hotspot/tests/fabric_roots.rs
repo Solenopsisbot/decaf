@@ -257,6 +257,10 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
     let nested = jar(&[
         ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
         ("probe/Nested.class", bytes("probe/Nested.class")),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nImplementation-Title: Nested\r\n\r\n".to_vec(),
+        ),
     ]);
     let mut entries = vec![
         ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
@@ -266,6 +270,10 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
             bytes("probe/SourceRoutes.class"),
         ),
         ("probe/Sibling.class", bytes("probe/Sibling.class")),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nImplementation-Title: SourceRoutes\r\n\r\n".to_vec(),
+        ),
     ];
     let staging = root.join("staging");
     fs::create_dir(&staging).unwrap();
@@ -319,17 +327,65 @@ public class Probe implements net.fabricmc.api.ModInitializer {{
         ),
     )
     .unwrap();
+    let negative = root.join("Counted.java");
+    fs::write(
+        &negative,
+        r#"package probe;
+public class Counted implements net.fabricmc.api.DedicatedServerModInitializer {
+    @SuppressWarnings("deprecation")
+    public void onInitializeServer() {
+        try {
+            Counted.class.getResource("Counted.class").openStream();
+            new java.net.URL("jar:file:/horizon/game/mods/missing.jar!/META-INF/MANIFEST.MF");
+            throw new AssertionError("foreign URL accepted");
+        } catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+}"#,
+    )
+    .unwrap();
     javac(
         &["-cp", &format!("{loader}:{}", classes.display())],
-        &[main],
+        &[main, negative],
         &classes,
     );
     entries.push(("probe/Probe.class", bytes("probe/Probe.class")));
+    entries.push(("probe/Counted.class", bytes("probe/Counted.class")));
     fs::write(&probe, jar(&entries)).unwrap();
-    let report = launch(&inputs, "main", &[probe]);
+    let report = launch(&inputs, "main", std::slice::from_ref(&probe));
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    let report = launch(&inputs, "server", std::slice::from_ref(&probe));
+    assert_eq!(
+        counted(&report).get("java/net/URL#openStream()Ljava/io/InputStream;"),
+        Some(&1),
+        "{report}"
+    );
+    assert!(
+        report["bridge_refusals"]
+            .to_string()
+            .contains("java/net/URL#<init>(Ljava/lang/String;)V"),
+        "{report}"
+    );
+    // Two selected files with the same basename cannot both be presented
+    // under mods/. The domain must refuse before a private host URL escapes.
+    let collision = root.join(PROBE_FILE);
+    fs::write(
+        &collision,
+        jar(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"other_root","version":"1.0.0"}"#.to_vec(),
+        )]),
+    )
+    .unwrap();
+    let report = launch(&inputs, "main", &[probe, collision]);
+    assert!(
+        report["bridge_refusals"]
+            .to_string()
+            .contains("no exact Fabric code source for probe.Sibling"),
+        "{report}"
+    );
 }
 
 #[test]

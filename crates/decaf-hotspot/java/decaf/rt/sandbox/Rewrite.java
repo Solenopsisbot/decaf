@@ -989,6 +989,11 @@ public final class Rewrite {
             if (gson) code.invokestatic(BOUNDARY, "madeGson", MethodTypeDesc.of(CD_void, CD_Object));
             return;
         }
+        if (site.owner.equals("java/net/URL")) {
+            code.dup().invokestatic(BOUNDARY, "checkManifestURL", MethodTypeDesc.of(CD_void, CD_String));
+            code.invokespecial(type, "<init>", ctor);
+            return;
+        }
         if (site.owner.equals("java/util/Timer")) {
             // A Timer starts its worker inside <init>. Check the daemon
             // argument before the JDK sees it, including constructor refs.

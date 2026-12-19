@@ -427,8 +427,11 @@ final class Policy {
             case "java/util/Scanner" -> name.equals("<init>") &&
                     (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))
                     ? Action.REFUSE : Action.PASS;
-            case "java/net/URL" -> name.equals("<init>") ? Action.REFUSE :
-                    urlLexical(name) ? Action.PASS : Action.COUNT;
+            case "java/net/URL" -> switch (name) {
+                case "<init>" -> type.equals("(Ljava/lang/String;)V") ? Action.INIT : Action.REFUSE;
+                case "openStream" -> Action.MODEL;
+                default -> urlLexical(name) ? Action.PASS : Action.COUNT;
+            };
             case "java/net/Socket" -> name.equals("<init>") ?
                     (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
             case "java/net/URLConnection", "java/net/HttpURLConnection" ->

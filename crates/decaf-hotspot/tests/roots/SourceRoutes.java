@@ -48,12 +48,23 @@ public final class SourceRoutes {
         check(text.equals(loaderVirtual.toString()));
         java.util.function.Function<String, URL> ref = owner::getResource;
         check(text.equals(ref.apply(name).toString()));
+        String prefix = text.substring(0, text.indexOf('!'));
+        @SuppressWarnings("deprecation")
+        URL manifest = new URL(prefix + "!/META-INF/MANIFEST.MF");
+        try (var stream = manifest.openStream()) {
+            String title = new java.util.jar.Manifest(stream).getMainAttributes().getValue("Implementation-Title");
+            check(owner.getSimpleName().equals(title));
+        }
         return location.toString() + "|" + text;
     }
 
     public static String render() throws Throwable {
         check(Sibling.class.getProtectionDomain() == SourceRoutes.class.getProtectionDomain());
         check(Nested.class.getProtectionDomain() != SourceRoutes.class.getProtectionDomain());
+        // The nested provider sorts before the root. Both archives contain this name.
+        URL metadata = SourceRoutes.class.getResource("/fabric.mod.json");
+        check(metadata.toString().equals("jar:" + Nested.class.getProtectionDomain()
+                .getCodeSource().getLocation() + "!/fabric.mod.json"));
         return describe(SourceRoutes.class) + "|" + describe(Nested.class);
     }
 }

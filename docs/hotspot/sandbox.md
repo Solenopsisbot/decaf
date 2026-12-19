@@ -234,7 +234,10 @@ answers depend on no host clock, time zone or locale (content reads, existence a
 the changes, which throw); every other `Files` member naming a jar path is counted, times and attributes included.
 `Files.getFileStore`, the file system's `provider`, `getFileStores`, and `close` stay counted because each would reach a host path.
 Selected Fabric mod classes expose their presented archive URLs through the protection domain and
-resource lookups. Unmapped domains remain counted or refused. The presented install's own files (`/horizon/game/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
+resource lookups. Unmapped domains remain counted or refused.
+The String URL constructor accepts a selected archive's exact manifest URL. Its `openStream`
+uses the loader's private table of known archive entries. No mod path is resolved on the host.
+Other String URL constructions refuse. Other streams and connections remain counted. The presented install's own files (`/horizon/game/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
 marked unknown in the default model, so calls on them are counted. See
 [fabric.md](fabric.md), "Mod roots".
 

@@ -1,6 +1,7 @@
 package decaf.rt;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -15,6 +16,7 @@ import java.util.Map;
 public final class FabricSources {
     private record Source(int rank, CodeSource code) {}
     private final Map<String, Source> sources = new HashMap<>();
+    private final Map<String, URL> manifests = new HashMap<>();
 
     FabricSources(String[] pairs) throws IOException {
         for (int i = 0; i < pairs.length; i += 2) {
@@ -26,6 +28,31 @@ public final class FabricSources {
             if (sources.putIfAbsent(key, new Source(i, code)) != null) {
                 sources.put(key, new Source(i, null));
             }
+        }
+        for (var entry : sources.entrySet()) {
+            CodeSource code = entry.getValue().code;
+            if (code == null || entry.getKey().contains("!/")) continue;
+            String suffix = "!/META-INF/MANIFEST.MF";
+            String presented = "jar:" + code.getLocation() + suffix;
+            URL privateUrl = URI.create("jar:" + entry.getKey() + suffix).toURL();
+            manifests.put(presented, privateUrl);
+        }
+    }
+
+    public boolean isManifest(String spec) { return manifests.containsKey(spec); }
+
+    /** Only the exact, selected archive and literal manifest entry can be opened.
+     * Never resolve a path supplied by the mod. Use the real JarURLInputStream
+     * so Manifest parsing, stream identity, mark/reset and close are JDK 25's. */
+    public InputStream openManifest(URL url) {
+        if (!url.getProtocol().equals("jar") || url.getRef() != null) return null;
+        URL selected = manifests.get("jar:" + url.getFile());
+        if (selected == null) return null;
+        try {
+            return selected.openStream();
+        } catch (IOException | SecurityException failure) {
+            // Even the message of an IOException can contain the private path.
+            throw Bridge.refuse("unavailable Fabric jar manifest");
         }
     }
 

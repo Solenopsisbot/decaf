@@ -192,6 +192,13 @@ final class Models {
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
         if (owner.equals("java/util/concurrent/Executors")) return ModThreads.executor(name, desc, args);
         if (owner.equals("java/net/http/HttpClient")) return OfflineHttpClient.builder();
+        if (owner.equals("java/net/URL") && name.equals("openStream")) {
+            if (loader instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                var stream = mod.fabricSources().openManifest((URL) args[0]);
+                if (stream != null) return stream;
+            }
+            return Boundary.counted(owner, name, desc, java.io.InputStream.class);
+        }
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);

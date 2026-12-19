@@ -552,6 +552,8 @@ public final class LibraryGen {
             // H6 ("File streams"): a mod's `new FileOutputStream(...)` is modelled, because the
             // rewrite swaps the class; a library's own runs unrewritten and opens a host file.
             if (action == Policy.Action.MODEL && name.equals("<init>")) action = Policy.Action.REFUSE;
+            // Only a rewritten URL constructor checks the calling loader's exact manifest table.
+            if (action == Policy.Action.INIT && declared.equals("java/net/URL")) action = Policy.Action.REFUSE;
             // Realpack-r20 (Policy.serviceClassExact): a `Class` member's GUARD only counts it on
             // the Mixin service's class, at a mod's own site. A library's reflection runs
             // unrewritten, as it did when these were PASS, so it is no sink here (the route
