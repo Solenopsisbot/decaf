@@ -1153,6 +1153,61 @@ public class Access {
     );
 }
 
+/// The pinned shims have no initialized category order, key maps or client.
+/// Even a discarded result must stop before allocating an empty final shim.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_missing_initializers_count_the_producer() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "stateprobe",
+        None,
+        Some((
+            "fx/State.java",
+            r#"package fx;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+import com.mojang.blaze3d.platform.InputConstants;
+public class State {
+    public static void inventory() { Object unused = Category.INVENTORY; }
+    public static void custom() { Category.register(Identifier.parse("probe:new")); }
+    public static void key() { Object unused = InputConstants.UNKNOWN; }
+    public static void client() { net.minecraft.client.Minecraft.getInstance(); }
+}"#,
+        )),
+        json!({"main":["fx.State::inventory","fx.State::custom","fx.State::key","fx.State::client"]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+        "com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key;",
+        "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "missing {field}: {}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+}
+
 /// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
 /// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
 /// The plugin should choose only the highest applicable version.

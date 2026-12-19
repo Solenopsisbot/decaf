@@ -4386,6 +4386,30 @@ impl State {
         route: &Route,
         answer: Value,
     ) -> Result<Value, Fail> {
+        // Vanilla's constructors and initializers establish the client singleton,
+        // Category.SORT_ORDER and Key.NAME_MAP. The client host's markers carry
+        // none of this state. Refuse at the producer: the normal final-shim
+        // placeholder path would allocate an uninitialized Key or Category.
+        if matches!(
+            route.result.as_ref(),
+            "Lnet/minecraft/client/KeyMapping$Category;"
+                | "Lcom/mojang/blaze3d/platform/InputConstants$Key;"
+                | "Lnet/minecraft/client/Minecraft;"
+        ) && self.pinned_fabric_surface()
+            && let Value::Host(handle) = &answer
+            && matches!(handle.kind(), HostKind::GameValue | HostKind::GameSingleton)
+        {
+            let member = &route.member;
+            self.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(member)
+                .map_err(native_fail)?;
+            return Err(Fail::Placeholder(format!(
+                "{}#{}{}",
+                member.owner, member.name, member.descriptor
+            )));
+        }
         if let Value::Host(handle) = &answer
             && (requires_exact_shim(handle.kind()) || is_chat_handle(handle))
             && !self.is_bound_color_record(&answer)
