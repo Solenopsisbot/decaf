@@ -5163,7 +5163,7 @@ public class T4Mod {
 }
 
 /// R13 regressions (Fabric + NeoForge live on HotSpot with `ShimGen --full`):
-/// - B1/B2: narrow main case (bound canonical `Holder$Reference` + non-null patch) succeeds on
+/// - B1/B2: the vanilla item/count constructor with implicit empty patch succeeds on
 ///   both loaders; `Holder.direct(AIR)`, `createStandAlone`, null patch, NeoForge extra
 ///   `ItemStackTemplate` constructors, and `ItemStack(direct|standalone)` are all counted/refused.
 /// - Item 2 (`<init>` fallback): unmodelled game constructor (`new Vec2(1f, 2f)`) is counted/refused.
@@ -5362,8 +5362,8 @@ public interface PayloadTypeRegistry<B> {
         ),
     ];
 
-    // 1. Main case (bound canonical Holder$Reference + non-null EMPTY patch) stays exact & clean
-    // on BOTH Fabric and NeoForge.
+    // 1. The vanilla Item/count overload supplies its own empty patch. It does
+    // not have to read an unauthenticated static from this synthetic surface.
     let main_body = r#"
         ResourceKey<Item> stoneKey = ResourceKey.create(
             Registries.ITEM, Identifier.withDefaultNamespace("stone"));
@@ -5371,7 +5371,7 @@ public interface PayloadTypeRegistry<B> {
         Holder<Item> direct = Holder.direct(Items.STONE);
         Holder.Reference<Item> stoneBound = Items.STONE.builtInRegistryHolder();
 
-        ItemStackTemplate tpl = new ItemStackTemplate(stoneBound, 2, DataComponentPatch.EMPTY);
+        ItemStackTemplate tpl = new ItemStackTemplate(Items.STONE, 2);
         check(tpl.item() == stoneBound, "bound template.item() == stoneBound");
         check(tpl.typeHolder() == stoneBound, "bound template.typeHolder() == stoneBound");
         check(tpl.count() == 2, "bound template.count() == 2");
@@ -5466,6 +5466,26 @@ public class {name}Nf {{
     };
 
     for stage in ["main", "neoforge"] {
+        // Only the pinned Fabric surface can authenticate the exact EMPTY singleton.
+        // A generated lookalike must count the read and refuse at the constructor.
+        let unpinned = run_case(
+            "R13Unpinned",
+            stage,
+            "new ItemStackTemplate(Items.STONE.builtInRegistryHolder(), 2, DataComponentPatch.EMPTY);",
+        );
+        let empty = "net/minecraft/core/component/DataComponentPatch#EMPTYLnet/minecraft/core/component/DataComponentPatch;";
+        assert_eq!(
+            hotspot_counts(&unpinned),
+            [(empty.to_owned(), 1)],
+            "{unpinned}"
+        );
+        assert!(
+            unpinned["failed"][0].as_str().is_some_and(|failure| {
+                failure.contains("ItemStackTemplate#<init>") && failure.contains(empty)
+            }),
+            "{unpinned}"
+        );
+
         let hs = run_case("R13Main", stage, main_body);
         assert_eq!(
             hs["failed"],

@@ -71473,12 +71473,10 @@ mandatory = true
             host.block_properties(&plain),
             Some(BTreeMap::from([("explosionResistance".into(), "0".into())]))
         );
-        assert_eq!(
-            host.unknown_host_call_count(),
-            2,
-            "{:?}",
-            host.unknown_host_calls()
-        );
+        // The declaration carries resistance but cannot carry the requested sound.
+        assert_eq!(host.unknown_host_call_count(), 3);
+        let omitted = "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds";
+        assert!(host.unknown_host_calls().contains(&(omitted.to_owned(), 1)));
     }
 
     const R18_ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
