@@ -132,6 +132,7 @@ public final class FileStreams {
      */
     public static Class<?> jdkClass(Class<?> type) {
         if (type == null) return null;
+        if (ModThreads.isStageClass(type)) return java.util.concurrent.CompletableFuture.class;
         // Stage 1 (B2'b, m9): CommonPoolWorker stands in for ForkJoinPool's internal
         // InnocuousForkJoinWorkerThread; exposing its real class would leak Decaf's class name.
         if (ModThreads.isCommonPoolWorkerClass(type)) {

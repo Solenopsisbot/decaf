@@ -7938,7 +7938,7 @@ fn native_call<'l, T: Copy>(
     body: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> T {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = decaf_hotspot::native::boundary(env, fallback, |env| match retrying(env, body) {
+    let out = worker_boundary(env, fallback, |env| match retrying(env, body) {
         Ok(answer) => answer,
         Err(fail) => {
             native_failure(env, fail, site);
@@ -10368,7 +10368,7 @@ extern "system" fn hot(mut env: JNIEnv, _c: JClass, x: jlong) -> jlong {
 }
 
 extern "system" fn check_admitted(mut env: JNIEnv, _class: JClass) {
-    decaf_hotspot::native::boundary(&mut env, (), |env| {
+    worker_boundary(&mut env, (), |env| {
         if let Err(fail) = check_thread().and_then(|()| check_active()) {
             reject(env, fail);
         }

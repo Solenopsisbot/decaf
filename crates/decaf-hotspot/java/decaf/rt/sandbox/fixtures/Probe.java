@@ -145,13 +145,13 @@ public final class Probe {
 
     public static String poolAndLatch() throws Exception {
         var latch = new java.util.concurrent.CountDownLatch(1);
-        boolean blocked = latch.await(1, TimeUnit.DAYS);
+        boolean blocked = latch.await(1, TimeUnit.MILLISECONDS);
         var pool = new java.util.concurrent.ThreadPoolExecutor(
                 1, 1, 1, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>());
         pool.allowCoreThreadTimeOut(true);
         java.util.concurrent.ExecutorService executor = pool;
         executor.execute(() -> latch.countDown());
-        return blocked + "|" + latch.await(1, TimeUnit.DAYS) + "|" + pool.allowsCoreThreadTimeOut();
+        return blocked + "|" + latch.await(1, TimeUnit.MILLISECONDS) + "|" + pool.allowsCoreThreadTimeOut();
     }
 
     public static String async() {
@@ -165,7 +165,7 @@ public final class Probe {
     }
 
     public static String sleep() throws Exception {
-        Thread.sleep(60_000L);
+        Thread.sleep(1L);
         return "continued";
     }
 

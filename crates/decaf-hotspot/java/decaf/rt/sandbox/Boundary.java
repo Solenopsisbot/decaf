@@ -1410,9 +1410,20 @@ public final class Boundary {
                     ModThreads.countThreadProtocol(owner, name, desc);
                 return (Object) originalArray.invokeExact(args);
             }
-            if (receiver instanceof ThreadPoolExecutor pool && ModThreads.supervised(pool)) {
+            if (owner.equals("java/util/concurrent/ConcurrentHashMap")) {
+                if ((long) args[1] != Long.MAX_VALUE) return counted(owner, name, desc, result);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/util/concurrent/CompletableFuture")
+                    || owner.equals("java/util/concurrent/CompletionStage")
+                    || (receiver instanceof java.util.concurrent.Future<?> && owner.endsWith("Future"))
+                    || owner.equals("java/util/concurrent/FutureTask")) {
+                return ModThreads.futureCall(owner, name, desc, result, originalArray, args);
+            }
+            if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
                 switch (name) {
-                    case "getThreadFactory": return ModThreads.unwrapFactory(pool.getThreadFactory());
+                    case "getThreadFactory": return ModThreads.unwrapFactory(((ThreadPoolExecutor) pool).getThreadFactory());
+                    case "submit": return ModThreads.submit(pool, args);
                     case "execute": ModThreads.execute(pool, (Runnable) args[1]); return null;
                     case "awaitTermination": ModThreads.countThreadProtocol(owner, name, desc); break;
                     case "shutdown", "isShutdown", "isTerminated", "getCorePoolSize": break;
@@ -1897,11 +1908,7 @@ public final class Boundary {
                 }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
-                if (receiver.getClass() == ThreadPoolExecutor.class) {
-                    // JDK construction validates the parameters but creates no workers.
-                    // Work through the Executor interface uses the interpreter's inline rule.
-                    args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
-                } else if (!Models.isLocalModel(receiver)) {
+                if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
                 }
             } else if (receiver instanceof StackWalker.StackFrame frame && name.equals("getByteCodeIndex")) {

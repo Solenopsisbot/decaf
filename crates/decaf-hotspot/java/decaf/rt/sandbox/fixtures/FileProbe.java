@@ -935,7 +935,7 @@ public final class FileProbe {
      * counted either way: while the reader is open (rule 4) and after it was collected (the
      * file stays unknown), so the answer does not depend on GC timing. The stat of another file
      * in between carries any collected marker to the session (JDK 25: "true|opened"); Decaf
-     * counts `System.gc` and `Thread.sleep`, which set the epoch, so the stat is counted too.
+     * counts `System.gc`, which sets the epoch, so the stat is counted too.
      */
     public static String r7Collected() throws Exception {
         Path p = Path.of("config/h6-fs-r7-gc.txt");

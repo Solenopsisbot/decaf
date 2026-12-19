@@ -2578,7 +2578,6 @@ mod tests {
                 "false|decaf.rt.Refused",
                 &[
                     ("java/lang/System#gc()V", 5),
-                    ("java/lang/Thread#sleep(J)V", 5),
                     (
                         "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,

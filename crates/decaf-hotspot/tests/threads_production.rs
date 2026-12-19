@@ -36,13 +36,13 @@ public class Real {
                 go.await();
                 check(Thread.currentThread() == this && getPriority() == 4 && !isDaemon());
                 if (mode == 3) Files.writeString(FILE, "worker");
-                else result = Files.readString(Path.of("./config/race"));
+                else result = Files.readString(FILE);
             } catch (Throwable t) { result = t.toString(); }
         }
     }
 
     static void files(int mode) throws Exception {
-        Files.createDirectories(FILE.getParent());
+        Files.createDirectories(Path.of("config"));
         Files.writeString(FILE, "old");
         CountDownLatch go = new CountDownLatch(1);
         Reader reader = new Reader(mode, go);
@@ -62,6 +62,40 @@ public class Real {
             check(new File("missing").listFiles(f -> true) == null);
             check("new".equals(Files.readString(FILE)));
         } else Files.exists(FILE);
+    }
+
+    static void futures() throws Exception {
+        var local = new ThreadLocal<String>();
+        local.set("dispatch");
+        var main = Thread.currentThread();
+        var loader = main.getContextClassLoader();
+        var pool = Executors.newSingleThreadExecutor();
+        var ran = new java.util.concurrent.atomic.AtomicBoolean();
+        CompletableFuture.runAsync(() -> {
+            check(main != Thread.currentThread() && local.get() == null);
+            check(Thread.currentThread().getContextClassLoader() == loader);
+            check(!Thread.currentThread().isDaemon());
+            ran.set(true);
+        }, pool).get();
+        check(ran.get());
+        Future<Integer> submitted = pool.submit(() -> 42);
+        check(submitted.get() == 42 && submitted.resultNow() == 42);
+        for (int i = 0; i < 200; i++) {
+            var f = CompletableFuture.supplyAsync(() -> Thread.currentThread() instanceof ForkJoinWorkerThread);
+            check(f.join() && f.state() == Future.State.SUCCESS && f.resultNow());
+        }
+        var other = CompletableFuture.runAsync(() -> check(Thread.currentThread() != main));
+        var f = CompletableFuture.supplyAsync(() -> 17, pool);
+        CompletableFuture.allOf(other, f).join();
+        check(f.getNow(-1) == 17 && other.isDone());
+        var polled = CompletableFuture.supplyAsync(() -> 22, pool);
+        polled.state();
+        polled.state();
+        check(polled.get(10, TimeUnit.SECONDS) == 22);
+        check(polled.isDone());
+        check(polled.join() == 22 && polled.resultNow() == 22);
+        check(new File("missing").listFiles(f1 -> true) == null);
+        pool.shutdown();
     }
 
     static final CountDownLatch ready = new CountDownLatch(4);
@@ -97,6 +131,7 @@ public class Real {
     }
     public static void run(int mode) throws Exception {
         if (mode < 4) files(mode);
+        else if (mode == 4) futures();
         else opening();
     }
 }"#;
@@ -143,7 +178,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in 0..=4 {
+            for mode in 0..=5 {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -156,13 +191,19 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         JValue::Int(mode),
                     ],
                 )
-                .map_err(|_| format!("mode {mode}: {}", rt::java_error(env)))?;
+                .map_err(|_| {
+                    let error = rt::java_error(env);
+                    let rows = rt::off_thread_counts_for(sid);
+                    let detail =
+                        rt::close_empty_session().map(|(_, _, _, host)| host.unknown_host_calls());
+                    format!("mode {mode}: {error}, {rows:?}, {detail:?}")
+                })?;
                 let poison = rt::finish_window(env)?;
                 let rows = rt::off_thread_counts_for(sid);
                 let (count, refused, outside, host) = rt::close_empty_session()?;
                 let keys = host.unknown_host_calls();
                 assert_eq!((refused, outside), (0, 0), "mode {mode}: {keys:?}");
-                assert_eq!(poison.is_some(), mode == 4, "mode {mode}: {poison:?}");
+                assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
                     0 => assert_eq!(count, 0, "{keys:?}"),
                     1..=3 => {
@@ -182,6 +223,15 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                                 && *n == 1),
                             "{rows:?}"
                         );
+                    }
+                    4 => {
+                        assert_eq!(count, 3, "{keys:?}");
+                        for key in ["#state(", "#isDone(", "#get(J"] {
+                            assert!(
+                                keys.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                                "{keys:?}"
+                            );
+                        }
                     }
                     _ => {
                         assert_eq!(count, 5, "{keys:?}");

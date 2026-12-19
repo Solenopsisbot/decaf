@@ -316,15 +316,24 @@ final class Policy {
             };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
                 case "<init>" -> Action.INIT;
-                case "execute", "getThreadFactory", "shutdown", "isShutdown", "isTerminated",
+                case "execute", "submit", "getThreadFactory", "shutdown", "isShutdown", "isTerminated",
                         "awaitTermination", "getCorePoolSize" -> Action.GUARD;
                 case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.GUARD : Action.PASS;
-            case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage" ->
-                    name.contains("Async") || name.equals("orTimeout") || name.equals("completeOnTimeout")
-                            || name.equals("delayedExecutor") ? Action.COUNT : Action.PASS;
+            case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage",
+                    "java/util/concurrent/Future", "java/util/concurrent/FutureTask",
+                    "java/util/concurrent/RunnableFuture", "java/util/concurrent/ScheduledFuture" -> switch (name) {
+                case "runAsync", "supplyAsync", "join", "get", "getNow", "isDone", "state", "resultNow",
+                        "exceptionNow", "isCompletedExceptionally", "isCancelled", "allOf", "anyOf",
+                        "thenApply", "thenAccept", "thenRun", "whenComplete", "handle", "exceptionally",
+                        "thenCompose", "exceptionallyCompose", "thenCombine", "thenAcceptBoth", "runAfterBoth",
+                        "obtrudeValue", "obtrudeException", "getNumberOfDependents" -> Action.GUARD;
+                case "orTimeout", "completeOnTimeout", "delayedExecutor", "defaultExecutor",
+                        "copy", "minimalCompletionStage" -> Action.COUNT;
+                default -> name.contains("Async") || name.contains("Either") ? Action.COUNT : Action.PASS;
+            };
             case "java/util/concurrent/Executor", "java/util/concurrent/ExecutorService",
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
@@ -552,7 +561,7 @@ final class Policy {
                     name.equals("setDefault") ? Action.COUNT : Action.PASS;
             case "java/util/concurrent/ConcurrentHashMap" ->
                     type.startsWith("(J") && (name.startsWith("forEach") || name.startsWith("search")
-                            || name.startsWith("reduce")) ? Action.COUNT : Action.PASS;
+                            || name.startsWith("reduce")) ? Action.GUARD : Action.PASS;
             case "java/util/Collections" ->
                     name.equals("shuffle") && type.equals("(Ljava/util/List;)V") ? Action.COUNT : Action.PASS;
             case "java/util/ServiceLoader" -> switch (name) {
