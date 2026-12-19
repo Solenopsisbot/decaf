@@ -11,15 +11,22 @@ import org.objectweb.asm.ClassReader;
 
 /** Selection only. Never add the local installation to a class path or cache its bytes. */
 final class OriginalTags {
-    private static final Set<String> TARGETS = Set.of(
-        "net.minecraft.world.level.storage.ValueInput",
-        "net.minecraft.world.level.storage.ValueOutput",
-        "net.minecraft.world.level.storage.TagValueInput",
-        "net.minecraft.world.level.storage.TagValueOutput",
-        "net.minecraft.nbt.CompoundTag",
-        "net.minecraft.nbt.CompoundTag$1",
-        "net.minecraft.nbt.ListTag",
-        "net.minecraft.nbt.NbtAccounter");
+    private static final Set<String> TARGETS = switch (System.getProperty("decaf.probe.family", "tags")) {
+        case "vectors" -> Set.of("net.minecraft.core.Vec3i", "net.minecraft.world.phys.Vec3",
+                "net.minecraft.core.BlockPos");
+        case "keys" -> Set.of("net.minecraft.tags.TagKey", "net.minecraft.resources.Identifier",
+                "net.minecraft.resources.ResourceKey");
+        case "tags" -> Set.of(
+                "net.minecraft.world.level.storage.ValueInput",
+                "net.minecraft.world.level.storage.ValueOutput",
+                "net.minecraft.world.level.storage.TagValueInput",
+                "net.minecraft.world.level.storage.TagValueOutput",
+                "net.minecraft.nbt.CompoundTag",
+                "net.minecraft.nbt.CompoundTag$1",
+                "net.minecraft.nbt.ListTag",
+                "net.minecraft.nbt.NbtAccounter");
+        default -> throw new IllegalArgumentException("Unknown value family");
+    };
     static final Map<String, byte[]> originals = read();
 
     private static Map<String, byte[]> read() {

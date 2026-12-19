@@ -1,8 +1,8 @@
-# Tag selection probe
+# Value-family selection probe
 
 This is a disposable CLI experiment for the 26.3 server pack. It measures the first prerequisite
-for original value bodies. Can Sponge Mixin prepare all eight directly targeted tag and storage
-classes with exact selection? It stops both arms **before target definition**. A refusal is
+for original value bodies. Can Sponge Mixin prepare every target and its required
+companions with exact selection? It stops both arms **before target definition**. A refusal is
 intentional. Check the counters inside the refusal to distinguish an uncertain selection from
 the forced measurement endpoint.
 
@@ -25,10 +25,11 @@ Keep all input paths absolute. Preserve the pinned resolver class path. Use a fr
 process for each invocation. The cwd, reports and rewrite cache must be local scratch.
 
 ```bash
+family=tags  # tags, vectors or keys
 for arm in control originals; do
     dir="$OUT/$arm"
     mkdir "$dir" || exit 1
-    opts="-Ddecaf.rewrite.cache=$dir/rewrites"
+    opts="-Ddecaf.rewrite.cache=$dir/rewrites -Ddecaf.probe.family=$family"
     if [[ $arm == originals ]]; then opts="$opts -Ddecaf.probe.jar=$GAME"; fi
     for phase in cold warm; do
         (cd "$dir" && unshare -rn env HOME="$dir" DECAF_JVM_PROFILE=lowmem \
@@ -46,7 +47,10 @@ platform class. Check the JSON verdict, failure and `mixin.selection_counted` ev
 the launcher exits successfully. For an independent class-load check, add
 `-Xlog:class+load=info:file=classes.log:uptime:filecount=0` in a separate run.
 
-The control retains normal filtering. The other arm supplies eight allowlisted original
+The control retains normal filtering. The default family covers the eight tag and storage
+classes. The `vectors` arm selects Vec3i, Vec3 and the BlockPos subclass. The `keys` arm
+selects TagKey and its ResourceKey and Identifier components. Use a new output directory
+for each family. The original-input arm supplies only the allowlisted original
 classfiles to the Mixin bytecode service and admits their declarations to selection.
 The service returns a clone from memory. No target is written, placed on a loader search
 path, or passed to a class definer. The probe records candidates and the actual prepared
@@ -61,6 +65,6 @@ that accidentally read game bytes and a refusal at a different launch stage.
 
 ```bash
 python3 crates/decaf-hotspot/tools/tag_selection/check_pair.py \
-    "$OUT/control/cold.json" "$OUT/control/cold.log" \
+    --family "$family" "$OUT/control/cold.json" "$OUT/control/cold.log" \
     "$OUT/originals/cold.json" "$OUT/originals/cold.log"
 ```
