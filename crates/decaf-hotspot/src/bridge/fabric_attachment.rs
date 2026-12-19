@@ -15,6 +15,7 @@ const BUILDER: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$
 const TYPE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentType";
 const CODEC_CLASS: &str = "com/mojang/serialization/Codec";
 const CODEC: &str = "decaf$attachmentCodec";
+const INITIALIZER: &str = "decaf$attachmentInitializer";
 const UNCERTAIN: &str = "decaf$attachmentUncertain";
 const FACTORY: &str = "decaf$attachmentFactory";
 const IDENTIFIER: &str = "decaf$attachmentId";
@@ -28,6 +29,7 @@ pub(crate) enum AttachmentOutput<'l> {
         key: String,
         identifier: JObject<'l>,
         codec: JObject<'l>,
+        initializer: JObject<'l>,
     },
 }
 
@@ -39,6 +41,8 @@ pub(super) enum AttachmentCall {
     Identifier,
     Codec,
     IsPersistent,
+    SetInitializer,
+    Initializer,
     UnsupportedSetter,
 }
 
@@ -95,9 +99,16 @@ impl State {
                 "()Lcom/mojang/serialization/Codec;",
             ) => AttachmentCall::Codec,
             (RouteKind::Virtual, TYPE, "isPersistent", "()Z") => AttachmentCall::IsPersistent,
-            (RouteKind::Virtual, BUILDER, "syncWith" | "initializer", _) => {
-                AttachmentCall::UnsupportedSetter
+            (
+                RouteKind::Virtual,
+                BUILDER,
+                "initializer",
+                "(Ljava/util/function/Supplier;)Lnet/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder;",
+            ) => AttachmentCall::SetInitializer,
+            (RouteKind::Virtual, TYPE, "initializer", "()Ljava/util/function/Supplier;") => {
+                AttachmentCall::Initializer
             }
+            (RouteKind::Virtual, BUILDER, "syncWith", _) => AttachmentCall::UnsupportedSetter,
             _ => return None,
         };
         let row = self.facts.try_member(id as usize)?;
@@ -261,14 +272,13 @@ impl AttachmentCall {
         }
         let builder = matches!(
             self,
-            Self::Persistent | Self::Build | Self::UnsupportedSetter
+            Self::Persistent | Self::Build | Self::SetInitializer | Self::UnsupportedSetter
         );
         let Some(receiver) = state.attachment_receiver(env, recv, builder)? else {
             return Ok(None);
         };
         if self == Self::UnsupportedSetter {
-            // An initializer or a sync predicate would introduce more
-            // captures and a separate syncable-attachments registry.
+            // syncWith changes size checks and a separate syncable registry.
             state
                 .backend
                 .session()
@@ -284,6 +294,8 @@ impl AttachmentCall {
             }
             let stored = if self == Self::Identifier {
                 id
+            } else if self == Self::Initializer {
+                env.get_field(recv, INITIALIZER, OBJECT)?.l()?
             } else {
                 env.get_field(recv, CODEC, OBJECT)?.l()?
             };
@@ -299,14 +311,37 @@ impl AttachmentCall {
             return Err(Fail::Throw {
                 class: "java/lang/NullPointerException".into(),
                 message: Some(
-                    if self == Self::Persistent {
-                        "codec cannot be null"
-                    } else {
-                        "identifier cannot be null"
+                    match self {
+                        Self::Persistent => "codec cannot be null",
+                        Self::SetInitializer => "initializer cannot be null",
+                        _ => "identifier cannot be null",
                     }
                     .into(),
                 ),
             });
+        }
+        if self == Self::SetInitializer {
+            // Fabric 2.2.37 BuilderImpl.initializer only stores the supplier.
+            // Keep it in Java, including its captures, without invoking it.
+            if !state.is_instance_of(env, &arg, "java/util/function/Supplier")? {
+                return Ok(None);
+            }
+            let Value::Host(handle) = &receiver else {
+                unreachable!()
+            };
+            env.set_field(recv, INITIALIZER, OBJECT, JValue::Object(&arg))?;
+            state.backend.host_calls += 1;
+            state
+                .backend
+                .host()
+                .note_content_builder(ContentBuilderEvent::Flag {
+                    kind: ContentBuilderKind::Attachment,
+                    builder: handle.key().into(),
+                    flag: "initializer",
+                    codec: None,
+                    predicate: None,
+                });
+            return Ok(Some(Produced::Value(receiver, result())));
         }
         let input = state.decode_value(env, &arg, &route.params[0])?;
         if self == Self::Persistent {
@@ -387,6 +422,7 @@ impl AttachmentCall {
             return Ok(None);
         }
         let codec = env.get_field(recv, CODEC, OBJECT)?.l()?;
+        let initializer = env.get_field(recv, INITIALIZER, OBJECT)?.l()?;
         let key = identifier.key().to_owned();
         let before = state.backend.host().registrations().len();
         let answer = state
@@ -420,6 +456,7 @@ impl AttachmentCall {
                 key,
                 identifier: arg,
                 codec,
+                initializer,
             };
             return Ok(Some(Produced::Attachment(
                 answer,
@@ -453,11 +490,13 @@ impl AttachmentOutput<'_> {
                 key,
                 identifier,
                 codec,
+                initializer,
             } => {
                 if !verified_carrier(env, object, false)? {
                     return Err(Fail::Refuse("unverified attachment type carrier".into()));
                 }
                 env.set_field(object, CODEC, OBJECT, JValue::Object(codec))?;
+                env.set_field(object, INITIALIZER, OBJECT, JValue::Object(initializer))?;
                 env.set_field(object, IDENTIFIER, OBJECT, JValue::Object(identifier))?;
                 let latest = env.new_global_ref(object)?;
                 if let Some((_, old)) = state.fabric_attachments.get_mut(key) {

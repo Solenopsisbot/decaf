@@ -6990,23 +6990,39 @@ public class AttachmentMapping {{
 
     let initializer = launch(
         "attachment_initializer",
-        "AttachmentRegistry.<Integer>builder().initializer(() -> {throw new AssertionError();}).buildAndRegister(id);",
+        r#"
+        java.util.function.Supplier<Integer> first = () -> { throw new AssertionError("early call"); };
+        int[] calls = {0};
+        java.util.function.Supplier<Integer> second = () -> ++calls[0];
+        var b = AttachmentRegistry.<Integer>builder();
+        var empty = b.buildAndRegister(Identifier.fromNamespaceAndPath("probe", "no_initializer"));
+        if (b.initializer(first) != b) throw new AssertionError("builder identity");
+        try {
+            b.initializer(null);
+            throw new AssertionError("null accepted");
+        } catch (NullPointerException expected) {
+            if (!"initializer cannot be null".equals(expected.getMessage())) throw expected;
+        }
+        var saved = b.buildAndRegister(id);
+        var changed = b.initializer(second).persistent(Codec.INT)
+                .buildAndRegister(Identifier.fromNamespaceAndPath("probe", "second"));
+        if (empty.initializer() != null || saved.initializer() != first || changed.initializer() != second
+                || changed.persistenceCodec() != Codec.INT || calls[0] != 0 || changed.initializer().get() != 1)
+            throw new AssertionError("initializer snapshot");
+        "#,
         &facts,
     );
     assert_eq!(
-        initializer["registrations"],
+        initializer["failed"],
         serde_json::json!([]),
         "{initializer}"
     );
     assert_eq!(
-        initializer["failed"].as_array().unwrap().len(),
-        1,
+        initializer["registrations"].as_array().unwrap().len(),
+        3,
         "{initializer}"
     );
-    assert_eq!(hotspot_counts(&initializer), [(
-        "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder#initializer(Ljava/util/function/Supplier;)Lnet/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder;".to_string(),
-        1
-    )], "{initializer}");
+    assert!(hotspot_counts(&initializer).is_empty(), "{initializer}");
 
     let changed = s.dir.join(tag).join("different-facts.txt");
     let mut text = fs::read(&facts).unwrap();

@@ -1127,6 +1127,7 @@ public final class Carriers {
                 int privateField = java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC;
                 if (api.equals(ATTACHMENT_BUILDER) || api.equals(ATTACHMENT_TYPE)) {
                     cb.withField("decaf$attachmentCodec", CD_Object, privateField);
+                    cb.withField("decaf$attachmentInitializer", CD_Object, privateField);
                     if (api.equals(ATTACHMENT_BUILDER)) {
                         cb.withField("decaf$attachmentFactory", CD_boolean, privateField);
                         cb.withField("decaf$attachmentUncertain", CD_boolean, privateField);
