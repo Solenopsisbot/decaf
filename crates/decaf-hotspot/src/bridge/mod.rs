@@ -2989,6 +2989,9 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
+        if handle.is_parsed_fabric_version() {
+            return false;
+        }
         if matches!(
             handle.class(),
             Some(GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
@@ -6477,6 +6480,7 @@ impl Backend {
                 | HostKind::GameRuleCategory
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
+                || h.is_parsed_fabric_version()
                 || transfer::static_root(h)
                 || self.host().verified_rule_handle(h));
         let before = (route.reference_result()
@@ -8212,7 +8216,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
         pin: PinPolicy::Always(
-            "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (Version.parse is counted, so every live SemanticVersionImpl handle is a mod metadata version)",
+            "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (fresh Version.parse results are excluded by should_session_pin)",
         ),
         why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
     },

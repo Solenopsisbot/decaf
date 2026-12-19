@@ -947,6 +947,64 @@ public final class Check implements net.fabricmc.api.ModInitializer {
         );
     }
 }
+
+#[test]
+#[ignore = "requires pinned Fabric Loader, Fabric API, runtime and release shims"]
+fn client_version_parse_matches_loader() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.Version;
+import net.fabricmc.loader.api.SemanticVersion;
+public final class Versions {
+    public static void main(String[] args) throws Exception { check(); }
+    public static void check() throws Exception {
+        Version v = Version.parse("0.9.4+mc26.3");
+        Version minimum = Version.parse("0.7.0");
+        if (v == Version.parse("0.9.4+mc26.3")) throw new AssertionError("identity");
+        var semantic = SemanticVersion.parse("0.9.4");
+        if (semantic == SemanticVersion.parse("0.9.4") || semantic.compareTo(v) != 0)
+            throw new AssertionError("semantic");
+        int greater = v.compareTo(minimum);
+        if (greater != 1) throw new AssertionError(greater);
+        if (minimum.compareTo(v) != -1) throw new AssertionError("less");
+        if (v.compareTo(Version.parse("0.9.4.0")) != 0) throw new AssertionError("build");
+        if (!v.getClass().getName().equals("net.fabricmc.loader.impl.util.version.SemanticVersionImpl"))
+            throw new AssertionError(v.getClass().getName());
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "versionprobe",
+        None,
+        Some(("fx/Versions.java", probe)),
+        json!({"main":["fx.Versions::check"]}),
+    );
+    let loader = std::env::var("DECAF_FABRIC_LOADER_JAR").unwrap();
+    let oracle = Command::new("java")
+        .args(["-cp", &format!("{loader}:{}", jar.display()), "fx.Versions"])
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let l = launch_report(&i, w.path(), "versions", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    for row in l.report["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        assert!(
+            !key.contains("Version#parse")
+                && !key.contains("VersionImpl#compareTo")
+                && !key.contains("Comparable#compareTo"),
+            "{row}"
+        );
+    }
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);

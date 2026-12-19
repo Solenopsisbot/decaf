@@ -585,8 +585,7 @@ pub enum HostKind {
     ArtifactVersion,
     /// `java.util.UUID`: key its canonical text (`host_jdk_value.rs`).
     Uuid,
-    /// Fabric Loader's `SemanticVersion`: key its version text, one of the texts
-    /// `fabric_version.rs` has an oracle row for.
+    /// Fabric Loader's `SemanticVersion`: provider id or fresh allocation number, then version text.
     FabricVersion,
     /// `java.time.Duration`: key its nanoseconds (`host_jdk_value.rs`).
     Duration,
@@ -2767,7 +2766,8 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed(crate::fabric_version::SEMANTIC_VERSION_IMPL),
         // Keyed by `(mod_id, version_text)`: each mod's metadata keeps one stored final
         // Version field (`getVersion() == getVersion()`), while distinct mods with the
-        // same version text have distinct keys and distinct objects.
+        // same version text have distinct keys and distinct objects. Fresh parser
+        // results have an allocation number in place of the provider id.
         canonical: always_canonical,
         methods: &crate::fabric_version::METHODS,
     },
