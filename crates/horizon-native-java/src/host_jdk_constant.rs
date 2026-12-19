@@ -79,6 +79,13 @@ pub(crate) fn coding_error_action_name(value: &Value) -> Option<&str> {
     key_of(value, HostKind::CodingErrorAction)
 }
 
+/// `CodingErrorAction`'s three constants (`IGNORE`, `REPLACE`, `REPORT`).
+pub(crate) fn coding_error_action_static(r: &crate::MethodRef) -> Option<Value> {
+    (r.owner == "java/nio/charset/CodingErrorAction"
+        && matches!(r.name.as_str(), "IGNORE" | "REPLACE" | "REPORT"))
+    .then(|| coding_error_action(&r.name))
+}
+
 const STACK_WALKER_OPTIONS: [&str; 4] = [
     "RETAIN_CLASS_REFERENCE",
     "DROP_METHOD_INFO",
