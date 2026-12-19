@@ -1142,6 +1142,8 @@ impl crate::runtime::StdHost {
                 // named colours, including fromLegacyFormat aliases.
                 (handle.key().starts_with("sound-event/") && handle.key().ends_with("#static"))
                     || (handle.chat_value_class().is_some() && handle.canonical())
+                    // A game static's own object (`BlockPos.ZERO`) is held by its class.
+                    || handle.static_root().is_some()
             }
             // A data component registry holds the built type itself, never its mutable builder.
             HostKind::JarObject => {

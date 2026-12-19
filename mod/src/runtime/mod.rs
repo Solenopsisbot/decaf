@@ -12180,7 +12180,14 @@ impl Host for StdHost {
             && r.name == "ZERO"
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
         {
-            return Ok(game_object::server_value("block-pos/0,0,0".into()));
+            // `BlockPos.<clinit>` stores one `new BlockPos(0, 0, 0)`; every read is that
+            // object (w1220-p1 capture: `ZERO.immutable() == ZERO`, a fresh equal position
+            // is a distinct object, `ZERO != Vec3i.ZERO`). The key keeps `equals`,
+            // `hashCode` and the coordinates field-based; the root proves `==`.
+            return Ok(game_object::static_server_value(
+                "block-pos/0,0,0".into(),
+                "BlockPos.ZERO",
+            ));
         }
         if let Some(value) = vanilla_entity_types::static_field(r) {
             return Ok(value);
