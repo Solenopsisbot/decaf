@@ -158,6 +158,7 @@ final class FabricClassLoader extends ModClassLoader {
     private static final String INDIGO_SHA256 =
             "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
     private final boolean indigo;
+    private final boolean clientMods;
 
     private static boolean selectsIndigo(String side, String[] rows) {
         if (!"CLIENT".equals(side)) return false;
@@ -248,9 +249,11 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+        clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
@@ -489,10 +492,17 @@ final class FabricClassLoader extends ModClassLoader {
     // Decaf's own entrypoint query joins the methods a weave rewrites: the JDK dispatches a
     // proxy itself, so the query reaches the host's declarations instead. Hooked directly into
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
+    private boolean clientModList(InvokeInstruction call) {
+        return clientMods && call.opcode() == Opcode.INVOKEINTERFACE
+                && call.owner().asInternalName().equals("net/fabricmc/loader/api/FabricLoader")
+                && call.name().equalsString("getAllMods")
+                && call.type().equalsString("()Ljava/util/Collection;");
+    }
+
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
         if (!(element instanceof InvokeInstruction call)) return false;
-        return launchArgumentsQuery(call)
+        return clientModList(call) || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
                 || invokeEntrypointsQuery(call)
@@ -503,6 +513,13 @@ final class FabricClassLoader extends ModClassLoader {
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
         if (element instanceof InvokeInstruction call) {
+            if (clientModList(call)) {
+                code.dup();
+                super.rewrite(code, element, source, siteOffset, sandboxPass);
+                code.invokestatic(ENTRYPOINTS, "clientModList", MethodTypeDesc.ofDescriptor(
+                        "(Ljava/lang/Object;Ljava/util/Collection;)Ljava/util/Collection;"));
+                return;
+            }
             String container;
             if (launchArgumentsQuery(call) && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {
                 // Preserve symbolic owner resolution through this loader's load guards.

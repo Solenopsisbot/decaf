@@ -6,6 +6,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -452,6 +453,20 @@ public final class Entrypoints {
         }
         return (String[]) call(Class.forName(FABRIC_LOADER, false, Driver.loader)
                 .getMethod("getLaunchArguments", boolean.class), loader, sanitize);
+    }
+
+    /**
+     * Loader 0.20.1 returns Collections.unmodifiableList(mods) on every call.
+     * Its ArrayList is complete before plugin selection. Iterate the host view
+     * in loader order, retaining the pinned container identities. The JDK runs
+     * the resulting stream lazily, including every predicate and mapper.
+     */
+    public static Collection<?> clientModList(Object loader, Collection<?> mods) throws Throwable {
+        if (!(loader instanceof decaf.rt.HostCarrier) || decaf.rt.Placeholders.isPlaceholder(mods)
+                || !real(loader, "getAllMods", "()Ljava/util/Collection;")) return mods;
+        var copy = new ArrayList<>();
+        for (Object mod : mods) copy.add(mod);
+        return Collections.unmodifiableList(copy);
     }
 
     private static final String FABRIC_LOADER = "net.fabricmc.loader.api.FabricLoader";

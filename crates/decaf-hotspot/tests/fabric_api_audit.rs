@@ -1005,6 +1005,59 @@ public final class Versions {
     }
 }
 
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mod_list_stream_is_lazy() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.FabricLoader;
+import java.util.*;
+public final class ModList {
+    static int predicates, mappers;
+    public static void check() {
+        var loader = FabricLoader.getInstance();
+        var mods = loader.getAllMods();
+        var again = loader.getAllMods();
+        var stream = mods.stream().filter(m -> {
+            predicates++;
+            return m.getMetadata().getId().equals("listprobe");
+        }).map(m -> { mappers++; return m; });
+        if (predicates != 0 || mappers != 0) throw new AssertionError("eager");
+        var found = stream.findFirst().orElseThrow();
+        if (mods == again || mods.getClass() != Collections.unmodifiableList(new ArrayList<>()).getClass())
+            throw new AssertionError("list identity or class");
+        int n = 0;
+        var it = again.iterator();
+        for (var m : mods) {
+            if (m != it.next()) throw new AssertionError("changed mod order or identity");
+            n++;
+            if (found == m) break;
+        }
+        if (predicates != n || mappers != 1 || found != loader.getModContainer("listprobe").orElseThrow())
+            throw new AssertionError("short circuit or container identity");
+        try { mods.clear(); throw new AssertionError("mutable"); }
+        catch (UnsupportedOperationException expected) {}
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "listprobe",
+        None,
+        Some(("fx/ModList.java", probe)),
+        json!({"main":["fx.ModList::check"]}),
+    );
+    let l = launch_report(&i, w.path(), "modlist", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    assert!(
+        !l.report["unknown_host_calls"]
+            .to_string()
+            .contains("java/util/stream/Stream#")
+    );
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);
