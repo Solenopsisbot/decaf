@@ -3758,6 +3758,407 @@ public class HashProbe implements ModInitializer {
     );
 }
 
+/// The field's canonical host value can be stored without exposing a Java codec. A stored
+/// field read, a branch join and direct observation still need an actual JVM Codec.
+#[test]
+fn data_component_registration_retains_exact_inputs_and_builder_identity() {
+    let Some(mut inputs) = inputs() else {
+        return;
+    };
+    let work = work("data-component");
+    let src = work.0.join("src/probe/ComponentProbe.java");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(&src, r#"
+package probe;
+
+import com.mojang.serialization.Codec;
+import net.minecraft.core.Registry;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponentType.Builder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.resources.Identifier;
+
+@SuppressWarnings({"unchecked", "rawtypes"})
+public class ComponentProbe {
+    static boolean choose;
+    static volatile Object sink;
+    static void collectControl() {
+        var weak = new java.lang.ref.WeakReference<>(new Object());
+        for (int i = 0; weak.get() != null; i++) {
+            if (i == 1_000_000) throw new AssertionError("no collection under allocation pressure");
+            sink = new byte[1 << 16];
+        }
+        sink = null;
+    }
+    static java.lang.ref.WeakReference<Codec> assign(Builder b) {
+        Codec fresh = Codec.STRING.xmap(s -> s, s -> s);
+        if (b.persistent(fresh) != b || b.networkSynchronized(UUIDUtil.STREAM_CODEC) != b)
+            throw new AssertionError("builder identity");
+        return new java.lang.ref.WeakReference<>(fresh);
+    }
+    static void retainInputs(Builder b) {
+        var weak = assign(b);
+        collectControl();
+        if (weak.get() == null) throw new AssertionError("builder lost codec");
+        DataComponentType first = b.build();
+        b.persistent(Codec.STRING);
+        collectControl();
+        if (weak.get() == null || weak.get() != first.codec())
+            throw new AssertionError("snapshot lost codec");
+    }
+    public static void retained() {
+        retainInputs(DataComponentType.builder());
+    }
+    public static void raw() {
+        retainInputs(new Builder());
+    }
+    public static void rawField() {
+        new Builder().persistent(UUIDUtil.CODEC).build();
+    }
+    public static void stream() {
+        Builder b = DataComponentType.builder();
+        if (b.networkSynchronized(net.minecraft.world.item.component.CustomData.STREAM_CODEC) != b)
+            throw new AssertionError("network builder identity");
+        DataComponentType first = b.build();
+        DataComponentType second = b.networkSynchronized(UUIDUtil.STREAM_CODEC).ignoreSwapAnimation().build();
+        if (first == second || first.ignoreSwapAnimation() || !second.ignoreSwapAnimation()
+                || second.streamCodec() != UUIDUtil.STREAM_CODEC)
+            throw new AssertionError("stream snapshot");
+        if (Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                Identifier.fromNamespaceAndPath("probe", "wire"), first) != first)
+            throw new AssertionError("registration identity");
+    }
+    public static void storedStream() {
+        Builder b = DataComponentType.builder();
+        var codec = net.minecraft.world.item.component.CustomData.STREAM_CODEC;
+        b.networkSynchronized(codec).build();
+    }
+    public static void readStream() {
+        Builder b = DataComponentType.builder();
+        b.networkSynchronized(net.minecraft.world.item.component.CustomData.STREAM_CODEC)
+                .build().streamCodec().toString();
+    }
+    public static void unknownBuilder() {
+        Builder b = DataComponentType.builder();
+        b.persistent(net.minecraft.world.item.component.CustomData.CODEC)
+                .networkSynchronized(net.minecraft.world.item.component.CustomData.STREAM_CODEC).build();
+    }
+    // Discard a counted setter result. A later build through the saved
+    // receiver must not resurrect the old input or lose the other one.
+    public static void overwrittenPersistent() {
+        Builder b = DataComponentType.builder().persistent(Codec.INT);
+        b.networkSynchronized(UUIDUtil.STREAM_CODEC);
+        DataComponentType original = b.build();
+        Codec opaque = net.minecraft.world.item.component.CustomData.CODEC;
+        b.persistent(opaque);
+        DataComponentType uncertain = b.build();
+        DataComponentType restored = b.persistent(Codec.STRING).build();
+        if (original.codec() != Codec.INT || restored.codec() != Codec.STRING
+                || uncertain.streamCodec() != UUIDUtil.STREAM_CODEC)
+            throw new AssertionError("persistent invalidation escaped its slot");
+        uncertain.codec().toString();
+    }
+    public static void overwrittenNetwork() {
+        Builder b = DataComponentType.builder().persistent(Codec.INT);
+        b.networkSynchronized(UUIDUtil.STREAM_CODEC);
+        DataComponentType original = b.build();
+        var opaque = net.minecraft.world.item.component.CustomData.STREAM_CODEC;
+        b.networkSynchronized(opaque);
+        DataComponentType uncertain = b.build();
+        DataComponentType restored = b.networkSynchronized(ByteBufCodecs.VAR_LONG).build();
+        if (original.streamCodec() != UUIDUtil.STREAM_CODEC
+                || restored.streamCodec() != ByteBufCodecs.VAR_LONG || uncertain.codec() != Codec.INT)
+            throw new AssertionError("network invalidation escaped its slot");
+        uncertain.streamCodec().toString();
+    }
+    public static void register() {
+        Builder b = DataComponentType.builder();
+        if (b.persistent(UUIDUtil.CODEC) != b || b.networkSynchronized(UUIDUtil.STREAM_CODEC) != b)
+            throw new AssertionError("builder identity");
+        DataComponentType first = b.build();
+        Codec derived = Codec.STRING.xmap(s -> s, s -> s);
+        DataComponentType second = b.persistent(derived).networkSynchronized(ByteBufCodecs.VAR_LONG)
+                .ignoreSwapAnimation().build();
+        if (first == second || first.ignoreSwapAnimation() || !second.ignoreSwapAnimation()
+                || first.streamCodec() != UUIDUtil.STREAM_CODEC || second.streamCodec() != ByteBufCodecs.VAR_LONG
+                || second.codec() != derived || first.isTransient())
+            throw new AssertionError("build snapshots");
+        if (Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                Identifier.fromNamespaceAndPath("probe", "saved"), first) != first)
+            throw new AssertionError("registration identity");
+        verifyHolders();
+    }
+
+    static net.minecraft.core.Holder byId, byKey;
+    static volatile Object pressure;
+
+    // Neither the builder nor either component has escaped to an ordinary strong field.
+    static java.lang.ref.WeakReference<?>[] registerHolders() {
+        Codec first = Codec.STRING.xmap(s -> s, s -> s);
+        Codec second = Codec.STRING.xmap(s -> s, s -> s);
+        Builder b = DataComponentType.builder().persistent(first)
+                .networkSynchronized(ByteBufCodecs.VAR_LONG);
+        DataComponentType one = b.build();
+        DataComponentType two = b.persistent(second).build();
+        byId = Registry.registerForHolder(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                Identifier.fromNamespaceAndPath("probe", "by_id"), one);
+        byKey = Registry.registerForHolder(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                net.minecraft.resources.ResourceKey.create(
+                        net.minecraft.core.registries.Registries.DATA_COMPONENT_TYPE,
+                        Identifier.fromNamespaceAndPath("probe", "by_key")), two);
+        return new java.lang.ref.WeakReference<?>[] {
+                new java.lang.ref.WeakReference<>(one), new java.lang.ref.WeakReference<>(first),
+                new java.lang.ref.WeakReference<>(two), new java.lang.ref.WeakReference<>(second),
+                new java.lang.ref.WeakReference<>(new Object()) };
+    }
+
+    static void verifyHolders() {
+        var refs = registerHolders();
+        for (int i = 0; refs[4].get() != null; i++) {
+            if (i == 1_000_000) throw new AssertionError("no collection under allocation pressure");
+            pressure = new byte[1 << 16];
+        }
+        pressure = null;
+        for (int i = 0; i < 4; i++)
+            if (refs[i].get() == null) throw new AssertionError("holder lost object " + i);
+        var one = (DataComponentType) byId.value();
+        var two = (DataComponentType) byKey.value();
+        if (one != refs[0].get() || one.codec() != refs[1].get()
+                || two != refs[2].get() || two.codec() != refs[3].get() || one == two)
+            throw new AssertionError("registration re-minted a component or codec");
+    }
+
+    public static void compound() {
+        Builder b = DataComponentType.builder();
+        DataComponentType type = b.persistent(net.minecraft.nbt.CompoundTag.CODEC).build();
+        if (type.isTransient() || type.ignoreSwapAnimation())
+            throw new AssertionError("compound flags");
+        if (Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                Identifier.fromNamespaceAndPath("probe", "compound"), type) != type)
+            throw new AssertionError("compound registration identity");
+    }
+    public static void storedCompound() {
+        Builder b = DataComponentType.builder();
+        Codec codec = net.minecraft.nbt.CompoundTag.CODEC;
+        b.persistent(codec).build();
+    }
+    public static void readCompound() {
+        Builder b = DataComponentType.builder();
+        b.persistent(net.minecraft.nbt.CompoundTag.CODEC).build().codec().toString();
+    }
+    public static void stored() {
+        Builder b = DataComponentType.builder();
+        Codec codec = UUIDUtil.CODEC;
+        b.persistent(codec).build();
+    }
+    public static void joined() {
+        Builder b = DataComponentType.builder();
+        b.persistent(choose ? Codec.STRING : UUIDUtil.CODEC).build();
+    }
+    public static void nullReceiver() {
+        Builder b = null;
+        b.persistent(UUIDUtil.CODEC).build();
+    }
+    public static void sibling() {
+        Builder b = DataComponentType.builder();
+        b.persistent(UUIDUtil.CODEC_SET).build();
+    }
+    public static void readBack() {
+        Builder b = DataComponentType.builder();
+        b.persistent(UUIDUtil.CODEC).networkSynchronized(UUIDUtil.STREAM_CODEC).build().codec().toString();
+    }
+    public static void cached() {
+        Builder b = DataComponentType.builder();
+        b.persistent(Codec.STRING).cacheEncoding().build().codec().toString();
+    }
+}
+"#).unwrap();
+    let classes = work.0.join("classes");
+    fs::create_dir_all(&classes).unwrap();
+    let cp = format!("{}:{}", inputs.cp, inputs.loader.display());
+    javac(&["-cp", &cp], &[src], &classes);
+    let meta = serde_json::json!({
+        "schemaVersion": 1, "id": "component_probe", "version": "1.0.0",
+        "entrypoints": {
+            "register":["probe.ComponentProbe::register"],
+            "retained":["probe.ComponentProbe::retained"],
+            "raw":["probe.ComponentProbe::raw"],
+            "raw_field":["probe.ComponentProbe::rawField"],
+            "stream":["probe.ComponentProbe::stream"],
+            "stored_stream":["probe.ComponentProbe::storedStream"],
+            "read_stream":["probe.ComponentProbe::readStream"],
+            "unknown_builder":["probe.ComponentProbe::unknownBuilder"],
+            "overwritten_persistent":["probe.ComponentProbe::overwrittenPersistent"],
+            "overwritten_network":["probe.ComponentProbe::overwrittenNetwork"],
+            "compound":["probe.ComponentProbe::compound"],
+            "stored_compound":["probe.ComponentProbe::storedCompound"],
+            "read_compound":["probe.ComponentProbe::readCompound"],
+            "stored":["probe.ComponentProbe::stored"],
+            "joined":["probe.ComponentProbe::joined"],
+            "null_receiver":["probe.ComponentProbe::nullReceiver"],
+            "sibling":["probe.ComponentProbe::sibling"],
+            "read_back":["probe.ComponentProbe::readBack"],
+            "cached":["probe.ComponentProbe::cached"]
+        }
+    });
+    let jars = [work.0.join("probe.jar")];
+    fs::write(
+        &jars[0],
+        jar(&[
+            ("fabric.mod.json", meta.to_string().into_bytes()),
+            (
+                "probe/ComponentProbe.class",
+                fs::read(classes.join("probe/ComponentProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let report = launch(&inputs, "register", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+    assert!(
+        report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["registry"] == "minecraft:data_component_type"
+                && row["id"] == "probe:saved"
+                && row["typed"] == true),
+        "{report}"
+    );
+
+    let report = launch(&inputs, "retained", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+    let report = launch(&inputs, "raw", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 0, "{report}");
+    // The constructor still follows its own counted host route.
+    assert_eq!(
+        counted(&report),
+        BTreeMap::from([(
+            "net/minecraft/core/component/DataComponentType$Builder#<init>()V".to_owned(),
+            1
+        )]),
+        "{report}"
+    );
+    let report = launch(&inputs, "stream", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+    assert!(
+        report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["registry"] == "minecraft:data_component_type"
+                && row["id"] == "probe:wire"
+                && row["typed"] == true),
+        "{report}"
+    );
+    const CUSTOM: &str =
+        "net/minecraft/world/item/component/CustomData#CODECLcom/mojang/serialization/Codec;";
+    const WIRE: &str = "net/minecraft/world/item/component/CustomData#STREAM_CODECLnet/minecraft/network/codec/StreamCodec;";
+    const STREAM_GETTER: &str = "net/minecraft/core/component/DataComponentType#streamCodec()Lnet/minecraft/network/codec/StreamCodec;";
+    let report = launch(&inputs, "unknown_builder", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(counted(&report).get(CUSTOM), Some(&1), "{report}");
+    assert_eq!(counted(&report).get(WIRE), Some(&1), "{report}");
+
+    let report = launch(&inputs, "compound", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+    assert!(
+        report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["registry"] == "minecraft:data_component_type"
+                && row["id"] == "probe:compound"
+                && row["typed"] == true),
+        "{report}"
+    );
+    const COMPOUND: &str = "net/minecraft/nbt/CompoundTag#CODECLcom/mojang/serialization/Codec;";
+    const FIELD: &str = "net/minecraft/core/UUIDUtil#CODECLcom/mojang/serialization/Codec;";
+    const GETTER: &str =
+        "net/minecraft/core/component/DataComponentType#codec()Lcom/mojang/serialization/Codec;";
+    for (case, producer, setter, getter) in [
+        (
+            "overwritten_persistent",
+            CUSTOM,
+            "persistent(Lcom/mojang/serialization/Codec;)",
+            GETTER,
+        ),
+        (
+            "overwritten_network",
+            WIRE,
+            "networkSynchronized(Lnet/minecraft/network/codec/StreamCodec;)",
+            STREAM_GETTER,
+        ),
+    ] {
+        let report = launch(&inputs, case, &jars);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{case}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(getter),
+            "{case}: {report}"
+        );
+        let builder = "net/minecraft/core/component/DataComponentType$Builder";
+        assert_eq!(
+            counted(&report),
+            BTreeMap::from([
+                (producer.to_owned(), 1),
+                (format!("{builder}#{setter}L{builder};"), 1),
+                (getter.to_owned(), 1),
+            ]),
+            "{case}: {report}"
+        );
+    }
+    for (case, member) in [
+        ("stored", FIELD),
+        ("stored_compound", COMPOUND),
+        ("read_compound", GETTER),
+        ("raw_field", FIELD),
+        ("stored_stream", WIRE),
+        ("read_stream", STREAM_GETTER),
+        ("joined", FIELD),
+        ("null_receiver", FIELD),
+        (
+            "sibling",
+            "net/minecraft/core/UUIDUtil#CODEC_SETLcom/mojang/serialization/Codec;",
+        ),
+        ("read_back", GETTER),
+        ("cached", GETTER),
+    ] {
+        let report = launch(&inputs, case, &jars);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(counted(&report).get(member), Some(&1), "{report}");
+    }
+    let mut facts = fs::read(&inputs.facts).unwrap();
+    facts.push(b'\n');
+    inputs.facts = work.0.join("unpinned.txt");
+    fs::write(&inputs.facts, facts).unwrap();
+    // The raw constructor no longer establishes provenance with these facts.
+    // The real Java DFU object alone cannot authorize dispatch through a builder.
+    let report = launch(&inputs, "raw", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        counted(&report).get("net/minecraft/core/component/DataComponentType$Builder#<init>()V"),
+        Some(&1),
+        "{report}"
+    );
+    assert_eq!(counted(&report).get("net/minecraft/core/component/DataComponentType$Builder#persistent(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;"), Some(&1), "{report}");
+    let report = launch(&inputs, "compound", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(counted(&report).get(COMPOUND), Some(&1), "{report}");
+    let report = launch(&inputs, "stream", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(counted(&report).get(WIRE), Some(&1), "{report}");
+    let report = launch(&inputs, "register", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(counted(&report).get(FIELD), Some(&1), "{report}");
+}
+
 /// Inline tasks must count before entering library code that uses caller thread locals.
 /// Use permitted inputs so a property or stream refusal cannot mask a missing task guard.
 #[test]

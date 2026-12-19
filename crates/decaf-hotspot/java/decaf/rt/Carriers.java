@@ -705,6 +705,44 @@ public final class Carriers {
         }
     }
 
+    // A Java new Builder() uses the shim itself, including the private fields ShimGen
+    // kept. Validate the writable shape before the bridge attaches the same two roots.
+    static boolean isDataBuilderShim(Class<?> base) {
+        try {
+            if (base != load("net/minecraft/core/component/DataComponentType$Builder")
+                    || !isShim(base)
+                    || !pinnedClass(base, "e815e72aa566b8c842eabbbd0a80ddf6a52756f3eddf34f939b1ddcfbfca0ba6")) return false;
+            var codec = base.getDeclaredField("codec");
+            var stream = base.getDeclaredField("streamCodec");
+            return codec.getModifiers() == Modifier.PRIVATE && stream.getModifiers() == Modifier.PRIVATE
+                    && codec.getType() == load("com/mojang/serialization/Codec")
+                    && stream.getType() == load("net/minecraft/network/codec/StreamCodec");
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    // Generated Fabric fdcd7c055. Pin the declaring classes of both stubs whose
+    // intermediate JVM crossing the adjacent codec setter can omit.
+    // Tags match set_component_codec. An unverified source takes the original instructions.
+    static int componentCodecSource(Class<?> base, Class<?> owner) {
+        try {
+            if (!isDataBuilderShim(base) || !isShim(owner)) return -1;
+            String name = internal(owner);
+            return switch (name) {
+                case "net/minecraft/core/UUIDUtil" -> owner == load(name)
+                        && pinnedClass(owner, "795e2a3acad96a278f3377608739855860365435a85607ca66bbd06022a3d0de") ? 0 : -1;
+                case "net/minecraft/world/item/component/CustomData" -> owner == load(name)
+                        && pinnedClass(owner, "53ec21b33a8695fabf7f5efa4a56603fd3c63d54b697b83c333e3b18893d541b") ? 1 : -1;
+                case "net/minecraft/nbt/CompoundTag" -> owner == load(name)
+                        && pinnedClass(owner, "cb5a3d280f8949d99773755b5e2f551763e1bb4c78f20ee8698b3f73e951629a") ? 2 : -1;
+                default -> -1;
+            };
+        } catch (Exception | LinkageError unavailable) {
+            return -1;
+        }
+    }
+
     static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
         if (cls == null || cls.getClassLoader() != Carriers.class.getClassLoader()) return false;
         try (var stream = cls.getResourceAsStream("/" + internal(cls) + ".class")) {
@@ -1091,6 +1129,16 @@ public final class Carriers {
                     || spec.interfaces.contains(java.util.Iterator.class)) {
                 cb.withField("decaf$serverLevels", CD_Object.arrayType(),
                         java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
+            }
+
+            // Keep explicit codec arguments alive with the builder and each built type.
+            // Fields rather than a global pin also allow cycles through a captured builder.
+            if (spec.unknownClass && (spec.superclass.getName().equals(
+                    "net.minecraft.core.component.DataComponentType$Builder")
+                    || spec.interfaces.stream().anyMatch(i -> i.getName().equals(
+                            "net.minecraft.core.component.DataComponentType")))) {
+                cb.withField("decaf$persistentCodec", CD_Object, ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
+                cb.withField("decaf$networkCodec", CD_Object, ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
             }
 
             Set<String> emitted = new HashSet<>();

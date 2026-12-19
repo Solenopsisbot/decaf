@@ -477,6 +477,10 @@ pub(super) enum Keeps {
     /// The argument, when the model accepted the call: `InterModComms.sendTo`
     /// keeps its supplier only when it answers `true`.
     Accepted(usize),
+    /// A registration returning a holder may also retain a built component type.
+    RegisteredComponent(usize),
+    /// Invalidate a previous root when a codec setter only counted.
+    BuilderCodec,
     Release(usize),
     /// A builder keeps one handler of each `role`. The argument is pinned, and
     /// the handler the same builder kept before this call is released: the
@@ -493,6 +497,32 @@ const ATTACHMENT_BUILDER: &str = "net/neoforged/neoforge/attachment/AttachmentTy
 
 impl Keeps {
     fn new(kind: RouteKind, m: &MethodRef, params: &[String]) -> Self {
+        if kind == RouteKind::Virtual
+            && horizon_native_java::ContentBuilderEvent::is_codec_setter(m)
+        {
+            return Self::BuilderCodec;
+        }
+        match (
+            kind,
+            m.owner.as_str(),
+            m.name.as_str(),
+            m.descriptor.as_str(),
+        ) {
+            (
+                RouteKind::Static,
+                "net/minecraft/core/Registry",
+                "registerForHolder",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                | "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+            ) => return Self::RegisteredComponent(2),
+            (
+                RouteKind::Virtual,
+                "net/minecraft/core/MappedRegistry" | "net/minecraft/core/DefaultedMappedRegistry",
+                "register",
+                "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;",
+            ) => return Self::RegisteredComponent(1),
+            _ => {}
+        }
         let reference = |i: usize| params.get(i).is_some_and(|p| p.starts_with('L'));
         let last = params.len().checked_sub(1);
         let bus = matches!(
@@ -1285,6 +1315,10 @@ impl Routes {
             .is_some_and(|id| id >= 0 && (id as usize) < self.fact_len)
     }
 
+    pub(super) fn static_field(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
+        self.lookup(RouteKind::StaticField, owner, name, descriptor)
+    }
+
     /// The table's first row for a declared method, static or virtual: the ID a
     /// generated stub carries. Used when an inherited call's site is linked.
     pub(super) fn declared(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
@@ -1420,6 +1454,65 @@ mod tests {
                 name: name.into(),
                 descriptor: descriptor.into(),
             },
+        }
+    }
+
+    #[test]
+    fn holder_registration_retains_only_the_registered_component_argument() {
+        let keeps = |owner: &str, name: &str, descriptor: &str, kind| {
+            Route::new(RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            })
+            .unwrap()
+            .keeps
+        };
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const MAPPED: &str = "net/minecraft/core/MappedRegistry";
+        const REGISTER: &str = "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;";
+        for id in ["Identifier", "ResourceKey"] {
+            let desc = format!(
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/{id};Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+            );
+            assert_eq!(
+                keeps(REGISTRY, "registerForHolder", &desc, RouteKind::Static),
+                Keeps::RegisteredComponent(2)
+            );
+            assert_eq!(
+                keeps(REGISTRY, "registerForHolder", &desc, RouteKind::Virtual),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(MAPPED, "registerForHolder", &desc, RouteKind::Static),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(REGISTRY, "register", &desc, RouteKind::Static),
+                Keeps::None
+            );
+        }
+        for owner in [MAPPED, "net/minecraft/core/DefaultedMappedRegistry"] {
+            assert_eq!(
+                keeps(owner, "register", REGISTER, RouteKind::Virtual),
+                Keeps::RegisteredComponent(1)
+            );
+            assert_eq!(
+                keeps(owner, "register", REGISTER, RouteKind::Static),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(
+                    owner,
+                    "register",
+                    "(Ljava/lang/Object;)V",
+                    RouteKind::Virtual
+                ),
+                Keeps::None
+            );
         }
     }
 

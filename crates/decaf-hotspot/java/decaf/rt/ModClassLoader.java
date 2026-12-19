@@ -883,6 +883,10 @@ public class ModClassLoader extends URLClassLoader {
 
     private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
     private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
+    private static final String UUID_UTIL = "net/minecraft/core/UUIDUtil";
+    private static final String COMPOUND_TAG = "net/minecraft/nbt/CompoundTag";
+    private static final String CUSTOM_DATA = "net/minecraft/world/item/component/CustomData";
+    private static final String DATA_BUILDER = "net/minecraft/core/component/DataComponentType$Builder";
     private static final String WORLD_VERSION = "net/minecraft/WorldVersion";
     private static final String PACK_TYPE = "net/minecraft/server/packs/PackType";
     private static final String PACK_FORMAT = "net/minecraft/server/packs/metadata/pack/PackFormat";
@@ -960,7 +964,10 @@ public class ModClassLoader extends URLClassLoader {
      * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
      * carrier implements the API but cannot inhabit that final implementation class. Use
      * the API only when the very next element consumes the singleton in an environment
-     * query. Even a label between the two could introduce a different receiver.
+     * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC and
+     * CustomData.STREAM_CODEC directly on its own component builder, with no
+     * intermediate Java object.
+     * Even a label between instructions could introduce a different operand.
      */
     private CodeTransform loaderQueries(ClassModel cm, CodeModel body, String caller, int[] offset, CodeTransform next) {
         // invokestatic with an InterfaceMethodref requires class file version 52.
@@ -997,7 +1004,29 @@ public class ModClassLoader extends URLClassLoader {
                 if (pending != null) {
                     var field = pending;
                     pending = null;
-                    if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                    boolean network = field.owner().asInternalName().equals(CUSTOM_DATA);
+                    if ((network || field.owner().asInternalName().equals(UUID_UTIL)
+                            || field.owner().asInternalName().equals(COMPOUND_TAG))
+                            && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                            && !call.isInterface() && call.owner().asInternalName().equals(DATA_BUILDER)
+                            && call.name().equalsString(network ? "networkSynchronized" : "persistent")
+                            && call.type().equalsString("(" + field.type().stringValue() + ")L" + DATA_BUILDER + ";")
+                            && tweakPlan(caller, call) == null && !needsCustomRewrite(call)) {
+                        // Both paths leave the fluent result. Emit the ordinary path even when
+                        // eligible so an override, unpinned surface or null receiver keeps its
+                        // own field and method dispatch. It advances the original offsets once.
+                        var done = code.newLabel();
+                        code.dup().ldc(field.owner().asSymbol())
+                                .invokestatic(ClassDesc.of("decaf.rt.Bridge"), "tryComponentCodec",
+                                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Class))
+                                .ifne(done);
+                        next.accept(code, field);
+                        next.accept(code, call);
+                        code.labelBinding(done);
+                        return;
+                    }
+                    if (field.owner().asInternalName().equals(LOADER_IMPL)
+                            && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
                             && !call.isInterface() && call.owner().asInternalName().equals(LOADER_IMPL)
                             && (call.name().equalsString("isDevelopmentEnvironment") && call.type().equalsString("()Z")
                                 || call.name().equalsString("getEnvironmentType")
@@ -1039,10 +1068,18 @@ public class ModClassLoader extends URLClassLoader {
                         && !sandbox.needs(call) && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
                     version = call;
                 } else if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
-                        && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
-                        && f.type().equalsString("L" + LOADER_IMPL + ";")
-                        && isShim(LOADER_IMPL) && isShim(LOADER_API) && rewritesField(f)
-                        && tweakPlan(caller, f) == null) {
+                        && ((f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
+                                && f.type().equalsString("L" + LOADER_IMPL + ";")
+                                && isShim(LOADER_IMPL) && isShim(LOADER_API))
+                            || (f.name().equalsString("CODEC")
+                                && (f.owner().asInternalName().equals(UUID_UTIL)
+                                    || f.owner().asInternalName().equals(COMPOUND_TAG))
+                                && f.type().equalsString("Lcom/mojang/serialization/Codec;")
+                                && isShim(f.owner().asInternalName()) && isShim(DATA_BUILDER) && !needsCustomRewrite(f))
+                            || (f.name().equalsString("STREAM_CODEC") && f.owner().asInternalName().equals(CUSTOM_DATA)
+                                && f.type().equalsString("Lnet/minecraft/network/codec/StreamCodec;")
+                                && isShim(CUSTOM_DATA) && isShim(DATA_BUILDER) && !needsCustomRewrite(f)))
+                        && rewritesField(f) && tweakPlan(caller, f) == null) {
                     pending = f;
                 } else {
                     next.accept(code, element);

@@ -4,7 +4,7 @@
 //!
 //! * **Data components.** `DataComponentType.builder()` is a fluent game
 //!   object the interpreter answers itself. Each setter it sees
-//!   (`persistent`, `networkSynchronized`, `cacheEncoding`) is reported to the
+//!   (`persistent`, `networkSynchronized`, `cacheEncoding`, `ignoreSwapAnimation`) is reported to the
 //!   host as a [`ContentBuilderEvent`], so when the built type is registered
 //!   into `minecraft:data_component_type` the host attaches a
 //!   `Custom { kind: "data_component" }` declaration naming those flags.
@@ -19,9 +19,9 @@
 //!   [`RegistryDeclaration::Recipe`], appended to the jar's metadata
 //!   declarations ([`with_data_recipes`]).
 //!
-//! Codecs are Java objects outside the bounded model. A codec argument that is
-//! a non-null marker is kept as a label (for an unmodelled codec, its declared
-//! type); a null one only sets the flag. NeoForge's
+//! Data-component types retain explicit codec inputs by identity. The declaration
+//! also keeps a label (for an unmodelled codec, its declared type). A null input
+//! clears any previous input and remains a declaration flag. NeoForge's
 //! `DeferredRegister.DataComponents` and `AttachmentType` register through
 //! suppliers the deferred register never runs, so they stay opaque rows.
 use super::*;
@@ -48,10 +48,14 @@ pub enum ContentBuilderEvent {
     },
     /// A data-component builder built the type `built`.
     Built { builder: String, built: String },
-    /// A data-component builder's `persistent(codec)` was given the non-null `codec`: the codec
-    /// object itself, which encodes the type's values (`dfu_codec::encode_value_nbt`). `Flag`
-    /// carries only its label.
+    /// The persistent codec object, used by `dfu_codec::encode_value_nbt`. A null input
+    /// clears the previous object. `Flag` carries only the printable label.
     PersistentCodec { builder: String, codec: Value },
+    /// The explicit network codec. When absent, the builder may derive one at build time.
+    NetworkCodec { builder: String, codec: Value },
+    /// A counted setter has no known input. Invalidate just that slot,
+    /// even when the caller ignores the result and reuses the receiver.
+    CountedCodec { builder: String, network: bool },
     /// An attachment type was registered under `id`, with the flags of
     /// `builder` (if one was used) and `preset` on top.
     RegisterAttachment {
@@ -100,12 +104,15 @@ const MAX_DATA_RECIPE_BYTES: u64 = 64 * 1024;
 pub(crate) struct ContentBuilders {
     builders: BTreeMap<String, BuilderFlags>,
     components: BTreeMap<String, BuilderFlags>,
-    /// The last non-null codec each data-component builder's `persistent` was given, and the one
-    /// each type it built carries. Kept as values (not labels) so the type's component values can
-    /// be encoded; the heap roots them through this table's `Debug` text
-    /// (`StdHost::opaque_root_texts`).
-    builder_codecs: BTreeMap<String, Value>,
-    component_codecs: BTreeMap<String, Value>,
+    // Keep each input by identity. A later setter on a reused builder cannot change a built type.
+    builder_codecs: BTreeMap<String, ComponentCodecs>,
+    component_codecs: BTreeMap<String, ComponentCodecs>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ComponentCodecs {
+    persistent: Option<Value>,
+    network: Option<Value>,
 }
 
 impl ContentBuilders {
@@ -119,13 +126,15 @@ impl ContentBuilders {
                 out.push(predicate.as_str());
             }
         }
-        for (key, codec) in self
+        for (key, codecs) in self
             .builder_codecs
             .iter()
             .chain(self.component_codecs.iter())
         {
             out.push(key.as_str());
-            crate::runtime::heap::visit_value_texts(codec, |t| out.push(t));
+            for codec in codecs.persistent.iter().chain(&codecs.network) {
+                crate::runtime::heap::visit_value_texts(codec, |t| out.push(t));
+            }
         }
     }
 
@@ -137,7 +146,7 @@ impl ContentBuilders {
                 flag,
                 codec,
                 predicate,
-                ..
+                kind,
             } => {
                 if self.builders.len() >= MAX_CONTENT_BUILDERS
                     && !self.builders.contains_key(&builder)
@@ -146,7 +155,9 @@ impl ContentBuilders {
                 }
                 let flags = self.builders.entry(builder).or_default();
                 flags.flags.insert(flag);
-                if codec.is_some() {
+                if codec.is_some()
+                    || (kind == ContentBuilderKind::DataComponent && flag == "persistent")
+                {
                     flags.codec = codec;
                 }
                 if predicate.is_some() {
@@ -166,10 +177,34 @@ impl ContentBuilders {
                 None
             }
             ContentBuilderEvent::PersistentCodec { builder, codec } => {
-                if self.builder_codecs.len() < MAX_CONTENT_BUILDERS
-                    || self.builder_codecs.contains_key(&builder)
-                {
-                    self.builder_codecs.insert(builder, codec);
+                if let Some(codecs) = self.inputs_mut(builder) {
+                    codecs.persistent = (!matches!(codec, Value::Ref(None))).then_some(codec);
+                }
+                None
+            }
+            ContentBuilderEvent::NetworkCodec { builder, codec } => {
+                if let Some(codecs) = self.inputs_mut(builder) {
+                    codecs.network = (!matches!(codec, Value::Ref(None))).then_some(codec);
+                }
+                None
+            }
+            ContentBuilderEvent::CountedCodec { builder, network } => {
+                // Do not allocate a row or store a placeholder. Snapshots made
+                // before this call and the other input are still authoritative.
+                if let Some(flags) = self.builders.get_mut(&builder) {
+                    flags
+                        .flags
+                        .remove(if network { "network" } else { "persistent" });
+                    if !network {
+                        flags.codec = None;
+                    }
+                }
+                if let Some(inputs) = self.builder_codecs.get_mut(&builder) {
+                    if network {
+                        inputs.network = None;
+                    } else {
+                        inputs.persistent = None;
+                    }
                 }
                 None
             }
@@ -200,10 +235,52 @@ impl ContentBuilders {
         }
     }
 
+    fn inputs_mut(&mut self, builder: String) -> Option<&mut ComponentCodecs> {
+        if self.builder_codecs.len() >= MAX_CONTENT_BUILDERS
+            && !self.builder_codecs.contains_key(&builder)
+        {
+            return None;
+        }
+        Some(self.builder_codecs.entry(builder).or_default())
+    }
+
+    /// Get only explicit, non-null inputs of a type this host actually built. A cached
+    /// persistent codec can be a wrapper and an implicit network codec a new adapter.
+    pub(crate) fn component_getter(&self, r: &MethodRef, receiver: &Value) -> Option<Value> {
+        if r.owner != COMPONENT_TYPE {
+            return None;
+        }
+        let key = jar_object::object_key(receiver)?;
+        let flags = &self.components.get(key)?.flags;
+        if !flags.contains("persistent") && !flags.contains("network") {
+            return None;
+        }
+        let codecs = self.component_codecs.get(key)?;
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("codec" | "codecOrThrow", "()Lcom/mojang/serialization/Codec;")
+                if !flags.contains("cache_encoding") =>
+            {
+                codecs.persistent.clone()
+            }
+            ("streamCodec", "()Lnet/minecraft/network/codec/StreamCodec;") => {
+                codecs.network.clone()
+            }
+            ("ignoreSwapAnimation", "()Z")
+                if codecs.network.is_some() || codecs.persistent.is_some() =>
+            {
+                Some(Value::Int(i32::from(
+                    flags.contains("ignore_swap_animation"),
+                )))
+            }
+            ("isTransient", "()Z") if codecs.persistent.is_some() => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
     /// The persistent codec of a data component type the interpreter built, when its builder's
     /// `persistent` was given one.
     pub(crate) fn component_codec(&self, built: &str) -> Option<&Value> {
-        self.component_codecs.get(built)
+        self.component_codecs.get(built)?.persistent.as_ref()
     }
 
     /// The declaration a registered data component type carries, when the
@@ -218,6 +295,32 @@ impl ContentBuilders {
     }
 }
 
+impl StdHost {
+    /// The two explicit inputs of a component builder or built type. The bridge keeps their
+    /// corresponding Java objects reachable from the carrier itself, including across a build.
+    pub fn data_component_inputs(&self, value: &Value) -> Option<[Option<&Value>; 2]> {
+        let key = jar_object::object_key(value)?;
+        let codecs = match jar_object::key_class(key)? {
+            COMPONENT_BUILDER => self.content_builders.builder_codecs.get(key)?,
+            COMPONENT_TYPE => self.content_builders.component_codecs.get(key)?,
+            _ => return None,
+        };
+        Some([codecs.persistent.as_ref(), codecs.network.as_ref()])
+    }
+
+    pub(crate) fn registered_component_type(&self, handle: &HostRef) -> bool {
+        handle.class() == Some(COMPONENT_TYPE)
+            && self.content_builders.components.contains_key(handle.key())
+            && matches!(
+                self.registration_holding(
+                    "minecraft:data_component_type",
+                    &Value::Host(handle.clone())
+                ),
+                Holding::Entry(_)
+            )
+    }
+}
+
 /// The registry name attachment rows are recorded under. Fabric keeps its
 /// attachment types in a registry of its own, not a vanilla one.
 pub const ATTACHMENT_REGISTRY: &str = "fabric:attachment_type";
@@ -227,6 +330,24 @@ const COMPONENT_BUILDER: &str = "net/minecraft/core/component/DataComponentType$
 const ATTACHMENT_REGISTRY_CLASS: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry";
 const ATTACHMENT_BUILDER: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder";
 const ATTACHMENT_TYPE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentType";
+
+impl ContentBuilderEvent {
+    /// Exact setter slots shared by the interpreter and the bridge's JVM roots.
+    pub fn is_codec_setter(r: &MethodRef) -> bool {
+        matches!(
+            (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
+            (
+                COMPONENT_BUILDER,
+                "persistent",
+                "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;"
+            ) | (
+                COMPONENT_BUILDER,
+                "networkSynchronized",
+                "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;"
+            )
+        )
+    }
+}
 
 /// A codec argument's label, printable text naming what the codec is
 /// (`host_codec.rs`): an unmodelled codec's declared type
@@ -258,62 +379,111 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Option<Value>, NativeError> {
         let ret = return_desc(&r.descriptor);
         match r.owner.as_str() {
-            COMPONENT_TYPE if r.name == "builder" && ret == format!("L{COMPONENT_BUILDER};") => {
+            COMPONENT_TYPE
+                if r.name == "builder"
+                    && receiver.is_none()
+                    && args.is_empty()
+                    && r.descriptor
+                        == "()Lnet/minecraft/core/component/DataComponentType$Builder;" =>
+            {
                 Ok(Some(self.new_object(COMPONENT_BUILDER)))
             }
             COMPONENT_BUILDER => {
-                let Some(builder) = receiver.and_then(expect_ref).cloned() else {
+                let Some(value @ Value::Host(handle)) = receiver else {
                     return Ok(None);
                 };
-                if r.name == "build" && ret == format!("L{COMPONENT_TYPE};") {
-                    let built = self.new_object(COMPONENT_TYPE);
-                    if let Some(marker) = expect_ref(&built) {
-                        self.host.note_content_builder(ContentBuilderEvent::Built {
-                            builder,
-                            built: marker.clone(),
-                        });
-                    }
-                    return Ok(Some(built));
-                }
-                if ret != format!("L{COMPONENT_BUILDER};") {
-                    return Ok(None);
-                }
-                let flag = match r.name.as_str() {
-                    "persistent" => Some("persistent"),
-                    "networkSynchronized" => Some("network"),
-                    "cacheEncoding" => Some("cache_encoding"),
-                    _ => None,
-                };
-                if flag == Some("persistent")
-                    && let Some(codec) = args
-                        .first()
-                        .filter(|codec| !matches!(codec, Value::Ref(None)))
+                if handle.kind() != HostKind::JarObject || handle.class() != Some(COMPONENT_BUILDER)
                 {
-                    self.host
-                        .note_content_builder(ContentBuilderEvent::PersistentCodec {
-                            builder: builder.clone(),
-                            codec: codec.clone(),
-                        });
+                    return Ok(None);
                 }
-                if let Some(flag) = flag {
-                    let codec = (flag == "persistent")
+                let builder = handle.key().to_owned();
+                let flag = match (r.name.as_str(), r.descriptor.as_str(), args) {
+                    ("build", "()Lnet/minecraft/core/component/DataComponentType;", []) => {
+                        let built = self.new_object(COMPONENT_TYPE);
+                        if let Some(marker) = jar_object::object_key(&built) {
+                            self.host.note_content_builder(ContentBuilderEvent::Built {
+                                builder,
+                                built: marker.to_owned(),
+                            });
+                        }
+                        return Ok(Some(built));
+                    }
+                    (
+                        "persistent",
+                        "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [codec @ (Value::Host(_) | Value::Ref(None))],
+                    ) => {
+                        refuse_unknown_value(codec)?;
+                        self.host
+                            .note_content_builder(ContentBuilderEvent::PersistentCodec {
+                                builder: builder.clone(),
+                                codec: codec.clone(),
+                            });
+                        "persistent"
+                    }
+                    (
+                        "networkSynchronized",
+                        "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [codec @ (Value::Host(_) | Value::Ref(None))],
+                    ) => {
+                        refuse_unknown_value(codec)?;
+                        self.host
+                            .note_content_builder(ContentBuilderEvent::NetworkCodec {
+                                builder: builder.clone(),
+                                codec: codec.clone(),
+                            });
+                        "network"
+                    }
+                    // Existing erased declaration-only surface. Object arguments do not
+                    // establish a Codec or StreamCodec that a getter could return.
+                    (
+                        "persistent",
+                        "(Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [arg],
+                    ) => {
+                        refuse_unknown_value(arg)?;
+                        self.host
+                            .note_content_builder(ContentBuilderEvent::PersistentCodec {
+                                builder: builder.clone(),
+                                codec: Value::Ref(None),
+                            });
+                        "persistent"
+                    }
+                    (
+                        "networkSynchronized",
+                        "(Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [arg],
+                    ) => {
+                        refuse_unknown_value(arg)?;
+                        self.host
+                            .note_content_builder(ContentBuilderEvent::NetworkCodec {
+                                builder: builder.clone(),
+                                codec: Value::Ref(None),
+                            });
+                        "network"
+                    }
+                    (
+                        "cacheEncoding",
+                        "()Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [],
+                    ) => "cache_encoding",
+                    (
+                        "ignoreSwapAnimation",
+                        "()Lnet/minecraft/core/component/DataComponentType$Builder;",
+                        [],
+                    ) => "ignore_swap_animation",
+                    _ => return Ok(None),
+                };
+                self.host.note_content_builder(ContentBuilderEvent::Flag {
+                    kind: ContentBuilderKind::DataComponent,
+                    builder,
+                    flag,
+                    codec: (flag == "persistent")
                         .then(|| codec_label(args.first()))
-                        .flatten();
-                    self.host.note_content_builder(ContentBuilderEvent::Flag {
-                        kind: ContentBuilderKind::DataComponent,
-                        builder: builder.clone(),
-                        flag,
-                        codec,
-                        predicate: (flag == "synced")
-                            .then(|| {
-                                args.get(1)
-                                    .and_then(crate::runtime::jar_object::instance_key)
-                                    .map(str::to_owned)
-                            })
-                            .flatten(),
-                    });
-                }
-                Ok(Some(crate::runtime::jar_object::stored_value(&builder)))
+                        .flatten(),
+                    predicate: None,
+                });
+                Ok(Some(value.clone()))
             }
             ATTACHMENT_REGISTRY_CLASS => self.attachment_registry_call(r, args),
             ATTACHMENT_BUILDER => {

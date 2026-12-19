@@ -14196,6 +14196,11 @@ impl Host for StdHost {
         if let Some(result) = self.rule_instance(r, receiver, args) {
             return result;
         }
+        if args.is_empty()
+            && let Some(value) = self.content_builders.component_getter(r, receiver)
+        {
+            return Ok(value);
+        }
         if let Some(value) = bootstrap_constants::virtual_call(receiver, r) {
             return Ok(value);
         }
@@ -35105,6 +35110,19 @@ impl<H: Host> Runtime<'_, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
+        // A caller can discard the counted fluent result and still use the
+        // original receiver. Its old codec can no longer answer a later build.
+        if ContentBuilderEvent::is_codec_setter(r)
+            && let Some(Value::Host(handle)) = receiver
+            && handle.kind() == HostKind::JarObject
+            && handle.class() == Some(r.owner.as_str())
+        {
+            self.host
+                .note_content_builder(ContentBuilderEvent::CountedCodec {
+                    builder: handle.key().to_owned(),
+                    network: r.name == "networkSynchronized",
+                });
+        }
         if matches!(
             r.owner.as_str(),
             "java/lang/StringBuilder" | "java/lang/StringBuffer"

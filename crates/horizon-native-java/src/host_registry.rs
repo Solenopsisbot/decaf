@@ -1046,6 +1046,8 @@ impl crate::StdHost {
             HostKind::OpaqueCodec => {
                 crate::host_codec::is_static_game_codec_handle(handle, neoforge)
             }
+            // Only CompoundTag.CODEC is a static field among attachment-codec nodes.
+            HostKind::ModelledCodec => handle.key() == crate::host_codec::COMPOUND_TAG_KEY,
             // Loader singletons (`FMLLoader.current` `AtomicReference` on NeoForge only).
             HostKind::LoaderSingleton => {
                 neoforge && handle.key() == "net/neoforged/fml/loading/FMLLoader"
@@ -1123,9 +1125,10 @@ impl crate::StdHost {
                 (handle.key().starts_with("sound-event/") && handle.key().ends_with("#static"))
                     || (handle.chat_value_class().is_some() && handle.canonical())
             }
-            // `ImmutablePair.nullPair()` is a `static final` singleton in commons-lang3.
+            // A data component registry holds the built type itself, never its mutable builder.
             HostKind::JarObject => {
                 handle.key() == "org/apache/commons/lang3/tuple/ImmutablePair#nullPair"
+                    || self.registered_component_type(handle)
             }
             _ => false,
         }
