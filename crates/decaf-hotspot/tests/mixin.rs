@@ -788,6 +788,171 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
     }
 }
 
+/// The parent Netty jar is the same one as the configured launch. Use fresh
+/// VMs so the undeclared control never inherits a previous platform probe.
+#[cfg(target_os = "linux")]
+#[test]
+fn fabric_tmpdir_bounds_only_verified_netty_counts() {
+    let work = work("declared-tmpdir");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let libs = parent_library_jars(&rt.libs);
+    if !libs
+        .iter()
+        .any(|p| p.ends_with("netty-common-4.2.16.Final.jar"))
+    {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing pinned netty-common"
+        );
+        return;
+    }
+    rt.compile_with(
+        &[(
+            "demo/Main.java",
+            r#"package demo;
+import io.netty.util.internal.PlatformDependent;
+import java.nio.file.*;
+public class Main {
+    public static void run() throws Exception {
+        PlatformDependent.isWindows();
+        PlatformDependent.isJ9Jvm();
+        PlatformDependent.newMpscQueue();
+        Files.exists(Path.of("/tmp/unknown"));
+        Path p = Path.of("config/probe.txt");
+        Files.writeString(p, "known");
+        if (!"known".equals(Files.readString(p))) throw new AssertionError("config");
+    }
+    // A counted String can refuse immediately. Continue to the site whose
+    // file effect we are testing. The bridge preserves the earlier refusal.
+    public static void changed() {
+        try { System.setProperty("io.netty.tmpdir", "config"); } catch (Error refused) {}
+        PlatformDependent.isWindows();
+    }
+    public static void jdk() {
+        try { System.setProperty("java.io.tmpdir", "config"); } catch (Error refused) {}
+        PlatformDependent.newMpscQueue();
+    }
+    public static void alias() {
+        try { System.getProperties().put("io.netty.any", "test"); } catch (Error refused) {}
+        PlatformDependent.isWindows();
+    }
+    public static void reset() {
+        System.setProperties(null);
+        PlatformDependent.isJ9Jvm();
+    }
+    public static void overload() {
+        PlatformDependent.newMpscQueue(4096);
+    }
+}"#,
+        )],
+        &libs,
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(libs.iter().map(PathBuf::as_path));
+    let launch = |method: &str, tmp: Option<&str>, opts: &str, inherited: bool| {
+        let jar = rt.jar(
+            "temp.jar",
+            json!({"schemaVersion":1,"id":"temp","version":"1",
+            "entrypoints":{"main":[format!("demo.Main::{method}")]}}),
+            &["demo/Main"],
+            vec![],
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+        cmd.current_dir(&work.0)
+            .env_remove("TMPDIR")
+            .env("DECAF_JVM_OPTS", opts)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .args(["run", "--kind", "fabric", "--cp"])
+            .arg(class_path(&parent))
+            .arg("--facts")
+            .arg(&rt.facts);
+        if let Some(tmp) = tmp {
+            cmd.args(["--fabric-tmpdir", tmp]);
+        }
+        if inherited {
+            cmd.env("TMPDIR", "config");
+        }
+        let out = cmd.arg(jar).output().unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(out.status.success(), report["status"] == "ok", "{report}");
+        report
+    };
+    let tmp = Some("/tmp");
+    for opts in [
+        "-Dos.name=Other",
+        "-Dio.netty.tmpdir=config",
+        "-Dio.netty.native.workdir=config",
+        "-Djava.io.tmpdir=/tmp/../tmp",
+    ] {
+        let report = launch("run", tmp, opts, false);
+        assert_eq!(
+            report["status"], "error",
+            "unverified property {opts}: {report}"
+        );
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("--fabric-tmpdir"),
+            "{report}"
+        );
+        assert!(report.get("entrypoints").is_none());
+    }
+    for bad in [
+        "tmp",
+        "/TMP",
+        "/tmp/../tmp",
+        "/horizon/game/config",
+        "/horizon",
+        "/",
+    ] {
+        assert_eq!(launch("run", Some(bad), "", false)["status"], "error");
+    }
+    assert_eq!(launch("run", tmp, "", true)["status"], "error");
+    let good = launch("run", tmp, "", false);
+    assert_eq!(good["fabric_tmpdir_counts"], 3, "{good}");
+    assert_eq!(
+        good["fabric_boot"]["after_entrypoints"]["root_unknown"], false,
+        "{good}"
+    );
+    assert_eq!(good["failed"], json!([]), "{good}");
+    assert_eq!(good["unknown_host_call_count"], 4, "{good}");
+    for name in [
+        "#isWindows()Z",
+        "#isJ9Jvm()Z",
+        "#newMpscQueue()Ljava/util/Queue;",
+        "java/nio/file/Files#exists",
+    ] {
+        assert!(
+            good["unknown_host_calls"].to_string().contains(name),
+            "{good}"
+        );
+    }
+    let stock = launch("run", None, "", false);
+    assert!(stock.get("fabric_tmpdir").is_none());
+    assert_eq!(
+        stock["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+        "{stock}"
+    );
+    for method in ["changed", "jdk", "alias", "reset", "overload"] {
+        let report = launch(method, tmp, "", false);
+        assert_eq!(report["fabric_tmpdir_counts"], 0, "{method}: {report}");
+        assert!(
+            report["unknown_host_calls"]
+                .to_string()
+                .contains("PlatformDependent#"),
+            "{method}: {report}"
+        );
+        assert_eq!(
+            report["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+            "{method}: {report}"
+        );
+    }
+}
+
 /// The launch takes UTF-8 content, never a host path. Both passes must see
 /// the initial bytes even though the plugin overwrites the virtual file.
 #[test]

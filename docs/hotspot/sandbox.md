@@ -1817,8 +1817,34 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   proof for initialization in the stock defining loader. Decaf's empty
   default environment for rewritten `System.getenv` calls does not constrain
   an unrewritten parent. Guarded reads through `SystemPropertyUtil` still
-  use the launch property model. The platform probes stay counted and set
-  the epoch.
+  use the launch property model. Without a verified bound the ordinary root
+  mark applies.
+* **Declared temporary directory.** On the [declared Linux server](fabric.md#declaring-the-server-temporary-directory),
+  `NettyTemp` checks the direct static no-argument sites for
+  `PlatformDependent.isWindows()Z`, `isJ9Jvm()Z` and
+  `newMpscQueue()Ljava/util/Queue;`. The active mod loader must resolve the
+  parent definition from the pinned Netty common 4.2.16.Final jar. The guard
+  hashes the defining jar without initializing the target. It checks the real
+  launch inputs, directory identity and the live property overlay on every
+  invocation. A tainted `io.netty.*`, `java.io.tmpdir` or `os.name`, an
+  unknown table mutation or a wholesale reset loses the proof, including
+  writes through a properties alias.
+
+  With the stock parent libraries and logging configuration, the getters
+  read cached fields. The queue factory chooses a shaded JCTools allocation
+  without invoking queued code. Each site must still cover first active use.
+  In `tmpdir0` the first candidate is absent, the second is the existing
+  absolute `/tmp`, the Unix environment candidate is absent and the final
+  fallback is `/tmp`. No missing parent can cause a recursive mkdir outside
+  that directory. There is no separate native workdir override. This proof
+  does not cover a native load, an arbitrary file name or a queue operation.
+
+  The dispatch count records `?unknown-path:/tmp` through the existing
+  canonical path mechanism. This covers the directory and all its descendants,
+  including writes. Other paths retain their previous marks. No count,
+  placeholder or refusal is removed. An inline task or worker still follows
+  E4, even on the dispatch thread. A failed site check uses ordinary counting
+  with its root mark.
 * **Thread starts.** Stage 1 construction tags and dispatch origins agree on
   `c2me` and `c2me-notickvd` in the plugin's `onLoad`. The observed starts
   are one FlowSched `WorkerThread`, one `UrgentWorkerThread` and C2ME's
