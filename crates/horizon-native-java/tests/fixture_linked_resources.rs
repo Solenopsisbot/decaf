@@ -82,3 +82,33 @@ fn a_linked_jars_resources_follow_the_running_jars() {
         host.unknown_host_calls()
     );
 }
+
+#[test]
+fn common_metadata_can_come_from_an_unlinked_code_source() {
+    let fixture = Fixture::build("common-resources", &[("demo/Probe.java", PROBE)]);
+    for name in [
+        "fabric.mod.json",
+        "META-INF/MANIFEST.MF",
+        "META-INF/neoforge.mods.toml",
+        "META-INF/mods.toml",
+        "pack.mcmeta",
+    ] {
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new())
+            .with_resource_bytes(name, b"from=own\n".to_vec());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "read",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            None,
+            &[Value::Ref(Some(format!("/{name}")))],
+            &mut host,
+        );
+        assert!(
+            matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call }) if call.name == "getResourceAsStream"),
+            "{name}: {result:?}"
+        );
+        assert_eq!(host.unknown_host_call_count(), 1);
+    }
+}

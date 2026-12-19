@@ -6063,7 +6063,11 @@ impl StdHost {
         // The system class loader is not Knot. Nor can a first-hit table
         // establish an exhaustive enumeration or an absent classpath name.
         if !self.resources_complete
-            && (self.linked_classes.uncertain_resources.contains(name)
+            // The interpreter links dependencies. Knot also searches unrelated
+            // mods and game libraries, which routinely share these names.
+            && (matches!(name, "fabric.mod.json" | "META-INF/MANIFEST.MF"
+                | "META-INF/neoforge.mods.toml" | "META-INF/mods.toml" | "pack.mcmeta")
+                || self.linked_classes.uncertain_resources.contains(name)
                 || (self.resources.contains_key(name)
                     && self.linked_classes.resources.contains_key(name)))
         {
