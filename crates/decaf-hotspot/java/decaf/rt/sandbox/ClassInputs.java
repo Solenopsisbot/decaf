@@ -162,10 +162,18 @@ public final class ClassInputs {
      * Mixin will apply to it. Ends {@link #selecting}.
      */
     public void kept(Map<String, String> targets) {
+        kept(targets, null);
+    }
+
+    public void kept(Map<String, String> targets, String[] gameFileHooks) {
         Map<String, String> previous = kept;
         kept = Map.copyOf(targets);
         var lines = new java.util.TreeSet<String>();
         kept.forEach((name, mixins) -> lines.add(name + "=" + mixins));
+        if (gameFileHooks != null) {
+            lines.add("~game-file-effects-v2=" + digest(String.join("\n", gameFileHooks)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
         selection = digest(String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         // A value computed before now named the old weave.
         previous.keySet().forEach(hashes::remove);

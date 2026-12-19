@@ -20,11 +20,12 @@ fn create_fabric_vm<'vm>(
     owner: &'vm mut Option<crate::vm::Vm>,
     cp: &str,
     overlay: &mut Option<tempfile::TempDir>,
+    declared_tmpdir: bool,
 ) -> Result<(&'vm crate::vm::Vm, f64), String> {
     // Application archives require an immutable all-jar class path. Keep the
     // ordinary shared surface for these launches and the reusable embedder.
     if std::env::var_os("DECAF_ARCHIVE_MODE").is_some() {
-        return crate::create_vm(owner, cp);
+        return crate::create_vm_with_tmpdir(owner, cp, declared_tmpdir);
     }
     let mut builder = tempfile::Builder::new();
     builder.prefix("decaf-access-");
@@ -38,11 +39,12 @@ fn create_fabric_vm<'vm>(
     let path = dir.path().canonicalize().map_err(|e| e.to_string())?;
     let class_path = std::env::join_paths(std::iter::once(path).chain(std::env::split_paths(cp)))
         .map_err(|e| format!("Fabric shim class path: {e}"))?;
-    crate::create_vm(
+    crate::create_vm_with_tmpdir(
         owner,
         class_path
             .to_str()
             .ok_or("non-Unicode Fabric shim class path")?,
+        declared_tmpdir,
     )
 }
 

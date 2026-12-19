@@ -692,6 +692,21 @@ public final class SystemProperties {
         }
     }
 
+    // Protected key writes, including through an alias, taint the live table.
+    // A successful wholesale reset drops the taint but also drops launcherDefaults.
+    static boolean nettyInputsUnchanged(ClassLoader loader) {
+        State state;
+        synchronized (STATES) {
+            state = STATES.get(loader);
+        }
+        if (state == null) return true;
+        synchronized (state) {
+            return state.launcherDefaults && !state.taint.isTainted("os.name")
+                    && !state.taint.isTainted("java.io.tmpdir")
+                    && state.taint.taintedKeys.stream().noneMatch(key -> key.startsWith("io.netty."));
+        }
+    }
+
     static Object invoke(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         State state;
         synchronized (STATES) {

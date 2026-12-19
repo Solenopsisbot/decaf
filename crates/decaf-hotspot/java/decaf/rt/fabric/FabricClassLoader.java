@@ -144,6 +144,10 @@ final class FabricClassLoader extends ModClassLoader {
     private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
+    private final boolean checkGameFiles;
+    private volatile String[] gameFileChanges = {"?"};
+    private volatile boolean reselected;
+    private final Tweaks.Table gameFileTweaks;
     final boolean emptyServerArguments;
     private final long optionsSession;
     // Zero means the module set was not selected. A negative value refuses
@@ -231,6 +235,8 @@ final class FabricClassLoader extends ModClassLoader {
                         + (localOptions ? "\nlocal-server-options" : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+        checkGameFiles = configKey.startsWith("game-file-effects-v2:");
+        gameFileTweaks = table;
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
@@ -251,6 +257,12 @@ final class FabricClassLoader extends ModClassLoader {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
+            @Override public void reselecting() {
+                if (checkGameFiles && !reselected) {
+                    reselected = true;
+                    decaf.rt.Bridge.gameFileReselected();
+                }
+            }
             @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
         }, side, mixinRows);
         } finally {
@@ -258,6 +270,7 @@ final class FabricClassLoader extends ModClassLoader {
         }
         // H7: until startWeaving, plugins may still choose which mixins apply.
         if (weaving != null) weaveSelecting();
+        else if (checkGameFiles) gameFileChanges = changes(new String[0]);
         int[] start = new int[lists.length];
         for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
         pluginStart = start[4];
@@ -269,6 +282,20 @@ final class FabricClassLoader extends ModClassLoader {
                 refuses[start[l] + i] = l == 0 || l == 2;
             }
         }
+    }
+
+    private String[] changes(String[] hooks) {
+        if (!emptyServerArguments) return new String[]{"?"};
+        var changed = new java.util.TreeSet<>(gameFileTweaks.classes().keySet());
+        changed.addAll(gameFileTweaks.injected().keySet());
+        changed.addAll(gameFileTweaks.enums().keySet());
+        for (String field : gameFileTweaks.fields().keySet()) changed.add(field.substring(0, field.indexOf('#')));
+        java.util.Collections.addAll(changed, hooks);
+        return changed.toArray(String[]::new);
+    }
+
+    String[] gameFileChanges() {
+        return reselected ? new String[]{"?"} : gameFileChanges;
     }
 
     /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */
@@ -609,8 +636,9 @@ final class FabricClassLoader extends ModClassLoader {
         Scale.begin();
         try {
             weaving.start();
+            if (checkGameFiles) gameFileChanges = changes(weaving.gameFileHooks());
         } finally {
-            weaveTargets(weaving.keptTargets());
+            weaveTargets(weaving.keptTargets(), checkGameFiles ? gameFileChanges() : null);
             Scale.end(Scale.MIXIN_SELECT);
         }
     }

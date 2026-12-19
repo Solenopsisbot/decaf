@@ -8,7 +8,12 @@
 //!
 //! > **Every counted call sets the epoch**, unless its member is on the file-inert
 //! > allow-list below ([`file_inert_tier`]) *and* its receiver and operands are no richer
-//! > than the entry allows ([`OperandTier`]).
+//! > than the entry allows ([`OperandTier`]), or HotSpot supplies a separate proof
+//! > for the exact implementation in this invocation.
+//!
+//! The game proof (`HostContext::call_file_inert_game`) is local to one bridge
+//! route. It must rule out callbacks even when the caller supplies rich operands.
+//! The interpreter and worker contexts receive no such proof.
 //!
 //! The epoch is the `?unknown-path:/` row ([`Runtime::io_set_epoch`]). Once it is set the
 //! whole modelled file system is unknown, so every later file call is counted. It persists
@@ -360,6 +365,12 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
     let (owner, name, descriptor) = MIXIN_GET_SERVICE;
     if r.owner == owner && r.name == name && r.descriptor == descriptor {
         return Some(OperandTier::Pure);
+    }
+    // H. JDK 25 Runtime is final. maxMemory() is a no-argument native heap
+    // capacity query. No callback, file access or request for collection. The
+    // launch-dependent long stays counted (HotSpot's model passes JdkData).
+    if r.owner == "java/lang/Runtime" && r.name == "maxMemory" && r.descriptor == "()J" {
+        return Some(OperandTier::JdkData);
     }
     // G. Thread-protocol & thread-identity keys (`docs/hotspot/threads.md`, M19):
     // reading thread identity/toString, polling a future, timed waits, and window-end
@@ -1020,7 +1031,7 @@ impl<H: Host> Runtime<'_, H> {
         // A jar or linked class under a JDK name is not the JDK's class.
         let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);
         let tier = self.io_call_tier(r, receiver, args);
-        if !jdk_owner || counted_call_sets_epoch(r, tier) {
+        if !jdk_owner || (counted_call_sets_epoch(r, tier) && !self.host.file_inert_game_count(r)) {
             self.io_set_epoch(r, tier);
         }
     }
@@ -1088,6 +1099,21 @@ mod tests {
                 counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Pure),
                 "{owner}#{name}"
             );
+        }
+    }
+
+    #[test]
+    fn heap_limit_query_is_inert_by_exact_member() {
+        let limit = member("java/lang/Runtime", "maxMemory", "()J");
+        assert!(!counted_call_sets_epoch(&limit, OperandTier::JdkData));
+        assert!(counted_call_sets_epoch(&limit, OperandTier::Other));
+        for call in [
+            member("demo/Runtime", "maxMemory", "()J"),
+            member("java/lang/Runtime", "maxMemory", "(I)J"),
+            member("java/lang/Runtime", "gc", "()V"),
+            member("java/util/Queue", "poll", "()Ljava/lang/Object;"),
+        ] {
+            assert!(counted_call_sets_epoch(&call, OperandTier::Pure));
         }
     }
 

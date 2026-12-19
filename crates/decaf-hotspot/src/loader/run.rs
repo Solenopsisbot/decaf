@@ -22,6 +22,17 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
     })
 }
 
+fn verify_tmpdir(env: &mut jni::JNIEnv) -> Result<(), String> {
+    let valid = env
+        .call_static_method("decaf/rt/sandbox/NettyTemp", "verify", "()Z", &[])
+        .and_then(|v| v.z())
+        .map_err(|_| crate::java_error(env))?;
+    if !valid {
+        return Err("refused: --fabric-tmpdir launch inputs or directory identity differ".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run<'vm>(
     args: &Args,
     owner: &'vm mut Option<Vm>,
@@ -61,7 +72,12 @@ pub(crate) fn run<'vm>(
         (selection, None)
     } else {
         let rss_before_vm = rss();
-        let (vm, create_ms) = super::create_fabric_vm(owner, &args.cp, game_overlay)?;
+        let (vm, create_ms) = super::create_fabric_vm(
+            owner,
+            &args.cp,
+            game_overlay,
+            args.fabric_config.declared_tmpdir,
+        )?;
         let rss_after_vm = rss();
         // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
         // failed attach or detach is an error of the run. `select_in_vm` checks the pins as it
@@ -198,6 +214,9 @@ pub(crate) fn run<'vm>(
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
+    if args.fabric_config.game_effects.is_some() && !facts.pinned_fabric_surface() {
+        return Err("--fabric-game-file-effects requires the pinned Fabric 26.3 facts".into());
+    }
 
     // 3. The natives, the mod class loader, on the JVM step 1 created.
     let (vm, rss_before_vm, create_ms, rss_after_vm) = vm.ok_or("no JVM")?;
@@ -233,7 +252,21 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| (s.context_refusal_count(dispatch), file_epoch(s))).ok()
             };
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
+            if args.fabric_config.declared_tmpdir {
+                verify_tmpdir(env)?;
+                bridge::try_with(|s| s.tmpdir_counts = Some(0)).map_err(|e| format!("{e:?}"))?;
+            }
             plan.open(env, &jfacts)?;
+            if args.fabric_config.declared_tmpdir {
+                verify_tmpdir(env)?;
+            }
+            if let Some(proofs) = &args.fabric_config.game_effects {
+                let selection = crate::game_file_effects::selection();
+                let changes = crate::mixin::strings(env, "gameFileChanges")?;
+                let active = proofs.activate(&changes, selection);
+                bridge::try_with(|s| s.backend.game_effects = active)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
             // H9: the loader and Mixin's selection, before any entrypoint runs.
             open_ms = ms(t);
             rss_after_open = rss();
@@ -426,6 +459,21 @@ pub(crate) fn run<'vm>(
         if let Some(plan) = &fabric {
             if plan.empty_server_arguments {
                 report["fabric_argument_source"] = json!("resolver");
+            }
+            if args.fabric_config.declared_tmpdir {
+                report["fabric_tmpdir_counts"] = bridge::try_with(|s| s.tmpdir_counts)
+                    .map_err(|e| format!("{e:?}"))?
+                    .into();
+            }
+            if args.fabric_config.game_effects.is_some() {
+                report["game_file_selection_sha256"] =
+                    bridge::try_with(|s| s.backend.game_effects.digest.clone())
+                        .map_err(|e| format!("{e:?}"))?
+                        .into();
+                report["game_file_proofs_active"] =
+                    bridge::try_with(|s| s.backend.game_effects.len())
+                        .map_err(|e| format!("{e:?}"))?
+                        .into();
             }
             report["fabric_boot"] = fabric_boot.into();
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);

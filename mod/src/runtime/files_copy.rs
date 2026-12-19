@@ -131,6 +131,16 @@ impl<H: Host> Runtime<'_, H> {
         let Some(bytes) = self.host.resource_stream_bytes(&stream, None) else {
             return self.host.unknown_operand_call(r).map(Some);
         };
+        self.store_stream_copy(target, bytes).map(Some)
+    }
+
+    /// The caller has proved CREATE_NEW and supplied the remaining bytes of an
+    /// open resource. HotSpot owns its cursor in Java, the interpreter in Host.
+    pub(super) fn store_stream_copy(
+        &mut self,
+        target: String,
+        bytes: Vec<u8>,
+    ) -> Result<Value, NativeError> {
         let count = bytes.len() as i64;
         // `newOutputStream(target, CREATE_NEW, WRITE)`, then the bytes.
         self.watch_change(&target, watch_service::Change::Create);
@@ -138,6 +148,6 @@ impl<H: Host> Runtime<'_, H> {
             self.watch_change(&target, watch_service::Change::Modify);
         }
         self.io_store_bytes(target, bytes)?;
-        Ok(Some(Value::Long(count)))
+        Ok(Value::Long(count))
     }
 }

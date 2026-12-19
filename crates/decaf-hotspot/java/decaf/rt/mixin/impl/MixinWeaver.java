@@ -23,6 +23,8 @@ import org.spongepowered.asm.launch.MixinBootstrap;
 import org.spongepowered.asm.mixin.FabricUtil;
 import org.spongepowered.asm.mixin.MixinEnvironment;
 import org.spongepowered.asm.mixin.Mixins;
+import org.spongepowered.asm.mixin.extensibility.IMixinConfig;
+import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
 import org.spongepowered.asm.mixin.transformer.Config;
 import org.spongepowered.asm.mixin.transformer.ext.Extensions;
 import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
@@ -377,6 +379,7 @@ public final class MixinWeaver implements Weaving {
                 if (!configs.auditMixins.containsKey(mixin.getClassName())) {
                     Object id = ((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig)
                             .getDecoration(FabricUtil.KEY_MOD_ID);
+                    configs.opaqueMixins.add(mixin.getClassName());
                     configs.auditMixins.put(mixin.getClassName(), Map.entry(
                             id == null ? "?" : id.toString(), List.copyOf(mixin.getTargetClasses())));
                 }
@@ -451,6 +454,7 @@ public final class MixinWeaver implements Weaving {
             } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException(e);
             }
+            Service.owners.reselecting();
             Set<String> keptBefore = Set.copyOf(configs.keptBy.keySet());
             Set<String> parentsBefore = Set.copyOf(configs.unwovenParents);
             try {
@@ -519,6 +523,8 @@ public final class MixinWeaver implements Weaving {
         MixinNodes.Trace edits = MixinNodes.begin();
         boolean changed = true;
         try {
+            // Revoke before selection can run a plugin reentrantly.
+            if (Mixins.getUnvisitedCount() > 0) Service.owners.reselecting();
             out = Service.transformer.transformClassBytes(name, name, bytes);
             reselect();
             // A refusal Mixin swallowed while weaving this class (see start()).
@@ -545,6 +551,22 @@ public final class MixinWeaver implements Weaving {
         // may differ from Fabric's. loaded() counts this load and every later one.
         if (changed || (selectionCounted && out != bytes)) uncertain.add(name);
         return out;
+    }
+
+    @Override
+    public synchronized String[] gameFileHooks() {
+        if (!started || failure != null) return new String[]{"?"};
+        try {
+            Map<String, IReferenceMapper> mappers = new HashMap<>();
+            for (Object config : selectedConfigs()) {
+                Method getter = config.getClass().getDeclaredMethod("getReferenceMapper");
+                getter.setAccessible(true);
+                mappers.put(((IMixinConfig) config).getName(), (IReferenceMapper) getter.invoke(config));
+            }
+            return configs.gameFileHooks(h5aExtensionCounted, mappers);
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            return new String[]{"?"};
+        }
     }
 
     private String[] auditRows;

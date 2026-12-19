@@ -84,6 +84,7 @@ public final class Bridge {
 
     /** The admitted, verified standalone server session, or zero without its argument source. */
     public static native long serverOptionSession();
+    public static native void gameFileReselected();
 
     /** A verified provider query on the active session's own pinned loader. */
     public static native boolean queryFabricLaunchArguments(Object receiver);

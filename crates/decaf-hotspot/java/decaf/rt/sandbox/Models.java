@@ -9,7 +9,9 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.CopyOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Base64;
 import java.util.Collections;
@@ -220,7 +222,7 @@ final class Models {
             return Boundary.counted(owner, name, desc, name.equals("getResource") ? URL.class : java.io.InputStream.class);
         }
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
-                args[0] instanceof ClassLoader) return resource(name, args);
+                args[0] instanceof ClassLoader) return resource(loader, name, args);
         if (args[0] instanceof File file) {
             // Review round 6 (R5-H6): only an exact `java.io.File` is answered. JDK 25's `File`
             // members read its private `path` field, but a mod's subclass may override
@@ -268,6 +270,36 @@ final class Models {
         if (owner.equals(AsyncFiles.OWNER)) return AsyncFiles.open(args);
         // realpack-r19: servercore's `FileChannel.open` (FileChannels).
         if (owner.equals(FileChannels.OWNER)) return FileChannels.open(args);
+        if (owner.equals("java/nio/file/Files") && name.equals("copy")
+                && desc.equals("(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J")
+                && ModThreads.onDispatchOutsideTask()
+                && args[0] instanceof ResourceStream stream
+                && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
+                && args[2] instanceof CopyOption[] options && options.length == 0) {
+            String text = pathText(path);
+            if (plainText(text)) {
+                Long copied = stream.copyToMissing(owner, name, desc, text);
+                if (copied != null) return copied;
+            }
+        }
+        if (owner.equals("java/nio/file/Files") && name.equals("move")
+                && desc.equals("(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;")
+                && ModThreads.onDispatchOutsideTask()
+                && args[0] != null && args[0].getClass() == DEFAULT_PATH
+                && args[1] != null && args[1].getClass() == DEFAULT_PATH
+                && args[2] instanceof CopyOption[] options && options.length <= 2
+                && Boundary.optionsAllowed(owner, name, desc, args)) {
+            String code = atomicMoveOptions(options);
+            if (code != null) {
+                String source = pathText((Path) args[0]);
+                String target = pathText((Path) args[1]);
+                if (plainText(source) && plainText(target)) {
+                    Object moved = Boundary.model(owner, name, desc, new String[] {source, target, code});
+                    if (target.equals(moved)) return args[1];
+                    if (moved != null) throw Bridge.refuse("unexpected atomic move result");
+                }
+            }
+        }
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
@@ -446,6 +478,18 @@ final class Models {
         return (options & required) == required && (options & ~(required | silent)) == 0;
     }
 
+    /** Preserve the supplied order. A different array keeps the normal count path. */
+    private static String atomicMoveOptions(CopyOption[] options) {
+        if (options.length == 1 && options[0] == StandardCopyOption.ATOMIC_MOVE) return "A";
+        if (options.length == 2) {
+            if (options[0] == StandardCopyOption.ATOMIC_MOVE && options[1] == StandardCopyOption.REPLACE_EXISTING)
+                return "AR";
+            if (options[0] == StandardCopyOption.REPLACE_EXISTING && options[1] == StandardCopyOption.ATOMIC_MOVE)
+                return "RA";
+        }
+        return null;
+    }
+
     /** Whether {@code text} holds no NUL and no lone surrogate (round 4, the strict path rule). */
     private static boolean plainText(String text) {
         for (int i = 0; i < text.length(); i++) {
@@ -543,7 +587,7 @@ final class Models {
                 ? Class.forName(binaryName, true, loader) : type;
     }
 
-    private static Object resource(String name, Object[] args) {
+    private static Object resource(ClassLoader loader, String name, Object[] args) {
         String path = (String) args[args.length - 1];
         if (name.equals("getResource")) {
             Class<?> type = args[0] instanceof Class<?> c ? c : null;
@@ -565,7 +609,13 @@ final class Models {
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
-            return bytes == null ? null : new ResourceStream(bytes);
+            if (bytes == null) return null;
+            // An absolute flat Class resource uses the host key verbatim after
+            // stripping '/'. Never infer a package-relative lookup for a copy.
+            boolean flat = loader instanceof ModClassLoader && args[0] instanceof Class<?> c
+                    && c.getClassLoader() == loader && path != null
+                    && path.startsWith("/") && path.length() > 1 && path.indexOf('/', 1) < 0;
+            return new ResourceStream(bytes, flat);
         }
         String marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
                 "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
@@ -622,8 +672,36 @@ final class Models {
     }
 
     private static final class ResourceStream extends ByteArrayInputStream {
-        ResourceStream(byte[] bytes) { super(bytes); }
-        @Override public void close() { pos = count; }
+        // A jar stream can return a short bulk read where ByteArrayInputStream
+        // fills the buffer. Trust only the initial cursor, single-byte reads
+        // and copies below. Other advances make pos disagree with copyPosition.
+        private int copyPosition;
+        ResourceStream(byte[] bytes, boolean flat) {
+            super(bytes);
+            copyPosition = flat ? 0 : -1;
+        }
+        @Override public synchronized int read() {
+            int b = super.read();
+            if (b >= 0 && copyPosition >= 0) copyPosition++;
+            return b;
+        }
+        @Override public synchronized void reset() { copyPosition = -1; super.reset(); }
+        @Override public synchronized void close() { copyPosition = -1; pos = count; }
+        @Override public synchronized long transferTo(java.io.OutputStream out) throws java.io.IOException {
+            copyPosition = -1;
+            return super.transferTo(out);
+        }
+
+        // Keep the cursor locked through preflight and commit. No read or
+        // transferTo dispatch on caller objects, even on the declined path.
+        synchronized Long copyToMissing(String owner, String name, String desc, String path) {
+            if (pos != copyPosition || count - pos > 65536) return null;
+            byte[] remaining = java.util.Arrays.copyOfRange(buf, pos, count);
+            String payload = Base64.getEncoder().encodeToString(remaining);
+            Long copied = (Long) Boundary.model(owner, name, desc, new String[] {path, payload});
+            if (copied != null) copyPosition = pos = count;
+            return copied;
+        }
     }
 
     /**

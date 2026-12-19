@@ -137,6 +137,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_audited as *mut c_void,
             },
             NativeMethod {
+                name: "countTmpdir".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
+                fn_ptr: count_tmpdir as *mut c_void,
+            },
+            NativeMethod {
                 name: "countFileInert".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count_file_inert as *mut c_void,
@@ -772,7 +777,13 @@ extern "system" fn count<'l>(
     desc: JString<'l>,
     tier: i32,
 ) -> i32 {
-    counted(env, owner, name, desc, Some(OperandTier::from_wire(tier)))
+    counted(
+        env,
+        owner,
+        name,
+        desc,
+        FileEffect::Classify(OperandTier::from_wire(tier)),
+    )
 }
 
 /// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself, so it
@@ -788,17 +799,46 @@ extern "system" fn count_file_inert<'l>(
     name: JString<'l>,
     desc: JString<'l>,
 ) -> i32 {
-    counted(env, owner, name, desc, None)
+    counted(env, owner, name, desc, FileEffect::Inert)
 }
 
-/// A counted call and the shape of its neutral answer; `tier` is `None` for a call that leaves
-/// the epoch alone ([`count_file_inert`]).
+/// Explicit file effects share the same count, attribution and placeholder path.
+enum FileEffect {
+    Classify(OperandTier),
+    Inert,
+    NettyTmpdir,
+}
+
+// The ordinary path mark covers the directory itself and all descendants.
+// The declaration never grants a worker permission to narrow its effects.
+fn mark_tmpdir(state: &mut bridge::State, context: bridge::ExecContextId) -> bool {
+    let Some(n) = state.tmpdir_counts.as_mut() else {
+        return false;
+    };
+    if context != bridge::ExecContextId::Thread(0) {
+        return false;
+    }
+    *n += 1;
+    state.model_context().mark_path_unknown("/tmp");
+    true
+}
+
+extern "system" fn count_tmpdir<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    owner: JString<'l>,
+    name: JString<'l>,
+    desc: JString<'l>,
+) -> i32 {
+    counted(env, owner, name, desc, FileEffect::NettyTmpdir)
+}
+
 fn counted<'l>(
     mut env: JNIEnv<'l>,
     owner: JString<'l>,
     name: JString<'l>,
     desc: JString<'l>,
-    tier: Option<OperandTier>,
+    effect: FileEffect,
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
@@ -808,11 +848,17 @@ fn counted<'l>(
         let answer = match bridge::try_with_context_model(|s| {
             let answer = s.host().unknown_operand_call(&call);
             bridge::attribute_member(s, &call);
-            // Review round 5 (`io_epoch.rs`): every counted call sets the epoch unless its
-            // member is file-inert at the tier Java classified its operands as
-            // (`Boundary.operandTier`).
-            if let Some(tier) = tier {
-                s.model_context().note_counted_call(&call, tier);
+            match effect {
+                FileEffect::Classify(tier) => s.model_context().note_counted_call(&call, tier),
+                FileEffect::Inert => {}
+                FileEffect::NettyTmpdir => {
+                    // Java established the static no-argument site, parent jar and
+                    // live launch inputs. Keep workers on the E4 path.
+                    if !mark_tmpdir(s, bridge::current_exec_context()) {
+                        s.model_context()
+                            .note_counted_call(&call, OperandTier::Pure);
+                    }
+                }
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
@@ -1022,6 +1068,27 @@ fn model_answer(
     files: bool,
     values: Vec<Value>,
 ) -> Result<Answer, NativeError> {
+    if call.owner == "java/nio/file/Files"
+        && call.name == "copy"
+        && call.descriptor
+            == "(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J"
+    {
+        let [Value::Ref(Some(target)), Value::Ref(Some(payload))] = values.as_slice() else {
+            return Err(NativeError::Metadata(
+                "invalid resource copy operands".into(),
+            ));
+        };
+        let copied = s
+            .model_context()
+            .copy_resource_if_missing(target, payload)?;
+        return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
+    }
+    // Files.move is normally counted by Models. Its one supported shape runs directly
+    // in the session so it sees both open streams and the real watch state. Null here
+    // means no operation was attempted. Models then takes its ordinary count path.
+    if call.owner == "java/nio/file/Files" && call.name == "move" {
+        return atomic_sibling_move(s, call, &values);
+    }
     if files && !pure_path_call(call) {
         // Review round 2: a whole-file change under a stream the session holds open is
         // counted, and the file is unknown from now on (the model's stream would go on from
@@ -1074,6 +1141,64 @@ fn model_answer(
     } else {
         answer(s.host(), call, values)
     }
+}
+
+fn atomic_sibling_move(
+    s: &mut bridge::State,
+    call: &MethodRef,
+    values: &[Value],
+) -> Result<Answer, NativeError> {
+    use horizon_native_java::hotspot_api::Access;
+    let [
+        Value::Ref(Some(source)),
+        Value::Ref(Some(target)),
+        Value::Ref(Some(options)),
+    ] = values
+    else {
+        return Err(NativeError::Metadata("invalid atomic move operands".into()));
+    };
+    if call.descriptor
+        != "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;"
+    {
+        return Err(NativeError::Metadata(
+            "invalid atomic move descriptor".into(),
+        ));
+    }
+    let names: &[&str] = match options.as_str() {
+        "A" => &["ATOMIC_MOVE"],
+        "AR" => &["ATOMIC_MOVE", "REPLACE_EXISTING"],
+        "RA" => &["REPLACE_EXISTING", "ATOMIC_MOVE"],
+        _ => return Err(NativeError::Metadata("invalid atomic move options".into())),
+    };
+    let mut ctx = s.model_context();
+    if !ctx.can_move_atomic_sibling(source, target) {
+        return Ok(Answer::Value(Value::Ref(None)));
+    }
+    let array = ctx.array(
+        "[Ljava/nio/file/CopyOption;",
+        names
+            .iter()
+            .map(|name| {
+                Value::Ref(Some(format!(
+                    "enum/java/nio/file/StandardCopyOption/{name}"
+                )))
+            })
+            .collect(),
+    )?;
+    let paths = [
+        Value::Host(HostRef::new(HostKind::Path, source)),
+        Value::Host(HostRef::new(HostKind::Path, target)),
+        array,
+    ];
+    let answer = ctx.call_member(Access::Static, call.clone(), None, &paths)?;
+    if answer != paths[1]
+        && !matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue)
+    {
+        return Err(NativeError::Metadata(
+            "unexpected atomic move result".into(),
+        ));
+    }
+    Ok(Answer::Value(answer))
 }
 
 // ---- H6: JDK file streams (docs/hotspot/sandbox.md, "File streams") ----------------------
@@ -2160,6 +2285,35 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    #[test]
+    fn scoped_tmpdir_marks_persist_with_the_virtual_files() {
+        let mut state = bridge::State::try_new(StdHost::new(), Facts::default()).unwrap();
+        let dispatch = bridge::ExecContextId::Thread(0);
+        assert!(!mark_tmpdir(&mut state, dispatch));
+        state.tmpdir_counts = Some(0);
+        assert!(!mark_tmpdir(&mut state, bridge::ExecContextId::Thread(1)));
+        state.model_context().mark_path_unknown("config/earlier");
+        assert!(mark_tmpdir(&mut state, dispatch));
+        assert_eq!(state.tmpdir_counts, Some(1));
+        state
+            .with_host_io(|host| {
+                for path in ["/tmp", "/tmp/sub/file", "../../tmp/x", "config/earlier"] {
+                    assert!(host.io_file_unknown(path), "{path}");
+                }
+                for path in [
+                    "/",
+                    "/tmp-other",
+                    "/TMP",
+                    "tmp",
+                    "config/other",
+                    "/tmp/../horizon/game/config/other",
+                ] {
+                    assert!(!host.io_file_unknown(path), "{path}");
+                }
+            })
+            .unwrap();
+    }
+
     struct Scratch(PathBuf);
 
     impl Drop for Scratch {
@@ -2390,6 +2544,7 @@ mod tests {
             "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
             2,
         )];
+        const RESOURCE_COPY: &str = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J";
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -2404,6 +2559,8 @@ mod tests {
             ("r11cReaderAfterWholeWrite", 1),
             ("bulkReadClosedRange", 1),
             ("bulkReadClosedZero", 1),
+            ("atomicMoveAfterUnknown", 1),
+            ("atomicMoveUnderReader", 1),
             ("r3Copy", 2),
             // Review round 5 (H4): the `Files.list` placeholder returns; only `readString` refuses.
             ("r3Move", 1),
@@ -2438,6 +2595,95 @@ mod tests {
             ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            ("resourceCopyBulk", "opened|66", &[(RESOURCE_COPY, 1)], None),
+            ("resourceCopy", "2|AB|-1", &[], None),
+            ("resourceCopySuffix", "65|1|B|0|-1", &[], None),
+            (
+                "resourceCopyExisting",
+                "opened|65",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            (
+                "resourceCopyOption",
+                "opened|65",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            ("resourceCopyClosed", "opened", &[(RESOURCE_COPY, 1)], None),
+            (
+                "resourceCopyCaller",
+                "opened|false",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            (
+                "resourceCopyUnknown",
+                "opened|opened|65",
+                &[
+                    (RESOURCE_COPY, 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "atomicMoveSiblings",
+                "true|false|first|true|false|second",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "atomicMoveAcrossDirectories",
+                "opened|opened",
+                &[
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "atomicMoveAfterUnknown",
+                "opened|opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "atomicMoveUnderReader",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
             // Round 4 first, filled in from the table as run.
             (
                 "r4Epoch",

@@ -115,6 +115,13 @@ def scan(code, pool):
     n = len(code)
     while pc < n:
         op = code[pc]
+        # The game file-effect analysis also needs non-invoke linkage edges.
+        if op in (0x12, 0x13, 0x14):
+            idx = code[pc + 1] if op == 0x12 else struct.unpack_from(">H", code, pc + 1)[0]
+            if pool.e[idx][0] in (15, 16, 17):
+                out["opaque"] = "method handle/type or dynamic constant"
+        elif op in (0xa8, 0xa9, 0xc9) or op >= 0xca:
+            out["opaque"] = "unsupported opcode"
         if op == 0xaa:  # tableswitch
             p = (pc + 4) & ~3
             lo, hi = struct.unpack_from(">ii", code, p + 4)

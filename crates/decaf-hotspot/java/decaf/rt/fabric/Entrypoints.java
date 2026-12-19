@@ -705,6 +705,13 @@ public final class Entrypoints {
         return fabric.weaving.auditRows();
     }
 
+    // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.
+    private static String[] gameFileChanges() {
+        if (!(Driver.loader instanceof FabricClassLoader fabric)
+                || (auditNeedsWeaver && fabric.weaving == null)) return new String[]{"?"};
+        return fabric.gameFileChanges();
+    }
+
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
         Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
                 ? declarations[slot] : null;

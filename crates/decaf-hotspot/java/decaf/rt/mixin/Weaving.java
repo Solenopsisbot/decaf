@@ -44,6 +44,9 @@ public interface Weaving {
             return 0;
         }
 
+        /** A late selection can run plugin code before its targets are known. */
+        default void reselecting() {}
+
         /**
          * Mixin selected a config a mod added late; {@code kept} replaces the kept targets
          * (as {@link Weaving#keptTargets} answers them), and no later rewrite may use the
@@ -97,6 +100,9 @@ public interface Weaving {
     default String[] auditRows() {
         return null;
     }
+
+    /** Game-method transformation vetoes for the entire side-selected launch. */
+    default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on

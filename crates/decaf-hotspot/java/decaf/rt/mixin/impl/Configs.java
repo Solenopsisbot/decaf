@@ -1,6 +1,8 @@
 package decaf.rt.mixin.impl;
 
 import decaf.rt.mixin.Weaving;
+import org.spongepowered.asm.mixin.refmap.IClassReferenceMapper;
+import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
@@ -98,6 +100,12 @@ final class Configs {
      * adds the ones a config plugin's {@code getMixins} lists.
      */
     final Map<String, Map.Entry<String, List<String>>> auditMixins = new LinkedHashMap<>();
+    // A plugin can reject individual targets or edit them in pre/postApply.
+    // Game targets filtered before shouldApplyMixin have no exact plugin decision.
+    final Set<String> opaqueMixins = new LinkedHashSet<>();
+    private final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
+    private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
+    private boolean incomplete;
     int woven;
     int excluded;
     /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
@@ -193,10 +201,15 @@ final class Configs {
             JsonArray kept = new JsonArray();
             for (JsonElement entry : entries) {
                 if (!entry.isJsonPrimitive()) {
+                    if (applies) incomplete = true;
                     kept.add(entry);
                     continue;
                 }
                 String name = pkg.isEmpty() ? entry.getAsString() : pkg + "." + entry.getAsString();
+                if (applies) {
+                    declaringConfigs.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(path);
+                    if (config.has("plugin")) opaqueMixins.add(name);
+                }
                 if (applies && !auditMixins.containsKey(name)) {
                     List<String> listed = targets(name);
                     auditMixins.put(name, Map.entry(modId, listed == null ? List.of("?")
@@ -343,9 +356,56 @@ final class Configs {
      * {@code @Shadow} stubs. Unreadable bytes give {@code *}.
      */
     static String auditRow(String modId, String mixin, List<String> targets) {
+        return modId + "\t" + mixin + "\t" + String.join(",", targets)
+                + "\t" + String.join(",", selectors(mixin, false));
+    }
+
+    /** Include game targets removed by weaves(), and plugin additions from readSelection. */
+    String[] gameFileHooks(boolean extension, Map<String, IReferenceMapper> mappers) {
+        if (incomplete) return new String[]{"?"};
+        Set<String> changes = new java.util.TreeSet<>();
+        for (var entry : auditMixins.entrySet()) {
+            String mixin = entry.getKey();
+            List<String> targets = entry.getValue().getValue();
+            if (targets.isEmpty() || targets.contains("?")) return new String[]{"?"};
+            boolean opaque = extension || opaqueMixins.contains(mixin);
+            var possible = new LinkedHashSet<>(targets);
+            for (String path : declaringConfigs.getOrDefault(mixin, Set.of())) {
+                // MixinInfo.DeclaredTarget.of remaps string targets, even for an
+                // excluded mixin. The prepared config also knows plugin/default refmaps.
+                IReferenceMapper mapper = mappers.get(path);
+                if (mapper == null) return new String[]{"?"};
+                if (mapper.isDefault()) continue;
+                opaque = true;
+                String ref = mixin.replace('.', '/');
+                for (String raw : softTargets.getOrDefault(mixin, Set.of())) {
+                    String mapped = mapper instanceof IClassReferenceMapper classes
+                            ? classes.remapClassName(ref, raw) : mapper.remap(ref, raw);
+                    if (mapped != null) possible.add(mapped);
+                }
+            }
+            Set<String> names = opaque ? Set.of("*") : selectors(mixin, true);
+            for (String raw : possible) {
+                String owner = raw.replace('.', '/');
+                if (owner.isBlank() || owner.contains("#") || !owner.equals(owner.strip())) return new String[]{"?"};
+                if (names.contains("*")) changes.add(owner);
+                else for (String name : names) changes.add(owner + "#" + name);
+            }
+        }
+        return changes.toArray(String[]::new);
+    }
+
+    private static Set<String> selectors(String mixin, boolean game) {
         Set<String> names = new java.util.TreeSet<>();
         try {
             ClassModel model = CLASS_FILE.parse(Service.classBytes(mixin));
+            // Added interfaces can bring new default-method initialization.
+            if (game && (!model.interfaces().isEmpty()
+                    || model.findAttribute(Attributes.runtimeInvisibleAnnotations()).stream()
+                            .flatMap(a -> a.annotations().stream())
+                            .anyMatch(a -> a.className().equalsString("Lorg/spongepowered/asm/mixin/Implements;")))) {
+                return Set.of("*");
+            }
             for (var method : model.methods()) {
                 List<Annotation> annotations = new ArrayList<>();
                 method.findAttribute(Attributes.runtimeInvisibleAnnotations()).ifPresent(a -> annotations.addAll(a.annotations()));
@@ -354,29 +414,61 @@ final class Configs {
                 for (Annotation annotation : annotations) {
                     String type = annotation.className().stringValue();
                     if (type.equals(SHADOW)) shadow = true;
+                    if (game && type.equals("Lorg/spongepowered/asm/mixin/Overwrite;")
+                            && annotation.elements().stream().anyMatch(e -> e.name().equalsString("aliases"))) {
+                        return Set.of("*");
+                    }
                     if (!INJECTORS.contains(type) && !type.startsWith("Lcom/llamalad7/mixinextras/injector/")) continue;
                     injector = true;
                     boolean named = false;
                     for (var element : annotation.elements()) {
+                        if (game && element.name().equalsString("target")) names.add("*");
                         if (!element.name().equalsString("method")) continue;
                         List<AnnotationValue> values = element.value() instanceof AnnotationValue.OfArray array
                                 ? array.values() : List.of(element.value());
                         for (AnnotationValue value : values) {
                             named = true;
-                            names.add(value instanceof AnnotationValue.OfString text ? selectorName(text.stringValue()) : "*");
+                            if (value instanceof AnnotationValue.OfString text) {
+                                names.add(game ? gameSelector(text.stringValue()) : selectorName(text.stringValue()));
+                            } else names.add("*");
                         }
                     }
                     if (!named) names.add("*");
                 }
-                if (!injector && !shadow) names.add(method.methodName().stringValue());
+                if (!injector && !shadow) {
+                    String name = method.methodName().stringValue();
+                    if (!game) names.add(name);
+                    else if (name.equals("<init>")) {
+                        // Mixin copies instance initialization into target constructors of
+                        // any descriptor. javac's empty super() stub contributes nothing.
+                        var ops = method.code().orElseThrow().elementStream()
+                                .filter(java.lang.classfile.Instruction.class::isInstance)
+                                .map(e -> ((java.lang.classfile.Instruction) e).opcode()).toList();
+                        if (!ops.equals(List.of(java.lang.classfile.Opcode.ALOAD_0,
+                                java.lang.classfile.Opcode.INVOKESPECIAL, java.lang.classfile.Opcode.RETURN))) {
+                            names.add(name);
+                        }
+                    } else names.add(name + method.methodType().stringValue());
+                }
             }
         } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
             // Unreadable here (a malformed class, or one Decaf refuses to read for a mod): it
             // may touch anything. This never changes the launch; only the audit reads it.
             names.add("*");
         }
-        return modId + "\t" + mixin + "\t" + String.join(",", targets)
-                + "\t" + String.join(",", names);
+        return names;
+    }
+
+    private static String gameSelector(String selector) {
+        String name = selectorName(selector);
+        if ("*".equals(name) || selector.contains(":")) return "*";
+        int start = selector.indexOf('(');
+        if (start < 0) return name;
+        String descriptor = selector.substring(start);
+        // Reject malformed or dynamic selectors rather than matching a literal
+        // that Mixin could normalize, remap or broaden.
+        java.lang.constant.MethodTypeDesc.ofDescriptor(descriptor);
+        return name + descriptor;
     }
 
     /** A selector's method name, or {@code *} when it is not a plain name. */
@@ -430,6 +522,7 @@ final class Configs {
                             if (descriptor.startsWith("L") && descriptor.endsWith(";"))
                                 out.add(descriptor.substring(1, descriptor.length() - 1).replace('/', '.'));
                         } else if (value instanceof AnnotationValue.OfString text) {
+                            softTargets.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(text.stringValue());
                             out.add(text.stringValue().replace('/', '.'));
                         }
                     }

@@ -14,6 +14,7 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 
@@ -621,6 +622,113 @@ public final class FileProbe {
 
     interface Startable {
         void start();
+    }
+
+    // JDK 25, resource "AB": copy consumes only the suffix and leaves the stream open at EOF.
+    public static String resourceCopy() throws Exception {
+        Path target = Path.of("config/h6-fs-default.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            long size = Files.copy(in, target);
+            return size + "|" + Files.readString(target) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopySuffix() throws Exception {
+        Path target = Path.of("config/h6-fs-suffix.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            int first = in.read();
+            long size = Files.copy(in, target);
+            long empty = Files.copy(in, Path.of("config/h6-fs-empty.toml"));
+            return first + "|" + size + "|" + Files.readString(target) + "|" + empty + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyExisting() throws Exception {
+        Path target = Files.writeString(Path.of("config/h6-fs-existing.toml"), "old");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.copy(in, target)) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyUnknown() throws Exception {
+        Path target = Path.of("config/h6-fs-unknown.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.writeString(target, "x", StandardCharsets.ISO_8859_1))
+                    + "|" + opened(() -> Files.copy(in, target)) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyBulk() throws Exception {
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            in.read(new byte[1]);
+            return opened(() -> Files.copy(in, Path.of("config/h6-fs-bulk.toml"))) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyClosed() throws Exception {
+        InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt");
+        in.close();
+        return opened(() -> Files.copy(in, Path.of("config/h6-fs-closed.toml")));
+    }
+
+    public static String resourceCopyOption() throws Exception {
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.copy(in, Path.of("config/h6-fs-option.toml"),
+                    StandardCopyOption.REPLACE_EXISTING)) + "|" + in.read();
+        }
+    }
+
+    private static final class CallerStream extends InputStream {
+        boolean called;
+        @Override public int read() { called = true; return -1; }
+        @Override public long transferTo(OutputStream out) { called = true; return 0; }
+    }
+
+    public static String resourceCopyCaller() {
+        CallerStream in = new CallerStream();
+        return opened(() -> Files.copy(in, Path.of("config/h6-fs-caller.toml"))) + "|" + in.called;
+    }
+
+    public static String atomicMoveSiblings() throws Exception {
+        Path from = Path.of("config/h6-fs-atomic.tmp");
+        Path to = Path.of("config/h6-fs-atomic.txt");
+        Files.writeString(from, "first");
+        Path one = Files.move(from, to, StandardCopyOption.ATOMIC_MOVE);
+        String first = (one == to) + "|" + Files.exists(from) + "|" + Files.readString(to);
+        Files.writeString(from, "second");
+        Path two = Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        return first + "|" + (two == to) + "|" + Files.exists(from) + "|" + Files.readString(to);
+    }
+
+    public static String atomicMoveAcrossDirectories() throws Exception {
+        Path from = Path.of("config/h6-fs-cross.tmp");
+        Path to = Path.of("h6-fs-cross.txt");
+        Files.writeString(from, "first");
+        return opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE))
+                + "|" + opened(() -> Files.exists(from));
+    }
+
+    public static String atomicMoveUnderReader() throws Exception {
+        Path from = Path.of("config/h6-fs-held.tmp");
+        Path to = Path.of("config/h6-fs-held-target.txt");
+        Files.writeString(from, "first");
+        Files.writeString(to, "held");
+        String moved;
+        try (var in = Files.newInputStream(to)) {
+            moved = opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE));
+        }
+        return moved + "|" + opened(() -> Files.readString(from));
+    }
+
+    public static String atomicMoveAfterUnknown() throws Exception {
+        Path from = Path.of("config/h6-fs-unknown.tmp");
+        Path to = Path.of("config/h6-fs-unknown.txt");
+        Files.writeString(from, "first");
+        Files.writeString(to, "held");
+        return opened(() -> Files.writeString(Path.of("config/h6-fs-unrelated.txt"), "x",
+                StandardCharsets.ISO_8859_1))
+                + "|" + opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE))
+                + "|" + opened(() -> Files.readString(to));
     }
 
     // ---- Review round 3: count by default ------------------------------------------------

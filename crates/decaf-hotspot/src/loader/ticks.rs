@@ -128,7 +128,7 @@ pub(crate) fn run<'vm>(
     game_overlay: &mut Option<tempfile::TempDir>,
 ) -> Result<serde_json::Value, String> {
     let t_all = Instant::now();
-    let (vm, create_ms) = super::create_fabric_vm(owner, &args.cp, game_overlay)?;
+    let (vm, create_ms) = super::create_fabric_vm(owner, &args.cp, game_overlay, false)?;
     let resolver = real::class_path_value()?;
     let launch = FabricLaunch {
         jars: &args.jars,

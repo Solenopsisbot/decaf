@@ -112,6 +112,95 @@ default setting or explicit `true` stop at `LogManager.getContext(false)`.
 The full 198 hit Kiwi's filtered listing earlier in selection. Keep configured
 measurements separate from default results.
 
+## Declaring the server temporary directory
+
+A standalone Linux Fabric server can declare the temporary directory used by
+its target launch. For example, run the configured server with these inputs.
+
+```bash
+env -u TMPDIR unshare -rn "$BIN" run --kind fabric --fabric-tmpdir /tmp \
+  --facts "$FACTS" --cp "$CP" --report-file configured.json "${JARS[@]}"
+```
+
+The corresponding stock JVM starts with `env -u TMPDIR java -Djava.io.tmpdir=/tmp
+-jar fabric-server-launch.jar` on Linux. Neither launch sets `io.netty.tmpdir`
+or `io.netty.native.workdir`. The CLI requires the caller to unset `TMPDIR`,
+including an empty value. It passes the JDK property to HotSpot. Before JVM
+plugin opening and again before dispatch, Decaf verifies all four inputs
+and `os.name=Linux` in that JVM. A mismatch refuses the launch.
+
+Only the literal `/tmp` is supported. It must be an existing directory with
+that exact real path and no symlink. The virtual game directory is
+`/horizon/game`. The guard also requires that the host has no `/horizon`
+entry. Relative paths, dot segments, case variants and ancestors or
+descendants of the game directory cannot qualify. The declaration assumes
+a stable filesystem namespace for the launch.
+
+The report's `fabric_tmpdir` object records the inputs, with JSON null for
+absence. The same object enters the rewrite cache key. `fabric_tmpdir_counts`
+counts calls that marked the temporary subtree unknown. See the
+[Netty rule](sandbox.md#runtime-memory-and-background-threads-c2me-fabric).
+Without this option the old cache context and file effects apply. The
+option does not apply to clients, stage probes, `ticks`, resolution-only
+runs, `--facts-json` or embedded launches.
+
+## Game method file effects
+
+The optional analysis uses the local 26.3 server bundle or its inner server
+jar. It reads bytecode without loading game classes. Keep the output alongside
+the matching Fabric facts. The command below also writes an optional list of
+blockers for review.
+
+```bash
+python3 tools/game_file_effects.py --server "$SERVER" \
+  --out "$SHIMS/game-effects.tsv" --explain "$SHIMS/game-effects-review.tsv"
+env -u TMPDIR unshare -rn "$BIN" run --kind fabric --fabric-tmpdir /tmp \
+  --fabric-game-file-effects "$SHIMS/game-effects.tsv" \
+  --facts "$SHIMS/facts.txt" --cp "$CP" --report-file configured.json "${JARS[@]}"
+```
+
+The analysis starts cold. For each method it follows direct game calls,
+class initialization on active use, superclass and interface initialization,
+and virtual targets in the jar. A non-final overridable receiver also admits
+an unknown mod subclass. The analysis propagates every unknown effect to
+all callers, including callers in recursive cycles. The only external method
+accepted is the empty Java constructor of `Object`. External libraries, file
+APIs, reflection, native and abstract methods, unresolved inherited methods,
+dynamic constants, method handles and all `invokedynamic` sites block a
+proof. The latter includes lambdas and string concatenation. The output
+contains positive proofs with every reachable method and initializer, including
+synthetic empty class initializers. Absence means the call may touch files.
+Regenerate the file after upgrading from the class-only v1 format.
+
+The standalone server checks the entire artifact against the reviewed digest
+and requires the pinned `fdcd7c055` Fabric facts. Both the inner game jar digest
+and the artifact digest enter the rewrite key. A stale artifact refuses the
+option. No artifact or game code is distributed with Decaf. Omit the option
+to keep the earlier cache key and epoch rules.
+
+`fabric_game_file_effects` lists the two hashes and classifies the counted
+Minecraft methods against vanilla bytecode. `game_file_proofs_active` reports
+how many proofs survived launch checks. Activation requires the verified
+server surface. The loader checks each method in each proof against the
+launch's own side-selected Mixin configs, including entries removed from
+the documents served to the mod weaver. It includes plugin additions from
+the prepared selection. The same sorted veto set enters H7's rewrite-cache
+selection dependency before cache reads resume. The report records its
+SHA-256 as `game_file_selection_sha256`. Without Mixin the existing tweak
+digest already covers the transformation inputs.
+
+A descriptor selector vetoes that method. A plain name vetoes every overload.
+Initializers copied from a mixin constructor can affect all constructors.
+Class tweakers, added interfaces, unresolved selectors, non-default reference
+maps and plugin edits can affect a whole target. In particular, a plugin
+cannot certify rejection of a game mixin filtered before `shouldApplyMixin`.
+Keep every such target, including string names resolved by the prepared
+config's reference mapper. An extension that can edit mixins before application
+widens each affected target to its entire class. Unknown targets or an
+unavailable selection disable all proofs. A late selection revokes the
+snapshot across threads. No veto changes whether a call counts. See the
+[counting rule](sandbox.md) for the effect of a count on the file model.
+
 ## Running the settled 198 with explicit settings
 
 The configured server launch accepts all 198 pinned input jars. Fabric selects

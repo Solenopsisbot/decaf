@@ -232,6 +232,8 @@ pub struct State {
     /// Realpack-r20: the audited Fabric API entrypoints' conditions for this session
     /// (`fabric_api_audit.rs`).
     pub(crate) fabric_api_audit: crate::fabric_api_audit::Session,
+    /// Present only for a verified one-shot Fabric server. Counts scoped effects.
+    pub(crate) tmpdir_counts: Option<u64>,
     /// This session's number among the sessions of the process. `FileStreams` keeps a
     /// stream's marker with it (`<session>|<marker>`), so a stand-in that outlives its
     /// session never reaches the next session's stream of the same number (review round 2:
@@ -426,6 +428,7 @@ pub struct Backend {
     bound: usize,
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
+    pub(crate) game_effects: crate::game_file_effects::Active,
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
@@ -2156,6 +2159,7 @@ impl State {
         let facts = Arc::new(facts);
         let routes = Routes::from_facts(Arc::clone(&facts))?;
         let mut backend = Backend {
+            game_effects: Default::default(),
             host_calls: 0,
             next_object: 1,
             session: None,
@@ -2212,6 +2216,7 @@ impl State {
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
             fabric_api_audit: Default::default(),
+            tmpdir_counts: None,
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             report_sealed: false,
             session_id,
@@ -6505,6 +6510,8 @@ impl Backend {
             || guarded_receiver
             || matches!(r.owner.as_str(), STYLE | TEXT_COLOR))
         .then_some(counted_before);
+        let proven = self.game_effects.permits(r);
+        let own_before = proven.then(|| self.host().counted_unknown_method_calls(r));
         let (door, result) = match route.kind {
             RouteKind::Static if literal_rule && receiver.is_none() => {
                 Door::Host.refuse_placeholder_arguments(args)?;
@@ -6531,7 +6538,13 @@ impl Backend {
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
         // HotSpot's operands, so the tier is `Other`.
-        if matches!(door, Door::Host) && self.host().unknown_host_call_count() != counted_before {
+        if matches!(door, Door::Host)
+            && self.host().unknown_host_call_count() != counted_before
+            && !own_before.is_some_and(|n| {
+                self.host().unknown_host_call_count() == counted_before + 1
+                    && self.host().counted_unknown_method_calls(r) == n + 1
+            })
+        {
             self.session()
                 .enter()
                 .note_counted_call(r, horizon_native_java::OperandTier::Other);
@@ -6749,6 +6762,7 @@ impl Backend {
             .routes()
             .get(model)
             .ok_or_else(|| Fail::Refuse("model route is not in the session's table".into()))?;
+        let proven = self.game_effects.permits(&route.member);
         let mut context = self.session().enter();
         // `Recipe$CommonInfo` is backed by a `HostKind::RecipeCommonInfo` handle allocated by
         // `recipe_models::random_new`; passing `None` lets `Access::Constructor` allocate that
@@ -6760,6 +6774,11 @@ impl Backend {
         } else {
             receiver
         };
+        if proven && arrays.is_empty() {
+            return context
+                .call_file_inert_game(id, &route.member, model_receiver, args)
+                .map_err(native_fail);
+        }
         if arrays.is_empty() {
             // The operands as they are: no copy of each value for a call that
             // imports no array.
@@ -10706,6 +10725,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             carrier_check_cast as *mut std::ffi::c_void,
         ),
         native(
+            "gameFileReselected",
+            "()V",
+            crate::game_file_effects::reselected as *mut std::ffi::c_void,
+        ),
+        native(
             "serverOptionSession",
             "()J",
             server_option_session as *mut std::ffi::c_void,
@@ -11740,6 +11764,8 @@ mod door_host_epoch_tests {
 
 #[cfg(test)]
 mod custom_value_tests;
+#[cfg(test)]
+mod game_file_tests;
 #[cfg(test)]
 mod game_rule_tests;
 #[cfg(test)]

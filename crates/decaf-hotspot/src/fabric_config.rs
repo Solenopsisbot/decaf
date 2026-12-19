@@ -9,6 +9,8 @@ pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
+    pub declared_tmpdir: bool,
+    pub game_effects: Option<crate::game_file_effects::Proofs>,
 }
 
 impl FabricConfig {
@@ -33,7 +35,11 @@ impl FabricConfig {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.load_late.is_none() && !self.use_server_arguments
+        self.files.is_empty()
+            && self.load_late.is_none()
+            && !self.use_server_arguments
+            && !self.declared_tmpdir
+            && self.game_effects.is_none()
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -47,7 +53,18 @@ impl FabricConfig {
         NativeJar::configure_fabric_plugins(jars, self.load_late.as_deref(), &self.files);
     }
 
+    fn tmpdir_inputs() -> Value {
+        json!({"os.name": "Linux", "java.io.tmpdir": "/tmp", "io.netty.tmpdir": null,
+               "io.netty.native.workdir": null, "TMPDIR": null})
+    }
+
     pub fn annotate(&self, report: &mut Value) {
+        if let Some(proofs) = &self.game_effects {
+            report["fabric_game_file_effects"] = proofs.report(report);
+        }
+        if self.declared_tmpdir {
+            report["fabric_tmpdir"] = Self::tmpdir_inputs();
+        }
         if self.use_server_arguments {
             report["fabric_argument_policy"] = json!("resolver");
         }
@@ -68,7 +85,22 @@ impl FabricConfig {
                 (Some(raw), false) => json!({"files": self.manifest(), "fabric_load_late": raw}),
                 (None, false) => self.manifest(),
             };
-            format!("{:x}", Sha256::digest(manifest.to_string()))
+            let manifest = if self.declared_tmpdir {
+                json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest})
+            } else {
+                manifest
+            };
+            let manifest = if self.game_effects.is_some() {
+                json!({"game_file_effects": crate::game_file_effects::identity(), "config": manifest})
+            } else {
+                manifest
+            };
+            let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
+            if self.game_effects.is_some() {
+                format!("game-file-effects-v2:{digest}")
+            } else {
+                digest
+            }
         })
     }
 
@@ -83,6 +115,24 @@ impl FabricConfig {
 mod tests {
     use super::*;
     use horizon_native_java::Host;
+
+    #[test]
+    fn declared_tmpdir_keys_the_launch() {
+        let mut config = FabricConfig {
+            use_server_arguments: true,
+            ..Default::default()
+        };
+        let stock = config.cache_key();
+        config.declared_tmpdir = true;
+        assert_ne!(stock, config.cache_key());
+        let mut report = json!({});
+        config.annotate(&mut report);
+        assert_eq!(
+            report["fabric_tmpdir"],
+            json!({"os.name": "Linux", "java.io.tmpdir": "/tmp",
+            "io.netty.tmpdir": null, "io.netty.native.workdir": null, "TMPDIR": null})
+        );
+    }
 
     #[test]
     fn the_standalone_provider_is_distinct_from_unspecified_arguments() {
