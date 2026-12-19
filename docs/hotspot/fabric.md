@@ -302,6 +302,47 @@ after collection, up from 5,721. Tick medians ranged from 230 to 237 µs.
 These timings cover synthetic listener dispatch and collection only. They
 cannot establish live game MSPT.
 
+### Offline client recipe
+
+Use the same verified 198 jars, facts and base classpath. Append the Java
+libraries `org.lwjgl:lwjgl:3.4.3` and `org.lwjgl:lwjgl-sdl:3.4.3` to `CP`.
+FancyMenu requires the actual `org.lwjgl.sdl.SDLMouse` class during Mixin
+preparation. No native binaries or game jar are needed.
+
+```bash
+set -e
+args_file=$(mktemp)
+trap 'rm -f "$args_file"' EXIT
+python3 crates/decaf-hotspot/scripts/realpack.py fabric-198-args \
+  --client --dir "$JARS_DIR" > "$args_file"
+mapfile -d '' -t pack < "$args_file"
+unshare -rn "$BIN" run --kind fabric-client --cp "$CP" --facts "$FACTS" \
+  --report-file client.json "${pack[@]}"
+```
+
+The client keeps both virtual files and appends `c2me-client-uncapvd` to
+`fabric.debug.loadLate`. This moves its heap-dependent initializer after
+Kiwi's listing. The heap query stays counted. The helper also supplies
+`--fabric-production-client`, an explicit statement that neither
+`fabric.development` nor `fabric.client.gametest` was set. Omit this option
+if the launch does not satisfy that condition. Unspecified clients retain
+counted reads. The option participates in the rewrite cache key.
+
+Loader 0.20.1 selects all 198 roots on this side. Its `Hooks.startClient`
+requests `main` followed by `client`. A declaration in the plan alone
+does not establish dispatch. Check `fabric_boot.selection_failure`, `booted`,
+`failed` and `unknown_host_calls` together. Fabric API entries served by
+parent shims can complete a slot by counting the omitted body.
+
+The release shims omit vanilla's key registries and client constructor state.
+For the pinned client, a host marker for `KeyMapping.Category`, `InputConstants.Key`
+or `Minecraft` cannot supply those Java objects. Both bridge transports count
+the producing member and refuse the result before allocating a carrier. The
+two [static accessor proxies](mixin.md#target-classes) also keep their private
+map reads counted. A successful Mixin selection can still have plugin errors.
+Loader 0.20.1's Mixin `PluginHandle` logs a linkage error during plugin
+initialization, drops the plugin and continues with the config's listed mixins.
+
 ## Loader contract
 
 The real Fabric Loader 0.20.1 selects every Fabric launch's mods ("The real resolver", below). Decaf does not choose among candidates, versions or aliases itself: it reads the jars Fabric selected, roots and nested, and refuses when its own reading of one differs from Fabric's (another id or version). The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader. That loader finds a class or resource through a package index (`decaf.rt.JarIndex`) that returns `URLClassLoader`'s own answer in `URLClassPath`'s order, and after resolve the host keeps the linked classes' bytes rather than their parsed form ([scale.md](scale.md), scale-2).

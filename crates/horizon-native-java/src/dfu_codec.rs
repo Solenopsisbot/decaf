@@ -90,6 +90,10 @@ fn tag(value: &Value) -> Option<String> {
     })
 }
 
+pub(super) fn is_unit_map(value: &Value) -> bool {
+    tag(value).as_deref() == Some(UNIT)
+}
+
 fn constant_info(value: &Value) -> Option<(String, String)> {
     let values = held_values(value)?;
     let [

@@ -147,6 +147,12 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.declared_tmpdir = true;
             }
+            "--fabric-production-client" => {
+                if a.fabric_config.production_client {
+                    a.config_error = Some("duplicate --fabric-production-client".into());
+                }
+                a.fabric_config.production_client = true;
+            }
             "--fabric-config" => {
                 if let Err(error) = a
                     .fabric_config
@@ -181,6 +187,14 @@ fn parse_args() -> Args {
     {
         a.config_error =
             Some("--fabric-config and --fabric-load-late require Fabric run or ticks without --facts-json".into());
+    }
+    if a.fabric_config.production_client
+        && (a.cmd != "run" || a.kind != "fabric-client" || a.facts_json)
+    {
+        a.config_error = Some(
+            "--fabric-production-client requires run --kind fabric-client without --facts-json"
+                .into(),
+        );
     }
     // The full standalone Fabric dedicated-server command uses the game provider
     // from selection. Stage probes and embedders have no such argv contract.

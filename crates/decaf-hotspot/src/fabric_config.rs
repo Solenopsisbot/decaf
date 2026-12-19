@@ -11,6 +11,7 @@ pub(crate) struct FabricConfig {
     pub use_server_arguments: bool,
     pub declared_tmpdir: bool,
     pub game_effects: Option<crate::game_file_effects::Proofs>,
+    pub production_client: bool,
 }
 
 impl FabricConfig {
@@ -40,6 +41,7 @@ impl FabricConfig {
             && !self.use_server_arguments
             && !self.declared_tmpdir
             && self.game_effects.is_none()
+            && !self.production_client
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -65,6 +67,9 @@ impl FabricConfig {
         if self.declared_tmpdir {
             report["fabric_tmpdir"] = Self::tmpdir_inputs();
         }
+        if self.production_client {
+            report["fabric_client_unset"] = json!(["fabric.development", "fabric.client.gametest"]);
+        }
         if self.use_server_arguments {
             report["fabric_argument_policy"] = json!("resolver");
         }
@@ -79,12 +84,15 @@ impl FabricConfig {
     /// A plugin can change woven methods without changing the selected mixin names.
     pub fn cache_key(&self) -> Option<String> {
         (!self.is_empty()).then(|| {
-            let manifest = match (&self.load_late, self.use_server_arguments) {
+            let mut manifest = match (&self.load_late, self.use_server_arguments) {
                 (raw, true) => json!({"files": self.manifest(), "fabric_load_late": raw,
                     "fabric_argument_policy": "resolver"}),
                 (Some(raw), false) => json!({"files": self.manifest(), "fabric_load_late": raw}),
                 (None, false) => self.manifest(),
             };
+            if self.production_client {
+                manifest = json!({"production_client": true, "config": manifest});
+            }
             let manifest = if self.declared_tmpdir {
                 json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest})
             } else {

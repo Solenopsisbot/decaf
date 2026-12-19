@@ -24,6 +24,63 @@ Fabric API declares class tweakers in its module metadata. The builder applies t
 
 **Spike facts need an explicit opt-in (realpack-r13).** A release `facts.txt` starts with `# decaf-shims 1 <digest>`, and `ModClassLoader` then rewrites only the fields the release lists. A facts file without that header is the spike format: the loader rewrites every static field of a shim class to a `$g$` getter, listed or not, and a shim jar that is not the one generated from that file has no getter for the unlisted fields. Every such access stops on `NoSuchMethodError`, far from the cause (`fabric_runes` did this for two rounds). So a headerless facts file now loads only with `DECAF_SPIKE_FACTS=1` in the environment (or the system property `decaf.spike.facts=1`, for a caller that embeds the JVM in its own process). Without it the loader fails at load with an `IOException` that names the file and the opt-in. The spike's scripts (`smoke.sh`, `measure.sh`, `measure2.sh`, `runtime/measure.sh`, `mixin_scale.py`, `session_bench.sh`'s boxed ABI), the tests that launch over synthetic or spike facts, and the Java probe fixtures set it. Everything that measures or ships (the parity board, the pack benches, the mod engine, `fabric_modmeta`, `fabric_roots`, `fabric_runes`) uses a pinned release and does not. `fabric_entrypoints::headerless_facts_load_only_with_the_spike_opt_in` pins the refusal.
 
+### Optional local 26.3 client input registries
+
+Use this only on the client, with the boxed Fabric release at `fdcd7c055`.
+The release ABI stays fixed. Its no-op initializers cannot supply the built-in
+key categories, names or code maps by themselves. Without the local overlay
+the corresponding unresolved host values remain counted.
+
+With JDK 25, set `RELEASE` to the directory containing the released
+`shims.jar` and `facts.txt`. Use a Decaf runtime built with the shim generator
+classes, including `decaf.rt.Abi` and `decaf.rt.ShimGen`. `LIBS` is the trusted
+library classpath for the launch, including fastutil, Guava, Mojang logging
+and SLF4J. Keep the game jar and mods off this classpath.
+
+```sh
+t=crates/decaf-hotspot/tools/shimgen
+mkdir -p scratch/input
+python3 "$t/client_input.py" extract "$CLIENT_JAR" scratch/input/keys.json
+python3 "$t/client_input.py" build scratch/input/keys.json "$RELEASE" \
+  "$RT:$LIBS" scratch/input/keys.jar --fabric-api "$FABRIC_API"
+CP="$RT:$PWD/scratch/input/keys.jar:$RELEASE/shims.jar:$LIBS"
+```
+
+Pass `--cp "$CP" --facts "$RELEASE/facts.txt"` to the configured client launch.
+Keep the JSON and overlay local. Rebuild them when the inputs change. Extraction
+only reads the pinned client with `javap`. The build verifies the extracted
+table, release and module digests before compiling Decaf's templates. It checks
+the declarations of each replacement against the release with `Abi.verify`.
+Both ordinary field reads and rewritten mod getters see the same instances.
+
+Use `--fabric-api` when the selected key mapping module is the one in Fabric API
+0.168.0+26.3. It sorts after successful registration. Default-namespace entries
+keep insertion order, followed by namespace and path order for other entries.
+Omit the option for vanilla insertion order. Other module builds or packs that
+modify these methods need their own audit. Display text and the client singleton
+remain counted. This overlay does not initialize Minecraft or a window.
+
+The overlay replaces five shim classes. In addition to the category and input
+registries, it initializes all three public `KeyMapping` constructor overloads.
+The default and current keys initially refer to the same canonical key. Rebinding
+changes the current reference. The CLI counts the unavailable live mapping
+tables and injected constructor state. The public three-argument constructor
+also works through IMBlocker's reflective fallback. This permission requires a
+parent-loaded shim with the synthetic marker constructor.
+
+For Kuma API 26.3.0.4 the loader checks the client config, plugin, mixins and
+binding class before lowering the adjacent accessor cast and call to a read
+of the current key. It refuses a query that needs the separate injected
+`KumaKeyMapping` interface. A missing mixin field cannot establish that a
+mapping is unmanaged or that its modifiers have a particular identity.
+
+For the configured Fabric test, set `DECAF_INPUT_TABLE` and `DECAF_INPUT_OVERLAY`
+to the absolute paths of the JSON and overlay, respectively. Run the ignored
+`local_input_registry` test in `fabric_api_audit` with its normal Fabric
+inputs and the original runtime classpath. The fixture adds the overlay itself.
+Set `DECAF_INPUT_VANILLA` to a second build without `--fabric-api` to check
+vanilla registration order as well.
+
 ### Dedicated server lookup of the client application
 
 The combined Fabric surface `fdcd7c055` includes `net/minecraft/client/Minecraft.class`.

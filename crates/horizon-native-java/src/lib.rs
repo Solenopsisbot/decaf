@@ -4805,6 +4805,7 @@ pub struct StdHost {
     /// Whether the Mixin callbacks into game classes' static initializers ran on this host
     /// (`bootstrap_mixins.rs`): they run once, before the first entrypoint.
     bootstrap_injectors_ran: bool,
+    mapper_write: Option<bootstrap_mixins::MapperWrite>,
     /// How many registrations `NativeJar::declare_jar_component_defaults` has handled
     /// (`jar_components.rs`): registrations only append, so each pass takes the ones after.
     component_defaults_declared: usize,
@@ -5401,6 +5402,7 @@ impl StdHost {
             inferred_declarations: BTreeSet::new(),
             content_builders: Default::default(),
             bootstrap_injectors_ran: false,
+            mapper_write: None,
             component_defaults_declared: 0,
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
@@ -12521,6 +12523,24 @@ impl Host for StdHost {
         args: &[Value],
         next_object: &mut usize,
     ) -> Option<Result<Value, NativeError>> {
+        if receiver.is_none()
+            && r.name == "parse"
+            && matches!(
+                (r.owner.as_str(), r.descriptor.as_str()),
+                (
+                    "net/fabricmc/loader/api/Version",
+                    "(Ljava/lang/String;)Lnet/fabricmc/loader/api/Version;"
+                ) | (
+                    "net/fabricmc/loader/api/SemanticVersion",
+                    "(Ljava/lang/String;)Lnet/fabricmc/loader/api/SemanticVersion;"
+                )
+            )
+            && self.real_fabric_selection
+            && self.environment_type == "CLIENT"
+            && self.fabric_exact_mode()
+        {
+            return fabric_version::parse_client(args, next_object).map(Ok);
+        }
         let mut numbers = jar_object::Numbers::new(next_object);
         let answer = match receiver {
             None => entity_registration::static_call(
@@ -38030,6 +38050,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return value.map(Some);
         }
+        if let Some(value) = self.mapper_enum_codec(r, args)? {
+            return Ok(Some(value));
+        }
         // A value-component builder is a fluent game object. Bootstrap code
         // only needs the builder to exist (`Objects.requireNonNull` refuses a
         // null one) and every setter to answer itself; the steps it takes are
@@ -45956,7 +45979,11 @@ impl<H: Host> Runtime<'_, H> {
             self.bump_identity_epoch();
         }
         // Round 4, rule 1: a counted call that can touch files sets the epoch.
-        if !jar_body {
+        if !jar_body
+            && !(method_counted
+                && taint_receiver.is_none()
+                && self.mapper_codec_composition(r, args))
+        {
             self.io_counted_call(r, taint_receiver, args);
         }
     }
@@ -46221,7 +46248,19 @@ impl<H: Host> Runtime<'_, H> {
         } else {
             Some(pop(stack, class, method, at)?)
         };
-        refuse_unknown_values(receiver.as_slice())?;
+        if let Err(error) = refuse_unknown_values(receiver.as_slice()) {
+            // Only the outer callback's final invokevirtual; pop; return.
+            // Operand evaluation has completed. Propagate the actual refusal.
+            if self.depth == 1
+                && op == 0xb6
+                && code.get(pc..) == Some(&[0x57, 0xb1])
+                && let Some(host) = self.host.as_std_host_mut()
+                && let Some(write) = &mut host.mapper_write
+            {
+                write.observe((class, method, desc), &r, &error);
+            }
+            return Err(error);
+        }
         // `@ModifyArg` replaces one argument before the call runs;
         // a redirect that replaces the whole call sees (and then
         // discards) the modified value, deterministically.

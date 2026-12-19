@@ -3165,6 +3165,9 @@ impl State {
         let Value::Host(handle) = value else {
             return false;
         };
+        if handle.is_parsed_fabric_version() {
+            return false;
+        }
         if matches!(
             handle.class(),
             Some(GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
@@ -4986,6 +4989,30 @@ impl State {
         route: &Route,
         answer: Value,
     ) -> Result<Value, Fail> {
+        // Vanilla's constructors and initializers establish the client singleton,
+        // Category.SORT_ORDER and Key.NAME_MAP. The client host's markers carry
+        // none of this state. Refuse at the producer: the normal final-shim
+        // placeholder path would allocate an uninitialized Key or Category.
+        if matches!(
+            route.result.as_ref(),
+            "Lnet/minecraft/client/KeyMapping$Category;"
+                | "Lcom/mojang/blaze3d/platform/InputConstants$Key;"
+                | "Lnet/minecraft/client/Minecraft;"
+        ) && self.pinned_fabric_surface()
+            && let Value::Host(handle) = &answer
+            && matches!(handle.kind(), HostKind::GameValue | HostKind::GameSingleton)
+        {
+            let member = &route.member;
+            self.backend
+                .session()
+                .enter()
+                .record_unknown_host_call(member)
+                .map_err(native_fail)?;
+            return Err(Fail::Placeholder(format!(
+                "{}#{}{}",
+                member.owner, member.name, member.descriptor
+            )));
+        }
         if let Value::Host(handle) = &answer
             && ((is_entity_type_handle(handle) && !self.verified_entity_type(handle))
                 || ((requires_exact_shim(handle.kind()) || is_chat_handle(handle))
@@ -7873,6 +7900,7 @@ impl Backend {
                 || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
                 || h.is_vanilla_entity_type()
                 || self.host().is_built_entity_type(h)
+                || h.is_parsed_fabric_version()
                 || transfer::static_root(h)
                 || h.is_vanilla_sound_holder()
                 || self.host().verified_rule_handle(h)
@@ -10085,7 +10113,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/fabricmc/loader/impl/util/version/SemanticVersionImpl",
         pin: PinPolicy::Always(
-            "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (Version.parse is counted, so every live SemanticVersionImpl handle is a mod metadata version)",
+            "pinned: reachable from V1ModMetadata.version / BuiltinModMetadata.version in FabricLoaderImpl for JVM lifetime (fresh Version.parse results are excluded by should_session_pin)",
         ),
         why: "super=util/version/SemanticVersionImpl, ifaces=[SemanticVersion]; toString/equals/hashCode are shim bridge stubs in 70d9b323f/fabric",
     },

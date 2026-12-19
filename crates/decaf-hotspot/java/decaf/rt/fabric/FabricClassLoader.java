@@ -156,6 +156,28 @@ final class FabricClassLoader extends ModClassLoader {
     private final boolean blockEntities;
     final boolean verifiedBlockEntities;
 
+    // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
+    // metadata lazily. The generated parent shim cannot run that code and
+    // the Mixin service must never instantiate a parent shim as a plugin.
+    private static final String INDIGO =
+            "net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin";
+    private static final String INDIGO_SHA256 =
+            "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
+    private final boolean indigo;
+    private final boolean lattice;
+    private boolean kuma;
+    private final boolean clientMods;
+    private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
+
+    private static boolean selectsIndigo(String side, String[] rows) {
+        if (!"CLIENT".equals(side)) return false;
+        for (int i = 0; i < rows.length; i += 4) {
+            if ("fabric-renderer-indigo".equals(rows[i])
+                    && "fabric-renderer-indigo.mixins.json".equals(rows[i + 1])) return true;
+        }
+        return false;
+    }
+
     // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
     // application class (see docs/hotspot/shims.md). Scope the negative lookup to
     // that exact indexed parent shim and retain normal selection if a mod supplies it.
@@ -249,6 +271,8 @@ final class FabricClassLoader extends ModClassLoader {
         // The five guards can change independently of class resources and the tweak table.
         // A newly guarded package needs the original load and its normal guard accounting.
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
+        boolean clientPlugin = selectsIndigo(side, mixinRows);
+        boolean versionReader = LatticeVersion.selected(side, mixinRows);
         boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
         super(jars, facts, FabricClassLoader.class.getClassLoader(),
@@ -257,9 +281,16 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
+                        + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
+                        + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
-                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
+                versionReader ? "version.json" : null);
+        clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
+        indigo = clientPlugin && hasSurface(FABRIC_26_3);
+        lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
         checkGameFiles = configKey.startsWith("game-file-effects-v2:");
         gameFileTweaks = table;
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
@@ -287,6 +318,28 @@ final class FabricClassLoader extends ModClassLoader {
         weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public boolean shimAccessor(String mod, String path, String name) {
+                if (clientMods && mod.equals("kuma_api") && path.equals("kuma_api.mixins.json")
+                        && name.equals(ClientKeyAccessor.ACCESSOR.replace('/', '.'))
+                        && isShim(ClientKeyAccessor.MAPPING) && owner(name) == Weaving.MOD
+                        && owner(ClientKeyAccessor.MAPPING.replace('/', '.')) == Weaving.PARENT) {
+                    kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
+                    return kuma;
+                }
+                ClientMapAccessor getter = clientMods ? ClientMapAccessor.named(name) : null;
+                if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
+                        || !isShim(getter.target()) || owner(name) != Weaving.MOD
+                        || owner(getter.target().replace('/', '.')) != Weaving.PARENT) return false;
+                URL url = findResource(name.replace('.', '/') + ".class");
+                if (url == null) return false;
+                try (var in = openResource(url)) {
+                    if (!getter.digest().equals(decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes()))) return false;
+                } catch (IOException unreadable) {
+                    return false;
+                }
+                accessors.put(getter.source(), getter);
+                return true;
+            }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
             @Override public void reselecting() {
                 if (checkGameFiles && !reselected) {
@@ -333,18 +386,29 @@ final class FabricClassLoader extends ModClassLoader {
     private int owner(String name) {
         if (absentOnSide(name)) return Weaving.ABSENT;
         String path = name.replace('.', '/') + ".class";
-        if ((!parentFirst(name) || transferClass(name)) && findResource(path) != null) return Weaving.MOD;
+        if ((!parentFirst(name) || localClass(name)) && findResource(path) != null) return Weaving.MOD;
         if (getParent().getResource(path) != null) return Weaving.PARENT;
         return findResource(path) != null ? Weaving.MOD : Weaving.ABSENT;
     }
 
     @Override
     protected byte[] weave(String name, byte[] bytes) {
+        if (indigo && INDIGO.equals(name) && !INDIGO_SHA256.equals(decaf.rt.sandbox.AsyncFiles.digest(bytes))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Indigo plugin changed");
+        }
         if (transferClass(name) && !TransferApi.matches(name, bytes) && !BlockEntityBuilders.matches(name, bytes)) {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
-        byte[] woven = weaving == null ? bytes : weaving.weave(name, bytes);
-        return verifiedBlockEntities ? BlockEntityBuilders.adapt(name, woven) : woven;
+        byte[] result = weaving == null ? bytes : weaving.weave(name, bytes);
+        if (kuma && name.equals(ClientKeyAccessor.BINDING.replace('/', '.'))
+                && !ClientKeyAccessor.BINDING_DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.countAndRefuse(ClientKeyAccessor.BINDING, "<load>", "()V", "unverified Kuma binding");
+        }
+        if (lattice && LatticeVersion.PLUGIN.equals(name)
+                && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Lattice plugin changed");
+        }
+        return verifiedBlockEntities ? BlockEntityBuilders.adapt(name, result) : result;
     }
 
     @Override
@@ -526,8 +590,10 @@ final class FabricClassLoader extends ModClassLoader {
     // ModClassLoader's single-pass scan to avoid scanning every method's bytecode twice.
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
+        if (kuma && ClientKeyAccessor.relevant(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
-        return launchArgumentsQuery(call)
+        return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
+                || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
                 || invokeEntrypointsQuery(call)
@@ -537,7 +603,16 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
+        if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
+        if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
+            if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
+                var getter = accessors.get(source);
+                if (getter != null && getter.target().equals(call.owner().asInternalName())) {
+                    getter.emit(code);
+                    return;
+                }
+            }
             String container;
             if (launchArgumentsQuery(call) && tweakPlan(source.substring(0, source.lastIndexOf('#')), call) == null) {
                 // Preserve symbolic owner resolution through this loader's load guards.
@@ -569,6 +644,10 @@ final class FabricClassLoader extends ModClassLoader {
         super.rewrite(code, element, source, siteOffset, sandboxPass);
     }
 
+    private boolean localClass(String name) {
+        return (indigo && INDIGO.equals(name)) || transferClass(name);
+    }
+
     private boolean transferClass(String name) {
         return transferEpoch != 0 && (TransferApi.contains(name)
                 || blockEntities && BlockEntityBuilders.contains(name));
@@ -576,13 +655,14 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected boolean localImplementation(String internal) {
-        return transferEpoch != 0 && internal.startsWith("net/fabricmc/fabric/")
-                && transferClass(internal.replace('/', '.'));
+        return (indigo || transferEpoch != 0) && internal.startsWith("net/fabricmc/fabric/")
+                && localClass(internal.replace('/', '.'));
     }
 
     @Override
     protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
-        return TransferApi.guard(owner, method, next);
+        return transferClass(owner.thisClass().asInternalName().replace('/', '.'))
+                ? TransferApi.guard(owner, method, next) : next;
     }
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
@@ -595,7 +675,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     public URL getResource(String name) {
         if (absentResource(name)) return null;
-        if (name.endsWith(".class") && (!parentFirstResource(name) || (transferEpoch != 0
+        if (name.endsWith(".class") && (!parentFirstResource(name) || ((indigo || transferEpoch != 0)
                 && localImplementation(name.substring(0, name.length() - 6))))) {
             URL selected = findResource(name);
             if (selected != null) return selected;
@@ -647,12 +727,13 @@ final class FabricClassLoader extends ModClassLoader {
         if (transferEpoch < 0 && transferClass(name)) {
             throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
         }
-        if (parentFirst(name) && !transferClass(name)) return super.loadClass(name, resolve);
+        if (parentFirst(name) && !localClass(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {
             Class<?> type = findLoadedClass(name);
             if (type == null) {
                 if (findResource(name.replace('.', '/') + ".class") == null) {
                     if (transferClass(name)) throw decaf.rt.Bridge.refuse(name + ": missing transfer implementation");
+                    if (indigo && INDIGO.equals(name)) throw decaf.rt.Bridge.refuse(name + ": missing Indigo plugin");
                     return super.loadClass(name, resolve);
                 }
                 type = findClass(name);

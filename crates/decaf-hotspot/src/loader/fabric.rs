@@ -99,6 +99,7 @@ pub struct Plan {
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).
     mixin_rows: Vec<String>,
     config_key: Option<String>,
+    production_client: bool,
     load_late: Option<String>,
     pub(super) empty_server_arguments: bool,
     side: &'static str,
@@ -210,6 +211,7 @@ impl Plan {
             plugin_counted: self.plugin_counted.to_vec(),
             mixin_rows: self.mixin_rows.to_vec(),
             config_key: self.config_key.clone(),
+            production_client: self.production_client,
             load_late: self.load_late.clone(),
             empty_server_arguments: self.empty_server_arguments,
             side: self.side,
@@ -341,7 +343,7 @@ impl Plan {
                 "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
-                "ZZZZ[Ljava/lang/String;)V"
+                "ZZZZZ[Ljava/lang/String;)V"
             ),
             &[
                 JValue::Object(&jars),
@@ -360,6 +362,7 @@ impl Plan {
                 JValue::Bool(u8::from(self.empty_server_arguments)),
                 JValue::Bool(u8::from(transfer)),
                 JValue::Bool(u8::from(block_entities)),
+                JValue::Bool(u8::from(self.production_client)),
                 JValue::Object(&sources),
             ],
         )
@@ -1648,6 +1651,7 @@ fn resolve(
             plugin_counted: plugin_counted.into_iter().collect(),
             mixin_rows,
             config_key: config.cache_key(),
+            production_client: config.production_client,
             load_late: config.load_late.clone(),
             empty_server_arguments,
             side: if client { "CLIENT" } else { "SERVER" },

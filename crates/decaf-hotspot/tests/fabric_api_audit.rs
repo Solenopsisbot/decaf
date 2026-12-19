@@ -890,7 +890,983 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
     }
 }
 
-// Indigo's client plugin stops normal Mixin selection before any entrypoint.
+// Indigo 9.1.29's loadIfNeeded (javap offsets 6..65) tests key presence
+// across getAllMods(), even when the custom value itself is false.
+#[test]
+#[ignore = "requires pinned Fabric API, Mixin, runtime and release shims"]
+fn client_indigo_uses_selected_metadata() {
+    let i = inputs();
+    for disabled in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "indigoprobe",
+            None,
+            Some((
+                "fx/Check.java",
+                r#"package fx;
+import net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin;
+public final class Check implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        var plugin = new IndigoMixinConfigPlugin();
+        boolean disabled = net.fabricmc.loader.api.FabricLoader.getInstance()
+            .getModContainer("indigoprobe").orElseThrow().getMetadata()
+            .containsCustomValue("fabric-renderer-api-v1:contains_renderer");
+        if (plugin.shouldApplyMixin("target", "mixin") == disabled)
+            throw new AssertionError("wrong renderer selection");
+    }
+}"#,
+            )),
+            json!({"main":["fx.Check"]}),
+        );
+        if disabled {
+            let mut archive = ZipArchive::new(Cursor::new(fs::read(&jar).unwrap())).unwrap();
+            let mut files = vec![];
+            for n in 0..archive.len() {
+                let mut entry = archive.by_index(n).unwrap();
+                let mut bytes = vec![];
+                entry.read_to_end(&mut bytes).unwrap();
+                if entry.name().unwrap() == "fabric.mod.json" {
+                    let mut meta: Value = serde_json::from_slice(&bytes).unwrap();
+                    meta["custom"] = json!({"fabric-renderer-api-v1:contains_renderer":false});
+                    bytes = serde_json::to_vec(&meta).unwrap();
+                }
+                files.push((entry.name().unwrap().into_owned(), bytes));
+            }
+            fs::write(&jar, zip(files)).unwrap();
+        }
+        let l = launch_report(&i, w.path(), "indigo", &i.api, &jar, "main-client");
+        assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+        assert_eq!(l.report["failed"], json!([]));
+        assert!(!l.report["bridge_refusals"].to_string().contains("Indigo"));
+        assert!(
+            !l.report["unknown_host_calls"]
+                .to_string()
+                .contains("IndigoMixinConfigPlugin#")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric Loader, Fabric API, runtime and release shims"]
+fn client_version_parse_matches_loader() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.Version;
+import net.fabricmc.loader.api.SemanticVersion;
+public final class Versions {
+    public static void main(String[] args) throws Exception { check(); }
+    public static void check() throws Exception {
+        Version v = Version.parse("0.9.4+mc26.3");
+        Version minimum = Version.parse("0.7.0");
+        if (v == Version.parse("0.9.4+mc26.3")) throw new AssertionError("identity");
+        var semantic = SemanticVersion.parse("0.9.4");
+        if (semantic == SemanticVersion.parse("0.9.4") || semantic.compareTo(v) != 0)
+            throw new AssertionError("semantic");
+        int greater = v.compareTo(minimum);
+        if (greater != 1) throw new AssertionError(greater);
+        if (minimum.compareTo(v) != -1) throw new AssertionError("less");
+        if (v.compareTo(Version.parse("0.9.4.0")) != 0) throw new AssertionError("build");
+        if (!v.getClass().getName().equals("net.fabricmc.loader.impl.util.version.SemanticVersionImpl"))
+            throw new AssertionError(v.getClass().getName());
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "versionprobe",
+        None,
+        Some(("fx/Versions.java", probe)),
+        json!({"main":["fx.Versions::check"]}),
+    );
+    let loader = std::env::var("DECAF_FABRIC_LOADER_JAR").unwrap();
+    let oracle = Command::new("java")
+        .args(["-cp", &format!("{loader}:{}", jar.display()), "fx.Versions"])
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let l = launch_report(&i, w.path(), "versions", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    for row in l.report["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        assert!(
+            !key.contains("Version#parse")
+                && !key.contains("VersionImpl#compareTo")
+                && !key.contains("Comparable#compareTo"),
+            "{row}"
+        );
+    }
+}
+
+fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
+    client_report_with_options(i, work, jars, None)
+}
+
+fn client_report_with_options(
+    i: &Inputs,
+    work: &Path,
+    jars: &[&Path],
+    opts: Option<&str>,
+) -> Value {
+    let report = work.join("report.json");
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    if let Some(opts) = opts {
+        cli.env("DECAF_JVM_OPTS", opts);
+    }
+    let output = cli
+        .current_dir(work)
+        .args(["run", "--kind", "main-client", "--facts"])
+        .arg(&i.facts)
+        .args(["--cp", &i.cp, "--report-file"])
+        .arg(&report)
+        .arg(&i.api)
+        .args(jars)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+/// Mixin 0.17.5 generates proxies for these static @Accessor methods. The
+/// original interfaces from the 198 pack throw AssertionError if left unwoven.
+/// A map may neither be fabricated nor observed as a successful empty read.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn client_accessor_proxies_count_the_actual_maps() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut mods = Vec::new();
+    let mut changed = Vec::new();
+    let runtime = i.cp.clone();
+    for (id, config, file, package, getter) in [
+        (
+            "creativecore",
+            "creativecore.fabric.mixins.json",
+            "CreativeCore_FABRIC_v2.14.25_mc26.3.jar",
+            "team.creative.creativecore.mixin",
+            "ArgumentTypeInfosAccessor",
+        ),
+        (
+            "sodium",
+            "sodium-common.mixins.json",
+            "sodium-fabric-0.9.4+mc26.3.jar",
+            "net.caffeinemc.mods.sodium.mixin",
+            "features.gui.hooks.debug.DebugScreenEntriesAccessor",
+        ),
+    ] {
+        let path = w.path().join(format!("{id}.jar"));
+        let mut archive = ZipArchive::new(fs::File::open(dir.join(file)).unwrap()).unwrap();
+        let name = format!("{package}.{getter}").replace('.', "/") + ".class";
+        let mut bytes = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let meta = json!({"schemaVersion":1, "id":id, "version":"1", "mixins":[config]});
+        let mut cfg = json!({"required":true, "package":package, "compatibilityLevel":"JAVA_21"});
+        cfg[if id == "creativecore" {
+            "mixins"
+        } else {
+            "client"
+        }] = json!([getter]);
+        let mut files = vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            (config.into(), cfg.to_string().into_bytes()),
+            (name, bytes),
+        ];
+        fs::write(&path, zip(files.clone())).unwrap();
+        // A different @Accessor target under the same binary name must
+        // stay outside the exception, even with the same config.
+        let field: &[u8] = if id == "sodium" {
+            b"ENTRIES_BY_ID"
+        } else {
+            b"BY_CLASS"
+        };
+        let class = &mut files.last_mut().unwrap().1;
+        let start = class.windows(field.len()).position(|v| v == field).unwrap();
+        class[start] = b'X';
+        changed.push(zip(files));
+        i.cp.push_str(&format!(":{}", path.display()));
+        mods.push(path);
+    }
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "mapprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
+import net.caffeinemc.mods.sodium.mixin.features.gui.hooks.debug.DebugScreenEntriesAccessor;
+public class Access {
+    public static void arguments() { ArgumentTypeInfosAccessor.getByClass().size(); }
+    public static void debug() { DebugScreenEntriesAccessor.sodium$getEntries().size(); }
+}"#,
+        )),
+        json!({"main":["fx.Access::arguments","fx.Access::debug"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 2, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;",
+        "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "{}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+    for (path, bytes) in mods.iter().zip(changed) {
+        fs::write(path, bytes).unwrap();
+    }
+    let other = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(
+        other["mixin"]["failed_transformations"], 2,
+        "{}",
+        other["failed"]
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#BY_CLASS")
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#ENTRIES_BY_ID")
+    );
+}
+
+/// The pinned shims have no initialized category order, key maps or client.
+/// Even a discarded result must stop before allocating an empty final shim.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_missing_initializers_count_the_producer() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "stateprobe",
+        None,
+        Some((
+            "fx/State.java",
+            r#"package fx;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+import com.mojang.blaze3d.platform.InputConstants;
+public class State {
+    public static void inventory() { Object unused = Category.INVENTORY; }
+    public static void custom() { Category.register(Identifier.parse("probe:new")); }
+    public static void key() { Object unused = InputConstants.UNKNOWN; }
+    public static void client() { net.minecraft.client.Minecraft.getInstance(); }
+}"#,
+        )),
+        json!({"main":["fx.State::inventory","fx.State::custom","fx.State::key","fx.State::client"]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+        "com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key;",
+        "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "missing {field}: {}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+}
+
+/// An optional local overlay after the runtime but ahead of fdcd7c055. Expected
+/// registrations, numeric switch arms and messages come from local javap facts.
+/// The oracle never loads game classes. Also check mod field rewrites vs direct
+/// reads in a test-only observer on the parent classpath.
+#[test]
+#[ignore = "requires local DECAF_INPUT_TABLE and DECAF_INPUT_OVERLAY"]
+fn local_input_registry() {
+    check_input_registry(&std::env::var("DECAF_INPUT_OVERLAY").unwrap(), true);
+    if let Ok(vanilla) = std::env::var("DECAF_INPUT_VANILLA") {
+        check_input_registry(&vanilla, false);
+    }
+}
+
+fn check_input_registry(overlay: &str, fabric: bool) {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let release = i.facts.with_file_name("shims.jar").display().to_string();
+    i.cp = i.cp.replacen(&release, &format!("{overlay}:{release}"), 1);
+    let table: Value =
+        serde_json::from_slice(&fs::read(std::env::var("DECAF_INPUT_TABLE").unwrap()).unwrap())
+            .unwrap();
+    let categories = table["categories"].as_array().unwrap();
+    let keys = table["keys"].as_array().unwrap();
+    let numeric = table["numeric"].as_array().unwrap();
+    assert_eq!((categories.len(), keys.len(), numeric.len()), (8, 255, 20));
+    let mut category_cases = String::new();
+    for (index, row) in categories.iter().enumerate() {
+        category_cases.push_str(&format!(
+            "builtin({index}, Category.{}, {});\n",
+            row[0].as_str().unwrap(),
+            row[1]
+        ));
+    }
+    let mut key_cases = String::new();
+    for row in keys {
+        let digit = numeric
+            .iter()
+            .find(|n| n[0] == row[1])
+            .map_or(-1, |n| n[1].as_i64().unwrap());
+        key_cases.push_str(&format!(
+            "key(Type.{}, {}, {}, {digit});\n",
+            row[0].as_str().unwrap(),
+            row[1],
+            row[2]
+        ));
+    }
+    let observer = write(
+        &w.path().join("observer/Order.java"),
+        r#"package observer;
+import java.util.List;
+import net.minecraft.client.KeyMapping.Category;
+public class Order {
+    public static Object current(Object value) throws Exception {
+        return decaf.rt.fabric.ClientKeyAccessor.currentKey(value);
+    }
+    public static List<?> categories() throws Exception {
+        var field = Category.class.getDeclaredField("SORT_ORDER");
+        field.setAccessible(true);
+        return (List<?>) field.get(null);
+    }
+}"#,
+    );
+    let support = w.path().join("support");
+    javac(&i.cp, &[observer], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
+    let source = r#"package fx;
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.InputConstants.Key;
+import com.mojang.blaze3d.platform.InputConstants.Type;
+import java.util.*;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+import net.minecraft.client.KeyMapping;
+public class Inputs {
+    static void check(boolean value) { if (!value) throw new AssertionError(); }
+
+    static void duplicate(Identifier id) {
+        try { Category.register(id); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) {
+            check(ex.getMessage().equals(String.format(Locale.ROOT, @DUPLICATE@, id)));
+        }
+    }
+
+    static void builtin(int index, Category c, String path) throws Exception {
+        check(observer.Order.categories().get(index) == c);
+        check(c.id() == c.id() && c.id().equals(Identifier.withDefaultNamespace(path)));
+        duplicate(Identifier.withDefaultNamespace(path));
+    }
+
+    public static void categories() throws Exception {
+        @CATEGORIES@
+        List<?> order = observer.Order.categories();
+        check(order.size() == 8);
+        Identifier id = Identifier.parse("test:z");
+        Category first = Category.register(id);
+        check(first.id() == id && first == order.get(8));
+        Category empty = new Category(null);
+        check(empty.id() == null && empty.hashCode() == 0 && empty.equals(new Category(null)));
+        check(empty.toString().equals("Category[id=null]"));
+        Category equal = new Category(Identifier.parse("test:z"));
+        check(first != equal && first.equals(equal) && equal.equals(first));
+        check(!first.equals(null) && !first.equals(id) && !first.equals(Category.INVENTORY));
+        check(first.hashCode() == 31 * "test".hashCode() + "z".hashCode());
+        check(first.toString().equals("Category[id=test:z]"));
+        duplicate(equal.id());
+        check(order.size() == 9 && order.get(8) == first);
+        Category second = Category.register(Identifier.parse("aaa:z"));
+        Category third = Category.register(Identifier.parse("test:a"));
+        Category fourth = Category.register(Identifier.withDefaultNamespace("later"));
+        if (@FABRIC@) {
+            check(order.get(8) == fourth && order.get(9) == second);
+            check(order.get(10) == third && order.get(11) == first);
+        } else {
+            check(order.get(8) == first && order.get(9) == second);
+            check(order.get(10) == third && order.get(11) == fourth);
+        }
+        check(order == observer.Order.categories() && order.size() == 12);
+    }
+
+    static void key(Type type, int code, String name, int digit) {
+        Key k = InputConstants.getKey(name);
+        check(k == type.getOrCreate(code) && k == InputConstants.getKey(new String(name)));
+        check(k.getName() == name && k.toString() == name);
+        check(k.getValue() == code && k.getType() == type && k.equals(k));
+        check(k.hashCode() == Objects.hash(type, code));
+        check(k.getNumericKeyValue().orElse(-1) == digit);
+    }
+
+    public static void keys() {
+        check(InputConstants.UNKNOWN == Type.KEYBOARD.getOrCreate(0));
+        check(Type.values() != Type.values() && Type.values().length == 2);
+        check(Type.valueOf("MOUSE") == Type.values()[1] && Type.KEYBOARD == Type.values()[0]);
+        @KEYS@
+        Key a = Type.KEYBOARD.getOrCreate(-1234);
+        Key b = Type.MOUSE.getOrCreate(-1234);
+        check(a != b && !a.equals(b) && !a.equals(null));
+        check(a.getName() == a.toString() && a.getName().equals(@K@ + ".-1234"));
+        check(InputConstants.getKey(@K@ + ".-1234") == a);
+        check(InputConstants.getKey(@M@ + "?-1234") == b);
+        check(Type.MOUSE.getOrCreate(30).getNumericKeyValue().orElse(-1) == 1);
+        // A dynamic code can replace a built-in name without replacing its code entry.
+        Key one = InputConstants.getKey(@K@ + ".1");
+        check(one == Type.KEYBOARD.getOrCreate(30));
+        Key replacement = Type.KEYBOARD.getOrCreate(1);
+        check(one != replacement && InputConstants.getKey(@K@ + ".1") == replacement);
+        check(Type.KEYBOARD.getOrCreate(30) == one);
+        try { InputConstants.getKey(@K@ + ".oops"); throw new AssertionError(); }
+        catch (NumberFormatException ex) { check(ex.getMessage().equals("For input string: \"oops\"")); }
+        try { InputConstants.getKey((String) null); throw new AssertionError(); }
+        catch (NullPointerException ex) {
+            check(ex.getMessage().equals("Cannot invoke \"String.startsWith(String)\" because \"name\" is null"));
+        }
+        try { InputConstants.getKey("bogus"); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) { check(ex.getMessage().equals(@UNKNOWN@ + "bogus")); }
+    }
+
+    public static void mappings() throws Exception {
+        Key a = Type.KEYBOARD.getOrCreate(30), b = Type.MOUSE.getOrCreate(2);
+        String name = new String("test.a");
+        var first = new KeyMapping(name, 30, Category.INVENTORY);
+        check(first.getName() == name && first.getCategory() == Category.INVENTORY);
+        check(!first.isUnbound());
+        var second = new KeyMapping("test.b", Type.MOUSE, 2, Category.INVENTORY);
+        var third = new KeyMapping("test.c", Type.MOUSE, 2, Category.INVENTORY, 5);
+        check(first.getDefaultKey() == a && observer.Order.current(first) == a);
+        check(second.getDefaultKey() == b && observer.Order.current(second) == b);
+        check(third.getDefaultKey() == b && observer.Order.current(third) == b);
+        check(first.saveString() == a.getName());
+        first.setKey(b);
+        check(first.getDefaultKey() == a && observer.Order.current(first) == b);
+        check(first.saveString() == b.getName() && observer.Order.current(second) == b);
+        third.setKey(InputConstants.UNKNOWN);
+        check(third.isUnbound() && third.getDefaultKey() == b);
+        var ctor = KeyMapping.class.getDeclaredConstructor(String.class, int.class, Category.class);
+        ctor.setAccessible(true);
+        check(ctor.isAccessible());
+        var reflected = ctor.newInstance("test.d", 30, Category.INVENTORY);
+        check(observer.Order.current(reflected) == a && reflected.getDefaultKey() == a);
+    }
+
+    public static void otherConstructor() throws Exception {
+        KeyMapping.class.getDeclaredConstructor(String.class, Type.class, int.class, Category.class)
+                .setAccessible(true);
+    }
+
+    public static void display() { InputConstants.UNKNOWN.getDisplayName(); }
+    public static void mouse() { Type.MOUSE.getOrCreate(1).getDisplayName(); }
+    public static void label() { Category.INVENTORY.label(); }
+    public static void client() { net.minecraft.client.Minecraft.getInstance(); }
+}"#
+        .replace("@FABRIC@", if fabric { "true" } else { "false" })
+        .replace("@DUPLICATE@", &table["duplicate"].to_string())
+        .replace("@UNKNOWN@", &table["unknown"].to_string())
+        .replace("@CATEGORIES@", &category_cases)
+        .replace("@KEYS@", &key_cases)
+        .replace("@K@", &table["prefixes"][0].to_string())
+        .replace("@M@", &table["prefixes"][1].to_string());
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "localkeys",
+        None,
+        Some(("fx/Inputs.java", &source)),
+        json!({"main":["fx.Inputs::categories","fx.Inputs::keys","fx.Inputs::mappings",
+                       "fx.Inputs::otherConstructor","fx.Inputs::display",
+                       "fx.Inputs::mouse","fx.Inputs::label","fx.Inputs::client"]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 5, "{}", r["failed"]);
+    assert!(
+        r["failed"]
+            .to_string()
+            .contains("java/lang/reflect/Constructor#setAccessible(Z)V")
+    );
+    for row in r["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        if key.starts_with("com/mojang/blaze3d/platform/InputConstants")
+            || key.starts_with("net/minecraft/client/KeyMapping$Category#")
+        {
+            assert!(
+                key.contains("#getDisplayName(") || key.contains("#label("),
+                "{row}"
+            );
+        }
+    }
+    for (expected, count) in [
+        ("net/minecraft/client/KeyMapping#<mappingTables>()V", 4),
+        (
+            "net/minecraft/client/KeyMapping#setKey(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V",
+            2,
+        ),
+        (
+            "com/mojang/blaze3d/platform/InputConstants$Key#getDisplayName()Lnet/minecraft/network/chat/Component;",
+            2,
+        ),
+        (
+            "net/minecraft/client/KeyMapping$Category#label()Lnet/minecraft/network/chat/Component;",
+            1,
+        ),
+        (
+            "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+            1,
+        ),
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([expected, count])),
+            "{}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
+/// Exercise the shipped cast/invoke pair. The next call reads a separate
+/// mixin field. It must refuse rather than return a fresh KeyModifiers.none().
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
+fn client_kuma_reads_current_key_before_counting_injected_modifiers() {
+    let mut i = inputs();
+    let overlay = std::env::var("DECAF_INPUT_OVERLAY").unwrap();
+    let release = i.facts.with_file_name("shims.jar").display().to_string();
+    i.cp = i.cp.replacen(&release, &format!("{overlay}:{release}"), 1);
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let w = tempfile::tempdir().unwrap();
+    let mut archive =
+        ZipArchive::new(fs::File::open(dir.join("balm-fabric-26.3-26.3.0.4.jar")).unwrap())
+            .unwrap();
+    let mut kuma = Vec::new();
+    archive
+        .by_name("META-INF/jars/kuma-api-fabric-26.3.0.4.jar")
+        .unwrap()
+        .read_to_end(&mut kuma)
+        .unwrap();
+    let api = w.path().join("kuma.jar");
+    fs::write(&api, kuma).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", api.display()));
+    let probe = r#"package fx;
+import net.blay09.mods.kuma.api.InputBinding;
+import net.minecraft.client.KeyMapping;
+import com.mojang.blaze3d.platform.InputConstants.Type;
+public class Binding {
+    public static void read() {
+        var mapping = new KeyMapping("test.kuma", 30, KeyMapping.Category.INVENTORY);
+        mapping.setKey(Type.MOUSE.getOrCreate(2));
+        InputBinding.of(mapping);
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "bindingtest",
+        None,
+        Some(("fx/Binding.java", probe)),
+        json!({"main":["fx.Binding::read"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&api, &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    assert!(
+        r["failed"].as_array().unwrap().iter().any(|line| {
+            let msg = line.as_str().unwrap();
+            msg.starts_with("main fx.Binding: net.blay09.mods.kuma.api.KumaKeyMapping:")
+                && msg.contains("KeyMapping#<injectedInterface>")
+        }),
+        "{}",
+        r["failed"]
+    );
+}
+
+/// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
+/// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
+/// The plugin should choose only the highest applicable version.
+#[test]
+#[ignore = "requires DECAF_LATTICE_JAR, Fabric API, runtime and release shims"]
+fn client_lattice_selects_263() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let lattice = std::env::var("DECAF_LATTICE_JAR").unwrap();
+    // Test-only parent observer: the plugin's three branch decisions alone
+    // cannot distinguish 5023 from any other value at or above 4998.
+    let observer = write(
+        &w.path().join("observer/Version.java"),
+        r#"package observer;
+public class Version {
+    public static int read(Class<?> plugin) throws Exception {
+        var field = plugin.getDeclaredField("dataVersion");
+        field.setAccessible(true);
+        return field.getInt(null);
+    }
+}"#,
+    );
+    let support = w.path().join("support");
+    javac(&i.cp, &[observer], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
+    let probe = r#"package fx;
+import com.moulberry.lattice.LatticeMixinConfigPlugin;
+public final class LatticeProbe {
+    public static void check() throws Exception {
+        for (int v = 261; v <= 263; v++) {
+            var plugin = new LatticeMixinConfigPlugin();
+            String pkg = "com.moulberry.lattice.mixin.v" + v;
+            plugin.onLoad(pkg);
+            if (plugin.shouldApplyMixin("", pkg + ".MixinLatticeMultiversion") != (v == 263))
+                throw new AssertionError(v);
+        }
+        int actual = observer.Version.read(LatticeMixinConfigPlugin.class);
+        if (actual != 5023) throw new AssertionError("world_version " + actual);
+        if (LatticeProbe.class.getResourceAsStream("/version.json") != null)
+            throw new AssertionError("leaked a game resource");
+    }
+}"#;
+    let runtime_cp = i.cp.clone();
+    i.cp.push_str(&format!(":{lattice}"));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "latticeprobe",
+        None,
+        Some(("fx/LatticeProbe.java", probe)),
+        json!({"main":["fx.LatticeProbe::check"]}),
+    );
+    i.cp = runtime_cp;
+    let opts = format!("-Ddecaf.rewrite.cache={}", w.path().join("cache").display());
+    let launch =
+        || client_report_with_options(&i, w.path(), &[Path::new(&lattice), &jar], Some(&opts));
+    let r = launch();
+    assert_eq!(r["booted"], true, "{}", r["failed"]);
+    assert_eq!(r["failed"], json!([]));
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([
+                "com/moulberry/lattice/LatticeMixinConfigPlugin#<versionResourceEffects>()V",
+                1
+            ]))
+    );
+    let warm = launch();
+    assert!(warm["scale"]["rewrite_cache_hits"].as_u64().unwrap() > 0);
+    // Keep the classpath and every class byte fixed. Change only an ordinary
+    // resource in the parent, then use the same cache in both directions.
+    // A visible resource may make the real plugin stop before the first
+    // cache lookup. Exercise the same config gate without running a plugin.
+    let stub = w.path().join("stub.jar");
+    fs::write(
+        &stub,
+        zip(vec![
+            (
+                "fabric.mod.json".into(),
+                json!({"schemaVersion":1,"id":"lattice","version":"1",
+            "mixins":["lattice263.mixins.json"],"entrypoints":{"main":["fx.Main"]}})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "lattice263.mixins.json".into(),
+                json!({"package":"fx.mixin","mixins":[],"compatibilityLevel":"JAVA_21"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "fx/Main.class".into(),
+                fs::read(w.path().join("classes/fx/Main.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let cache_probe = || {
+        let r = client_report_with_options(&i, w.path(), &[&stub], Some(&opts));
+        assert_eq!(r["failed"], json!([]));
+        r["scale"]["rewrite_cache_hits"].as_u64().unwrap()
+    };
+    assert_eq!(cache_probe(), 0);
+    assert!(cache_probe() > 0);
+    let version = write(&support.join("version.json"), r#"{"world_version":4764}"#);
+    assert_eq!(cache_probe(), 0);
+    assert!(cache_probe() > 0);
+    let visible = launch();
+    assert_eq!(
+        visible["scale"]["rewrite_cache_hits"], 0,
+        "reused cache with version.json: {}",
+        visible["failed"]
+    );
+    assert!(
+        !visible["unknown_host_calls"]
+            .to_string()
+            .contains("<versionResourceEffects>"),
+        "stale fold: {}",
+        visible["failed"]
+    );
+    fs::remove_file(version).unwrap();
+    let again = launch();
+    assert_eq!(again["failed"], json!([]));
+    assert!(again["scale"]["rewrite_cache_hits"].as_u64().unwrap() > 0);
+    assert_eq!(again["unknown_host_calls"], r["unknown_host_calls"]);
+}
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mod_list_stream_is_lazy() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.FabricLoader;
+import java.util.*;
+public final class ModList {
+    static int predicates, mappers;
+    public static void check() {
+        var loader = FabricLoader.getInstance();
+        var mods = loader.getAllMods();
+        var again = loader.getAllMods();
+        var stream = mods.stream().filter(m -> {
+            predicates++;
+            return m.getMetadata().getId().equals("listprobe");
+        }).map(m -> { mappers++; return m; });
+        if (predicates != 0 || mappers != 0) throw new AssertionError("eager");
+        var found = stream.findFirst().orElseThrow();
+        if (mods == again || mods.getClass() != Collections.unmodifiableList(new ArrayList<>()).getClass())
+            throw new AssertionError("list identity or class");
+        int n = 0;
+        var it = again.iterator();
+        for (var m : mods) {
+            if (m != it.next()) throw new AssertionError("changed mod order or identity");
+            n++;
+            if (found == m) break;
+        }
+        if (predicates != n || mappers != 1 || found != loader.getModContainer("listprobe").orElseThrow())
+            throw new AssertionError("short circuit or container identity");
+        try { mods.clear(); throw new AssertionError("mutable"); }
+        catch (UnsupportedOperationException expected) {}
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "listprobe",
+        None,
+        Some(("fx/ModList.java", probe)),
+        json!({"main":["fx.ModList::check"]}),
+    );
+    let l = launch_report(&i, w.path(), "modlist", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    assert!(
+        !l.report["unknown_host_calls"]
+            .to_string()
+            .contains("java/util/stream/Stream#")
+    );
+}
+
+/// Both vanilla mappers are unavailable. Run the handler through argument
+/// evaluation, and count only a rejected terminal put with discarded result.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_bootstrap_counts_only_unsupported_registrations() {
+    for target in [
+        "net.minecraft.client.renderer.special.SpecialModelRenderers",
+        "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
+    ] {
+        mapper_probe(
+            target,
+            r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"), fx.Fixture.VALUE);"#,
+            false,
+            false,
+        );
+    }
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"throw new IllegalStateException("real failure");"#,
+        false,
+        true,
+    );
+}
+
+const SPECIAL_RENDERERS: &str = "net.minecraft.client.renderer.special.SpecialModelRenderers";
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_mod_factory() {
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"ID_MAPPER.put(fx.Factory.factory("test"), Boolean.TRUE);"#,
+        false,
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_mod_initializer() {
+    mapper_probe(
+        SPECIAL_RENDERERS,
+        r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"), fx.Fixture.VALUE);"#,
+        true,
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_enum_supplier() {
+    mapper_probe(
+        "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
+        r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"),
+                net.minecraft.util.StringRepresentable.fromEnum(fx.Factory::fail));"#,
+        false,
+        true,
+    );
+}
+
+fn mapper_probe(target: &str, body: &str, initializer: bool, throws: bool) {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+@Mixin(targets="TARGET", remap=false)
+public class Mapper {
+    @Shadow @Final private static LateBoundIdMapper ID_MAPPER;
+    @Inject(method="bootstrap", at=@At("TAIL"))
+    private static void tail(CallbackInfo info) { BODY }
+}"#
+    .replace("TARGET", target)
+    .replace("BODY", body);
+    let extra = r#"package fx;
+public class Fixture { public static Object VALUE = INIT; }"#
+        .replace(
+            "INIT",
+            if initializer {
+                "Factory.factory(\"initializer\")"
+            } else {
+                "new Object()"
+            },
+        );
+    let source = write(&w.path().join("src/fx/mixin/Mapper.java"), &probe);
+    let fixture = write(&w.path().join("src/fx/Fixture.java"), &extra);
+    let factory = write(
+        &w.path().join("src/fx/Factory.java"),
+        r#"package fx;
+public enum Factory implements net.minecraft.util.StringRepresentable {
+    EXAMPLE;
+    public String getSerializedName() { return "example"; }
+    public static Factory[] fail() { throw new IllegalStateException("real failure"); }
+    public static net.minecraft.resources.Identifier factory(String name) { throw new IllegalStateException("real failure"); }
+}"#,
+    );
+    let classes = w.path().join("classes");
+    javac(&i.cp, &[source, fixture, factory], &classes);
+    let jar = w.path().join("probe.jar");
+    let files = vec![
+        (
+            "fabric.mod.json".into(),
+            json!({"schemaVersion":1,"id":"mapperprobe","version":"1","mixins":["probe.json"]})
+                .to_string()
+                .into_bytes(),
+        ),
+        (
+            "probe.json".into(),
+            json!({"package":"fx.mixin","client":["Mapper"],"compatibilityLevel":"JAVA_25"})
+                .to_string()
+                .into_bytes(),
+        ),
+        (
+            "fx/mixin/Mapper.class".into(),
+            fs::read(classes.join("fx/mixin/Mapper.class")).unwrap(),
+        ),
+        (
+            "fx/Factory.class".into(),
+            fs::read(classes.join("fx/Factory.class")).unwrap(),
+        ),
+        (
+            "fx/Fixture.class".into(),
+            fs::read(classes.join("fx/Fixture.class")).unwrap(),
+        ),
+    ];
+    fs::write(&jar, zip(files)).unwrap();
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["booted"], !throws, "{}", r["failed"]);
+    if throws {
+        assert!(
+            r["failed"].to_string().contains(if initializer {
+                "java/lang/ExceptionInInitializerError"
+            } else {
+                "real failure"
+            }),
+            "{}",
+            r["failed"]
+        );
+    } else {
+        let owner = target.replace('.', "/");
+        for key in [
+            format!("{owner}#bootstrap"),
+            format!("{owner}#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"),
+            "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
+        ] {
+            assert!(r["unknown_host_calls"].as_array().unwrap().contains(&json!([key, 1])), "{key}");
+        }
+    }
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);
