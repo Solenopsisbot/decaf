@@ -1509,6 +1509,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn equipment_sound_and_asset_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("equipment_sound_and_asset_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let mut prior = Vec::new();
+            for (owner, name, ty) in [
+                (
+                    "net/minecraft/world/item/equipment/EquipmentAssets",
+                    "ROOT_ID",
+                    "net/minecraft/resources/ResourceKey",
+                ),
+                (
+                    "net/minecraft/sounds/SoundEvents",
+                    "ARMOR_EQUIP_NETHERITE",
+                    "net/minecraft/core/Holder",
+                ),
+                (
+                    "net/minecraft/sounds/SoundEvents",
+                    "ARMOR_EQUIP_IRON",
+                    "net/minecraft/core/Holder",
+                ),
+                (
+                    "net/minecraft/sounds/SoundEvents",
+                    "ARMOR_EQUIP_LEATHER",
+                    "net/minecraft/core/Holder",
+                ),
+            ] {
+                let mut get = || {
+                    env.call_static_method(
+                        owner,
+                        format!("$decaf$get${name}"),
+                        format!("()L{ty};"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+                };
+                let obj = get()?;
+                let other = get()?;
+                assert!(!is_placeholder(env, &obj));
+                assert!(env.is_same_object(&obj, &other).unwrap());
+                assert!(
+                    prior
+                        .iter()
+                        .all(|last: &JObject| !env.is_same_object(&obj, last).unwrap())
+                );
+                if ty.ends_with("/Holder") {
+                    let key = env
+                        .call_method(&obj, "key", "()Lnet/minecraft/resources/ResourceKey;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(!is_placeholder(env, &key));
+                    assert!(env.call_method(&obj, "isBound", "()Z", &[]).is_err());
+                    env.exception_clear().unwrap();
+                }
+                prior.push(obj);
+            }
+            with(|s| assert_eq!(s.unknown_count(), 3));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: the session has closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn only_captured_map_color_keys_are_canonical_and_pinned() {
         let mut state = State::new(StdHost::with_counted_history(), Facts::default());
         for key in ["ICE", "WATER", "ice", "WOOD", "UNKNOWN", ""] {

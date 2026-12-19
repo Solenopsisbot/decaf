@@ -3,6 +3,8 @@ use crate::{MethodRef, Value};
 const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/Enchantments";
 const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
+const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
+const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
 
 /// All 14 vanilla 26.3 `CreativeModeTabs` `public static final ResourceKey` constants
@@ -50,9 +52,11 @@ fn captured(name: &str) -> Option<&'static str> {
 pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: bool) -> bool {
     match registry {
         "minecraft:root" => {
-            crate::vanilla_registries::is_known_registry_key(location)
+            location == EQUIPMENT_ROOT
+                || crate::vanilla_registries::is_known_registry_key(location)
                 || (neoforge && crate::neoforge_registries::is_known_key(location))
         }
+        "minecraft:sound_event" => crate::sound_event::is_equipment_sound(location),
         "minecraft:enchantment" => crate::vanilla_registry_captures::ENCHANTMENTS
             .lines()
             .any(|l| l.rsplit_once('|').is_some_and(|(_, loc)| loc == location)),
@@ -72,6 +76,11 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if r.descriptor != KEY {
         return None;
+    }
+    // 26.3 EquipmentAssets.<clinit> 0..8 calls createRegistryKey,
+    // independently of Registries (this is a client asset key).
+    if r.owner == EQUIPMENT_ASSETS && r.name == "ROOT_ID" {
+        return Some(crate::host_ids::registry_key_of(EQUIPMENT_ROOT));
     }
     if r.owner == DAMAGE_TYPES {
         let location = crate::vanilla_registry_captures::DAMAGE_TYPES
@@ -107,6 +116,29 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equipment_asset_root_is_an_interned_registry_key() {
+        let mut r = MethodRef {
+            owner: EQUIPMENT_ASSETS.into(),
+            name: "ROOT_ID".into(),
+            descriptor: KEY.into(),
+        };
+        let root = static_field(&r).unwrap();
+        let created =
+            crate::host_ids::resource_key_named("minecraft:root", "minecraft:equipment_asset");
+        assert_eq!(root, created);
+        assert!(is_static_resource_key(
+            "minecraft:root",
+            "minecraft:equipment_asset",
+            false
+        ));
+        r.name = "ROOT".into();
+        assert_eq!(static_field(&r), None);
+        r.name = "ROOT_ID".into();
+        r.descriptor = "Ljava/lang/Object;".into();
+        assert_eq!(static_field(&r), None);
+    }
+
     #[test]
     fn canonical_enchantment_key_is_interned() {
         let r = MethodRef {

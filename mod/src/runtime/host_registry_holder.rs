@@ -917,7 +917,8 @@ fn direct_holder_call(
 /// `game_owned` built-in registry/attribute entry or a `bound` entry registered in a static
 /// built-in registry). Standalone and intrusive unbound holders are not pinned.
 pub(crate) fn is_strongly_reachable(handle: &HostRef) -> bool {
-    parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
+    handle.is_equipment_sound_holder()
+        || parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
 }
 
 impl StdHost {
@@ -1098,6 +1099,15 @@ pub(crate) fn instance_call(
     }
     if crate::runtime::host_registry::registry_id(receiver).is_some() {
         return registry_call(host, r, receiver, args);
+    }
+    if let Value::Host(h) = receiver
+        && h.is_equipment_sound_holder()
+        && matches!(r.owner.as_str(), HOLDER | OWNER)
+        && args.is_empty()
+        && r.name == "key"
+        && r.descriptor == "()Lnet/minecraft/resources/ResourceKey;"
+    {
+        return Some(Ok(h.held()[0].clone()));
     }
     let parts = parts(receiver)?;
     // Inherited Object members use this host kind's fixed class and identity

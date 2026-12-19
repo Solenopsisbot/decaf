@@ -6555,6 +6555,7 @@ impl Backend {
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
                 || transfer::static_root(h)
+                || h.is_equipment_sound_holder()
                 || self.host().verified_rule_handle(h));
         let before = (route.reference_result()
             || predicate_test

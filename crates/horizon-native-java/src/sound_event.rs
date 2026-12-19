@@ -217,3 +217,90 @@ pub(crate) fn vanilla_static(r: &MethodRef) -> Option<Value> {
         .1;
     Some(game_value(format!("{PREFIX}{id}/{VARIABLE}#static")))
 }
+
+// 26.3 SoundEvents.<clinit>, offsets 648..663 and 675..681. The String
+// overload uses withDefaultNamespace, then Registry.registerForHolder on
+// SOUND_EVENT. The static reference and its key are known before freeze.
+// Do not use the six-field bound holder representation here. MappedRegistry
+// binds the value during freeze and we cannot infer that phase from a read.
+const EQUIPMENT: &[(&str, &str)] = &[
+    ("ARMOR_EQUIP_IRON", "minecraft:item.armor.equip_iron"),
+    ("ARMOR_EQUIP_LEATHER", "minecraft:item.armor.equip_leather"),
+    (
+        "ARMOR_EQUIP_NETHERITE",
+        "minecraft:item.armor.equip_netherite",
+    ),
+];
+
+pub(crate) fn is_equipment_sound(id: &str) -> bool {
+    EQUIPMENT.iter().any(|&(_, location)| id == location)
+}
+
+pub(crate) fn equipment_holder(r: &MethodRef) -> Option<Value> {
+    if r.owner != "net/minecraft/sounds/SoundEvents"
+        || r.descriptor != "Lnet/minecraft/core/Holder;"
+    {
+        return None;
+    }
+    let (_, id) = EQUIPMENT.iter().find(|(name, _)| *name == r.name)?;
+    let key = crate::host_ids::resource_key_named("minecraft:sound_event", id);
+    Some(Value::Host(crate::HostRef::of_values(
+        crate::HostKind::RegistryHolder,
+        &[key],
+    )))
+}
+
+impl crate::HostRef {
+    /// A key-only vanilla reference. It cannot authorize a value or binding read.
+    pub fn is_equipment_sound_holder(&self) -> bool {
+        self.kind() == crate::HostKind::RegistryHolder
+            && matches!(self.held(), [key] if crate::host_ids::resource_key_parts(key)
+                .is_some_and(|(registry, id)| registry == "minecraft:sound_event" && is_equipment_sound(&id)))
+    }
+}
+
+#[test]
+fn equipment_sound_holders_keep_keys_and_leave_binding_unknown() {
+    use crate::Host;
+    let mut host = StdHost::with_counted_history();
+    let mut field = MethodRef {
+        owner: "net/minecraft/sounds/SoundEvents".into(),
+        name: String::new(),
+        descriptor: "Lnet/minecraft/core/Holder;".into(),
+    };
+    let mut prior = vec![];
+    for (name, id) in [
+        ("IRON", "iron"),
+        ("LEATHER", "leather"),
+        ("NETHERITE", "netherite"),
+    ] {
+        field.name = format!("ARMOR_EQUIP_{name}");
+        let holder = host.get_static(&field).unwrap();
+        let Value::Host(h) = &holder else { panic!() };
+        assert!(h.is_equipment_sound_holder());
+        assert!(host.is_strongly_reachable_handle(h));
+        assert_eq!(host.get_static(&field).unwrap(), holder);
+        assert!(!prior.contains(&holder));
+        let mut getter = MethodRef {
+            owner: "net/minecraft/core/Holder$Reference".into(),
+            name: "key".into(),
+            descriptor: "()Lnet/minecraft/resources/ResourceKey;".into(),
+        };
+        let key = host.invoke_instance(&getter, &holder, &[]).unwrap();
+        assert_eq!(
+            key,
+            crate::host_ids::resource_key_named(
+                "minecraft:sound_event",
+                &format!("minecraft:item.armor.equip_{id}")
+            )
+        );
+        assert_eq!(host.unknown_host_call_count(), prior.len());
+        getter.name = "isBound".into();
+        getter.descriptor = "()Z".into();
+        let _ = host.invoke_instance(&getter, &holder, &[]);
+        assert_eq!(host.unknown_host_call_count(), prior.len() + 1);
+        prior.push(holder);
+    }
+    field.descriptor = "Lnet/minecraft/core/Holder$Reference;".into();
+    assert!(equipment_holder(&field).is_none());
+}
