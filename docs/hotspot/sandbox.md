@@ -355,6 +355,15 @@ marked unknown in the default model, so calls on them are counted. See
    `isExecutable` answers true for a directory, false for a missing path and false for a file
    the model created (the JDK creates files `0666 & ~umask`, never executable); a file only a
    jar seeds is the host's, with a mode the model does not know, and is counted.
+   HotSpot also models one `Files.move(source, target, options)` on the dispatch thread outside
+   tasks and with no supervised work. Both paths must be exact default paths naming different
+   siblings. The source must be a closed regular file whose stored bytes match its UTF-8 view.
+   The target must be absent or a closed regular file. Both paths must pass the strict path
+   and unknown checks, with no resource alias or unknown descendant.
+   The options are `ATOMIC_MOVE` alone or once
+   alongside `REPLACE_EXISTING` in either order. The session executes the interpreter move
+   with an owned option array and returns the Java target object. Other default moves keep
+   the counted path. This rule never clears a file mark.
    `Files.write(path, lines, [charset,] options)` (round 11b, ferrite-core's config save)
    writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
    Linux) through a UTF-8 `BufferedWriter`, after the open its options make

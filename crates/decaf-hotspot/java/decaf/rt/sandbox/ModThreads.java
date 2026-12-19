@@ -546,6 +546,15 @@ public final class ModThreads {
         }
     }
 
+    /** Leave counted operations on workers and inside task windows on their normal count path. */
+    static boolean onDispatchOutsideTask() {
+        if (Thread.currentThread() != dispatchThread || inTaskWindow() || InlineExecutor.inTask()) return false;
+        synchronized (STATE_LOCK) {
+            return admissions == 0 && SESSION_THREADS.isEmpty() && SESSION_POOLS.isEmpty()
+                    && SESSION_TASKS.isEmpty() && SESSION_SCHEDULED_TASKS.isEmpty();
+        }
+    }
+
     public static boolean inTaskWindow() {
         Deque<TaskFrame> stack = JAVA_TASK_WINDOWS.get();
         return stack != null && !stack.isEmpty();

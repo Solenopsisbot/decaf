@@ -14,6 +14,7 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 
@@ -621,6 +622,48 @@ public final class FileProbe {
 
     interface Startable {
         void start();
+    }
+
+    public static String atomicMoveSiblings() throws Exception {
+        Path from = Path.of("config/h6-fs-atomic.tmp");
+        Path to = Path.of("config/h6-fs-atomic.txt");
+        Files.writeString(from, "first");
+        Path one = Files.move(from, to, StandardCopyOption.ATOMIC_MOVE);
+        String first = (one == to) + "|" + Files.exists(from) + "|" + Files.readString(to);
+        Files.writeString(from, "second");
+        Path two = Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        return first + "|" + (two == to) + "|" + Files.exists(from) + "|" + Files.readString(to);
+    }
+
+    public static String atomicMoveAcrossDirectories() throws Exception {
+        Path from = Path.of("config/h6-fs-cross.tmp");
+        Path to = Path.of("h6-fs-cross.txt");
+        Files.writeString(from, "first");
+        return opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE))
+                + "|" + opened(() -> Files.exists(from));
+    }
+
+    public static String atomicMoveUnderReader() throws Exception {
+        Path from = Path.of("config/h6-fs-held.tmp");
+        Path to = Path.of("config/h6-fs-held-target.txt");
+        Files.writeString(from, "first");
+        Files.writeString(to, "held");
+        String moved;
+        try (var in = Files.newInputStream(to)) {
+            moved = opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE));
+        }
+        return moved + "|" + opened(() -> Files.readString(from));
+    }
+
+    public static String atomicMoveAfterUnknown() throws Exception {
+        Path from = Path.of("config/h6-fs-unknown.tmp");
+        Path to = Path.of("config/h6-fs-unknown.txt");
+        Files.writeString(from, "first");
+        Files.writeString(to, "held");
+        return opened(() -> Files.writeString(Path.of("config/h6-fs-unrelated.txt"), "x",
+                StandardCharsets.ISO_8859_1))
+                + "|" + opened(() -> Files.move(from, to, StandardCopyOption.ATOMIC_MOVE))
+                + "|" + opened(() -> Files.readString(to));
     }
 
     // ---- Review round 3: count by default ------------------------------------------------

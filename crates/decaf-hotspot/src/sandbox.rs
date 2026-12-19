@@ -953,6 +953,12 @@ fn model_answer(
     files: bool,
     values: Vec<Value>,
 ) -> Result<Answer, NativeError> {
+    // Files.move is normally counted by Models. Its one supported shape runs directly
+    // in the session so it sees both open streams and the real watch state. Null here
+    // means no operation was attempted. Models then takes its ordinary count path.
+    if call.owner == "java/nio/file/Files" && call.name == "move" {
+        return atomic_sibling_move(s, call, &values);
+    }
     if files && !pure_path_call(call) {
         // Review round 2: a whole-file change under a stream the session holds open is
         // counted, and the file is unknown from now on (the model's stream would go on from
@@ -1005,6 +1011,64 @@ fn model_answer(
     } else {
         answer(s.host(), call, values)
     }
+}
+
+fn atomic_sibling_move(
+    s: &mut bridge::State,
+    call: &MethodRef,
+    values: &[Value],
+) -> Result<Answer, NativeError> {
+    use horizon_native_java::hotspot_api::Access;
+    let [
+        Value::Ref(Some(source)),
+        Value::Ref(Some(target)),
+        Value::Ref(Some(options)),
+    ] = values
+    else {
+        return Err(NativeError::Metadata("invalid atomic move operands".into()));
+    };
+    if call.descriptor
+        != "(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;"
+    {
+        return Err(NativeError::Metadata(
+            "invalid atomic move descriptor".into(),
+        ));
+    }
+    let names: &[&str] = match options.as_str() {
+        "A" => &["ATOMIC_MOVE"],
+        "AR" => &["ATOMIC_MOVE", "REPLACE_EXISTING"],
+        "RA" => &["REPLACE_EXISTING", "ATOMIC_MOVE"],
+        _ => return Err(NativeError::Metadata("invalid atomic move options".into())),
+    };
+    let mut ctx = s.model_context();
+    if !ctx.can_move_atomic_sibling(source, target) {
+        return Ok(Answer::Value(Value::Ref(None)));
+    }
+    let array = ctx.array(
+        "[Ljava/nio/file/CopyOption;",
+        names
+            .iter()
+            .map(|name| {
+                Value::Ref(Some(format!(
+                    "enum/java/nio/file/StandardCopyOption/{name}"
+                )))
+            })
+            .collect(),
+    )?;
+    let paths = [
+        Value::Host(HostRef::new(HostKind::Path, source)),
+        Value::Host(HostRef::new(HostKind::Path, target)),
+        array,
+    ];
+    let answer = ctx.call_member(Access::Static, call.clone(), None, &paths)?;
+    if answer != paths[1]
+        && !matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue)
+    {
+        return Err(NativeError::Metadata(
+            "unexpected atomic move result".into(),
+        ));
+    }
+    Ok(Answer::Value(answer))
 }
 
 // ---- H6: JDK file streams (docs/hotspot/sandbox.md, "File streams") ----------------------
@@ -2305,6 +2369,8 @@ mod tests {
             ("r11cReaderAfterWholeWrite", 1),
             ("bulkReadClosedRange", 1),
             ("bulkReadClosedZero", 1),
+            ("atomicMoveAfterUnknown", 1),
+            ("atomicMoveUnderReader", 1),
             ("r3Copy", 2),
             // Review round 5 (H4): the `Files.list` placeholder returns; only `readString` refuses.
             ("r3Move", 1),
@@ -2339,6 +2405,61 @@ mod tests {
             ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            (
+                "atomicMoveSiblings",
+                "true|false|first|true|false|second",
+                &[],
+                Some(&[]),
+            ),
+            (
+                "atomicMoveAcrossDirectories",
+                "opened|opened",
+                &[
+                    (
+                        "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "atomicMoveAfterUnknown",
+                "opened|opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
+            (
+                "atomicMoveUnderReader",
+                "opened|decaf.rt.Refused",
+                &[
+                    (
+                        "java/nio/file/Files#move(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                    (
+                        "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
             // Round 4 first, filled in from the table as run.
             (
                 "r4Epoch",
