@@ -23,6 +23,18 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | Class definition and instrumentation | The interpreter runs classes from its class table. `Lookup.defineClass` counts and answers null. It does not expose a live JVM instrumentation service. | Lookup class definition counts. Loader class definition, instrumentation entry points, unsupported bootstraps, and raw dynamic constants and method-handle constants are refused. |
 | Native libraries | `native_library.rs` ends the invocation with a named `NativeLibrary` error for `System.load`, `System.loadLibrary` and their `Runtime` counterparts. | The load is refused and logged before JNI loading. Mod classes declaring native methods are refused before definition. |
 
+## Inline executor limits
+
+A simulated service cannot supply a real pool's name, configuration or identity.
+String conversion and class observations count and refuse. A cast of the simulated
+service to `ThreadPoolExecutor` counts and refuses at the cast, before any code
+can use a substitute pool. A real `ThreadPoolExecutor` keeps its own timeout flags.
+
+The inline scheduler has no timer. A positive one-shot delay counts and refuses
+without running the task early or producing a completed future. The service
+remembers the omitted work if the caller catches the refusal. Nonpositive delays
+keep the inline path. These rules apply only to simulated executors.
+
 ## JVM clocks
 
 HotSpot mods share the game's JVM, including its wall clock, monotonic origin and default
@@ -31,6 +43,7 @@ the original Java implementation for these reads, with no bridge count or inject
 
 - `System.currentTimeMillis()` reads epoch milliseconds. `System.nanoTime()` keeps the
   running VM's arbitrary origin so durations can span mod and library calls.
+- `new java.util.Date()` records the same clock as `System.currentTimeMillis()`.
 - `Instant.now()`, `Clock.systemUTC()` and `Clock.systemDefaultZone()` use the JDK clock.
 - `TimeZone.getDefault()` and `ZoneId.systemDefault()` see the VM's current default.
 - `LocalDateTime`, `LocalDate`, `LocalTime`, `ZonedDateTime` and `OffsetDateTime` use Java's
@@ -57,8 +70,8 @@ buffers with `ByteOrder`, `DataInput` and `DataOutput`, the methods of `java.io`
 methods still count. `Throwable.printStackTrace()` writes to the console sink. `Properties`
 passes except `loadFromXML` and (fileio round 11b) `store` and `save`: JDK 25's `store` writes
 `#` and `new Date().toString()`, the host's clock in the host's time zone, unless
-`java.properties.date` is set. `Date#toString`, `Instant.now` and `ZoneId.systemDefault` are
-counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
+`java.properties.date` is set. `Date#toString` and the interpreter's `store`
+remain counted, so HotSpot counts `store` too. Setting
 `java.properties.date` would make the bytes fixed but not a real launch's (which carries the
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.

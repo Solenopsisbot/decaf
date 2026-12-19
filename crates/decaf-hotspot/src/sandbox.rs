@@ -2521,7 +2521,11 @@ mod tests {
         };
         let mut failures = Vec::new();
         for route in ["direct", "reflect", "handle", "reference"] {
-            for (suffix, name) in [("Millis", "currentTimeMillis"), ("Nanos", "nanoTime")] {
+            for (suffix, name) in [
+                ("Millis", "currentTimeMillis"),
+                ("Nanos", "nanoTime"),
+                ("Date", "currentTimeMillis"),
+            ] {
                 let method = format!("{route}{suffix}");
                 for _ in 0..2 {
                     let (before, n) =
@@ -4000,6 +4004,10 @@ mod tests {
             assert!(!stderr.contains("h6-jul-capture"), "{stderr}");
             if std::env::var_os("DECAF_H6_REVIEW").is_some() {
                 eprint!("{stderr}");
+            } else {
+                for line in stderr.lines().filter(|line| line.starts_with("CLOCK ")) {
+                    eprintln!("{line}");
+                }
             }
             return;
         }
@@ -4346,20 +4354,47 @@ mod tests {
                 assert!(s.refusals[n..].contains(&key), "{key}");
             }
         });
-        let before = bridge::with(|s| s.host().unknown_host_calls());
-        let view = "java/util/concurrent/ThreadPoolExecutor#isTerminated()Z";
-        assert_eq!(
-            hotspot(&mut env, &class, "viewAfterDrop"),
-            Err(format!("decaf.rt.Refused: {view}"))
-        );
-        let calls = bridge::with(|s| delta(&before, s.host().unknown_host_calls()));
-        for member in [
-            view,
-            "java/util/concurrent/ThreadPoolExecutor#allowCoreThreadTimeOut(Z)V",
-            "java/util/concurrent/ThreadPoolExecutor#allowsCoreThreadTimeOut()Z",
+        // The cast itself refuses before producing a fictitious JDK pool.
+        const CAST: &str = "java/util/concurrent/ThreadPoolExecutor#<checkcast>(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;";
+        const DISPLAY: &str = "java/util/concurrent/ExecutorService#toString()Ljava/lang/String;";
+        let mut problems = Vec::new();
+        for (method, key) in [
+            ("viewAfterDrop", CAST),
+            ("cachedTimeout", CAST),
+            ("poolString", DISPLAY),
+            ("poolValue", DISPLAY),
+            ("poolClass", "java/lang/Object#getClass()Ljava/lang/Class;"),
+            (
+                "poolIdentity",
+                "java/util/Objects#toIdentityString(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            (
+                "reflectedPoolClass",
+                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            (
+                "delayedRun",
+                "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+            ),
+            (
+                "delayedCall",
+                "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;",
+            ),
         ] {
-            assert!(calls.contains(&(member.to_owned(), 1)), "{calls:?}");
+            let before = bridge::with(|s| s.host().unknown_host_calls());
+            let actual = hotspot(&mut env, &class, method);
+            let calls = bridge::with(|s| delta(&before, s.host().unknown_host_calls()));
+            let mut expected = vec![(key.to_owned(), 1)];
+            if method == "viewAfterDrop" {
+                expected.push((EXPLICIT_RUN.into(), 1));
+            }
+            if !matches!(&actual, Err(e) if e.starts_with("decaf.rt.Refused: ") && e.contains(key))
+                || sorted(&calls) != sorted(&expected)
+            {
+                problems.push(format!("{method}: {actual:?} {calls:?}"));
+            }
         }
+        assert!(problems.is_empty(), "{problems:#?}");
         for (method, key, count) in [
             ("discardedRun", EXPLICIT_RUN, 2),
             ("keptRun", EXPLICIT_RUN, 1),
@@ -4668,7 +4703,7 @@ mod tests {
             ("fileSize", "0"),
             ("threadName", "b"),
             ("threadInterrupted", "false"),
-            ("date", "0"),
+            ("directDate", "0"),
             ("calendar", "true"),
             ("unseeded", "0"),
             ("charset", "UTF-8"),
@@ -4903,11 +4938,19 @@ mod tests {
                 );
                 continue;
             }
-            if method == "date" {
-                assert_eq!(actual, Ok(Some("0".into())));
-                assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
+            if method == "poolCast" {
+                assert_eq!(actual, Err(format!("decaf.rt.Refused: {CAST}")));
+                assert_eq!(hotspot_counts, [(CAST.into(), 1)]);
+                assert_eq!(refusals, [CAST]);
                 assert!(matches!(reference, Ok(Value::Ref(Some(value))) if value == "0"));
-                // Review round 9 (B1): the interpreter counts the unmodelled `Date()` too.
+                continue;
+            }
+            if method == "directDate" {
+                // system_clocks brackets the HotSpot date against the same VM.
+                assert!(actual.unwrap().unwrap().parse::<i64>().is_ok());
+                assert!(hotspot_counts.is_empty());
+                assert!(matches!(reference, Ok(Value::Ref(Some(value))) if value == "0"));
+                // The interpreter still counts construction and the getter.
                 assert_eq!(
                     interpreter_counts,
                     [

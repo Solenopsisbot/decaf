@@ -83,7 +83,7 @@ final class Models {
         if (value instanceof SystemProperties.OverlayProperties) {
             return "java.util.Properties@" + Integer.toHexString(System.identityHashCode(value));
         }
-        if (value instanceof SystemProperties.OverlayProperties.View<?>) {
+        if (value instanceof SystemProperties.OverlayProperties.View<?> || value instanceof InlineExecutor) {
             return (String) Boundary.counted("java/util/Objects", "toIdentityString",
                     "(Ljava/lang/Object;)Ljava/lang/String;", String.class);
         }
