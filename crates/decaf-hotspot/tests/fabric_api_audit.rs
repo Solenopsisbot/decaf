@@ -1127,6 +1127,95 @@ public final class ModList {
     );
 }
 
+/// Both 26.3 targets already contain built-in mappings before these TAILs.
+/// Count the complete unavailable operation. Never convert an actual throw
+/// in another handler on the same target to a successful bootstrap.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_bootstrap_counts_only_unsupported_registrations() {
+    let i = inputs();
+    for (target, throws) in [
+        (
+            "net.minecraft.client.renderer.special.SpecialModelRenderers",
+            false,
+        ),
+        (
+            "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
+            false,
+        ),
+        (
+            "net.minecraft.client.renderer.special.SpecialModelRenderers",
+            true,
+        ),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let body = if throws {
+            "throw new IllegalStateException(\"real failure\");"
+        } else {
+            "ID_MAPPER.put(Identifier.withDefaultNamespace(\"test\"), Fixture.VALUE);"
+        };
+        let probe = r#"package fx.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+@Mixin(targets="TARGET", remap=false)
+public class Mapper {
+    @Shadow @Final private static LateBoundIdMapper ID_MAPPER;
+    @Inject(method="bootstrap", at=@At("TAIL"))
+    private static void tail(CallbackInfo info) { BODY }
+}
+class Fixture { static Object VALUE = new Object(); }"#
+            .replace("TARGET", target)
+            .replace("BODY", body);
+        let source = write(&w.path().join("src/fx/mixin/Mapper.java"), &probe);
+        let classes = w.path().join("classes");
+        javac(&i.cp, &[source], &classes);
+        let jar = w.path().join("probe.jar");
+        let files = vec![
+            (
+                "fabric.mod.json".into(),
+                json!({"schemaVersion":1,"id":"mapperprobe","version":"1","mixins":["probe.json"]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "probe.json".into(),
+                json!({"package":"fx.mixin","client":["Mapper"],"compatibilityLevel":"JAVA_25"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "fx/mixin/Mapper.class".into(),
+                fs::read(classes.join("fx/mixin/Mapper.class")).unwrap(),
+            ),
+            (
+                "fx/mixin/Fixture.class".into(),
+                fs::read(classes.join("fx/mixin/Fixture.class")).unwrap(),
+            ),
+        ];
+        fs::write(&jar, zip(files)).unwrap();
+        let r = client_report(&i, w.path(), &[&jar]);
+        assert_eq!(r["booted"], !throws, "{}", r["failed"]);
+        if throws {
+            assert!(
+                r["failed"].to_string().contains("real failure"),
+                "{}",
+                r["failed"]
+            );
+        } else {
+            let key = format!("{}#bootstrap", target.replace('.', "/"));
+            assert!(
+                r["unknown_host_calls"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!([key, 1]))
+            );
+        }
+    }
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);
