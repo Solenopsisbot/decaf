@@ -3411,6 +3411,7 @@ mod tests {
             "environment_complete",
             "resources_complete",
             "sandbox_paths",
+            "server_thread",
             "mods",
             "neoforge_mod_files",
             "run_loader",

@@ -240,7 +240,7 @@ pub(crate) fn server_member(
         }
         // `Thread.currentThread()`: callbacks run on the server thread, so it
         // is also the server's running thread.
-        ("getRunningThread", "()Ljava/lang/Thread;") => Ok(crate::host_jdk::main_thread()),
+        ("getRunningThread", "()Ljava/lang/Thread;") => Ok(crate::host_jdk::server_thread()),
         // The server's folder: the one the world folder sits in, as a
         // dedicated server's `<level-name>` sits in its working directory.
         ("getServerDirectory", "()Ljava/nio/file/Path;") => {

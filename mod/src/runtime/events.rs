@@ -1743,6 +1743,11 @@ impl StdHost {
     /// yet unloaded, so a listener at `server_started` (before any level tick)
     /// still sees the levels the server opened.
     pub fn note_firing_levels(&mut self, firing: &EventFiring) {
+        // Every host sees server startup, including jars with no listener.
+        // Registration can happen on main before the server thread exists.
+        if !firing.event.is_client() && firing.event != GameEvent::RegisterCommands {
+            self.server_thread = true;
+        }
         for level in &firing.facade.levels {
             self.note_level(level.clone());
         }

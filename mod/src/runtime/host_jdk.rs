@@ -13,7 +13,7 @@
 //!
 //! | kind | key | canonical | class |
 //! |---|---|---|---|
-//! | `Thread` | `main` | yes: callbacks run on one thread | `java/lang/Thread` |
+//! | `Thread` | `main` or `server` | yes, per thread | `java/lang/Thread` |
 //! | `Logger` | `of_values([api, name])` | per API (below) | unknown: declared by API |
 //! | `StackWalker` | `""` (`getInstance()`), `options` | `getInstance()`'s `DEFAULT_WALKER` only | `java/lang/StackWalker` |
 //! | `StackFrame` | `of_values([class, method])` | no: each walk makes new frames | `java/lang/StackFrameInfo` |
@@ -77,12 +77,16 @@ fn two_strings(handle: &HostRef) -> Option<(String, String)> {
     }
 }
 
-/// `Thread.currentThread()`: the one thread a native run's callbacks run on.
+/// `Thread.currentThread()`: the startup thread, before dedicated server dispatch.
 pub(crate) fn main_thread() -> Value {
     Value::Host(HostRef::new(HostKind::Thread, "main"))
 }
 
-pub(crate) fn is_main_thread(value: &Value) -> bool {
+pub(crate) fn server_thread() -> Value {
+    Value::Host(HostRef::new(HostKind::Thread, "server"))
+}
+
+pub(crate) fn is_dispatch_thread(value: &Value) -> bool {
     matches!(value, Value::Host(handle) if handle.kind() == HostKind::Thread)
 }
 

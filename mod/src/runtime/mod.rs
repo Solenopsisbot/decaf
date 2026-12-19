@@ -4818,6 +4818,7 @@ pub struct StdHost {
     /// callback receives (server, level, player, NeoForge event object) can
     /// answer from it. `None` outside [`NativeJar::run_game_listener`].
     game_event: Option<Box<events::EventFiring>>,
+    server_thread: bool,
     /// The client surface's registrations and current firing
     /// (`client_surface`): key mappings, HUD elements, the frame's snapshot.
     client: client_surface::ClientState,
@@ -5165,6 +5166,7 @@ impl StdHost {
             next_shape_extraction: 0,
             retained_shape_probes: false,
             game_event: None,
+            server_thread: false,
             client: client_surface::ClientState::default(),
             render_objects: BTreeMap::new(),
             render_handles: BTreeSet::new(),
@@ -12818,7 +12820,11 @@ impl Host for StdHost {
                 None => self.unknown_host_call(r),
             },
             ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
-                Ok(host_jdk::main_thread())
+                Ok(if self.server_thread {
+                    host_jdk::server_thread()
+                } else {
+                    host_jdk::main_thread()
+                })
             }
             (
                 "net/fabricmc/loader/api/FabricLoader",
@@ -13559,10 +13565,10 @@ impl Host for StdHost {
             // A jar may construct its own thread (a shutdown hook, a worker),
             // or an object of its own `Thread` subclass (#194), keyed by its
             // allocation (`java/lang/Thread#<n>`, `demo/Worker#<n>`); the
-            // main thread is the handle `currentThread` answers
-            // (`host_jdk.rs`), `main` in the parked-thread table.
+            // startup and server handles share the live-thread operations
+            // below, but keep distinct Java identities.
             let marker = match receiver {
-                receiver if host_jdk::is_main_thread(receiver) => "main".to_owned(),
+                receiver if host_jdk::is_dispatch_thread(receiver) => "main".to_owned(),
                 // A thread a jar constructed (`jar_object.rs`).
                 receiver if jar_object::is_object(receiver) => jar_object::object_key(receiver)
                     .unwrap_or_default()
@@ -15397,7 +15403,13 @@ impl Host for StdHost {
                 let element = array.as_ref().map_or(class, |(_, name)| name.as_str());
                 if host_class::is_primitive(element) || element.starts_with("java/lang/") {
                     Ok(Value::Ref(None))
-                } else if jdk_closure::in_jdk_package(element) {
+                } else if jdk_closure::in_jdk_package(element)
+                    // LoaderLibrary entries are supplied by the parent loader.
+                    // A Knot handle would also expose mod resources through it.
+                    || ["net/fabricmc/loader/", "net/fabricmc/api/", "org/spongepowered/asm/",
+                        "org/objectweb/asm/", "org/apache/logging/", "org/slf4j/", "com/llamalad7/mixinextras/"]
+                        .iter().any(|prefix| element.starts_with(prefix))
+                {
                     self.unknown_host_call(r)
                 } else {
                     // Knot, shared with the dispatch thread's context loader.

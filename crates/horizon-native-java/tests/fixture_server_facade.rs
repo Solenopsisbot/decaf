@@ -218,13 +218,17 @@ public final class FacadeMod {
   public static int absentBefore;
   public static int executed;
   public static int sameThread;
+  static Thread startup, started;
+  public static int distinctThreads;
   public static int gamemasters;
   public static int owners;
   public static int composite;
   public static int dispatcher;
   public static int connectionBack;
   public void onInitialize() {
+    startup = Thread.currentThread();
     ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+      started = Thread.currentThread();
       absentBefore = server.getDataStorage().get(type()) == null ? 1 : 0;
       Visits v = server.getDataStorage().computeIfAbsent(type());
       v.count++;
@@ -238,6 +242,8 @@ public final class FacadeMod {
       v.count++;
       visits = v.count;
       server.execute(() -> executed++);
+      distinctThreads = startup != null && startup != started && !startup.equals(started)
+          && started == Thread.currentThread() ? 1 : 0;
       sameThread = server.getRunningThread() == Thread.currentThread() ? 1 : 0;
       for (ServerPlayer player : server.getPlayerList().getPlayers()) {
         if (player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) gamemasters++;
@@ -319,6 +325,7 @@ fn listeners_keep_saved_data_run_tasks_and_read_permissions_like_the_server() {
     assert_eq!(int(&host, "visits"), Some(Value::Int(4)));
     // `execute` on the server thread runs each task at once.
     assert_eq!(int(&host, "executed"), Some(Value::Int(3)));
+    assert_eq!(int(&host, "distinctThreads"), Some(Value::Int(1)));
     assert_eq!(int(&host, "sameThread"), Some(Value::Int(1)));
     // A level-2 operator passes the gamemaster check every tick, never owner.
     assert_eq!(int(&host, "gamemasters"), Some(Value::Int(3)));

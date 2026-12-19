@@ -208,6 +208,25 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
         Some(&metadata),
         &[Value::Int(32)],
     );
+    for class in [
+        "net/fabricmc/loader/api/FabricLoader",
+        "net/fabricmc/api/ModInitializer",
+        "org/spongepowered/asm/mixin/Mixin",
+        "org/objectweb/asm/Type",
+        "org/apache/logging/log4j/Logger",
+        "org/slf4j/Logger",
+    ] {
+        check(
+            "java/lang/Class",
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            Some(&Value::Host(horizon_native_java::HostRef::new(
+                horizon_native_java::HostKind::Class,
+                class,
+            ))),
+            &[],
+        );
+    }
     let cl = "java/lang/ClassLoader";
     for (name, desc, path) in [
         (
