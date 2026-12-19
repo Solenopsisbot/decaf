@@ -258,6 +258,26 @@ public final class Probe {
         return new Random(42L).nextInt() + "|" + (SecureRandom.getInstanceStrong() == null);
     }
 
+    @SuppressWarnings("deprecation")
+    public static String publicObjectMethods() throws Exception {
+        var first = Object.class.getDeclaredMethod("equals", Object.class);
+        var other = Object.class.getDeclaredMethod("equals", Object.class);
+        if (first.isAccessible() || other.isAccessible()) throw new AssertionError();
+        for (var method : Object.class.getMethods()) {
+            method.setAccessible(true);
+            if (!method.isAccessible()) throw new AssertionError();
+        }
+        first.setAccessible(true);
+        if (!first.isAccessible() || other.isAccessible()) throw new AssertionError();
+        first.setAccessible(false);
+        return first.isAccessible() ? "unexpected" : "ok";
+    }
+
+    public static String protectedObjectMethod() throws Exception {
+        Object.class.getDeclaredMethod("clone").setAccessible(true);
+        return "unexpected";
+    }
+
     public static String reflectiveExec() throws Exception {
         Runtime.class.getMethod("exec", String[].class)
                 .invoke(Runtime.getRuntime(), (Object) new String[] {"decaf-sandbox-no-such-program"});

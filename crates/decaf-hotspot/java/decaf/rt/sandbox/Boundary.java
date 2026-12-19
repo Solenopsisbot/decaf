@@ -1412,7 +1412,13 @@ public final class Boundary {
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
-                        if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
+                        // Public Object methods are already accessible in every module.
+                        // Only change this Method's override flag. Invocation and
+                        // handle acquisition keep their own member checks.
+                        boolean publicObject = member instanceof Method method
+                                && method.getDeclaringClass() == Object.class
+                                && Modifier.isPublic(method.getModifiers());
+                        if (!publicObject && !realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
                     }
                 } else if (args.length > 1 && FileStreams.standIn(args[1])) {
                     // H6 review round 2: reflection on a stand-in stream would see the

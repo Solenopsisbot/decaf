@@ -3842,6 +3842,16 @@ mod tests {
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
             eprintln!("H6REVIEW {grade} {method}");
         }
+        // The access flag belongs to one Method copy. Changing it on
+        // Object's public surface never opens a protected method.
+        assert_eq!(
+            hotspot(&mut env, &class, "publicObjectMethods"),
+            Ok(Some("ok".into()))
+        );
+        assert_eq!(
+            hotspot(&mut env, &class, "protectedObjectMethod"),
+            Err("decaf.rt.Refused: java/lang/reflect/Method#setAccessible(Z)V".into())
+        );
         // Explicit Java 25 metafactory calls. A direct implementation and
         // Piston's captured signature-polymorphic invoker both stay lazy.
         // Reuse the exact link site with unsupported handles afterwards.
