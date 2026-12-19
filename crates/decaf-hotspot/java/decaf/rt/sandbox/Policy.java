@@ -259,8 +259,9 @@ final class Policy {
             case "java/lang/Process", "java/lang/ProcessHandle", "java/lang/ProcessBuilder$Redirect" -> Action.COUNT;
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
-                case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
-                        "setContextClassLoader", "getId", "threadId", "getStackTrace" -> Action.COUNT;
+                case "sleep", "yield", "onSpinWait", "interrupted", "getState" -> Action.PASS;
+                case "start", "join", "interrupt", "getPriority", "setPriority", "setContextClassLoader" -> Action.GUARD;
+                case "activeCount", "getId", "threadId", "getStackTrace" -> Action.COUNT;
                 case "<init>" -> Action.INIT;
                 case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
                         "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
@@ -290,7 +291,7 @@ final class Policy {
             case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
                     name.equals("<init>") ? Action.PASS : Action.COUNT;
             case "java/util/concurrent/TimeUnit" -> switch (name) {
-                case "sleep", "timedWait", "timedJoin" -> Action.COUNT;
+                case "timedWait", "timedJoin" -> Action.GUARD;
                 default -> Action.PASS;
             };
             case "java/util/concurrent/Executors" -> name.startsWith("new") || name.equals("defaultThreadFactory")
@@ -298,8 +299,10 @@ final class Policy {
             case "java/util/concurrent/ForkJoinPool", "java/util/concurrent/ForkJoinTask",
                     "java/util/concurrent/SubmissionPublisher",
                     "java/util/concurrent/ExecutorCompletionService",
-                    "java/util/concurrent/StructuredTaskScope", "java/util/concurrent/locks/LockSupport" ->
+                    "java/util/concurrent/StructuredTaskScope" ->
                     name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "java/util/concurrent/locks/LockSupport" ->
+                    name.startsWith("park") ? Action.PASS : name.equals("unpark") ? Action.GUARD : Action.COUNT;
             case "java/util/concurrent/ScheduledThreadPoolExecutor" -> switch (name) {
                 case "<init>" -> Action.PASS;
                 // Pure policy flag accessors: guarded in Boundary to the exact JDK class so mod
@@ -312,10 +315,13 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
-                case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
+                case "<init>" -> Action.INIT;
+                case "execute", "getThreadFactory", "shutdown", "isShutdown", "isTerminated",
+                        "awaitTermination", "getCorePoolSize" -> Action.GUARD;
+                case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
             };
-            case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.MODEL : Action.PASS;
+            case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.GUARD : Action.PASS;
             case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage" ->
                     name.contains("Async") || name.equals("orTimeout") || name.equals("completeOnTimeout")
                             || name.equals("delayedExecutor") ? Action.COUNT : Action.PASS;
@@ -351,7 +357,7 @@ final class Policy {
                 default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             };
             case "java/lang/Object" -> switch (name) {
-                case "wait", "notify", "notifyAll" -> Action.COUNT;
+                case "wait", "notify", "notifyAll" -> Action.GUARD;
                 default -> Action.PASS;
             };
             case "java/io/File" -> fileModel(name) ? Action.MODEL : switch (name) {

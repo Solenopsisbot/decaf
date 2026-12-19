@@ -299,6 +299,7 @@ public final class ModThreads {
         final Origin origin;
         volatile boolean bound;
         volatile boolean poolWorker;
+        volatile boolean rawStarted;
         volatile WorkerExit exit;
 
         ThreadTag(long sessionId, long threadKey, Origin origin) {
@@ -427,6 +428,7 @@ public final class ModThreads {
         /** Optional associated Thread (for raw supervised threads). */
         volatile SupervisedPool pool;
         volatile boolean rejected;
+        volatile boolean fireAndForget;
         volatile Thread rawThread;
         /** Optional associated threadKey (for raw supervised threads). */
         volatile long rawThreadKey;
@@ -1656,7 +1658,7 @@ public final class ModThreads {
         synchronized (STATE_LOCK) {
             tag = THREAD_TAGS.get(Thread.currentThread());
         }
-        if (tag != null && tag.poolWorker) tryBindWorker(tag);
+        if (tag != null && (tag.poolWorker || tag.rawStarted)) tryBindWorker(tag);
     }
 
     private static boolean tryBindWorker(ThreadTag tag) {
@@ -2192,7 +2194,8 @@ public final class ModThreads {
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
         }
         for (SupervisedPool pool : pools) {
-            boolean idle = poolWorkersSettled(pool, true, deadline) && emptyQueue(pool, deadline);
+            boolean idle = poolWorkersSettled(pool, true, unjoined.contains(pool) ? 0 : deadline)
+                    && emptyQueue(pool, deadline);
             pool.quiescent = idle && !unjoined.contains(pool);
             if (!idle) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
@@ -2216,10 +2219,15 @@ public final class ModThreads {
             if (admissions != 0) return false;
         }
         for (TrackedTask t : tasks) {
+            if (t.fireAndForget) continue;
             if (t.rawThread == null && t.started.get() && !t.rejected
                     && !t.completedObserved.get() && t.epilogueDone.getCount() != 0) return false;
         }
-        for (SupervisedPool pool : pools) if (!poolWorkersSettled(pool, false)) return false;
+        for (SupervisedPool pool : pools) {
+            // execute() has no future. A ticker is allowed to run forever.
+            if (tasks.stream().anyMatch(t -> t.pool == pool && t.fireAndForget)) continue;
+            if (!poolWorkersSettled(pool, false)) return false;
+        }
         return true;
     }
 
@@ -2444,6 +2452,110 @@ public final class ModThreads {
     private static void appendReason(StringBuilder sb, String item) {
         if (sb.length() > 0) sb.append("; ");
         sb.append(item);
+    }
+
+    static void requireOwned(Thread t) {
+        if (t == Thread.currentThread()) return;
+        synchronized (STATE_LOCK) {
+            ThreadTag tag = THREAD_TAGS.get(t);
+            if (tag != null && tag.sessionId == currentSessionId && accepting) return;
+        }
+        throw new Refused("thread outside mod session");
+    }
+
+    // Keep invokespecial for an override calling super.start(). Publish the
+    // tag before the JVM can enter a subclass run() without our Runnable.
+    static Object start(Thread t, java.lang.invoke.MethodHandle original, Object[] args) throws Throwable {
+        synchronized (t) {
+            ThreadTag tag;
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                tag = THREAD_TAGS.get(t);
+            }
+            if (tag == null || tag.sessionId != currentSessionId || tag.poolWorker)
+                throw new Refused("unregistered mod thread");
+            if (tag.rawStarted) return (Object) original.invokeExact(args);
+            requireOrigin(tag.origin);
+            reserveModThreads(1, "Thread#start");
+            reserveHardSafetyFuse();
+            TrackedTask task = newTrackedTask(tag.origin, List.of(), false, false);
+            task.rawThread = t;
+            task.rawThreadKey = tag.threadKey;
+            Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
+            if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(tag.threadKey, inherited);
+            t.setUncaughtExceptionHandler(makeWorkerUeh());
+            t.setDaemon(true);
+            SupervisedThread st = new SupervisedThread(t, tag, task);
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                tag.rawStarted = true;
+                SESSION_THREADS.add(st);
+                THREAD_RECORDS.put(t, st);
+            }
+            try {
+                return (Object) original.invokeExact(args);
+            } catch (Throwable failure) {
+                synchronized (STATE_LOCK) {
+                    if (!t.isAlive() && t.getThreadGroup() != null) {
+                        tag.rawStarted = false;
+                        SESSION_THREADS.remove(st);
+                        THREAD_RECORDS.remove(t);
+                    }
+                }
+                throw failure;
+            }
+        }
+    }
+
+    static void joined(Thread t) {
+        SupervisedThread st;
+        synchronized (STATE_LOCK) { st = THREAD_RECORDS.get(t); }
+        if (st != null && !t.isAlive() && t.getThreadGroup() == null) observeTaskUntimed(st.task);
+    }
+
+    public static void onPoolConstruct(ThreadPoolExecutor pool) {
+        // A subclass may override every accessor, including during super().
+        if (pool.getClass() != ThreadPoolExecutor.class) return;
+        Origin origin = resolveOrigin(null);
+        if (origin.modIds().isEmpty()) return;
+        int maximum = pool.getMaximumPoolSize();
+        boolean unbounded = maximum == Integer.MAX_VALUE;
+        if (unbounded) countThreadProtocol("hotspot", "unbounded thread pool", "()V");
+        else reserveModThreads(maximum, "ThreadPoolExecutor");
+        BlockingQueue<Runnable> queue = pool.getQueue();
+        boolean saturable = queue.getClass() != LinkedBlockingQueue.class
+                || queue.remainingCapacity() < Integer.MAX_VALUE;
+        SupervisedPool sp = new SupervisedPool(currentSessionId, pool, origin, false, unbounded, saturable);
+        ThreadFactory factory = pool.getThreadFactory();
+        sp.trustedFactory = factory.getClass() == DEFAULT_THREAD_FACTORY_CLASS;
+        pool.setThreadFactory(wrapFactory(factory, origin, sp));
+        synchronized (STATE_LOCK) {
+            checkAccepting();
+            SESSION_POOLS.add(sp);
+            POOL_RECORDS.put(pool, sp);
+        }
+    }
+
+    static boolean supervised(Executor pool) {
+        synchronized (STATE_LOCK) { return POOL_RECORDS.containsKey(pool); }
+    }
+
+    static void execute(Executor pool, Runnable command) {
+        SupervisedPool sp;
+        synchronized (STATE_LOCK) { sp = POOL_RECORDS.get(pool); }
+        if (sp == null) throw new Refused("unregistered executor");
+        if (command == null) throw new NullPointerException();
+        if (sp.saturable) countThreadProtocol("hotspot", "saturable pool submission", "()V");
+        TrackedTask task = beginSubmission(resolveOrigin(null), sp);
+        task.fireAndForget = true;
+        try {
+            pool.execute(() -> runInTaskWindow(task, command));
+        } catch (RuntimeException | Error failure) {
+            rollbackSubmission(task);
+            throw failure;
+        } finally {
+            endSubmission(task);
+        }
     }
 
     // ---- Test-only supervision hooks (Stage 1: gated behind -Ddecaf.threads.test.hooks=1) ---

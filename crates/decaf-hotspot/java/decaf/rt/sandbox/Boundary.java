@@ -1344,7 +1344,7 @@ public final class Boundary {
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own
             // `notify` on that guard, which no thread waits on, has no effect.
-            if (plan == Action.COUNT && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
+            if (plan == Action.GUARD && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
                 if (name.equals("wait") && AsyncFiles.waitOn(args[0])) return null;
                 if ((name.equals("notify") || name.equals("notifyAll")) && AsyncFiles.notifyFromHandler(args[0])) {
                     return null;
@@ -1389,6 +1389,37 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            if (owner.equals("java/lang/Thread") && receiver instanceof Thread t) {
+                if (name.equals("start")) return ModThreads.start(t, originalArray, args);
+                if (name.equals("join")) {
+                    if (args.length != 1) ModThreads.countThreadProtocol(owner, name, desc);
+                    Object value = (Object) originalArray.invokeExact(args);
+                    if (args.length == 1) ModThreads.joined(t);
+                    return value;
+                }
+                ModThreads.requireOwned(t);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/util/concurrent/locks/LockSupport")) {
+                if (args[0] != null) ModThreads.requireOwned((Thread) args[0]);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/lang/Object") || owner.equals("java/util/concurrent/TimeUnit")
+                    || owner.equals("java/util/concurrent/CountDownLatch")) {
+                if (name.startsWith("timed") || (name.equals("await") && args.length > 1))
+                    ModThreads.countThreadProtocol(owner, name, desc);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (receiver instanceof ThreadPoolExecutor pool && ModThreads.supervised(pool)) {
+                switch (name) {
+                    case "getThreadFactory": return ModThreads.unwrapFactory(pool.getThreadFactory());
+                    case "execute": ModThreads.execute(pool, (Runnable) args[1]); return null;
+                    case "awaitTermination": ModThreads.countThreadProtocol(owner, name, desc); break;
+                    case "shutdown", "isShutdown", "isTerminated", "getCorePoolSize": break;
+                    default: return counted(owner, name, desc, result);
+                }
+                return (Object) originalArray.invokeExact(args);
+            }
             // A simulated pool task has neither the caller's monitor ownership
             // nor access to its thread-local map. Do not even run initialValue.
             if (InlineExecutor.inTask()) {
