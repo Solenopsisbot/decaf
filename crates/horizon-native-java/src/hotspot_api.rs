@@ -256,7 +256,6 @@ enum DirectModel {
     ContentBuilder,
     StringCodec,
     LoadedSpec,
-    EnumCodec,
     ShapeUnion,
     /// An `Identifier`'s text accessors and its `fromNamespaceAndPath` factory,
     /// which only the host answers. The invoke instruction reaches the host
@@ -315,11 +314,6 @@ impl DirectModel {
                 "net/minecraft/network/codec/StreamCodec",
             ],
             Self::LoadedSpec => &["net/neoforged/neoforge/common/ModConfigSpec"],
-            Self::EnumCodec => &[
-                "net/minecraft/util/StringRepresentable",
-                "java/util/function/Supplier",
-                "net/minecraft/util/StringRepresentable$EnumCodec",
-            ],
             Self::ShapeUnion => &[voxel_shape::SHAPES, voxel_shape::VOXEL_SHAPE],
             Self::IdentifierText => &["net/minecraft/resources/Identifier", "java/lang/String"],
             Self::RegistryContains => &[
@@ -371,12 +365,6 @@ impl DirectModel {
             (Access::Virtual, "net/neoforged/neoforge/common/ModConfigSpec", "isLoaded", "()Z") => {
                 Some(Self::LoadedSpec)
             }
-            (
-                Access::Static,
-                "net/minecraft/util/StringRepresentable",
-                "fromEnum",
-                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-            ) => Some(Self::EnumCodec),
             (Access::Static, voxel_shape::SHAPES, "or", voxel_shape::OR_ARRAY_DESC) => {
                 Some(Self::ShapeUnion)
             }
@@ -1994,9 +1982,6 @@ impl HostContext<'_, '_> {
             (DirectModel::ContentBuilder, None, []) => rt.content_builder_call(m, None, args)?,
             (DirectModel::StringCodec, None, [Value::Int(_)]) => {
                 stream_codec::static_call(m, args, rt.host.is_neoforge_game_classes())
-            }
-            (DirectModel::EnumCodec, None, [Value::Host(h)]) if h.kind() == HostKind::Callback => {
-                rt.invoke_game_codec_factory(m)
             }
             (DirectModel::LoadedSpec, Some(v), [])
                 if jar_object::object_class(v) == Some(m.owner.as_str())
@@ -4361,13 +4346,6 @@ mod tests {
         );
         let spec_loaded =
             bind_leaf_and_general(&mut routes, Access::Virtual, spec_cls, "isLoaded", "()Z");
-        let enum_codec = bind_leaf_and_general(
-            &mut routes,
-            Access::Static,
-            "net/minecraft/util/StringRepresentable",
-            "fromEnum",
-            "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-        );
         let shape_union = bind_leaf_and_general(
             &mut routes,
             Access::Static,
@@ -4466,7 +4444,6 @@ mod tests {
             )
             .unwrap();
         let stone = Value::Host(HostRef::new(HostKind::Identifier, "minecraft:stone"));
-        let callback = Value::Host(HostRef::new(HostKind::Callback, "cb/enum"));
         let lit = host_component::literal("hello");
         let host_pos = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/10,-20,30"));
         let shape_arr_desc = format!("[L{};", voxel_shape::VOXEL_SHAPE);
@@ -4481,7 +4458,7 @@ mod tests {
                 &[Value::Int(1), Value::Int(2), Value::Int(3)],
             )?;
 
-            let cases: [(&str, (RouteId, RouteId), Option<Value>, Vec<Value>, bool); 15] = [
+            let cases: [(&str, (RouteId, RouteId), Option<Value>, Vec<Value>, bool); 14] = [
                 (
                     "ContentBuilder(DataComponent)",
                     data_builder,
@@ -4504,7 +4481,6 @@ mod tests {
                     false,
                 ),
                 ("LoadedSpec", spec_loaded, Some(spec), vec![], true),
-                ("EnumCodec", enum_codec, None, vec![callback], false),
                 (
                     "ShapeUnion",
                     shape_union,

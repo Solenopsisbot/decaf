@@ -305,6 +305,13 @@ macro_rules! lane {
                             return Ok(Produced::Imc(read));
                         }
                     }
+                    if s.enum_factory(id, &route) && recv == 0
+                        && let &[raw] = args.as_slice()
+                        && matches!(s.handles.get(raw), Some(Value::Host(h)) if h.kind() == horizon_native_java::HostKind::Callback)
+                    {
+                        let supplier = object_for_id(env, raw)?;
+                        return Ok(Produced::FromEnum(s.enum_carrier()?, Arc::clone(&route.result), supplier));
+                    }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = if route.simple_registry_factory() && recv == 0
                         && let &[key, loader] = args.as_slice()
@@ -376,13 +383,6 @@ macro_rules! lane {
                     )?
                 {
                     return Ok(result);
-                }
-                if s.enum_factory(id, &route, &answer) {
-                    let &[raw] = args.as_slice() else {
-                        return Err(Fail::Refuse("missing enum supplier".into()));
-                    };
-                    let supplier = object_for_id(env, raw)?;
-                    return Ok(Produced::FromEnum(answer, Arc::clone(&route.result), supplier));
                 }
                 if route.member.owner == super::FILE_TO_ID {
                     if super::file_to_id::factory(&route, &answer) {

@@ -5531,7 +5531,7 @@ impl State {
 
     // Require the original fact route on either transport. A Java-created
     // codec, a named call or an unrelated result cannot confer permission.
-    fn enum_factory(&self, id: i32, route: &Route, value: &Value) -> bool {
+    fn enum_factory(&self, id: i32, route: &Route) -> bool {
         route.kind == RouteKind::Static
             && route.member.name == "fromEnum"
             && route.member.owner == STRING_REPRESENTABLE
@@ -5545,7 +5545,16 @@ impl State {
                     && m.name == "fromEnum"
                     && m.desc == FROM_ENUM
             })
-            && matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject && h.class() == Some(FRESH_ENUM_CODEC))
+    }
+
+    // Allocate only on the path which returns Produced::FromEnum and
+    // runs the original Java supplier after releasing the bridge.
+    fn enum_carrier(&mut self) -> Result<Value, Fail> {
+        self.backend.host_calls += 1;
+        self.backend
+            .model_context()
+            .allocate(FRESH_ENUM_CODEC)
+            .map_err(|e| Fail::Refuse(format!("enum codec allocation: {e}")))
     }
 
     /// Only a real read of a pinned field can retain its counted placeholder
@@ -5651,7 +5660,11 @@ impl State {
             == "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool"
             && field.name == "CODEC";
         // Public static final Codec fields directly dereferenced by record
-        // registration sites. Their non-null initialization is inferred.
+        // registration sites, after server bootstrap. The 26.3 server
+        // bootstrap class list covers these owners except Criterion, whose
+        // straight-line <clinit> stores MAP_CODEC.codec() at bci 29.
+        // This surface does not model reads from a mod-injected vanilla
+        // <clinit> cycle.
         // No applicable listOf(), fieldOf(String) or optionalFieldOf(String)
         // overrides occur in the pinned game or parent DFU hierarchies.
         let generation = matches!(
@@ -6631,6 +6644,18 @@ impl State {
         {
             return Err(Fail::Refuse("missing file converter prefix".into()));
         }
+        if self.enum_factory(id, &route)
+            && recv.is_null()
+            && matches!(args.as_slice(), [Value::Host(h)] if h.kind() == HostKind::Callback)
+        {
+            let operands = boxed.ok_or_else(|| Fail::Refuse("missing enum supplier".into()))?;
+            let supplier = env.get_object_array_element(operands, 0)?;
+            return Ok(Produced::FromEnum(
+                self.enum_carrier()?,
+                Arc::clone(&route.result),
+                supplier,
+            ));
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = if route.simple_registry_factory()
             && let Some(value) = self.register_simple(env, &args)?
@@ -6760,15 +6785,6 @@ impl State {
             if let Some(result) = self.converter_read(env, &route, receiver.as_ref(), &answer)? {
                 return Ok(result);
             }
-        }
-        if self.enum_factory(id, &route, &answer) {
-            let operands = boxed.ok_or_else(|| Fail::Refuse("missing enum supplier".into()))?;
-            let supplier = env.get_object_array_element(operands, 0)?;
-            return Ok(Produced::FromEnum(
-                answer,
-                Arc::clone(&route.result),
-                supplier,
-            ));
         }
         Ok(produced(self, &route, id, stored, answer))
     }

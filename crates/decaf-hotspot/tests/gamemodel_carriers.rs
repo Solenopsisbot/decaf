@@ -15180,6 +15180,14 @@ public class EnumFields {{
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
     fs::write(&changed, text).unwrap();
+    let unused = launch("enum_unused_unpinned", "mode();", &changed);
+    assert_eq!(unused["failed"], serde_json::json!([]), "{unused}");
+    assert!(
+        hotspot_counts(&unused)
+            .iter()
+            .any(|(k, v)| k.contains("StringRepresentable#fromEnum(") && *v == 1),
+        "{unused}"
+    );
     let report = launch(
         "enum_optional",
         r#"int[] calls = new int[1];
@@ -15266,19 +15274,19 @@ public class EnumFields {{
         (
             "enum_required_unpinned",
             r#"mode().fieldOf("mode");"#,
-            "com/mojang/serialization/Codec#fieldOf(",
+            "net/minecraft/util/StringRepresentable#fromEnum(",
             &changed,
         ),
         (
             "enum_optional_simple_unpinned",
             r#"mode().optionalFieldOf("mode");"#,
-            optional,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
             &changed,
         ),
         (
             "enum_optional_unpinned",
             r#"mode().optionalFieldOf("mode", Mode.AUTO);"#,
-            optional,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
             &changed,
         ),
         (

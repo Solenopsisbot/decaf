@@ -1,9 +1,5 @@
-//! `StringRepresentable.fromEnum` builds the non-null codec a class keeps.
-//!
-//! fzzy_config's `ContextInput` stores the result in a static field and a
-//! Kotlin `checkNotNullExpressionValue` rejects a null, so a class
-//! initializer that is valid on the JVM failed on the neutral answer. The
-//! stub game classes are compiled for `javac` only.
+//! The interpreter cannot run the verified supplier path. Both a
+//! stored codec and a discarded return must count the factory.
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -42,7 +38,8 @@ public final class CodecProbe {
     }
 
     public static String run() {
-        return (CODEC != null) + "|" + (StringRepresentable.fromEnum(Sample::values) != null);
+        StringRepresentable.fromEnum(Sample::values);
+        return "stored";
     }
 
     enum Sample implements StringRepresentable {
@@ -53,7 +50,7 @@ public final class CodecProbe {
 "#;
 
 #[test]
-fn source_built_probe_sees_a_non_null_enum_codec() {
+fn interpreter_counts_even_an_unused_enum_factory() {
     let root = scratch::Scratch::new("game-codecs");
     let src = root.join("src/demo");
     let stub_src = root.join("src/stubs/net/minecraft/util");
@@ -122,12 +119,8 @@ fn source_built_probe_sees_a_non_null_enum_codec() {
             &mut host,
         )
         .unwrap();
-    assert_eq!(value, Value::Ref(Some("true|true".into())));
-    assert_eq!(
-        host.unknown_host_calls(),
-        Vec::new(),
-        "the factory is modelled, not a neutral answer"
-    );
+    assert_eq!(value, Value::Ref(Some("stored".into())));
+    assert_eq!(host.unknown_host_calls(), [("net/minecraft/util/StringRepresentable#fromEnum(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;".to_owned(),2)]);
 
     let _ = fs::remove_dir_all(root);
 }

@@ -37707,9 +37707,6 @@ impl<H: Host> Runtime<'_, H> {
         {
             return value.map(Some);
         }
-        if let Some(value) = self.invoke_game_codec_factory(r) {
-            return Ok(Some(value));
-        }
         // A value-component builder is a fluent game object. Bootstrap code
         // only needs the builder to exist (`Objects.requireNonNull` refuses a
         // null one) and every setter to answer itself; the steps it takes are
