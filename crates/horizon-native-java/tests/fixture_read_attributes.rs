@@ -16,7 +16,7 @@ const PROBE: &str = include_str!("fixtures/read_attributes/Probe.java");
 #[test]
 fn file_kinds_and_read_attributes_answer_like_jdk_25() {
     let fixture = Fixture::build("read-attributes", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "run"),
         "false,true,false,false|false,true,false,false|true,false,false,false|\
@@ -44,7 +44,7 @@ fn file_kinds_and_read_attributes_answer_like_jdk_25() {
 #[test]
 fn real_paths_answer_like_jdk_25() {
     let fixture = Fixture::build("read-attributes-real", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "realPaths"),
         "true,true|NoSuchFileException:<base>/d/missing|\
@@ -63,7 +63,7 @@ fn real_paths_answer_like_jdk_25() {
 #[test]
 fn sizes_times_and_file_keys_are_counted() {
     let fixture = Fixture::build("read-attributes-counted", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(fixture.text_on(&mut host, "counted"), "true");
     let calls = host.unknown_host_calls();
     for member in [

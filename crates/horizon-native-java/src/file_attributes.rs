@@ -21,8 +21,7 @@
 //!   loader hands out (`/horizon/game`, `/horizon/config`, `/horizon/mods`,
 //!   `/horizon/defaultconfigs`) or one of their parents: a game always has
 //!   those;
-//! * a regular file when the run wrote it, or when it is a resource the host
-//!   was seeded with (what `Files.exists` already answers);
+//! * a regular file when the run wrote it. Jar resources live on a separate class path.
 //! * missing otherwise. The model's filesystem holds nothing else
 //!   (`Files.exists` answers false for every other path), so JDK 25 throws
 //!   `NoSuchFileException(<path>)`.
@@ -138,9 +137,7 @@ impl<H: Host> Runtime<'_, H> {
         {
             return FileKind::Directory;
         }
-        if self.io_files.contains_key(path)
-            || library_dispatch::resource_text(&mut *self.host, path).is_some()
-        {
+        if self.io_files.contains_key(path) {
             return FileKind::RegularFile;
         }
         FileKind::Missing
@@ -260,9 +257,7 @@ impl<H: Host> Runtime<'_, H> {
         if display_path.starts_with(library_dispatch::MOD_ROOT_PREFIX) {
             return Ok(None);
         }
-        if !self.no_link_options(options)
-            || (!display_path.starts_with('/') && !self.host.sandbox_paths())
-        {
+        if !self.no_link_options(options) || !self.host.sandbox_paths() {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let path = host_path::sandbox_canonical(&display_path);

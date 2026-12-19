@@ -34,7 +34,7 @@ fn gson_reader_matches_java25() {
         ],
         &[("resource-config.json", RESOURCE)],
     );
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(call(&fixture, "rows", &mut host), ORACLE);
     assert!(
         host.unknown_host_calls().is_empty(),
@@ -44,7 +44,7 @@ fn gson_reader_matches_java25() {
     let methods: Vec<_> = COUNTED.lines().filter(|x| !x.is_empty()).collect();
     assert_eq!(methods, ["trailing"]);
     for method in methods {
-        let mut counted_host = fixture.jar.seed_host(StdHost::new());
+        let mut counted_host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
         let _ = call(&fixture, method, &mut counted_host);
         assert_eq!(
             counted_host.unknown_host_calls(),

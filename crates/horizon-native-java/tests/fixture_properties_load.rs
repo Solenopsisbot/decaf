@@ -10,7 +10,9 @@ fn properties_load_matches_java25() {
         &[("demo/Probe.java", PROBE)],
         extras,
     );
-    let mut h = f.jar.seed_host(horizon_native_java::StdHost::new());
+    let mut h = f
+        .jar
+        .seed_host(horizon_native_java::StdHost::new().with_sandbox_paths());
     let got = match f.jar.invoke_method_with_args(
         "demo/Probe",
         "rows",

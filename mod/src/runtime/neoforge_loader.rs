@@ -19,7 +19,7 @@ use crate::runtime::{
 const CLIENT: &str = "dist/CLIENT";
 const DEDICATED_SERVER: &str = "dist/DEDICATED_SERVER";
 
-/// The virtual roots `FMLPaths` resolves to. They match the Fabric loader's
+/// The opt-in fixture roots `FMLPaths` resolves to. They match the Fabric loader's
 /// answers, because both runtimes put a mod's files under the same game root.
 fn fml_path_root(name: &str) -> Option<&'static str> {
     match name {
@@ -300,7 +300,9 @@ impl StdHost {
             == (FML_PATHS_CLASS, "get", "()Ljava/nio/file/Path;")
         {
             let name = crate::runtime::host_path::fml_path_name(receiver)?;
-            return fml_path_root(name).map(crate::runtime::path_value);
+            return fml_path_root(name)
+                .filter(|_| self.sandbox_paths)
+                .map(crate::runtime::path_value);
         }
         if let Some(value) = self.neoforge_loader_handle(r, receiver, args) {
             return Some(value);

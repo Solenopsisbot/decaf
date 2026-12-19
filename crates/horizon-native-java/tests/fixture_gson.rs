@@ -336,7 +336,7 @@ impl Fixture {
     }
 
     fn call(&self, method: &str, descriptor: &str, args: &[Value]) -> Result<Value, NativeError> {
-        let mut host = StdHost::new();
+        let mut host = StdHost::new().with_sandbox_paths();
         self.call_with_host(method, descriptor, args, &mut host)
     }
 

@@ -5,7 +5,9 @@ const ORACLE: &str = include_str!("fixtures/fileoutputstream-close/java25.txt");
 #[test]
 fn fileoutputstream_close_matches_java25() {
     let f = javac_fixture::Fixture::build("fileoutputstream-close", &[("demo/Probe.java", PROBE)]);
-    let mut h = f.jar.seed_host(horizon_native_java::StdHost::new());
+    let mut h = f
+        .jar
+        .seed_host(horizon_native_java::StdHost::new().with_sandbox_paths());
     let v = f
         .jar
         .invoke_method_with_args(

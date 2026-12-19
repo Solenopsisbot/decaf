@@ -224,7 +224,7 @@ impl Fixture {
 
     /// The method's text, and the unknown host calls it counted.
     fn text(&self, method: &str) -> (String, Vec<(String, usize)>) {
-        let mut host = StdHost::new();
+        let mut host = StdHost::new().with_sandbox_paths();
         match self.call(method, &mut host).unwrap() {
             Value::Ref(Some(text)) => (text, host.unknown_host_calls()),
             other => panic!("{method} did not return a string: {other:?}"),
@@ -278,7 +278,7 @@ fn the_open_options_are_the_jdk_enum() {
 #[test]
 fn an_append_open_is_counted_not_answered_as_a_truncation() {
     let fixture = Fixture::build("appends");
-    let mut host = StdHost::new();
+    let mut host = StdHost::new().with_sandbox_paths();
     let error = fixture.call("appends", &mut host).unwrap_err();
     assert!(matches!(error, NativeError::UnknownValueUsed { .. }));
     let counted = host.unknown_host_calls();

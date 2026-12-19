@@ -19,6 +19,34 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<Value>, NativeError> {
+        // Gate default filesystem operations before the attribute, copy,
+        // move and writer models, including calls through method references.
+        if !self.host.sandbox_paths()
+            && match r.owner.as_str() {
+                "java/nio/file/Files" => true,
+                "java/io/File" => matches!(
+                    r.name.as_str(),
+                    "exists"
+                        | "isFile"
+                        | "isDirectory"
+                        | "length"
+                        | "createNewFile"
+                        | "delete"
+                        | "mkdir"
+                        | "mkdirs"
+                ),
+                "java/io/FileInputStream"
+                | "java/io/FileOutputStream"
+                | "java/io/FileReader"
+                | "java/io/FileWriter" => r.name == "<init>",
+                "java/util/Scanner" => {
+                    r.name == "<init>" && r.descriptor.starts_with("(Ljava/io/File;")
+                }
+                _ => false,
+            }
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         // `Class.forName` / `ClassLoader.loadClass` of a class real Fabric refuses to load,
         // from a method reference or handle as from a direct call (`mixin_class_loading.rs`).
         if let Some(counted) = self.count_refused_reflective_load(r, receiver, args)? {
@@ -2464,11 +2492,6 @@ impl<H: Host> Runtime<'_, H> {
             _ => return Ok(None),
         }))
     }
-}
-
-/// The virtual filesystem probes the sandbox, not the Java classpath.
-pub(super) fn resource_text<H: Host + ?Sized>(host: &mut H, path: &str) -> Option<String> {
-    host.virtual_resource_text(path.trim_start_matches('/'))
 }
 
 /// Whether `Class.forName` finds `internal` in the JDK the game runs on.

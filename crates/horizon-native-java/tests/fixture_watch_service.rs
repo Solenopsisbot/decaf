@@ -20,7 +20,7 @@ const JDK_25: &str = include_str!("fixtures/watch_service/jdk25-output.txt");
 #[test]
 fn the_runs_own_file_changes_reach_its_watch_keys_like_jdk_25() {
     let fixture = Fixture::build("watch-service", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     let text = fixture.text_on(&mut host, "run");
     for (line, (got, want)) in text.lines().zip(JDK_25.lines()).enumerate() {
         assert_eq!(got, want, "line {}", line + 1);
@@ -41,7 +41,7 @@ fn the_runs_own_file_changes_reach_its_watch_keys_like_jdk_25() {
 #[test]
 fn timing_dependent_answers_are_counted() {
     let fixture = Fixture::build("watch-service-counted", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     let result = fixture.jar.invoke_method(
         "demo/Probe",
         "counted",

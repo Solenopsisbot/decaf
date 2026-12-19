@@ -66,6 +66,14 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
             &[],
         )
         .unwrap();
+    let fml = "net/neoforged/fml/loading/FMLPaths";
+    let root = host
+        .get_static(&method(
+            fml,
+            "CONFIGDIR",
+            "Lnet/neoforged/fml/loading/FMLPaths;",
+        ))
+        .unwrap();
     let mut failures = vec![];
     let mut check =
         |owner: &str, name: &str, desc: &str, receiver: Option<&Value>, args: &[Value]| {
@@ -81,6 +89,14 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
                 failures.push(format!("{owner}.{name}{desc} {args:?} => {answer:?}"));
             }
         };
+    check(fml, "get", "()Ljava/nio/file/Path;", Some(&root), &[]);
+    check(
+        "net/neoforged/fml/loading/FMLLoader",
+        "getGameDir",
+        "()Ljava/nio/file/Path;",
+        None,
+        &[],
+    );
     let system = "java/lang/System";
     let key = "(Ljava/lang/String;)Ljava/lang/String;";
     check(system, "lineSeparator", "()Ljava/lang/String;", None, &[]);
@@ -323,6 +339,18 @@ public class Probe {
     static boolean env() { return System.getenv("PATH") == null; }
     static boolean flag() { return Boolean.getBoolean("example") ? false : true; }
     static boolean prop() { return System.getProperty("foo", "bar").isEmpty(); }
+    static boolean sandbox() throws Exception {
+        var path = java.nio.file.Path.of("/fabric.mod.json");
+        if (java.nio.file.Files.exists(path) || java.nio.file.Files.isRegularFile(path)) return false;
+        try { java.nio.file.Files.readString(path); return false; }
+        catch (java.nio.file.NoSuchFileException expected) { return true; }
+    }
+    static boolean exists() { return !java.nio.file.Files.exists(java.nio.file.Path.of("/fabric.mod.json")); }
+    static boolean relative() { return !java.nio.file.Files.isDirectory(java.nio.file.Path.of(".")); }
+    static boolean read() throws Exception { return java.nio.file.Files.readString(java.nio.file.Path.of("/fabric.mod.json")).isEmpty(); }
+    static boolean watch() throws Exception {
+        return java.nio.file.Path.of(".").register(java.nio.file.FileSystems.getDefault().newWatchService(), java.nio.file.StandardWatchEventKinds.ENTRY_CREATE) == null;
+    }
     static boolean dir() { return java.nio.file.Path.of("x").toAbsolutePath().isAbsolute(); }
     static boolean file() { return new java.io.File("x").getAbsolutePath().isEmpty(); }
     static boolean canonical() throws Exception { return new java.io.File("x").getCanonicalPath().isEmpty(); }
@@ -334,6 +362,19 @@ public class Probe {
 }"#,
         )],
     );
+    let mut sandbox = fixture.jar.seed_host(
+        StdHost::new()
+            .with_sandbox_paths()
+            .with_resource_bytes("fabric.mod.json", b"{}".to_vec()),
+    );
+    assert_eq!(
+        fixture
+            .jar
+            .invoke_method("demo/Probe", "sandbox", "()Z", None, &mut sandbox)
+            .unwrap(),
+        Value::Int(1)
+    );
+    assert_eq!(sandbox.unknown_host_call_count(), 0);
     let mut failures = vec![];
     for (name, desc, producer) in [
         ("clock", "()J", "currentTimeMillis"),
@@ -343,6 +384,10 @@ public class Probe {
         ("env", "()Z", "getenv"),
         ("flag", "()Z", "getBoolean"),
         ("prop", "()Z", "getProperty"),
+        ("exists", "()Z", "exists"),
+        ("relative", "()Z", "isDirectory"),
+        ("read", "()Z", "readString"),
+        ("watch", "()Z", "register"),
         ("dir", "()Z", "toAbsolutePath"),
         ("file", "()Z", "getAbsolutePath"),
         ("canonical", "()Z", "getCanonicalPath"),

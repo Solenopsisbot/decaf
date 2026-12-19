@@ -13,13 +13,13 @@ use crate::runtime::{Host, MethodRef, StdHost, Value, host_service};
 const MOD_LOADING_CONTEXT: &str = "net/neoforged/fml/ModLoadingContext";
 const FML_LOADER: &str = "net/neoforged/fml/loading/FMLLoader";
 
-pub(crate) fn static_call(_host: &mut StdHost, r: &MethodRef) -> Option<Value> {
+pub(crate) fn static_call(host: &mut StdHost, r: &MethodRef) -> Option<Value> {
     match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
         (MOD_LOADING_CONTEXT, "get", "()Lnet/neoforged/fml/ModLoadingContext;") => Some(
             host_service::thread_local_loader_singleton(MOD_LOADING_CONTEXT),
         ),
         (FML_LOADER, "isProduction", "()Z") => Some(Value::Int(1)),
-        (FML_LOADER, "getGameDir", "()Ljava/nio/file/Path;") => {
+        (FML_LOADER, "getGameDir", "()Ljava/nio/file/Path;") if host.sandbox_paths => {
             Some(crate::runtime::host_path::path_value("/horizon/game"))
         }
         _ => None,
@@ -71,7 +71,7 @@ pub(crate) fn instance_call(host: &mut StdHost, r: &MethodRef, receiver: &Value)
                 .and_then(|(imc, _)| crate::runtime::neoforge_imc::active_id(imc))
                 .unwrap_or_else(|| "minecraft".to_owned()),
         ))),
-        (FML_LOADER, FML_LOADER, "getGameDir", "()Ljava/nio/file/Path;") => {
+        (FML_LOADER, FML_LOADER, "getGameDir", "()Ljava/nio/file/Path;") if host.sandbox_paths => {
             Some(crate::runtime::host_path::path_value("/horizon/game"))
         }
         _ => None,

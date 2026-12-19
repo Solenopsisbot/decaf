@@ -132,7 +132,9 @@ fn source_built_loader_probe_reads_host_side_paths_and_version() {
 
     let jar = NativeJar::from_path(&jar_path).unwrap();
     let run = |side: &str, version: Option<&str>| {
-        let mut seed = StdHost::new().with_environment_type(side);
+        let mut seed = StdHost::new()
+            .with_sandbox_paths()
+            .with_environment_type(side);
         if let Some(version) = version {
             seed = seed.with_game_version(version);
         }
@@ -161,7 +163,11 @@ fn source_built_loader_probe_reads_host_side_paths_and_version() {
     );
     // With no seeded version the host has no release to report: the container
     // is absent, so `Optional.get` throws instead of inventing one.
-    let mut host = jar.seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = jar.seed_host(
+        StdHost::new()
+            .with_sandbox_paths()
+            .with_environment_type("SERVER"),
+    );
     let error = jar
         .invoke_method(
             "demo.LoaderProbe",

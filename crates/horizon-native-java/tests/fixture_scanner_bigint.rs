@@ -10,7 +10,9 @@ const JAVA25: &str = include_str!("fixtures/scanner_bigint/java25.txt");
 #[test]
 fn scanner_rows_match_java25() {
     let f = javac_fixture::Fixture::build("scanner_bigint", &[("demo/Probe.java", PROBE)]);
-    let mut host = f.jar.seed_host(horizon_native_java::StdHost::new());
+    let mut host = f
+        .jar
+        .seed_host(horizon_native_java::StdHost::new().with_sandbox_paths());
     let rows = f.text_on(&mut host, "rows");
     assert_eq!(rows, JAVA25.trim_end_matches('\n'));
     assert_eq!(host.unknown_host_calls(), vec![]);
@@ -19,7 +21,9 @@ fn scanner_rows_match_java25() {
 #[test]
 fn malformed_utf8_is_counted() {
     let f = javac_fixture::Fixture::build("scanner_bigint", &[("demo/Probe.java", PROBE)]);
-    let mut host = f.jar.seed_host(horizon_native_java::StdHost::new());
+    let mut host = f
+        .jar
+        .seed_host(horizon_native_java::StdHost::new().with_sandbox_paths());
     // Java answers `|bad:false:NoSuchElementException:No line found`; Decaf leaves the
     // strict decoder's malformed-input stop unknown, so the text is not Java's and only
     // the count is pinned: both reads after the malformed input are counted.

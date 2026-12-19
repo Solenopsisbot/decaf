@@ -107,9 +107,6 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         let Some(text) = self.io_files.get(&source).cloned() else {
-            if library_dispatch::resource_text(&mut *self.host, &source).is_some() {
-                return self.host.unknown_operand_call(r).map(Some);
-            }
             let message = if atomic {
                 format!("{source_display} -> {target_display}")
             } else {

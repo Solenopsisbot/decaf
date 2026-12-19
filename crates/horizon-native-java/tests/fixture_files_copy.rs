@@ -22,7 +22,7 @@ fn files_copy_writes_the_stream_into_the_file_model() {
         &[("demo/Probe.java", PROBE)],
         &[("defaults.toml", b"enabled = true\n")],
     );
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "run"),
         "15|enabled = true|FileAlreadyExistsException:cfg.toml|15|0|0|\

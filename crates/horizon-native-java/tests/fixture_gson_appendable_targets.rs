@@ -29,7 +29,7 @@ fn fixture() -> Fixture {
 #[test]
 fn modelled_targets_hold_java25_text() {
     let fixture = fixture();
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(fixture.text_on(&mut host, "rows"), ORACLE);
     assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
 }
@@ -37,7 +37,7 @@ fn modelled_targets_hold_java25_text() {
 #[test]
 fn a_jar_appendable_is_counted() {
     let fixture = fixture();
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     // Java 25 writes the same JSON into it (`java25_counted.txt`); Decaf can't run Gson's writes
     // through a jar's own `append` methods, so it counts the call.
     fixture.text_on(&mut host, "unmodelled");

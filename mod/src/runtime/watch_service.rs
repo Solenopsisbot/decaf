@@ -581,6 +581,9 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.host.unknown_operand_call(r).map(Some);
         }
+        if !self.host.sandbox_paths() {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let display_path = path_text(&directory).to_owned();
         let path = host_path::sandbox_absolute(&display_path);
         match self.file_kind(&path) {

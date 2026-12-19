@@ -308,7 +308,7 @@ fn review_cases_answer_as_java_25_or_count() {
     );
     let mut failures = Vec::new();
     for (method, outcome) in CASES {
-        let mut host = fixture.jar.seed_host(StdHost::new());
+        let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
         let answer = fixture.jar.invoke_method_with_args(
             "demo/R164",
             method,

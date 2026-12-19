@@ -3676,12 +3676,6 @@ pub trait Host {
         false
     }
 
-    /// Read a virtual file without making a Java class-loader call. A miss in
-    /// this private table says nothing about the JVM's class path.
-    fn virtual_resource_text(&self, _name: &str) -> Option<String> {
-        None
-    }
-
     /// A Fabric origin's stored singleton root list, when this host models it.
     fn origin_paths(&mut self, _receiver: &Value, _path: &str) -> Option<Value> {
         None
@@ -9580,6 +9574,12 @@ impl Host for StdHost {
     }
 
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        if matches!(r.owner.as_str(), "java/nio/file/Files" | "java/io/File")
+            && !self.sandbox_paths
+            && !matches!(result_descriptor(&r.descriptor), "V")
+        {
+            return self.missing_launch_value(r);
+        }
         // The bytecode identity-hash path in object_methods.rs reaches
         // this hook before static host dispatch. Keep its int opaque too.
         if matches!(
@@ -10600,11 +10600,6 @@ impl Host for StdHost {
 
     fn sandbox_paths(&self) -> bool {
         self.sandbox_paths
-    }
-
-    fn virtual_resource_text(&self, name: &str) -> Option<String> {
-        self.resource_payload(name)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn origin_paths(&mut self, receiver: &Value, path: &str) -> Option<Value> {
@@ -35229,15 +35224,6 @@ impl<H: Host> Runtime<'_, H> {
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         }) else {
             if !required {
-                // `Files.newBufferedReader` over a path the invocation never
-                // wrote reads the jar resource `Files.exists` already answers
-                // for that name; any other path is the JDK's
-                // `NoSuchFileException`, which a config bootstrap catches to
-                // write its defaults (moderner_beta's `loadConfig`).
-                if let Some(text) = library_dispatch::resource_text(&mut *self.host, path) {
-                    self.string_readers.insert(marker.to_owned(), text);
-                    return Ok(());
-                }
                 return Err(NativeError::UncaughtException {
                     class: "java/nio/file/NoSuchFileException".into(),
                     message: Some(host_path::sandbox_display(path)),
@@ -35541,10 +35527,8 @@ impl<H: Host> Runtime<'_, H> {
                     return Ok(None);
                 };
                 let path = host_path::sandbox_canonical(&display_path);
-                let seeded_text =
-                    library_dispatch::resource_text(self.host, path.trim_start_matches('/'));
-                let present = self.io_files.contains_key(&path) || seeded_text.is_some();
-                let is_dir = self.io_dirs.contains(&path) || path == "/horizon/game";
+                let present = self.io_files.contains_key(&path);
+                let is_dir = self.io_dirs.contains(&path) || path == host_path::SANDBOX_CWD;
                 if args
                     .first()
                     .is_some_and(|value| matches!(value, Value::Ref(None)))
@@ -35660,17 +35644,13 @@ impl<H: Host> Runtime<'_, H> {
                         }
                         match self.io_files.get(&path) {
                             Some(text) => Value::Ref(Some(text.clone())),
-                            None => match seeded_text {
-                                Some(text) => Value::Ref(Some(text)),
-                                None if path.starts_with("/horizon/") => {
-                                    return Err(NativeError::UncaughtException {
-                                        class: "java/nio/file/NoSuchFileException".into(),
-                                        message: Some(display_path.clone()),
-                                        frame: None,
-                                    });
-                                }
-                                None => return Ok(None),
-                            },
+                            None => {
+                                return Err(NativeError::UncaughtException {
+                                    class: "java/nio/file/NoSuchFileException".into(),
+                                    message: Some(display_path.clone()),
+                                    frame: None,
+                                });
+                            }
                         }
                     }
                     ("writeString", descriptor)

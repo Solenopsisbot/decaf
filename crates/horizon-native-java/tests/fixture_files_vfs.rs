@@ -35,7 +35,7 @@ fn jar() -> NativeJar {
 #[test]
 fn files_vfs_matches_java25_oracle() {
     let j = jar();
-    let mut h = StdHost::new();
+    let mut h = StdHost::new().with_sandbox_paths();
     let v = j
         .invoke_method_with_args(
             "FilesProbe",

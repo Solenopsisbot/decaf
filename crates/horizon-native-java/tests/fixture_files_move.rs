@@ -15,7 +15,7 @@ const PROBE: &str = include_str!("fixtures/files_move/Probe.java");
 #[test]
 fn move_and_copy_between_paths_answer_like_jdk_25() {
     let fixture = Fixture::build("files-move", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "run"),
         "b.toml,false,one|FileAlreadyExistsException:b.toml|two|three,false|\

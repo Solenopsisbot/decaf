@@ -22,7 +22,7 @@ const PROBE: &str = include_str!("fixtures/writer_chars/Probe.java");
 #[test]
 fn code_points_and_char_array_writes_answer_like_jdk_25() {
     let fixture = Fixture::build("writer-chars", &[("demo/Probe.java", PROBE)]);
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
     assert_eq!(
         fixture.text_on(&mut host, "run"),
         "97,128512,98,|key = \"value\"\n#\n|3|uftruetruefalse|1255357,56832|\
