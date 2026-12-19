@@ -35,7 +35,11 @@ public class Real {
             try {
                 go.await();
                 check(Thread.currentThread() == this && getPriority() == 4 && !isDaemon());
-                if (mode == 3) Files.writeString(FILE, "worker");
+                if (mode == 3) {
+                    Files.writeString(FILE, "worker");
+                    try { Files.newInputStream(FILE).read(); } catch (Throwable expected) { return; }
+                    throw new AssertionError("placeholder escaped");
+                }
                 else result = Files.readString(FILE);
             } catch (Throwable t) { result = t.toString(); }
         }
@@ -64,7 +68,14 @@ public class Real {
         } else Files.exists(FILE);
     }
 
+    static class Both implements Runnable, Callable<Integer> {
+        boolean ran;
+        public void run() { ran = true; }
+        public Integer call() { return 7; }
+    }
     static void futures() throws Exception {
+        try { Thread.sleep(-1); throw new AssertionError(); } catch (IllegalArgumentException ok) {}
+        try { new Object().wait(); throw new AssertionError(); } catch (IllegalMonitorStateException ok) {}
         var local = new ThreadLocal<String>();
         local.set("dispatch");
         var main = Thread.currentThread();
@@ -78,6 +89,9 @@ public class Real {
             ran.set(true);
         }, pool).get();
         check(ran.get());
+        Both both = new Both();
+        check(pool.submit((Runnable) both).get() == null && both.ran);
+        check(pool.submit((Callable<Integer>) both).get() == 7);
         Future<Integer> submitted = pool.submit(() -> 42);
         check(submitted.get() == 42 && submitted.resultNow() == 42);
         for (int i = 0; i < 200; i++) {
@@ -94,6 +108,8 @@ public class Real {
         check(polled.get(10, TimeUnit.SECONDS) == 22);
         check(polled.isDone());
         check(polled.join() == 22 && polled.resultNow() == 22);
+        try { ("" + java.util.List.of(polled)).length(); throw new AssertionError(); }
+        catch (Error refused) { if (refused instanceof AssertionError) throw refused; }
         check(new File("missing").listFiles(f1 -> true) == null);
         pool.shutdown();
     }
@@ -202,7 +218,11 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 let rows = rt::off_thread_counts_for(sid);
                 let (count, refused, outside, host) = rt::close_empty_session()?;
                 let keys = host.unknown_host_calls();
-                assert_eq!((refused, outside), (0, 0), "mode {mode}: {keys:?}");
+                assert_eq!(
+                    (refused, outside),
+                    (usize::from(mode == 4), 0),
+                    "mode {mode}: {keys:?}"
+                );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
                     0 => assert_eq!(count, 0, "{keys:?}"),
@@ -212,7 +232,20 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         } else {
                             "concurrent file access"
                         };
-                        assert_eq!(count, 2, "mode {mode}: {keys:?}");
+                        if mode == 3 {
+                            let events = rt::off_thread_refusals_for(sid);
+                            assert!(
+                                events.iter().any(|e| e.mod_ids == ["fixture"]
+                                    && e.stage == "main"
+                                    && e.reason.contains("Files#newInputStream")),
+                                "{events:?}"
+                            );
+                        }
+                        assert_eq!(
+                            count,
+                            if mode == 3 { 3 } else { 2 },
+                            "mode {mode}: {keys:?}"
+                        );
                         assert!(
                             keys.iter().any(|(k, _)| k.contains("Files#exists")),
                             "{keys:?}"
@@ -225,8 +258,8 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         );
                     }
                     4 => {
-                        assert_eq!(count, 3, "{keys:?}");
-                        for key in ["#state(", "#isDone(", "#get(J"] {
+                        assert_eq!(count, 4, "{keys:?}");
+                        for key in ["#state(", "#isDone(", "#get(J", "concurrency toString"] {
                             assert!(
                                 keys.iter().any(|(k, n)| k.contains(key) && *n == 1),
                                 "{keys:?}"

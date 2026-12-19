@@ -1547,7 +1547,8 @@ pub const COLLECTION_POINT_FAILED: &str =
 /// [`SessionLedger`] (Stage 1, B1''', B2, B3, B8), never dropping post-close refusals and
 /// never leaking into another session.
 pub fn log_refusal(text: String) {
-    log_diagnostic(text, ALREADY_COUNTED.replace(false));
+    let recorded = ALREADY_COUNTED.replace(false);
+    log_diagnostic(text, recorded, !recorded);
 }
 
 struct Refusal {
@@ -1564,7 +1565,9 @@ impl Refusal {
     }
 }
 
-fn log_diagnostic(text: String, counted: bool) {
+// A placeholder use was counted at creation, but its refusal still has to
+// fail the worker's stage. Native context rejections already published theirs.
+fn log_diagnostic(text: String, counted: bool, attribute: bool) {
     let call = STATE_CALL.get();
     let origin = off_dispatch_origin();
     let tag = origin.as_ref().map(|o| o.0);
@@ -1580,7 +1583,10 @@ fn log_diagnostic(text: String, counted: bool) {
             .entry(exec_ctx)
             .or_default()
             .push(text.clone());
-        if !counted && let Some((_, mod_ids, stage, thread_name)) = &origin {
+        if attribute
+            && (active || !counted)
+            && let Some((_, mod_ids, stage, thread_name)) = &origin
+        {
             let event = AttributedEvent {
                 mod_ids: mod_ids.clone(),
                 stage: stage.clone(),
@@ -1667,7 +1673,7 @@ impl Drop for StateCall<'_> {
 /// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
 /// count it twice. H2 + Stage 1 B8.
 pub fn log_raised(text: String) {
-    log_diagnostic(text, true);
+    log_diagnostic(text, true, true);
 }
 
 pub fn is_quiesced() -> bool {

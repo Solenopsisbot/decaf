@@ -356,7 +356,7 @@ public final class Boundary {
         return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
     public static native int refusalCount();
-    /** Realpack-r16: the session's counted host calls so far; -1 when there is no session. */
+    /** Realpack-r16: counted calls in this execution context; -1 when there is no session. */
     static native long countedCalls();
     /**
      * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
@@ -365,7 +365,7 @@ public final class Boundary {
     static native long fileCalls();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
-    /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
+    /** H2: a refusal of a use the host already counted, also fails the owning stage on a worker. */
     public static native void logRaised(String message);
 
     /** Wrap a trusted loader's call into one mod entrypoint or event listener. */
@@ -1423,7 +1423,7 @@ public final class Boundary {
             if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
                 switch (name) {
                     case "getThreadFactory": return ModThreads.unwrapFactory(((ThreadPoolExecutor) pool).getThreadFactory());
-                    case "submit": return ModThreads.submit(pool, args);
+                    case "submit": return ModThreads.submit(pool, desc, args);
                     case "execute": ModThreads.execute(pool, (Runnable) args[1]); return null;
                     case "awaitTermination": ModThreads.countThreadProtocol(owner, name, desc); break;
                     case "shutdown", "isShutdown", "isTerminated", "getCorePoolSize": break;
@@ -2831,7 +2831,9 @@ public final class Boundary {
 
     /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
     static Object countedFileInert(String owner, String name, String desc, Class<?> result) {
-        return neutral(countFileInert(owner, name, desc), owner, name, desc, result);
+        int shape = countFileInert(owner, name, desc);
+        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return neutral(shape, owner, name, desc, result);
     }
 
     /** The neutral answer of a counted call of {@code shape} ({@link #count}). */

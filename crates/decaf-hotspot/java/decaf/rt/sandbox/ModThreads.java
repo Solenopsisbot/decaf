@@ -1261,6 +1261,13 @@ public final class ModThreads {
         if (s != null && s.length() >= 8 && s.indexOf("Thread[#") >= 0) {
             return countStringPlaceholder("java/lang/Thread", "toString", "()Ljava/lang/String;");
         }
+        if (s != null && s.length() >= 8 && (s.contains("[Locked by thread ")
+                || s.contains("[Not completed") || s.contains("[Completed ")
+                || s.contains("[Count = ") || s.contains("[Permits = ")
+                || s.contains("[Running, pool size") || s.contains("[Shutting down")
+                || s.contains("[Terminated"))) {
+            return countStringPlaceholder("hotspot", "concurrency toString", "()Ljava/lang/String;");
+        }
         return s;
     }
 
@@ -1567,7 +1574,7 @@ public final class ModThreads {
                     owner, name, desc, true);
             return;
         }
-        Boundary.countNative(owner, name, desc, Boundary.OTHER);
+        Boundary.countFileInert(owner, name, desc);
     }
 
     private static String countStringPlaceholder(String owner, String name, String desc) {
@@ -1588,7 +1595,7 @@ public final class ModThreads {
                 throw Refused.alreadyCounted(owner + "#" + name + desc + ": post-close thread-protocol count");
             }
         }
-        return (String) Boundary.counted(owner, name, desc, String.class);
+        return (String) Boundary.countedFileInert(owner, name, desc, String.class);
     }
 
     // ---- Deterministic mod-requested thread cap (M21) ---------------------------------------
@@ -2547,7 +2554,9 @@ public final class ModThreads {
     static Object executor(String name, String desc, Object[] args) {
         if (name.equals("defaultThreadFactory")) return Executors.defaultThreadFactory();
         Origin origin = resolveOrigin(null);
-        if (origin.modIds().isEmpty()) return InlineExecutor.factory(name, desc, args);
+        // Only the old identity regression probes request a simulated pool.
+        if (origin.modIds().isEmpty() && testHooksEnabled()) return InlineExecutor.factory(name, desc, args);
+        requireOrigin(origin);
         boolean custom = desc.contains("Ljava/util/concurrent/ThreadFactory;");
         ThreadFactory factory = custom ? (ThreadFactory) args[args.length - 1] : Executors.defaultThreadFactory();
         if (name.equals("newFixedThreadPool") || name.equals("newCachedThreadPool")) {
@@ -2577,10 +2586,10 @@ public final class ModThreads {
         synchronized (STATE_LOCK) { return POOL_RECORDS.containsKey(pool); }
     }
 
-    static Future<?> submit(ExecutorService pool, Object[] args) {
+    static Future<?> submit(ExecutorService pool, String desc, Object[] args) {
         java.util.Objects.requireNonNull(args[1]);
-        Callable<?> body = args[1] instanceof Callable<?> fn && args.length == 2
-                ? fn : Executors.callable((Runnable) args[1], args.length == 3 ? args[2] : null);
+        Callable<?> body = desc.startsWith("(Ljava/util/concurrent/Callable;")
+                ? (Callable<?>) args[1] : Executors.callable((Runnable) args[1], args.length == 3 ? args[2] : null);
         return submitTask(pool, body, null);
     }
 

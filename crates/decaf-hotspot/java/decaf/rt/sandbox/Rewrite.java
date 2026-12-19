@@ -588,7 +588,8 @@ public final class Rewrite {
     private static boolean checkedStringResult(InvokeInstruction i) {
         var name = i.name();
         var type = i.type();
-        if (name.equalsString("toString") && type.equalsString("()Ljava/lang/String;")
+        if ((name.equalsString("toString") || name.equalsString("getMessage")
+                || name.equalsString("getLocalizedMessage")) && type.equalsString("()Ljava/lang/String;")
                 && i.opcode() != Opcode.INVOKESTATIC) {
             return true;
         }

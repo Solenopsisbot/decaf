@@ -547,10 +547,10 @@ extern "system" fn mt_file_edge<'l>(
         } else {
             bridge::ExecContextId::Thread(context as u64)
         };
-        if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0)) {
-            if !matches!(fail, bridge::Fail::Inactive) {
-                bridge::reject(env, fail);
-            }
+        if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
         }
     });
 }
@@ -693,11 +693,11 @@ extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     })
 }
 
-/// `Boundary.countedCalls`: the model session's counted host calls so far, or -1 when there is
-/// no session to ask (Java then treats every step as counted).
+/// File channel steps compare their own context's counts. An unrelated worker
+/// must not invalidate a successful step. No session returns -1 (fail closed).
 extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
-    native::boundary(&mut env, -1, |_| {
-        bridge::try_with_model(|s| s.host().unknown_host_call_count() as i64).unwrap_or(-1)
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_thread_counted().map_or(-1, |n| n as i64)
     })
 }
 
@@ -3848,6 +3848,12 @@ mod tests {
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
+            if method == "inheritedStart" {
+                // No mod owns this comparison harness. Supervision refuses the start.
+                assert!(matches!(actual, Err(e) if e.contains("unattributable mod thread start")));
+                assert_eq!(refusals, ["unattributable mod thread start"]);
+                continue;
+            }
             if method == "threadStack" {
                 // Threads Stage 1 (Stage 0 follow-up review): `Thread#getStackTrace` counts on
                 // HotSpot, since every trace from mod code ends in Decaf's frames where real
@@ -3870,6 +3876,7 @@ mod tests {
             let exact_answer = match method {
                 "reentrantLock" | "semaphore" | "printStackTrace" | "identityHash" => Some("true"),
                 "threadInterruptedFlag" => Some("false"),
+                "inheritedStatic" => Some("slept"),
                 "messageDigest" => Some("20"),
                 "rwLock" => Some("ok"),
                 "bitSet" | "atomicUpdate" => Some("2"),
@@ -4260,6 +4267,36 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "poolAndLatch" {
+                // No dispatch origin in H6. Count the skipped execute and both timed waits.
+                assert_eq!(actual, Ok(Some("false|false|true".into())));
+                assert_eq!(hotspot_counts, [
+                    ("java/util/concurrent/CountDownLatch#await(JLjava/util/concurrent/TimeUnit;)Z".into(), 2),
+                    ("java/util/concurrent/ExecutorService#execute(Ljava/lang/Runnable;)V".into(), 1)
+                ]);
+                assert!(refusals.is_empty());
+                continue;
+            }
+            if matches!(method, "threads" | "threadJoin" | "poolCast" | "executor") {
+                assert!(actual.is_err(), "{method}: {actual:?}");
+                assert_eq!(refusals, ["unattributable mod thread start"], "{method}");
+                continue;
+            }
+            if method == "threadInterrupted" {
+                assert_eq!(actual, Ok(Some("true".into())));
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                continue;
+            }
+            if matches!(method, "yieldSpin" | "notifyAllLocal" | "sleep") {
+                assert_eq!(
+                    actual,
+                    Ok(Some(
+                        if method == "sleep" { "continued" } else { "ok" }.into()
+                    ))
+                );
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                continue;
+            }
             if method == "propertySetter" {
                 // hotspot-calls-r3 (B1): mod-owned keys run against the per-launch
                 // SystemProperties overlay AND write through to host System.props so
