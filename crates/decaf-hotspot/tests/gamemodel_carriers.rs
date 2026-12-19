@@ -7647,7 +7647,7 @@ public class LootFields {{
     private abstract static class Access extends SingleEntryContainerBase {{
         Access() {{ super(1, 0, Optional.empty(), Optional.empty()); }}
         static P4<Mu<Entry>, Integer, Integer, Optional<?>, Optional<?>> fields(Instance<Entry> instance) {{
-            return (P4) uniformFields(instance);
+            return (P4) SingleEntryContainerBase.uniformFields((Instance) instance);
         }}
     }}
     private static MapCodec<Entry> saved;
