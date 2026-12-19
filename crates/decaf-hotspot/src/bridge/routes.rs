@@ -125,6 +125,7 @@ pub(super) enum DfuCodecCall {
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
+    RegistryByNameCodec { defaulted: bool },
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
@@ -160,6 +161,7 @@ impl DfuCodecCall {
             Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
+            Self::RegistryByNameCodec { .. } => "registryByNameCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
@@ -193,6 +195,13 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
                 "apply",
                 "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
             ) => Some(DfuCodecCall::StreamCodecApply),
+            (
+                "net/minecraft/core/Registry" | "net/minecraft/core/DefaultedRegistry",
+                "byNameCodec",
+                "()Lcom/mojang/serialization/Codec;",
+            ) => Some(DfuCodecCall::RegistryByNameCodec {
+                defaulted: m.owner == "net/minecraft/core/DefaultedRegistry",
+            }),
             _ => None,
         };
     }
@@ -707,6 +716,26 @@ impl BrigadierBuilder {
 }
 
 impl Route {
+    pub(super) fn simple_registry_insertion(&self) -> bool {
+        self.registration_key.is_some()
+            || (self.kind == RouteKind::Static
+                && self.member.owner == "net/minecraft/core/Registry"
+                && self.member.name == "registerForHolder"
+                && matches!(
+                    self.member.descriptor.as_str(),
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                        | "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                ))
+    }
+
+    pub(super) fn simple_registry_factory(&self) -> bool {
+        self.kind == RouteKind::Static
+            && self.member.owner == "net/minecraft/core/registries/BuiltInRegistries"
+            && self.member.name == "registerSimple"
+            && self.member.descriptor
+                == "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;"
+    }
+
     pub(super) fn command_permission_factory(&self) -> bool {
         self.member.name == "hasPermission"
             && self.member.owner == "net/minecraft/commands/Commands"

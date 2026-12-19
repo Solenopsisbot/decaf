@@ -7998,6 +7998,84 @@ public class DirectionCodec {{
 }
 
 #[test]
+fn pinned_registry_by_name_creates_fresh_codecs_and_counts_data_use() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "registry-by-name";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/RegistryCodec.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.registries.BuiltInRegistries;
+public class RegistryCodec {{
+    public void onInitialize() {{
+        Codec codec = BuiltInRegistries.SOUND_EVENT.byNameCodec();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "registry_codec",
+        r#"
+        Codec next = BuiltInRegistries.SOUND_EVENT.byNameCodec();
+        Codec defaulted = BuiltInRegistries.ITEM.byNameCodec();
+        if (codec == next || codec.equals(next) || codec == defaulted)
+            throw new AssertionError("byNameCodec reused a wrapper");
+        String shape = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]";
+        for (Codec value : new Codec[] {codec, next, defaulted}) {
+            String text = value.toString();
+            if (!text.matches(shape) || !("Field[id: " + text + "]").equals(value.fieldOf("id").toString()))
+                throw new AssertionError(text);
+        }
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    for (name, body) in [
+        (
+            "registry_decode",
+            r#"codec.parse(JsonOps.INSTANCE, new JsonPrimitive("demo:type"));"#,
+        ),
+        (
+            "registry_encode",
+            "codec.encodeStart(JsonOps.INSTANCE, new Object());",
+        ),
+    ] {
+        let report = launch(name, body, &facts);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert!(counts[0].0.contains("Registry#byNameCodec"), "{report}");
+        assert_eq!(counts[0].1, 1, "{report}");
+    }
+}
+
+#[test]
 fn pinned_tag_codec_round_trips_plain_identifiers() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());

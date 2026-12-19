@@ -260,7 +260,9 @@ macro_rules! lane {
                         if route.kind == RouteKind::Static && recv != 0 {
                             return Err(Fail::Refuse("static route has a receiver".into()));
                         }
-                        if s.is_dfu_factory_available(env, dfu_call.factory_name())? {
+                        let receiver = s.handles.get(recv).cloned();
+                        if s.dfu_receiver_matches(dfu_call, receiver.as_ref())
+                            && s.is_dfu_factory_available(env, dfu_call.factory_name())? {
                             let mut op = s.prepare_dfu_call_lane(env, dfu_call, &route, recv, &args)?;
                             if op.compressed_inputs(s, env, recv != 0, &route)? && op.supports_inputs(env)? {
                                 return Ok(Produced::DfuCodecCall(op));
@@ -279,7 +281,14 @@ macro_rules! lane {
                         }
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
-                    let answer = if let Some(captures) = &captures && captures.uses_components(s)
+                    let answer = if route.simple_registry_factory() && recv == 0
+                        && let &[key, loader] = args.as_slice()
+                        && let Some(value) = s.register_simple(env, &[
+                            value(&s.handles, b'L', key)?, value(&s.handles, b'L', loader)?
+                        ])?
+                    {
+                        value
+                    } else if let Some(captures) = &captures && captures.uses_components(s)
                         && recv == 0 && route.kind == RouteKind::Static && args.len() == route.params.len()
                     {
                         let mut inputs = Vec::with_capacity(args.len());
@@ -295,6 +304,9 @@ macro_rules! lane {
                     };
                     if route.member.name == "buildAndRegister" && let [id] = args.as_slice() {
                         s.retain_rule_id(env, *id, &answer)?;
+                    }
+                    if route.simple_registry_insertion() {
+                        s.pin_simple_entry(env, &args, &answer)?;
                     }
                     // As on the boxed path: a loader metadata/origin or game-model answer with no
                     // exact shim class crosses as a counted placeholder.

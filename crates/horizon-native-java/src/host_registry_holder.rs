@@ -296,6 +296,7 @@ fn owner_supported(owner: &Value) -> bool {
         Value::Host(handle) if handle.kind() == HostKind::Registry => {
             handle.key().chars().next().is_some_and(|implementation| {
                 implementation == crate::host_registry::MAPPED
+                    || implementation == crate::host_registry::SIMPLE_MAPPED
                     || implementation == crate::host_registry::DEFAULTED_MAPPED
             })
         }
@@ -437,7 +438,12 @@ pub(crate) fn static_call(
     let [registry, id_or_key, value] = args else {
         return Some(host.unknown_host_call(r));
     };
-    if crate::host_registry::is_root_registry(registry) {
+    if crate::host_registry::is_root_registry(registry)
+        || crate::host_registry::registry_id(registry).is_some_and(|id| {
+            host.simple_registry(id).is_some()
+                && !host.accept_simple_registration(r, registry, args)
+        })
+    {
         return Some(host.unknown_host_call(r));
     }
     if crate::host_registry::registry_id(registry) == Some("minecraft:game_rule") {
@@ -627,6 +633,9 @@ fn registry_call(
         return None;
     }
     let registry = crate::host_registry::registry_id(receiver)?;
+    if host.simple_registry(registry).is_some() && !host.is_simple_registry(receiver) {
+        return Some(host.unknown_host_call(r));
+    }
     match (r.name.as_str(), r.descriptor.as_str()) {
         ("get", "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;")
         | ("get", "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;") => {
@@ -728,6 +737,12 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            // A reverse lookup must preserve the Identifier of the first
+            // interned ResourceKey. Text or the latest registration operand
+            // alone cannot identify that Java object.
+            if host.is_simple_registry(receiver) {
+                return Some(host.unknown_host_call(r));
+            }
             if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(host_ids::identifier_of_text(id)));
             }
@@ -752,6 +767,16 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
+            // Only this host's new, untainted simple registry establishes
+            // absence. Vanilla and third-party misses retain their old policy.
+            if host.simple_registry_complete(receiver)
+                && r.descriptor == "(Lnet/minecraft/resources/Identifier;)Z"
+                && matches!(args, [arg] if host_ids::identifier_key(arg).is_some())
+            {
+                return Some(Ok(Value::Int(i32::from(
+                    host.observed_registry_entry(registry, &id).is_some(),
+                ))));
+            }
             // `registry_entry`'s answer without building the entry's value: H2 (decaf-hotspot's
             // bridge) answers `containsKey` on its hot path.
             Some(match registry_membership(host, registry, &id) {

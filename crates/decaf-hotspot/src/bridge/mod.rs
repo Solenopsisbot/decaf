@@ -134,6 +134,9 @@ pub struct State {
     loader_exact: bool,
     /// Set only by the full CLI server plan after resolving both argument views.
     pub(crate) empty_server_arguments: bool,
+    /// None without pinned registry sync. Some(true) only while inside
+    /// a server-side Fabric main initializer.
+    registry_initialization: Option<bool>,
     /// The exact class of the running server's object (`game/server`), once an embedder has
     /// said which server runs ([`State::set_server_class`]): `IntegratedServer` in a single
     /// player game, `DedicatedServer` on a dedicated server. Until then the server has no
@@ -2180,6 +2183,7 @@ impl State {
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
+            registry_initialization: None,
             server_class: None,
             session_pins: BTreeMap::new(),
             counted_holder_fields: BTreeMap::new(),
@@ -2556,6 +2560,102 @@ impl State {
         };
         self.backend.host().release(&pin.value);
         true
+    }
+
+    pub(crate) fn install_registry_sync(&mut self, selected: bool) {
+        self.registry_initialization = selected.then_some(false);
+    }
+
+    pub(crate) fn set_registry_initialization(&mut self, active: bool) {
+        if let Some(open) = &mut self.registry_initialization {
+            *open = active;
+        }
+    }
+
+    /// The real registerSimple installs a non-defaulted MappedRegistry
+    /// and keeps its loader for createContents. Only admit an actual
+    /// RegistryBootstrap from the typed JVM route. Invalid operands go
+    /// back through normal counted dispatch, including placeholder checks.
+    fn register_simple(&mut self, env: &mut JNIEnv, args: &[Value]) -> Result<Option<Value>, Fail> {
+        const SAM: &str = "net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap";
+        if self.registry_initialization != Some(true)
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return Ok(None);
+        }
+        let [key @ Value::Host(k), loader @ Value::Host(l)] = args else {
+            return Ok(None);
+        };
+        if k.kind() != HostKind::ResourceKey || l.kind() != HostKind::Callback {
+            return Ok(None);
+        }
+        let (Some(key_id), Some(loader_id)) = (self.handles.id(key), self.handles.id(loader))
+        else {
+            return Ok(None);
+        };
+        if !self.handles.java_origin(loader_id) {
+            return Ok(None);
+        }
+        let key_obj = self.object_for(env, key_id)?;
+        let loader_obj = self.object_for(env, loader_id)?;
+        if key_obj.is_null()
+            || loader_obj.is_null()
+            || !self.is_instance_of(env, &key_obj, "net/minecraft/resources/ResourceKey")?
+            || !self.is_instance_of(env, &loader_obj, SAM)?
+        {
+            return Ok(None);
+        }
+        let key_root = env.new_global_ref(&key_obj)?;
+        let loader_root = env.new_global_ref(&loader_obj)?;
+        let Some(registry) = self.backend.host().register_simple_registry(key, loader) else {
+            return Ok(None);
+        };
+        self.backend.host_calls += 1;
+        self.pin_global_for_session(key_id, key_root);
+        self.pin_global_for_session(loader_id, loader_root);
+        Ok(Some(registry))
+    }
+
+    /// A returned holder is a shim, so it does not physically hold its
+    /// registered Java value. Pin the exact object and any interned entry
+    /// key for the life of this registry, only after a successful write.
+    fn pin_simple_entry(
+        &mut self,
+        env: &mut JNIEnv,
+        ids: &[i64],
+        answer: &Value,
+    ) -> Result<(), Fail> {
+        let &[registry, key, value] = ids else {
+            return Ok(());
+        };
+        if !matches!(answer, Value::Host(h)
+                    if matches!(h.kind(), HostKind::JarObject | HostKind::RegistryHolder))
+            || !self
+                .handles
+                .get(registry)
+                .is_some_and(|v| self.backend.host().is_simple_registry(v))
+        {
+            return Ok(());
+        }
+        for id in [key, value] {
+            let Some(Value::Host(h)) = self.handles.get(id) else {
+                continue;
+            };
+            if !matches!(h.kind(), HostKind::JarObject | HostKind::ResourceKey)
+                || !self.backend.host().is_strongly_reachable_handle(h)
+                || self.session_pins.contains_key(&id)
+            {
+                continue;
+            }
+            let obj = self.object_for(env, id)?;
+            if obj.is_null() {
+                return Err(Fail::Refuse("collected registered object".into()));
+            }
+            self.pin_for_session(env, id, &obj)?;
+            env.delete_local_ref(obj)?;
+        }
+        Ok(())
     }
 
     /// The Java object pinned for handle `id`, if a model holds it.
@@ -4205,12 +4305,35 @@ impl State {
         Ok(available)
     }
 
+    /// Registry.byNameCodec is a default method on the pinned Registry.
+    /// The pinned mapped implementations inherit it unchanged. Never
+    /// substitute it for an override on a mod-supplied implementation.
+    fn dfu_receiver_matches(&mut self, call: DfuCodecCall, receiver: Option<&Value>) -> bool {
+        let DfuCodecCall::RegistryByNameCodec { defaulted } = call else {
+            return true;
+        };
+        let Some(Value::Host(handle)) = receiver else {
+            return false;
+        };
+        if handle.kind() != HostKind::Registry
+            || !handle.canonical()
+            || !self.backend.host().is_strongly_reachable_handle(handle)
+        {
+            return false;
+        }
+        match self.exact_shim_class(handle) {
+            Some("net/minecraft/core/DefaultedMappedRegistry") => true,
+            Some("net/minecraft/core/MappedRegistry") => !defaulted,
+            _ => false,
+        }
+    }
+
     /// Whether `decaf.rt.DfuCodecs.isFactoryAvailable(kind)` reports the named JVM-side DFU
     /// factory can run in this JVM/session without initializing any shim class.
     fn is_dfu_factory_available(&mut self, env: &mut JNIEnv, kind: &str) -> Result<bool, Fail> {
         if matches!(
             kind,
-            "tagKeyCodec" | "byIdMapContinuous" | "resourceKeyStreamCodec"
+            "tagKeyCodec" | "registryByNameCodec" | "byIdMapContinuous" | "resourceKeyStreamCodec"
         ) && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
@@ -5996,6 +6119,21 @@ impl State {
         }
         // The scalar entry validates the receiver and arity before dispatch. Check the
         // boxed factory here, before dropping a static receiver or decoding only a prefix.
+        if route.simple_registry_factory()
+            && (!recv.is_null() || args.is_none_or(|array| array.is_null()))
+        {
+            return Err(Fail::Refuse(
+                "invalid simple registry factory operands".into(),
+            ));
+        }
+        if route.simple_registry_factory()
+            && let Some(array) = args
+            && env.get_array_length(array)? != 2
+        {
+            return Err(Fail::Refuse(
+                "simple registry factory expects two arguments".into(),
+            ));
+        }
         if route.kind == RouteKind::Static && route.command_permission_factory() {
             if !recv.is_null() {
                 return Err(Fail::Refuse("static route has a receiver".into()));
@@ -6043,6 +6181,7 @@ impl State {
             }
         }
         if let Some(dfu_call) = route.dfu_codec_call
+            && self.dfu_receiver_matches(dfu_call, receiver.as_ref())
             && self.is_dfu_factory_available(env, dfu_call.factory_name())?
         {
             let mut op =
@@ -6154,13 +6293,26 @@ impl State {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let answer = self.backend.dispatch_checked(
-            &route,
-            receiver.as_ref(),
-            &args,
-            &arrays,
-            literal_rule,
-        )?;
+        let answer = if route.simple_registry_factory()
+            && let Some(value) = self.register_simple(env, &args)?
+        {
+            value
+        } else {
+            self.backend.dispatch_checked(
+                &route,
+                receiver.as_ref(),
+                &args,
+                &arrays,
+                literal_rule,
+            )?
+        };
+        if route.simple_registry_insertion()
+            && let [registry, key, object] = args.as_slice()
+            && self.backend.host().is_simple_registry(registry)
+        {
+            let ids = [registry, key, object].map(|v| self.handles.id(v).unwrap_or(0));
+            self.pin_simple_entry(env, &ids, &answer)?;
+        }
         if route.member.name == "buildAndRegister"
             && let [arg] = args.as_slice()
         {
@@ -6849,6 +7001,8 @@ impl Backend {
                 | HostKind::Component)
                 || transfer::static_root(h)
                 || self.host().verified_rule_handle(h)
+                || (h.kind() == HostKind::Registry && r.name == "containsKey"
+                    && self.host().is_simple_registry(&Value::Host(h.clone())))
                 || (h.kind() == HostKind::JarObject
                     && h.class() == Some(COMPONENT_TYPE)
                     && r.owner == COMPONENT_TYPE
@@ -7705,6 +7859,18 @@ impl<'l> DfuCodecCallOp<'l> {
                     self.call.factory_name(),
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(registry_key)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::RegistryByNameCodec { defaulted } => {
+                let [registry] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse("byNameCodec expects a registry".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    self.call.factory_name(),
+                    "(Ljava/lang/Object;Z)Ljava/lang/Object;",
+                    &[JValue::Object(registry), JValue::Bool(defaulted.into())],
                 )?
                 .l()?
             }

@@ -52,14 +52,22 @@ pub(crate) fn instance_call(
     let Some(id) = host_ids::named_id(arg) else {
         return Some(host.unknown_host_call(r));
     };
-    if !crate::vanilla_registries::is_built_in(&id)
-        || host
-            .observed_registry_entry("minecraft:root", &id)
-            .is_some()
+    if host
+        .observed_registry_entry("minecraft:root", &id)
+        .is_some()
     {
         return Some(host.unknown_host_call(r));
     }
-    let registry = host_registry::registry(&id);
+    let registry = if crate::vanilla_registries::is_built_in(&id) {
+        host_registry::registry(&id)
+    } else if let Some(entry) = host.simple_registry(&id) {
+        if keyed && entry.key != *arg {
+            return Some(host.unknown_host_call(r));
+        }
+        entry.registry.clone()
+    } else {
+        return Some(host.unknown_host_call(r));
+    };
     Some(Ok(if optional {
         crate::host_optional::optional_wrap(registry)
     } else {

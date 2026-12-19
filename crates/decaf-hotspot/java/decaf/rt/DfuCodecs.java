@@ -367,7 +367,10 @@ public final class DfuCodecs {
         MethodHandle byteBufFixedSizeListCtor;
         MethodHandle byteBufFixedSizeCollectionOpCtor;
         MethodHandle registryLifecycleFnCtor;
-        final IdentityHashMap<Object, String[]> registryRefusalTags = new IdentityHashMap<>();
+        // Registry.byNameCodec makes a fresh wrapper each time. Keep a tag only
+        // as long as its hidden function is live. These functions inherit
+        // Object.equals/hashCode and the values contain no reference to them.
+        final WeakHashMap<Object, String[]> registryRefusalTags = new WeakHashMap<>();
         MethodHandle idResolverFromIdErrCtor;
         MethodHandle idResolverToIdErrCtor;
         MethodHandle idResolverIntFromErrCtor;
@@ -853,6 +856,8 @@ public final class DfuCodecs {
                     codecCls.getMethod("validate", Function.class);
                     yield true;
                 }
+                case "registryByNameCodec" -> isRegistryByNameLazyAvailable(codecCls, parent)
+                        && isAvailable(IDENTIFIER, "CODEC");
                 case "tagKeyCodec" -> {
                     if (Driver.loader == null || !isAvailable(IDENTIFIER, "CODEC")) yield false;
                     Class<?> tag = Driver.classFor(TAG_KEY);
@@ -1329,6 +1334,29 @@ public final class DfuCodecs {
             String owner,
             String name,
             String desc) throws Throwable {
+        return buildRegistryByNameLazyCodec(codecCls, dataResultCls, parent, owner, name, desc, null);
+    }
+
+    /** Fresh wrapper for the inherited Registry default method. Keep the actual
+     * registry in the lifecycle function, just as its capturing lambda does.
+     * The existing registry leaf counts and refuses any encode or decode. */
+    public static Object registryByNameCodec(Object registry, boolean defaulted) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> result = Class.forName("com.mojang.serialization.DataResult", true, parent);
+        String owner = defaulted ? "net/minecraft/core/DefaultedRegistry" : REGISTRY;
+        return buildRegistryByNameLazyCodec(codec, result, parent, owner, "byNameCodec",
+                "()Lcom/mojang/serialization/Codec;", registry);
+    }
+
+    private static Object buildRegistryByNameLazyCodec(
+            Class<?> codecCls,
+            Class<?> dataResultCls,
+            ClassLoader parent,
+            String owner,
+            String name,
+            String desc,
+            Object registry) throws Throwable {
         Object idCodec = getOrBuildIdentifierCodec(codecCls, dataResultCls);
         if (idCodec == null) return null;
         Method comapFlatMap = codecCls.getMethod("comapFlatMap", Function.class, Function.class);
@@ -1342,7 +1370,7 @@ public final class DfuCodecs {
         Function<Object, Object> refuseEncode = raw -> {
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Encoder#encode");
         };
-        Function<Object, Object> regLc = newRegistryLifecycleFunction(owner, name, desc);
+        Function<Object, Object> regLc = newRegistryLifecycleFunction(owner, name, desc, registry);
         InvocationHandler withLcHandler = (proxy, method, args) -> {
             String mn = method.getName();
             if ("toString".equals(mn) && method.getParameterCount() == 0) {
@@ -3970,7 +3998,10 @@ public final class DfuCodecs {
         SessionState st = session();
         String[] tag;
         synchronized (st) {
-            tag = st.registryRefusalTags.get(self);
+            // No foreign hashCode/equals while holding the session lock.
+            tag = self != null && st.registryLifecycleFnCtor != null
+                    && self.getClass() == st.registryLifecycleFnCtor.type().returnType()
+                    ? st.registryRefusalTags.get(self) : null;
         }
         String owner = tag != null ? tag[0] : REGISTRY;
         String name = tag != null ? tag[1] : "CODEC";
@@ -4408,7 +4439,7 @@ public final class DfuCodecs {
 
     @SuppressWarnings("unchecked")
     private static Function<Object, Object> newRegistryLifecycleFunction(
-            String owner, String name, String desc) throws Throwable {
+            String owner, String name, String desc, Object registry) throws Throwable {
         MethodHandle ctor;
         SessionState st = session();
         synchronized (st) {
@@ -4434,7 +4465,7 @@ public final class DfuCodecs {
             }
             ctor = st.registryLifecycleFnCtor;
         }
-        Function<Object, Object> fn = (Function<Object, Object>) ctor.invoke((Object) null);
+        Function<Object, Object> fn = (Function<Object, Object>) ctor.invoke(registry);
         synchronized (st) {
             st.registryRefusalTags.put(fn, new String[] {owner, name, desc});
         }

@@ -4909,6 +4909,9 @@ pub struct StdHost {
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
     jar_registries: BTreeSet<String>,
+    /// Root entries and deferred loaders installed by registerSimple, in
+    /// insertion order. Never mix these with a jar registry named minecraft:root.
+    simple_registries: Vec<fabric_registry::SimpleRegistry>,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5400,6 +5403,7 @@ impl StdHost {
             deferred_bus_registered: BTreeSet::new(),
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
+            simple_registries: Vec::new(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -8795,6 +8799,13 @@ impl StdHost {
         if receiver
             .or_else(|| args.first())
             .is_some_and(host_registry::is_root_registry)
+        {
+            return None;
+        }
+        if let Some(target) = receiver.or_else(|| args.first())
+            && let Some(id) = host_registry::registry_id(target)
+            && self.simple_registry(id).is_some()
+            && !self.accept_simple_registration(r, target, args)
         {
             return None;
         }
@@ -18241,7 +18252,7 @@ impl Host for StdHost {
                 if host_registry::is_root_registry(receiver) {
                     return self.unknown_host_call(r);
                 }
-                if !self.jar_registries.contains(&id) {
+                if !self.jar_registries.contains(&id) && !self.simple_registry_complete(receiver) {
                     self.unknown_host_call(r)?;
                 }
                 let values = registry_contents::values(self, &id);

@@ -116,6 +116,9 @@ pub struct Plan {
     // Three selected source positions. The files are hashed at open, before
     // this launch can use the implementations in place of the parent shims.
     transfer_modules: Option<[usize; 3]>,
+    /// Path to the loader's private, hash-verified registry sync copy.
+    /// Check the active config against the final (possibly reordered) paths.
+    registry_sync: Option<String>,
     _archives: std::sync::Arc<Archives>,
 }
 
@@ -206,6 +209,7 @@ impl Plan {
             game_logging_ms: self.game_logging_ms,
             audit: self.audit.clone(),
             transfer_modules: self.transfer_modules,
+            registry_sync: self.registry_sync.clone(),
             _archives: self._archives,
         }
     }
@@ -247,6 +251,7 @@ impl Plan {
             .and_then(|plan| plan.checked(&self.paths));
         let pinned_facts = crate::bridge::try_with(|s| {
             s.fabric_api_audit.install(audit);
+            s.install_registry_sync(false);
             self.side == "SERVER" && s.pinned_fabric_surface()
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
@@ -347,6 +352,13 @@ impl Plan {
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
+        if self.bootstrap_failures.is_empty()
+            && let Some(path) = self.registry_sync.as_deref()
+            && registry_sync_selected(path, &self.paths, &self.mixin_rows)
+        {
+            crate::bridge::try_with(|s| s.install_registry_sync(true))
+                .map_err(|e| format!("installing registry sync: {e:?}"))?;
+        }
         Ok(())
     }
 }
@@ -557,7 +569,37 @@ fn move_or_copy_nested_bytes(src: &Path, dst: &Path, try_rename: bool) -> Result
 }
 
 /// One nested jar's parse result: the extracted file and its parsed jar, or why it was refused.
-type NestedParse = Result<(PathBuf, NativeJar), Refusal>;
+type NestedParse = Result<(PathBuf, NativeJar, bool), Refusal>;
+
+// The selected module redirects Bootstrap.bootStrap to createContents,
+// cancels repeated createContents and delays freeze until after the
+// initializers. Hash the resolver's own bytes, before discarding them.
+fn delayed_registry_freeze(id: &str, bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    id == "fabric-registry-sync-v0"
+        && format!("{:x}", Sha256::digest(bytes))
+            == "b1045a1888b237af3c673d2a52bb68e1e1f0a8b65ba85b87aa266a41c913f229"
+}
+
+// A matching mod id alone does not identify the hash-verified source.
+// Resolve Mixin's actual path index again when the plan opens.
+fn registry_sync_selected(source: &str, paths: &[String], rows: &[String]) -> bool {
+    let (configs, remainder) = rows.as_chunks::<4>();
+    let mut matching = configs
+        .iter()
+        .filter(|row| row[1] == "fabric-registry-sync-v0.mixins.json");
+    let Some(row) = matching.next() else {
+        return false;
+    };
+    remainder.is_empty()
+        && matching.next().is_none()
+        && row[0] == "fabric-registry-sync-v0"
+        && row[3]
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| paths.get(i))
+            .is_some_and(|path| path == source)
+}
 
 /// Parse the nested jars Fabric selected, in parallel when there are several. Results come
 /// back in input order, so error reporting and provider ordering are identical to the serial
@@ -595,9 +637,10 @@ fn parse_nested(
         .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
         // As for a root: a view error refuses, after the parse's own error.
         view.map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        let registry_sync = delayed_registry_freeze(&item.id, &bytes);
         drop(bytes);
         same_mod(&jar, &item.id, &item.version, &item.origin)?;
-        Ok((file, jar))
+        Ok((file, jar, registry_sync))
     };
     let workers = resolve_worker_count(nested.len());
     if workers <= 1 {
@@ -1086,9 +1129,13 @@ fn resolve(
     // The nested jars it selected, from Fabric's own extracted copies. The loader's own
     // MixinExtras is a builtin and not here; any other MixinExtras provider refuses below.
     let parsed_nested = parse_nested(&selection.nested, urls.len(), archives_dir, &archives);
+    let mut registry_sync = None;
     for (nested, parsed) in selection.nested.iter().zip(parsed_nested) {
-        let (file, jar) = parsed?;
+        let (file, jar, delayed) = parsed?;
         urls.push(file.to_string_lossy().into_owned());
+        if delayed {
+            registry_sync = urls.last().cloned();
+        }
         origins.push(nested.origin.clone());
         providers.push(jar);
         exact_origins.push(nested_origin(nested));
@@ -1280,6 +1327,9 @@ fn resolve(
             at..at,
             ["mixinextras", "mixinextras.init.mixins.json", "10000", "-1"].map(String::from),
         );
+    }
+    if client || !matches!(stages.as_slice(), ["main"] | ["main", "server"]) {
+        registry_sync = None;
     }
     steps.mark("mixin_rows");
     let links: Vec<_> = providers
@@ -1537,6 +1587,7 @@ fn resolve(
             game_logging_ms: 0.0,
             audit,
             transfer_modules,
+            registry_sync,
             _archives: archives,
         },
     ))
@@ -1644,17 +1695,25 @@ pub fn invoke<'l>(
         (None, _) => return Err(format!("no invocation method for entrypoint kind {kind}")),
     };
     let method = env.new_string(method).map_err(|e| e.to_string())?;
-    env.call_static_method(
-        "decaf/rt/fabric/Entrypoints",
-        "invoke",
-        "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
-        &[
-            JValue::Object(class),
-            JValue::Object(&method),
-            JValue::Int(slot),
-        ],
-    )
-    .map_err(|_| crate::java_error(env))
+    let registration_phase = |active| {
+        crate::bridge::try_with(|s| s.set_registry_initialization(active))
+            .map_err(|e| format!("Fabric registry initialization: {e:?}"))
+    };
+    registration_phase(kind == "main")?;
+    let result = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "invoke",
+            "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+            &[
+                JValue::Object(class),
+                JValue::Object(&method),
+                JValue::Int(slot),
+            ],
+        )
+        .map_err(|_| crate::java_error(env));
+    registration_phase(false)?;
+    result
 }
 
 /// The adapter the declaration at `ordinal` of one key names, as Fabric Loader 0.20.1's
@@ -3659,6 +3718,32 @@ mod tests {
         assert_eq!(plan.entries.len(), 2);
     }
 
+    #[test]
+    fn registry_sync_config_must_select_the_pinned_archive() {
+        let source = "nested/101.jar";
+        let mut paths = ["other.jar", source].map(String::from);
+        let mut rows = [
+            "fabric-registry-sync-v0",
+            "fabric-registry-sync-v0.mixins.json",
+            "10000",
+            "1",
+        ]
+        .map(String::from);
+        assert!(registry_sync_selected(source, &paths, &rows));
+        assert!(!registry_sync_selected(source, &paths, &rows[..3]));
+        assert!(!registry_sync_selected(
+            source,
+            &paths,
+            &[rows.as_slice(), rows.as_slice()].concat()
+        ));
+        paths.swap(0, 1);
+        assert!(!registry_sync_selected(source, &paths, &rows));
+        rows[3] = "0".into();
+        assert!(registry_sync_selected(source, &paths, &rows));
+        rows[0] = "other".into();
+        assert!(!registry_sync_selected(source, &paths, &rows));
+    }
+
     /// M2 regression: `parse_nested` preserves input order under parallel workers, reports the
     /// first failing nested jar's error deterministically when multiple fail, and falls back to
     /// read+write copy when `fs::rename` is unavailable (e.g. EXDEV).
@@ -3707,7 +3792,12 @@ mod tests {
         let parsed = parse_nested(&items, 10, &dst_dir.0, &dst_dir);
         assert_eq!(parsed.len(), 8);
         for (i, res) in parsed.into_iter().enumerate() {
-            let (path, jar) = res.expect("valid nested jar");
+            let (path, jar, delayed) = res.expect("valid nested jar");
+            assert!(!delayed);
+            assert!(!delayed_registry_freeze(
+                "fabric-registry-sync-v0",
+                b"unverified"
+            ));
             assert_eq!(
                 path.file_name().and_then(|s| s.to_str()),
                 Some(format!("{}.jar", 10 + i).as_str())

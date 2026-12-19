@@ -18,6 +18,142 @@ use super::*;
 
 pub(crate) const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
 
+/// A fresh non-defaulted MappedRegistry, the key it stores and the
+/// RegistryBootstrap captured by BuiltInRegistries.LOADERS. The pinned
+/// Fabric registry sync module has already called createContents and
+/// cancels a second pass. Registering the loader does not call it.
+#[derive(Debug, Clone)]
+pub(crate) struct SimpleRegistry {
+    pub(crate) key: Value,
+    pub(crate) registry: Value,
+    pub(crate) bootstrap: Value,
+    counted_at_creation: usize,
+}
+
+impl StdHost {
+    pub(crate) fn simple_registry(&self, id: &str) -> Option<&SimpleRegistry> {
+        self.simple_registries
+            .iter()
+            .find(|row| host_registry::registry_id(&row.registry) == Some(id))
+    }
+
+    /// The HotSpot caller establishes the pinned Fabric registration
+    /// phase and verifies the Java SAM. A second creation or an existing
+    /// registry with this name is never coalesced with the first.
+    pub fn register_simple_registry(&mut self, key: &Value, bootstrap: &Value) -> Option<Value> {
+        if !self.real_fabric_selection
+            || self.is_neoforge_game_classes()
+            || !matches!(bootstrap, Value::Host(callback) if callback.kind() == HostKind::Callback)
+        {
+            return None;
+        }
+        let (owner, id) = host_ids::resource_key_parts(key)?;
+        let (namespace, path) = id.split_once(':')?;
+        if owner != "minecraft:root"
+            || namespace.is_empty()
+            || path.is_empty()
+            || crate::runtime::java_identifier::checked(host_ids::IDENTIFIER, namespace, path).is_err()
+            || id == "minecraft:root"
+            || crate::runtime::vanilla_registries::is_known_registry_key(&id)
+            || host_registry::is_stable_built_in(&id)
+            || self.jar_registries.contains(&id)
+            || self.simple_registry(&id).is_some()
+            || self.registrations.iter().any(|entry| {
+                entry.registry == id || (entry.registry == "minecraft:root" && entry.id == id)
+            })
+            || self.registry_lifecycles.contains_key(&id)
+        {
+            return None;
+        }
+        let registry = host_registry::built_registry(host_registry::SIMPLE_MAPPED, &id);
+        self.record(
+            &MethodRef {
+                owner: "net/minecraft/core/registries/BuiltInRegistries".into(),
+                name: "registerSimple".into(),
+                descriptor: "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;".into(),
+            },
+            None,
+            &[key.clone(), bootstrap.clone()],
+        );
+        // The registry's presence establishes no lifecycle text.
+        // Keep registry_text restricted to the existing built-ins.
+        self.simple_registries.push(SimpleRegistry {
+            key: key.clone(),
+            bootstrap: bootstrap.clone(),
+            registry: registry.clone(),
+            counted_at_creation: self.unknown_host_call_count(),
+        });
+        Some(registry)
+    }
+
+    /// Only an observed root entry establishes ownership. A builder
+    /// that names the same id does not supply this evidence.
+    pub fn is_simple_registry(&self, value: &Value) -> bool {
+        host_registry::registry_id(value)
+            .and_then(|id| self.simple_registry(id))
+            .is_some_and(|row| row.registry == *value)
+    }
+
+    /// No skipped call since this new registry was installed could have
+    /// added an entry. After a count only positive observations remain.
+    pub(crate) fn simple_registry_complete(&self, value: &Value) -> bool {
+        host_registry::registry_id(value)
+            .and_then(|id| self.simple_registry(id))
+            .is_some_and(|row| {
+                row.registry == *value && self.unknown_host_call_count() == row.counted_at_creation
+            })
+    }
+
+    /// Keep the exact static entry forms. An unproven key, duplicate
+    /// location, duplicate object or wrong registry must stay counted.
+    pub(crate) fn accept_simple_registration(
+        &self,
+        r: &MethodRef,
+        target: &Value,
+        args: &[Value],
+    ) -> bool {
+        let [registry, key, value @ Value::Host(entry)] = args else {
+            return false;
+        };
+        // Retain ordinary object handles without accepting placeholders,
+        // boxed values or types with uncertain value-object identity.
+        if entry.kind() != HostKind::JarObject {
+            return false;
+        }
+        if registry != target
+            || !self.is_simple_registry(registry)
+            || r.owner != "net/minecraft/core/Registry"
+        {
+            return false;
+        }
+        let Some(registry) = host_registry::registry_id(registry) else {
+            return false;
+        };
+        let location = match (r.name.as_str(), r.descriptor.as_str()) {
+            (
+                "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+            )
+            | (
+                "registerForHolder",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+            ) => host_ids::identifier_key(key).map(str::to_owned),
+            (
+                "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
+            )
+            | (
+                "registerForHolder",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+            ) => host_ids::resource_key_parts(key)
+                .and_then(|(owner, id)| (owner == registry).then_some(id)),
+            _ => None,
+        };
+        location.is_some_and(|id| self.observed_registry_entry(registry, &id).is_none())
+            && matches!(self.registration_holding(registry, value), Holding::NotSeen)
+    }
+}
+
 /// The `<namespace>:<path>` an `Identifier`, a registry key or a `Registry`
 /// names.
 fn registry_id(value: &Value) -> Option<String> {
@@ -161,6 +297,13 @@ pub(crate) fn instance_call(
             if host_registry::is_root_registry(&registry) {
                 return Some(host.unknown_host_call(r));
             }
+            // Two independently constructed registries cannot share the same
+            // root entry, identity or id-indexed contents.
+            if host_registry::registry_id(&registry)
+                .is_some_and(|id| host.simple_registry(id).is_some())
+            {
+                return Some(host.unknown_host_call(r));
+            }
             // A registry the jar built holds only what the jar registers
             // into it: its walk is exact (`registry_contents.rs`). A vanilla
             // one handed to `from` holds the game's entries too.
@@ -181,6 +324,265 @@ pub(crate) fn instance_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_registry_has_no_implicit_default_and_keeps_entry_identity() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let callback = crate::runtime::callback_marker::test_token("bootstrap");
+        let key = host_ids::registry_key_of("demo:group/types");
+        let registry = host.register_simple_registry(&key, &callback).unwrap();
+        let method = |name: &str, desc: &str| MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: name.into(),
+            descriptor: desc.into(),
+        };
+        let by_key = method(
+            "getValue",
+            "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;",
+        );
+        let get = method(
+            "get",
+            "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+        );
+        let contains = method("containsKey", "(Lnet/minecraft/resources/Identifier;)Z");
+        let register = method(
+            "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let root = host_registry::root_registry();
+        assert_eq!(
+            host.invoke_instance(&by_key, &root, std::slice::from_ref(&key))
+                .unwrap(),
+            registry
+        );
+        assert_eq!(
+            host.invoke_instance(
+                &method("key", "()Lnet/minecraft/resources/ResourceKey;"),
+                &registry,
+                &[]
+            )
+            .unwrap(),
+            key
+        );
+        assert!(host.registrations().is_empty());
+        assert!(host_registry::registry_text(&host, &registry).is_none());
+        assert_eq!(host.simple_registries[0].bootstrap, callback);
+        let id = host_ids::identifier_of_text("demo:b");
+        assert_eq!(
+            host.invoke_linked_instance(&contains, &registry, std::slice::from_ref(&id))
+                .unwrap(),
+            Value::Int(0)
+        );
+        let first = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#01"));
+        let second = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#02"));
+        for (id, entry) in [
+            (id.clone(), first.clone()),
+            (host_ids::identifier_of_text("demo:a"), second.clone()),
+        ] {
+            let answer = host
+                .invoke(&register, &[registry.clone(), id.clone(), entry.clone()])
+                .unwrap();
+            assert_eq!(crate::runtime::same_java_object(&answer, &entry), Some(true));
+            assert_eq!(
+                host.invoke_linked_instance(&contains, &registry, std::slice::from_ref(&id))
+                    .unwrap(),
+                Value::Int(1)
+            );
+            let found = host.invoke_instance(&get, &registry, &[id]).unwrap();
+            let found = crate::runtime::optional_present(&found).unwrap();
+            let value = host
+                .invoke_instance(
+                    &MethodRef {
+                        owner: "net/minecraft/core/Holder$Reference".into(),
+                        name: "value".into(),
+                        descriptor: "()Ljava/lang/Object;".into(),
+                    },
+                    &found,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(crate::runtime::same_java_object(&value, &entry), Some(true));
+        }
+        assert_eq!(
+            registry_contents::values(&host, "demo:group/types"),
+            vec![first.clone(), second.clone()]
+        );
+        for retained in [&registry, &key, &first, &second] {
+            let Value::Host(handle) = retained else {
+                panic!()
+            };
+            assert!(host.is_strongly_reachable_handle(handle));
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let reverse = method(
+            "getKey",
+            "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;",
+        );
+        assert!(matches!(
+            host.invoke_instance(&reverse, &registry, std::slice::from_ref(&first)),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        for args in [
+            [registry.clone(), id.clone(), second],
+            [
+                registry.clone(),
+                host_ids::identifier_of_text("demo:c"),
+                first,
+            ],
+        ] {
+            assert!(matches!(
+                host.invoke(&register, &args),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        assert_eq!(host.registrations().len(), 2);
+        assert_eq!(
+            host.invoke_linked_instance(&contains, &registry, &[id])
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert!(matches!(
+            host.invoke_linked_instance(
+                &contains,
+                &registry,
+                &[host_ids::identifier_of_text("demo:other")]
+            ),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 4);
+        let display = method("toString", "()Ljava/lang/String;");
+        assert!(matches!(
+            host.invoke_instance(&display, &registry, &[]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 5);
+    }
+
+    #[test]
+    fn simple_registry_rejects_unproven_or_conflicting_inputs() {
+        let mut host = StdHost::new().with_real_fabric_selection();
+        let callback = crate::runtime::callback_marker::test_token("bootstrap");
+        let key = host_ids::registry_key_of("demo:test");
+        assert!(
+            StdHost::new()
+                .register_simple_registry(&key, &callback)
+                .is_none()
+        );
+        for other in [
+            host_ids::registry_key_of("minecraft:root"),
+            host_ids::registry_key_of("minecraft:item"),
+            host_ids::registry_key_of("minecraft:worldgen/biome"),
+            host_ids::registry_key_of("demo:Invalid"),
+            host_ids::resource_key_named("minecraft:item", "demo:test"),
+            host_ids::identifier_of_text("demo:test"),
+            Value::Ref(Some("demo:test".into())),
+            Value::Ref(None),
+        ] {
+            assert!(host.register_simple_registry(&other, &callback).is_none());
+        }
+        for other in [
+            Value::Ref(None),
+            Value::Ref(Some("@indy:bootstrap".into())),
+            key.clone(),
+        ] {
+            assert!(host.register_simple_registry(&key, &other).is_none());
+        }
+        let other = host_ids::registry_key_of("demo:built");
+        host.jar_registries.insert("demo:built".into());
+        assert!(host.register_simple_registry(&other, &callback).is_none());
+        assert!(host.simple_registries.is_empty());
+        let one = host.register_simple_registry(&key, &callback).unwrap();
+        assert!(host.register_simple_registry(&key, &callback).is_none());
+        let two = host
+            .register_simple_registry(&host_ids::registry_key_of("demo:other"), &callback)
+            .unwrap();
+        assert_ne!(one, two);
+        assert_eq!(host.simple_registries.len(), 2);
+        assert_eq!(host.simple_registries[0].registry, one);
+        assert_eq!(host.simple_registries[1].registry, two);
+        assert!(host.registrations().is_empty());
+    }
+
+    #[test]
+    fn simple_registry_holders_and_builder_names_are_isolated() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let callback = crate::runtime::callback_marker::test_token("bootstrap");
+        let key = host_ids::registry_key_of("demo:codecs");
+        let registry = host.register_simple_registry(&key, &callback).unwrap();
+        assert_eq!(host.calls().last().unwrap().name, "registerSimple");
+        let sibling = host_registry::built_registry(host_registry::MAPPED, "demo:codecs");
+        assert_ne!(registry, sibling);
+        assert!(!host.is_simple_registry(&sibling));
+        let method = |name: &str, desc: &str| MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: name.into(),
+            descriptor: desc.into(),
+        };
+        let by_key = method(
+            "registerForHolder",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+        );
+        let get = method(
+            "get",
+            "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+        );
+        let id = host_ids::identifier_of_text("demo:foo");
+        let entry_key = host_ids::resource_key_named("demo:codecs", "demo:foo");
+        let codec = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#03"));
+        // A counted leaf read must not erase a later positive observation.
+        assert!(
+            host.get_static(&method("UNKNOWN", "Ljava/lang/Object;"))
+                .is_err()
+        );
+        let holder = host
+            .invoke(
+                &by_key,
+                &[registry.clone(), entry_key.clone(), codec.clone()],
+            )
+            .unwrap();
+        let found = host
+            .invoke_instance(&get, &registry, std::slice::from_ref(&id))
+            .unwrap();
+        assert_eq!(
+            crate::runtime::same_java_object(&holder, &crate::runtime::optional_present(&found).unwrap()),
+            Some(true)
+        );
+        assert_eq!(host.unknown_host_call_count(), 1);
+        for kept in [&entry_key, &codec] {
+            let Value::Host(h) = kept else { panic!() };
+            assert!(host.is_strongly_reachable_handle(h));
+        }
+        assert!(host.invoke_instance(&get, &sibling, &[id]).is_err());
+        let bad_key = host_ids::resource_key_named("other:registry", "demo:bar");
+        assert!(
+            host.invoke(
+                &by_key,
+                &[
+                    registry.clone(),
+                    bad_key,
+                    Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#04"))
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            host.invoke(
+                &by_key,
+                &[
+                    registry,
+                    host_ids::resource_key_named("demo:codecs", "demo:bar"),
+                    Value::Ref(None)
+                ]
+            )
+            .is_err()
+        );
+        assert_eq!(host.registrations().len(), 1);
+        assert_eq!(host.unknown_host_call_count(), 4);
+    }
 
     #[test]
     fn tags_dir_path_uses_the_vanilla_registry_key() {
