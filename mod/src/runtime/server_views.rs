@@ -257,7 +257,8 @@ impl StdHost {
                     self.server_views.scope
                 }
                 HostKind::GameSingleton
-                    if matches!(h.key(), "game/server" | "game/player-list") =>
+                    if matches!(h.key(), "game/server" | "game/player-list")
+                        || h.key().starts_with("game/server-owned/") =>
                 {
                     self.server_views.attempt
                 }
@@ -274,7 +275,7 @@ impl StdHost {
     /// canonical JVM handle by key. Fresh arguments are stamped on admission.
     pub fn stale_server(&self, receiver: &Value) -> bool {
         matches!(receiver,Value::Host(h) if h.kind()==HostKind::GameSingleton
-            && matches!(h.key(),"game/server"|"game/player-list")
+            && (matches!(h.key(),"game/server"|"game/player-list") || h.key().starts_with("game/server-owned/"))
             && h.server_scope()!=self.server_views.attempt)
     }
 
@@ -604,6 +605,41 @@ impl StdHost {
                 )));
             }
             return Some(answer);
+        }
+        // 26.3 PlayerList.<init> assigns one final ServerOpList and
+        // MinecraftServer.<init> one final ServerScoreboard. These two
+        // getters return those fields, including during STOPPED. A server
+        // attempt proves their identity, never the contents of either.
+        if handle.kind() == HostKind::GameSingleton
+            && self.server_views.scope.is_some()
+            && self.server_views.phase != Phase::Gap
+            && args.is_empty()
+        {
+            let key = match (
+                handle.key(),
+                r.owner.as_str(),
+                r.name.as_str(),
+                r.descriptor.as_str(),
+            ) {
+                (
+                    "game/player-list",
+                    "net/minecraft/server/players/PlayerList",
+                    "getOps",
+                    "()Lnet/minecraft/server/players/ServerOpList;",
+                ) => Some("game/server-owned/ops"),
+                (
+                    "game/server",
+                    "net/minecraft/server/MinecraftServer",
+                    "getScoreboard",
+                    "()Lnet/minecraft/server/ServerScoreboard;",
+                ) => Some("game/server-owned/scoreboard"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                return Some(Ok(
+                    self.scope_server_level(crate::runtime::game_object::server_value(key.into()))
+                ));
+            }
         }
         if handle.kind() == HostKind::GameSingleton
             && handle.key() == "game/server"

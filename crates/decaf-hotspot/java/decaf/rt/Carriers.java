@@ -679,6 +679,41 @@ public final class Carriers {
         }
     }
 
+    // fdcd7c055. Pin the entire shim hierarchy, including inherited
+    // listener interfaces. Only Object and Record are outside the shims.
+    static boolean isServerObjectShim(Class<?> cls) {
+        try {
+            if (cls != load(internal(cls))) return false;
+            return switch (internal(cls)) {
+                case "net/minecraft/world/level/storage/LevelResource" ->
+                    isSafeFinalShim(internal(cls))
+                    && pinnedClass(cls, "dbcc5e299f6aeeb861ea7b4fd5a4776a4b408c8003155767b4ba4f7f20107a13");
+                case "net/minecraft/server/players/ServerOpList" ->
+                    pinnedClass(load("net/minecraft/server/players/ServerOpList"), "f442e203fd5b23c8a2b874f87581a8493e0917230fc1565988411dbd8da34994")
+                    && pinnedClass(load("net/minecraft/server/players/StoredUserList"), "cd71f48fb1a3ed4a3f7dace919d4c154ff5f92c42a76343b286ca1671d22cbd6");
+                case "net/minecraft/server/ServerScoreboard" ->
+                    pinnedClass(load("net/minecraft/server/ServerScoreboard"), "912ed3bc85467a17a17c01c1d359a26fac67cd017f753669497b94b42c1b2331")
+                    && pinnedClass(load("net/minecraft/world/scores/Scoreboard"), "96c1296e0b45f706e97534f8838d3d7d6460f4725ba87634b15be556ac5ee67e");
+                case "net/minecraft/server/network/ServerGamePacketListenerImpl" ->
+                    pinnedClass(load("net/minecraft/server/network/ServerGamePacketListenerImpl"), "72358fa4506a4c6d2229f8e32a8f03c91a427dc370d39ac1704a96df30163566")
+                    && pinnedClass(load("net/minecraft/server/network/ServerCommonPacketListenerImpl"), "acbedc75d53a662e8f831974b2c18b7bf1a4695f73580117eb9afed446706607")
+                    && pinnedClass(load("net/minecraft/network/protocol/common/ServerCommonPacketListener"), "8267886a1ccbf81bdde65aa3574d0e0baa32c892f37771a94a5091dfe21ef552")
+                    && pinnedClass(load("net/minecraft/network/protocol/cookie/ServerCookiePacketListener"), "1d6120d58aa66f719588d1186dcefa7018162993ac5b4a094390d8c4fdace81b")
+                    && pinnedClass(load("net/minecraft/network/protocol/game/ServerPacketListener"), "ac70042a1c907374560d1ca4567b9d8508f77018628b8705a1fd3a2c273aa8c7")
+                    && pinnedClass(load("net/minecraft/network/ServerboundPacketListener"), "9ef128f79489cebf54e10ac0c09dcaa71601678827b89e8ac237792adcb80988")
+                    && pinnedClass(load("net/minecraft/network/PacketListener"), "3d9b41e9250e031dba2ce9e009af2c6e8042a7807fb66e9d28deae8cab9a5872")
+                    && pinnedClass(load("net/fabricmc/fabric/api/networking/v1/context/PacketContextProvider"), "0a2499f4c2de39c9f7f495f2fc11405741882c7310ce58a3bb1c3ec2dbc790d2")
+                    && pinnedClass(load("net/minecraft/network/protocol/game/ServerGamePacketListener"), "31a93f036655ad1d17212b0b49e953fac068281032c798e94171d9820e759f40")
+                    && pinnedClass(load("net/minecraft/network/protocol/ping/ServerPingPacketListener"), "30927891616d3b9cbec7e539fe011f24f6dae736ed64d5e3aed16aac723d8727")
+                    && pinnedClass(load("net/minecraft/server/network/ServerPlayerConnection"), "8f1858ac0d3e0dc9dd195d68cfc4bffd0502c931fb93ef6ed44d619a6be4482e")
+                    && pinnedClass(load("net/minecraft/network/TickablePacketListener"), "ab38214818d7b72e88fb571bfc2e8425a94f9ff1532812457e5139039c152501");
+                default -> false;
+            };
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     static boolean pinnedClass(Class<?> cls, String expected) throws Exception {
         if (cls == null || cls.getClassLoader() != Carriers.class.getClassLoader()) return false;
         try (var stream = cls.getResourceAsStream("/" + internal(cls) + ".class")) {

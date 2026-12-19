@@ -93,8 +93,8 @@ fn server_kind(rest: &str) -> HostKind {
         {
             HostKind::GameRegistryObject
         }
-        "server" | "player-list" | "commands" | "rules" | "registries" | "saved-data"
-        | "world-border" | "recipe-manager" => HostKind::GameSingleton,
+        "server" | "player-list" | "server-owned" | "commands" | "rules" | "registries"
+        | "saved-data" | "world-border" | "recipe-manager" => HostKind::GameSingleton,
         "item"
         | "block"
         | "block-state"
@@ -331,6 +331,27 @@ pub(crate) fn entity_value(facade: &crate::events::EventFacade, id: i32) -> Valu
     }
 }
 
+/// PlayerList.placeNewPlayer constructs the play listener once. Respawn copies
+/// the old connection to the new player. A UUID alone cannot identify a login.
+pub(crate) fn play_connection(facade: &crate::events::EventFacade, uuid: u128) -> Value {
+    match facade_player(facade, uuid) {
+        Some(p) if p.session != 0 => {
+            server_value(format!("game/server-owned/play/{uuid:032x}/{}", p.session))
+        }
+        _ => server_value(format!("game/connection/{uuid:032x}")),
+    }
+}
+
+/// Do not rebind a retained connection to a later login of the same player.
+pub(crate) fn connected_player(facade: &crate::events::EventFacade, key: &str) -> Option<u128> {
+    let (id, session) = key
+        .strip_prefix("game/server-owned/play/")?
+        .split_once('/')?;
+    let uuid = u128::from_str_radix(id, 16).ok()?;
+    let current = facade_player(facade, uuid)?.session;
+    (current != 0 && current == session.parse::<u32>().ok()?).then_some(uuid)
+}
+
 /// The UUID of a player marker (`game/player/<uuid>[/<session>.<life>[/<id>]]`).
 pub(crate) fn player_uuid(marker: &str) -> Option<u128> {
     player_parts(marker).map(|(uuid, _)| uuid)
@@ -422,6 +443,17 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         ],
         (false, "data-component-type") => &["net/minecraft/core/component/DataComponentType"],
         (false, "player-list") => &["net/minecraft/server/players/PlayerList"],
+        (false, "server-owned") if key == "game/server-owned/ops" => &[
+            "net/minecraft/server/players/ServerOpList",
+            "net/minecraft/server/players/StoredUserList",
+        ],
+        (false, "server-owned") if key == "game/server-owned/scoreboard" => &[
+            "net/minecraft/server/ServerScoreboard",
+            "net/minecraft/world/scores/Scoreboard",
+        ],
+        (false, "server-owned") if key.starts_with("game/server-owned/play/") => {
+            &["net/minecraft/server/network/ServerGamePacketListenerImpl"]
+        }
         (false, "commands") => &["net/minecraft/commands/Commands"],
         (false, "world-border") => &["net/minecraft/world/level/border/WorldBorder"],
         (false, "fluid") if key == "game/fluid/minecraft:empty" => {
@@ -820,6 +852,7 @@ pub fn ends_with_the_server(handle: &HostRef) -> bool {
             family,
             "server"
                 | "player-list"
+                | "server-owned"
                 | "commands"
                 | "rules"
                 | "registries"
