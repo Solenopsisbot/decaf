@@ -157,8 +157,8 @@ property on the Fabric `run` and `ticks` CLI. Following resolution, each exact
 comma-separated mod ID moves to the end in turn. Case and whitespace matter.
 Aliases and unknown IDs have no effect on order. Nested mods move independently
 of their parents. The final mention of a repeated ID determines its position.
-When a selected jar matches, Decaf orders provider URLs by mod ID and applies
-the moves. With no jar match the existing roots-first classpath is preserved.
+Decaf orders provider URLs by mod ID, interleaving root and nested jars,
+then applies the moves. An unset property and unmatched IDs preserve ID order.
 MixinExtras remains parent-loaded and its config follows the requested order.
 The raw property is visible to plugins, participates in the rewrite cache key
 and appears as `fabric_load_late` in the report. Embedded launches keep their

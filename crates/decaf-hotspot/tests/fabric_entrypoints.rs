@@ -183,6 +183,54 @@ fn phase<'a>(report: &'a Value, stage: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {stage} phase: {report}"))
 }
 
+/// Loader 0.20.1 finishModLoading adds aardvark before zulu even when the former
+/// is nested. Both paths supply Winner, so the class actually defined is observable.
+#[test]
+fn fabric_class_path_interleaves_nested_providers_even_without_load_late() {
+    let work = work("nested-class-path");
+    let rt = runtime(&work);
+    let winner = |value: &str| {
+        let source = write(
+            &work.0.join("Winner.java"),
+            &format!(
+                r#"public class Winner {{
+                    public static void check() {{ throw new AssertionError("OBSERVED {value}"); }}
+                }}"#
+            ),
+        );
+        javac(&[], &[source], &rt.fixture);
+        ("Winner.class", class(&rt.fixture, "Winner.class"))
+    };
+    let child = jar(
+        json!({"schemaVersion":1,"id":"aardvark","version":"1"}),
+        vec![winner("nested")],
+    );
+    let root = work.0.join("zulu.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"zulu","version":"1","jars":[{"file":"child.jar"}],
+                   "entrypoints":{"check":["Winner::check"]}}),
+            vec![winner("root"), ("child.jar", child)],
+        ),
+    )
+    .unwrap();
+    for (args, expected) in [
+        (&[][..], "nested"),
+        (&["--fabric-load-late", "absent"], "nested"),
+        (&["--fabric-load-late", "aardvark"], "root"),
+    ] {
+        let report = launch_with_args(&rt, &[&root], "check", false, args);
+        assert!(
+            report["failed"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("OBSERVED {expected}")),
+            "{report}"
+        );
+    }
+}
+
 /// The stage and the loader query must agree, including the nested provider. A repeated
 /// id moves again, whereas a provided alias, wrong case and leading space never match.
 #[test]
