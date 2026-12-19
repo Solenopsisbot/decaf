@@ -261,3 +261,55 @@ impl State {
         })))
     }
 }
+
+// Registry.byNameCodec encodes registered values through wrapAsHolder,
+// reference.key().identifier() and RegistrationInfo.BUILT_IN. The private
+// DFU graph only needs that identifier. Never call mod equality or follow
+// a guessed default for an unregistered item.
+pub(super) extern "system" fn vanilla_item_key<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    registry: JObject<'l>,
+    item: JObject<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "registry codec item key".into(),
+        |s, env| {
+            if registry.is_null()
+                || item.is_null()
+                || !s.facts.pinned_fabric_surface()
+                || !s.routes.uses_facts(&s.facts)
+            {
+                return Ok(std::ptr::null_mut());
+            }
+            let describe = |s: &mut State,
+                            env: &mut JNIEnv<'l>,
+                            object: &JObject|
+             -> Result<Option<Value>, Fail> {
+                let Answer::Long(id) =
+                    s.upcall(env, Upcall::Describe, &[JValue::Object(object).as_jni()])?
+                else {
+                    return Err(Fail::Jni);
+                };
+                Ok(s.handles
+                    .get(id)
+                    .filter(|_| !s.handles.java_origin(id))
+                    .cloned())
+            };
+            let (Some(registry), Some(item)) =
+                (describe(s, env, &registry)?, describe(s, env, &item)?)
+            else {
+                return Ok(std::ptr::null_mut());
+            };
+            let Some(key) = s.backend.host().vanilla_item_codec_key(&registry, &item) else {
+                return Ok(std::ptr::null_mut());
+            };
+            Ok(
+                s.encode_value(env, key, "Lnet/minecraft/resources/Identifier;")?
+                    .into_raw(),
+            )
+        },
+    )
+}

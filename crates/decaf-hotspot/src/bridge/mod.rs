@@ -12264,6 +12264,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             carrier_get_class as *mut std::ffi::c_void,
         ),
         native(
+            "vanillaItemKey",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::vanilla_item_key as *mut std::ffi::c_void,
+        ),
+        native(
             "setComponentCodec",
             "(Ljava/lang/Object;I)Z",
             set_component_codec as *mut std::ffi::c_void,

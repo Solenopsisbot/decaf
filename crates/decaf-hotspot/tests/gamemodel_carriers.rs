@@ -8718,6 +8718,11 @@ public class RegistryCodec {{
         r#"
         Codec next = BuiltInRegistries.SOUND_EVENT.byNameCodec();
         Codec defaulted = BuiltInRegistries.ITEM.byNameCodec();
+        var result = BuiltInRegistries.ITEM.byNameCodec().encodeStart(JsonOps.INSTANCE, net.minecraft.world.item.Items.DIAMOND_PICKAXE);
+        var expected = Codec.STRING.stable().flatComapMap(x -> x, com.mojang.serialization.DataResult::success)
+                .encodeStart(JsonOps.INSTANCE, "minecraft:diamond_pickaxe");
+        if (!result.getOrThrow().equals(expected.getOrThrow()) || result.lifecycle() != expected.lifecycle())
+            throw new AssertionError("vanilla item registry " + result);
         if (codec == next || codec.equals(next) || codec == defaulted)
             throw new AssertionError("byNameCodec reused a wrapper");
         String shape = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]";
@@ -8771,6 +8776,10 @@ public class RegistryCodec {{
         "{holder}"
     );
     for (name, body) in [
+        (
+            "item_registry_unknown",
+            "((Codec)BuiltInRegistries.ITEM.byNameCodec()).encodeStart(JsonOps.INSTANCE, new Object());",
+        ),
         (
             "registry_decode",
             r#"codec.parse(JsonOps.INSTANCE, new JsonPrimitive("demo:type"));"#,

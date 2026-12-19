@@ -700,6 +700,21 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
     Some(id)
 }
 
+impl crate::StdHost {
+    /// 26.3 Items identities proved by the captured Java 25 field table.
+    /// A conflicting observed registration cannot establish a stable lifecycle.
+    pub fn vanilla_item_codec_key(&self, registry: &Value, item: &Value) -> Option<Value> {
+        if registry != &crate::host_registry::registry("minecraft:item") {
+            return None;
+        }
+        let id = vanilla_value_id("minecraft:item", item)?;
+        if self.observed_registry_entry("minecraft:item", id).is_some() {
+            return None;
+        }
+        Some(host_ids::identifier_of_text(id))
+    }
+}
+
 fn registry_call(
     host: &mut StdHost,
     r: &MethodRef,

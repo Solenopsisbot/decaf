@@ -128,6 +128,8 @@ public final class Bridge {
         return setComponentCodec(builder, source == 1 && !network ? 3 : source);
     }
 
+    static native Object vanillaItemKey(Object registry, Object item);
+
     private static native boolean setComponentCodec(Object builder, int source);
 
     /** A shim static field read ({@code getstatic} rewritten to an accessor). */

@@ -1453,7 +1453,7 @@ public final class DfuCodecs {
     /**
      * Builds the exact MC 26.3 {@code Registry.byNameCodec()} / {@code holderByNameCodec()} DFU
      * wrapper chain ({@code Identifier.CODEC.comapFlatMap(...).mapResult(WithLifecycle[Registry$$Lambda ...]).flatComapMap(...)})
-     * whose decode/encode callbacks count and refuse {@code owner#name desc}.
+     * whose unsupported data operations count and refuse {@code owner#name desc}.
      */
     private static Object buildRegistryByNameLazyCodec(
             Class<?> codecCls,
@@ -1486,7 +1486,7 @@ public final class DfuCodecs {
      * flatComapMap. Only their deferred lookup functions differ.
      * Fresh wrapper for the inherited Registry default method. Keep the actual
      * registry in the lifecycle function, just as its capturing lambda does.
-     * The existing registry leaf counts and refuses any encode or decode. */
+     * Only verified vanilla Items can be encoded. Other data use remains counted. */
     public static Object registryByNameCodec(Object registry, boolean defaulted, boolean holder) throws Throwable {
         ClassLoader parent = DfuCodecs.class.getClassLoader();
         Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
@@ -1517,6 +1517,21 @@ public final class DfuCodecs {
         Function<Object, Object> refuseEncode = raw -> {
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Encoder#encode");
         };
+        // For a proven vanilla Items reference the two encode functions
+        // reduce to success(reference.key().identifier()) and identity.
+        // The holder never escapes this graph. CoApply uses BUILT_IN's
+        // stable lifecycle before the outer flatComapMap combines results.
+        boolean byName = registry != null && name.equals("byNameCodec");
+        Function<Object, Object> entryKey = raw -> {
+            if (byName && Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()) {
+                Object key = Bridge.vanillaItemKey(registry, raw);
+                if (key != null) {
+                    try { return invokeUnwrapped(dataResultCls.getMethod("success", Object.class), null, key); }
+                    catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+                }
+            }
+            return refuseEncode.apply(raw);
+        };
         Function<Object, Object> regLc = newRegistryLifecycleFunction(owner, name, desc, registry);
         InvocationHandler withLcHandler = (proxy, method, args) -> {
             String mn = method.getName();
@@ -1529,13 +1544,18 @@ public final class DfuCodecs {
             if ("hashCode".equals(mn) && method.getParameterCount() == 0) {
                 return System.identityHashCode(proxy);
             }
+            if (byName && "coApply".equals(mn) && args.length == 3) {
+                Class<?> lifecycle = Class.forName("com.mojang.serialization.Lifecycle", false, parent);
+                Object stable = invokeUnwrapped(lifecycle.getMethod("stable"), null);
+                return invokeUnwrapped(dataResultCls.getMethod("setLifecycle", lifecycle), args[2], stable);
+            }
             throw Bridge.countAndRefuse(owner, name, desc, "com/mojang/serialization/Codec$ResultFunction#" + mn);
         };
         Object withLifecycle = Proxy.newProxyInstance(
                 resultFnCls.getClassLoader(), new Class<?>[] {resultFnCls}, withLcHandler);
-        Object refCodec = invokeUnwrapped(comapFlatMap, idCodec, refuseDecode, refuseEncode);
+        Object refCodec = invokeUnwrapped(comapFlatMap, idCodec, refuseDecode, Function.identity());
         Object lcCodec = invokeUnwrapped(mapResult, refCodec, withLifecycle);
-        return invokeUnwrapped(flatComapMap, lcCodec, refuseDecode, refuseEncode);
+        return invokeUnwrapped(flatComapMap, lcCodec, refuseDecode, entryKey);
     }
 
     /**
