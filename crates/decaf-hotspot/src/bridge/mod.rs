@@ -6406,6 +6406,26 @@ fn same_constant(value: &Value, constant: &Value) -> bool {
     }
 }
 
+// Public no-argument primitive getters declared by EntityType in 26.3.
+// Inherited Object methods such as hashCode still use ordinary dispatch.
+fn entity_setting_getter(name: &str, descriptor: &str) -> bool {
+    matches!(
+        (name, descriptor),
+        (
+            "canSerialize"
+                | "canSummon"
+                | "fireImmune"
+                | "canSpawnFarFromPlayer"
+                | "hasUpdateInterval"
+                | "trackDeltas"
+                | "isAllowedInPeaceful"
+                | "onlyOpCanSetNbt",
+            "()Z"
+        ) | ("clientTrackingRange" | "updateInterval", "()I")
+            | ("getWidth" | "getHeight", "()F")
+    )
+}
+
 impl Backend {
     /// Reserve a number just as an allocating upcall does. A separate high range
     /// cannot tell us where an object came from: a collection advances the model's
@@ -6857,7 +6877,7 @@ impl Backend {
         if route.kind == RouteKind::Virtual
             && r.owner == "net/minecraft/world/entity/EntityType"
             && args.is_empty()
-            && matches!(r.descriptor.as_str(), "()Z" | "()I" | "()F")
+            && entity_setting_getter(&r.name, &r.descriptor)
             && matches!(receiver, Some(Value::Host(h)) if h.is_vanilla_entity_type() || self.host().is_built_entity_type(h))
         {
             self.session()

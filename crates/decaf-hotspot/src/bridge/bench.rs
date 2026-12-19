@@ -1767,6 +1767,17 @@ mod tests {
     }
 
     #[test]
+    fn entity_settings_exclude_inherited_object_methods() {
+        use super::super::entity_setting_getter;
+        assert!(!entity_setting_getter("hashCode", "()I"));
+        assert!(!entity_setting_getter("getWidth", "()I"));
+        assert!(!entity_setting_getter("canSummon", "(I)Z"));
+        assert!(entity_setting_getter("canSummon", "()Z"));
+        assert!(entity_setting_getter("clientTrackingRange", "()I"));
+        assert!(entity_setting_getter("getWidth", "()F"));
+    }
+
+    #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn vanilla_entity_type_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
