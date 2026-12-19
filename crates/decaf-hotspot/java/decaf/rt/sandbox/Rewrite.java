@@ -21,7 +21,9 @@ import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.MonitorInstruction;
+import java.lang.classfile.instruction.NewMultiArrayInstruction;
 import java.lang.classfile.instruction.NewObjectInstruction;
+import java.lang.classfile.instruction.NewReferenceArrayInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
@@ -139,7 +141,7 @@ public final class Rewrite {
 
     /** Cheap O(1) checks that do not require hierarchy resolution or site cache lookups. */
     public boolean fastNeeds(CodeElement element) {
-        if (placeholderUse(element)) return true;
+        if (placeholderUse(element) || filteredArray(element) != null) return true;
         return switch (element) {
             case FieldInstruction f -> consoleField(f) || deniedField(f) || guardedLibraryField(f);
             case TypeCheckInstruction t -> executorCast(t);
@@ -446,7 +448,60 @@ public final class Rewrite {
         return i.opcode() == Opcode.INVOKEINTERFACE && decaf.rt.GameMixins.added(i.owner().asInternalName());
     }
 
+    private static String filteredArray(CodeElement element) {
+        String name = switch (element) {
+            case NewReferenceArrayInstruction a -> a.componentType().asInternalName();
+            case NewMultiArrayInstruction a -> a.arrayType().asInternalName();
+            case LoadConstantInstruction c when c.constantValue() instanceof ClassDesc t && t.isArray()
+                    -> t.descriptorString();
+            default -> null;
+        };
+        if (name == null) return null;
+        String iface = DecafNames.element(name);
+        return decaf.rt.GameMixins.added(iface) ? iface : null;
+    }
+
+    // Check before invokedynamic on each evaluation. Throwing from the bootstrap
+    // itself would cache a linkage failure and lose attribution on later visits.
+    private static String filteredType(ClassDesc type) {
+        while (type.isArray()) type = type.componentType();
+        if (type.isPrimitive()) return null;
+        String name = type.descriptorString();
+        String iface = name.substring(1, name.length() - 1);
+        return decaf.rt.GameMixins.added(iface) ? iface : null;
+    }
+
+    private static String filteredSignature(MethodTypeDesc signature) {
+        for (ClassDesc parameter : signature.parameterList()) {
+            String iface = filteredType(parameter);
+            if (iface != null) return iface;
+        }
+        return filteredType(signature.returnType());
+    }
+
+    private static String filteredLambda(InvokeDynamicInstruction site) {
+        if (!isLambda(site.bootstrapMethod())) return null;
+        String iface = filteredSignature(site.typeSymbol());
+        if (iface != null) return iface;
+        for (ConstantDesc argument : site.bootstrapArgs()) {
+            iface = switch (argument) {
+                case MethodTypeDesc type -> filteredSignature(type);
+                case DirectMethodHandleDesc target -> filteredSignature(target.invocationType());
+                case ClassDesc marker -> filteredType(marker);
+                default -> null;
+            };
+            if (iface != null) return iface;
+        }
+        return null;
+    }
+
     public boolean rewrite(CodeBuilder code, CodeElement element) {
+        String filtered = element instanceof InvokeDynamicInstruction site ? filteredLambda(site) : filteredArray(element);
+        if (filtered != null) {
+            code.ldc(filtered).ldc(element instanceof InvokeDynamicInstruction ? "lambda" : "array")
+                    .invokestatic(ClassDesc.of("decaf.rt.GameMixins"),
+                            "requireWoven", MethodTypeDesc.of(CD_void, CD_String, CD_String));
+        }
         // A caller compiled against an injected interface can use invokeinterface
         // without any preceding checkcast. Keep its actual verifier stack intact.
         if (element instanceof InvokeInstruction call && (gameInterface(call) || handleConversion(call))) {

@@ -562,6 +562,13 @@ public final class LibraryGen {
             if (action == Policy.Action.GUARD && declared.equals("java/lang/Class") && !name.equals("newInstance")) {
                 return;
             }
+            // Like Class queries, the filtered-component check is for a mod
+            // site. A library allocating its own arrays has no host effect.
+            // Preserve all other sinks, including reflective Array.set.
+            if (action == Policy.Action.GUARD
+                    && (declared.equals("java/lang/reflect/Array") && name.equals("newInstance")
+                        || declared.equals("java/util/Arrays") && (name.equals("copyOf") || name.equals("copyOfRange"))
+                            && desc.contains("Ljava/lang/Class;"))) return;
             sink(from, action, declared + "#" + name + desc);
         } else if (classes.containsKey(declared)) {
             // A COUNT or REFUSE family is a sink even when the jars hold it (io/netty/util/ beside

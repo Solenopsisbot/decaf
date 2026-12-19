@@ -1,5 +1,7 @@
 package decaf.rt;
 
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -8,8 +10,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Modifier;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A filtered Mixin cannot add a child-loader interface to an already defined parent
@@ -34,7 +39,7 @@ public final class GameMixins {
         Map<String, Missing> direct = new HashMap<>();
         for (Missing row : rows) {
             for (String iface : row.interfaces) {
-                byInterface.computeIfAbsent(iface, k -> new HashMap<>()).putIfAbsent(row.target, row);
+                byInterface.computeIfAbsent(iface, k -> new LinkedHashMap<>()).putIfAbsent(row.target, row);
                 direct.putIfAbsent(row.target, row);
             }
         }
@@ -74,6 +79,61 @@ public final class GameMixins {
     private static boolean added(Class<?> type) {
         while (type.isArray()) type = type.componentType();
         return type.isInterface() && added(type.getName().replace('.', '/'));
+    }
+
+    // A mixin can repeat a relationship the parent already has (including
+    // through a superclass). Inspect parent bytes without defining any class.
+    private static final Map<String, Set<String>> inherited = new ConcurrentHashMap<>();
+
+    private static Set<String> inherited(String target) {
+        Set<String> names = new HashSet<>();
+        collect(target.replace('.', '/'), names);
+        return Set.copyOf(names);
+    }
+
+    private static void collect(String name, Set<String> names) {
+        if (!names.add(name) || name.equals("java/lang/Object")) return;
+        try (var in = GameMixins.class.getResourceAsStream("/" + name + ".class")) {
+            if (in == null) return;
+            var model = ClassFile.of().parse(in.readAllBytes());
+            model.superclass().ifPresent(parent -> collect(parent.asInternalName(), names));
+            for (var iface : model.interfaces()) collect(iface.asInternalName(), names);
+        } catch (IOException | IllegalArgumentException unavailable) {
+            // Missing edges cannot establish that the relationship already exists.
+        }
+    }
+
+    // JDK code may perform the eventual store or cast without a mod frame.
+    // Attribute the refusal to the first selected contributor for this interface.
+    public static void requireWoven(String iface, String operation) {
+        var targets = index.byInterface.get(iface);
+        if (targets == null) return;
+        for (Missing row : targets.values()) {
+            if (!inherited.computeIfAbsent(row.target, GameMixins::inherited).contains(iface))
+                throw row.refusal(operation + " " + iface);
+        }
+    }
+
+    public static void requireWoven(Class<?> type, String operation) {
+        if (type != null && added(type)) {
+            while (type.isArray()) type = type.componentType();
+            requireWoven(type.getName().replace('.', '/'), operation);
+        }
+    }
+
+    // Combinators can hide the original signature behind an erased handle.
+    public static void combinator(String name, Object[] arguments) {
+        if (index.direct.isEmpty()) return;
+        for (Object argument : arguments) {
+            if (argument instanceof Class<?> type) requireWoven(type, name);
+            if (argument instanceof MethodHandle handle) signature(handle.type(), name);
+            if (argument instanceof MethodType type) signature(type, name);
+        }
+    }
+
+    private static void signature(MethodType type, String name) {
+        requireWoven(type.returnType(), name);
+        for (Class<?> parameter : type.parameterList()) requireWoven(parameter, name);
     }
 
     public static void receiver(Object value, String iface) {
@@ -148,6 +208,10 @@ public final class GameMixins {
     public static MethodHandle adapt(MethodHandle handle, MethodType requested) {
         if (handle == null || requested == null || index.direct.isEmpty()) return handle;
         MethodType actual = handle.type();
+        if (handle.isVarargsCollector()) {
+            signature(actual, "varargs");
+            signature(requested, "varargs");
+        }
         if (actual.equals(requested) || actual.parameterCount() != requested.parameterCount()) return handle;
         MethodHandle result = handle;
         if (narrows(actual.returnType(), requested.returnType())) {
@@ -163,7 +227,11 @@ public final class GameMixins {
     }
 
     public static MethodHandle generic(MethodHandle handle) {
-        if (handle == null || index.direct.isEmpty() || handle.isVarargsCollector()) return handle;
+        if (handle == null || index.direct.isEmpty()) return handle;
+        if (handle.isVarargsCollector()) {
+            signature(handle.type(), "varargs");
+            return handle;
+        }
         return adapt(handle, MethodType.genericMethodType(handle.type().parameterCount()));
     }
 

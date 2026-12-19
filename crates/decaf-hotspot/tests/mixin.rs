@@ -9778,7 +9778,10 @@ fn filtered_game_interfaces_refuse_observations() {
     };
     let parent = [
         ("MobCategory", "enum MobCategory { MONSTER }"),
-        ("MinecraftServer", "class MinecraftServer {}"),
+        (
+            "MinecraftServer",
+            "class MinecraftServer implements Runnable { public void run() {} }",
+        ),
         (
             "ServerLevel",
             "class ServerLevel implements decaf.rt.UnknownClassCarrier {}",
@@ -9801,7 +9804,7 @@ fn filtered_game_interfaces_refuse_observations() {
     rt.compile_with(&[
         ("demo/IMobCategory.java", "package demo; public interface IMobCategory { static IMobCategory of(Object value) { return (IMobCategory)value; } }"),
         ("demo/Parent.java","package demo; public interface Parent {}"),
-        ("demo/MinecraftServerExt.java","package demo; public interface MinecraftServerExt extends Parent {}"),
+        ("demo/MinecraftServerExt.java","package demo; public interface MinecraftServerExt extends Parent { default int bar() { return 42; } }"),
         ("demo/ServerLevelExt.java","package demo; public interface ServerLevelExt {}"),
         ("patch/Level.java","package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.ServerLevel.class) public class Level implements demo.ServerLevelExt {}"),
         ("demo/Soft.java","package demo; public interface Soft {}"),
@@ -9809,7 +9812,7 @@ fn filtered_game_interfaces_refuse_observations() {
         ("patch/Server.java",r#"package patch; import org.spongepowered.asm.mixin.*;
 @Mixin(net.minecraft.MinecraftServer.class)
 @Implements(@Interface(iface=demo.Soft.class, prefix="soft$"))
-public class Server implements demo.MinecraftServerExt {}"#),
+public class Server implements demo.MinecraftServerExt, Runnable { public void run() {} }"#),
         ("patch/Access.java",r#"package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.MinecraftServer.class)
 public interface Access { @org.spongepowered.asm.mixin.gen.Accessor("port") int getPort(); }"#),
         ("demo/Check.java",r#"package demo;
@@ -9864,8 +9867,55 @@ public class Check {
     public static void reflectedArray() { java.lang.reflect.Array.set(new MinecraftServerExt[1], 0, server); }
     public static void store() { Object[] a = new MinecraftServerExt[1]; a[0] = server; }
     public static void copy() { System.arraycopy(new Object[]{server}, 0, new MinecraftServerExt[1], 0, 1); }
+    public static void listArray() { java.util.List.of(server).toArray(new MinecraftServerExt[0]); }
+    public static void typedCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, MinecraftServerExt[].class); }
+    public static void streamArray() { java.util.stream.Stream.of(server).toArray(MinecraftServerExt[]::new); }
+    public static void fill() { java.util.Arrays.fill(new MinecraftServerExt[1], server); }
+    public static void multi() { Object a = new MinecraftServerExt[1][2]; }
+    public static void partial() { Object a = new MinecraftServerExt[1][]; }
+    public static void literalArray() { Class<?> type = MinecraftServerExt[][].class; }
+    public static void constructorArray() { MethodHandles.arrayConstructor(ext.arrayType()); }
+    public static void dynamicArray() { java.lang.reflect.Array.newInstance(ext, 1); }
+    public static void dimensions() { java.lang.reflect.Array.newInstance(ext, 1, 2); }
+    public static void dynamicCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, ext.arrayType().asSubclass(Object[].class)); }
+    public static void erasedReference() {
+        java.util.function.Function<MinecraftServerExt, Integer> ref = MinecraftServerExt::bar;
+        ((java.util.function.Function)ref).apply(server);
+    }
+    public static void erasedLambda() {
+        java.util.function.Function<MinecraftServerExt, Integer> ref = x -> x.bar();
+        ((java.util.function.Function)ref).apply(server);
+    }
+    public static void explicit() throws Throwable {
+        MethodHandles.explicitCastArguments(MethodHandles.identity(ext), MethodType.genericMethodType(1)).invoke(server);
+    }
+    public static void spread() throws Throwable {
+        MethodHandles.identity(ext).asSpreader(Object[].class, 1).invoke(new Object[]{server});
+    }
+    public static void collect() {
+        MethodHandles.identity(Object[].class).asCollector(ext.arrayType(), 1);
+    }
+    public static void varargs() throws Throwable {
+        MethodHandles.identity(ext.arrayType()).asVarargsCollector(ext.arrayType()).invokeWithArguments(server);
+    }
+    public static void acceptMany(MinecraftServerExt... values) {}
+    public static void implicitVarargs() throws Throwable {
+        MethodHandles.lookup().findStatic(Check.class, "acceptMany",
+            MethodType.methodType(void.class, ext.arrayType())).invokeWithArguments(server);
+    }
+    public static void proxy() {
+        MethodHandleProxies.asInterfaceInstance(ext, MethodHandles.identity(Object.class));
+    }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
+        if (java.lang.reflect.Array.newInstance(String.class, 1).getClass() != String[].class
+                || java.util.Arrays.copyOf(new Object[]{"a"}, 1, String[].class)[0] != "a"
+                || MethodHandles.identity(String.class).asSpreader(Object[].class, 1).type().parameterCount() != 1)
+            throw new AssertionError("unrelated component or adapter");
+        Runnable[] inherited = new Runnable[1];
+        java.util.function.Consumer<Runnable> run = Runnable::run;
+        inherited[0] = (Runnable) server;
+        run.accept(inherited[0]);
         if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
                 || !(server instanceof MinecraftServer) || IntegratedServer.class.getInterfaces().length != 0
                 || ext.isAssignableFrom(String.class)) throw new AssertionError();
@@ -9902,6 +9952,25 @@ public class Check {
         "reflectedArray",
         "store",
         "copy",
+        "listArray",
+        "typedCopy",
+        "streamArray",
+        "fill",
+        "multi",
+        "partial",
+        "literalArray",
+        "constructorArray",
+        "dynamicArray",
+        "dimensions",
+        "dynamicCopy",
+        "erasedReference",
+        "erasedLambda",
+        "explicit",
+        "spread",
+        "collect",
+        "varargs",
+        "implicitVarargs",
+        "proxy",
         "caught",
     ];
     let entries: Vec<_> = checks

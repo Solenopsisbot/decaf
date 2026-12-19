@@ -530,7 +530,10 @@ final class Policy {
                 default -> other(owner, name, type);
             };
             case "java/nio/charset/CodingErrorAction" -> Action.PASS;
-            case "java/lang/reflect/Array" -> name.equals("set") ? Action.GUARD : Action.PASS;
+            case "java/lang/reflect/Array" -> name.equals("set") || name.equals("newInstance")
+                    ? Action.GUARD : Action.PASS;
+            case "java/util/Arrays" -> (name.equals("copyOf") || name.equals("copyOfRange"))
+                    && type.contains("Ljava/lang/Class;") ? Action.GUARD : other(owner, name, type);
             // hotspot-calls-r3: Proxy#getInvocationHandler is guarded in Boundary so mod/bundled
             // proxies return their exact InvocationHandler identity (dazzleconf in servercore),
             // Decaf stand-in/runtime proxies (e.g. ParallelStreams) are refused, and JDK/parent
@@ -542,7 +545,14 @@ final class Policy {
             case "java/lang/reflect/Method", "java/lang/reflect/Constructor", "java/lang/reflect/Field",
                     "java/lang/reflect/AccessibleObject", "java/lang/reflect/Executable" ->
                     reflectiveOperation(name) ? Action.GUARD : Action.PASS;
-            case "java/lang/invoke/MethodHandles" -> name.equals("privateLookupIn") ? Action.GUARD : Action.PASS;
+            case "java/lang/invoke/MethodHandles" -> switch (name) {
+                case "privateLookupIn", "arrayConstructor", "explicitCastArguments", "spreadInvoker" -> Action.GUARD;
+                default -> Action.PASS;
+            };
+            case "java/lang/invoke/MethodHandle" -> switch (name) {
+                case "asSpreader", "asCollector", "asVarargsCollector", "withVarargs" -> Action.GUARD;
+                default -> other(owner, name, type);
+            };
             case "java/lang/invoke/MethodHandles$Lookup" -> {
                 if (name.startsWith("define")) yield Action.COUNT;
                 if (name.equals("lookupClass")) yield Action.COUNT;

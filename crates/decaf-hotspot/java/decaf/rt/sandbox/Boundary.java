@@ -1393,7 +1393,10 @@ public final class Boundary {
                     }
                     yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
                 }
-                case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
+                case REFUSE -> {
+                    if (owner.equals("java/lang/invoke/MethodHandleProxies")) GameMixins.combinator(name, args);
+                    throw Bridge.refuse(owner + "#" + name + desc);
+                }
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
                 // the same call on a mod's own dispatcher or node runs as written.
                 case MODEL -> GameCommands.member(owner, name)
@@ -1756,6 +1759,10 @@ public final class Boundary {
                         return MixinNodes.getter((MethodHandle) (Object) originalArray.invokeExact(args));
                     }
                 }
+            } else if (isStatic && owner.equals("java/lang/reflect/Array") && name.equals("newInstance")) {
+                GameMixins.requireWoven((Class<?>) args[0], name);
+            } else if (isStatic && owner.equals("java/util/Arrays")) {
+                GameMixins.requireWoven((Class<?>) args[args.length - 1], name);
             } else if (isStatic && owner.equals("java/lang/reflect/Array") && name.equals("set")) {
                 if (args[0] instanceof Object[] array && (int) args[1] >= 0 && (int) args[1] < array.length)
                     GameMixins.check(array.getClass().componentType(), args[2]);
@@ -1786,9 +1793,11 @@ public final class Boundary {
                 }
             } else if (isStatic && owner.equals("java/lang/invoke/LambdaMetafactory")) {
                 if (!localLambda(args)) throw Bridge.refuse(owner + "#" + name + desc);
-            } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
+            } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles") && name.equals("privateLookupIn")) {
                 Class<?> target = (Class<?>) args[0];
                 if (!isRealMixinLookupTarget(target)) requireLocal(target);
+            } else if (owner.equals("java/lang/invoke/MethodHandles") || owner.equals("java/lang/invoke/MethodHandle")) {
+                GameMixins.combinator(name, args);
             } else if (receiver instanceof Module module && name.equals("addReads")) {
                 // docs/hotspot/sandbox.md ("Reflection and module reads"): only the caller's own
                 // mod-loader unnamed module (matches Fabric Knot's single unnamed module, where
