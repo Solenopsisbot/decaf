@@ -20934,6 +20934,10 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
             &["NONE", "SMALL", "LARGE"]
         }
         "net/minecraft/world/level/block/state/properties/BedPart" => &["HEAD", "FOOT"],
+        // w1220-p1 offline capture of the 26.3 server: declaration order, every constant's
+        // class is the enum itself (no constant bodies), and each field holds its constant.
+        bootstrap_constants::PUSH_REACTION => bootstrap_constants::PUSH_REACTION_CONSTANTS,
+        bootstrap_constants::OFFSET_TYPE => bootstrap_constants::OFFSET_TYPE_CONSTANTS,
         "net/minecraft/world/level/block/state/properties/BellAttachType" => {
             &["FLOOR", "CEILING", "SINGLE_WALL", "DOUBLE_WALL"]
         }

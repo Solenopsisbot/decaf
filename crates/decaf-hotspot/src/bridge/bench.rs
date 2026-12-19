@@ -2808,9 +2808,23 @@ mod tests {
     #[test]
     fn only_captured_map_color_keys_are_canonical_and_pinned() {
         let mut state = State::new(StdHost::with_counted_history(), Facts::default());
-        for key in ["ICE", "WATER", "ice", "WOOD", "COLOR_GRAY", "UNKNOWN", ""] {
+        // w1220-p1: all 62 captured 26.3 names are canonical; other spellings are not.
+        for key in [
+            "ICE",
+            "WATER",
+            "ice",
+            "WOOD",
+            "COLOR_GRAY",
+            "STONE",
+            "PLANT",
+            "TERRACOTTA_RED",
+            "RAW_IRON",
+            "NONE",
+            "UNKNOWN",
+            "",
+        ] {
             let color = HostRef::new(HostKind::MapColor, key);
-            let captured = matches!(key, "ICE" | "WATER" | "WOOD" | "COLOR_GRAY");
+            let captured = !matches!(key, "ice" | "UNKNOWN" | "");
             assert_eq!(color.canonical(), captured);
             assert_eq!(state.should_session_pin(&Value::Host(color)), captured);
         }
@@ -2877,7 +2891,8 @@ mod tests {
                 }
                 previous = held;
                 with(|s| {
-                    let forged = Value::Host(HostRef::new(HostKind::MapColor, "GRASS"));
+                    // Not a 26.3 constant (w1220-p1 capture): no identity to forge.
+                    let forged = Value::Host(HostRef::new(HostKind::MapColor, "NOT_A_COLOR"));
                     assert!(matches!(
                         s.encode_value(env, forged, &format!("L{color};")),
                         Err(Fail::Refuse(_))
@@ -2888,13 +2903,16 @@ mod tests {
                     .and_then(|v| v.l())
                     .map_err(|_| crate::java_error(env))?;
                 assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                // w1220-p1: every captured MapColor and SoundType constant now keeps its own
+                // identity, so these reads are values rather than counted placeholders. The
+                // setter still returns the builder itself.
                 for (owner, method) in [(color, "mapColor"), (sound, "sound")] {
                     let value = env
                         .call_static_method(owner, "$decaf$get$GRASS", format!("()L{owner};"), &[])
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(
-                        env.call_static_method(
+                        !env.call_static_method(
                             "decaf/rt/Placeholders",
                             "isPlaceholder",
                             "(Ljava/lang/Object;)Z",
@@ -2903,6 +2921,9 @@ mod tests {
                         .and_then(|v| v.z())
                         .map_err(|_| crate::java_error(env))?
                     );
+                    for other in previous.iter().chain(&held) {
+                        assert!(!env.is_same_object(&value, other).unwrap());
+                    }
                     let answer = env
                         .call_method(
                             &builder,
@@ -2913,22 +2934,11 @@ mod tests {
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(env.is_same_object(&builder, &answer).unwrap());
-                    let site = env.new_string("java/lang/Object#hashCode()I").unwrap();
-                    assert!(
-                        env.call_static_method(
-                            "decaf/rt/Placeholders",
-                            "check",
-                            "(Ljava/lang/Object;Ljava/lang/String;)V",
-                            &[JValue::Object(&value), JValue::Object(&site)]
-                        )
-                        .is_err()
-                    );
-                    let error = crate::java_error(env);
-                    assert!(error.contains(&format!("{owner}#GRASS")), "{error}");
                 }
-                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 2);
-                // Enum constants are real JVM objects. The conversion to a
-                // host argument counts this field once and caches the result.
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                // Enum constants are real JVM objects. PushReaction is now a modelled game
+                // enum (captured declaration order), so the conversion to a host argument no
+                // longer counts, and the setter still returns the builder.
                 let reaction = "net/minecraft/world/level/material/PushReaction";
                 let popped = env
                     .get_static_field(reaction, "POPPED", format!("L{reaction};"))
@@ -2945,7 +2955,7 @@ mod tests {
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(env.is_same_object(&builder, &answer).unwrap());
-                    assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 3);
+                    assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
                 }
                 // Identity alone cannot implement the delayed
                 // dye.getMapColor() function on an unregistered builder.
@@ -2966,7 +2976,7 @@ mod tests {
                     error.contains("#mapColor(Lnet/minecraft/world/item/DyeColor;"),
                     "{error}"
                 );
-                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 4);
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 1);
                 Ok(())
             })
             .unwrap();

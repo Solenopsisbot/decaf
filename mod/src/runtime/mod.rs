@@ -20937,6 +20937,10 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
             &["NONE", "SMALL", "LARGE"]
         }
         "net/minecraft/world/level/block/state/properties/BedPart" => &["HEAD", "FOOT"],
+        // w1220-p1 offline capture of the 26.3 server: declaration order, every constant's
+        // class is the enum itself (no constant bodies), and each field holds its constant.
+        bootstrap_constants::PUSH_REACTION => bootstrap_constants::PUSH_REACTION_CONSTANTS,
+        bootstrap_constants::OFFSET_TYPE => bootstrap_constants::OFFSET_TYPE_CONSTANTS,
         "net/minecraft/world/level/block/state/properties/BellAttachType" => {
             &["FLOOR", "CEILING", "SINGLE_WALL", "DOUBLE_WALL"]
         }
@@ -72059,6 +72063,8 @@ mod vendored_jdk_interface_methods_25_tsv;
 mod vendored_jdk_text_oracle_json;
 #[path = "live_menu_item_hooks_java25.txt.rs"]
 mod vendored_live_menu_item_hooks_java25_txt;
+#[path = "map_colors_26_3.tsv.rs"]
+mod vendored_map_colors_26_3_tsv;
 #[path = "menu_models_oracle.txt.rs"]
 mod vendored_menu_models_oracle_txt;
 #[path = "nested_jars_cases.txt.rs"]
@@ -72069,6 +72075,8 @@ mod vendored_nested_jars_java25_txt;
 mod vendored_nested_jars_predicate_java25_txt;
 #[path = "review579_nested_real_java25.txt.rs"]
 mod vendored_review579_nested_real_java25_txt;
+#[path = "sound_types_26_3.tsv.rs"]
+mod vendored_sound_types_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]

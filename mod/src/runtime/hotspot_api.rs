@@ -2662,7 +2662,15 @@ mod tests {
 
     #[test]
     fn counted_block_fields_can_be_stored_but_not_observed() {
-        let mut session = empty_session();
+        // A NeoForge game surface keeps every MapColor but ICE and WATER, and every SoundType,
+        // counted (`get_static`'s bootstrap gate), so these reads are still opaque sources.
+        // On Fabric the captured constants answer exactly instead
+        // (`captured_constants_are_exact_values_not_counted_sources`).
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new().with_neoforge_game_classes(true),
+            Arc::new(Routes::default()),
+        );
         let mut ctx = session.enter();
         let member = |owner: &str, name: &str, descriptor: &str| MethodRef {
             owner: owner.into(),
@@ -2722,12 +2730,6 @@ mod tests {
                 uncarried::OPAQUE_SOUND_TYPE,
             ),
             (
-                "net/minecraft/world/level/material/PushReaction",
-                "POPPED",
-                "pushReaction",
-                uncarried::OPAQUE_PUSH_REACTION,
-            ),
-            (
                 bootstrap_constants::MAP_COLOR,
                 "COLOR_BLUE",
                 "mapColor",
@@ -2762,7 +2764,7 @@ mod tests {
             ));
             assert_eq!(ctx.host().unknown_host_call_count(), before);
         }
-        assert_eq!(ctx.host().unknown_host_call_count(), 12);
+        assert_eq!(ctx.host().unknown_host_call_count(), 11);
         assert_eq!(
             ctx.host().block_properties(marker).unwrap()["destroyTime"],
             "2"
@@ -2794,7 +2796,144 @@ mod tests {
             .call_member(Access::GetField, field.clone(), Some(&builder), &[])
             .unwrap();
         assert_eq!(unknown_value_call(&answer), Some(field));
-        assert_eq!(ctx.host().unknown_host_call_count(), 13);
+        assert_eq!(ctx.host().unknown_host_call_count(), 12);
+    }
+
+    /// w1220-p1: on the Fabric surface every captured 26.3 `MapColor` and `SoundType` constant
+    /// is its own canonical value (no count), the `PushReaction` and `OffsetType` constants are
+    /// the modelled game enum markers, and each builder setter returns the builder itself while
+    /// keeping its omission charge for the declaration. Numbers are the offline capture's.
+    #[test]
+    fn captured_constants_are_exact_values_not_counted_sources() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let builder = ctx
+            .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+            .unwrap();
+        let marker = expect_ref(&builder).unwrap().to_owned();
+        let color = bootstrap_constants::MAP_COLOR;
+        let sound = bootstrap_constants::SOUND_TYPE;
+        let mut seen = Vec::new();
+        // (owner, field, setter, captured (id, col), omission bit)
+        for (owner, name, setter, numbers, bit) in [
+            (
+                color,
+                "STONE",
+                "mapColor",
+                Some((11, 7_368_816)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                color,
+                "PLANT",
+                "mapColor",
+                Some((7, 31_744)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                color,
+                "COLOR_BLACK",
+                "mapColor",
+                Some((29, 1_644_825)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                color,
+                "TERRACOTTA_WHITE",
+                "mapColor",
+                Some((36, 13_742_497)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (sound, "GRASS", "sound", None, uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "WOOL", "sound", None, uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "EMPTY", "sound", None, uncarried::OPAQUE_SOUND_TYPE),
+        ] {
+            let desc = format!("L{owner};");
+            let field = block_member(owner, name, &desc);
+            let value = ctx
+                .call_member(Access::GetStatic, field.clone(), None, &[])
+                .unwrap();
+            assert!(matches!(&value, Value::Host(h) if h.canonical()), "{name}");
+            assert!(!seen.contains(&value), "{name} aliases an earlier constant");
+            if let Some((id, col)) = numbers {
+                for (int_field, expected) in [("id", id), ("col", col)] {
+                    assert_eq!(
+                        ctx.call_member(
+                            Access::GetField,
+                            block_member(owner, int_field, "I"),
+                            Some(&value),
+                            &[]
+                        )
+                        .unwrap(),
+                        Value::Int(expected),
+                        "{name}.{int_field}"
+                    );
+                }
+            }
+            let answer = ctx
+                .call_member(
+                    Access::Virtual,
+                    block_properties_method(setter, &desc),
+                    Some(&builder),
+                    std::slice::from_ref(&value),
+                )
+                .unwrap();
+            assert_eq!(answer, builder);
+            assert_ne!(
+                ctx.host().block_property_builders[marker.as_str()].uncarried() & bit,
+                0
+            );
+            seen.push(value);
+        }
+        // Enum constants: the modelled marker, in captured declaration order.
+        for (owner, names, setter, bit) in [
+            (
+                bootstrap_constants::PUSH_REACTION,
+                &["PUSH_PULL", "PUSH", "POPPED", "IMMOVEABLE", "IGNORE_ENTITY"][..],
+                "pushReaction",
+                uncarried::OPAQUE_PUSH_REACTION,
+            ),
+            (
+                bootstrap_constants::OFFSET_TYPE,
+                &["NONE", "XZ", "XYZ"][..],
+                "offsetType",
+                uncarried::block_setting("offsetType"),
+            ),
+        ] {
+            let desc = format!("L{owner};");
+            for name in names {
+                let value = ctx
+                    .call_member(
+                        Access::GetStatic,
+                        block_member(owner, name, &desc),
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(value, Value::Ref(Some(format!("enum/{owner}/{name}"))));
+                let answer = ctx
+                    .call_member(
+                        Access::Virtual,
+                        block_properties_method(setter, &desc),
+                        Some(&builder),
+                        std::slice::from_ref(&value),
+                    )
+                    .unwrap();
+                assert_eq!(answer, builder, "{setter}({name})");
+            }
+            assert_ne!(
+                ctx.host().block_property_builders[marker.as_str()].uncarried() & bit,
+                0
+            );
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+        // Not a 26.3 constant: still unknown, still counted.
+        let missing = block_member(color, "NOT_A_COLOR", &format!("L{color};"));
+        let value = ctx
+            .call_member(Access::GetStatic, missing.clone(), None, &[])
+            .unwrap();
+        assert_eq!(unknown_value_call(&value), Some(missing));
+        assert_eq!(ctx.host().unknown_host_call_count(), 1);
     }
 
     fn block_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
