@@ -1,7 +1,8 @@
 # HotSpot JDK boundaries
 
 HotSpot runs in-memory JDK operations directly. Decaf models, counts or refuses calls that can reach the
-outside world or read ambient state. The mod loader applies the policy before defining classes from a mod
+outside world or read ambient state, with the JVM clock exception below. The mod loader applies the
+policy before defining classes from a mod
 or its nested jars. It uses the same `StdHost` count table and virtual filesystem as the interpreter.
 
 ## Interpreter inventory and HotSpot behavior
@@ -16,11 +17,29 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | Exit, halt and runtime queries | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op, answers `availableProcessors`, and counts `freeMemory`/`totalMemory`/`maxMemory` (no Java heap). | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. `Runtime.maxMemory()` passes on HotSpot, answering with Decaf's own embedded HotSpot JVM's configured max heap (`-Xmx` / cgroup-ergonomic limit); `freeMemory()` and `totalMemory()` remain counted (GC timing and Decaf's own allocations). |
 | Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and property lookups use a per-launch overlay seeded from `StdHost` (see "System properties"). Mod-owned writes via `System.setProperty`, `System.clearProperty`, `System.setProperties(null)` (when untainted), and the live `System.getProperties()` object are visible to `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`, and `Long.getLong` within the same launch without touching Decaf's own `java.lang.System.props`. Writes to reserved JDK/library/game/Decaf keys and non-null `System.setProperties(custom)` stay counted and taint affected reads. |
 | Threads, executors, timers and futures | `parked_threads.rs` counts `Thread.start` without running the thread. `executors.rs` runs modeled tasks and one-shot scheduled work inline. A latch that would block, periodic jobs and `CompletableFuture` async operations count. An unmodelled `Timer` allocation can survive as an object with no worker. | `Thread.start` and async calls count. Supported factories and interface-typed calls on constructed pools run inline. The latch guard counts waits that would block. `Timer` construction is refused because the JDK constructor starts a worker immediately. |
-| Sleep and time | `Thread.sleep` counts. `System.currentTimeMillis` returns the seeded value, which defaults to 0. `nanoTime` is elapsed real monotonic time from the host's own origin. `Instant.now` counts. | Sleep counts without waiting. The two `System` clocks call the host. `Instant.now` counts and answers null. |
+| Sleep and time | `Thread.sleep` counts. `System.currentTimeMillis` returns the seeded value, which defaults to 0. `nanoTime` is elapsed real monotonic time from the host's own origin. `Instant.now` counts. | Sleep counts without waiting. The two `System` clocks and `Instant.now()` use the running JVM. See “JVM clocks”. |
 | Randomness | `random_source.rs` models explicitly seeded `Random` draws and models the default seed with a seed uniquifier and monotonic time. Unsupported draws and secure-random factories count. | Explicitly seeded LCG draws use the JDK implementation. No-arg `Random` is initialized without ambient entropy and its unmodeled draws count. Unsupported draws and secure-random factories count. Secure-random constructors are refused. |
 | Reflection and method handles | `host_reflect.rs`, `reflect_override.rs`, `jdk_reflect_proxy.rs` and `method_handles.rs` model local member resolution and access. Reflective `Runtime.exec` counts at `Method.invoke`. A direct handle lookup for it throws `NoSuchMethodException`. Shim internals and `Unsafe` are outside the interpreter's class universe. | Reflective execution, construction, field access and lookup are guarded. Reflection on `Runtime.exec` has the interpreter outcome above. A handle lookup (`findVirtual`, `findStatic`, `findConstructor`, the field getters and setters, `findSpecial`, `bind`, `unreflect*`) for a JDK member that does not pass is refused, naming the member. Since realpack-r10 that includes `findVirtual` and `findStatic`, which used to throw the interpreter's `NoSuchMethodException`. Real Java returns the handle for a member that exists, so a mod that caught the exception ran on a wrong answer. A lookup of a member absent from a passing class still runs the JDK's own lookup and throws its `NoSuchMethodException`. In a class that does not pass, an absent member is refused, not answered. Reflection on a guarded JDK method counts at `Method.invoke`. The guards refuse access to shim and runtime internals and privileged reflection across the mod loader boundary. Local access checks remain on HotSpot. |
 | Class definition and instrumentation | The interpreter runs classes from its class table. `Lookup.defineClass` counts and answers null. It does not expose a live JVM instrumentation service. | Lookup class definition counts. Loader class definition, instrumentation entry points, unsupported bootstraps, and raw dynamic constants and method-handle constants are refused. |
 | Native libraries | `native_library.rs` ends the invocation with a named `NativeLibrary` error for `System.load`, `System.loadLibrary` and their `Runtime` counterparts. | The load is refused and logged before JNI loading. Mod classes declaring native methods are refused before definition. |
+
+## JVM clocks
+
+HotSpot mods share the game's JVM, including its wall clock, monotonic origin and default
+time zone. Direct calls, reflective invocations, method handles and method references use
+the original Java implementation for these reads, with no bridge count or injected time.
+
+- `System.currentTimeMillis()` reads epoch milliseconds. `System.nanoTime()` keeps the
+  running VM's arbitrary origin so durations can span mod and library calls.
+- `Instant.now()`, `Clock.systemUTC()` and `Clock.systemDefaultZone()` use the JDK clock.
+- `TimeZone.getDefault()` and `ZoneId.systemDefault()` see the VM's current default.
+- `LocalDateTime`, `LocalDate`, `LocalTime`, `ZonedDateTime` and `OffsetDateTime` use Java's
+  `now()`, `now(ZoneId)` and `now(Clock)`. A supplied clock controls the instant and zone.
+  Its methods execute normally, including exceptions and effects from mod code.
+
+These answers can vary between launches. The interpreter keeps its seeded milliseconds
+and independent elapsed-time origin. Changing the default zone, sleeping and scheduling
+work retain their own policies.
 
 ## Package policy
 
@@ -107,7 +126,7 @@ of inline execution. The guard does not simulate a separate worker.
 | `java.lang.Thread`, `ThreadGroup`, `Object` monitors and `java.lang.ref.Cleaner` | Starting workers, waiting or interrupting, and scheduling cleanup. A thread object can be constructed without starting it. |
 | `java.util.concurrent` and `java.util.stream` async entry points | Executors, fork/join, futures, parallel maps, arrays and streams can submit work or create workers. Modeled pools run inline and modeled parallel streams evaluate serially. |
 | `java.util.Timer` and `TimerTask` | Timer construction and scheduling can start workers. |
-| Ambient random, time and charset entry points | Unseeded generators, secure entropy, UUIDs, `now` and system clocks can read machine state. Locale and timezone defaults pass; see "Locale and timezone". |
+| Ambient random, time and charset entry points | Unseeded generators, secure entropy, UUIDs and clock factories outside “JVM clocks” can read machine state. Locale and timezone defaults pass as described in “Locale and timezone”. |
 | `ClassLoader`, class definition, `java.lang.instrument`, `java.lang.foreign`, `Unsafe` and JVM internals | Bytecode and native loading, privileged runtime access, and access to non-Java memory. |
 | `java.lang.reflect` and `java.lang.invoke` privileged operations | Reflective execution, accessible members and handle lookups can reach gated APIs or shims. Pure metadata stays on the JDK. |
 | `java.util.ServiceLoader` and `ResourceBundle` resolution | Discovery can load host providers or bundle classes. A mod-owned service discovers its local providers through the supplied mod jars. |

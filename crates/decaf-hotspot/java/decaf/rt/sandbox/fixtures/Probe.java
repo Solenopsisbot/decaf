@@ -13,7 +13,15 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
@@ -277,6 +285,87 @@ public final class Probe {
 
     public static String referenceNanos() throws Throwable {
         return "" + ((java.util.function.LongSupplier) System::nanoTime).getAsLong();
+    }
+
+    // Keep a real direct call and a typed method reference at every site.
+    // Both dynamic routes reuse their lookup sites across changing members.
+    private static void sample(Class<?> type, String name, Object direct,
+            java.util.function.Supplier<?> reference, Object expected) throws Throwable {
+        var reflected = type.getMethod(name).invoke(null);
+        var handle = MethodHandles.lookup().findStatic(type, name, MethodType.methodType(type));
+        for (Object value : new Object[] {direct, reference.get(), reflected, handle.invoke()}) {
+            checkTime(value, expected);
+        }
+    }
+
+    private static <A> void sample(Class<?> type, Class<A> argType, A arg, Object direct,
+            java.util.function.Function<A, ?> reference) throws Throwable {
+        var reflected = type.getMethod("now", argType).invoke(null, arg);
+        var handle = MethodHandles.lookup().findStatic(type, "now", MethodType.methodType(type, argType));
+        for (Object value : new Object[] {direct, reference.apply(arg), reflected, handle.invoke(arg)}) {
+            checkTime(value, arg);
+        }
+    }
+
+    private static long startMillis;
+
+    private static void checkTime(Object value, Object expected) {
+        if (value instanceof ZoneId || value instanceof java.util.TimeZone) {
+            if (!value.equals(expected)) throw new AssertionError(value + " != " + expected);
+            return;
+        }
+        if (value instanceof Clock clock) {
+            if (!clock.getZone().equals(expected)) throw new AssertionError(clock);
+            value = clock.instant();
+        }
+        boolean fixed = expected instanceof Clock;
+        ZoneId zone = fixed ? ((Clock) expected).getZone() : (ZoneId) expected;
+        Instant start = fixed ? ((Clock) expected).instant() : Instant.ofEpochMilli(startMillis);
+        Instant end = fixed ? start : Instant.ofEpochMilli(System.currentTimeMillis()).plusNanos(999999);
+        ZonedDateTime lo = start.atZone(zone);
+        ZonedDateTime hi = end.atZone(zone);
+        boolean ok = switch (value) {
+            case Instant t -> !t.isBefore(start) && !t.isAfter(end);
+            case ZonedDateTime t -> t.getZone().equals(zone) && !t.isBefore(lo) && !t.isAfter(hi);
+            case OffsetDateTime t -> t.getOffset().equals(zone.getRules().getOffset(t.toInstant()))
+                    && !t.toInstant().isBefore(start) && !t.toInstant().isAfter(end);
+            case LocalDateTime t -> !t.isBefore(lo.toLocalDateTime()) && !t.isAfter(hi.toLocalDateTime());
+            case LocalDate t -> t.equals(lo.toLocalDate()) || t.equals(hi.toLocalDate());
+            case LocalTime t -> lo.toLocalDate().equals(hi.toLocalDate())
+                    ? !t.isBefore(lo.toLocalTime()) && !t.isAfter(hi.toLocalTime())
+                    : !t.isBefore(lo.toLocalTime()) || !t.isAfter(hi.toLocalTime());
+            default -> false;
+        };
+        if (!ok) throw new AssertionError(value + " outside " + lo + " to " + hi);
+    }
+
+    public static String javaTime() throws Throwable {
+        startMillis = System.currentTimeMillis();
+        var tz = java.util.TimeZone.getDefault();
+        ZoneId local = tz.toZoneId();
+        sample(java.util.TimeZone.class, "getDefault", tz, java.util.TimeZone::getDefault, tz);
+        sample(ZoneId.class, "systemDefault", ZoneId.systemDefault(), ZoneId::systemDefault, local);
+        sample(Clock.class, "systemUTC", Clock.systemUTC(), Clock::systemUTC, ZoneOffset.UTC);
+        sample(Clock.class, "systemDefaultZone", Clock.systemDefaultZone(), Clock::systemDefaultZone, local);
+        sample(Instant.class, "now", Instant.now(), Instant::now, ZoneOffset.UTC);
+        ZoneId zone = ZoneOffset.ofHoursMinutes(-3, -30);
+        Clock fixed = Clock.fixed(Instant.ofEpochSecond(946684799, 123456789), ZoneOffset.ofHoursMinutes(5, 45));
+        sample(LocalDateTime.class, "now", LocalDateTime.now(), LocalDateTime::now, local);
+        sample(LocalDateTime.class, ZoneId.class, zone, LocalDateTime.now(zone), LocalDateTime::now);
+        sample(LocalDateTime.class, Clock.class, fixed, LocalDateTime.now(fixed), LocalDateTime::now);
+        sample(LocalDate.class, "now", LocalDate.now(), LocalDate::now, local);
+        sample(LocalDate.class, ZoneId.class, zone, LocalDate.now(zone), LocalDate::now);
+        sample(LocalDate.class, Clock.class, fixed, LocalDate.now(fixed), LocalDate::now);
+        sample(LocalTime.class, "now", LocalTime.now(), LocalTime::now, local);
+        sample(LocalTime.class, ZoneId.class, zone, LocalTime.now(zone), LocalTime::now);
+        sample(LocalTime.class, Clock.class, fixed, LocalTime.now(fixed), LocalTime::now);
+        sample(ZonedDateTime.class, "now", ZonedDateTime.now(), ZonedDateTime::now, local);
+        sample(ZonedDateTime.class, ZoneId.class, zone, ZonedDateTime.now(zone), ZonedDateTime::now);
+        sample(ZonedDateTime.class, Clock.class, fixed, ZonedDateTime.now(fixed), ZonedDateTime::now);
+        sample(OffsetDateTime.class, "now", OffsetDateTime.now(), OffsetDateTime::now, local);
+        sample(OffsetDateTime.class, ZoneId.class, zone, OffsetDateTime.now(zone), OffsetDateTime::now);
+        sample(OffsetDateTime.class, Clock.class, fixed, OffsetDateTime.now(fixed), OffsetDateTime::now);
+        return "ok";
     }
 
     public static String time() {

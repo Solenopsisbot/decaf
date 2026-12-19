@@ -4650,7 +4650,7 @@ public class ProxyProbe {
     public static void countedPlaceholderRefusesNotIae() throws Throwable {
         // A counted placeholder (from an unknown host call returning an interface) must refuse
         // as unknown-value-used, never falsely throw IllegalArgumentException("not a proxy instance").
-        Object placeholder = java.time.Clock.systemUTC();
+        Object placeholder = java.time.Clock.tickMillis(java.time.ZoneOffset.UTC);
         try {
             Proxy.getInvocationHandler(placeholder);
         } catch (IllegalArgumentException wrong) {

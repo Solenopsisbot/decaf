@@ -3717,6 +3717,12 @@ mod tests {
         assert!(!class.is_null(), "fixture must transform and link");
         let class = JClass::from(class);
         system_clocks(&mut env, &class);
+        let before = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        assert_eq!(hotspot(&mut env, &class, "javaTime"), Ok(Some("ok".into())));
+        assert_eq!(
+            bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len())),
+            before
+        );
         let mut interpreter = seeded(&jar);
 
         let extra_name = env.new_string("sandboxprobe/Extra").unwrap();
@@ -4033,11 +4039,6 @@ mod tests {
                 ),
             ),
             (
-                "time",
-                "java/time/Instant#now()Ljava/time/Instant;",
-                Some("java/time/Instant#now()Ljava/time/Instant;"),
-            ),
-            (
                 "random",
                 "java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;",
                 Some("java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;"),
@@ -4046,11 +4047,6 @@ mod tests {
                 "localLookup",
                 "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;",
                 Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
-            ),
-            (
-                "localDate",
-                "java/time/LocalDate#now()Ljava/time/LocalDate;",
-                Some("java/time/LocalDate#now()Ljava/time/LocalDate;"),
             ),
             (
                 "commonPool",
@@ -4314,6 +4310,26 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if matches!(method, "time" | "localDate") {
+                let owner = if method == "time" {
+                    "java/time/Instant"
+                } else {
+                    "java/time/LocalDate"
+                };
+                assert!(
+                    matches!(reference, Err(NativeError::UnknownValueUsed { ref call })
+                    if call.owner == owner && call.name == "now")
+                );
+                assert_eq!(interpreter_counts, [(format!("{owner}#now()L{owner};"), 1)]);
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                let value = actual.unwrap().unwrap();
+                if method == "time" {
+                    assert!(value.ends_with("|true|false"), "{value}");
+                } else {
+                    assert_eq!(value, "false");
+                }
+                continue;
+            }
             if method == "reflectMillis" {
                 // The interpreter still counts Method.invoke and refuses the
                 // use of its result. HotSpot equality to the VM clock is checked

@@ -623,6 +623,22 @@ final class Policy {
         };
     }
 
+    // HotSpot runs in the game's JVM. Keep the original call, including
+    // dynamic dispatch into a user-supplied Clock and Java's null checks.
+    private static boolean liveClock(String owner, String name, String type) {
+        return switch (owner) {
+            case "java/time/ZoneId" -> name.equals("systemDefault") && type.equals("()Ljava/time/ZoneId;");
+            case "java/time/Clock" -> (name.equals("systemUTC") || name.equals("systemDefaultZone"))
+                    && type.equals("()Ljava/time/Clock;");
+            case "java/time/Instant" -> name.equals("now") && type.equals("()Ljava/time/Instant;");
+            case "java/time/LocalDateTime", "java/time/LocalDate", "java/time/LocalTime",
+                    "java/time/ZonedDateTime", "java/time/OffsetDateTime" -> name.equals("now")
+                    && (type.equals("()L" + owner + ";") || type.equals("(Ljava/time/ZoneId;)L" + owner + ";")
+                            || type.equals("(Ljava/time/Clock;)L" + owner + ";"));
+            default -> false;
+        };
+    }
+
     private static Action other(String owner, String name, String type) {
         if (name.startsWith("defineClass") && owner.endsWith("ClassLoader")) return Action.REFUSE;
         if (refusedPackage(owner)) return Action.REFUSE;
@@ -652,6 +668,7 @@ final class Policy {
                 owner.startsWith("java/lang/Thread$Builder")) {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
+        if (owner.startsWith("java/time/") && liveClock(owner, name, type)) return Action.PASS;
         if (owner.startsWith("java/time/") && (name.equals("now") ||
                 owner.equals("java/time/Clock") && (name.startsWith("system") ||
                         name.startsWith("tick") && !name.equals("tick")) ||

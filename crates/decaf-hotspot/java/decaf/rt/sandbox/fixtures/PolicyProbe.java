@@ -11,6 +11,9 @@ public final class PolicyProbe {
         counted("java/util/ResourceBundle", "getBundle", "(Ljava/lang/String;)Ljava/util/ResourceBundle;");
         counted("java/util/stream/Gatherers", "mapConcurrent",
                 "(ILjava/util/function/Function;)Ljava/util/stream/Gatherer;");
+        counted("java/time/Year", "now", "()Ljava/time/Year;");
+        counted("java/time/Clock", "tickMillis", "(Ljava/time/ZoneId;)Ljava/time/Clock;");
+        counted("java/util/TimeZone", "setDefault", "(Ljava/util/TimeZone;)V");
         charsets();
         sha256();
         members();
