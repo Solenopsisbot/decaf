@@ -8984,8 +8984,8 @@ impl StdHost {
             // each affected setting once per inferred declaration, separately
             // from the original field reads. An explicit adapter or a refused
             // inference has no inferred block here.
-            for (kind, key) in uncarried::BLOCK_KEYS {
-                if row.uncarried() & kind != 0 {
+            for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
+                if row.uncarried() & (1 << index) != 0 {
                     self.unknown_host_calls.count(key);
                 }
             }
@@ -10187,10 +10187,22 @@ impl StdHost {
                         item_setter_uncarried(&r.name, &r.descriptor, &args),
                     )
                 } else {
-                    (
-                        block_setter_effect(&r.name, &r.descriptor, &args),
-                        bootstrap_constants::captured_setting(r, &args).unwrap_or(0),
-                    )
+                    let effect = block_setter_effect(&r.name, &r.descriptor, &args);
+                    let omitted = if effect == SetterEffect::none() {
+                        uncarried::block_setting(&r.name)
+                    } else {
+                        0
+                    };
+                    // mapColor(DyeColor) captures a function that reads the
+                    // dye on application. Its identity crossing does not
+                    // model that function, even for an unregistered builder.
+                    if omitted == uncarried::OPAQUE_MAP_COLOR
+                        && r.descriptor
+                            .starts_with("(Lnet/minecraft/world/item/DyeColor;)")
+                    {
+                        self.unknown_host_call(r)?;
+                    }
+                    (effect, omitted)
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
@@ -47570,14 +47582,9 @@ impl<H: Host> Runtime<'_, H> {
         self.invalidate_static_graph_after_known_call(unknown_before, args);
         // A previous putfield must not outlive a captured fluent store.
         if !jar_body
-            && !method_counted
-            && let Some(setting) = bootstrap_constants::captured_setting(r, args)
+            && r.owner == BLOCK_PROPERTIES_CLASS
+            && let Some((name, descriptor)) = bootstrap_constants::captured_field(r)
         {
-            let (name, descriptor) = if setting == uncarried::OPAQUE_SOUND_TYPE {
-                ("soundType", "Lnet/minecraft/world/level/block/SoundType;")
-            } else {
-                ("mapColor", "Ljava/util/function/Function;")
-            };
             if let Some(key) = instance_field_key(
                 &value,
                 &MethodRef {

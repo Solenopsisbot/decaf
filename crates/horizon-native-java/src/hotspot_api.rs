@@ -2699,8 +2699,9 @@ mod tests {
             )
         };
         let check = |host: &StdHost, expected: [usize; 3]| {
-            let actual = uncarried::BLOCK_KEYS
-                .map(|(_, key)| host.unknown_host_calls.get(key).copied().unwrap_or(0));
+            let actual = [0, 1, 2]
+                .map(|index| uncarried::BLOCK_KEYS[index].1)
+                .map(|key| host.unknown_host_calls.get(key).copied().unwrap_or(0));
             assert_eq!(actual, expected, "{:?}", host.unknown_host_calls());
         };
 
@@ -2766,10 +2767,10 @@ mod tests {
         let opaque = build(host, &builder, "opaque", 2);
         // The first block retains its earlier row when the builder changes.
         assert!(register(host, "known", &known));
-        check(host, [0, 0, 0]);
+        check(host, [1, 0, 0]);
         assert!(register(host, "opaque", &opaque));
-        check(host, [1, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 7);
+        check(host, [2, 1, 1]);
+        assert_eq!(host.unknown_host_call_count(), 8);
 
         // An explicit adapter and an unknown required facet both leave no
         // inferred declaration. The unknown facet keeps its own count.
@@ -2777,8 +2778,8 @@ mod tests {
             .insert("minecraft:block/demo:explicit".into());
         let explicit = build(host, &builder, "explicit", 3);
         assert!(!register(host, "explicit", &explicit));
-        check(host, [1, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 7);
+        check(host, [2, 1, 1]);
+        assert_eq!(host.unknown_host_call_count(), 8);
         let params = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
         for (serial, factory, source) in [(4, "ofFullCopy", &opaque), (6, "ofLegacyCopy", &known)] {
             let copy = host
@@ -2811,7 +2812,7 @@ mod tests {
             assert!(register(host, &id, &restored));
             assert_eq!(host.unknown_host_call_count(), before + 4);
         }
-        check(host, [3, 3, 3]);
+        check(host, [4, 3, 3]);
         let dyed = host
             .invoke(&block_properties_method("of", ""), &[])
             .unwrap();
@@ -2820,11 +2821,97 @@ mod tests {
             "net/minecraft/world/item/DyeColor#01",
         ));
         let method = block_properties_method("mapColor", "Lnet/minecraft/world/item/DyeColor;");
+        let before = host.unknown_host_call_count();
         assert_eq!(host.invoke_instance(&method, &dyed, &[dye]).unwrap(), dyed);
+        assert_eq!(host.unknown_host_call_count(), before + 1);
         let block = build(host, &dyed, "dyed", 9);
-        check(host, [3, 3, 3]);
-        assert!(register(host, "dyed", &block));
         check(host, [4, 3, 3]);
+        assert!(register(host, "dyed", &block));
+        check(host, [5, 3, 3]);
+        // Exercise real inferred registrations, including repeated
+        // stores and an opaque callback that must never be invoked.
+        for (serial, (name, param, arg)) in [
+            (
+                "mapColor",
+                color_desc.as_str(),
+                host.get_static(&block_member(
+                    bootstrap_constants::MAP_COLOR,
+                    "WATER",
+                    &color_desc,
+                ))
+                .unwrap(),
+            ),
+            (
+                "mapColor",
+                "Ljava/util/function/Function;",
+                Value::Host(HostRef::new(HostKind::Callback, "demo/function")),
+            ),
+            (
+                "lightLevel",
+                "Ljava/util/function/ToIntFunction;",
+                Value::Host(HostRef::new(HostKind::Callback, "demo/light")),
+            ),
+            (
+                "instrument",
+                "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+                Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    "net/minecraft/world/level/block/state/properties/NoteBlockInstrument#01",
+                )),
+            ),
+            (
+                "offsetType",
+                "Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;",
+                Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    "net/minecraft/world/level/block/state/BlockBehaviour$OffsetType#01",
+                )),
+            ),
+            (
+                "pushReaction",
+                "Lnet/minecraft/world/level/material/PushReaction;",
+                Value::Host(HostRef::new(
+                    HostKind::JarObject,
+                    "net/minecraft/world/level/material/PushReaction#01",
+                )),
+            ),
+            ("noLootTable", "", Value::Void),
+            ("replaceable", "", Value::Void),
+            ("ignitedByLava", "", Value::Void),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let builder = host
+                .invoke(&block_properties_method("of", ""), &[])
+                .unwrap();
+            let method = block_properties_method(name, param);
+            let args = if param.is_empty() {
+                &[][..]
+            } else {
+                std::slice::from_ref(&arg)
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    host.invoke_instance(&method, &builder, args).unwrap(),
+                    builder
+                );
+            }
+            let id = format!("omitted_{serial}");
+            let block = build(host, &builder, &id, 10 + serial);
+            let key = uncarried::BLOCK_KEYS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            let before = host.unknown_host_calls.get(key).copied().unwrap_or(0);
+            assert!(register(host, &id, &block));
+            assert_eq!(
+                host.unknown_host_calls.get(key).copied(),
+                Some(before + 1),
+                "{name} {param}"
+            );
+        }
         // An unknown setter sets facet::ALL, never an omission bit.
         let unrelated = host
             .invoke(&block_properties_method("of", ""), &[])

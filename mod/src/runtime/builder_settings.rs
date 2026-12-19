@@ -141,29 +141,127 @@ pub(crate) mod uncarried {
     pub(crate) const FIRE_RESISTANT: u32 = 1 << 8;
     pub(crate) const OTHER: u32 = 1 << 9;
 
-    // A block builder accepted a counted setting outside the declaration's
-    // vocabulary. Keep omissions separate from facet::ALL, which an unrelated
-    // unmodelled method can set. An ordinary later setter still leaves that
-    // setting absent from the declaration, whatever its final value.
-    pub(crate) const OPAQUE_MAP_COLOR: u32 = 1 << 10;
-    pub(crate) const OPAQUE_SOUND_TYPE: u32 = 1 << 11;
-    pub(crate) const OPAQUE_PUSH_REACTION: u32 = 1 << 12;
-    pub(crate) const BLOCK_SETTINGS: u32 =
-        OPAQUE_MAP_COLOR | OPAQUE_SOUND_TYPE | OPAQUE_PUSH_REACTION;
-    pub(crate) const BLOCK_KEYS: [(u32, &str); 3] = [
+    // Item and block builders have independent rows. An omission belongs
+    // to the constructor snapshot even if a later setter changes its value.
+    pub(crate) const OPAQUE_MAP_COLOR: u32 = 1;
+    pub(crate) const OPAQUE_SOUND_TYPE: u32 = 1 << 1;
+    pub(crate) const OPAQUE_PUSH_REACTION: u32 = 1 << 2;
+    pub(crate) const BLOCK_SETTINGS: u32 = (1 << BLOCK_KEYS.len()) - 1;
+    pub(crate) const BLOCK_KEYS: &[(&str, &str)] = &[
         (
-            OPAQUE_MAP_COLOR,
+            "mapColor",
             "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested map color",
         ),
         (
-            OPAQUE_SOUND_TYPE,
+            "sound",
             "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds",
         ),
         (
-            OPAQUE_PUSH_REACTION,
+            "pushReaction",
             "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested push reaction",
         ),
+        (
+            "lightLevel",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested lightLevel",
+        ),
+        (
+            "instrument",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested instrument",
+        ),
+        (
+            "offsetType",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested offsetType",
+        ),
+        (
+            "bounceRestitution",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested bounceRestitution",
+        ),
+        (
+            "fallDistanceReduction",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested fallDistanceReduction",
+        ),
+        (
+            "dynamicShape",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested dynamicShape",
+        ),
+        (
+            "noLootTable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested noLootTable",
+        ),
+        (
+            "ignitedByLava",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested ignitedByLava",
+        ),
+        (
+            "liquid",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested liquid",
+        ),
+        (
+            "forceSolidOn",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested forceSolidOn",
+        ),
+        (
+            "forceSolidOff",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested forceSolidOff",
+        ),
+        (
+            "air",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested air",
+        ),
+        (
+            "noTerrainParticles",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested noTerrainParticles",
+        ),
+        (
+            "replaceable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested replaceable",
+        ),
+        (
+            "overrideLootTable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested overrideLootTable",
+        ),
+        (
+            "isValidSpawn",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isValidSpawn",
+        ),
+        (
+            "isViewBlocking",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isViewBlocking",
+        ),
+        (
+            "isRedstoneConductor",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isRedstoneConductor",
+        ),
+        (
+            "isSuffocating",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isSuffocating",
+        ),
+        (
+            "postProcess",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested postProcess",
+        ),
+        (
+            "emissiveRendering",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested emissiveRendering",
+        ),
+        (
+            "requiredFeatures",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested requiredFeatures",
+        ),
+        (
+            "overrideDescription",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested overrideDescription",
+        ),
     ];
+
+    /// Only called for an audited setter with no SDK writes. Never
+    /// classify an unknown overload or a refused operand by name alone.
+    pub(crate) fn block_setting(name: &str) -> u32 {
+        BLOCK_KEYS
+            .iter()
+            .position(|(setter, _)| *setter == name)
+            .map_or(0, |index| 1 << index)
+    }
 
     /// Every item kind with the unknown-call key its declaration is counted under.
     pub(crate) const KEYS: [(u32, &str); 10] = [

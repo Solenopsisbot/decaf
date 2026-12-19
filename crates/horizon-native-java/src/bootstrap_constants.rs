@@ -42,45 +42,44 @@ pub(crate) fn captured_sound(name: &str) -> bool {
     )
 }
 
-/// The static object is known, but the content declaration still has
-/// no field for this setting. Preserve the existing omission charge.
-pub(crate) fn captured_setting(setter: &MethodRef, args: &[Value]) -> Option<u32> {
-    let [Value::Host(handle)] = args else {
-        return None;
-    };
-    if setter.owner != crate::BLOCK_PROPERTIES_CLASS {
-        return None;
-    }
-    // Properties.mapColor(DyeColor) captures the live constant in a
-    // Function (javap 0..11). Inference cannot retain that function.
-    if setter.name == "mapColor"
-        && setter.descriptor
-            == "(Lnet/minecraft/world/item/DyeColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"
-        && handle.kind() == HostKind::JarObject
-        && handle.class() == Some("net/minecraft/world/item/DyeColor")
-    {
-        return Some(crate::builder_settings::uncarried::OPAQUE_MAP_COLOR);
-    }
-    if !handle.canonical() {
-        return None;
-    }
-    match (
-        handle.kind(),
-        setter.name.as_str(),
-        setter.descriptor.as_str(),
-    ) {
+/// A stored builder field no longer represents the result after
+/// a fluent write, even when the declaration cannot carry its value.
+pub(crate) fn captured_field(setter: &MethodRef) -> Option<(&'static str, &'static str)> {
+    let param = setter
+        .descriptor
+        .strip_prefix('(')?
+        .strip_suffix(crate::BLOCK_PROPERTIES_DESC)?
+        .strip_suffix(')')?;
+    match (setter.name.as_str(), param) {
         (
-            HostKind::MapColor,
             "mapColor",
-            "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
-        ) if matches!(handle.key(), "COLOR_GRAY" | "WOOD") => {
-            Some(crate::builder_settings::uncarried::OPAQUE_MAP_COLOR)
+            "Lnet/minecraft/world/item/DyeColor;"
+            | "Lnet/minecraft/world/level/material/MapColor;"
+            | "Ljava/util/function/Function;",
+        ) => Some(("mapColor", "Ljava/util/function/Function;")),
+        ("sound", "Lnet/minecraft/world/level/block/SoundType;") => {
+            Some(("soundType", "Lnet/minecraft/world/level/block/SoundType;"))
+        }
+        ("pushReaction", "Lnet/minecraft/world/level/material/PushReaction;") => Some((
+            "pushReaction",
+            "Lnet/minecraft/world/level/material/PushReaction;",
+        )),
+        ("lightLevel", "Ljava/util/function/ToIntFunction;") => {
+            Some(("lightEmission", "Ljava/util/function/ToIntFunction;"))
         }
         (
-            HostKind::SoundType,
-            "sound",
-            "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
-        ) => Some(crate::builder_settings::uncarried::OPAQUE_SOUND_TYPE),
+            "instrument",
+            "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+        ) => Some((
+            "instrument",
+            "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+        )),
+        ("offsetType", "Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetType;") => {
+            Some((
+                "offsetFunction",
+                "Lnet/minecraft/world/level/block/state/BlockBehaviour$OffsetFunction;",
+            ))
+        }
         _ => None,
     }
 }
