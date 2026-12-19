@@ -1399,7 +1399,9 @@ public final class Boundary {
                     if (args.length == 1) ModThreads.joined(t);
                     return value;
                 }
-                ModThreads.requireOwned(t);
+                if (name.equals("isAlive") || name.equals("getState"))
+                    ModThreads.pollThread(t, name, desc);
+                else ModThreads.requireOwned(t);
                 return (Object) originalArray.invokeExact(args);
             }
             if (owner.equals("java/util/concurrent/locks/LockSupport")) {
@@ -1408,7 +1410,7 @@ public final class Boundary {
             }
             if (owner.equals("java/lang/Object") || owner.equals("java/util/concurrent/TimeUnit")
                     || owner.equals("java/util/concurrent/CountDownLatch")) {
-                if (name.startsWith("timed") || (name.equals("await") && args.length > 1))
+                if (name.startsWith("timed") || ((name.equals("await") || name.equals("wait")) && args.length > 1))
                     ModThreads.countThreadProtocol(owner, name, desc);
                 return (Object) originalArray.invokeExact(args);
             }

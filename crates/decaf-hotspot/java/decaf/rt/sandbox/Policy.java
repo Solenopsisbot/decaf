@@ -259,7 +259,7 @@ final class Policy {
             case "java/lang/Process", "java/lang/ProcessHandle", "java/lang/ProcessBuilder$Redirect" -> Action.COUNT;
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
-                case "sleep", "yield", "onSpinWait", "interrupted", "getState" -> Action.PASS;
+                case "sleep", "yield", "onSpinWait", "interrupted" -> Action.PASS;
                 case "start", "join", "interrupt", "getPriority", "setPriority", "setContextClassLoader" -> Action.GUARD;
                 case "activeCount", "getId", "threadId", "getStackTrace" -> Action.COUNT;
                 case "<init>" -> Action.INIT;
@@ -269,7 +269,8 @@ final class Policy {
                 // Keep Stage 1 thread traces counted, including on simulated workers.
                 case "currentThread" -> Action.MODEL;
                 case "holdsLock" -> Action.GUARD;
-                case "run", "isInterrupted", "isAlive" -> Action.PASS;
+                case "run", "isInterrupted" -> Action.PASS;
+                case "isAlive", "getState" -> Action.GUARD;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" -> switch (name) {

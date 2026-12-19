@@ -39,6 +39,12 @@ public class Production {
             Class<?> mod = Class.forName("mod.Real", true, Driver.loader);
             mod.getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
                     .invoke(null, mode, file, (Runnable) Production::links);
+            if (mode == 10) {
+                Thread foreign = new Thread();
+                int priority = foreign.getPriority();
+                mod.getMethod("foreign", Thread.class).invoke(null, foreign);
+                if (foreign.getPriority() != priority) throw new AssertionError("foreign mutation");
+            }
             if (mode == 8) {
                 ModThreads.pushDispatchOrigin("other", "main");
                 try { mod.getMethod("foreignTimer").invoke(null); }
@@ -229,6 +235,56 @@ public class Real {
             }
         }
     }
+    public static void foreign(Thread t) {
+        try { t.setPriority(4); throw new AssertionError(); }
+        catch (Error e) { check("thread outside mod session".equals(e.getMessage())); }
+    }
+    static void poolPolls() throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        Thread first = pool.submit(() -> Thread.currentThread()).get();
+        Thread second = pool.submit(() -> Thread.currentThread()).get();
+        check(first != second && first.isAlive() && first.isAlive());
+        check(first.getState() != Thread.State.TERMINATED);
+        pool.shutdown();
+        first.join();
+        second.join();
+        check(!second.isAlive() && second.getState() == Thread.State.TERMINATED);
+        check(new File("missing").listFiles(f -> true) == null);
+    }
+    static void protocol() throws Exception {
+        Object lock = new Object();
+        synchronized (lock) { lock.wait(1); lock.wait(1, 1); }
+        var release = new CountDownLatch(1);
+        Thread held = new Thread(() -> {
+            try { release.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        });
+        held.start();
+        try {
+            held.join(1);
+            check(held.isAlive() && held.isAlive());
+            check(held.getState() != Thread.State.TERMINATED && held.getState() != Thread.State.NEW);
+        } finally { release.countDown(); held.join(); }
+        check(!held.isAlive() && held.getState() == Thread.State.TERMINATED);
+        // A separate thread first polled AFTER its untimed join must add nothing.
+        Thread joined = new Thread(() -> {});
+        joined.start();
+        joined.join();
+        check(!joined.isAlive() && joined.getState() == Thread.State.TERMINATED);
+        new ThreadPoolExecutor(0, Integer.MAX_VALUE, 1L, TimeUnit.SECONDS,
+                new SynchronousQueue<>()).shutdown();
+        var bounded = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1));
+        bounded.shutdown();
+        for (int i = 0; i < 2; i++) {
+            try { bounded.execute(() -> {}); throw new AssertionError(); }
+            catch (RejectedExecutionException expected) {}
+        }
+        check(new File("missing").listFiles(f -> true) == null);
+        var discard = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(), new ThreadPoolExecutor.DiscardPolicy());
+        try { discard.submit(() -> {}); throw new AssertionError(); }
+        catch (Error e) { check("unsupported rejection handler".equals(e.getMessage())); }
+        finally { discard.shutdown(); }
+    }
     static void opening() throws Exception {
         for (int i = 0; i < 3; i++) new Worker(i == 2).start();
         ThreadFactory factory = r -> {
@@ -276,6 +332,8 @@ public class Real {
             Files.exists(FILE);
         } else if (mode == 8) timer();
         else if (mode == 9) timerGuards();
+        else if (mode == 10) protocol();
+        else if (mode == 11) poolPolls();
         else opening();
     }
 }"#;
@@ -325,7 +383,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -354,7 +412,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                     (
                         match mode {
                             4 | 8 => 1,
-                            9 => 2,
+                            9 | 10 => 2,
                             _ => 0,
                         },
                         if mode == 6 { 2 } else { 0 }
@@ -381,7 +439,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         }
                         assert_eq!(
                             count,
-                            if mode == 3 { 3 } else { 2 },
+                            if mode == 2 { 2 } else { 3 },
                             "mode {mode}: {keys:?}"
                         );
                         assert!(
@@ -421,6 +479,35 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                             keys.iter().any(|(k, _)| k.contains("Files#exists")),
                             "{keys:?}"
                         );
+                    }
+                    11 => {
+                        assert_eq!(count, 2, "{keys:?}");
+                        for key in [
+                            "Thread#isAlive()Z",
+                            "Thread#getState()Ljava/lang/Thread$State;",
+                        ] {
+                            assert!(
+                                keys.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                                "{key}: {keys:?}"
+                            );
+                        }
+                    }
+                    10 => {
+                        assert_eq!(count, 7, "{keys:?}");
+                        for key in [
+                            "Thread#join(J)V",
+                            "Thread#isAlive()Z",
+                            "Thread#getState()Ljava/lang/Thread$State;",
+                            "Object#wait(J)V",
+                            "Object#wait(JI)V",
+                            "unbounded thread pool",
+                            "saturable pool submission execute",
+                        ] {
+                            assert!(
+                                keys.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                                "{key}: {keys:?}"
+                            );
+                        }
                     }
                     9 => assert_eq!(count, 0, "{keys:?}"),
                     8 => {

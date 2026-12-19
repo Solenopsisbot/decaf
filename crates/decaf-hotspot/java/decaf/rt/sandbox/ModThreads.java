@@ -2546,8 +2546,38 @@ public final class ModThreads {
 
     static void joined(Thread t) {
         SupervisedThread st;
-        synchronized (STATE_LOCK) { st = THREAD_RECORDS.get(t); }
-        if (st != null && !t.isAlive() && t.getThreadGroup() == null) observeTaskUntimed(st.task);
+        ThreadTag tag;
+        synchronized (STATE_LOCK) {
+            st = THREAD_RECORDS.get(t);
+            tag = THREAD_TAGS.get(t);
+        }
+        if (tag == null || t.isAlive() || t.getThreadGroup() != null) return;
+        if (st != null) observeTaskUntimed(st.task);
+        else if (tag.poolWorker) {
+            // A pool thread is not one particular task. A negative key grants
+            // thread poll permission only and cannot observe a future's effects.
+            CONTEXT_OBSERVED_FUTURES.computeIfAbsent(currentExecContextIdNative(),
+                    ignored -> ConcurrentHashMap.newKeySet()).add(-tag.threadKey);
+        }
+    }
+
+    static void pollThread(Thread t, String name, String desc) {
+        if (t == Thread.currentThread()) return;
+        SupervisedThread st;
+        ThreadTag tag;
+        synchronized (STATE_LOCK) {
+            st = THREAD_RECORDS.get(t);
+            tag = THREAD_TAGS.get(t);
+        }
+        if (st != null) {
+            countUnobservedFutureAccess(st.task, "java/lang/Thread", name, desc);
+        } else if (tag != null && tag.poolWorker) {
+            long ctx = currentExecContextIdNative();
+            Set<Long> observed = CONTEXT_OBSERVED_FUTURES.get(ctx);
+            if (observed != null && observed.contains(-tag.threadKey)) return;
+            if (COUNTED_FUTURE_POLLS.add("thread:" + ctx + ":" + tag.threadKey + ":" + name + desc))
+                countThreadProtocol("java/lang/Thread", name, desc);
+        }
     }
 
     public static void beforeTimer(boolean daemon) {

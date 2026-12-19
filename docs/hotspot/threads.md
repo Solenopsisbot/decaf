@@ -388,7 +388,7 @@ unobserved future) depend on scheduler speed. We therefore:
          `a.resultNow()` exact and free.
      - **Timed blocking edges ALWAYS `COUNT` (file-inert tier) and NEVER merge, NEVER extend
        `observed_by`, and NEVER finish a task (M14, M18, M19):**
-       - Every timed wait — `Thread#join(millis[, nanos])`, `Future#get(timeout, unit)`,
+       - Every timed wait — `Object#wait(millis[, nanos])`, `Thread#join(millis[, nanos])`, `Future#get(timeout, unit)`,
          `CountDownLatch#await(timeout, unit)`, `ExecutorService#awaitTermination(timeout, unit)`,
          `ExecutorService#invokeAll(Collection, timeout, unit)`, and `TimeUnit#timedJoin`/`timedWait`
          — **ALWAYS `COUNT`s (once per call-site key, file-inert tier), whatever it returns**.
@@ -1076,8 +1076,9 @@ Java-observable behavior is 100% deterministic and identical on Linux!
   - `ThreadPoolExecutor#getThreadFactory()` (and `ScheduledThreadPoolExecutor#getThreadFactory()`):
     **`MODEL`** — return the **mod's original `ThreadFactory`** (unwrapped from `ModThreads.wrapFactory`),
     matching `Jdk25ThreadProbe`: `tpeFactorySame=true`.
-  - `Thread#getState()`: **`PASS`** (exact `Thread.State`, same visibility class as already-passing
-    `isAlive()`).
+  - `Thread#getState()` and `isAlive()` execute the real JDK call. Polling another started
+    supervised thread before observing its untimed join counts once per context, thread and key.
+    Joining a pool worker does not observe any of its individual tasks.
   - `Thread#getThreadGroup()`: stays **`COUNT`** (`ThreadGroup` itself stays `REFUSE`).
   - `LockSupport#park*` / `unpark`: `park*` exact on mod threads (`PASS`/`GUARD` with launch-bound
     awareness); `unpark(Thread)` `GUARD`ed to current-session `ModThreads` threads or
@@ -1841,10 +1842,10 @@ with multi-session reuse tests.
 - Exact `Thread` metadata & blocking primitives landed in the same commit:
   - `Thread#setPriority`/`getPriority` (`GUARD` on current-session threads including `NEW` — **m2**),
     `Thread#setContextClassLoader` (`MODEL`), `Thread#setUncaughtExceptionHandler`/
-    `getUncaughtExceptionHandler` (`MODEL`), `Thread#getState` (`PASS`).
+    `getUncaughtExceptionHandler` (`MODEL`), `Thread#getState` and `isAlive` (poll guards).
   - `Thread#sleep`, `Thread#onSpinWait`, `Thread#yield`, untimed `Thread#join()`,
-    `Object#wait`/`notify`/`notifyAll`, `TimeUnit#sleep`, untimed `CountDownLatch#await()`,
-    `LockSupport#park*` (`PASS`); timed `join`/`get`/`await`/`awaitTermination`/`invokeAll`/
+    untimed `Object#wait()`/`notify`/`notifyAll`, `TimeUnit#sleep`, untimed `CountDownLatch#await()`,
+    `LockSupport#park*` (`PASS`); timed `wait`/`join`/`get`/`await`/`awaitTermination`/`invokeAll`/
     `TimeUnit#timedJoin`/`timedWait` ALWAYS `COUNT` file-inert without merging/finishing
     (**M14, M18, M19**); and `Thread#interrupt` / `LockSupport#unpark` (`GUARD` to current-session
     `ModThreads` threads + self).
