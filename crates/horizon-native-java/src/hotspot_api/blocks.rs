@@ -1,0 +1,1519 @@
+//! A JVM-created Block runs its vanilla super constructor through the bridge.
+//! That constructor uses the most specific createBlockStateDefinition. Only
+//! read a complete, side-effect-free declaration from already initialized
+//! classes. No mod bytecode runs in the interpreter on this path.
+
+use super::*;
+
+pub(crate) mod created;
+mod hooks;
+mod mixins;
+pub use created::{EnumPlan, factory};
+pub use hooks::BlockHooks;
+
+pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
+pub const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
+const HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
+const BUILDER: &str = "net/minecraft/world/level/block/state/StateDefinition$Builder";
+const PROPERTY: &str = "net/minecraft/world/level/block/state/properties/Property";
+const PROPERTIES: &str = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+const OVERRIDE: &str = "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V";
+const ADD: &str = "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;";
+const ANY: &str = "()Lnet/minecraft/world/level/block/state/StateHolder;";
+const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
+const SET: &str = "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
+const ENTITY_BASE: &str = "net/minecraft/world/level/block/BaseEntityBlock";
+const GET_DEFINITION: &str = "()Lnet/minecraft/world/level/block/state/StateDefinition;";
+const MAX_STATES: usize = 128;
+// Only full, side-effect-free declarations containing a verified live
+// DyeColor domain may use 16 colors x at most 32 other combinations.
+const MAX_DYED_STATES: usize = 512;
+
+/// Each reference names the actual field to read, including the declared
+/// type. A mod field is read at its declaring depth in the receiver's own
+/// superclass chain. A captured static needs no new JVM field access.
+pub enum PropertySource {
+    Static { depth: usize, field: MethodRef },
+    Captured(Value),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JvmBlockOwner {
+    block: HostRef,
+    vanilla_base: String,
+    inherits_getter: bool,
+    register_hook: bool,
+    known_initial: bool,
+}
+
+pub struct BlockDeclaration {
+    owner: HostRef,
+    vanilla_base: String,
+    inherits_getter: bool,
+    register_hook: bool,
+    conditional_property: Option<String>,
+    fields: Vec<PropertySource>,
+}
+
+impl BlockDeclaration {
+    pub fn fields(&self) -> &[PropertySource] {
+        &self.fields
+    }
+
+    /// Commit only after the bridge has checked *every* static. A failed
+    /// declaration must never turn into an empty or partially known one.
+    pub fn finish(self, host: &mut StdHost, properties: &[Value]) -> bool {
+        let Some(owner) = java_block(&self.owner) else {
+            return false;
+        };
+        if (properties.is_empty() && self.vanilla_base != BLOCK_CLASS)
+            || properties.len() != self.fields.len()
+            || host.jvm_block_owners.contains_key(owner)
+            || host.block_state_properties.contains_key(owner)
+            || host.unknown_block_state_definitions.contains(owner)
+            || host.block_default_states.contains_key(owner)
+        {
+            return false;
+        }
+        let mut rows = BTreeMap::new();
+        let mut size = 1usize;
+        let mut dyed = false;
+        for (source, value) in self.fields.iter().zip(properties) {
+            let Value::Host(property) = value else {
+                return false;
+            };
+            match source {
+                PropertySource::Static { field, .. }
+                    if field.descriptor != format!("L{PROPERTY};")
+                        && property
+                            .class()
+                            .is_none_or(|class| field.descriptor != format!("L{class};")) =>
+                {
+                    return false;
+                }
+                PropertySource::Captured(expected) if value != expected => return false,
+                _ => {}
+            }
+            let Some((name, info)) = created::property_row(property) else {
+                return false;
+            };
+            dyed |= property.created_property().is_some_and(|c| c.dye);
+            size = size.saturating_mul(info.values.len());
+            if info.values.len() < 2
+                || size > MAX_DYED_STATES
+                || rows.insert(name.to_owned(), info).is_some()
+            {
+                return false;
+            }
+        }
+        if size > MAX_STATES && !dyed {
+            return false;
+        }
+        // TurtleEggBlock.<init> applies HATCH=0 and EGGS=1 to any().
+        // Both are the first values. Preserve any subclass properties.
+        if self.vanilla_base == TURTLE_EGG {
+            for (field, first) in [("HATCH", "0"), ("EGGS", "1")] {
+                if !rows.values().any(|info| {
+                    info.field == field && info.kind == "integer" && info.values[0] == first
+                }) {
+                    return false;
+                }
+            }
+            if !self.register_hook {
+                host.block_default_states.insert(
+                    owner.to_owned(),
+                    rows.iter()
+                        .map(|(name, info)| (name.clone(), info.values[0].clone()))
+                        .collect(),
+                );
+            }
+        }
+        if self.vanilla_base == FENCE {
+            if rows.len() != FENCE_FIELDS.len()
+                || FENCE_FIELDS.iter().any(|field| {
+                    !rows.values().any(|info| {
+                        info.field == *field
+                            && info.kind == "boolean"
+                            && info.values == ["true", "false"]
+                    })
+                })
+            {
+                return false;
+            }
+            if !self.register_hook {
+                host.block_default_states.insert(
+                    owner.to_owned(),
+                    rows.keys()
+                        .map(|name| (name.clone(), "false".to_owned()))
+                        .collect(),
+                );
+            }
+        }
+        let known_initial = matches!(
+            self.vanilla_base.as_str(),
+            BLOCK_CLASS | "net/minecraft/world/level/block/HorizontalDirectionalBlock"
+        ) && self
+            .conditional_property
+            .is_some_and(|name| !rows.contains_key(&name));
+        host.block_state_properties.insert(owner.to_owned(), rows);
+        host.jvm_block_owners.insert(
+            owner.to_owned(),
+            JvmBlockOwner {
+                block: self.owner,
+                vanilla_base: self.vanilla_base,
+                inherits_getter: self.inherits_getter,
+                register_hook: self.register_hook,
+                known_initial,
+            },
+        );
+        true
+    }
+}
+
+fn index(code: &mut &[u8], op: u8) -> Option<u16> {
+    let [first, a, b, rest @ ..] = *code else {
+        return None;
+    };
+    *code = rest;
+    (*first == op).then_some(u16::from_be_bytes([*a, *b]))
+}
+
+fn small_int(code: &mut &[u8]) -> Option<usize> {
+    let (&op, rest) = code.split_first()?;
+    *code = rest;
+    match op {
+        0x03..=0x08 => Some(usize::from(op - 3)),
+        0x10 => {
+            let (&value, rest) = code.split_first()?;
+            *code = rest;
+            Some(usize::from(value))
+        }
+        _ => None,
+    }
+}
+
+/// Exact javac varargs form of builder.add(P0, ..., Pn). Reject calls
+/// through helpers, missing/duplicate array slots, branches and handlers.
+fn declaration_fields(
+    host: &StdHost,
+    classes: &[&ClassFile],
+    depth: usize,
+    method: &Method,
+) -> Option<Vec<PropertySource>> {
+    let class = *classes.get(depth)?;
+    let mut fields = Vec::new();
+    if !matches!(method.access, 0x01 | 0x04 | 0x11 | 0x14)
+        || !class
+            .exception_handlers("createBlockStateDefinition", OVERRIDE)
+            .ok()?
+            .is_empty()
+    {
+        return None;
+    }
+    let mut code = method.code.as_deref()?;
+    // javac may emit an explicit super.createBlockStateDefinition(builder).
+    // The captured 26.3 declaring-class table distinguishes a direct
+    // vanilla super inheriting Block's bare return from a real addition.
+    if let Some(rest) = code.strip_prefix(&[0x2a, 0x2b]) {
+        code = rest;
+        let call = &class.method_site(index(&mut code, 0xb7)?).ok()?.method;
+        if call.owner != class.super_name
+            || call.name != "createBlockStateDefinition"
+            || call.descriptor != OVERRIDE
+        {
+            return None;
+        }
+        if let Some(parent) = classes.get(depth + 1) {
+            // Resolve the invokespecial against the immediate superclass.
+            // Recheck its entire body and resolve its own field owners.
+            if parent.name != call.owner {
+                return None;
+            }
+            let inherited = parent
+                .methods
+                .iter()
+                .find(|m| m.name == call.name && m.descriptor == OVERRIDE)?;
+            fields = declaration_fields(host, classes, depth + 1, inherited)?;
+        } else if call.owner == TURTLE_EGG {
+            fields = inherited_eggs(host)?;
+        } else if !vanilla_block_state_definers::is_block_class(&call.owner)
+            || vanilla_block_state_definers::adds_properties(&call.owner)
+        {
+            return None;
+        }
+    }
+    code = code.strip_prefix(&[0x2b])?;
+    let size = small_int(&mut code)?;
+    if !(1..=7).contains(&size)
+        || class_name(&class.pool, index(&mut code, 0xbd)?).ok()? != PROPERTY
+    {
+        return None;
+    }
+    fields.reserve(size);
+    for slot in 0..size {
+        code = code.strip_prefix(&[0x59])?;
+        if small_int(&mut code)? != slot {
+            return None;
+        }
+        let field = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
+        fields.push(property_source(host, classes, class, field)?);
+        code = code.strip_prefix(&[0x53])?;
+    }
+    let add = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
+    (add.owner == BUILDER && add.name == "add" && add.descriptor == ADD && code == [0x57, 0xb1])
+        .then_some(fields)
+}
+
+fn property_source(
+    host: &StdHost,
+    classes: &[&ClassFile],
+    class: &ClassFile,
+    field: &MethodRef,
+) -> Option<PropertySource> {
+    if field.owner == PROPERTIES {
+        if host.is_neoforge_game_classes()
+            || host.linked_classes.contains_key(PROPERTIES)
+            || !host.pack_mixin_configs(PROPERTIES).is_empty()
+        {
+            return None;
+        }
+        let ty = StdHost::typed_property_class(&field.name)?;
+        return (field.descriptor == format!("L{ty};")).then(|| {
+            PropertySource::Captured(Value::Host(HostRef::new(
+                HostKind::BlockStateProperty,
+                field.name.clone(),
+            )))
+        });
+    }
+    if !matches!(
+        field.descriptor.as_str(),
+        "Lnet/minecraft/world/level/block/state/properties/Property;"
+            | "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;"
+            | "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;"
+            | "Lnet/minecraft/world/level/block/state/properties/EnumProperty;"
+    ) {
+        return None;
+    }
+    // An explicit vanilla owner uses exactly the same descriptor, identity
+    // and shadow checks as get_static. No additional alias table.
+    if let Some(value) = host.block_property_alias(field) {
+        return Some(PropertySource::Captured(value));
+    }
+    // A field found on an interface could shadow one on the superclass.
+    // Do not treat such a lookup as an inherited class field.
+    let start = classes.iter().position(|c| c.name == field.owner)?;
+    for (depth, current) in classes.iter().enumerate().skip(start) {
+        if let Some(found) = current
+            .fields
+            .iter()
+            .find(|f| f.name == field.name && f.descriptor == field.descriptor)
+        {
+            if found.access & 0x18 != 0x18 || (found.access & 1 == 0 && current.name != class.name)
+            {
+                return None;
+            }
+            return Some(PropertySource::Static {
+                depth,
+                field: MethodRef {
+                    owner: current.name.clone(),
+                    name: field.name.clone(),
+                    descriptor: field.descriptor.clone(),
+                },
+            });
+        }
+        // 26.3 EntityBlock has three methods and neither fields nor
+        // superinterfaces, so it cannot shadow a superclass property.
+        const ENTITY_BLOCK: &str = "net/minecraft/world/level/block/EntityBlock";
+        if current.meta.interfaces.iter().any(|name| {
+            if name == ENTITY_BLOCK {
+                return host.is_neoforge_game_classes()
+                    || host.linked_classes.contains_key(ENTITY_BLOCK)
+                    || !host.pack_mixin_configs(ENTITY_BLOCK).is_empty();
+            }
+            // A linked leaf interface declaring no fields cannot
+            // intercept getstatic. Reject unresolved or injected sources.
+            !host.pack_mixin_configs(name).is_empty()
+                || host.linked_classes.get(name).is_none_or(|iface| {
+                    !iface.meta.reparsable
+                        || iface.name != *name
+                        || iface
+                            .meta
+                            .access_flags
+                            .is_none_or(|access| access & 0x0200 == 0)
+                        || !iface.meta.interfaces.is_empty()
+                        || !iface.fields.is_empty()
+                        || iface.methods.iter().any(|m| m.name == "<clinit>")
+                })
+        }) {
+            return None;
+        }
+    }
+    // A getstatic reference can name the subclass instead of the field's
+    // declaring class. Only reach its immediate vanilla base after ruling
+    // out every intervening field and interface in JVM lookup order.
+    let inherited = MethodRef {
+        owner: classes.last()?.super_name.clone(),
+        ..field.clone()
+    };
+    host.block_property_alias(&inherited)
+        .map(PropertySource::Captured)
+}
+
+const TURTLE_EGG: &str = "net/minecraft/world/level/block/TurtleEggBlock";
+
+fn inherited_eggs(host: &StdHost) -> Option<Vec<PropertySource>> {
+    ["HATCH", "EGGS"]
+        .into_iter()
+        .map(|name| {
+            host.block_property_alias(&MethodRef {
+                owner: TURTLE_EGG.into(),
+                name: name.into(),
+                descriptor: "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;"
+                    .into(),
+            })
+            .map(PropertySource::Captured)
+        })
+        .collect()
+}
+
+const FENCE: &str = "net/minecraft/world/level/block/FenceBlock";
+// 26.3 FenceBlock.createBlockStateDefinition 0..39. The constructor
+// sets these same five fields false before registering its default.
+const FENCE_FIELDS: [&str; 5] = ["NORTH", "EAST", "WEST", "SOUTH", "WATERLOGGED"];
+
+fn inherited_fence(host: &StdHost) -> Option<Vec<PropertySource>> {
+    FENCE_FIELDS
+        .into_iter()
+        .map(|name| {
+            let field = MethodRef {
+                owner: FENCE.into(),
+                name: name.into(),
+                descriptor: "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;"
+                    .into(),
+            };
+            host.block_property_alias(&field)
+                .map(PropertySource::Captured)
+        })
+        .collect()
+}
+
+const CHEST: &str = "net/minecraft/world/level/block/AbstractChestBlock";
+const PROPS_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;Ljava/util/function/Supplier;)V";
+
+/// Both ChestBlock (offsets 4..22) and EnderChestBlock in 26.3 read
+/// stateDefinition after this superclass call. The captured declaring
+/// class table confirms that AbstractChestBlock adds no properties.
+/// This grants only the block state projection, never a Supplier call,
+/// constructor result, inferred registration or initial default state.
+pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
+    if ctor.name != "<init>" {
+        return false;
+    }
+    match (ctor.owner.as_str(), ctor.descriptor.as_str(), args) {
+        (CHEST, CHEST_CTOR, [_, Value::Host(h)]) => {
+            matches!(h.kind(), HostKind::Callback | HostKind::JarObject)
+        }
+        (owner, PROPS_CTOR, [_]) => owner != CHEST,
+        _ => false,
+    }
+}
+
+impl HostContext<'_, '_> {
+    /// Called after the original constructor route. This never replaces
+    /// it, nor on its own promotes a counted vanilla subclass constructor
+    /// into an inferred content declaration.
+    pub fn block_declaration(
+        &self,
+        hooks: BlockHooks,
+        ctor: &MethodRef,
+        block: &Value,
+        args: &[Value],
+    ) -> Option<BlockDeclaration> {
+        if hooks.graph {
+            return None;
+        }
+        let Value::Host(block) = block else {
+            return None;
+        };
+        let (mut class, number) = jar_object::parse_key(block.key())?;
+        let builder = args.first()?;
+        if block.kind() != HostKind::JarObject
+            || number.len() < 2
+            || !number.starts_with('0')
+            || !declaration_constructor(ctor, args)
+            || !vanilla_block_state_definers::is_block_class(&ctor.owner)
+            || self
+                .runtime
+                .host
+                .block_property_builders
+                .get(expect_ref(builder)?)?
+                .id()
+                .is_none()
+        {
+            return None;
+        }
+        let mut classes = Vec::new();
+        let mut selected = None;
+        while class != ctor.owner {
+            if classes.len() >= 32
+                || class.starts_with("net/minecraft/")
+                || self.runtime.has_mixin_for_target(class)
+            {
+                return None;
+            }
+            let file = self.runtime.linked.get(class)?;
+            if !file.meta.reparsable
+                || file.name != class
+                || file
+                    .meta
+                    .interfaces
+                    .iter()
+                    .any(|iface| self.runtime.has_mixin_for_target(iface))
+            {
+                return None;
+            }
+            if selected.is_none()
+                && let Some(method) = file
+                    .methods
+                    .iter()
+                    .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
+            {
+                selected = Some((classes.len(), method));
+            }
+            classes.push(file);
+            class = &file.super_name;
+        }
+        if matches!(ctor.owner.as_str(), TURTLE_EGG | FENCE)
+            && !self.state_mixins_verified(&ctor.owner)
+        {
+            return None;
+        }
+        let fields = if ctor.owner == BLOCK_CLASS
+            && selected.is_none()
+            && !classes.is_empty()
+            && !self.runtime.has_mixin_for_target(BLOCK_CLASS)
+        {
+            // The entire linked superclass chain inherits the bare return.
+            Vec::new()
+        } else if ctor.owner == FENCE {
+            if classes.is_empty() || selected.is_some() {
+                return None;
+            }
+            inherited_fence(self.runtime.host)?
+        } else {
+            let (depth, method) = selected?;
+            declaration_fields(self.runtime.host, &classes, depth, method)?
+        };
+        Some(BlockDeclaration {
+            register_hook: hooks.register,
+            conditional_property: hooks.conditional_property,
+            owner: block.clone(),
+            vanilla_base: ctor.owner.clone(),
+            // 26.3 BaseEntityBlock extends Block without a getter. Block's
+            // overridable getter reads stateDefinition directly (0..4).
+            inherits_getter: ctor.owner == ENTITY_BASE
+                && !self.runtime.has_mixin_for_target(ENTITY_BASE)
+                && classes.iter().all(|class| {
+                    !class
+                        .methods
+                        .iter()
+                        .any(|m| m.name == "getStateDefinition" && m.descriptor == GET_DEFINITION)
+                }),
+            fields,
+        })
+    }
+}
+
+fn java_block(handle: &HostRef) -> Option<&str> {
+    let (_, serial) = jar_object::parse_key(handle.key())?;
+    (handle.kind() == HostKind::JarObject && serial.starts_with('0') && serial.len() > 1)
+        .then_some(handle.key())
+}
+
+impl StdHost {
+    /// Once a JVM definition has committed, no legacy textual route may
+    /// answer a getter or accept a setter, even after a failed typed lookup.
+    pub fn owns_jvm_definition(&self, receiver: &Value) -> bool {
+        matches!(receiver, Value::Host(h) if h.kind() == HostKind::JarObject
+            && self.jvm_block_owners.contains_key(h.key()))
+    }
+
+    pub fn intercept_default_write(&mut self, receiver: &Value) -> bool {
+        let Value::Host(handle) = receiver else {
+            return false;
+        };
+        let Some(entry) = java_block(handle).and_then(|key| self.jvm_block_owners.get_mut(key))
+        else {
+            return false;
+        };
+        if !entry.register_hook || entry.block.origin() != handle.origin() {
+            return false;
+        }
+        entry.known_initial = false;
+        true
+    }
+
+    /// Integer bounds coming from arbitrary JVM calculations have no
+    /// provenance once a counted primitive was returned.
+    pub fn can_capture_property_bounds(&self) -> bool {
+        !self.counted_numeric_answered
+    }
+
+    fn known_jvm_definition(&self, owner: &str) -> bool {
+        self.block_state_properties.contains_key(owner)
+            && !self.unknown_block_state_definitions.contains(owner)
+    }
+
+    /// The owner travels in the handle's private payload. Matching marker
+    /// text, whether obtained from a String or a roundtrip through a key,
+    /// never grants a live block or a canonical state.
+    pub fn jvm_block_owner(&self, handle: &HostRef) -> Option<Value> {
+        let owner = handle.block_owner()?;
+        let actual = &self.jvm_block_owners.get(owner)?.block;
+        if !self.known_jvm_definition(owner) || handle.block_origin() != Some(actual.origin()) {
+            return None;
+        }
+        match handle.kind() {
+            HostKind::JvmBlockDefinition if owner == handle.key() => {}
+            HostKind::JvmBlockState if self.block_states.get(handle.key())?.0 == owner => {}
+            _ => return None,
+        }
+        Some(Value::Host(actual.clone()))
+    }
+
+    fn jvm_state(&mut self, owner: &str, values: BTreeMap<String, String>) -> Value {
+        let Value::Ref(Some(key)) = self.canonical_block_state(owner, values) else {
+            unreachable!("canonical block state marker")
+        };
+        Value::Host(HostRef::for_block(
+            HostKind::JvmBlockState,
+            key,
+            &self.jvm_block_owners[owner].block,
+        ))
+    }
+
+    /// Only a bounded, complete definition can be materialized. Keep every
+    /// state of the Cartesian product alive with the Java owner. The list
+    /// is for reachability only; getPossibleStates is not modeled here.
+    pub fn jvm_block_graph(&mut self, handle: &HostRef) -> Option<(Value, Value, Vec<Value>)> {
+        let block = self.jvm_block_owner(handle)?;
+        let owner = handle.block_owner()?;
+        let (_, values) = self.enumerate_block_state_combinations(owner, MAX_DYED_STATES)?;
+        let states = values
+            .into_iter()
+            .map(|row| self.jvm_state(owner, row))
+            .collect();
+        Some((
+            block,
+            Value::Host(HostRef::for_block(
+                HostKind::JvmBlockDefinition,
+                owner,
+                &self.jvm_block_owners[owner].block,
+            )),
+            states,
+        ))
+    }
+
+    /// Only called by the bridge after ordinary receiver and argument
+    /// validation. Unknown shapes on a verified receiver still count.
+    pub fn jvm_block_call(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, NativeError> {
+        let Value::Host(handle) = receiver else {
+            return Ok(None);
+        };
+        let call = (
+            r.owner.as_str(),
+            r.name.as_str(),
+            r.descriptor.as_str(),
+            args,
+        );
+        if let Some(owner) = java_block(handle) {
+            let Some(actual) = self.jvm_block_owners.get(owner) else {
+                return Ok(None);
+            };
+            if !self.known_jvm_definition(owner) || actual.block.origin() != handle.origin() {
+                return Ok(None);
+            }
+            // A selected injection can replace the state after the store.
+            // Only an independently proved initial value survives, and
+            // only until the first intercepted explicit write.
+            if actual.register_hook
+                && (r.name == "registerDefaultState"
+                    || (r.name == "defaultBlockState" && !actual.known_initial))
+            {
+                return Ok(None);
+            }
+            // SymbolicCall may carry the immediate vanilla superclass,
+            // already verified at construction. Only these methods are
+            // final in 26.3. Resolve the non-final getter only on a
+            // construction path that established its inheritance.
+            let call = if r.owner == actual.vanilla_base
+                && ((actual.inherits_getter
+                    && r.owner == ENTITY_BASE
+                    && call.1 == "getStateDefinition"
+                    && call.2 == GET_DEFINITION)
+                    || matches!(
+                        (call.1, call.2),
+                        (
+                            "registerDefaultState",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;)V"
+                        ) | (
+                            "defaultBlockState",
+                            "()Lnet/minecraft/world/level/block/state/BlockState;"
+                        )
+                    )) {
+                (BLOCK_CLASS, call.1, call.2, args)
+            } else {
+                call
+            };
+            return Ok(match call {
+                (
+                    BLOCK_CLASS,
+                    "stateDefinition",
+                    "Lnet/minecraft/world/level/block/state/StateDefinition;",
+                    [],
+                )
+                | (
+                    BLOCK_CLASS,
+                    "getStateDefinition",
+                    "()Lnet/minecraft/world/level/block/state/StateDefinition;",
+                    [],
+                ) => Some(Value::Host(HostRef::for_block(
+                    HostKind::JvmBlockDefinition,
+                    owner,
+                    handle,
+                ))),
+                (
+                    BLOCK_CLASS,
+                    "defaultBlockState",
+                    "()Lnet/minecraft/world/level/block/state/BlockState;",
+                    [],
+                )
+                | (BLOCK_CLASS, "defaultBlockState", STATE_DESC, [])
+                    // Block.<init> 55..61 registers any(). BaseEntityBlock
+                    // and HorizontalDirectionalBlock only delegate (0..5).
+                    // AbstractChestBlock stores a Supplier after delegation.
+                    // Other vanilla bases may replace the initial default.
+                    if self.block_default_states.contains_key(owner)
+                        || matches!(actual.vanilla_base.as_str(), BLOCK_CLASS | CHEST
+                            | "net/minecraft/world/level/block/BaseEntityBlock"
+                            | "net/minecraft/world/level/block/HorizontalDirectionalBlock") =>
+                {
+                    Some(self.jvm_state(owner, BTreeMap::new()))
+                }
+                (
+                    BLOCK_CLASS,
+                    "registerDefaultState",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;)V",
+                    [Value::Host(state)],
+                ) if state.kind() == HostKind::JvmBlockState
+                    && state.block_owner() == Some(owner)
+                    && self.jvm_block_owner(state).is_some() =>
+                {
+                    let (_, values) = &self.block_states[state.key()];
+                    self.block_default_states
+                        .insert(owner.to_owned(), values.clone());
+                    Some(Value::Void)
+                }
+                _ => None,
+            });
+        }
+        let Some(block) = self.jvm_block_owner(handle) else {
+            return Ok(None);
+        };
+        let owner = handle.block_owner().expect("verified owner");
+        if handle.kind() == HostKind::JvmBlockDefinition {
+            return Ok(match call {
+                (DEFINITION, "getOwner", "()Ljava/lang/Object;", []) => Some(block),
+                (DEFINITION, "any", ANY, []) => {
+                    // any() is invariant under registerDefaultState. Populate
+                    // every value so canonical_block_state never uses a later
+                    // default to fill a missing property.
+                    let values = self.block_state_properties[owner]
+                        .iter()
+                        .map(|(name, info)| (name.clone(), info.values[0].clone()))
+                        .collect();
+                    Some(self.jvm_state(owner, values))
+                }
+                _ => None,
+            });
+        }
+        match call {
+            (
+                "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase" | STATE,
+                "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;",
+                [],
+            ) => Ok(Some(block)),
+            (
+                HOLDER | STATE,
+                "hasProperty",
+                "(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                [Value::Host(p)],
+            ) if (p.kind() == HostKind::BlockStateProperty && p.canonical())
+                || p.created_property().is_some() =>
+            {
+                let props = &self.block_state_properties[owner];
+                if props.values().any(|info| info.field == p.key()) {
+                    return Ok(Some(Value::Int(1)));
+                }
+                if p.created_property().is_some()
+                    || props.values().any(|info| info.field.contains(':'))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(Value::Int(0)))
+            }
+            (HOLDER | STATE, "setValue" | "trySetValue", SET, [Value::Host(p), arg])
+                if p.created_property().is_some() =>
+            {
+                Ok(self.set_created_value(owner, handle, p, arg))
+            }
+            (HOLDER | STATE, "setValue" | "trySetValue", SET, [Value::Host(p), arg])
+                if p.kind() == HostKind::BlockStateProperty && p.canonical() =>
+            {
+                let Some(info) = self.block_state_properties[owner]
+                    .values()
+                    .find(|info| info.field == p.key())
+                else {
+                    if self.block_state_properties[owner]
+                        .values()
+                        .any(|info| info.field.contains(':'))
+                    {
+                        return Ok(None);
+                    }
+                    return Ok((r.name == "trySetValue").then(|| receiver.clone()));
+                };
+                // A String can spell an enum marker. The bridge must verify
+                // actual enum provenance before accepting a Ref operand.
+                if !matches!(
+                    (info.kind.as_str(), arg),
+                    ("boolean", Value::Boxed(Boxed::Boolean(_)))
+                        | ("enum", Value::Ref(Some(_)))
+                        | ("integer", Value::Boxed(Boxed::Integer(_)))
+                ) {
+                    return Ok(None);
+                }
+                let marker = Value::Ref(Some(handle.key().to_owned()));
+                // The invalid-value exception formats the actual Java block.
+                // Its toString may be overridden, so leave it counted.
+                let next = match self.property_builder_call(r, &marker, args) {
+                    Ok(Some(Value::Ref(Some(next)))) => next,
+                    Err(NativeError::UncaughtException { .. }) | Ok(_) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                Ok(Some(Value::Host(HostRef::for_block(
+                    HostKind::JvmBlockState,
+                    next,
+                    &self.jvm_block_owners[owner].block,
+                ))))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+// Blocks.<clinit> 29121: registerBlocks returns a pair of ByState records.
+// These are not eight public Blocks fields. In the JDK 25 bootstrap the
+// registry lookup at each of these keys returned the identical component.
+const COPPER_CHESTS: [&str; 8] = [
+    "minecraft:copper_chest",
+    "minecraft:exposed_copper_chest",
+    "minecraft:weathered_copper_chest",
+    "minecraft:oxidized_copper_chest",
+    "minecraft:waxed_copper_chest",
+    "minecraft:waxed_exposed_copper_chest",
+    "minecraft:waxed_weathered_copper_chest",
+    "minecraft:waxed_oxidized_copper_chest",
+];
+
+impl StdHost {
+    pub(crate) fn copper_chest(&self, id: &str) -> Option<Value> {
+        (!self.is_neoforge_game_classes()
+            && COPPER_CHESTS.contains(&id)
+            && self
+                .observed_registry_entry("minecraft:block", id)
+                .is_none())
+        .then(|| game_object::server_value(format!("game/block/{id}")))
+    }
+
+    pub fn copper_chest_components(&self) -> Option<Vec<Value>> {
+        COPPER_CHESTS
+            .iter()
+            .map(|id| self.copper_chest(id))
+            .collect()
+    }
+}
+
+impl HostRef {
+    pub fn copper_chest_class(&self) -> Option<&'static str> {
+        if self.kind() != HostKind::GameRegistryObject || !self.canonical() {
+            return None;
+        }
+        let id = self.key().strip_prefix("game/block/")?;
+        let i = COPPER_CHESTS.iter().position(|&key| key == id)?;
+        Some(if i < 4 {
+            "net/minecraft/world/level/block/WeatheringCopperChestBlock"
+        } else {
+            "net/minecraft/world/level/block/CopperChestBlock"
+        })
+    }
+}
+
+#[test]
+fn verified_block_copper_chests_use_registry_identity() {
+    let mut host = StdHost::with_counted_history();
+    let blocks = host.copper_chest_components().unwrap();
+    let registry = host_registry::registry("minecraft:block");
+    let get = MethodRef {
+        owner: "net/minecraft/core/Registry".into(),
+        name: "getValue".into(),
+        descriptor: "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;".into(),
+    };
+    for (i, value) in blocks.iter().enumerate() {
+        let id = host_ids::identifier_of_text(COPPER_CHESTS[i]);
+        assert_eq!(
+            &host.invoke_instance(&get, &registry, &[id]).unwrap(),
+            value
+        );
+        assert!(!blocks[..i].contains(value));
+        let Value::Host(h) = value else { panic!() };
+        assert_eq!(
+            h.copper_chest_class()
+                .unwrap()
+                .ends_with("/CopperChestBlock"),
+            i >= 4
+        );
+    }
+    assert_eq!(host.unknown_host_call_count(), 0);
+    assert!(host.copper_chest("minecraft:not_a_copper_chest").is_none());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn property(field: &str) -> Value {
+        Value::Host(HostRef::new(HostKind::BlockStateProperty, field))
+    }
+
+    fn plan(owner: &str, fields: &[&str]) -> BlockDeclaration {
+        BlockDeclaration {
+            owner: HostRef::new(HostKind::JarObject, owner),
+            vanilla_base: ENTITY_BASE.to_owned(),
+            inherits_getter: false,
+            register_hook: false,
+            conditional_property: None,
+            fields: fields
+                .iter()
+                .map(|field| PropertySource::Captured(property(field)))
+                .collect(),
+        }
+    }
+
+    fn member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    #[test]
+    fn verified_block_aliases_respect_field_and_interface_shadowing() {
+        let parent = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
+        let prop = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+        let mut class = ClassFile::from(ClassBody {
+            name: "sample/Rotated".into(),
+            super_name: parent.into(),
+            pool: vec![],
+            bootstrap_methods: vec![],
+            fields: vec![],
+            methods: vec![],
+            annotations: vec![],
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let host = StdHost::new();
+        let alias = member(parent, "FACING", prop);
+        let inherited = member(&class.name, "FACING", prop);
+        let lookup = |host: &StdHost, class: &ClassFile, field: &MethodRef| {
+            property_source(host, &[class], class, field)
+        };
+        for source in [&alias, &inherited] {
+            assert!(
+                matches!(lookup(&host,&class,source), Some(PropertySource::Captured(value)) if value==property("HORIZONTAL_FACING"))
+            );
+            let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+                parent.into(),
+                vec![("sample.mixins.json".into(), true)],
+            )]));
+            assert!(lookup(&mixed, &class, source).is_none());
+        }
+        assert!(
+            lookup(
+                &host,
+                &class,
+                &member(&class.name, "FACING", &format!("L{PROPERTY};"))
+            )
+            .is_none()
+        );
+        class
+            .meta
+            .interfaces
+            .push("net/minecraft/world/level/block/EntityBlock".into());
+        assert!(
+            matches!(lookup(&host,&class,&inherited), Some(PropertySource::Captured(value)) if value==property("HORIZONTAL_FACING"))
+        );
+        class.meta.interfaces.push("sample/Interface".into());
+        assert!(lookup(&host, &class, &inherited).is_none());
+        class.fields.push(Field {
+            name: "FACING".into(),
+            descriptor: prop.into(),
+            access: 0x19,
+        });
+        assert!(
+            matches!(lookup(&host,&class,&inherited), Some(PropertySource::Static {depth:0, field}) if field==inherited)
+        );
+        class.fields[0].access = 0x09;
+        assert!(lookup(&host, &class, &inherited).is_none());
+        assert!(
+            matches!(lookup(&host,&class,&alias), Some(PropertySource::Captured(value)) if value==property("HORIZONTAL_FACING"))
+        );
+    }
+
+    #[test]
+    fn verified_block_factories_require_real_domains_and_fresh_origins() {
+        let package = "net/minecraft/world/level/block/state/properties";
+        let make = |class: &str, params: &str, name: &str, values: &[Value]| {
+            let owner = format!("{package}/{class}");
+            let method = member(
+                &owner,
+                "create",
+                &format!("(Ljava/lang/String;{params})L{owner};"),
+            );
+            let mut args = vec![Value::Ref(Some(name.into()))];
+            args.extend_from_slice(values);
+            factory(17, &method, &args)
+        };
+        let boolean = |name: &str| make("BooleanProperty", "", name, &[]);
+        let integer = |min, max| {
+            make(
+                "IntegerProperty",
+                "II",
+                "phase",
+                &[Value::Int(min), Value::Int(max)],
+            )
+        };
+        for invalid in ["", "A", "a-b", "a:b", "1/2", "ſ"] {
+            assert!(boolean(invalid).is_none());
+        }
+        for (min, max) in [(-1, 0), (0, 0), (2, 1), (0, i32::MAX), (3, 26)] {
+            assert!(integer(min, max).is_none());
+        }
+        assert!(
+            make(
+                "IntegerProperty",
+                "II",
+                "x",
+                &[Value::Boxed(Boxed::Integer(0)), Value::Int(2)]
+            )
+            .is_none()
+        );
+        assert!(make("OtherProperty", "", "x", &[]).is_none());
+        assert!(integer(0, 6).is_some());
+        assert!(integer(1, 3).is_some());
+        for (min, max, values) in [
+            (2, 4, &["2", "3", "4"][..]),
+            (0, 1, &["0", "1"][..]),
+            (3, 11, &["3", "4", "5", "6", "7", "8", "9", "10", "11"][..]),
+        ] {
+            let Value::Host(property) = integer(min, max).unwrap() else {
+                panic!()
+            };
+            assert_eq!(property.created_property().unwrap().values, values);
+        }
+        let a = boolean("lit").unwrap();
+        let b = boolean("lit").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, property("LIT"));
+        let Value::Host(handle) = &a else { panic!() };
+        assert!(handle.property_created_in(17));
+        assert!(!handle.property_created_in(18));
+        assert!(!handle.canonical());
+        let fake = HostRef::new(handle.kind(), handle.key());
+        assert!(!fake.property_created_in(17));
+        assert!(created::property_row(&fake).is_none());
+        let mut host = StdHost::new();
+        let owner = "demo/Panel#02";
+        let plan = || {
+            let mut plan = plan(owner, &[]);
+            plan.fields = ["BooleanProperty", "IntegerProperty"]
+                .map(|kind| PropertySource::Static {
+                    depth: 0,
+                    field: member("demo/Panel", "property", &format!("L{package}/{kind};")),
+                })
+                .into();
+            plan
+        };
+        let n = integer(0, 2).unwrap();
+        assert!(!plan().finish(&mut host, &[a.clone(), b.clone()]));
+        assert!(!plan().finish(&mut host, &[Value::Host(fake), n.clone()]));
+        assert!(plan().finish(&mut host, &[a.clone(), n.clone()]));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let field = member(
+            BLOCK_CLASS,
+            "stateDefinition",
+            "Lnet/minecraft/world/level/block/state/StateDefinition;",
+        );
+        let def = host.jvm_block_call(&field, &block, &[]).unwrap().unwrap();
+        let first = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        let set = member(STATE, "setValue", SET);
+        let flag = Value::Boxed(Boxed::Boolean(false));
+        assert!(
+            host.jvm_block_call(&set, &first, &[b, flag.clone()])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host.jvm_block_call(&set, &first, &[property("LIT"), flag.clone()])
+                .unwrap()
+                .is_none()
+        );
+        let off = host
+            .jvm_block_call(&set, &first, &[a, flag])
+            .unwrap()
+            .unwrap();
+        assert_ne!(off, first);
+        let high = host
+            .jvm_block_call(&set, &off, &[n.clone(), Value::Boxed(Boxed::Integer(2))])
+            .unwrap()
+            .unwrap();
+        assert_ne!(high, off);
+        assert!(
+            host.jvm_block_call(&set, &off, &[n, Value::Boxed(Boxed::Integer(3))])
+                .unwrap()
+                .is_none()
+        );
+        let Value::Host(state) = high else { panic!() };
+        let (_, _, graph) = host.jvm_block_graph(&state).unwrap();
+        assert_eq!(graph.len(), 6);
+        assert_eq!(host.block_states[state.key()].1["lit"], "false");
+        assert_eq!(host.block_states[state.key()].1["phase"], "2");
+    }
+
+    #[test]
+    fn verified_block_integer_values_keep_the_captured_domain() {
+        let mut host = StdHost::new();
+        let owner = "demo/Egg#02";
+        let fields = ["HATCH", "EGGS"];
+        assert!(plan(owner, &fields).finish(&mut host, &fields.map(property)));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let field = member(
+            BLOCK_CLASS,
+            "stateDefinition",
+            "Lnet/minecraft/world/level/block/state/StateDefinition;",
+        );
+        let def = host.jvm_block_call(&field, &block, &[]).unwrap().unwrap();
+        let first = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        let set = member(HOLDER, "setValue", SET);
+        let eggs = property("EGGS");
+        let apply = |host: &mut StdHost, value: Value| {
+            host.jvm_block_call(&set, &first, &[eggs.clone(), value])
+        };
+        assert_eq!(
+            apply(&mut host, Value::Boxed(Boxed::Integer(1))).unwrap(),
+            Some(first.clone())
+        );
+        let changed = apply(&mut host, Value::Boxed(Boxed::Integer(4)))
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, changed);
+        assert!(apply(&mut host, Value::Int(4)).unwrap().is_none());
+        assert!(
+            apply(&mut host, Value::Boxed(Boxed::Boolean(true)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            apply(&mut host, Value::Boxed(Boxed::Integer(0)))
+                .unwrap()
+                .is_none()
+        );
+        let Value::Host(state) = changed else {
+            panic!()
+        };
+        assert_eq!(host.jvm_block_graph(&state).unwrap().2.len(), 12);
+    }
+
+    #[test]
+    fn verified_block_initial_read_requires_a_disjoint_return_guard() {
+        for (guard, known) in [(None, false), (Some("lit"), false), (Some("layers"), true)] {
+            let mut host = StdHost::new();
+            let owner = "demo/Panel#01";
+            let mut declaration = plan(owner, &["LIT"]);
+            declaration.vanilla_base = BLOCK_CLASS.to_owned();
+            declaration.register_hook = true;
+            declaration.conditional_property = guard.map(str::to_string);
+            assert!(declaration.finish(&mut host, &[property("LIT")]));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+            let default = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(default.is_some(), known, "{guard:?}");
+            if let Some(Value::Host(state)) = default {
+                assert_eq!(host.block_states[state.key()].1["lit"], "true");
+            }
+            assert!(host.intercept_default_write(&block));
+            assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn verified_block_declaration_rejects_partial_or_ambiguous_rows() {
+        let mut host = StdHost::new();
+        let owner = "demo/Panel#01";
+        let pair = || plan(owner, &["HORIZONTAL_FACING", "LIT"]);
+        let lit = property("LIT");
+        let facing = property("HORIZONTAL_FACING");
+        assert!(!pair().finish(&mut host, std::slice::from_ref(&facing)));
+        for invalid in [
+            Value::Ref(None),
+            Value::Ref(Some("property/BlockStateProperties.LIT".into())),
+            property("NOT_A_PROPERTY"),
+            property("POWERED"),
+            Value::Host(HostRef::new(HostKind::UnknownValue, "lost")),
+        ] {
+            assert!(!pair().finish(&mut host, &[facing.clone(), invalid]));
+        }
+        assert!(!plan(owner, &["LIT", "LIT"]).finish(&mut host, &[lit.clone(), lit.clone()]));
+        let too_many = [
+            "HORIZONTAL_FACING",
+            "LIT",
+            "POWERED",
+            "OPEN",
+            "WATERLOGGED",
+            "ATTACHED",
+            "BOTTOM",
+        ];
+        assert!(!plan(owner, &too_many).finish(&mut host, &too_many.map(property)));
+        assert!(!host.block_state_properties.contains_key(owner));
+        host.unknown_block_state_definitions
+            .insert(owner.to_owned());
+        assert!(!pair().finish(&mut host, &[facing, lit]));
+        assert!(!host.block_state_properties.contains_key(owner));
+    }
+
+    #[test]
+    fn verified_block_turtle_eggs_and_plain_block_defaults() {
+        for (base, fields, count) in [
+            (TURTLE_EGG, &["HATCH", "EGGS", "LIT"][..], 24),
+            (BLOCK_CLASS, &[][..], 1),
+        ] {
+            let owner = "sample/Egg#01";
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, fields);
+            declaration.vanilla_base = base.into();
+            if base == TURTLE_EGG {
+                declaration.fields = inherited_eggs(&host).unwrap();
+                declaration
+                    .fields
+                    .push(PropertySource::Captured(property("LIT")));
+                let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+                    TURTLE_EGG.into(),
+                    vec![("test".into(), true)],
+                )]));
+                assert!(inherited_eggs(&mixed).is_none());
+            }
+            assert!(declaration.finish(
+                &mut host,
+                &fields.iter().map(|n| property(n)).collect::<Vec<_>>()
+            ));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let default = member(
+                base,
+                "defaultBlockState",
+                "()Lnet/minecraft/world/level/block/state/BlockState;",
+            );
+            let default = host.jvm_block_call(&default, &block, &[]).unwrap();
+            assert!(
+                default.is_some(),
+                "verified constructor did not publish its default"
+            );
+            let default = default.unwrap();
+            let Value::Host(h) = &default else { panic!() };
+            let (_, def, states) = host.jvm_block_graph(h).unwrap();
+            assert_eq!(states.len(), count);
+            assert_eq!(
+                host.jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+                    .unwrap()
+                    .unwrap(),
+                default
+            );
+        }
+    }
+
+    #[test]
+    fn verified_block_fence_inherits_five_fields_and_an_all_false_default() {
+        let owner = "sample/Fence#01";
+        let mut host = StdHost::new();
+        let mut declaration = plan(owner, &[]);
+        declaration.vanilla_base = FENCE.into();
+        let inherited = inherited_fence(&host);
+        assert_eq!(inherited.as_ref().map(Vec::len), Some(5));
+        declaration.fields = inherited.unwrap();
+        assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let default = member(
+            FENCE,
+            "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;",
+        );
+        let default = host.jvm_block_call(&default, &block, &[]).unwrap();
+        assert!(
+            default.is_some(),
+            "verified constructor did not publish its default"
+        );
+        let default = default.unwrap();
+        let Value::Host(h) = &default else { panic!() };
+        let (_, def, states) = host.jvm_block_graph(h).unwrap();
+        assert_eq!(states.len(), 32);
+        let first = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, default);
+        let mut changed = first;
+        for name in FENCE_FIELDS {
+            changed = host
+                .jvm_block_call(
+                    &member(STATE, "setValue", SET),
+                    &changed,
+                    &[property(name), Value::Boxed(Boxed::Boolean(false))],
+                )
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(changed, default);
+        let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+            FENCE.into(),
+            vec![("test".into(), true)],
+        )]));
+        assert!(inherited_fence(&mixed).is_none());
+    }
+
+    #[test]
+    fn verified_block_chest_declaration_needs_the_real_super_call() {
+        let chest = member(CHEST, "<init>", CHEST_CTOR);
+        let arg = Value::Ref(Some("block/properties/0".into()));
+        let inputs = [arg.clone(), crate::callback_test_token("fixture")];
+        assert!(declaration_constructor(&chest, &inputs));
+        assert!(!declaration_constructor(&chest, &inputs[..1]));
+        assert!(!declaration_constructor(
+            &member(BLOCK_CLASS, "<init>", CHEST_CTOR),
+            &inputs
+        ));
+        assert!(!declaration_constructor(
+            &member(CHEST, "<init>", PROPS_CTOR),
+            &inputs[..1]
+        ));
+        assert!(!declaration_constructor(&chest, &[arg, Value::Ref(None)]));
+    }
+
+    #[test]
+    fn verified_block_any_ignores_later_defaults_and_keeps_owner_identity() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let owner = "demo/Panel#01";
+
+        let lit = property("LIT");
+        let facing = property("HORIZONTAL_FACING");
+        let fields = ["HORIZONTAL_FACING", "LIT"];
+        assert!(plan(owner, &fields).finish(&mut host, &[facing.clone(), lit.clone()]));
+        assert!(!plan(owner, &["LIT"]).finish(&mut host, std::slice::from_ref(&lit)));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let field = member(
+            BLOCK_CLASS,
+            "stateDefinition",
+            "Lnet/minecraft/world/level/block/state/StateDefinition;",
+        );
+        let any = member(DEFINITION, "any", ANY);
+        let set = member(HOLDER, "setValue", SET);
+        let register = member(
+            BLOCK_CLASS,
+            "registerDefaultState",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)V",
+        );
+        let default = member(
+            BLOCK_CLASS,
+            "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;",
+        );
+        let def = host.jvm_block_call(&field, &block, &[]).unwrap().unwrap();
+        let first = host.jvm_block_call(&any, &def, &[]).unwrap().unwrap();
+        let args = [lit, Value::Boxed(Boxed::Boolean(false))];
+        let changed = host.jvm_block_call(&set, &first, &args).unwrap().unwrap();
+        assert_ne!(first, changed);
+        let Value::Host(state) = &changed else {
+            panic!("typed canonical state")
+        };
+        assert!(state.canonical());
+        let (actual, definition, states) = host.jvm_block_graph(state).unwrap();
+        assert_eq!(actual, block);
+        assert_eq!(definition, def);
+        assert_eq!(states.len(), 8);
+        assert_eq!(states[0], first);
+        assert!(states.contains(&changed));
+        assert!(
+            host.jvm_block_call(&field, &Value::Ref(Some(owner.to_owned())), &[])
+                .unwrap()
+                .is_none()
+        );
+        let fake = HostRef::new(state.kind(), state.key());
+        assert!(!fake.canonical());
+        assert_eq!(fake.same_object(state), None);
+        assert!(host.jvm_block_graph(&fake).is_none());
+        // Another host starts numbering from the same key. Even a real
+        // state from that host must not enter this object's graph.
+        let mut later = StdHost::new();
+        assert!(plan(owner, &fields).finish(&mut later, &fields.map(property)));
+        let replacement = Value::Host(later.jvm_block_owners[owner].block.clone());
+        assert!(later.jvm_block_call(&field, &block, &[]).unwrap().is_none());
+        let new_def = later
+            .jvm_block_call(&field, &replacement, &[])
+            .unwrap()
+            .unwrap();
+        let new_first = later.jvm_block_call(&any, &new_def, &[]).unwrap().unwrap();
+        let new_changed = later
+            .jvm_block_call(&set, &new_first, &args)
+            .unwrap()
+            .unwrap();
+        let Value::Host(new_state) = &new_changed else {
+            panic!("typed replacement")
+        };
+        assert_eq!(new_state.key(), state.key());
+        assert_eq!(new_state.same_object(state), None);
+        assert!(later.jvm_block_graph(state).is_none());
+        assert!(host.jvm_block_graph(new_state).is_none());
+        let other = "demo/Panel#02";
+        assert!(plan(other, &fields).finish(&mut host, &fields.map(property)));
+        let different = Value::Host(host.jvm_block_owners[other].block.clone());
+        assert!(
+            host.jvm_block_call(&register, &different, std::slice::from_ref(&changed))
+                .unwrap()
+                .is_none()
+        );
+        let wrong = member(
+            "net/minecraft/world/level/block/FenceBlock",
+            &register.name,
+            &register.descriptor,
+        );
+        assert!(
+            host.jvm_block_call(&wrong, &block, std::slice::from_ref(&changed))
+                .unwrap()
+                .is_none()
+        );
+        assert!(host.block_default_states.is_empty());
+        let base = "net/minecraft/world/level/block/BaseEntityBlock";
+        assert_eq!(
+            host.jvm_block_call(&default, &block, &[]).unwrap(),
+            Some(first.clone())
+        );
+        // An unaudited vanilla base may choose a different default.
+        host.jvm_block_owners.get_mut(other).unwrap().vanilla_base =
+            "net/minecraft/world/level/block/RotatedPillarBlock".into();
+        for _ in 0..2 {
+            assert!(host.owns_jvm_definition(&different));
+            assert_eq!(
+                host.jvm_block_call(&default, &different, &[]).unwrap(),
+                None
+            );
+            assert_eq!(
+                host.jvm_block_call(&register, &different, std::slice::from_ref(&changed))
+                    .unwrap(),
+                None
+            );
+            assert!(host.block_default_states.is_empty());
+        }
+        let inherited = member(base, &register.name, &register.descriptor);
+        assert_eq!(
+            host.jvm_block_call(&inherited, &block, std::slice::from_ref(&first))
+                .unwrap(),
+            Some(Value::Void)
+        );
+        let inherited_default = member(base, &default.name, &default.descriptor);
+        assert_eq!(
+            host.jvm_block_call(&inherited_default, &block, &[])
+                .unwrap(),
+            Some(first.clone())
+        );
+        assert!(
+            host.jvm_block_call(
+                &member(
+                    base,
+                    "getStateDefinition",
+                    "()Lnet/minecraft/world/level/block/state/StateDefinition;"
+                ),
+                &block,
+                &[]
+            )
+            .unwrap()
+            .is_none()
+        );
+        host.jvm_block_owners
+            .get_mut(owner)
+            .unwrap()
+            .inherits_getter = true;
+        assert_eq!(
+            host.jvm_block_call(
+                &member(ENTITY_BASE, "getStateDefinition", GET_DEFINITION),
+                &block,
+                &[]
+            )
+            .unwrap(),
+            Some(def.clone())
+        );
+        assert_eq!(
+            host.jvm_block_call(&register, &block, std::slice::from_ref(&changed))
+                .unwrap(),
+            Some(Value::Void)
+        );
+        assert_eq!(
+            host.jvm_block_call(&default, &block, &[]).unwrap(),
+            Some(changed.clone())
+        );
+        assert_eq!(
+            host.jvm_block_call(&any, &def, &[]).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            host.jvm_block_call(&set, &changed, &args).unwrap(),
+            Some(changed.clone())
+        );
+        assert_eq!(host.block_default_states[owner]["lit"], "false");
+        host.jvm_block_owners.get_mut(owner).unwrap().register_hook = true;
+        assert!(host.intercept_default_write(&block));
+        assert_eq!(
+            host.jvm_block_call(&register, &block, std::slice::from_ref(&first))
+                .unwrap(),
+            None
+        );
+        assert_eq!(host.jvm_block_call(&default, &block, &[]).unwrap(), None);
+        assert_eq!(
+            host.jvm_block_call(&any, &def, &[]).unwrap(),
+            Some(first.clone())
+        );
+        host.unknown_block_state_definitions.insert(owner.into());
+        assert!(host.jvm_block_graph(state).is_none());
+        assert!(host.jvm_block_call(&any, &def, &[]).unwrap().is_none());
+    }
+}

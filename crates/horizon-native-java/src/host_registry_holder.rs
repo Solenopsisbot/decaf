@@ -798,6 +798,15 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
+            if registry == crate::sound_event::REGISTRY
+                && !host.is_neoforge_game_classes()
+                && crate::sound_event::is_vanilla_sound(&id)
+                && host.observed_registry_entry(registry, &id).is_none()
+            {
+                return Some(Ok(crate::host_optional::optional_wrap(
+                    crate::sound_event::reference(&id),
+                )));
+            }
             Some(match registry_entry(host, registry, &id) {
                 Entry::Present(value) => Ok(crate::host_optional::optional_wrap(
                     host.block_entity_holder(registry, &value)
@@ -827,6 +836,13 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            if registry == crate::sound_event::REGISTRY
+                && !host.is_neoforge_game_classes()
+                && let Some(id) = crate::sound_event::direct_id(value)
+                && host.observed_registry_entry(registry, id).is_none()
+            {
+                return Some(Ok(crate::sound_event::reference(id)));
+            }
             if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(vanilla(registry, id, value.clone())));
             }
@@ -854,6 +870,11 @@ fn registry_call(
             };
             if let Some(entry) = host.observed_registry_entry(registry, &id) {
                 return Some(Ok(entry.value.clone()));
+            }
+            if registry == "minecraft:block"
+                && let Some(block) = host.copper_chest(&id)
+            {
+                return Some(Ok(block));
             }
             if matches!(registry, "minecraft:block" | "minecraft:item") {
                 if let Some(value) = vanilla_value(registry, &id) {
@@ -1120,7 +1141,8 @@ fn direct_holder_call(
 /// `game_owned` built-in registry/attribute entry or a `bound` entry registered in a static
 /// built-in registry). Standalone and intrusive unbound holders are not pinned.
 pub(crate) fn is_strongly_reachable(handle: &HostRef) -> bool {
-    parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
+    handle.is_vanilla_sound_holder()
+        || parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
 }
 
 impl StdHost {
@@ -1330,6 +1352,15 @@ pub(crate) fn instance_call(
     }
     if crate::host_registry::registry_id(receiver).is_some() {
         return registry_call(host, r, receiver, args);
+    }
+    if let Value::Host(h) = receiver
+        && h.is_vanilla_sound_holder()
+        && matches!(r.owner.as_str(), HOLDER | OWNER)
+        && args.is_empty()
+        && r.name == "key"
+        && r.descriptor == "()Lnet/minecraft/resources/ResourceKey;"
+    {
+        return Some(Ok(h.held()[0].clone()));
     }
     let parts = parts(receiver)?;
     // Inherited Object members use this host kind's fixed class and identity

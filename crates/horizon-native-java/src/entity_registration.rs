@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 struct Builder {
+    offsets: Offsets,
     category: String,
     width: f64,
     height: f64,
@@ -32,6 +33,9 @@ struct Builder {
 #[derive(Debug, Clone)]
 struct Entity {
     origin: u64,
+    // Do not expose EntityAttachments until its remaining defaults can be
+    // constructed. Retain the explicit input lists on the built entity.
+    _offsets: Offsets,
     category: String,
     width: f64,
     height: f64,
@@ -46,6 +50,43 @@ struct Entity {
     tracking: i32,
     interval: i32,
     description: String,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Offsets {
+    vehicle: Vec<f64>,
+    passenger: Vec<f64>,
+    name_tag: Vec<f64>,
+}
+
+impl crate::StdHost {
+    /// 26.3 EntityType.Builder.passengerAttachments(float...) visits
+    /// every array element in order, attaching (+0, y, +0) and returning
+    /// this. Only the bridge's current array snapshot is admissible.
+    pub fn capture_passenger_offsets(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        elements: &[Value],
+    ) -> Option<Value> {
+        if r.owner != BUILDER
+            || r.name != "passengerAttachments"
+            || r.descriptor != "([F)Lnet/minecraft/world/entity/EntityType$Builder;"
+            || class(receiver)? != BUILDER
+        {
+            return None;
+        }
+        let row = self.entity_registration.builders.get_mut(&key(receiver)?)?;
+        let offsets = elements
+            .iter()
+            .map(|v| match v {
+                Value::Float(y) => Some(f64::from(*y as f32)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        row.offsets.passenger.extend(offsets);
+        Some(receiver.clone())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -355,6 +396,7 @@ pub(crate) fn static_call(
         state.builders.insert(
             k,
             Builder {
+                offsets: Offsets::default(),
                 category: cat,
                 width: 0.6,
                 height: 1.8,
@@ -418,6 +460,7 @@ pub(crate) fn instance_call(
                 ek,
                 Entity {
                     origin: handle.origin(),
+                    _offsets: b.offsets,
                     category: b.category,
                     width: b.width,
                     height: b.height,
@@ -458,6 +501,21 @@ pub(crate) fn instance_call(
             "canSpawnFarFromPlayer" => b.far_from_player = true,
             "notInPeaceful" => b.peaceful = false,
             "dontTrackDeltas" => b.track_deltas = false,
+            // 26.3 ridingOffset and nameTagOffset delegate to attach with
+            // x=z=+0.0f. EntityAttachments.Builder widens to double and
+            // appends each point, including repeats, in insertion order.
+            "ridingOffset" | "nameTagOffset"
+                if r.owner == BUILDER
+                    && r.descriptor == "(F)Lnet/minecraft/world/entity/EntityType$Builder;"
+                    && matches!(args, [Value::Float(_)]) =>
+            {
+                let y = expect_float(r, &args[0]).ok()? as f32;
+                if r.name == "ridingOffset" {
+                    b.offsets.vehicle.push(f64::from(-y));
+                } else {
+                    b.offsets.name_tag.push(f64::from(y));
+                }
+            }
             "eyeHeight" => b.eye_height = expect_float(r, args.first()?).ok()?,
             "noUpdateInterval" => b.interval = i32::MAX,
             _ => {
@@ -790,6 +848,98 @@ mod tests {
     }
 
     #[test]
+    fn passenger_offsets_copy_the_float_array_in_order() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        let method = builder_method("passengerAttachments", "[F");
+        let mut input = [Value::Float(-0.0), Value::Float(0.5)];
+        assert!(
+            host.capture_passenger_offsets(&method, &b, &[Value::Float(2.0), Value::Int(1)])
+                .is_none()
+        );
+        assert!(
+            host.capture_passenger_offsets(
+                &builder_method("passengerAttachments", "[D"),
+                &b,
+                &input
+            )
+            .is_none()
+        );
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &input),
+            Some(b.clone())
+        );
+        input[0] = Value::Float(-0.25);
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &input),
+            Some(b.clone())
+        );
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &[]),
+            Some(b.clone())
+        );
+        let e = build(&mut host, &mut next, &b, "demo:passengers");
+        let row = &host.entity_registration.entities[&key(&e).unwrap()];
+        assert_eq!(row._offsets.passenger, [0.0, 0.5, -0.25, 0.5]);
+        assert!(row._offsets.passenger[0].is_sign_negative());
+        assert!(
+            host.capture_passenger_offsets(&method, &b, &input)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entity_offsets_append_real_vertical_coordinates_and_preserve_loot() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        assert_eq!(
+            host.invoke_instance(&builder_method("noLootTable", ""), &b, &[])
+                .unwrap(),
+            b
+        );
+        for (name, y) in [
+            ("ridingOffset", 0.25),
+            ("nameTagOffset", -0.5),
+            ("ridingOffset", 0.0),
+        ] {
+            assert_eq!(
+                host.invoke_instance(&builder_method(name, "F"), &b, &[Value::Float(y)])
+                    .ok()
+                    .as_ref(),
+                Some(&b)
+            );
+        }
+        let e = build(&mut host, &mut next, &b, "demo:offsets");
+        let row = &host.entity_registration.entities[&key(&e).unwrap()];
+        assert!(row.explicit_no_loot);
+        assert_eq!(row._offsets.vehicle, [-0.25, 0.0]);
+        assert!(row._offsets.vehicle[1].is_sign_negative());
+        assert_eq!(row._offsets.name_tag, [-0.5]);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        counted(
+            &mut host,
+            &builder_method("ridingOffset", "F"),
+            &b,
+            &[Value::Float(0.25)],
+        );
+        let other = builder(&mut host, &mut next);
+        counted(
+            &mut host,
+            &builder_method("ridingOffset", "D"),
+            &other,
+            &[Value::Float(0.25)],
+        );
+        counted(
+            &mut host,
+            &builder_method("ridingOffset", "F"),
+            &other,
+            &[Value::Int(0)],
+        );
+    }
+
+    #[test]
     fn no_loot_requires_an_exact_call_and_a_live_builder() {
         let mut host = StdHost::new().with_strict_unknown_host_calls();
         let mut next = 0;
@@ -816,7 +966,7 @@ mod tests {
         assert_eq!(host.invoke_instance(&clear, &b, &[]).unwrap(), b);
         counted(
             &mut host,
-            &builder_method("ridingOffset", "F"),
+            &builder_method("unsupportedOffset", "F"),
             &b,
             &[Value::Float(0.25)],
         );

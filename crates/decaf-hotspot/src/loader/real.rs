@@ -117,9 +117,6 @@ pub struct Selection {
     pub children: BTreeMap<String, Vec<String>>,
     /// Both raw and sanitized arrays were verified empty by the pinned server provider.
     pub empty_server_arguments: bool,
-    /// The pinned loader's child id lists, including empty lists. The values preserve
-    /// candidate order and duplicates. An absent row cannot answer getContainedMods.
-    pub children: BTreeMap<String, Vec<String>>,
     /// Holds the extracted nested jars until the selection is dropped (the plan copies them).
     _folder: tempfile::TempDir,
 }
@@ -442,7 +439,6 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     let mut children = BTreeMap::new();
     let mut minecraft_dependencies = Vec::new();
     let mut empty_server_arguments = false;
-    let mut children = BTreeMap::new();
     for line in rest.split('\n').filter(|line| !line.is_empty()) {
         let fields = line
             .split('\t')

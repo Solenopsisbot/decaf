@@ -217,3 +217,171 @@ pub(crate) fn vanilla_static(r: &MethodRef) -> Option<Value> {
         .1;
     Some(game_value(format!("{PREFIX}{id}/{VARIABLE}#static")))
 }
+
+// Pinned vanilla 26.3, after SharedConstants.tryDetectVersion and Bootstrap.bootStrap.
+// For each Holder field verify field == SOUND_EVENT.get(id).orElseThrow()
+// == SOUND_EVENT.wrapAsHolder(field.value()) and id == value.location().
+// Also check every direct field in VANILLA_SOUND_EVENTS against the same
+// registry by identity. The captured binding phase does NOT transfer to a
+// mod entrypoint. Carry only the reference identity and key, never a value.
+const HOLDERS: &str = crate::runtime::vendored_vanilla_sound_holders_26_3_tsv::VENDORED_DATA;
+pub(crate) const REGISTRY: &str = "minecraft:sound_event";
+
+fn direct(id: &str) -> bool {
+    VANILLA_SOUND_EVENTS
+        .lines()
+        .any(|line| line.split_once('\t').is_some_and(|(_, key)| key == id))
+}
+
+pub(crate) fn is_vanilla_sound(id: &str) -> bool {
+    HOLDERS
+        .lines()
+        .any(|line| line.rsplit_once('\t').is_some_and(|(_, key)| key == id))
+        || direct(id)
+}
+
+pub(crate) fn static_holder(r: &MethodRef) -> Option<Value> {
+    if r.owner != "net/minecraft/sounds/SoundEvents" {
+        return None;
+    }
+    HOLDERS.lines().find_map(|line| {
+        let (field, rest) = line.split_once('\t')?;
+        let (desc, id) = rest.split_once('\t')?;
+        (field == r.name && desc == r.descriptor).then(|| reference(id))
+    })
+}
+
+// MappedRegistry.byValue uses object identity. A fresh record at the
+// same location, even with identical range, must not get this reference.
+pub(crate) fn direct_id(value: &Value) -> Option<&str> {
+    let Value::Host(h) = value else { return None };
+    let id = h
+        .key()
+        .strip_prefix(PREFIX)?
+        .strip_suffix("/variable#static")?;
+    (h.kind() == crate::runtime::HostKind::GameValue && direct(id)).then_some(id)
+}
+
+pub(crate) fn reference(id: &str) -> Value {
+    let key = crate::runtime::host_ids::resource_key_named(REGISTRY, id);
+    Value::Host(crate::runtime::HostRef::of_values(
+        crate::runtime::HostKind::RegistryHolder,
+        &[key],
+    ))
+}
+
+impl crate::runtime::HostRef {
+    /// A key-only vanilla reference. It cannot authorize a value or binding read.
+    pub fn is_vanilla_sound_holder(&self) -> bool {
+        self.kind() == crate::runtime::HostKind::RegistryHolder
+            && matches!(self.held(), [key] if crate::runtime::host_ids::resource_key_parts(key)
+                .is_some_and(|(registry, id)| registry == "minecraft:sound_event" && is_vanilla_sound(&id)))
+    }
+}
+
+#[test]
+fn equipment_sound_holders_keep_keys_and_leave_binding_unknown() {
+    use crate::runtime::Host;
+    let mut host = StdHost::with_counted_history();
+    let mut field = MethodRef {
+        owner: "net/minecraft/sounds/SoundEvents".into(),
+        name: String::new(),
+        descriptor: "Lnet/minecraft/core/Holder;".into(),
+    };
+    let mut prior = vec![];
+    for (name, id) in [
+        ("IRON", "iron"),
+        ("LEATHER", "leather"),
+        ("NETHERITE", "netherite"),
+    ] {
+        field.name = format!("ARMOR_EQUIP_{name}");
+        let holder = host.get_static(&field).unwrap();
+        let Value::Host(h) = &holder else { panic!() };
+        assert!(h.is_vanilla_sound_holder());
+        assert!(host.is_strongly_reachable_handle(h));
+        assert_eq!(host.get_static(&field).unwrap(), holder);
+        assert!(!prior.contains(&holder));
+        let mut getter = MethodRef {
+            owner: "net/minecraft/core/Holder$Reference".into(),
+            name: "key".into(),
+            descriptor: "()Lnet/minecraft/resources/ResourceKey;".into(),
+        };
+        let key = host.invoke_instance(&getter, &holder, &[]).unwrap();
+        assert_eq!(
+            key,
+            crate::runtime::host_ids::resource_key_named(
+                "minecraft:sound_event",
+                &format!("minecraft:item.armor.equip_{id}")
+            )
+        );
+        assert_eq!(host.unknown_host_call_count(), prior.len());
+        getter.name = "isBound".into();
+        getter.descriptor = "()Z".into();
+        let _ = host.invoke_instance(&getter, &holder, &[]);
+        assert_eq!(host.unknown_host_call_count(), prior.len() + 1);
+        prior.push(holder);
+    }
+    field.descriptor = "Lnet/minecraft/core/Holder$Reference;".into();
+    assert!(static_holder(&field).is_none());
+}
+
+#[test]
+fn equipment_sound_registry_wrap_uses_registered_object_identity() {
+    use crate::runtime::Host;
+    let mut host = StdHost::with_counted_history();
+    let registry = crate::runtime::host_registry::registry(REGISTRY);
+    let method = |name: &str, desc: &str| MethodRef {
+        owner: "net/minecraft/core/Registry".into(),
+        name: name.into(),
+        descriptor: desc.into(),
+    };
+    let get = method(
+        "get",
+        "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+    );
+    let wrap = method(
+        "wrapAsHolder",
+        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+    );
+    assert_eq!(HOLDERS.lines().count(), 215);
+    for (name, desc, id) in [
+        (
+            "SHEARS_SNIP",
+            "Lnet/minecraft/sounds/SoundEvent;",
+            "minecraft:item.shears.snip",
+        ),
+        (
+            "ARMOR_EQUIP_GENERIC",
+            "Lnet/minecraft/core/Holder;",
+            "minecraft:item.armor.equip_generic",
+        ),
+        (
+            "AMBIENT_CAVE",
+            "Lnet/minecraft/core/Holder$Reference;",
+            "minecraft:ambient.cave",
+        ),
+    ] {
+        let mut field = method(name, desc);
+        field.owner = "net/minecraft/sounds/SoundEvents".into();
+        let value = host.get_static(&field).unwrap();
+        let key = crate::runtime::host_ids::resource_key_named(REGISTRY, id);
+        let lookup = host.invoke_instance(&get, &registry, &[key]).unwrap();
+        let holder = reference(id);
+        assert_eq!(
+            crate::runtime::host_optional::optional_present(&lookup),
+            Some(holder.clone())
+        );
+        if name == "SHEARS_SNIP" {
+            assert_eq!(
+                host.invoke_instance(&wrap, &registry, &[value]).unwrap(),
+                holder
+            );
+        } else {
+            assert_eq!(value, holder);
+        }
+    }
+    assert_eq!(host.unknown_host_call_count(), 0);
+    let fresh = game_value(key("minecraft:item.shears.snip", None));
+    let _ = host.invoke_instance(&wrap, &registry, &[fresh]);
+    assert_eq!(host.unknown_host_call_count(), 1);
+}

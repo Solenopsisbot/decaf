@@ -16,10 +16,14 @@
 
 pub(crate) mod bench;
 mod block_entities;
+mod block_enums;
 mod block_items;
+mod block_records;
+mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
@@ -189,6 +193,7 @@ pub struct State {
     /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
     /// reference identity (`==`) under GC and are released when `State` drops.
     dfu_static_codecs: HashMap<(String, String), GlobalRef>,
+    block_record_roots: HashMap<(&'static str, &'static str), i64>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -2239,6 +2244,7 @@ impl State {
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
             dfu_static_codecs: HashMap::new(),
+            block_record_roots: HashMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -3169,6 +3175,11 @@ impl State {
         if is_entity_type_handle(handle) {
             return self.verified_entity_type(handle);
         }
+        // Fresh factory calls are kept by their actual JVM references.
+        // The per-class static pin policy applies to captured fields only.
+        if handle.kind() == HostKind::JvmProperty {
+            return false;
+        }
         if is_chat_handle(handle) {
             return self.exact_shim_class(handle).is_some()
                 && self.backend.host().is_strongly_reachable_handle(handle);
@@ -3207,7 +3218,7 @@ impl State {
                 PinPolicy::WhenHostStronglyReachable(_) => {
                     self.backend.host().is_strongly_reachable_handle(handle)
                 }
-                PinPolicy::ValueObject(_) => false,
+                PinPolicy::ValueObject(_) | PinPolicy::OwnerGraph(_) => false,
             };
         }
         // A dedicated server's vanilla level lives for the run: its one Java object is pinned
@@ -4047,6 +4058,11 @@ impl State {
                 "direct PermissionProviderCheck construction".into(),
             ));
         }
+        if cls == CONSUMABLE_BUILDER && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct Consumable.Builder construction".into(),
+            ));
+        }
         if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
             return Err(Fail::Refuse(format!(
                 "stale cross-session exact shim {cls}"
@@ -4130,7 +4146,7 @@ impl State {
             self.handle_string_field(env, h, |f| f.enum_name.0)?,
             self.facts.class(&cls).is_some_and(|c| c.is_enum),
         ) {
-            if self.live_tab_constant(env, obj, &cls, &name)? {
+            if self.live_constructor_constant(env, obj, &cls, &name)? {
                 // The JVM already supplies the actual value. Keep this handle
                 // Java-origin, including its usual type, GC and stale-ID checks.
                 self.backend.java_object(&cls)?
@@ -4205,17 +4221,18 @@ impl State {
         self.backend.host().release(value);
     }
 
-    /// A creative tab can receive these real enum singletons in its constructor.
-    /// The interpreter has no verified enum universe for either class. Keep only
+    /// Preserve JVM identity for tab and block constructors and verified
+    /// state properties. dispatch_checked restricts other live dye uses.
+    /// The interpreter has no verified enum universe for these classes. Keep only
     /// the incoming Java identity, with no invented ordinal, text or reverse lookup.
-    fn live_tab_constant(
+    fn live_constructor_constant(
         &mut self,
         env: &mut JNIEnv,
         obj: &JObject,
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
-        if !self.tab_constant_declared(owner, name) {
+        if !self.constructor_constant_declared(owner, name) {
             return Ok(false);
         }
         // Release the state before any possible initializer. A matching name
@@ -4228,17 +4245,18 @@ impl State {
         env.delete_local_ref(held)?;
         if !same {
             return Err(Fail::Refuse(format!(
-                "wrong creative tab enum identity {owner}.{name}"
+                "wrong constructor enum identity {owner}.{name}"
             )));
         }
         Ok(true)
     }
 
-    fn tab_constant_declared(&self, owner: &str, name: &str) -> bool {
+    fn constructor_constant_declared(&self, owner: &str, name: &str) -> bool {
         matches!(
             (owner, name),
             ("net/minecraft/world/item/CreativeModeTab$Row", "TOP")
                 | ("net/minecraft/world/item/CreativeModeTab$Type", "CATEGORY")
+                | ("net/minecraft/world/item/DyeColor", _)
         ) && self.facts.pinned_fabric_surface()
             && self.routes.uses_facts(&self.facts)
             && self.facts.class(owner).is_some_and(|class| {
@@ -4282,7 +4300,24 @@ impl State {
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
-        let exact = handle.class()?;
+        let exact = handle.copper_chest_class().or_else(|| handle.class())?;
+        if matches!(exact, COPPER_CHEST | WEATHERING_CHEST)
+            && (handle.copper_chest_class() != Some(exact)
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        if matches!(
+            exact,
+            hotspot_api::blocks::STATE | hotspot_api::blocks::DEFINITION
+        ) && (!block_states::state_handle(handle)
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || self.backend.host().jvm_block_owner(handle).is_none())
+        {
+            return None;
+        }
         if matches!(exact, STYLE | TEXT_COLOR)
             && (handle.kind() != HostKind::GameValue
                 || handle.chat_value_class() != Some(exact)
@@ -4310,8 +4345,8 @@ impl State {
             return None;
         }
         if matches!(exact, ENUM_PROPERTY | BOOLEAN_PROPERTY | INTEGER_PROPERTY)
-            && (handle.kind() != HostKind::BlockStateProperty
-                || !handle.canonical()
+            && (!(handle.property_created_in(self.session_id)
+                || (handle.kind() == HostKind::BlockStateProperty && handle.canonical()))
                 || !self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts))
         {
@@ -4355,6 +4390,13 @@ impl State {
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || self.backend.host().registration_level(handle).is_none())
+        {
+            return None;
+        }
+        if exact == CONSUMABLE_BUILDER
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !self.backend.host().owns_consumable_builder(handle))
         {
             return None;
         }
@@ -5026,14 +5068,15 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
-        self.encode_with_converter(env, value, ty, None)
+        self.encode_single(env, value, ty, false, None)
     }
 
-    fn encode_with_converter<'l>(
+    fn encode_single<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         value: Value,
         ty: &str,
+        in_block_graph: bool,
         converter_prefix: Option<&JObject>,
     ) -> Result<JObject<'l>, Fail> {
         // #705: a counted call's placeholder crosses as a Java object that refuses
@@ -5103,6 +5146,24 @@ impl State {
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
+            && block_states::state_handle(handle)
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified block state or definition".into()));
+        }
+        if let Value::Host(handle) = &value
+            && handle.class() == Some(CONSUMABLE_BUILDER)
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified consumable builder".into()));
+        }
+        if let Value::Host(handle) = &value
+            && matches!(handle.kind(), HostKind::MapColor | HostKind::SoundType)
+            && !handle.canonical()
+        {
+            return Err(Fail::Refuse("unverified block setting".into()));
+        }
+        if let Value::Host(handle) = &value
             && matches!(
                 handle.kind(),
                 HostKind::GameRuleCategory | HostKind::FabricBooleanRuleBuilder
@@ -5121,7 +5182,7 @@ impl State {
         if let Value::Host(handle) = &value
             && matches!(
                 handle.kind(),
-                HostKind::BlockStateProperty | HostKind::ColorCollection
+                HostKind::BlockStateProperty | HostKind::JvmProperty | HostKind::ColorCollection
             )
             && !self.is_bound_color_record(&value)
             && self.exact_shim_class(handle).is_none()
@@ -5432,6 +5493,14 @@ impl State {
         if carrier == COLOR_COLLECTION {
             return Err(Fail::Refuse("unmaterialized ColorCollection".into()));
         }
+        if !in_block_graph
+            && matches!(
+                carrier,
+                hotspot_api::blocks::STATE | hotspot_api::blocks::DEFINITION
+            )
+        {
+            return self.encode_block_graph(env, &value, ty);
+        }
         // Allocating from the class may run its initializer.
         self.require_carrier(env, carrier, &value, declared)?;
         let keys = if carrier == BLOCK_ITEM_ID {
@@ -5481,6 +5550,19 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited file converter shim".into()));
             }
+            if matches!(carrier, COPPER_CHEST | WEATHERING_CHEST)
+                && (!matches!(&value,Value::Host(h) if h.copper_chest_class()==Some(carrier))
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Carriers",
+                            "isCopperChest",
+                            "(Ljava/lang/Class;)Z",
+                            &[JValue::Object(class.jclass.as_obj())],
+                        )?
+                        .z()?)
+            {
+                return Err(Fail::Refuse("unverified copper chest".into()));
+            }
             if matches!(carrier, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
                 && !env
                     .call_static_method(
@@ -5528,6 +5610,18 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited command requirement shim".into()));
+            }
+            if carrier == CONSUMABLE_BUILDER
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isConsumableBuilderShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited consumable builder shim".into()));
             }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
@@ -6639,6 +6733,18 @@ impl State {
         {
             return Ok(answer);
         }
+        if route.food_declaration {
+            let arity = match args {
+                Some(a) if !a.is_null() => env.get_array_length(a)? as usize,
+                _ => 0,
+            };
+            if arity != route.params.len() || (route.kind == RouteKind::Static && !recv.is_null()) {
+                return Err(Fail::Refuse("invalid food declaration operands".into()));
+            }
+        }
+        if let Some(answer) = self.block_enum_answer(env, &route, recv, args)? {
+            return Ok(Produced::GlobalObject(answer));
+        }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {
                 if recv.is_null() {
@@ -6688,6 +6794,14 @@ impl State {
             {
                 return Ok(stream);
             }
+        }
+        if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) =
+            self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
         }
         if route.member.owner == COLOR_COLLECTION
             && self.supports_transfer_api()
@@ -6780,6 +6894,7 @@ impl State {
             let answer = self.shape_union(env, &route, &first, rest)?;
             return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
+        let raw_arguments = args;
         // The trusted loader proved adjacent literals in the original bytecode.
         // No proof travels through a named call, forged route, scalar ABI or
         // another Object[] whose boxed primitive values merely compare equal.
@@ -6862,6 +6977,33 @@ impl State {
         {
             *input = codec;
         }
+        if let Some(read) = self.enum_property(env, &route, recv, raw_arguments, &args)? {
+            return Ok(Produced::EnumProperty(read));
+        }
+        if let Some(answer) = self.created_property(env, &route, recv, raw_arguments, &args)? {
+            return Ok(Produced::Value(answer, Arc::clone(&route.result)));
+        }
+        if let Some(answer) =
+            self.block_answer(env, &route, receiver.as_ref(), raw_arguments, &args)?
+        {
+            return Ok(Produced::Value(answer, Arc::clone(&route.result)));
+        }
+        let constructor = if route.is_constructor
+            && hotspot_api::blocks::declaration_constructor(&route.member, &args)
+            && let Some(value) = receiver.as_ref().filter(|v| java_allocated(v))
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.is_instance_of(env, recv, "net/minecraft/world/level/block/Block")?
+        {
+            Door::Host.refuse_placeholder_arguments(&args)?;
+            let hooks = self.constructor_hooks(env, recv, &route.member)?;
+            if hooks.graph {
+                return Ok(Produced::Value(Value::Void, Arc::clone(&route.result)));
+            }
+            Some((value, hooks))
+        } else {
+            None
+        };
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = if route.simple_registry_factory()
             && let Some(value) = self.register_simple(env, &args)?
@@ -6908,6 +7050,9 @@ impl State {
             && let [arg] = args.as_slice()
         {
             self.retain_rule_id(env, self.handles.id(arg).unwrap_or(0), &answer)?;
+        }
+        if let Some((value, hooks)) = constructor {
+            self.capture_block_definition(env, (&route, hooks), value, recv, &args, raw_arguments)?;
         }
         if route.member.name == "next"
             && route.member.descriptor == "()Ljava/lang/Object;"
@@ -7540,6 +7685,75 @@ impl Backend {
                 )));
             }
         }
+        // The verified property graph and ColorCollection consume
+        // their JVM operands before generic model dispatch. Never let
+        // another model treat a live dye as an arbitrary jar object.
+        let live_dye = |v: &Value| {
+            matches!(v, Value::Host(h) if java_allocated(v)
+            && h.class()==Some("net/minecraft/world/item/DyeColor"))
+        };
+        if receiver.into_iter().chain(args).any(live_dye)
+            && !(route.is_constructor
+                && matches!(
+                    r.owner.as_str(),
+                    "net/minecraft/world/level/block/StainedGlassBlock"
+                        | "net/minecraft/world/level/block/StainedGlassPaneBlock"
+                        | "net/minecraft/world/level/block/ShulkerBoxBlock"
+                        | "net/minecraft/world/level/block/BedBlock"
+                )
+                && r.descriptor
+                    == "(Lnet/minecraft/world/item/DyeColor;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+                && matches!(args,[color,_] if live_dye(color)))
+        {
+            self.host_calls += 1;
+            self.model_context()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
+        if let [(0, descriptor, elements)] = arrays
+            && descriptor == "[F"
+            && route.kind == RouteKind::Virtual
+            && args.len() == 1
+            && self.facts.pinned_fabric_surface()
+            && let Some(recv) = receiver
+            && let Some(value) = self.host().capture_passenger_offsets(r, recv, elements)
+        {
+            self.host_calls += 1;
+            return Ok(value);
+        }
+        // Registration input capture is available only on the original pinned
+        // declarations. A placeholder receiver has already failed above.
+        if route.food_declaration && self.facts.pinned_fabric_surface() && arrays.is_empty() {
+            if route.kind == RouteKind::Static
+                && receiver.is_none()
+                && args.is_empty()
+                && let Some(builder) = self
+                    .session()
+                    .enter()
+                    .capture_default_food(r)
+                    .map_err(native_fail)?
+            {
+                self.host_calls += 1;
+                return Ok(builder);
+            }
+            if route.kind == RouteKind::Virtual
+                && let Some(recv) = receiver
+                && (java_allocated(recv)
+                    || matches!(recv, Value::Host(h) if self.host().owns_consumable_builder(h)))
+            {
+                let before = self.host().unknown_host_call_count();
+                if let Some(answer) = self.host().capture_food_call(r, recv, args) {
+                    self.host_calls += 1;
+                    if self.host().unknown_host_call_count() != before {
+                        self.session()
+                            .enter()
+                            .note_counted_call(r, horizon_native_java::OperandTier::Other);
+                    }
+                    return answer.map_err(native_fail);
+                }
+            }
+        }
         // Only construction is audited. Never answer a guessed string or let a
         // neutral DataResult escape through DFU's inherited default methods.
         if r.owner == COMPRESSED_CODEC
@@ -7559,6 +7773,30 @@ impl Backend {
             self.host_calls += 1;
             self.session()
                 .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
+        // The boxed declaration path sees actual enum operands. No
+        // fallback, including the scalar transport, can turn an unsupported
+        // observation on a live state into a neutral primitive or void.
+        if matches!(receiver,Some(Value::Host(handle)) if block_states::state_handle(handle)||handle.kind()==HostKind::JvmProperty)
+            // A Java subclass can have an unverified declaration. Falling
+            // through to an empty textual default invents a state and can
+            // throw a spurious missing-property exception on the next call.
+            || (r.name == "defaultBlockState"
+                && r.descriptor == "()Lnet/minecraft/world/level/block/state/BlockState;"
+                && r.owner.starts_with("net/minecraft/world/level/block/")
+                && receiver.is_some_and(java_allocated))
+            || (r.name == "registerDefaultState"
+                && matches!(args,[Value::Host(h)] if block_states::state_handle(h)))
+            || (matches!(
+                r.name.as_str(),
+                "defaultBlockState" | "registerDefaultState"
+            ) && receiver.is_some_and(|v| self.host().owns_jvm_definition(v)))
+        {
+            self.host_calls += 1;
+            self.model_context()
                 .record_unknown_host_call(r)
                 .map_err(native_fail)?;
             return Err(Fail::Counted);
@@ -7624,7 +7862,7 @@ impl Backend {
         // Never expose a counted primitive as a real property, component
         // or entity setting on either transport.
         let guarded_receiver = matches!(receiver, Some(Value::Host(h))
-            if matches!(h.kind(), HostKind::BlockStateProperty
+            if matches!(h.kind(), HostKind::BlockStateProperty | HostKind::MapColor | HostKind::SoundType
                 | HostKind::CauldronLevels
                 | HostKind::ColorCollection
                 | HostKind::GameRuleCategory
@@ -7636,6 +7874,7 @@ impl Backend {
                 || h.is_vanilla_entity_type()
                 || self.host().is_built_entity_type(h)
                 || transfer::static_root(h)
+                || h.is_vanilla_sound_holder()
                 || self.host().verified_rule_handle(h)
                 || (h.kind() == HostKind::Registry && r.name == "containsKey"
                     && self.host().is_simple_registry(&Value::Host(h.clone())))
@@ -7677,6 +7916,11 @@ impl Backend {
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
         // HotSpot's operands, so the tier is `Other`.
+        if matches!(door, Door::Host) && self.host().unknown_host_call_count() != counted_before {
+            for value in receiver.into_iter().chain(args) {
+                self.host().invalidate_food_operand(value);
+            }
+        }
         if matches!(door, Door::Host)
             && self.host().unknown_host_call_count() != counted_before
             && !own_before.is_some_and(|n| {
@@ -8155,6 +8399,10 @@ pub(crate) enum Produced<'l> {
     /// A dynamic block/item key and its caller's location, kept on the first intern.
     BlockItemKey(Value, Value),
     Imc(ImcRead<'l>),
+    /// Read a verified enum with the session released.
+    EnumProperty(block_states::EnumProperty<'l>),
+    BlockRecord(block_records::Read),
+    Equipment(equipment::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -9222,7 +9470,7 @@ fn native_object<'l>(
                         return Err(Fail::Refuse("stale file converter factory".into()));
                     }
                     let value = state.checked_output(answer.clone())?;
-                    state.encode_with_converter(env, value, file_to_id::DESC, Some(&prefix))
+                    state.encode_single(env, value, file_to_id::DESC, false, Some(&prefix))
                 }) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -9281,6 +9529,31 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::BlockRecord(read)) => {
+                return match read.run(env) {
+                    Ok(record) => record.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::EnumProperty(read)) => match read.run(env) {
+                Ok((answer, ty)) => (answer, ty, false, None),
+                Err(fail) => {
+                    native_failure(env, fail, site);
+                    return std::ptr::null_mut();
+                }
+            },
             // The predicate is mod code and may call into the bridge, so the
             // read finishes here with the state released.
             Ok(Produced::Imc(read)) => {
@@ -9680,6 +9953,9 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::GameRuleCategory
             | HostKind::FabricBooleanRuleBuilder
             | HostKind::ColorCollection
+            | HostKind::JvmBlockDefinition
+            | HostKind::JvmBlockState
+            | HostKind::JvmProperty
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
             | HostKind::DfuEither
@@ -9702,6 +9978,8 @@ pub(crate) enum PinPolicy {
     /// Value-semantics `Object` whose `toString`/`equals`/`hashCode` are all overridden by
     /// shim bridge stubs; not pinned unless held by a static/registry.
     ValueObject(&'static str),
+    /// The JVM retains the owner and all states through actual shim fields.
+    OwnerGraph(&'static str),
 }
 
 /// One audited entry on the unified bare-allocation allow-list.
@@ -9750,6 +10028,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
         why: "Fabric fdcd7c055 only, Record, no interfaces, all Object overrides routed and byte-pinned by Carriers.isGameRuleShim",
     },
     ExactShimEntry {
+        class: hotspot_api::blocks::STATE,
+        pin: PinPolicy::OwnerGraph(
+            "held by its Block via stateDefinition.states, with a reverse owner edge",
+        ),
+        why: "Fabric fdcd7c055 only, StateHolder routes Object methods and TypedInstance and FabricBlockState are audited shim interfaces",
+    },
+    ExactShimEntry {
         class: STYLE,
         pin: PinPolicy::WhenHostStronglyReachable("only Style.EMPTY is a static root"),
         why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces, all three Object methods routed, verified by Carriers.isChatValueShim",
@@ -9768,7 +10053,9 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     },
     ExactShimEntry {
         class: INTEGER_PROPERTY,
-        pin: PinPolicy::Always("LayeredCauldronBlock.LEVEL only"),
+        pin: PinPolicy::Always(
+            "captured HATCH, EGGS, AGE_3, ROTATION_16 and LayeredCauldronBlock.LEVEL statics only",
+        ),
         why: "Fabric fdcd7c055 only, final, no interfaces, Property routes Object methods, verified by Carriers.isBlockStatePropertyShim",
     },
     ExactShimEntry {
@@ -9963,7 +10250,10 @@ const FABRIC_BOOLEAN_BUILDER: &str =
 const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
 const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+const COPPER_CHEST: &str = "net/minecraft/world/level/block/CopperChestBlock";
+const WEATHERING_CHEST: &str = "net/minecraft/world/level/block/WeatheringCopperChestBlock";
 const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
+const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
 /// Audited exact shims that inherit at least one Object method. Most inherit
@@ -9974,9 +10264,28 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
+        class: COPPER_CHEST,
+        pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
+        why: "Fabric fdcd7c055, registry capture only. Inherits Object identity and routed Block.toString. All ancestors and interfaces byte-pinned in Carriers.isCopperChest.",
+    },
+    ExactShimEntry {
+        class: WEATHERING_CHEST,
+        pin: PinPolicy::Always(
+            "four registered weathering copper chests owned by Blocks.COPPER_CHEST",
+        ),
+        why: "Fabric fdcd7c055, registry capture only. Same inherited identity as CopperChestBlock. Both additional WeatheringCopper interfaces are pinned shims.",
+    },
+    ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,
         pin: PinPolicy::WhenHostStronglyReachable("a builder has no static or registered root"),
         why: "Fabric fdcd7c055 only, final, extends GameRuleBuilder then Object, no interfaces, identity methods inherited unchanged, both shims byte-pinned by Carriers.isGameRuleShim",
+    },
+    ExactShimEntry {
+        class: hotspot_api::blocks::DEFINITION,
+        pin: PinPolicy::OwnerGraph(
+            "held by its Block via final stateDefinition, with a reverse owner edge",
+        ),
+        why: "Fabric fdcd7c055 only, extends Object directly, no interfaces, routes toString and inherits equals and hashCode by identity",
     },
     ExactShimEntry {
         class: FEATURE_FLAG_SET,
@@ -9984,6 +10293,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "only the static VANILLA_SET (also DEFAULT_FLAGS) and EMPTY handles cross",
         ),
         why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces. Pinned equals/hashCode bridge stubs and inherited Object.toString verified by Carriers.isFeatureFlagSetShim",
+    },
+    ExactShimEntry {
+        class: CONSUMABLE_BUILDER,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "factory allocations, no static or registry owner",
+        ),
+        why: "Fabric fdcd7c055 only. Direct Object superclass, no interfaces, inherited identity methods and routed public methods checked by Carriers.isConsumableBuilderShim",
     },
     // The running server (`State::set_server_class`), H10 in-game round 2.
     ExactShimEntry {
@@ -12915,7 +13231,8 @@ mod lock_tests {
             let pin_why = match entry.pin {
                 super::PinPolicy::Always(s)
                 | super::PinPolicy::WhenHostStronglyReachable(s)
-                | super::PinPolicy::ValueObject(s) => s,
+                | super::PinPolicy::ValueObject(s)
+                | super::PinPolicy::OwnerGraph(s) => s,
             };
             assert!(!pin_why.is_empty(), "{}", entry.class);
         }

@@ -123,7 +123,7 @@ pub(crate) mod facet {
     }
 }
 
-/// What an item record holds that its inferred declaration cannot carry (review17 F5). The
+/// Settings outside the inferred declaration's vocabulary. The item (review17 F5)
 /// declaration is `minecraft:stick` plus `max_stack_size`, `rarity`, the crafting remainder, the
 /// lore and the jar's own component types; anything else the builder set (a `FOOD`, an
 /// `EQUIPPABLE`, a tool's `MAX_DAMAGE`, a description id) is missing from the declared item, so
@@ -141,7 +141,129 @@ pub(crate) mod uncarried {
     pub(crate) const FIRE_RESISTANT: u32 = 1 << 8;
     pub(crate) const OTHER: u32 = 1 << 9;
 
-    /// Every kind with the unknown-call key its declaration is counted under.
+    // Item and block builders have independent rows. An omission belongs
+    // to the constructor snapshot even if a later setter changes its value.
+    pub(crate) const OPAQUE_MAP_COLOR: u32 = 1;
+    pub(crate) const OPAQUE_SOUND_TYPE: u32 = 1 << 1;
+    pub(crate) const OPAQUE_PUSH_REACTION: u32 = 1 << 2;
+    pub(crate) const BLOCK_SETTINGS: u32 = (1 << BLOCK_KEYS.len()) - 1;
+    pub(crate) const BLOCK_KEYS: &[(&str, &str)] = &[
+        (
+            "mapColor",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested map color",
+        ),
+        (
+            "sound",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested sounds",
+        ),
+        (
+            "pushReaction",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested push reaction",
+        ),
+        (
+            "lightLevel",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested lightLevel",
+        ),
+        (
+            "instrument",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested instrument",
+        ),
+        (
+            "offsetType",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested offsetType",
+        ),
+        (
+            "bounceRestitution",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested bounceRestitution",
+        ),
+        (
+            "fallDistanceReduction",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested fallDistanceReduction",
+        ),
+        (
+            "dynamicShape",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested dynamicShape",
+        ),
+        (
+            "noLootTable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested noLootTable",
+        ),
+        (
+            "ignitedByLava",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested ignitedByLava",
+        ),
+        (
+            "liquid",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested liquid",
+        ),
+        (
+            "forceSolidOn",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested forceSolidOn",
+        ),
+        (
+            "forceSolidOff",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested forceSolidOff",
+        ),
+        (
+            "air",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested air",
+        ),
+        (
+            "noTerrainParticles",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested noTerrainParticles",
+        ),
+        (
+            "replaceable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested replaceable",
+        ),
+        (
+            "overrideLootTable",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested overrideLootTable",
+        ),
+        (
+            "isValidSpawn",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isValidSpawn",
+        ),
+        (
+            "isViewBlocking",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isViewBlocking",
+        ),
+        (
+            "isRedstoneConductor",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isRedstoneConductor",
+        ),
+        (
+            "isSuffocating",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested isSuffocating",
+        ),
+        (
+            "postProcess",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested postProcess",
+        ),
+        (
+            "emissiveRendering",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested emissiveRendering",
+        ),
+        (
+            "requiredFeatures",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested requiredFeatures",
+        ),
+        (
+            "overrideDescription",
+            "net/minecraft/core/Registry#register minecraft:block: the declaration cannot carry the requested overrideDescription",
+        ),
+    ];
+
+    /// Only called for an audited setter with no SDK writes. Never
+    /// classify an unknown overload or a refused operand by name alone.
+    pub(crate) fn block_setting(name: &str) -> u32 {
+        BLOCK_KEYS
+            .iter()
+            .position(|(setter, _)| *setter == name)
+            .map_or(0, |index| 1 << index)
+    }
+
+    /// Every item kind with the unknown-call key its declaration is counted under.
     pub(crate) const KEYS: [(u32, &str); 10] = [
         (
             MAX_DAMAGE,
@@ -222,6 +344,10 @@ pub(crate) struct BuilderSettings {
     unknown: u32,
     /// The [`uncarried`] kinds the builder set: what an inferred declaration would drop.
     uncarried: u32,
+    /// One-based serial of the original block factory builder, preserved by
+    /// copy-on-write. `ofLegacyCopy` reads the source block's live properties.
+    /// An ordinary registration still sees only the constructor snapshot.
+    pub(crate) block_factory: Option<std::num::NonZeroUsize>,
 }
 
 impl BuilderSettings {
@@ -261,7 +387,7 @@ impl BuilderSettings {
         self.uncarried
     }
 
-    /// Note that the builder set components of the [`uncarried`] `kinds`.
+    /// Note that the builder set values of the [`uncarried`] `kinds`.
     pub(crate) fn mark_uncarried(&mut self, kinds: u32) {
         self.uncarried |= kinds;
     }

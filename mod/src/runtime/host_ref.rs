@@ -116,6 +116,9 @@ enum Payload {
     Callback(crate::runtime::callback_marker::Row),
     ServerScope(u64),
     VanillaEntityType,
+    BlockOwner(String, u64),
+    CreatedProperty(crate::runtime::hotspot_api::blocks::created::Created),
+    FoodBuild(crate::runtime::food_builder::Snapshot),
     // A typed producer, never a parse of a key. A style holds the actual
     // TextColor it stores. This chain has at most one edge.
     TextColor,
@@ -758,6 +761,8 @@ pub enum HostKind {
     UnknownValue,
     /// One of the modelled 26.3 `MapColor` constants.
     MapColor,
+    /// A verified static 26.3 SoundType object, without sound-event values.
+    SoundType,
     /// One of NeoForge's four public `PermissionType` constants.
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
@@ -771,6 +776,13 @@ pub enum HostKind {
     /// The ordered levels returned by LayeredCauldronBlock.LEVEL.getPossibleValues.
     /// No assumption about the concrete List class.
     CauldronLevels,
+    /// The StateDefinition constructed for one verified JVM block.
+    JvmBlockDefinition,
+    /// One canonical state of a verified JVM block.
+    JvmBlockState,
+    /// One validated BooleanProperty or IntegerProperty factory result,
+    /// distinct even from a same-named static final property.
+    JvmProperty,
 }
 
 /// How a kind's Java class follows from its key.
@@ -3369,7 +3381,14 @@ const KINDS: &[KindInfo] = &[
         kind: HostKind::MapColor,
         tag: "mapcolor",
         class: ClassRule::Fixed(crate::runtime::bootstrap_constants::MAP_COLOR),
-        canonical: always_canonical,
+        canonical: |key| crate::runtime::bootstrap_constants::map_color(key).is_some(),
+        methods: &crate::runtime::game_object::IDENTITY_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::SoundType,
+        tag: "soundtype",
+        class: ClassRule::Fixed(crate::runtime::bootstrap_constants::SOUND_TYPE),
+        canonical: crate::runtime::bootstrap_constants::captured_sound,
         methods: &crate::runtime::game_object::IDENTITY_METHODS,
     },
     KindInfo {
@@ -3491,7 +3510,50 @@ const KINDS: &[KindInfo] = &[
         canonical: canonical_when_empty,
         methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },
+    KindInfo {
+        kind: HostKind::JvmBlockDefinition,
+        tag: "jvmblockdef",
+        class: ClassRule::Fixed(crate::runtime::hotspot_api::blocks::DEFINITION),
+        canonical: always_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::JvmBlockState,
+        tag: "jvmblockstate",
+        class: ClassRule::Fixed(crate::runtime::hotspot_api::blocks::STATE),
+        canonical: always_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::JvmProperty,
+        tag: "jvmproperty",
+        class: ClassRule::MaybeFromKey {
+            class_of: crate::runtime::hotspot_api::blocks::created::class,
+            declared: |_| &[],
+        },
+        canonical: never_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
 ];
+
+const JVM_BLOCK_METHODS: Methods = Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |h, other, _| {
+        Ok(match other {
+            Value::Host(other)
+                if h.canonical() && other.canonical() && h.same_object(other) == Some(true) =>
+            {
+                Some(true)
+            }
+            Value::Ref(None) => Some(false),
+            _ => None,
+        })
+    },
+    instance_of: instance_of_class,
+    crosses_jars: |_, _| false,
+    compare_to: None,
+};
 
 impl HostKind {
     /// The kind's row: `KINDS` is in declaration order, so the discriminant
@@ -3603,6 +3665,28 @@ impl HostRef {
             Some(Payload::Callback(row)) => Some(row),
             _ => None,
         }
+    }
+
+    pub(crate) fn with_food_snapshot(mut self, snapshot: crate::runtime::food_builder::Snapshot) -> Self {
+        debug_assert_eq!(self.kind, HostKind::UnknownValue);
+        self.payload = Some(Arc::new(Payload::FoodBuild(snapshot)));
+        self
+    }
+
+    pub(crate) fn food_snapshot(&self) -> Option<&crate::runtime::food_builder::Snapshot> {
+        match self.payload.as_deref() {
+            Some(Payload::FoodBuild(snapshot)) if self.kind == HostKind::UnknownValue => {
+                Some(snapshot)
+            }
+            _ => None,
+        }
+    }
+
+    /// The bridge must keep independent builds distinct even when the
+    /// refusing placeholder key names the same producing method.
+    #[doc(hidden)]
+    pub fn has_food_snapshot(&self) -> bool {
+        self.food_snapshot().is_some()
     }
 
     pub(crate) fn weak_key(&self) -> std::sync::Weak<String> {
@@ -3790,10 +3874,59 @@ impl HostRef {
         }
     }
 
+    pub(crate) fn new_property(row: crate::runtime::hotspot_api::blocks::created::Created) -> Self {
+        let mut handle = Self::new(HostKind::JvmProperty, String::new());
+        handle.key = Arc::new(format!("{}:{}", row.tag(), handle.origin()));
+        handle.payload = Some(Arc::new(Payload::CreatedProperty(row)));
+        handle
+    }
+
+    pub(crate) fn created_property(&self) -> Option<&crate::runtime::hotspot_api::blocks::created::Created> {
+        match self.payload.as_deref() {
+            Some(Payload::CreatedProperty(row)) if self.kind == HostKind::JvmProperty => Some(row),
+            _ => None,
+        }
+    }
+
+    /// Only a factory result carries the original value domain and session.
+    pub fn property_created_in(&self, session: u64) -> bool {
+        self.created_property()
+            .is_some_and(|row| row.session == session)
+    }
+
+    pub(crate) fn for_block(kind: HostKind, key: impl Into<String>, owner: &HostRef) -> Self {
+        let mut result = Self::new(kind, key);
+        result.payload = Some(Arc::new(Payload::BlockOwner(
+            owner.key().to_owned(),
+            owner.origin(),
+        )));
+        result
+    }
+
+    pub(crate) fn block_origin(&self) -> Option<u64> {
+        match self.payload.as_deref() {
+            Some(Payload::BlockOwner(_, origin)) => Some(*origin),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn block_owner(&self) -> Option<&str> {
+        match self.payload.as_deref() {
+            Some(Payload::BlockOwner(owner, _)) => Some(owner),
+            _ => None,
+        }
+    }
+
     /// Whether two handles equal to this one are the same object.
     pub fn canonical(&self) -> bool {
         if self.kind == HostKind::GameRegistryObject && self.key.starts_with("game/entity_type/") {
             return self.is_vanilla_entity_type();
+        }
+        if matches!(
+            self.kind,
+            HostKind::JvmBlockDefinition | HostKind::JvmBlockState
+        ) {
+            return self.block_owner().is_some();
         }
         (self.kind.info().canonical)(&self.key)
     }
@@ -3823,6 +3956,10 @@ impl HostRef {
         // Structural equality of a decoded marker and a produced entity
         // type gives no evidence of JVM reference equality.
         if self.is_vanilla_entity_type() != other.is_vanilla_entity_type() {
+            return None;
+        }
+        if self.block_owner() != other.block_owner() || self.block_origin() != other.block_origin()
+        {
             return None;
         }
         match (self.server_scope(), other.server_scope()) {

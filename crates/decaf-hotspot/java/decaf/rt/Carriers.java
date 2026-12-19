@@ -209,6 +209,227 @@ public final class Carriers {
         }
     }
 
+    // Only the mutable builder made by the parent-loaded 26.3 factory.
+    // The record returned by build stays a refusing placeholder.
+    static boolean isConsumableBuilderShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/item/component/Consumable$Builder";
+            Class<?> factory = load("net/minecraft/world/item/component/Consumables");
+            if (cls == null || cls != load(owner) || !isShim(cls) || factory == null || !isShim(factory)
+                    || cls.getSuperclass() != Object.class || cls.getInterfaces().length != 0
+                    || cls.getMethod("toString").getDeclaringClass() != Object.class
+                    || cls.getMethod("equals", Object.class).getDeclaringClass() != Object.class
+                    || cls.getMethod("hashCode").getDeclaringClass() != Object.class
+                    || !pinnedClass(cls, "f2070c838a3f01277840d2bace7f2b22385ec5a29c2d24d06695434e32294a00")
+                    || !pinnedClass(factory, "10825354505f4b07306f3383d1e0287a28d88644ffe0a58221a5e02c90ec4ecf")) {
+                return false;
+            }
+            String self = cls.descriptorString();
+            Method create = factory.getDeclaredMethod("defaultFood");
+            if (!Modifier.isStatic(create.getModifiers()) || create.getReturnType() != cls) return false;
+            Set<String> routed = new HashSet<>(Set.of(
+                    "consumeSeconds(F)" + self,
+                    "animation(Lnet/minecraft/world/item/ItemUseAnimation;)" + self,
+                    "sound(Lnet/minecraft/core/Holder;)" + self,
+                    "soundAfterConsume(Lnet/minecraft/core/Holder;)" + self,
+                    "hasConsumeParticles(Z)" + self,
+                    "onConsume(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)" + self,
+                    "build()Lnet/minecraft/world/item/component/Consumable;"));
+            for (Method method : cls.getMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getDeclaringClass() == Object.class) continue;
+                String desc = descriptor(method);
+                if (method.getDeclaringClass() != cls || method.isDefault()
+                        || !routed.remove(method.getName() + desc)
+                        || !shimDeclaresMethod(owner, method.getName(), desc)) return false;
+            }
+            return routed.isEmpty();
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Only the audited Fabric surface has these exact inheritance and
+    // storage edges. The two interfaces are shims whose defaults route
+    // to Bridge.call. No library default can observe a bare instance.
+    static boolean isBlockStateSurface() {
+        try {
+            String prefix = "net/minecraft/world/level/block/state/";
+            Class<?> block = load("net/minecraft/world/level/block/Block");
+            Class<?> definition = load(prefix + "StateDefinition");
+            Class<?> state = load(prefix + "BlockState");
+            Class<?> base = load(prefix + "BlockBehaviour$BlockStateBase");
+            Class<?> holder = load(prefix + "StateHolder");
+            Class<?> typed = load("net/minecraft/core/TypedInstance");
+            Class<?> fabric = load("net/fabricmc/fabric/api/block/v1/FabricBlockState");
+            if (!isShim(block) || !isShim(definition) || !isShim(state) || !isShim(base)
+                    || !isShim(holder) || !isShim(typed) || !isShim(fabric)
+                    || definition.getSuperclass() != Object.class || definition.getInterfaces().length != 0
+                    || state.getSuperclass() != base || base.getSuperclass() != holder
+                    || holder.getSuperclass() != Object.class || holder.getInterfaces().length != 0
+                    || !Arrays.equals(state.getInterfaces(), new Class<?>[]{fabric})
+                    || !Arrays.equals(base.getInterfaces(), new Class<?>[]{typed})
+                    || typed.getInterfaces().length != 0 || fabric.getInterfaces().length != 0
+                    || !shimChainDeclares(definition, "toString", "()Ljava/lang/String;")
+                    || !shimChainDeclares(state, "equals", "(Ljava/lang/Object;)Z")
+                    || !shimChainDeclares(state, "hashCode", "()I")
+                    || !shimChainDeclares(state, "toString", "()Ljava/lang/String;")) return false;
+            for (Class<?> iface : new Class<?>[]{typed, fabric}) {
+                for (Method m : iface.getDeclaredMethods()) {
+                    if (m.isDefault() && !shimDeclaresMethod(internal(iface), m.getName(), descriptor(m))) return false;
+                }
+            }
+            return pinnedClass(block, "4f2faa33b2d62239e5615d6b7aee9afa2ca80dcb4722e99c7ad2978319e6beee")
+                    && pinnedClass(definition, "afeeba012657f00ab727ed1b176a1ea1f7d2930ea09a6de668226871b6fedf76")
+                    && pinnedClass(state, "2791c794824fbbbc2a0b788758a62c17c423c54b2ee5ba76d40252d78e5e71b7")
+                    && pinnedClass(base, "520e951f8d73e2e96bff9465ecb1fec7fc3f7529c82500719af00ca6bc22ba9e")
+                    && pinnedClass(holder, "673dad021ce7ce2985343e04b4428c2aba58b687a0bc1943f35b91dd35e1e274")
+                    && pinnedClass(typed, "f5f0754eb6e916e9ac0c9aa8b5526d4bd3484eeec95c4450c1e87fd01c046df9")
+                    && pinnedClass(fabric, "e4b872f4282b9cacfd24e704a797120cd56335fa5b61de43856e9eaedf7161d3");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    static boolean isEquipmentSurface() {
+        try {
+            var armor = load("net/minecraft/world/item/equipment/ArmorMaterial");
+            var equip = load("net/minecraft/world/item/equipment/Equippable");
+            var builder = load("net/minecraft/world/item/equipment/Equippable$Builder");
+            return isShim(armor) && isShim(equip) && isShim(builder)
+                    && armor.isRecord() && equip.isRecord() && builder.getSuperclass() == Object.class
+                    && pinnedClass(armor, "700a208f80a47c49faa5fbc7abdac7910a93813413358bf0e59ab2e6d4987ac6")
+                    && pinnedClass(equip, "433a5f99cb0fcdd81eec455e90a2a9a3d5202f6dee162fb7f519a192629ab581")
+                    && pinnedClass(builder, "5c4d44e11983d24d353e985f0ca150875a09e434f56beae634e52dbb147ba4df");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Every superclass and transitive interface is a 26.3 Fabric shim.
+    // Pin the complete inheritance closure without resolving unrelated
+    // signatures whose dependencies are absent from the server classpath.
+    private static boolean copperChain(Class<?> cls) throws Exception {
+        if (cls == null || cls == Object.class) return true;
+        String digest = switch (internal(cls)) {
+            case "net/minecraft/world/level/block/WeatheringCopperChestBlock" -> "95c5c86441bc29509c2e2e7b50e1eed4fedaa04e70725bb9516df8fc22615482";
+            case "net/minecraft/world/level/block/WeatheringCopper" -> "ca57bfa4e6e9b30ad1c183a33b62fa061d5f72b5cb55f886f826fa11deb5c7a9";
+            case "net/minecraft/world/level/block/ChangeOverTimeBlock" -> "4214e7f80604d79d2af49651bdb7cfef6abddac14b8c2b46ea8a819b0a15aca1";
+            case "net/minecraft/world/level/block/CopperChestBlock" -> "b3a77da642491bee249a9afa859467b005e56abf78afb8e8aa152df768a20d81";
+            case "net/minecraft/world/level/block/ChestBlock" -> "863cf5b61c674a70d73ee5e2c1596c40bfcf00f076137b40c4504c29fbd5d213";
+            case "net/minecraft/world/level/block/SimpleWaterloggedBlock" -> "7d66f668fd624b61d5508c708b3006ae9675fa6fa46e84995e316510e145d830";
+            case "net/minecraft/world/level/block/LiquidBlockContainer" -> "8ac4ae5a5fb4a132c06e7bf96ed2d81fb1ad59a6b015b183393f163a0f936e55";
+            case "net/minecraft/world/level/block/BucketPickup" -> "374290669aee840546989d9641ada0c9de22dc341521d035ef82875d4c0dd0b4";
+            case "net/minecraft/world/level/block/AbstractChestBlock" -> "30154a3f325e41a1abb365ddeb87fc9a9c0cb902d538c8ac20fd9236e32364d7";
+            case "net/minecraft/world/level/block/BaseEntityBlock" -> "7b71dd69b513fb26a219d5530a8ad26a91f8e28a54a9dff629897b23da5b1692";
+            case "net/minecraft/world/level/block/EntityBlock" -> "e97c49417ad79a765fd91d0a688a49d95e2c9d9f75f172802b7d20ab2cf5a146";
+            case "net/minecraft/world/level/block/Block" -> "4f2faa33b2d62239e5615d6b7aee9afa2ca80dcb4722e99c7ad2978319e6beee";
+            case "net/fabricmc/fabric/api/block/v1/FabricBlock" -> "35e3ec97f26b8f3037028893b48b46e9b2ec46a181cfde155f7d50717259821a";
+            case "net/minecraft/world/level/ItemLike" -> "80c49023381e7d1f1f1a6f577495f563a5eef4ac51d4516d7c894f925223fa9e";
+            case "net/minecraft/world/level/block/state/BlockBehaviour" -> "5ac752fe8d2ce01d67d37ed3d1ebac341597e422a5f7e7889557897504b21ef2";
+            case "net/minecraft/world/flag/FeatureElement" -> "bc58105190856a2ee756cdb2b797a5793c16688b31b7b06509ea8ba94dbdae46";
+            default -> null;
+        };
+        if (digest == null || !isShim(cls)) return false;
+        // LaunchAccess removes only ACC_FINAL on getLootTable and
+        // getDescriptionId for the selected Fabric access rows (offsets
+        // 19677 and 19731 in fdcd7c055). Neither method is overridden by
+        // these concrete classes. No change to code, fields or hierarchy.
+        if (!pinnedClass(cls, digest)
+                && !(internal(cls).equals("net/minecraft/world/level/block/state/BlockBehaviour")
+                    && pinnedClass(cls, "55ed275a83e828c9d24878271b636bba015122d2f66f7e1a875bebd07ce49862"))) return false;
+        if (!copperChain(cls.getSuperclass())) return false;
+        for (var iface : cls.getInterfaces()) {
+            if (!copperChain(iface)) return false;
+        }
+        return true;
+    }
+
+    static boolean isCopperChest(Class<?> cls) {
+        try {
+            return (cls == load("net/minecraft/world/level/block/WeatheringCopperChestBlock")
+                    || cls == load("net/minecraft/world/level/block/CopperChestBlock"))
+                    && copperChain(cls)
+                    && shimChainDeclares(cls, "toString", "()Ljava/lang/String;")
+                    && !shimChainDeclares(cls, "hashCode", "()I")
+                    && !shimChainDeclares(cls, "equals", "(Ljava/lang/Object;)Z");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    static boolean isCopperSurface() {
+        try {
+            var blocks = load("net/minecraft/world/level/block/Blocks");
+            var pair = load("net/minecraft/world/level/block/WeatheringCopperCollection");
+            var group = load("net/minecraft/world/level/block/WeatheringCopperCollection$ByState");
+            return isShim(blocks) && isShim(pair) && isShim(group) && pair.isRecord() && group.isRecord()
+                    && pinnedClass(blocks, "8c8aabf355b01b19304f1e79e08123dffe32b5abf20bc58f09e479f7169fdd01")
+                    && pinnedClass(pair, "b9fe7d7ecbde8c6dfb8e8e7bb5dc680f1118fd769be3ccd4417a3e8f9c2e7822")
+                    && pinnedClass(group, "c184889b1ba26d75392ff5e3697504ba56e146a56d112d75ceebc88909a98465");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    static boolean isWoodSurface() {
+        try {
+            var set = load("net/minecraft/world/level/block/state/properties/BlockSetType");
+            var wood = load("net/minecraft/world/level/block/state/properties/WoodType");
+            var pressure = load("net/minecraft/world/level/block/state/properties/BlockSetType$PressurePlateSensitivity");
+            return isShim(set) && isShim(wood) && isShim(pressure)
+                    && set.isRecord() && wood.isRecord() && pressure.isEnum()
+                    && pinnedClass(set, "6205e8b30b72252515aea66a429f8ec41bbe2ef96e4b9abc9ca2072ed84aec99")
+                    && pinnedClass(wood, "4ecc8599c0faecbe550e91f5826b1b548975bec9dd1d10f3ee79de4a5c793060")
+                    && pinnedClass(pressure, "68dadf9c1fdd1b45ac6d3bf884014247dab2fd0f4812fc38e6cca270e444ab98");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Match the class the host inspected to the defining loader and
+    // resource. A plain classpath launch has no mod loader.
+    static boolean isPropertyEnum(Class<?> type, String digest) {
+        try {
+            // No linked class is involved for these pinned shim enums.
+            if (digest == null) {
+                return type != null && type.isEnum() && isShim(type)
+                        && ((type == load("net/minecraft/core/Direction")
+                                && pinnedClass(type, "8c5821794385bc43d82cb5408f8cb3377860dda72460d991871d9be12c17e5c2"))
+                            || (type == load("net/minecraft/world/item/DyeColor")
+                                && pinnedClass(type, "79b9e6caf9372054e1322874d84a58b535c262163fbf3e28e9ada52ed36f9f36"))
+                            || (type == load("net/minecraft/world/level/block/state/properties/DoubleBlockHalf")
+                                && pinnedClass(type, "ee308e92ce662daa89dafd67646cd1ba7ca51e7ffd2ae301859d22054e4c8568")));
+            }
+            ModClassLoader mods = Driver.loader;
+            if (type == null || (mods == null
+                    ? !pinnedClass(type, digest)
+                    : type.getClassLoader() != mods || !mods.hasEnumSource(type, digest))) {
+                return false;
+            }
+            Class<?> iface = load("net/minecraft/util/StringRepresentable");
+            return type.isEnum() && Modifier.isFinal(type.getModifiers())
+                    && type.getSuperclass() == Enum.class
+                    && Arrays.equals(type.getInterfaces(), new Class<?>[]{iface})
+                    && isShim(iface)
+                    && pinnedClass(iface, "c931e696889f6f6fe58900790c7a25b4359596160cfaed036617ed63e855541d");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // A constructor may reference a captured BlockStateProperties field
+    // before a getter ever needs its Java object. Apply the same digest
+    // and inheritance checks here, without triggering class initialization.
+    static boolean isCapturedBlockStateProperty(String type) {
+        return switch (type) {
+            case "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                 "net/minecraft/world/level/block/state/properties/IntegerProperty",
+                 "net/minecraft/world/level/block/state/properties/EnumProperty" ->
+                isBlockStatePropertyShim(load(type));
+            default -> false;
+        };
+    }
+
     // The Fabric fdcd7c055 concrete class, its routed superclass and the
     // static field getters are all part of this identity contract.
     static boolean isBlockStatePropertyShim(Class<?> cls) {

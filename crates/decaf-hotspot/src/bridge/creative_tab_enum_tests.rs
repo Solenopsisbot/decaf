@@ -4,6 +4,7 @@ use super::*;
 use crate::vm::{Vm, VmConfig};
 use std::process::Command;
 
+const DYE: &str = "net/minecraft/world/item/DyeColor";
 const ROW: &str = "net/minecraft/world/item/CreativeModeTab$Row";
 const TYPE: &str = "net/minecraft/world/item/CreativeModeTab$Type";
 
@@ -27,8 +28,8 @@ fn matching_names_and_a_forged_facts_header_give_no_authority() {
             .routes
             .fact_static_field(ROW, "TOP", "Ljava/lang/Object;")
     );
-    assert!(!state.tab_constant_declared(ROW, "TOP"));
-    assert!(!state.tab_constant_declared(TYPE, "CATEGORY"));
+    assert!(!state.constructor_constant_declared(ROW, "TOP"));
+    assert!(!state.constructor_constant_declared(TYPE, "CATEGORY"));
     state
         .routes
         .link(RouteSpec {
@@ -93,14 +94,20 @@ fn live_tab_singletons_keep_identity_across_the_bridge() {
         crate::sandbox::register(env)?;
         let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
         with(|state| {
-            assert!(!state.tab_constant_declared(ROW, "CATEGORY"));
-            assert!(!state.tab_constant_declared(TYPE, "TOP"));
-            assert!(!state.tab_constant_declared("net/minecraft/core/Direction", "UP"));
+            assert!(!state.constructor_constant_declared(ROW, "CATEGORY"));
+            assert!(!state.constructor_constant_declared(TYPE, "TOP"));
+            assert!(!state.constructor_constant_declared("net/minecraft/core/Direction", "UP"));
             let installed = std::mem::take(&mut state.routes);
-            assert!(!state.tab_constant_declared(ROW, "TOP"));
+            assert!(!state.constructor_constant_declared(ROW, "TOP"));
             state.routes = installed;
         });
-        for (owner, name) in [(ROW, "TOP"), (TYPE, "CATEGORY")] {
+        for (owner, name) in [
+            (ROW, "TOP"),
+            (TYPE, "CATEGORY"),
+            (DYE, "WHITE"),
+            (DYE, "LIGHT_BLUE"),
+            (DYE, "BLACK"),
+        ] {
             let descriptor = format!("L{owner};");
             let original = env
                 .get_static_field(owner, name, &descriptor)
@@ -124,7 +131,8 @@ fn live_tab_singletons_keep_identity_across_the_bridge() {
             ));
             let wrong = env.new_string(name).unwrap();
             assert!(matches!(
-                retrying(env, |s, e| s.live_tab_constant(e, &wrong, owner, name)),
+                retrying(env, |s, e| s
+                    .live_constructor_constant(e, &wrong, owner, name)),
                 Err(Fail::Refuse(_))
             ));
             // Losing the original Java handle must never turn a known class

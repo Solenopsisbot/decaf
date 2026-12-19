@@ -400,6 +400,122 @@ once for a present input. It checks the result in the same session. The null
 case returns the fallback without invoking the mapper. Closed levels and
 unknown placeholders remain subject to the bridge's checks.
 
+### Block state definitions
+
+On the pinned Fabric boxed bridge, a JVM block constructor may establish a
+verified state definition. The model checks a single side-effect-free
+`StateDefinition.Builder.add` in the most specific linked override, and
+checks that every static field resolves to a live, captured property.
+An explicit superclass call is accepted only when the 26.3 capture proves
+that the direct vanilla superclass inherits Block's empty implementation.
+The bridge checks selected mixins on the constructor owner, JVM bases,
+state definition, builder and state classes before publishing a graph.
+A hook on construction or a modeled state operation, or an unresolved
+selector, counts the constructor and prevents publication. A hook on
+`registerDefaultState` alone counts the implicit and explicit writes and
+counts every default read unless the initial field is proved unchanged.
+Before any explicit write, Block and HorizontalDirectionalBlock retain
+the initial state if the sole RETURN handler exits on a property absent
+from the complete graph. This requires an exact hasProperty branch and
+a verified literal integer property initializer. A matching name, an
+additional handler or any explicit write ends this proof. The definition
+and `any()` remain independent of
+those writes. Otherwise the constructor retains its existing counts.
+Unsupported overrides or properties, duplicate names and unknown sources
+stay counted. The normal bound is 128 combinations. A verified declaration
+with the full pinned DyeColor domain can reach 512 combinations, covering
+16 colors and at most 32 other combinations. The product is bounded before
+allocation. Each non-result local reference is released inside the JNI loop.
+The live constants must match the complete 26.3 order and captured labels.
+BaseEntityBlock inherits the getter for this definition. Its route requires
+a linked hierarchy without a getter override.
+
+A verified definition and its states are exact shims. The Java block holds
+its definition, which holds all canonical states. Reverse owner fields keep
+the block alive from any state. This graph needs no session pin. The list
+is for reachability, with no modeled iteration or ordering promise.
+`any()` returns the first combination in the captured value domains, even
+after `registerDefaultState`. Setters use the existing state model with
+validated Boolean, Integer or JVM enum operands. Unmodeled observations still count.
+
+For `BooleanProperty.create(name)` and `IntegerProperty.create(name,min,max)`
+the boxed bridge admits simple names and domains found in the captured value
+table. Every admitted call receives its own unpinned Java object. The model
+uses the allocation identity of the object actually read from the declaring
+field. A property with the same name or range cannot substitute for it.
+Invalid ranges, uncertain property equality and unmodeled property methods
+remain counted.
+
+The initial default is known for Block, BaseEntityBlock,
+HorizontalDirectionalBlock and AbstractChestBlock. Their constructors
+leave the state registered by Block intact. Other verified graphs require
+an explicit accepted default before this getter can answer. Unknown defaults
+and rejected writes count on both transports.
+
+### Block properties with counted settings
+
+A prepared bridge route can pass a `BlockBehaviour.Properties` builder
+a counted static
+`MapColor`, `SoundType` or `PushReaction.POPPED` field on the single-argument
+overloads that store the value without inspecting it. Ordinary interpreted
+jar frames retain the counted boundary. The runtime checks the producing
+field, the setter descriptor and the live factory builder. The call returns
+that same builder with its other settings intact. The static read still
+counts, and observing the placeholder still refuses. A later read of the
+affected builder field counts even if a direct write preceded the setter.
+
+Other unsupported settings also count on inference. These include map
+color functions, light callbacks, instruments, offsets, push reactions
+and flags such as replaceable. A live DyeColor can supply a verified
+state property or the audited block constructors. Generic host dispatch
+counts and refuses it, including the mapColor(DyeColor) overload.
+A direct host call to this setter counts the unmodeled function.
+
+The inferred block declaration omits these settings, so the native SDK
+uses the template values. Each successful inference counts each affected
+kind once, even after repeated writes. A copy retains possible omissions
+from the source block's construction settings and any later counted
+writes on its original builder. Later writes leave the already constructed
+block's own declaration unchanged. The usual refusal to infer a block
+with unknown required settings still applies.
+
+For the piston reaction, a real enum constant comes from the
+generated JVM initializer. The host counts its conversion to a model
+argument and makes no assumption about the enum's ordinal.
+
+The captured MapColor fields ICE, WATER, WOOD and COLOR_GRAY and
+the SoundType fields referenced by the captured block sets and woods keep
+distinct Java identities throughout the bridge session. Inferred declarations
+continue to count omitted sound and color settings. Other unaudited field
+reads remain counted.
+
+### Sound references and JVM-owned records on Fabric
+
+The 26.3 bootstrap capture checks the 1,682 direct SoundEvents fields and
+215 holder fields against the sound registry by identity. The static holder,
+registry lookup and wrapAsHolder routes share the same reference for a
+captured key. An equal fresh sound has no such identity. The reference
+carries its key, while binding and value observations remain counted.
+
+The static record graph uses the actual edges captured after running the
+game's initializers. The pinned canonical shim constructors restore every
+component of the 18 BlockSetType and 13 WoodType records, including shared
+sound objects, sensitivity constants and interned names. The two ByState
+records in Blocks.COPPER_CHEST retain the eight registered blocks in their
+original order. Only these keys qualify for the two concrete copper chest
+classes. The bridge checks all 16 class and interface digests before exact
+allocation. For BlockBehaviour a second digest covers LaunchAccess clearing
+only ACC_FINAL on getLootTable and getDescriptionId. These identities
+give no permission to infer block settings. A JVM block without a verified
+definition cannot fall back to an empty default state.
+
+ArmorMaterial stores the mod's original map, tag, holder and asset references.
+Equippable builders retain the generic equipment sound and registered shear
+sound from the ordinary JVM routes. Each build creates a record with the
+current references. A counted builder mutation invalidates the snapshot.
+Eligibility belongs to the live handle generation. No builder or freshly
+constructed equipment record needs a session pin.
+
 ### Static block properties on Fabric
 
 The pinned 26.3 bridge returns typed handles for the 51 boolean and 41 enum

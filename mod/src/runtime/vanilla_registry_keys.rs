@@ -3,6 +3,11 @@ use crate::runtime::{MethodRef, Value};
 const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/Enchantments";
 const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
+const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
+const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
+const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
+const ARMORER: &str = "minecraft:armorer";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
 
 /// All 14 vanilla 26.3 `CreativeModeTabs` `public static final ResourceKey` constants
@@ -50,9 +55,12 @@ fn captured(name: &str) -> Option<&'static str> {
 pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: bool) -> bool {
     match registry {
         "minecraft:root" => {
-            crate::runtime::vanilla_registries::is_known_registry_key(location)
+            location == EQUIPMENT_ROOT
+                || crate::runtime::vanilla_registries::is_known_registry_key(location)
                 || (neoforge && crate::runtime::neoforge_registries::is_known_key(location))
         }
+        POI_REGISTRY => location == ARMORER,
+        "minecraft:sound_event" => crate::runtime::sound_event::is_vanilla_sound(location),
         "minecraft:enchantment" => crate::runtime::vanilla_registry_captures::ENCHANTMENTS
             .lines()
             .any(|l| l.rsplit_once('|').is_some_and(|(_, loc)| loc == location)),
@@ -72,6 +80,16 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if r.descriptor != KEY {
         return None;
+    }
+    // 26.3 EquipmentAssets.<clinit> 0..8 calls createRegistryKey,
+    // independently of Registries (this is a client asset key).
+    if r.owner == EQUIPMENT_ASSETS && r.name == "ROOT_ID" {
+        return Some(crate::runtime::host_ids::registry_key_of(EQUIPMENT_ROOT));
+    }
+    // 26.3 PoiTypes.<clinit> 0..6 calls createKey("armorer"). Only
+    // the interned key is known independently of registry bootstrap.
+    if r.owner == POI_TYPES && r.name == "ARMORER" {
+        return Some(crate::runtime::host_ids::resource_key_named(POI_REGISTRY, ARMORER));
     }
     if r.owner == DAMAGE_TYPES {
         let location = crate::runtime::vanilla_registry_captures::DAMAGE_TYPES
@@ -107,6 +125,58 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equipment_asset_root_is_an_interned_registry_key() {
+        let mut r = MethodRef {
+            owner: EQUIPMENT_ASSETS.into(),
+            name: "ROOT_ID".into(),
+            descriptor: KEY.into(),
+        };
+        let root = static_field(&r).unwrap();
+        let created =
+            crate::runtime::host_ids::resource_key_named("minecraft:root", "minecraft:equipment_asset");
+        assert_eq!(root, created);
+        assert!(is_static_resource_key(
+            "minecraft:root",
+            "minecraft:equipment_asset",
+            false
+        ));
+        r.name = "ROOT".into();
+        assert_eq!(static_field(&r), None);
+        r.name = "ROOT_ID".into();
+        r.descriptor = "Ljava/lang/Object;".into();
+        assert_eq!(static_field(&r), None);
+    }
+
+    #[test]
+    fn armorer_poi_key_preserves_identity_without_claiming_a_holder() {
+        use crate::runtime::{Host, StdHost};
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut field = MethodRef {
+            owner: POI_TYPES.into(),
+            name: "ARMORER".into(),
+            descriptor: KEY.into(),
+        };
+        let key = host.get_static(&field).ok();
+        let created = crate::runtime::host_ids::resource_key_named(
+            "minecraft:point_of_interest_type",
+            "minecraft:armorer",
+        );
+        assert_eq!(key.as_ref(), Some(&created));
+        let key = key.unwrap();
+        assert!(is_static_resource_key(POI_REGISTRY, ARMORER, false));
+        let lookup = MethodRef {
+            owner: "net/minecraft/core/MappedRegistry".into(),
+            name: "get".into(),
+            descriptor: "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;".into(),
+        };
+        let registry = crate::runtime::host_registry::registry(POI_REGISTRY);
+        assert!(host.invoke_instance(&lookup, &registry, &[key]).is_err());
+        assert_eq!(host.unknown_host_call_count(), 1);
+        field.descriptor = "Ljava/lang/Object;".into();
+        assert_eq!(static_field(&field), None);
+    }
+
     #[test]
     fn canonical_enchantment_key_is_interned() {
         let r = MethodRef {

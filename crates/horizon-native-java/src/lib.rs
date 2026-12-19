@@ -165,6 +165,7 @@ mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
+mod food_builder;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
@@ -4847,6 +4848,8 @@ pub struct StdHost {
     /// copy (`ofFullCopy` / `ofLegacyCopy`) records the fields it copied as unknown
     /// (`builder_settings::facet`), until a setter writes them.
     block_property_builders: BTreeMap<String, BuilderRow>,
+    /// Primitive writes to Java-side food builders. No computed food values.
+    food_inputs: food_builder::State,
     /// Whether a counted call has answered a numeric primitive (`int`, `long`, `float`,
     /// `double`, `short`, `byte`, `char`) in this session (review17 F2). The answer is the
     /// host's neutral `0`, and a primitive carries no mark of where it came from, so from then
@@ -4872,6 +4875,9 @@ pub struct StdHost {
     pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
+    /// A complete verified declaration belongs to the original JVM object.
+    /// Allocation keys may recur in another session.
+    jvm_block_owners: BTreeMap<String, hotspot_api::blocks::JvmBlockOwner>,
     state_definition_builders: BTreeMap<String, String>,
     block_states: BTreeMap<String, (String, BTreeMap<String, String>)>,
     block_default_states: BTreeMap<String, BTreeMap<String, String>>,
@@ -5399,12 +5405,14 @@ impl StdHost {
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
+            food_inputs: Default::default(),
             counted_numeric_answered: false,
             clean_primitive_args: None,
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
             block_state_properties: BTreeMap::new(),
+            jvm_block_owners: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
             block_states: BTreeMap::new(),
             block_default_states: BTreeMap::new(),
@@ -8098,6 +8106,19 @@ impl StdHost {
             .map(|row| row.to_map())
     }
 
+    /// A constructed block retains the builder it read (26.3
+    /// `BlockBehaviour.<init>`, offset 110). Copy factories consult that
+    /// builder. Keep the link only while it supplies additional omissions.
+    /// The snapshot's id, collision and other facets stay independent.
+    fn later_block_omissions(&self, snapshot: &BuilderSettings) -> Option<(&str, u32)> {
+        let serial = snapshot.block_factory?.get() - 1;
+        let (key, row) = self
+            .block_property_builders
+            .get_key_value(&format!("block/properties/{serial}"))?;
+        let additional = row.uncarried() & uncarried::BLOCK_SETTINGS & !snapshot.uncarried();
+        (additional != 0).then_some((key.as_str(), additional))
+    }
+
     /// Decode a canonical Java `BlockState` into the registered block id and
     /// serialized property values for a game adapter.
     pub fn block_state_content(&self, state: &Value) -> Option<(String, BTreeMap<String, String>)> {
@@ -8299,21 +8320,89 @@ impl StdHost {
         }
     }
 
-    // The 26.3 public static final fields of these two final classes have
-    // distinct (name, kind, ordered values) tuples. A field therefore names
-    // exactly one object. Of the integer properties only the separately
-    // rooted LayeredCauldronBlock.LEVEL is admitted (see color_collection).
+    // The captured object fields below have distinct (name, kind,
+    // ordered values) tuples. The four integer fields below each use
+    // their own captured spelling and ordered domain.
+    // LayeredCauldronBlock.LEVEL has its own audited root in color_collection.
+    // Its captured domain does not establish a LEVEL_CAULDRON alias.
     fn typed_property_class(field: &str) -> Option<&'static str> {
         if field == color_collection::CAULDRON_LEVEL {
             return Self::captured_property_type("LEVEL_CAULDRON");
         }
         Self::captured_property_type(field).filter(|class| {
-            matches!(
-                *class,
-                "net/minecraft/world/level/block/state/properties/BooleanProperty"
-                    | "net/minecraft/world/level/block/state/properties/EnumProperty"
-            )
+            (*class == "net/minecraft/world/level/block/state/properties/IntegerProperty"
+                && matches!(field, "HATCH" | "EGGS" | "AGE_3" | "ROTATION_16"))
+                || matches!(
+                    *class,
+                    "net/minecraft/world/level/block/state/properties/BooleanProperty"
+                        | "net/minecraft/world/level/block/state/properties/EnumProperty"
+                )
         })
+    }
+
+    // Only 26.3 aliases with direct evidence of reference identity.
+    // The Java 25 probe in horizon-java #7 compared FACING by ==. WallBlock.<clinit>
+    // copies the five leading fields at offsets 0..27 and WATERLOGGED at 66..69.
+    // NORTH, for example, uses the EnumProperty<WallSide> value.
+    fn block_property_alias(&self, r: &MethodRef) -> Option<Value> {
+        const SOURCE: &str =
+            "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+        // FenceBlock inherits its five static properties unchanged.
+        if r.owner == "net/minecraft/world/level/block/FenceBlock" {
+            if self.linked_classes.contains_key(&r.owner)
+                || !self.pack_mixin_configs(&r.owner).is_empty()
+            {
+                return None;
+            }
+            return self.block_property_alias(&MethodRef {
+                owner: "net/minecraft/world/level/block/CrossCollisionBlock".into(),
+                ..r.clone()
+            });
+        }
+        let field = match (r.owner.as_str(), r.name.as_str()) {
+            ("net/minecraft/world/level/block/HorizontalDirectionalBlock", "FACING") => {
+                "HORIZONTAL_FACING"
+            }
+            // TurtleEggBlock.<clinit> 0..9 copies the two integer fields.
+            ("net/minecraft/world/level/block/TurtleEggBlock", "HATCH" | "EGGS") => r.name.as_str(),
+            // CrossCollisionBlock.<clinit> 24..27 reads this one directly.
+            ("net/minecraft/world/level/block/CrossCollisionBlock", "WATERLOGGED") => "WATERLOGGED",
+            // CrossCollisionBlock.<clinit> 0..21 copies PipeBlock's
+            // cardinal fields. PipeBlock.<clinit> 0..21 copies these
+            // directly from BlockStateProperties.
+            (
+                "net/minecraft/world/level/block/CrossCollisionBlock",
+                "NORTH" | "EAST" | "SOUTH" | "WEST",
+            ) => {
+                let pipe = "net/minecraft/world/level/block/PipeBlock";
+                if self.linked_classes.contains_key(pipe)
+                    || !self.pack_mixin_configs(pipe).is_empty()
+                {
+                    return None;
+                }
+                r.name.as_str()
+            }
+            ("net/minecraft/world/level/block/WallBlock", "NORTH") => "NORTH_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "EAST") => "EAST_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "WEST") => "WEST_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "SOUTH") => "SOUTH_WALL",
+            ("net/minecraft/world/level/block/WallBlock", "UP" | "WATERLOGGED") => r.name.as_str(),
+            _ => return None,
+        };
+        let class = Self::typed_property_class(field)?;
+        if r.descriptor != format!("L{class};")
+            || self.is_neoforge_game_classes()
+            || [r.owner.as_str(), SOURCE].iter().any(|&owner| {
+                self.linked_classes.contains_key(owner)
+                    || !self.pack_mixin_configs(owner).is_empty()
+            })
+        {
+            return None;
+        }
+        Some(Value::Host(HostRef::new(
+            HostKind::BlockStateProperty,
+            field,
+        )))
     }
 
     fn property_field(value: &Value) -> Option<&str> {
@@ -8931,6 +9020,19 @@ impl StdHost {
         if registry == "minecraft:item" {
             self.count_unencoded_lore(&value, declaration.as_ref());
             self.count_uncarried_item_components(&value, declaration.as_ref());
+        } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
+            && let Some(row) =
+                expect_ref(&value).and_then(|marker| self.block_property_builders.get(marker))
+        {
+            // The native SDK inherits omitted values from the template. Count
+            // each affected setting once per inferred declaration, separately
+            // from the original field reads. An explicit adapter or a refused
+            // inference has no inferred block here.
+            for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
+                if row.uncarried() & (1 << index) != 0 {
+                    self.unknown_host_calls.count(key);
+                }
+            }
         }
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
@@ -9344,6 +9446,27 @@ impl StdHost {
         const TOOL_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;Lnet/minecraft/tags/TagKey;FFF)Lnet/minecraft/world/item/Item$Properties;";
         const SWORD_PROPERTIES: &str = "(Lnet/minecraft/world/item/Item$Properties;FF)Lnet/minecraft/world/item/Item$Properties;";
         match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+            // 26.3 ArmorType.getSlot reads the final field assigned by
+            // <clinit> at offsets 7, 27, 47, 67 and 87, in declaration order.
+            (
+                "net/minecraft/world/item/equipment/ArmorType",
+                "getSlot",
+                "()Lnet/minecraft/world/entity/EquipmentSlot;",
+            ) if args.is_empty() => {
+                let slot = match expect_ref(receiver)?
+                    .strip_prefix("enum/net/minecraft/world/item/equipment/ArmorType/")?
+                {
+                    "HELMET" => "HEAD",
+                    "CHESTPLATE" => "CHEST",
+                    "LEGGINGS" => "LEGS",
+                    "BOOTS" => "FEET",
+                    "BODY" => "BODY",
+                    _ => return None,
+                };
+                Some(Ok(Value::Ref(Some(format!(
+                    "enum/net/minecraft/world/entity/EquipmentSlot/{slot}"
+                )))))
+            }
             ("net/minecraft/world/item/equipment/ArmorType", "getDurability", "(I)I") => {
                 let unit = match expect_ref(receiver)?
                     .strip_prefix("enum/net/minecraft/world/item/equipment/ArmorType/")?
@@ -9487,6 +9610,7 @@ impl StdHost {
         let Some(marker) = expect_ref(value) else {
             return;
         };
+        self.food_inputs.forget(marker);
         if !self.constructed_items.contains(marker)
             && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
         {
@@ -9502,6 +9626,7 @@ impl StdHost {
     /// A counted call's reachable set could not be bounded (the walk saturated): every tracked
     /// property builder may have been changed, so every builder's record becomes unknown.
     pub(crate) fn counted_call_reached_everything(&mut self) {
+        self.food_inputs.clear();
         self.fabric_rules.builders.clear();
         let builders = self
             .item_property_builders
@@ -10109,7 +10234,22 @@ impl StdHost {
                         item_setter_uncarried(&r.name, &r.descriptor, &args),
                     )
                 } else {
-                    (block_setter_effect(&r.name, &r.descriptor, &args), 0)
+                    let effect = block_setter_effect(&r.name, &r.descriptor, &args);
+                    let omitted = if effect == SetterEffect::none() {
+                        uncarried::block_setting(&r.name)
+                    } else {
+                        0
+                    };
+                    // mapColor(DyeColor) captures a function that reads the
+                    // dye on application. Its identity crossing does not
+                    // model that function, even for an unregistered builder.
+                    if omitted == uncarried::OPAQUE_MAP_COLOR
+                        && r.descriptor
+                            .starts_with("(Lnet/minecraft/world/item/DyeColor;)")
+                    {
+                        self.unknown_host_call(r)?;
+                    }
+                    (effect, omitted)
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
@@ -12007,7 +12147,15 @@ impl Host for StdHost {
         if let Some(value) = vanilla_values::static_field(r) {
             return Ok(value);
         }
-        if let Some(value) = bootstrap_constants::static_field(r) {
+        if let Some(value) = bootstrap_constants::static_field(r)
+            && (!matches!(
+                r.owner.as_str(),
+                bootstrap_constants::SOUND_TYPE | bootstrap_constants::MAP_COLOR
+            ) || matches!(r.name.as_str(), "ICE" | "WATER")
+                || (!self.is_neoforge_game_classes()
+                    && !self.linked_classes.contains_key(&r.owner)
+                    && self.pack_mixin_configs(&r.owner).is_empty()))
+        {
             return Ok(value);
         }
         if let Some(value) = voxel_shape::static_field(self, r) {
@@ -12064,6 +12212,11 @@ impl Host for StdHost {
             return Ok(value);
         }
         // `SoundEvents.<NAME>`, the variable-range vanilla events (`sound_event.rs`).
+        if !self.is_neoforge_game_classes()
+            && let Some(value) = sound_event::static_holder(r)
+        {
+            return Ok(value);
+        }
         if let Some(value) = sound_event::vanilla_static(r) {
             return Ok(value);
         }
@@ -12120,6 +12273,9 @@ impl Host for StdHost {
                 "property/BlockStateProperties.{}",
                 r.name
             ))));
+        }
+        if let Some(value) = self.block_property_alias(r) {
+            return Ok(value);
         }
         if let Some(value) = self.client_static(r) {
             return value;
@@ -14117,10 +14273,17 @@ impl Host for StdHost {
                     });
                 }
                 let marker = format!("block/properties/{}", self.next_property_builder);
-                self.next_property_builder = self.next_property_builder.saturating_add(1);
+                self.next_property_builder = self
+                    .next_property_builder
+                    .checked_add(1)
+                    .ok_or_else(|| allocation_numbers_exhausted(BLOCK_PROPERTIES_CLASS))?;
                 // Past the backstop the builder is untracked for life: counted here (review15 F1).
                 if !open_inferred_builder(&mut self.block_property_builders, &marker) {
                     self.unknown_host_call(r)?;
+                } else if let Some(row) =
+                    builder_row_mut(&mut self.block_property_builders, &marker)
+                {
+                    row.block_factory = std::num::NonZeroUsize::new(self.next_property_builder);
                 }
                 // A copy holds its source block's fields, which the host cannot read (a vanilla
                 // block's live in the game's registry; a jar block's builder may have changed
@@ -14130,10 +14293,26 @@ impl Host for StdHost {
                     "ofFullCopy" => facet::FULL_COPY,
                     _ => 0,
                 };
-                if copied != 0
-                    && let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker)
-                {
-                    row.mark_unknown(copied);
+                if copied != 0 {
+                    // Retain possible omissions from a tracked source. A copy
+                    // reads the original properties, which may have changed
+                    // since construction. We can certify no copied value from
+                    // the snapshot, even if later writes restore every facet
+                    // the declaration does carry.
+                    let omissions = args
+                        .first()
+                        .and_then(expect_ref)
+                        .and_then(|key| self.block_property_builders.get(key))
+                        .map_or(0, |row| {
+                            let later = self
+                                .later_block_omissions(row)
+                                .map_or(0, |(_, kinds)| kinds);
+                            (row.uncarried() & uncarried::BLOCK_SETTINGS) | later
+                        });
+                    if let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker) {
+                        row.mark_unknown(copied);
+                        row.mark_uncarried(omissions);
+                    }
                 }
                 Ok(Value::Ref(Some(marker)))
             }
@@ -35133,6 +35312,89 @@ impl<H: Host> Runtime<'_, H> {
         answer
     }
 
+    /// The 26.3 mapColor(MapColor) setter captures its argument. sound(SoundType)
+    /// and pushReaction(PushReaction) store their references. None of these
+    /// setters compares the argument, calls it, or reads through it. Their only
+    /// result is the original builder. Keep the counted source opaque, including
+    /// on a subsequent read, and change only the affected setting. In particular
+    /// the DyeColor overload has no approved opaque field source here.
+    #[inline(never)]
+    fn store_opaque_block_property(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<bool, NativeError> {
+        let (Value::Ref(Some(marker)), [arg]) = (receiver, args) else {
+            return Ok(false);
+        };
+        let Some(source) = unknown_value_call(arg) else {
+            return Ok(false);
+        };
+        let Some(setting) = bootstrap_constants::opaque_block_setting(r, &source) else {
+            return Ok(false);
+        };
+        // Only the standard host's own factory builders, with no jar
+        // definition, injection, or override in the path of this store.
+        if self.modify_hooks.is_some()
+            || self.anchor_hooks.is_some()
+            || self.invoke_hooks.is_some()
+            || self.check_shape_probes
+            || ["java/lang/Object", r.owner.as_str(), source.owner.as_str()]
+                .iter()
+                .any(|&class| {
+                    self.classes.contains_key(class)
+                        || self.linked.contains_key(class)
+                        || self.is_unloadable_by_name(class)
+                        || (self.has_mixin_for_target(class)
+                            && (class != BLOCK_PROPERTIES_CLASS
+                                || !self.block_property_mixins_are_accessors()))
+                })
+        {
+            return Ok(false);
+        }
+        let before = self.host.counted_unknown_calls();
+        let Some(host) = self.host.as_std_host_mut() else {
+            return Ok(false);
+        };
+        if host.strict_unknown_host_calls
+            || host.counted_unknown_method_calls(&source) == 0
+            || marker
+                .strip_prefix("block/properties/")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(|n| n >= host.next_property_builder)
+            || !host.block_property_builders.contains_key(marker)
+        {
+            return Ok(false);
+        }
+        // The normal setter audit in block_setter_effect must also agree that
+        // this changes none of the settings read by the declaration or collision.
+        if block_setter_effect(&r.name, &r.descriptor, args) != SetterEffect::none() {
+            return Ok(false);
+        }
+        let (name, descriptor) = match setting {
+            uncarried::OPAQUE_MAP_COLOR => ("mapColor", "Ljava/util/function/Function;"),
+            uncarried::OPAQUE_SOUND_TYPE => ("soundType", source.descriptor.as_str()),
+            uncarried::OPAQUE_PUSH_REACTION => ("pushReaction", source.descriptor.as_str()),
+            _ => return Ok(false),
+        };
+        let field = MethodRef {
+            owner: r.owner.clone(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let Some(key) = instance_field_key(receiver, &field) else {
+            return Ok(false);
+        };
+        host.record(r, Some(receiver), args);
+        host.apply_builder_effect(false, marker, SetterEffect::none(), setting, r)?;
+        // A prior putfield must not answer a stale value after this write.
+        // Fall through to the host's counted getfield for this member only.
+        self.fields.remove(&key);
+        self.invalidate_static_graph_after_known_call(before, args);
+        Ok(true)
+    }
+
     /// Host models cannot inspect an opaque argument. Forward it through a
     /// counted boundary before any model can branch, throw or commit effects.
     /// Jar bodies may forward it through bytecode until an observing opcode.
@@ -35145,6 +35407,7 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
         stack: &mut Vec<Value>,
+        prepared_site: bool,
     ) -> Result<bool, NativeError> {
         let opaque_argument = args.iter().any(is_unknown_value);
         if !opaque_argument
@@ -35178,6 +35441,20 @@ impl<H: Host> Runtime<'_, H> {
         self.check_unknown_array_observation(r, receiver, args)?;
         if !opaque_argument {
             return Ok(false);
+        }
+        // Restrict this operation to HostContext's prepared routes. The
+        // bridge supplies a JVM-checked receiver. An interpreted jar frame
+        // can present a String spelling a live builder marker, so it keeps
+        // the normal opaque-argument policy even if it copies a site name.
+        if prepared_site
+            && opcode == 0xb6
+            && r.owner == BLOCK_PROPERTIES_CLASS
+            && let Some(receiver) = receiver
+            && self.store_opaque_block_property(r, receiver, args)?
+        {
+            self.calls += 1;
+            stack.push(receiver.clone());
+            return Ok(true);
         }
         // A modelled primitive predicate must not turn an opaque reference
         // into a neutral boolean or integer that bytecode can branch on.
@@ -45865,6 +46142,7 @@ impl<H: Host> Runtime<'_, H> {
     fn invoke_method_instruction(
         &mut self,
         op: u8,
+        prepared_site: bool,
         file: &ClassFile,
         class: &str,
         method: &str,
@@ -45959,7 +46237,14 @@ impl<H: Host> Runtime<'_, H> {
         {
             frame_modified_identity = true;
         }
-        if self.dispatch_unknown_arguments(&r, op, receiver.as_ref(), &args, stack)? {
+        if self.dispatch_unknown_arguments(
+            &r,
+            op,
+            receiver.as_ref(),
+            &args,
+            stack,
+            prepared_site,
+        )? {
             return Ok((InvokeFrameStep::Continue, pc, frame_modified_identity));
         }
         if self.check_shape_probes
@@ -47392,6 +47677,21 @@ impl<H: Host> Runtime<'_, H> {
             );
         }
         self.invalidate_static_graph_after_known_call(unknown_before, args);
+        // A previous putfield must not outlive a captured fluent store.
+        if !jar_body
+            && r.owner == BLOCK_PROPERTIES_CLASS
+            && let Some((name, descriptor)) = bootstrap_constants::captured_field(r)
+            && let Some(key) = instance_field_key(
+                &value,
+                &MethodRef {
+                    owner: r.owner.clone(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            )
+        {
+            self.fields.remove(&key);
+        }
         // Review round 7 (F3): a counted stream or reader call with a primitive result
         // (`read`, `skip`, `available`, `ready`, `transferTo`, `readInt`) has no placeholder:
         // the host's neutral `0` would pass for a byte count Java never gave, and
@@ -49163,6 +49463,7 @@ impl<H: Host> Runtime<'_, H> {
                     primitive_origin::take_return_unproven();
                     let invoked = self.invoke_method_instruction(
                         op,
+                        prepared.is_some(),
                         file,
                         class,
                         method,
@@ -53432,7 +53733,9 @@ mod tests {
         for row in vanilla_block_state_properties::TABLE.lines() {
             let (field, domain) = row.split_once('|').unwrap();
             let class = domain.rsplit_once('|').unwrap().1;
-            if class.ends_with("/IntegerProperty") {
+            if class.ends_with("/IntegerProperty")
+                && !matches!(field, "HATCH" | "EGGS" | "AGE_3" | "ROTATION_16")
+            {
                 assert!(StdHost::typed_property_class(field).is_none());
                 continue;
             }
@@ -53460,8 +53763,110 @@ mod tests {
                 Err(NativeError::UnknownHostCall(_))
             ));
         }
-        assert_eq!(domains.len(), 92);
+        // 51 BooleanProperty, 41 EnumProperty and 4 IntegerProperty.
+        assert_eq!(domains.len(), 96);
         assert!(StdHost::typed_property_class("HAS_BOTTLE_3").is_none());
+    }
+
+    #[test]
+    fn block_property_aliases_keep_the_source_identity_and_record_the_requested_member() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut neo = StdHost::new()
+            .with_neoforge_game_classes(true)
+            .with_strict_unknown_host_calls();
+        let package = "net/minecraft/world/level/block";
+        let source = format!("{package}/state/properties/BlockStateProperties");
+        for (owner, name, target, class) in [
+            (
+                "HorizontalDirectionalBlock",
+                "FACING",
+                "HORIZONTAL_FACING",
+                "EnumProperty",
+            ),
+            (
+                "CrossCollisionBlock",
+                "WATERLOGGED",
+                "WATERLOGGED",
+                "BooleanProperty",
+            ),
+            ("CrossCollisionBlock", "NORTH", "NORTH", "BooleanProperty"),
+            ("CrossCollisionBlock", "EAST", "EAST", "BooleanProperty"),
+            ("CrossCollisionBlock", "SOUTH", "SOUTH", "BooleanProperty"),
+            ("CrossCollisionBlock", "WEST", "WEST", "BooleanProperty"),
+            ("WallBlock", "UP", "UP", "BooleanProperty"),
+            ("WallBlock", "NORTH", "NORTH_WALL", "EnumProperty"),
+            ("WallBlock", "EAST", "EAST_WALL", "EnumProperty"),
+            ("WallBlock", "WEST", "WEST_WALL", "EnumProperty"),
+            ("WallBlock", "SOUTH", "SOUTH_WALL", "EnumProperty"),
+            ("WallBlock", "WATERLOGGED", "WATERLOGGED", "BooleanProperty"),
+        ] {
+            let alias = MethodRef {
+                owner: format!("{package}/{owner}"),
+                name: name.into(),
+                descriptor: format!("L{package}/state/properties/{class};"),
+            };
+            let direct = MethodRef {
+                owner: source.clone(),
+                name: target.into(),
+                descriptor: alias.descriptor.clone(),
+            };
+            let Value::Host(first) = host.get_static(&alias).unwrap() else {
+                panic!()
+            };
+            assert_eq!(host.calls().last(), Some(&alias));
+            let Value::Host(again) = host.get_static(&alias).unwrap() else {
+                panic!()
+            };
+            let Value::Host(original) = host.get_static(&direct).unwrap() else {
+                panic!()
+            };
+            assert_eq!(first.key(), target);
+            assert_eq!(first.same_object(&again), Some(true));
+            assert_eq!(first.same_object(&original), Some(true));
+            assert!(
+                matches!(neo.get_static(&alias), Err(NativeError::UnknownHostCall(r)) if r == alias)
+            );
+            for owner in [&alias.owner, &source] {
+                let mut mixed = StdHost::new()
+                    .with_strict_unknown_host_calls()
+                    .with_pack_mixin_targets(BTreeMap::from([(
+                        owner.clone(),
+                        vec![("sample.mixins.json".into(), true)],
+                    )]));
+                assert!(
+                    matches!(mixed.get_static(&alias), Err(NativeError::UnknownHostCall(r)) if r == alias)
+                );
+            }
+        }
+        assert_eq!(host.recorded_call_count(), 36);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert_eq!(neo.unknown_host_call_count(), 12);
+
+        for (owner, name, class) in [
+            ("WallBlock", "NORTH", "BooleanProperty"),
+            ("WallBlock", "UP", "EnumProperty"),
+            ("WallBlock", "WATERLOGGED", "Property"),
+            ("WallBlock", "NORTH_WALL", "EnumProperty"),
+            ("WallBlock", "DOWN", "BooleanProperty"),
+            ("HorizontalDirectionalBlock", "FACING", "BooleanProperty"),
+            (
+                "HorizontalDirectionalBlock",
+                "HORIZONTAL_FACING",
+                "EnumProperty",
+            ),
+            ("DirectionalBlock", "FACING", "EnumProperty"),
+            ("CrossCollisionBlock", "NORTH", "EnumProperty"),
+        ] {
+            let member = MethodRef {
+                owner: format!("{package}/{owner}"),
+                name: name.into(),
+                descriptor: format!("L{package}/state/properties/{class};"),
+            };
+            assert!(
+                matches!(host.get_static(&member), Err(NativeError::UnknownHostCall(r)) if r == member)
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 9);
     }
 
     #[test]
@@ -53669,7 +54074,7 @@ mod tests {
         let mut host = StdHost::new();
         let _ = host.get_static(&MethodRef {
             owner: "net/minecraft/world/level/block/SoundType".into(),
-            name: "WOOD".into(),
+            name: "GLASS".into(),
             descriptor: "Lnet/minecraft/world/level/block/SoundType;".into(),
         });
         assert_eq!(host.unknown_host_call_count(), 1);
@@ -71050,6 +71455,44 @@ mandatory = true
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn equipment_armor_slot_returns_the_actual_enum_constant() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let get = r14_call(
+            R18_ARMOR_TYPE,
+            "getSlot",
+            "()Lnet/minecraft/world/entity/EquipmentSlot;",
+        );
+        for (name, slot) in [
+            ("HELMET", "HEAD"),
+            ("CHESTPLATE", "CHEST"),
+            ("LEGGINGS", "LEGS"),
+            ("BOOTS", "FEET"),
+            ("BODY", "BODY"),
+        ] {
+            let armor = r18_armor_type(&mut host, name);
+            let expected = host
+                .get_static(&r14_call(
+                    "net/minecraft/world/entity/EquipmentSlot",
+                    slot,
+                    "Lnet/minecraft/world/entity/EquipmentSlot;",
+                ))
+                .unwrap();
+            assert_eq!(host.invoke_instance(&get, &armor, &[]).unwrap(), expected);
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert!(
+            host.invoke_instance(
+                &get,
+                &Value::Ref(Some(
+                    "enum/net/minecraft/world/item/equipment/ArmorType/OTHER".into()
+                )),
+                &[]
+            )
+            .is_err()
+        );
     }
 
     /// Round 18 (review17 F2): `ArmorType.getDurability(unit)` is `unit * unitDurability` (26.3
