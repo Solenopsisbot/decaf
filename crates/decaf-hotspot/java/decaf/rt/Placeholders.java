@@ -646,7 +646,9 @@ public final class Placeholders {
                 && DfuCodecs.admittedCodecField(self, false)) {
             try {
                 String name = switch (callOf(self)) {
-                    case "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType#LIST_CODECLcom/mojang/serialization/Codec;",
+                    case RGB_FIELD,
+                         "net/minecraft/world/level/storage/loot/predicates/LootItemCondition#DIRECT_CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType#LIST_CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/item/Item#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec;",
@@ -675,6 +677,14 @@ public final class Placeholders {
             }
         }
         throw used(self, site);
+    }
+
+    private static final String RGB_FIELD =
+            "net/minecraft/util/ExtraCodecs#STRING_RGB_COLORLcom/mojang/serialization/Codec;";
+
+    public static void checkAlternative(Object self, String site) {
+        if (!RGB_FIELD.equals(callOf(self)) || !DfuCodecs.admittedCodecField(self, false))
+            throw used(self, site);
     }
 
     public static void checkCodecField(Object self, Object data, String site) {
@@ -1466,6 +1476,19 @@ public final class Placeholders {
                             ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code -> code.aload(0).ldc(site)
                                     .invokestatic(SELF, "codecText", MethodTypeDesc.of(CD_String, CD_Object, CD_String))
                                     .areturn());
+                    continue;
+                }
+                // EitherCodec.xmap eagerly formats both operands. Let
+                // DFU visit the real argument in its own order and refuse
+                // if either name is unknown.
+                if (mapping && method.isDefault() && method.getDeclaringClass() == type
+                        && method.getName().equals("withAlternative")
+                        && descriptor.equals("(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;")) {
+                    MethodTypeDesc signature = MethodTypeDesc.ofDescriptor(descriptor);
+                    cb.withMethodBody(method.getName(), signature, ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
+                            code -> code.aload(0).ldc(site).invokestatic(SELF, "checkAlternative", MethodTypeDesc.of(
+                                    java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String))
+                                    .aload(0).aload(1).invokespecial(declared, method.getName(), signature, true).areturn());
                     continue;
                 }
                 if (codec && DfuCodecs.registrationDefault(type, method, descriptor)) {

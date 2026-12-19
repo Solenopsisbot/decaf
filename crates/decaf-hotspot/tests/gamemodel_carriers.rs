@@ -15681,12 +15681,49 @@ fn custom_stat_type_is_static_and_the_cache_lookup_counts() {
 }
 
 #[test]
+fn rgb_color_alternative_formats_both_operands_with_dfu() {
+    registration_probe("rgb-color", |launch, facts| {
+        let result = launch(
+            "rgb_alternative",
+            r#"
+            java.util.function.Function unused = x -> { throw new AssertionError("eager mapping"); };
+            Codec vector = Codec.FLOAT.listOf().comapFlatMap(unused, unused);
+            Codec rgb = Codec.withAlternative(Codec.INT, vector, unused);
+            Codec hex = Codec.STRING.comapFlatMap(unused, unused).xmap(unused, unused);
+            Codec expected = Codec.withAlternative(hex, rgb);
+            Codec actual = net.minecraft.util.ExtraCodecs.STRING_RGB_COLOR;
+            if (!expected.fieldOf("rgb").toString().equals(actual.fieldOf("rgb").toString())
+                   || !expected.withAlternative(Codec.INT).toString().equals(actual.withAlternative(Codec.INT).toString()))
+                throw new AssertionError("color codec");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("ExtraCodecs#STRING_RGB_COLOR") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
 fn loot_condition_list_defers_its_element() {
     registration_probe("condition-list", |launch, facts| {
         let result = launch(
             "condition_list",
             r#"
             var list = net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf();
+            Codec<?> expected = net.minecraft.core.registries.BuiltInRegistries.LOOT_CONDITION_TYPE.byNameCodec()
+                    .dispatch(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); });
+            String pattern = "0x[0-9a-f]+@[0-9a-f]+";
+            String actual = list.toString();
+            if (!actual.equals(list.toString())
+                    || !actual.replaceAll(pattern,"id").equals(expected.listOf().toString().replaceAll(pattern,"id")))
+                throw new AssertionError("condition name " + actual);
             java.util.List<net.minecraft.world.level.storage.loot.predicates.LootItemCondition> fallback = java.util.List.of();
             if (list.getClass() != Codec.INT.listOf().getClass()
                     || !list.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()

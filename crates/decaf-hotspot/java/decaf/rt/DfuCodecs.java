@@ -324,7 +324,9 @@ public final class DfuCodecs {
         Supplier<String> notTag;
         Object blockStateNameCodec;
         Object particleNameCodec;
+        Object conditionNameCodec;
         Object processorNameCodec;
+        String rgbName;
         OptionalDefault emptyComponents;
         OptionalDefault targetX;
         String optionalStackName;
@@ -4539,6 +4541,27 @@ public final class DfuCodecs {
             throw Bridge.countAndRefuse(owner, "CODEC", desc, "codec name conversion");
         };
         switch (owner) {
+            case "net/minecraft/util/ExtraCodecs" -> {
+                // STRING_RGB_COLOR, 26.3 <clinit> bci 53..76, 221..235,
+                // 289..315 and hexColor. The Codec$2 name is computed
+                // eagerly. Its toString always returns that same String.
+                if (state.rgbName == null) {
+                    if (!Carriers.pinnedClass(Class.forName("com.mojang.serialization.codecs.EitherCodec",
+                            false, parent), "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3"))
+                        return null;
+                    Method read = codec.getMethod("comapFlatMap", Function.class, Function.class);
+                    Object floats = invokeUnwrapped(codec.getMethod("listOf"), codec.getField("FLOAT").get(null));
+                    Object vector = invokeUnwrapped(read, floats, unused, unused);
+                    Object color = invokeUnwrapped(codec.getMethod("withAlternative", codec, codec, Function.class),
+                            null, codec.getField("INT").get(null), vector, unused);
+                    Object hex = invokeUnwrapped(read, codec.getField("STRING").get(null), unused, unused);
+                    Object mapped = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                            hex, unused, unused);
+                    state.rgbName = invokeUnwrapped(codec.getMethod("withAlternative", codec, codec),
+                            null, mapped, color).toString();
+                }
+                return state.rgbName;
+            }
             case "net/minecraft/world/item/Item", DATA_COMPONENT_PATCH -> {
                 Object leaf = templateLeaf(codec, result, parent, owner.equals(DATA_COMPONENT_PATCH));
                 return leaf == null ? null : leaf.toString();
@@ -4577,6 +4600,15 @@ public final class DfuCodecs {
                 }
                 return "RegistryFileCodec[ResourceKey[minecraft:root / minecraft:worldgen/processor_list] "
                         + state.processorNameCodec + "]";
+            }
+            case "net/minecraft/world/level/storage/loot/predicates/LootItemCondition" -> {
+                if (state.conditionNameCodec == null) {
+                    // 26.3 LootItemCondition.<clinit> 0..23, DIRECT_CODEC.
+                    Object type = buildRegistryByNameLazyCodec(codec, result, parent, owner, "DIRECT_CODEC", desc);
+                    state.conditionNameCodec = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
+                            type, unused, unused);
+                }
+                return state.conditionNameCodec.toString();
             }
             case "net/minecraft/core/particles/ParticleTypes" -> {
                 if (state.particleNameCodec == null) {

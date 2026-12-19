@@ -5678,6 +5678,8 @@ impl State {
                 // both inherit the pinned DFU registration defaults.
                 | ("net/minecraft/core/component/DataComponentMap", "CODEC")
                 | ("net/minecraft/world/level/saveddata/maps/MapDecorationType", "CODEC")
+                // ExtraCodecs.<clinit> bci 289..315 stores a DFU Codec$2.
+                | ("net/minecraft/util/ExtraCodecs", "STRING_RGB_COLOR")
                 | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
                 | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
                 | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
