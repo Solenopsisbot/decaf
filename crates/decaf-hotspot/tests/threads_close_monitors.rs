@@ -77,6 +77,10 @@ public final class CloseMonitor {
     static volatile boolean counted;
 
     public static void embedded(String mode) throws Exception {
+        if (mode.equals("ticker") || mode.equals("nondaemon")) {
+            ticker(mode.equals("ticker"));
+            return;
+        }
         if (mode.equals("close") || mode.equals("drop") || mode.equals("expired")) {
             expired = mode.equals("expired");
             setup("dispatch");
@@ -106,6 +110,53 @@ public final class CloseMonitor {
             tracked = (ModThreads.TrackedTask) lookup.invoke(null, pending);
             if (tracked == null || pending.isDone()) throw new AssertionError("expected deferred task");
         } finally { ModThreads.popDispatchOrigin(); }
+    }
+
+    static volatile boolean tickerInterrupted, rawInterrupted;
+    static volatile int ticks;
+    static Thread rawTicker;
+
+    // DhLogger.runTickerLoop's shape (integration-1220/dh-logger): sleep, catch Exception,
+    // which includes InterruptedException, and loop. No interrupt can end it.
+    static void tickerLoop(boolean raw) {
+        while (true) {
+            try {
+                Thread.sleep(10);
+                ticks++;
+            } catch (Exception e) {
+                if (raw) rawInterrupted = true;
+                else tickerInterrupted = true;
+            }
+        }
+    }
+
+    static void ticker(boolean daemon) {
+        ThreadFactory factory = r -> {
+            Thread t = new Thread(r, "ticker-worker");
+            t.setDaemon(daemon);
+            return t;
+        };
+        ModThreads.pushDispatchOrigin("ticker-owner", "main");
+        try {
+            var pool = ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.DAYS, null, factory, null, "pool/Main");
+            ModThreads.execute(pool, () -> tickerLoop(false));
+        } finally { ModThreads.popDispatchOrigin(); }
+        if (daemon) return;
+        ModThreads.pushDispatchOrigin("raw-owner", "main");
+        try {
+            rawTicker = ModThreads.startForTest(() -> tickerLoop(true), "raw-ticker", "raw/Main");
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+
+    public static boolean ticking() throws InterruptedException {
+        int before = ticks;
+        Thread.sleep(200);
+        return ticks > before;
+    }
+
+    public static String tickerState() {
+        return "interrupted=" + tickerInterrupted + " raw=" + rawInterrupted
+                + " rawAlive=" + (rawTicker != null && rawTicker.isAlive());
     }
 
     public static void publishLate() throws InterruptedException {
@@ -1015,7 +1066,16 @@ fn embedded_worker_cutoff_and_close() {
         return;
     }
     let mut failures = Vec::new();
-    for mode in ["close", "drop", "expired", "clean", "task", "late"] {
+    for mode in [
+        "close",
+        "drop",
+        "expired",
+        "clean",
+        "task",
+        "late",
+        "ticker",
+        "nondaemon",
+    ] {
         let status = std::process::Command::new("timeout")
             .args(["-k", "2s", "20s"])
             .arg(std::env::current_exe().unwrap())
@@ -1029,6 +1089,95 @@ fn embedded_worker_cutoff_and_close() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// A pool worker that never terminates (Distant Horizons' logger ticker) on the embedded owner.
+/// The entrypoint boundary counts it and tears nothing down, so the start returns at its
+/// drain instead of waiting out the start deadline; the ticker keeps running while the session
+/// serves; at close a logically daemon ticker is abandoned uninterrupted, and a non-daemon one
+/// (and a non-daemon raw thread, which is never interrupted) is counted as outliving shutdown
+/// (threads.md §7.6).
+fn ticker_case(
+    env: &mut jni::JNIEnv<'_>,
+    mode: &str,
+    id: u64,
+    start_time: Duration,
+    start: &decaf_hotspot::embed::FabricStart,
+    mut session: decaf_hotspot::embed::Session,
+) {
+    let daemon = mode == "ticker";
+    // The fire-and-forget drain is 400 ms; the start deadline is 8 s away.
+    assert!(
+        start_time < Duration::from_secs(3),
+        "{mode}: the start waited for the ticker: {start_time:?}"
+    );
+    assert!(start.failures.is_empty(), "{:?}", start.failures);
+    assert!(s1::jvm_poisoned().is_some(), "{mode}: the boundary did not poison");
+    let boundary = s1::off_thread_counts_for(id);
+    let has = |counts: &[(Vec<String>, String, usize)], owner: &str, key: &str| {
+        counts
+            .iter()
+            .any(|(mods, k, n)| mods == &[owner.to_owned()] && k == key && *n == 1)
+    };
+    assert!(
+        has(&boundary, "ticker-owner", "hotspot#mod thread outlived session()V"),
+        "{boundary:?}"
+    );
+    assert!(
+        has(&boundary, "ticker-owner", "hotspot#mod thread not joined()V"),
+        "{boundary:?}"
+    );
+    let ticking = |env: &mut jni::JNIEnv<'_>| {
+        env.call_static_method(CLASS, "ticking", "()Z", &[])
+            .unwrap()
+            .z()
+            .unwrap()
+    };
+    // The session serves on: the ticker is alive and supervised, the host goes out and back.
+    assert!(ticking(env), "{mode}: the ticker stopped at the boundary");
+    let slot = std::cell::RefCell::new(None);
+    session
+        .hand_over(
+            |host, _, _| *slot.borrow_mut() = Some(host),
+            || slot.borrow_mut().take().map(|host| (host, ())),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(ticking(env), "{mode}: the ticker stopped while the session served");
+    let now = Instant::now();
+    let note = session.close(env);
+    let closed = now.elapsed();
+    let state: String = {
+        let value = env
+            .call_static_method(CLASS, "tickerState", "()Ljava/lang/String;", &[])
+            .unwrap()
+            .l()
+            .unwrap();
+        env.get_string((&value).into()).unwrap().into()
+    };
+    eprintln!("embedded {mode} start={start_time:?} close={closed:?} note={note:?} {state}");
+    // One second of worker budget plus the 250 ms native drain.
+    assert!(closed < Duration::from_secs(2), "{mode}: close took {closed:?}");
+    let after = s1::off_thread_counts_for(id);
+    let shutdown_key = "hotspot#mod thread outlived shutdown()V";
+    if daemon {
+        // Abandoned as the JVM abandons a daemon thread: not shut down, not interrupted, and
+        // not counted again (the boundary already counted it).
+        assert_eq!(note, None);
+        assert_eq!(state, "interrupted=false raw=false rawAlive=false");
+        assert!(ticking(env), "the daemon ticker was stopped");
+        assert!(after.iter().all(|(_, k, _)| k != shutdown_key), "{after:?}");
+    } else {
+        // The non-daemon pool is shut down (its worker sees the interrupt and loops on); the
+        // raw thread is left alone. Both outlive the budget and are counted.
+        let note = note.expect("non-daemon survivors must be named");
+        assert!(note.contains("pool worker ([ticker-owner])"), "{note}");
+        assert!(note.contains("thread ([raw-owner])"), "{note}");
+        assert_eq!(state, "interrupted=true raw=false rawAlive=true");
+        assert!(has(&after, "ticker-owner", shutdown_key), "{after:?}");
+        assert!(has(&after, "raw-owner", shutdown_key), "{after:?}");
+    }
+    assert_eq!(s1::active_session_id(), 0);
 }
 
 fn embedded(mode: &str) {
@@ -1046,16 +1195,9 @@ fn embedded(mode: &str) {
         &format!("        resetLaunchState();\n        decaf.rt.sandbox.CloseMonitor.embedded(\"{mode}\");"),
         1,
     );
-    let mut threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").to_owned();
-    if mode == "late" {
-        let end = "            setTeardownInProgressNative(sessionId, false, null);";
-        threads = threads.replacen(
-            end,
-            &format!("{end}\n            CloseMonitor.publishLate();"),
-            1,
-        );
-        assert!(threads.contains("CloseMonitor.publishLate();"));
-    }
+    // The embedded owner tears nothing down at its entrypoint boundary (threads.md §7.6), so
+    // the late case publishes from the test itself, after the start, while the session serves.
+    let threads = include_str!("../java/decaf/rt/sandbox/ModThreads.java").to_owned();
     fs::write(dir.join("Entrypoints.java"), open).unwrap();
     fs::write(dir.join("ModThreads.java"), threads).unwrap();
     fs::write(
@@ -1130,12 +1272,14 @@ fn embedded(mode: &str) {
         } else {
             Instant::now() + Duration::from_secs(if mode == "task" { 2 } else { 8 })
         };
+        let begun = Instant::now();
         let (start, mut session) = embed::start_prepared(
             &mut env,
             prepared.with_start_deadline(deadline),
             launch.facts,
         )
         .unwrap();
+        let start_time = begun.elapsed();
         assert_eq!(start.ran, 1, "{:?}", start.failures);
         let id = s1::active_session_id();
         assert!(id > last_id);
@@ -1169,6 +1313,15 @@ fn embedded(mode: &str) {
             );
         }
         if mode == "late" {
+            // The worker is still parked when the boundary cuts the report: the report has no
+            // failure for it, and nothing tore it down. It counts during the game instead.
+            assert!(start.failures.is_empty(), "{:?}", start.failures);
+            env.call_static_method(CLASS, "publishLate", "()V", &[])
+                .unwrap_or_else(|_| panic!("{}", s1::java_error(&mut env)));
+            let late = s1::late_events_for(id);
+            assert_eq!(late.len(), 1, "{late:?}");
+            assert_eq!(late[0].mod_ids, ["a", "b"]);
+            assert!(late[0].post_close && late[0].counted, "{late:?}");
             let key = "bridge: hotspot: late mod-thread event: count: java/lang/Thread#isDaemon()Z";
             let before = total(&mut env);
             for expected in [1, 0] {
@@ -1202,22 +1355,7 @@ fn embedded(mode: &str) {
                 assert_eq!(moved.get(), expected);
                 assert_eq!(after, before);
             }
-            assert_eq!(
-                start.failures,
-                [
-                    "mod-thread a late (post-close): count: java/lang/Thread#isDaemon()Z",
-                    "mod-thread b late (post-close): count: java/lang/Thread#isDaemon()Z"
-                ]
-            );
-            assert_eq!(
-                start
-                    .causes
-                    .iter()
-                    .map(|cause| cause.key())
-                    .collect::<Vec<_>>(),
-                ["worker_count", "worker_count"]
-            );
-            eprintln!("embedded late causes={:?}", start.causes);
+            eprintln!("embedded late owners={:?} stage={}", late[0].mod_ids, late[0].stage);
         } else {
             assert!(start.failures.is_empty(), "{:?}", start.failures);
         }
@@ -1226,6 +1364,14 @@ fn embedded(mode: &str) {
             env.call_static_method(CLASS, "direct", "()V", &[]).unwrap();
             assert_eq!(total(&mut env), before + 1);
             eprintln!("embedded {mode} positive dispatch delta=1");
+        }
+        if matches!(mode, "ticker" | "nondaemon") {
+            ticker_case(&mut env, mode, id, start_time, &start, session);
+            attachment.detach().unwrap();
+            // SAFETY: the session closed and the owner detached. The abandoned survivors are
+            // physically daemon and outside our natives: DestroyJavaVM does not wait for them.
+            unsafe { vm.destroy_bounded(Duration::from_secs(4)) }.unwrap();
+            return;
         }
         let now = Instant::now();
         if mode == "drop" || round == 1 {

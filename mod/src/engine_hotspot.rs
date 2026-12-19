@@ -1873,8 +1873,13 @@ fn serve(
             Ok((start, mut session)) => {
                 let shutdown = dispatch(&mut env, start, &mut session, started, inbox);
                 // The installation releases its global references while this thread is
-                // attached, and the bridge's Java side stops.
-                session.close(&mut env);
+                // attached, and the bridge's Java side stops. The pack's supervised workers
+                // stop here too, not after the entrypoints (docs/hotspot/threads.md §7.6):
+                // daemon ones are abandoned as the JVM abandons them, and a non-daemon one that
+                // outlives the shutdown budget is counted and named in the note.
+                if let Some(note) = session.close(&mut env) {
+                    log::warn!("{LOG}: HotSpot mod threads at shutdown: {note}");
+                }
                 shutdown
             }
         }

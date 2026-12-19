@@ -2465,7 +2465,139 @@ public final class ModThreads {
         }
     }
 
-    // An embedded launch retires its workers before handing out the host. Keep
+    /**
+     * Shutdown of an embedded (Sunrise) session, the one session its process opens
+     * (threads.md §4.2 item 3, §7.6). Called once, when the session closes at game
+     * shutdown, never at the end of the entrypoint phase: there is no later session
+     * in this JVM, so nothing needs to quiesce for reuse, and Distant Horizons'
+     * ticker (which catches InterruptedException and loops) simply keeps running
+     * until here, as on real Fabric.
+     *
+     * <p>Real JVM semantics under the given budget:
+     * <ul>
+     *   <li>A logically daemon worker is abandoned, as System.exit and DestroyJavaVM
+     *       abandon daemon threads. Its pool is not shut down or interrupted.</li>
+     *   <li>A pool that was quiescent at the entrypoint boundary is shut down and must
+     *       certify, as {@link #teardown} requires: it has had no task since (admission
+     *       closed at the boundary), so its idle workers stop on the interrupt.</li>
+     *   <li>A pool with a worker that is non-daemon, or whose daemon flag Decaf cannot
+     *       prove, is shut down and awaited; a survivor is counted.</li>
+     *   <li>A raw thread is never interrupted. A live one that is not logically daemon
+     *       is counted.</li>
+     * </ul>
+     * Every non-daemon worker that survives is counted under
+     * {@code hotspot#mod thread outlived shutdown()V}, attributed to its owners, and
+     * named in the returned note (null when there is none). Each of them was already
+     * counted at the boundary by {@link #finishWindow}, so the game's report, written
+     * before shutdown, already holds it. Throws when a quiescent pool fails to certify
+     * or worker natives do not drain, as {@link #teardown} does.
+     */
+    public static String shutdownSession(long sessionId, long budgetNanos) throws InterruptedException {
+        List<SupervisedPool> pools;
+        List<SupervisedThread> threads;
+        List<Timer> timers;
+        long deadline = System.nanoTime() + Math.max(0, budgetNanos);
+        synchronized (STATE_LOCK) {
+            timers = List.copyOf(TIMERS.keySet());
+            pools = List.copyOf(SESSION_POOLS);
+            threads = List.copyOf(SESSION_THREADS);
+            if (pools.isEmpty() && SESSION_TASKS.isEmpty() && SESSION_THREADS.isEmpty()) {
+                retireWindow();
+                return null;
+            }
+        }
+        List<SupervisedPool> stop = new ArrayList<>();
+        for (SupervisedPool pool : pools) {
+            if (pool.quiescent || !logicallyDaemon(pool)) stop.add(pool);
+        }
+        // Only workers of pools actually being shut down can produce interrupt noise.
+        long[] targets = stop.stream().flatMap(p -> workers(p).stream())
+                .mapToLong(w -> w.tag.threadKey).toArray();
+        StringBuilder outlived = new StringBuilder();
+        setTeardownInProgressNative(sessionId, true, targets);
+        try {
+            for (Timer timer : timers) timer.cancel();
+            Set<SupervisedPool> stopped = stopPoolsAtShutdown(stop, deadline);
+            boolean certified = true;
+            for (SupervisedPool pool : stop) {
+                if (stopped.contains(pool)) continue;
+                if (pool.quiescent) {
+                    certified = false;
+                    continue;
+                }
+                recordAttributedCountNative(sessionId, pool.origin.modIdsArray(), "hotspot",
+                        "mod thread outlived shutdown", "()V", true);
+                appendReason(outlived, "pool worker (" + pool.origin.modIds() + ")");
+            }
+            for (SupervisedThread st : threads) {
+                if (!st.thread.isAlive() || logicallyDaemon(st.thread)) continue;
+                recordAttributedCountNative(sessionId, st.tag.origin.modIdsArray(), "hotspot",
+                        "mod thread outlived shutdown", "()V", true);
+                appendReason(outlived, "thread (" + st.tag.origin.modIds() + ")");
+            }
+            if (outlived.length() > 0) markJvmPoisonedNative("outlived shutdown: " + outlived);
+            long left = TimeUnit.NANOSECONDS.toMillis(Math.max(0, deadline - System.nanoTime()));
+            if (!waitInFlightWorkerNatives(Math.min(DEFAULT_NATIVE_DRAIN_MS, left)) || !certified) {
+                throw new IllegalStateException("worker shutdown or native drain not certified");
+            }
+        } finally {
+            setTeardownInProgressNative(sessionId, false, null);
+            synchronized (STATE_LOCK) { retireWindow(); }
+        }
+        return outlived.length() == 0 ? null : "outlived shutdown: " + outlived;
+    }
+
+    /** Only an explicit logical {@code true} is daemon. An unregistered flag is unproven. */
+    private static boolean logicallyDaemon(Thread t) {
+        synchronized (STATE_LOCK) {
+            return Boolean.TRUE.equals(LOGICAL_DAEMON.get(t));
+        }
+    }
+
+    /** A pool is daemon when it has a live worker and every live worker is logically daemon. */
+    private static boolean logicallyDaemon(SupervisedPool pool) {
+        boolean any = false;
+        for (PoolWorker record : workers(pool)) {
+            Thread worker = record.thread.get();
+            if (worker == null || !worker.isAlive()) continue;
+            if (!logicallyDaemon(worker)) return false;
+            any = true;
+        }
+        return any;
+    }
+
+    /**
+     * {@link #stopPools} for shutdown, per pool: answers the pools that terminated (and,
+     * for a pool quiescent at the boundary, certified their workers' exit) before the
+     * deadline. shutdownNow can run custom queue callbacks, so it stays off the
+     * dispatch thread under one deadline, as in {@link #stopPools}.
+     */
+    private static Set<SupervisedPool> stopPoolsAtShutdown(List<SupervisedPool> pools, long deadline)
+            throws InterruptedException {
+        Set<SupervisedPool> stopped = ConcurrentHashMap.newKeySet();
+        if (pools.isEmpty()) return stopped;
+        runUntil("decaf-pool-shutdown", deadline, () -> {
+            for (SupervisedPool pool : pools) pool.pool.shutdownNow();
+            for (SupervisedPool pool : pools) {
+                if (!pool.pool.awaitTermination(Math.max(0, deadline - System.nanoTime()),
+                        TimeUnit.NANOSECONDS)) continue;
+                boolean joined = true;
+                for (PoolWorker record : workers(pool)) {
+                    Thread worker = record.thread.get();
+                    if (worker != null && worker.isAlive() && !worker.join(java.time.Duration.ofNanos(
+                            Math.max(0, deadline - System.nanoTime())))) {
+                        joined = false;
+                        break;
+                    }
+                }
+                if (joined && poolWorkersSettled(pool, pool.quiescent)) stopped.add(pool);
+            }
+            return true;
+        });
+        return Set.copyOf(stopped);
+    }
+
+    // An embedded launch retires its workers when its session closes. Keep
     // dispatch identity, logical daemon flags and jar owners for later callbacks.
     // The CLI and short scopes already cleared dispatch before teardown.
     private static boolean releaseOnClose;

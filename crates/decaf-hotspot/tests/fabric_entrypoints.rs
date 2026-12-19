@@ -3884,45 +3884,78 @@ public class WorkerReport {
         let mut env = unsafe { attachment.raw_env() };
         let (result, mut session) = start_fabric(&mut env, &launch).unwrap();
         assert_eq!(result.failures.len(), result.causes.len());
-        let mut snapshot = None;
-        session
-            .hand_over(
-                |host, _, moved| snapshot = Some((host, moved)),
-                || None::<(_, ())>,
+        let sid = decaf_hotspot::threads_test_support::active_session_id();
+        // Hand the host out and back, answering how many counts the drain moved and the host's
+        // counted keys at that point.
+        let hand_over = |session: &mut decaf_hotspot::embed::Session| {
+            let slot = std::cell::RefCell::new(None);
+            let seen = std::cell::RefCell::new(None);
+            session
+                .hand_over(
+                    |host, _, moved| {
+                        *seen.borrow_mut() = Some((moved, host.unknown_host_calls()));
+                        *slot.borrow_mut() = Some(host);
+                    },
+                    || slot.borrow_mut().take().map(|host| (host, ())),
+                )
+                .unwrap()
+                .unwrap();
+            seen.into_inner().unwrap()
+        };
+        let late_key = "bridge: hotspot: late mod-thread event: late-worker".to_string();
+        let outlived = ("hotspot#mod thread outlived session()V".to_string(), 1);
+        if late {
+            // The embedded owner's entrypoint boundary closes attribution windows only
+            // (threads.md §7.6): the parked worker is counted as outliving the phase, the report
+            // is cut without it, and nothing is torn down or interrupted, whatever the CLI's
+            // teardown timing in this child is.
+            assert!(result.failures.is_empty(), "{:?}", result.failures);
+            let (moved, keys) = hand_over(&mut session);
+            assert_eq!((moved, keys), (0, vec![outlived.clone()]));
+            // Released during the game, after the boundary: its refusal stays attributed to
+            // reportmod and reaches the game's host at the next hand-over, exactly once.
+            env.call_static_method(
+                "decaf/rt/sandbox/WorkerReport",
+                "afterSeal",
+                "(Z)V",
+                &[jni::objects::JValue::Bool(0)],
             )
             .unwrap();
-        session.close(&mut env);
-        let (host, bridge_counted) = snapshot.unwrap();
-        // The trusted fixture injects a real interrupt during embedded teardown
-        // to exercise diagnostic filtering. Production leaves raw workers alone.
-        // The CLI control releases the survivor without an interrupt.
-        let noise = timing == "during";
-        if noise {
-            assert!(result.failures.is_empty(), "{:?}", result.failures);
+            let (moved, keys) = hand_over(&mut session);
+            assert_eq!((moved, keys), (1, vec![(late_key.clone(), 1), outlived.clone()]));
+            let (moved, keys) = hand_over(&mut session);
+            assert_eq!((moved, keys), (0, vec![(late_key.clone(), 1), outlived.clone()]));
+            let late_events = decaf_hotspot::threads_test_support::late_events_for(sid);
+            assert_eq!(late_events.len(), 1, "{late_events:?}");
+            assert_eq!(late_events[0].mod_ids, ["reportmod"]);
+            assert_eq!(late_events[0].reason, "late-worker");
+            assert!(late_events[0].post_close);
+            // The pool was quiescent at the boundary: it stops at shutdown, and certifies.
+            // The raw worker already ended. Nothing is left to count.
+            assert_eq!(session.close(&mut env), None);
+            let pool_stopped = env
+                .get_static_field("decaf/rt/sandbox/WorkerReport", "shutdown", "Z")
+                .unwrap()
+                .z()
+                .unwrap();
+            assert!(pool_stopped, "the quiescent pool did not stop at shutdown");
         } else {
+            let (moved, keys) = hand_over(&mut session);
+            session.close(&mut env);
             assert_eq!(result.failures, failures);
+            assert_eq!(moved, 1);
+            assert_eq!(keys.iter().map(|(_, n)| n).sum::<usize>(), 2, "{keys:?}");
         }
-        assert_eq!(bridge_counted, usize::from(!noise));
-        assert_eq!(host.unknown_host_call_count(), 1 + usize::from(!noise));
         if let Some(census) = census {
-            let expected = [
-                (
-                    "bridge: hotspot: late mod-thread event: late-worker".to_string(),
-                    1,
-                ),
-                ("hotspot#mod thread outlived session()V".to_string(), 1),
-            ];
-            let embedded = host.unknown_host_calls();
-            assert_eq!(embedded, expected[usize::from(noise)..]);
+            let expected = [(late_key, 1), outlived];
             eprintln!(
-                "report {timing} cli={} late={} keys={} failed={} facts={} reason={} embed={} keys={embedded:?} failed={:?}",
+                "report {timing} cli={} late={} keys={} failed={} facts={} reason={} embed={:?}",
                 cli["verdict"],
                 cli["late_mod_thread_events"],
                 cli["unknown_host_calls"],
                 cli["failed"],
                 census["verdict"],
                 census["reason"],
-                bridge_counted,
                 result.failures
             );
             assert_eq!(cli["late_mod_thread_events"], 1, "{cli}");

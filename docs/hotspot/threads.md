@@ -659,6 +659,9 @@ N's threads remain alive:
    - Accordingly, **Sunrise never opens Session N+1 and never hits the poison gate**; no
      "one-JVM-per-world" or per-world subprocess architecture is needed. Stage 4's persistent bridge
      session spans the **game process** (§10).
+   - So the embedded owner does **not** tear its workers down at the end of the entrypoint phase:
+     nothing has to quiesce for a session that never comes. The boundary closes attribution windows
+     and the workers stop at game shutdown under the JVM's own daemon rule (§7.6).
 
 ### 4.3 Dispatch-context + attribution-set mod attribution, Mixin plugin hooks & per-thread/per-task refusal windows (B3, M2, M3, M8, M12′, M13′, M15, m1, m10, m17)
 
@@ -1404,6 +1407,65 @@ mods:
 - For `base192 + c2me-fabric`, clearing `Thread#start()` ×3 is necessary but not sufficient alone:
   `PlatformDependent#{isWindows, isJ9Jvm, newMpscQueue}`, `Runtime#maxMemory` (`calls-r3`), and
   `System#setProperty` (`c2me-fabric-opts-natives-math`) also taint or refuse during Mixin selection.
+
+### 7.6 Embedded owner: the entrypoint boundary is not a session end
+
+Integration 1220's live gate refused all 198 jars at the 60 s start deadline. The embedded start
+(`embed::start_prepared`, the Sunrise owner) used to run the multi-session teardown right after the
+entrypoint report: `shutdownNow` on every pool, then certified termination before handing the host
+out. Distant Horizons' `DhLogger.runTickerLoop` catches `Exception` (so `InterruptedException` too)
+and loops, so that teardown never certified and the owner waited out the whole start budget. The
+teardown only exists to make the JVM reusable for Session N+1, and the embedded owner never opens one
+(§4.2 item 3; `Vm::create` also refuses a second JVM in the process).
+
+**Rule (coordinator ruling, wave 1220):**
+
+1. **The boundary closes attribution windows only.** `finish_window` runs as before: admission
+   closes, the bounded drain runs, and every unobserved worker is **counted** (`mod thread outlived
+   session`, `mod thread not joined`, delayed or periodic tasks), poisoning the JVM. `seal_report`
+   cuts the report there, the same cut the CLI makes. Nothing is shut down or interrupted at the
+   boundary.
+2. **Supervised work runs on for the game's lifetime**, as on real Fabric. Admission stays closed, so
+   a submission after the boundary is still rejected (today's rule, see below). Worker events after
+   the boundary go to the session's late ledger, stay attributed to their mods, and reach the game's
+   host at every `Session::hand_over` under `bridge: hotspot: late mod-thread event: …`.
+3. **Shutdown happens when the session closes** (`Installation::drop` of an embedded installation →
+   `bridge::owner_shutdown::shutdown_threads` → `ModThreads.shutdownSession`), within the existing
+   close budget (`DEFAULT_DRAIN_NANOS`, 1 s) plus the existing 250 ms native drain, ahead of
+   `Vm::destroy`'s unchanged five seconds:
+   - a logically daemon worker is **abandoned**, as `System.exit` and `DestroyJavaVM` abandon daemon
+     threads: its pool is neither shut down nor interrupted;
+   - a pool that was quiescent at the boundary is shut down and must certify, exactly as `teardown`
+     requires (its workers have had no task since, so they stop on the interrupt). A failure is a
+     supervision error and poisons the JVM;
+   - a pool with a non-daemon worker, or one whose daemon flag is unproven (§5.1), is shut down and
+     awaited;
+   - a raw thread is **never interrupted**;
+   - every non-daemon worker that outlives the budget is counted (`hotspot#mod thread outlived
+     shutdown()V`, attributed) and named in the note `Session::close` returns, which the Sunrise
+     owner logs and `decaf-hotspot ticks` reports as `mod_threads_at_shutdown`.
+
+   Each such survivor was already counted at the boundary (it was alive and unobserved there, or it
+   is an idle worker of a quiescent pool, which stops or fails certification). So the game's report,
+   written at `SERVER_STOPPING` before shutdown, already holds it.
+4. **The CLI and `bridge::scope` are unchanged.** `decaf-hotspot run` keeps `teardown(sid, true)`
+   (quiescent pools only), and multi-session test binaries keep the certified-reuse teardown.
+
+This is not the single-launch exception: the boundary still counts every unobserved worker, the JVM
+is still poisoned for reuse, nothing the CLI would count is reported clean, and neither the shutdown
+guard nor any budget changed.
+
+**Known gap (unchanged):** with admission closed, `ModThreads.checkAccepting` answers a pool
+submission made after the boundary (from a tick listener, say) with
+`RejectedExecutionException("session closing")`. Real Java would run the task. The exception is
+thrown under `STATE_LOCK` and is not counted on its own; a mod that catches it can read clean. It
+has to be counted outside `STATE_LOCK` (a `Refused` logs through JNI, which `STATE_LOCK` never
+covers). This predates the rule above: the old embedded teardown also ran before any listener.
+
+Tests: `threads_close_monitors::embedded_worker_cutoff_and_close` (`ticker`: a DH-shaped daemon
+ticker; `nondaemon`: the same ticker with a non-daemon factory plus a non-daemon raw ticker; `late`:
+a worker that counts after the boundary), and
+`fabric_entrypoints::worker_reporting_in_cli_and_fabric_start` (CLI and embedded on the same jar).
 
 ---
 

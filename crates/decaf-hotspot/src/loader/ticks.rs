@@ -159,11 +159,14 @@ pub(crate) fn run<'vm>(
             .and_then(|verified| {
                 ticks(&mut env, args, &start, &mut session).map(|report| (verified, report))
             });
-        session.close(&mut env);
+        // The supervised workers stop here, not after the entrypoints (threads.md §7.6).
+        let shutdown = session.close(&mut env);
         report.map(|(verified, mut report)| {
             if verified {
                 report["fabric_argument_source"] = json!("resolver");
             }
+            // What the session's shutdown counted as outliving it, or why it failed.
+            report["mod_threads_at_shutdown"] = json!(shutdown);
             let mut by_cause = std::collections::BTreeMap::<&str, usize>::new();
             for cause in &start.causes {
                 *by_cause.entry(cause.key()).or_default() += 1;
