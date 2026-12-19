@@ -1,0 +1,36 @@
+package net.minecraft.client;
+
+import decaf.rt.Bridge;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+
+// Only the nested record contributes bodies. Its compiler-generated ObjectMethods
+// use the actual Identifier field, including the caller's reference and null.
+public class KeyMapping {
+    public record Category(Identifier id) {
+        private static final List<Category> SORT_ORDER = new ArrayList<>();
+        @CATEGORIES@
+
+        private static Category register(String path) {
+            return register(Identifier.withDefaultNamespace(path));
+        }
+
+        public static Category register(Identifier id) {
+            Category candidate = new Category(id);
+            if (SORT_ORDER.contains(candidate)) {
+                throw new IllegalArgumentException(String.format(Locale.ROOT, @DUPLICATE@, id));
+            }
+            SORT_ORDER.add(candidate);
+            @AFTER_REGISTER@
+            return candidate;
+        }
+
+        public Component label() {
+            throw Bridge.countAndRefuse("net/minecraft/client/KeyMapping$Category", "label",
+                    "()Lnet/minecraft/network/chat/Component;", "category translation");
+        }
+    }
+}

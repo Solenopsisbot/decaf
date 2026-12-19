@@ -1,0 +1,21 @@
+package decaf.rt;
+
+import java.util.Comparator;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+
+// fabric-key-mapping-api-v1 2.1.1 sorts at RETURN of register(Identifier).
+// List.sort is stable, so all default-namespace entries keep insertion order.
+public enum ClientCategoryOrder implements Comparator<Category> {
+    INSTANCE;
+
+    public int compare(Category a, Category b) {
+        String left = a.id().getNamespace();
+        String right = b.id().getNamespace();
+        boolean first = left.equals(Identifier.DEFAULT_NAMESPACE);
+        boolean second = right.equals(Identifier.DEFAULT_NAMESPACE);
+        if (first || second) return Boolean.compare(second, first);
+        int ns = left.compareTo(right);
+        return ns == 0 ? a.id().getPath().compareTo(b.id().getPath()) : ns;
+    }
+}
