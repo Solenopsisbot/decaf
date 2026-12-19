@@ -1057,6 +1057,7 @@ public final class Carriers {
             // The event owns the function that builds its combined invoker.
             // No static reference can outlive that event, even for a user-created event.
             if (spec.superclass.getName().equals("net.fabricmc.fabric.api.event.Event")) {
+                cb.withField("decaf$combinedState", CD_Object, java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
                 cb.withField("decaf$combinedFactory", CD_Object, java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
             }
             // Only a verified server map view or its iterator gets this private root.

@@ -143,6 +143,19 @@ public final class TransferApi {
                 && cls.getName().equals(PREFIX + "api.transfer.v1.fluid.FluidStorage$CombinedItemApiProvider");
     }
 
+    // EventFactoryImpl.createArrayBacked, ArrayBackedEvent.<init> and update
+    // in fabric-api-base 2.1.0. Keep both fields alive with the event.
+    static Object[] initialInvoker(Class<?> component, java.util.function.Function<Object, ?> factory) {
+        if (!combinedType(component)) throw Bridge.refuse("retired Fabric event type");
+        for (Class<?> cls = factory.getClass(); cls != null; cls = cls.getSuperclass()) {
+            if (cls.getName().equals(PREFIX + "impl.base.event.CombinedInvokerFactory")) {
+                throw Bridge.refuse("unsupported Fabric stable invoker");
+            }
+        }
+        Object handlers = java.lang.reflect.Array.newInstance(component, 0);
+        return new Object[] {handlers, factory.apply(handlers)};
+    }
+
     // Called only after releasing the bridge state. No arbitrary name,
     // descriptor, constructor or lookup mode can cross this boundary.
     static Object factory(int operation, Object[] args) throws Throwable {

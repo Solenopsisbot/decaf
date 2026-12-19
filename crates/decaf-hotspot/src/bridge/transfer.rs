@@ -55,15 +55,36 @@ pub(super) fn static_root(h: &HostRef) -> bool {
 
 pub(crate) enum Call<'l> {
     Colors(colors::Call<'l>),
-    CombinedEvent { value: Value, factory: JObject<'l> },
-    Factory { operation: i32, args: JObject<'l> },
+    CombinedEvent {
+        value: Value,
+        component: JObject<'l>,
+        factory: JObject<'l>,
+    },
+    Factory {
+        operation: i32,
+        args: JObject<'l>,
+    },
 }
 
 impl<'l> Call<'l> {
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         match self {
             Self::Colors(call) => call.run(env),
-            Self::CombinedEvent { value, factory } => {
+            Self::CombinedEvent {
+                value,
+                component,
+                factory,
+            } => {
+                // ArrayBackedEvent.<init> runs update before publishing the
+                // event. The factory can reenter the bridge or throw.
+                let initial = env
+                    .call_static_method(
+                        TRANSFER,
+                        "initialInvoker",
+                        "(Ljava/lang/Class;Ljava/util/function/Function;)[Ljava/lang/Object;",
+                        &[JValue::Object(&component), JValue::Object(&factory)],
+                    )?
+                    .l()?;
                 let event = retrying(env, |state, env| {
                     state.encode_value(env, value.clone(), "Lnet/fabricmc/fabric/api/event/Event;")
                 })?;
@@ -72,6 +93,12 @@ impl<'l> Call<'l> {
                     "decaf$combinedFactory",
                     "Ljava/lang/Object;",
                     JValue::Object(&factory),
+                )?;
+                env.set_field(
+                    &event,
+                    "decaf$combinedState",
+                    "Ljava/lang/Object;",
+                    JValue::Object(&initial),
                 )?;
                 Ok(event)
             }
@@ -163,7 +190,7 @@ impl State {
                 let decoded = self.args(env, args, &route.params, None)?;
                 Door::Host.refuse_placeholder_arguments(&decoded)?;
                 if factory.is_null() {
-                    return Err(null_receiver());
+                    return Err(Fail::Refuse("null combined event factory".into()));
                 }
                 if !self.is_instance_of(env, &factory, "java/util/function/Function")? {
                     return Err(Fail::Refuse("wrong combined event factory".into()));
@@ -174,6 +201,7 @@ impl State {
                 }
                 return Ok(Some(Produced::Transfer(Call::CombinedEvent {
                     value,
+                    component: ty,
                     factory,
                 })));
             }

@@ -37,6 +37,25 @@ public final class TransferProbe {
 
     public static final class Forward implements ModInitializer {
         public void onInitialize() {
+            int[] calls = {0};
+            var type = FluidStorage.CombinedItemApiProvider.class;
+            net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> {
+                check(callbacks.length == 0 && callbacks.getClass() == FluidStorage.CombinedItemApiProvider[].class,
+                        "typed empty handlers");
+                calls[0]++;
+                return null;
+            });
+            check(calls[0] == 1, "invoker factory calls " + calls[0]);
+            var marker = new IllegalStateException("stop");
+            try {
+                net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> {
+                    calls[0]++;
+                    throw marker;
+                });
+                throw new AssertionError("swallowed invoker factory exception");
+            } catch (IllegalStateException failure) {
+                check(failure == marker && calls[0] == 2, "invoker factory exception identity");
+            }
             Identifier first = id("sided_item_storage");
             BlockApiLookup before = BlockApiLookup.get(first, Storage.class, Direction.class);
             BlockApiLookup.BlockApiProvider provider = (l, p, s, b, c) -> null;
