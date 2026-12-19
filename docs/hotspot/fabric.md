@@ -4,10 +4,10 @@ Ordered registrations match the interpreter for 40/40 corpus jars on `aca4eb799`
 
 ## Server launch arguments
 
-The standalone `run --kind fabric` and `ticks --kind fabric` commands use the
-game provider from their Fabric selection. They pass jar paths to discovery,
-configuration text to the virtual filesystem, and the load-late setting as a
-system property. None of those tokens enters the provider's `Arguments`.
+Standalone `run` and `ticks` use the game provider from their Fabric selection
+for `--kind fabric` and the full server sequence `--kind preLaunch,main,server`.
+They pass jar paths to discovery, configuration text to the virtual filesystem,
+and the load-late setting as a system property. None of those tokens enters the provider's `Arguments`.
 The report records this choice as `fabric_argument_policy: "resolver"`.
 Only a successful selection and open with the pinned facts, routes and
 parent shim definitions sets `fabric_argument_source: "resolver"`.
@@ -179,10 +179,16 @@ A failed entrypoint can leave registrations behind. For example, Naturalist
 recorded 295 untyped registrations before its food builder failed. File reads
 remain uncertain after Netty platform detection during JVM setup.
 
-An earlier separate `--kind preLaunch,main,server` probe recorded eight additional failures.
-Seven class declarations lack an invocation mapping, and the loader supplies
-MixinExtras outside the selected mod set. The client probe still refused
-during Mixin selection.
+To include the eight early declarations, use `--kind preLaunch,main,server`.
+Fabric Loader 0.20.1's `Knot.init` invokes `PreLaunchEntrypoint.onPreLaunch()`
+after Mixin setup and before the game hooks. Decaf runs those declarations
+in provider and declaration order. Queries and dispatch share a receiver or
+method proxy per declaration for that interface. Friends&Foes calls the
+loader's own MixinExtras 0.5.5 bootstrap. Only its pinned parent-loaded
+`MixinExtrasBootstrap::init` can run this way with the weaver active.
+Each early call has the same refusal checks as a game hook. Decaf continues
+collecting results across requested stages if an initializer fails. Knot
+would report the gathered errors before launching the game.
 
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
@@ -204,14 +210,14 @@ The context loader prefers the parent for JDK, Decaf, Minecraft, loader and Fabr
 |---|---|
 | `fabric` (default) | `main`, then `server` |
 | `fabric-client` | `main`, then `client` |
-| `main`, `server`, `client` | Only that kind |
+| `preLaunch`, `main`, `server`, `client` | Only that kind |
 | `main-client` | Only `main`, with a client host |
 | A comma-separated list | Each named kind in the supplied order. Including `client` selects the client host |
 | A custom key | Decaf's explicit zero-argument, void `Class::method` contract |
 
 Entrypoints may be strings or objects with a `value` and an adapter. Decaf resolves its default and Kotlin adapter markers. Other adapters and class-only custom declarations produce stage failures. A matching lifecycle query uses the declared initializer interface. An unsupported typed query with matching declarations counts through the bridge.
 
-**`getEntrypointContainers(key, type)` (realpack-r5, r5b).** The mod class loader rewrites a mod's call to `decaf.rt.fabric.Entrypoints.getEntrypointContainers`. Fabric Loader 0.20.1's `EntrypointStorage` returns `Collections.emptyList()` itself for a key no mod declares, a null key included, since `entryMap` is a `HashMap`. Decaf returns the same object. For a declared key the host answers the list as `EntrypointStorage` does: the key's declarations in mod-id order, then declaration order, a new list per call. Each host container is paired with its declaration row (the row carries the declaring mod's id, and a container whose provider differs refuses). It then crosses as a new bare object of the production shim `EntrypointContainerImpl`, the class 0.20.1 builds. That class is `public final`, extends `Object`, implements only `EntrypointContainer` and declares none of `equals`, `hashCode` and `toString`, and `Entrypoints` checks that shape before it uses the class. So `getClass()`, `instanceof`, a cast, identity `equals` and `hashCode`, and `Object.toString` are the JVM's own answers on it. Without such a shim, as with the spike facts, the query stays the host's and `getEntrypoint()` is counted. The mod class loader also rewrites calls to the container's three methods (`INVOKEINTERFACE EntrypointContainer` and `INVOKEVIRTUAL EntrypointContainerImpl`) into `Entrypoints`. That class answers the containers it built and dispatches any other receiver to its own method. `getEntrypoint()` runs in the JVM the way `EntrypointContainerImpl.getEntrypoint()` does: `EntrypointStorage$NewEntry.getOrCreate(type)` keeps one instance per entry and requested type, built by `DefaultLanguageAdapter.create`'s steps, `Class.forName(name, true, mod loader)`, `type.isAssignableFrom`, and `getDeclaredConstructor().newInstance()`. That last call is made reflectively from another package and loader, so the JVM applies 0.20.1's access checks. A lifecycle key's stage interface shares the instance the stage runs. `getProvider()` and `getDefinition()` are the host container's answers. `FabricLoader.getEntrypoints(key, type)` goes through the same `getOrCreate` steps, and returns `Collections.emptyList()` for a key no mod declares. Refused: every failure Fabric would wrap in an `EntrypointException` (a class or constructor that is not public, a constructor that throws, a null requested type), any adapter other than Fabric's own (the row carries the adapter name 0.20.1's metadata answers: `"default"` for a declaration without one, `"kotlin"` included), and a `Class::member` value. A call that skips the rewritten call sites, through a method reference or reflection, reaches the shim's own method, which the host counts.
+**`getEntrypointContainers(key, type)` (realpack-r5, r5b).** The mod class loader rewrites a mod's call to `decaf.rt.fabric.Entrypoints.getEntrypointContainers`. Fabric Loader 0.20.1's `EntrypointStorage` returns `Collections.emptyList()` itself for a key no mod declares, a null key included, since `entryMap` is a `HashMap`. Decaf returns the same object. For a declared key the host answers the list as `EntrypointStorage` does: the key's declarations in mod-id order, then declaration order, a new list per call. Each host container is paired with its declaration row (the row carries the declaring mod's id, and a container whose provider differs refuses). It then crosses as a new bare object of the production shim `EntrypointContainerImpl`, the class 0.20.1 builds. That class is `public final`, extends `Object`, implements only `EntrypointContainer` and declares none of `equals`, `hashCode` and `toString`, and `Entrypoints` checks that shape before it uses the class. So `getClass()`, `instanceof`, a cast, identity `equals` and `hashCode`, and `Object.toString` are the JVM's own answers on it. Without such a shim, as with the spike facts, the query stays the host's and `getEntrypoint()` is counted. The mod class loader also rewrites calls to the container's three methods (`INVOKEINTERFACE EntrypointContainer` and `INVOKEVIRTUAL EntrypointContainerImpl`) into `Entrypoints`. That class answers the containers it built and dispatches any other receiver to its own method. `getEntrypoint()` runs in the JVM the way `EntrypointContainerImpl.getEntrypoint()` does: `EntrypointStorage$NewEntry.getOrCreate(type)` keeps one instance per entry and requested type, built by `DefaultLanguageAdapter.create`'s steps, `Class.forName(name, true, mod loader)`, `type.isAssignableFrom`, and `getDeclaredConstructor().newInstance()`. That last call is made reflectively from another package and loader, so the JVM applies 0.20.1's access checks. A lifecycle key's stage interface shares the instance the stage runs. `getProvider()` and `getDefinition()` are the host container's answers. `FabricLoader.getEntrypoints(key, type)` goes through the same `getOrCreate` steps, and returns `Collections.emptyList()` for a key no mod declares. Refused: every failure Fabric would wrap in an `EntrypointException` (a class or constructor that is not public, a constructor that throws, a null requested type), any adapter other than Fabric's own (the row carries the adapter name 0.20.1's metadata answers: `"default"` for a declaration without one, `"kotlin"` included), and a method value outside the typed preLaunch path. A call that skips the rewritten call sites, through a method reference or reflection, reaches the shim's own method, which the host counts.
 
 Since realpack-r6 both queries are rewritten in both spellings a mod can compile: `INVOKEINTERFACE net/fabricmc/loader/api/FabricLoader` and `INVOKEVIRTUAL` on the deprecated `net.fabricmc.loader.FabricLoader` class, whose `INSTANCE` is the same loader. `Entrypoints` answers only this launch's loader (`FabricLoader.getInstance()`, a pinned host object, compared by identity). Any other receiver, such as a mod's own `FabricLoader` implementation or proxy, runs its own method, and never shares the host lists `getEntrypointContainers` caches. A counted call's placeholder as the receiver is refused as the boundary refuses any use of one.
 

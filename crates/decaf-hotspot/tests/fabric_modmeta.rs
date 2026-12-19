@@ -2071,7 +2071,12 @@ public final class LoaderProbe implements ModInitializer {
         ]),
     )
     .unwrap();
-    for kind in ["main", "fabric-client"] {
+    for kind in [
+        "main",
+        "preLaunch,main",
+        "main,preLaunch,server",
+        "fabric-client",
+    ] {
         let args_rep = launch(&inputs, kind, std::slice::from_ref(&args_jar));
         assert_eq!(args_rep["verdict"], "refused", "{args_rep}");
         assert!(args_rep.get("fabric_argument_source").is_none());
@@ -2082,6 +2087,12 @@ public final class LoaderProbe implements ModInitializer {
             "{args_rep}"
         );
     }
+    // The full Knot + Hooks server sequence has the same verified argv as
+    // the conventional Fabric launch, even when this jar has no early hooks.
+    let full = launch(&inputs, "preLaunch,main,server", &[args_jar]);
+    assert_eq!(full["fabric_argument_source"], "resolver", "{full}");
+    assert_eq!(full["verdict"], "ran-clean", "{full}");
+    assert!(counted(&full).is_empty(), "{full}");
     let server = |inputs: &Inputs, method: &str| {
         let path = work.0.join(format!("{method}.jar"));
         let metadata = serde_json::json!({

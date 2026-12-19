@@ -166,8 +166,9 @@ fn parse_args() -> Args {
     }
     // The full standalone Fabric dedicated-server command uses the game provider
     // from selection. Stage probes and embedders have no such argv contract.
-    a.fabric_config.use_server_arguments =
-        matches!(a.cmd.as_str(), "run" | "ticks") && a.kind == "fabric" && !a.facts_json;
+    a.fabric_config.use_server_arguments = matches!(a.cmd.as_str(), "run" | "ticks")
+        && matches!(a.kind.as_str(), "fabric" | "preLaunch,main,server")
+        && !a.facts_json;
     a
 }
 
