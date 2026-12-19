@@ -5,6 +5,9 @@ const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
 const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
 const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
+const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
+const ARMORER: &str = "minecraft:armorer";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
 
 /// All 14 vanilla 26.3 `CreativeModeTabs` `public static final ResourceKey` constants
@@ -56,6 +59,7 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
                 || crate::vanilla_registries::is_known_registry_key(location)
                 || (neoforge && crate::neoforge_registries::is_known_key(location))
         }
+        POI_REGISTRY => location == ARMORER,
         "minecraft:sound_event" => crate::sound_event::is_equipment_sound(location),
         "minecraft:enchantment" => crate::vanilla_registry_captures::ENCHANTMENTS
             .lines()
@@ -81,6 +85,11 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     // independently of Registries (this is a client asset key).
     if r.owner == EQUIPMENT_ASSETS && r.name == "ROOT_ID" {
         return Some(crate::host_ids::registry_key_of(EQUIPMENT_ROOT));
+    }
+    // 26.3 PoiTypes.<clinit> 0..6 calls createKey("armorer"). Only
+    // the interned key is known independently of registry bootstrap.
+    if r.owner == POI_TYPES && r.name == "ARMORER" {
+        return Some(crate::host_ids::resource_key_named(POI_REGISTRY, ARMORER));
     }
     if r.owner == DAMAGE_TYPES {
         let location = crate::vanilla_registry_captures::DAMAGE_TYPES
@@ -137,6 +146,34 @@ mod tests {
         r.name = "ROOT_ID".into();
         r.descriptor = "Ljava/lang/Object;".into();
         assert_eq!(static_field(&r), None);
+    }
+
+    #[test]
+    fn armorer_poi_key_preserves_identity_without_claiming_a_holder() {
+        use crate::{Host, StdHost};
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut field = MethodRef {
+            owner: POI_TYPES.into(),
+            name: "ARMORER".into(),
+            descriptor: KEY.into(),
+        };
+        let key = host.get_static(&field).unwrap();
+        let created = crate::host_ids::resource_key_named(
+            "minecraft:point_of_interest_type",
+            "minecraft:armorer",
+        );
+        assert_eq!(key, created);
+        assert!(is_static_resource_key(POI_REGISTRY, ARMORER, false));
+        let lookup = MethodRef {
+            owner: "net/minecraft/core/MappedRegistry".into(),
+            name: "get".into(),
+            descriptor: "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;".into(),
+        };
+        let registry = crate::host_registry::registry(POI_REGISTRY);
+        assert!(host.invoke_instance(&lookup, &registry, &[key]).is_err());
+        assert_eq!(host.unknown_host_call_count(), 1);
+        field.descriptor = "Ljava/lang/Object;".into();
+        assert_eq!(static_field(&field), None);
     }
 
     #[test]
