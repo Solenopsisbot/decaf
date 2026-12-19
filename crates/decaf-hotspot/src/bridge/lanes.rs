@@ -110,6 +110,22 @@ pub(super) fn invoke<const N: usize>(
         state.backend.host_calls += 1;
         return Ok(i64::from(hash));
     }
+    if N == 0
+        && recv != 0
+        && !state.fabric_attachments.is_empty()
+        && let Some(env) = env.as_deref_mut()
+        && let Some(route) = state.routes.get(id)
+        && state.attachment_call(id, route)
+            == Some(super::fabric_attachment::AttachmentCall::IsPersistent)
+    {
+        let object = object_for_id(env, recv)?;
+        if !object.is_null()
+            && state.handles.get(recv).is_some()
+            && let Some(present) = state.persistent_attachment(env, &object)?
+        {
+            return Ok(i64::from(present));
+        }
+    }
     // The tables are read while the backend answers; nothing is cloned on this path.
     let (answer, result_code, keeps, is_constructor) = {
         let State {
@@ -178,6 +194,11 @@ macro_rules! lane {
                 let args = [$($arg),*];
                 if super::chat_values::is_chat_route(&route, &s.facts) {
                     s.check_lane_chat(env, id, &route, &args)?;
+                }
+                if let Some(call) = s.attachment_call(id, &route)
+                    && let Some(answer) = call.lanes(s, env, &route, recv, &args)?
+                {
+                    return Ok(answer);
                 }
                 let captures = s.stream_captures(env, id, &route)?;
                 let mut copied = false;

@@ -18,6 +18,7 @@ pub(crate) mod bench;
 mod block_items;
 mod chat_values;
 mod colors;
+mod fabric_attachment;
 mod handles;
 mod lanes;
 mod routes;
@@ -124,6 +125,9 @@ pub struct State {
     /// The handler each `AttachmentType$Builder` keeps, by builder handle and
     /// kind, so that a call which stores another one releases the previous.
     attachment_handlers: HashMap<(i64, &'static str), i64>,
+    /// Fabric's attachment map owns the first Identifier and latest registered type.
+    /// Only retain a map key observed through the verified factory path.
+    fabric_attachments: HashMap<String, (Option<GlobalRef>, GlobalRef)>,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
@@ -2171,6 +2175,7 @@ impl State {
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
+            fabric_attachments: HashMap::new(),
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
@@ -4834,6 +4839,7 @@ impl State {
                     "carrier for {value:?} does not implement {ty}"
                 )));
             }
+            self.replace_attachment_root(env, &value, &obj)?;
             if self.backend.host().is_server_level_view(&value) {
                 self.attach_level_view(env, &obj)?;
             }
@@ -5801,6 +5807,11 @@ impl State {
                 return Err(Fail::Refuse(message.into()));
             }
         }
+        if let Some(call) = self.attachment_call(id, &route)
+            && let Some(answer) = call.boxed(self, env, &route, recv, args)?
+        {
+            return Ok(answer);
+        }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {
                 if recv.is_null() {
@@ -6605,6 +6616,7 @@ impl Backend {
                 | HostKind::GameRuleCategory
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
+                || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
                 || h.is_vanilla_entity_type()
                 || self.host().is_built_entity_type(h)
                 || transfer::static_root(h)
@@ -7012,6 +7024,13 @@ pub(crate) enum Produced<'l> {
     Value(Value, Arc<str>),
     /// The exact fresh codec owns these references for its Java lifetime.
     StreamCodec(Value, Arc<str>, StreamCaptures<'l>),
+    /// Link a verified builder or immutable registration after normal encoding.
+    Attachment(
+        Value,
+        Arc<str>,
+        u64,
+        fabric_attachment::AttachmentOutput<'l>,
+    ),
     /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
     LoaderDirectory(Value, Arc<str>),
     /// An exact loader collection and its JDK representation.
@@ -7856,6 +7875,7 @@ fn native_object<'l>(
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
+        let mut attachment = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
@@ -7878,6 +7898,10 @@ fn native_object<'l>(
                 }
                 // Normal encoding rechecks the declared type and reuses the
                 // placeholder bound to the original counted value.
+                (answer, ty, false, None)
+            }
+            Ok(Produced::Attachment(answer, ty, session, output)) => {
+                attachment = Some((session, output));
                 (answer, ty, false, None)
             }
             Ok(Produced::StreamCodec(answer, ty, captures)) => {
@@ -8056,7 +8080,15 @@ fn native_object<'l>(
             }
         };
         match retrying(env, |state, env| {
+            if let Some((session, _)) = &attachment
+                && *session != state.session_id
+            {
+                return Err(Fail::Refuse("stale Fabric attachment".into()));
+            }
             let object = state.encode_value(env, answer.clone(), &ty)?;
+            if let Some((_, output)) = &attachment {
+                output.install(state, env, &object)?;
+            }
             if let Some(route) = counted_static_field {
                 state.admit_counted_static_field(env, route, &answer, &object)?;
             }

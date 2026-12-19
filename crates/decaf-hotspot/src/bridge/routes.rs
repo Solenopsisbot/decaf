@@ -558,8 +558,9 @@ impl Keeps {
         // A NeoForge attachment type keeps its default supplier and, through
         // the builder, the handlers a mod gives it. A holder's `getData`,
         // `hasData` or `removeData` keeps nothing: its argument is the type.
-        // Fabric's `AttachmentRegistry` keeps only a codec's label, so it
-        // pins nothing either.
+        // Fabric declarations keep only a codec label. The JVM references
+        // for a verified builder and registration live on their carriers
+        // (fabric_attachment.rs), outside the callback retain table.
         let function = |i: usize| {
             params
                 .get(i)
