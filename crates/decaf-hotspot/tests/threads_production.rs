@@ -49,6 +49,18 @@ public class Production {
                         .asType(java.lang.invoke.MethodType.methodType(Object.class, Object[].class));
                 ModThreads.start(target, start, new Object[]{target});
                 mod.getMethod("verify", Thread.class).invoke(null, target);
+                Thread retry = (Thread) mod.getMethod("retry").invoke(null);
+                try {
+                    ModThreads.start(retry, start, new Object[]{retry});
+                    throw new AssertionError("missing failure");
+                } catch (IllegalArgumentException expected) {
+                    if (!"first".equals(expected.getMessage())) throw expected;
+                }
+                mod.getMethod("unstarted", Thread.class).invoke(null, retry);
+                ModThreads.start(retry, start, new Object[]{retry});
+                mod.getMethod("unstarted", Thread.class).invoke(null, retry);
+                ModThreads.start(retry, start, new Object[]{retry});
+                mod.getMethod("verify", Thread.class).invoke(null, retry);
             }
             if (mode == 10) {
                 Thread foreign = new Thread();
@@ -260,6 +272,17 @@ public class Real {
         public void run() { synchronized (this) { entered.countDown(); } }
     }
     public static Thread override() { return new OverrideStart(); }
+    public static Thread retry() {
+        return new Thread() {
+            int attempts;
+            public void start() {
+                if (++attempts == 1) throw new IllegalArgumentException("first");
+                if (attempts == 2) return;
+                super.start();
+            }
+        };
+    }
+    public static void unstarted(Thread t) { check(t.getState() == Thread.State.NEW); }
     public static void verify(Thread t) throws InterruptedException {
         t.join();
         check(t.getState() == Thread.State.TERMINATED);
