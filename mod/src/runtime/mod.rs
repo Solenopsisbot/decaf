@@ -8324,6 +8324,8 @@ impl StdHost {
             ("net/minecraft/world/level/block/HorizontalDirectionalBlock", "FACING") => {
                 "HORIZONTAL_FACING"
             }
+            // CrossCollisionBlock.<clinit> 24..27 reads this one directly.
+            ("net/minecraft/world/level/block/CrossCollisionBlock", "WATERLOGGED") => "WATERLOGGED",
             // CrossCollisionBlock.<clinit> 0..21 copies PipeBlock's
             // cardinal fields. PipeBlock.<clinit> 0..21 copies these
             // directly from BlockStateProperties.
@@ -53635,6 +53637,12 @@ mod tests {
                 "HORIZONTAL_FACING",
                 "EnumProperty",
             ),
+            (
+                "CrossCollisionBlock",
+                "WATERLOGGED",
+                "WATERLOGGED",
+                "BooleanProperty",
+            ),
             ("CrossCollisionBlock", "NORTH", "NORTH", "BooleanProperty"),
             ("CrossCollisionBlock", "EAST", "EAST", "BooleanProperty"),
             ("CrossCollisionBlock", "SOUTH", "SOUTH", "BooleanProperty"),
@@ -53684,9 +53692,9 @@ mod tests {
                 );
             }
         }
-        assert_eq!(host.recorded_call_count(), 33);
+        assert_eq!(host.recorded_call_count(), 36);
         assert_eq!(host.unknown_host_call_count(), 0);
-        assert_eq!(neo.unknown_host_call_count(), 11);
+        assert_eq!(neo.unknown_host_call_count(), 12);
 
         for (owner, name, class) in [
             ("WallBlock", "NORTH", "BooleanProperty"),
