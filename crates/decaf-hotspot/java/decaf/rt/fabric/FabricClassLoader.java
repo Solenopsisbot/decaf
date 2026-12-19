@@ -155,7 +155,10 @@ final class FabricClassLoader extends ModClassLoader {
     // that exact indexed parent shim and retain normal selection if a mod supplies it.
     private static final String CLIENT_APP = "net/minecraft/client/Minecraft";
     private static final String CLIENT_RESOURCE = CLIENT_APP + ".class";
+    private static final String CLIENT_CATEGORY = "net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory";
+    private static final String CATEGORY_RESOURCE = CLIENT_CATEGORY + ".class";
     private final boolean clientAppAbsent;
+    private final boolean clientCategoryAbsent;
 
     // Pin the parent-first definitions as well as the bridge's facts and routes.
     // Hash only these fixed, local shim resources, without initializing a class.
@@ -182,7 +185,13 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected boolean absentOnSide(String name) {
-        return clientAppAbsent && (name.equals(CLIENT_APP) || name.equals("net.minecraft.client.Minecraft"));
+        return clientAppAbsent && (name.equals(CLIENT_APP) || name.equals("net.minecraft.client.Minecraft"))
+                || clientCategoryAbsent && (name.equals(CLIENT_CATEGORY)
+                        || name.equals("net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory"));
+    }
+
+    private boolean absentResource(String name) {
+        return clientAppAbsent && name.equals(CLIENT_RESOURCE) || clientCategoryAbsent && name.equals(CATEGORY_RESOURCE);
     }
 
     /**
@@ -235,6 +244,10 @@ final class FabricClassLoader extends ModClassLoader {
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
                 && isShim(CLIENT_APP) && findResource(CLIENT_RESOURCE) == null;
+        // The class tweaker is a transform on load. A declaration targeting a
+        // client enum does not create the enum on a dedicated server.
+        clientCategoryAbsent = release && isShim(CLIENT_CATEGORY) && findResource(CATEGORY_RESOURCE) == null
+                && pinnedShim(CATEGORY_RESOURCE, "11db81947849d308295da9ee77b43f0e4b06e006a08a6e70048ac874243d2e26");
         optionsSession = this.emptyServerArguments && localOptions ? decaf.rt.Bridge.serverOptionSession() : 0;
         transferEpoch = !transfer ? 0
                 : TransferApi.verify(this) && decaf.rt.Bridge.apiEpoch() > 0 ? decaf.rt.Bridge.apiEpoch() : -1;
@@ -528,13 +541,13 @@ final class FabricClassLoader extends ModClassLoader {
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
     public java.util.Enumeration<URL> getResources(String name) throws IOException {
-        if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return java.util.Collections.emptyEnumeration();
+        if (absentResource(name)) return java.util.Collections.emptyEnumeration();
         return super.getResources(name);
     }
 
     @Override
     public URL getResource(String name) {
-        if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return null;
+        if (absentResource(name)) return null;
         if (name.endsWith(".class") && (!parentFirstResource(name) || (transferEpoch != 0
                 && localImplementation(name.substring(0, name.length() - 6))))) {
             URL selected = findResource(name);

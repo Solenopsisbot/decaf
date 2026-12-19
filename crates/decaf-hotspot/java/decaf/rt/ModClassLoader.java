@@ -187,7 +187,7 @@ public class ModClassLoader extends URLClassLoader {
     protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
             Tweaks.Table table) throws IOException {
         super(urls(jars), parent);
-        tweaks = new TweakSites(inputs, this::isShim, table);
+        tweaks = new TweakSites(inputs, owner -> !absentOnSide(owner) && isShim(owner), table);
         // H9 (docs/hotspot/scale.md): the constructor's own time, rewrite-cache jar scans and the
         // facts parse, is the LOADER phase.
         Scale.begin();

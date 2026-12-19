@@ -4460,3 +4460,63 @@ public final class UserDirProbe {
         );
     }
 }
+
+/// FabricTransformer only visits classes present on the selected side. Even
+/// an extension field reference must resolve the owner before the field.
+#[test]
+fn dedicated_server_ignores_a_tweaker_for_the_absent_recipe_category() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("recipe-category");
+    let src = work.0.join("SideRecipes.java");
+    let stub = work.0.join("SearchRecipeBookCategory.java");
+    fs::write(
+        &stub,
+        r#"package net.minecraft.client.gui.screens.recipebook;
+public enum SearchRecipeBookCategory { EXTRA }"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory;
+public class SideRecipes {
+    public static void server() throws Exception {
+        try {
+            Class.forName("net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory",
+                    false, SideRecipes.class.getClassLoader());
+            throw new AssertionError("found a client class on the server");
+        } catch (ClassNotFoundException expected) {}
+        try {
+            throw new AssertionError(SearchRecipeBookCategory.EXTRA);
+        } catch (NoClassDefFoundError expected) {}
+    }
+    public static void present() {
+        if (SearchRecipeBookCategory.class == null) throw new AssertionError();
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[stub, src], &classes);
+    let side = work.0.join("side.jar");
+    fs::write(
+        &side,
+        jar(&[
+            ("fabric.mod.json", br#"{"schemaVersion":1,"id":"siderecipes","version":"1","accessWidener":"side.ct","entrypoints":{"server":["SideRecipes::server"],"client":["SideRecipes::present"]}}"#.to_vec()),
+            ("side.ct", b"classTweaker v2 official\ntransitive-extend-enum net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory EXTRA\n".to_vec()),
+            ("SideRecipes.class", fs::read(classes.join("SideRecipes.class")).unwrap()),
+        ]),
+    ).unwrap();
+    let server = launch(&inputs, "server", std::slice::from_ref(&side));
+    assert_eq!(server["failed"], serde_json::json!([]), "{server}");
+    assert_eq!(
+        counted(&server),
+        BTreeMap::from([(
+            "net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory#<load>()V"
+                .to_owned(),
+            2
+        )]),
+        "{server}"
+    );
+    let client = launch(&inputs, "client", &[side]);
+    assert_eq!(client["verdict"], "ran-clean", "{client}");
+}
