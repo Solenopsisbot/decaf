@@ -634,6 +634,8 @@ public final class Placeholders {
                          "net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/core/particles/ParticleTypes#CODECLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.registryFieldText(callOf(self).split("#", 2)[0]);
+                    case "net/minecraft/world/level/Level#RESOURCE_KEY_CODECLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.levelKeyText();
                     case "net/minecraft/sounds/SoundEvent#DIRECT_CODECLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.soundRecordText();
                     case "net/minecraft/world/item/ItemStack#OPTIONAL_CODECLcom/mojang/serialization/Codec;" ->

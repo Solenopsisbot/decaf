@@ -319,6 +319,7 @@ public final class DfuCodecs {
         Object identifierCodec;
         Object soundNameCodec;
         Object itemNameCodec;
+        Object levelNameCodec;
         Object patchNameCodec;
         Supplier<String> notTag;
         Object blockStateNameCodec;
@@ -4425,6 +4426,25 @@ public final class DfuCodecs {
             }
             return st.nonNegativeIntCodec;
         }
+    }
+
+    // Level.<clinit> 0..6 uses ResourceKey.codec(DIMENSION). Its xmap
+    // snapshots only Identifier.CODEC's text. Keep both callbacks private.
+    static String levelKeyText() throws Throwable {
+        SessionState state = session();
+        if (state.levelNameCodec == null) {
+            ClassLoader parent = DfuCodecs.class.getClassLoader();
+            Class<?> codec = Class.forName("com.mojang.serialization.Codec", false, parent);
+            Class<?> result = Class.forName("com.mojang.serialization.DataResult", false, parent);
+            Object identifier = getOrBuildIdentifierCodec(codec, result);
+            Function<Object, Object> unused = raw -> {
+                throw Bridge.countAndRefuse("net/minecraft/world/level/Level", "RESOURCE_KEY_CODEC",
+                        "Lcom/mojang/serialization/Codec;", "codec name conversion");
+            };
+            state.levelNameCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                    identifier, unused, unused);
+        }
+        return state.levelNameCodec.toString();
     }
 
     // ItemStackTemplate and direct field reads must print the very same

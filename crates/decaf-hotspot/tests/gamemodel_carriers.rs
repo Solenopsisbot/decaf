@@ -7557,6 +7557,8 @@ public class CodecFields {{
                 || !direct.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("state")))
             throw new AssertionError("lazy feature registration");
         var level = net.minecraft.world.level.Level.RESOURCE_KEY_CODEC.fieldOf("dimension");
+        if (!"Field[dimension: String[comapFlatMapped][xmapped]]".equals(level.toString()))
+            throw new AssertionError(level.toString());
         var vector = net.minecraft.world.phys.Vec3.CODEC.fieldOf("position");
         var player = UUIDUtil.STRING_CODEC.optionalFieldOf("player");
         if (level.getClass() != Codec.INT.fieldOf("n").getClass() || vector.getClass() != level.getClass()
@@ -7672,8 +7674,8 @@ public class CodecFields {{
             &changed,
         ),
         (
-            "dfu_dimension_name",
-            r#"net.minecraft.world.level.Level.RESOURCE_KEY_CODEC.fieldOf("dimension").toString();"#,
+            "dfu_dimension_value",
+            r#"net.minecraft.world.level.Level.RESOURCE_KEY_CODEC.fieldOf("dimension").codec().parse(JavaOps.INSTANCE, Map.of("dimension", 1));"#,
             "Level#RESOURCE_KEY_CODEC",
             &facts,
         ),
@@ -8866,6 +8868,13 @@ public class TagCodec {
             throw new AssertionError("plain identifier round trip");
         if (!codec.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:metals")).isError())
             throw new AssertionError("hashed syntax accepted by plain tag codec");
+        var blocks = net.minecraft.core.registries.Registries.BLOCK;
+        var dirt = TagKey.create(blocks, Identifier.parse("minecraft:dirt"));
+        var motion = net.minecraft.tags.BlockTags.BLOCKS_MOTION_NO_LEAVES;
+        if (dirt != net.minecraft.tags.BlockTags.DIRT || motion != TagKey.create(blocks,
+                Identifier.parse("minecraft:blocks_motion_no_leaves"))
+                || !"minecraft:blocks_motion_no_leaves".equals(motion.location().toString()))
+            throw new AssertionError("interned 26.3 block tags");
         var hashed = TagKey.hashedCodec(key);
         var encoded = new JsonPrimitive("#test:metals");
         if (hashed == TagKey.hashedCodec(key)

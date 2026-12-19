@@ -1036,8 +1036,8 @@ impl crate::runtime::StdHost {
     /// `get_static` stays counted. A dynamic `ResourceKey.create(...)` for an unmodeled static
     /// key's id is unpinned (matching real MC whenever the declaring class has not been
     /// initialized yet, and differing only if real bootstrap already ran `<clinit>` on that
-    /// class). The same boundary applies to unmodeled static `TagKey` classes (e.g. `BlockTags`,
-    /// `ItemTags`) whose fields are not in `vanilla_values::ENTITY_TYPE_TAG_NAMES`.
+    /// class). The same boundary applies to unmodeled static `TagKey` fields
+    /// outside `vanilla_values::is_static_tag_key`.
     pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
         let neoforge = self.neoforge_game_classes.unwrap_or(false);
         match handle.kind() {
@@ -1102,7 +1102,7 @@ impl crate::runtime::StdHost {
             HostKind::GameRuleCategory => self.verified_rule_handle(handle),
             // GameRuleEventsImpl.VALUE_UPDATES retains the event for the session.
             HostKind::FabricEvent => !neoforge && crate::runtime::host_events::is_rule_event(handle),
-            // Exact `public static final TagKey` fields (`EntityTypeTags.*` in `vanilla_values.rs`).
+            // Exact `public static final TagKey` fields in `vanilla_values.rs`.
             // Because `TagKey.create` interns through `TagKey.VALUES`, a dynamic `create` equal
             // to any static field shares the same handle and is also pinned.
             HostKind::TagKey => crate::runtime::host_ids::tag_key_parts(&Value::Host(handle.clone()))
