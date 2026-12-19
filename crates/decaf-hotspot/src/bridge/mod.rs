@@ -35,8 +35,8 @@ use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
 use horizon_native_java::{
-    Boxed, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
-    optional_present, optional_wrap,
+    Boxed, FabricExactModList, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost,
+    Value, optional_present, optional_wrap,
 };
 use jni::JNIEnv;
 use jni::objects::{
@@ -5301,6 +5301,61 @@ impl State {
         Ok((future, None))
     }
 
+    /// FabricLoaderImpl.getAllMods and ModContainerImpl.getContainedMods return JDK lists.
+    /// Materialize the already resolved containers via the normal exact, session-pinned
+    /// shim path. No mod callback runs under the state lock: all iteration, stream creation
+    /// and evaluation happen later, in Java, under the existing sandbox rewrites.
+    fn encode_fabric_mod_list<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        answer: &Value,
+        list: &FabricExactModList,
+    ) -> Result<JObject<'l>, Fail> {
+        let entries = match list {
+            FabricExactModList::All(entries) => entries,
+            FabricExactModList::Contained { capacity: 0, .. } => {
+                return match self.upcall(env, Upcall::EmptyList, &[])? {
+                    Answer::Object(o) => Ok(o),
+                    Answer::Long(_) => Err(Fail::Jni),
+                };
+            }
+            FabricExactModList::Contained { entries, .. } => entries,
+        };
+        let len = i32::try_from(entries.len())
+            .map_err(|_| Fail::Refuse("loader mod list too large".into()))?;
+        let array = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+        for (index, entry) in (0..len).zip(entries) {
+            let item =
+                self.encode_value(env, entry.clone(), "Lnet/fabricmc/loader/api/ModContainer;")?;
+            env.set_object_array_element(&array, index, &item)?;
+            env.delete_local_ref(item)?;
+        }
+        let array_arg = JValue::Object(&array).as_jni();
+        let result = match list {
+            FabricExactModList::All(_) => self.upcall(env, Upcall::AllMods, &[array_arg]),
+            FabricExactModList::Contained { capacity, .. } => {
+                let capacity = i32::try_from(*capacity)
+                    .map_err(|_| Fail::Refuse("loader child list too large".into()))?;
+                self.upcall(
+                    env,
+                    Upcall::ContainedMods,
+                    &[array_arg, JValue::Int(capacity).as_jni()],
+                )
+            }
+        };
+        env.delete_local_ref(array)?;
+        let Answer::Object(object) = result? else {
+            return Err(Fail::Jni);
+        };
+        // The unmodifiable view may cross back as its host value. A fresh mutable
+        // child list is now wholly Java-owned. Never reuse its initial Rust snapshot
+        // after Java code has been able to mutate it.
+        if matches!(list, FabricExactModList::All(_)) {
+            self.adopt(env, &object, answer.clone())?;
+        }
+        Ok(object)
+    }
+
     fn encode_jdk_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -5944,9 +5999,17 @@ impl State {
                 self.keep_model_arguments(env, &route, receiver, &ids, &answer)?;
             }
         }
-        // A stored field's `String` keeps its identity per receiver; finding the receiver's
-        // handle is a reverse-index lookup, which only those routes pay for.
-        let stored = match (&receiver, route.stored_string || route.stored_double) {
+        // Stored fields keep identity per receiver. Exact loader list results additionally
+        // check receiver provenance. Only those routes need the reverse-index lookup.
+        let stored = match (
+            &receiver,
+            route.stored_string
+                || route.stored_double
+                || matches!(
+                    route.member.name.as_str(),
+                    "getAllMods" | "getContainedMods"
+                ),
+        ) {
             (_, false) => None,
             (None, true) => Some(0),
             (Some(value), true) => self.handles.id(value),
@@ -5978,7 +6041,7 @@ impl State {
         {
             return Ok(result);
         }
-        Ok(produced(&route, id, stored, answer))
+        Ok(produced(self, &route, id, stored, answer))
     }
 
     /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
@@ -6134,6 +6197,8 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    AllMods,
+    ContainedMods,
     CustomValuesMap,
     CustomArrayIter,
     CustomObjectIter,
@@ -6187,6 +6252,16 @@ impl Upcall {
             Self::OptionalEmpty => ("java/util/Optional", "empty", "()Ljava/util/Optional;"),
             Self::EmptyMap => ("java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
             Self::EmptyList => ("java/util/Collections", "emptyList", "()Ljava/util/List;"),
+            Self::AllMods => (
+                "decaf/rt/fabric/ModLists",
+                "all",
+                "([Ljava/lang/Object;)Ljava/util/Collection;",
+            ),
+            Self::ContainedMods => (
+                "decaf/rt/fabric/ModLists",
+                "contained",
+                "([Ljava/lang/Object;I)Ljava/util/Collection;",
+            ),
             Self::Provides => (
                 "decaf/rt/fabric/Provides",
                 "of",
@@ -6939,6 +7014,8 @@ pub(crate) enum Produced<'l> {
     StreamCodec(Value, Arc<str>, StreamCaptures<'l>),
     /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
     LoaderDirectory(Value, Arc<str>),
+    /// An exact loader collection and its JDK representation.
+    FabricModList(Value, FabricExactModList),
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
@@ -7015,9 +7092,29 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 }
 
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
-/// field) when the route answers a stored field's `String` and the receiver has a handle; that
-/// answer is then encoded once per receiver, so repeated reads are one Java object.
-fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+/// field) when a stored field or an exact loader list needs it.
+fn produced<'l>(
+    state: &mut State,
+    route: &Route,
+    id: i32,
+    receiver: Option<i64>,
+    answer: Value,
+) -> Produced<'l> {
+    if state.loader_exact
+        && route.kind == RouteKind::Virtual
+        && matches!(
+            route.member.name.as_str(),
+            "getAllMods" | "getContainedMods"
+        )
+        && let Some(value) = receiver.and_then(|h| state.handles.get(h))
+        && let Some(entries) =
+            state
+                .backend
+                .host()
+                .fabric_exact_mod_list(&route.member, value, &answer)
+    {
+        return Produced::FabricModList(answer, entries);
+    }
     if route.kind == RouteKind::StaticField
         && matches!(
             route.member.descriptor.as_str(),
@@ -7762,6 +7859,17 @@ fn native_object<'l>(
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
+            Ok(Produced::FabricModList(answer, entries)) => {
+                return match retrying(env, |state, env| {
+                    state.encode_fabric_mod_list(env, &answer, &entries)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),
             Ok(Produced::CountedSettingsField(answer, ty, id)) => {
                 if let Err(fail) = prepare_settings_placeholder(env, id, &answer) {
