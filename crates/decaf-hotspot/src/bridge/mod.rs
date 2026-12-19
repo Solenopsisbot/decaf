@@ -6849,6 +6849,23 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
+        // The entity registration model has already had first refusal in
+        // allocating_call. For a captured id or an unregistered builder
+        // result, the session has no primitive settings to read. Count the
+        // getter here before generic virtual dispatch can lose its origin.
+        let r = &route.member;
+        if route.kind == RouteKind::Virtual
+            && r.owner == "net/minecraft/world/entity/EntityType"
+            && args.is_empty()
+            && matches!(r.descriptor.as_str(), "()Z" | "()I" | "()F")
+            && matches!(receiver, Some(Value::Host(h)) if h.is_vanilla_entity_type() || self.host().is_built_entity_type(h))
+        {
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         // A receiver of a known kind is called through its interface member, as
         // the interpreter's own dispatch does: a Fabric event answers `Event#register`.
         let models = self.models(route)?;
