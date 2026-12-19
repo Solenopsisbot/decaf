@@ -81,7 +81,7 @@ public final class Tweaks {
         return read(new Builder(), jars);
     }
 
-    /** Only the one-shot command reserves a private game surface. The loader's
+    /** Only a VM dedicated to one pack reserves a private game surface. The loader's
      * ordinary table and that surface must come from exactly the same reads. */
     public static Table read(String[] jars, String facts) throws IOException {
         var builder = new Builder();

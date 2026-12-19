@@ -38,6 +38,11 @@ use jni::JNIEnv;
 pub mod commands;
 pub mod vanilla_commands;
 
+// The vendored Sunrise owner dedicates a fresh VM to one Fabric pack.
+// Keep this opt-in internal. Generic embed callers may reuse their VM.
+#[allow(unused_imports)]
+pub(crate) use crate::loader::{reserve_game_access, single_pack_class_path};
+
 /// One Fabric launch: the pack's root jars on one class loader, as `decaf-hotspot run` takes them.
 pub struct FabricLaunch<'a> {
     /// The root jars, as files. Nested jars are selected and copied by the loader.

@@ -1701,7 +1701,7 @@ fn check_production_properties(env: &mut jni::JNIEnv<'_>) -> Result<(), String> 
 /// The owner thread: create the JVM, have the real Fabric Loader select the pack's mods, prepare
 /// them with the thread detached, then attach, start the pack and serve jobs until shutdown.
 fn owner_main(
-    config: VmConfig,
+    mut config: VmConfig,
     launch: Launch,
     ready: Sender<Result<(), String>>,
     started: Sender<Result<Started, String>>,
@@ -1720,6 +1720,16 @@ fn owner_main(
         resolver: &launch.resolver,
         game_version: launch.game_version.as_deref(),
     };
+    // The owner persists across worlds, but starts exactly one pack. This is
+    // a fresh VM and no other pack can inherit these parent definitions.
+    let mut overlay = None;
+    config.class_path = match embed::single_pack_class_path(&config.class_path, &mut overlay) {
+        Ok(cp) => cp,
+        Err(reason) => {
+            let _ = ready.send(Err(reason));
+            return;
+        }
+    };
     let vm = match Vm::create(&config) {
         Ok(vm) => vm,
         Err(error) => {
@@ -1733,14 +1743,22 @@ fn owner_main(
     // engine's decline; the JVM it started stays until shutdown, like any other decline after
     // creation. A declined pack's JVM is destroyed here once this thread has detached; after a
     // failed attach or detach it is left running, as `serve` leaves it.
-    let prepared = match select_and_prepare(&vm, &fabric, &launch.fabric) {
+    // A detached owner, panic or timed-out destroy can leave Java running.
+    // Never delete its class path until DestroyJavaVM has actually succeeded.
+    if let Some(dir) = &mut overlay {
+        dir.disable_cleanup(true);
+    }
+    let prepared = match select_and_prepare(&vm, &fabric, &launch.fabric, overlay.as_ref()) {
         Ok(prepared) => prepared.with_start_deadline(launch.deadline),
         Err((reason, detached)) => {
             if detached {
                 // SAFETY: this thread is detached and made no JNI reference that outlives
                 // `select_and_prepare`; no native worker of ours exists yet.
-                if let Err(error) = unsafe { vm.destroy() } {
-                    log::warn!("{LOG}: HotSpot shutdown after a declined pack: {error}");
+                match unsafe { vm.destroy() } {
+                    Ok(()) => release_overlay(overlay),
+                    Err(error) => {
+                        log::warn!("{LOG}: HotSpot shutdown after a declined pack: {error}")
+                    }
                 }
             }
             let _ = ready.send(Err(reason));
@@ -1765,8 +1783,19 @@ fn owner_main(
                     .to_owned(),
                 other => other.to_string(),
             });
+            if result.is_ok() {
+                release_overlay(overlay);
+            }
             let _ = reply.send(result);
         }
+    }
+}
+
+fn release_overlay(overlay: Option<tempfile::TempDir>) {
+    if let Some(dir) = overlay
+        && let Err(error) = dir.close()
+    {
+        log::warn!("{LOG}: removing the pack's private shim directory: {error}");
     }
 }
 
@@ -1776,6 +1805,7 @@ fn select_and_prepare(
     vm: &Vm,
     fabric: &FabricLaunch<'_>,
     config: &FabricConfig,
+    overlay: Option<&tempfile::TempDir>,
 ) -> Result<embed::Prepared, (String, bool)> {
     let mut attachment = vm.attach().map_err(|e| (e.to_string(), false))?;
     let selection = {
@@ -1786,7 +1816,9 @@ fn select_and_prepare(
             if config.production_client {
                 check_production_properties(&mut env)?;
             }
-            embed::select_fabric(&mut env, fabric)
+            let selection = embed::select_fabric(&mut env, fabric)?;
+            embed::reserve_game_access(&mut env, overlay)?;
+            Ok(selection)
         })
         .unwrap_or_else(|panic| Err(format!("the Fabric resolver panicked: {panic}")))
     };
@@ -2772,6 +2804,16 @@ mod tests {
     #[test]
     #[ignore = "requires the configured 198 client roots, production shims and Java 25"]
     fn configured_client_runs_on_the_embedded_owner() {
+        configured_pack(true);
+    }
+
+    #[test]
+    #[ignore = "requires the configured 198 server inputs, production shims and Java 25"]
+    fn configured_server_runs_on_the_embedded_owner() {
+        configured_pack(false);
+    }
+
+    fn configured_pack(client: bool) {
         configured();
         let paths = std::fs::read_to_string(required("DECAF_PACK_LIST")).unwrap();
         let files: Vec<JarFile> = paths
@@ -2801,24 +2843,47 @@ mod tests {
             }));
             return;
         }
-        assert!(
-            state.refused.is_empty(),
+        let (side, selected, entries) = if client {
+            ("CLIENT", 198, 383)
+        } else {
+            ("SERVER", 186, 229)
+        };
+        assert_eq!(
+            state.refused.len(),
+            198 - selected,
             "first refusal: {:?}",
             state.refused.first().and_then(|r| r.reason.as_ref())
         );
-        assert_eq!(state.jars.len() + state.pack_members.len(), 198);
+        assert_eq!(state.jars.len() + state.pack_members.len(), selected);
         let jar = &state.jars[0];
-        assert_eq!(jar.stages_ran + jar.failures.len(), 383);
-        assert!(jar.failures.iter().any(|f| f.starts_with("client ")));
-        assert!(!jar.failures.iter().any(|f| f.starts_with("server ")));
+        assert_eq!(jar.stages_ran + jar.failures.len(), entries);
+        assert_eq!(
+            jar.failures.iter().any(|f| f.starts_with("client ")),
+            client
+        );
+        assert_eq!(
+            jar.failures.iter().any(|f| f.starts_with("server ")),
+            !client
+        );
         eprintln!(
-            "Embedded CLIENT: {} roots, {} returned, {} failed, {} unknown, {} registrations",
-            state.jars.len() + state.pack_members.len(),
+            "Embedded {side}: {selected} roots, {} returned, {} failed, {} unknown, {} registrations",
             jar.stages_ran,
             jar.failures.len(),
             jar.host.unknown_host_call_count(),
             jar.host.registrations().len()
         );
+        // These classes override a final method and extend a final class on
+        // the shared surface. Neither can link without the selected access rows.
+        if std::env::var_os("DECAF_ARCHIVE_MODE").is_none() {
+            let blocked: Vec<_> = jar.failures.iter().filter(|f| {
+                f.starts_with("main net.tslat.smartbrainlib.SmartBrainLib: ")
+                    || f.starts_with("client de.ambertation.wover.entrypoint.client.LibWoverWorldGeneratorClient: ")
+            }).collect();
+            assert!(
+                blocked.is_empty(),
+                "selected class tweaker failed: {blocked:?}"
+            );
+        }
         eprintln!("Embedded failures: {}", serde_json::json!(&jar.failures));
         eprintln!(
             "Embedded counts: {}",

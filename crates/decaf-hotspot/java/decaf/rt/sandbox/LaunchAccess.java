@@ -41,7 +41,7 @@ final class LaunchAccess {
     private static Set<String> exact = Set.of();
     private static boolean started;
 
-    /** Called only by the CLI via JNI after selection. Never read a path from a mod or property. */
+    /** Called only via JNI after selection in a VM dedicated to one pack. Never read a path from a mod or property. */
     private static synchronized void reserve(String directory, String[] protectedClasses) throws IOException {
         if (reserved != null || started) throw new IOException("Fabric game surface already in use");
         reserved = Path.of(directory).toRealPath();
