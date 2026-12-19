@@ -26,13 +26,29 @@ public class Production {
                 throw new AssertionError("wrong worker window");
         } catch (Throwable error) { throw new AssertionError(error); }
     }
+    static Thread pending;
+    public static void checkTeardown() throws InterruptedException {
+        pending.join(3000);
+        if (pending.isAlive()) throw new AssertionError("pending Timer survived teardown");
+    }
     public static void run(String jar, String facts, int mode) throws Throwable {
         Driver.open(new String[]{jar}, facts);
         ModThreads.pushDispatchOrigin("fixture", "main");
         try {
             Object file = JarRoots.answer("getPath", "fixture", jar, "/mods/fixture.jar", "worker.txt");
-            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
+            Class<?> mod = Class.forName("mod.Real", true, Driver.loader);
+            mod.getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
                     .invoke(null, mode, file, (Runnable) Production::links);
+            if (mode == 8) {
+                ModThreads.pushDispatchOrigin("other", "main");
+                try { mod.getMethod("foreignTimer").invoke(null); }
+                finally { ModThreads.popDispatchOrigin(); }
+            }
+            if (mode == 5) {
+                pending = Thread.getAllStackTraces().keySet().stream()
+                        .filter(t -> t.getName().equals("WorldEdit Session Manager"))
+                        .findFirst().orElseThrow();
+            }
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw e.getCause();
         } finally { ModThreads.popDispatchOrigin(); }
@@ -147,6 +163,59 @@ public class Real {
         pool.shutdown();
     }
 
+    static class SubTimer extends java.util.Timer {
+        SubTimer() { super("subclass", true); }
+    }
+    static void timerGuards() {
+        java.util.function.BiFunction<String,Boolean,java.util.Timer> make = java.util.Timer::new;
+        try { make.apply("unsafe", false).cancel(); throw new AssertionError(); }
+        catch (Error e) { check("unsupported non-daemon or subclass Timer".equals(e.getMessage())); }
+        try { new SubTimer().cancel(); throw new AssertionError(); }
+        catch (Error e) { check("unsupported non-daemon or subclass Timer".equals(e.getMessage())); }
+    }
+    static java.util.Timer saved;
+    public static void foreignTimer() {
+        // A different provider cannot submit even to a previously cancelled timer.
+        try {
+            saved.schedule(new java.util.TimerTask() { public void run() {} }, 1, 1);
+            throw new AssertionError();
+        } catch (Error e) { check("cross-origin Timer submission".equals(e.getMessage())); }
+    }
+    static volatile Thread ticker;
+    static volatile int ticks;
+    static void timer() throws Exception {
+        var done = new CountDownLatch(1);
+        var timer = saved = new java.util.Timer("WorldEdit Session Manager", true);
+        var task = new java.util.TimerTask() {
+            public void run() {
+                ticker = Thread.currentThread();
+                if (++ticks == 2) {
+                    try {
+                        check(ticker.isDaemon() && ticker.getName().equals("WorldEdit Session Manager"));
+                        check(scheduledExecutionTime() > 0 && cancel());
+                        ticker.threadId(); // Must count against the worker's origin.
+                        result = Files.readString(archive);
+                    } catch (Throwable error) { result = error.toString(); }
+                    finally { done.countDown(); }
+                }
+            }
+        };
+        try { timer.schedule(task, -1, 100); throw new AssertionError(); }
+        catch (IllegalArgumentException e) { check(e.getMessage().equals("Negative delay.")); }
+        var pending = new java.util.TimerTask() { public void run() { throw new AssertionError(); } };
+        timer.scheduleAtFixedRate(pending, 30000, 30000);
+        check(pending.cancel() && timer.purge() == 1);
+        timer.schedule(task, 0, 5);
+        done.await();
+        timer.cancel();
+        ticker.join();
+        if (ticks != 2 || !"A".equals(result)) throw new AssertionError(result);
+        check(!task.cancel() && timer.purge() == 0);
+        try { timer.schedule(task, 10, 5); throw new AssertionError(); }
+        catch (IllegalStateException e) { check(e.getMessage().equals("Timer already cancelled.")); }
+        check(new File("missing").listFiles(f -> true) == null);
+    }
+
     static final CountDownLatch ready = new CountDownLatch(4);
     static class Worker extends Thread {
         final boolean monitor;
@@ -176,6 +245,9 @@ public class Real {
             try { for (;;) Thread.sleep(1000); } catch (InterruptedException e) { throw new AssertionError(); }
         });
         ready.await();
+        new java.util.Timer("WorldEdit Session Manager", true).schedule(new java.util.TimerTask() {
+            public void run() { throw new AssertionError("early tick"); }
+        }, 30000, 30000);
         var timer = Executors.newSingleThreadScheduledExecutor();
         var ticks = new CountDownLatch(2);
         var repeating = timer.scheduleWithFixedDelay(ticks::countDown, 0, 1, TimeUnit.MILLISECONDS);
@@ -202,7 +274,9 @@ public class Real {
             t.start();
             t.join();
             Files.exists(FILE);
-        } else opening();
+        } else if (mode == 8) timer();
+        else if (mode == 9) timerGuards();
+        else opening();
     }
 }"#;
 
@@ -251,7 +325,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -277,7 +351,14 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 let keys = host.unknown_host_calls();
                 assert_eq!(
                     (refused, outside),
-                    (usize::from(mode == 4), if mode == 6 { 2 } else { 0 }),
+                    (
+                        match mode {
+                            4 | 8 => 1,
+                            9 => 2,
+                            _ => 0,
+                        },
+                        if mode == 6 { 2 } else { 0 }
+                    ),
                     "mode {mode}: {keys:?}"
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
@@ -341,11 +422,27 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                             "{keys:?}"
                         );
                     }
+                    9 => assert_eq!(count, 0, "{keys:?}"),
+                    8 => {
+                        assert_eq!(count, 3, "{keys:?}");
+                        assert!(
+                            rows.iter().any(|(m, k, n)| m == &["fixture"]
+                                && k == "java/lang/Thread#threadId()J"
+                                && *n == 1),
+                            "{rows:?}"
+                        );
+                        assert!(
+                            rows.iter().any(|(m, k, n)| m == &["fixture"]
+                                && k.contains("scheduled delayed/periodic")
+                                && *n == 2),
+                            "{rows:?}"
+                        );
+                    }
                     _ => {
-                        assert_eq!(count, 8, "{keys:?}");
+                        assert_eq!(count, 10, "{keys:?}");
                         assert!(
                             rows.iter().any(
-                                |(_, k, n)| k.contains("scheduled delayed/periodic") && *n == 1
+                                |(_, k, n)| k.contains("scheduled delayed/periodic") && *n == 2
                             ),
                             "{rows:?}"
                         );
@@ -357,12 +454,21 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         );
                         assert!(
                             rows.iter()
-                                .any(|(_, k, n)| k.contains("outlived") && *n == 4),
+                                .any(|(_, k, n)| k.contains("outlived") && *n == 5),
                             "{rows:?}"
                         );
                     }
                 }
                 rt::teardown_threads(env, sid, true)?;
+                if mode == 5 {
+                    env.call_static_method(
+                        "decaf/rt/sandbox/Production",
+                        "checkTeardown",
+                        "()V",
+                        &[],
+                    )
+                    .map_err(|_| rt::java_error(env))?;
+                }
                 drop(inst);
             }
             assert!(rt::try_install_empty().is_err());
