@@ -890,7 +890,63 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
     }
 }
 
-// Indigo's client plugin stops normal Mixin selection before any entrypoint.
+// Indigo 9.1.29's loadIfNeeded (javap offsets 6..65) tests key presence
+// across getAllMods(), even when the custom value itself is false.
+#[test]
+#[ignore = "requires pinned Fabric API, Mixin, runtime and release shims"]
+fn client_indigo_uses_selected_metadata() {
+    let i = inputs();
+    for disabled in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "indigoprobe",
+            None,
+            Some((
+                "fx/Check.java",
+                r#"package fx;
+import net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin;
+public final class Check implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        var plugin = new IndigoMixinConfigPlugin();
+        boolean disabled = net.fabricmc.loader.api.FabricLoader.getInstance()
+            .getModContainer("indigoprobe").orElseThrow().getMetadata()
+            .containsCustomValue("fabric-renderer-api-v1:contains_renderer");
+        if (plugin.shouldApplyMixin("target", "mixin") == disabled)
+            throw new AssertionError("wrong renderer selection");
+    }
+}"#,
+            )),
+            json!({"main":["fx.Check"]}),
+        );
+        if disabled {
+            let mut archive = ZipArchive::new(Cursor::new(fs::read(&jar).unwrap())).unwrap();
+            let mut files = vec![];
+            for n in 0..archive.len() {
+                let mut entry = archive.by_index(n).unwrap();
+                let mut bytes = vec![];
+                entry.read_to_end(&mut bytes).unwrap();
+                if entry.name().unwrap() == "fabric.mod.json" {
+                    let mut meta: Value = serde_json::from_slice(&bytes).unwrap();
+                    meta["custom"] = json!({"fabric-renderer-api-v1:contains_renderer":false});
+                    bytes = serde_json::to_vec(&meta).unwrap();
+                }
+                files.push((entry.name().unwrap().into_owned(), bytes));
+            }
+            fs::write(&jar, zip(files)).unwrap();
+        }
+        let l = launch_report(&i, w.path(), "indigo", &i.api, &jar, "main-client");
+        assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+        assert_eq!(l.report["failed"], json!([]));
+        assert!(!l.report["bridge_refusals"].to_string().contains("Indigo"));
+        assert!(
+            !l.report["unknown_host_calls"]
+                .to_string()
+                .contains("IndigoMixinConfigPlugin#")
+        );
+    }
+}
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);

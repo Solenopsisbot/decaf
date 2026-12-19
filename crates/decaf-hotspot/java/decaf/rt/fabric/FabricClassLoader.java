@@ -150,6 +150,24 @@ final class FabricClassLoader extends ModClassLoader {
     // a selected but shadowed set. Neither can enable a launch-local factory.
     final long transferEpoch;
 
+    // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
+    // metadata lazily. The generated parent shim cannot run that code and
+    // the Mixin service must never instantiate a parent shim as a plugin.
+    private static final String INDIGO =
+            "net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin";
+    private static final String INDIGO_SHA256 =
+            "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
+    private final boolean indigo;
+
+    private static boolean selectsIndigo(String side, String[] rows) {
+        if (!"CLIENT".equals(side)) return false;
+        for (int i = 0; i < rows.length; i += 4) {
+            if ("fabric-renderer-indigo".equals(rows[i])
+                    && "fabric-renderer-indigo.mixins.json".equals(rows[i + 1])) return true;
+        }
+        return false;
+    }
+
     // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
     // application class (see docs/hotspot/shims.md). Scope the negative lookup to
     // that exact indexed parent shim and retain normal selection if a mod supplies it.
@@ -221,6 +239,7 @@ final class FabricClassLoader extends ModClassLoader {
         // The five guards can change independently of class resources and the tweak table.
         // A newly guarded package needs the original load and its normal guard accounting.
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
+        boolean clientPlugin = selectsIndigo(side, mixinRows);
         boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
         super(jars, facts, FabricClassLoader.class.getClassLoader(),
@@ -229,8 +248,10 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
+                        + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+        indigo = clientPlugin && hasSurface(FABRIC_26_3);
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
@@ -275,13 +296,16 @@ final class FabricClassLoader extends ModClassLoader {
     private int owner(String name) {
         if (absentOnSide(name)) return Weaving.ABSENT;
         String path = name.replace('.', '/') + ".class";
-        if ((!parentFirst(name) || transferClass(name)) && findResource(path) != null) return Weaving.MOD;
+        if ((!parentFirst(name) || localClass(name)) && findResource(path) != null) return Weaving.MOD;
         if (getParent().getResource(path) != null) return Weaving.PARENT;
         return findResource(path) != null ? Weaving.MOD : Weaving.ABSENT;
     }
 
     @Override
     protected byte[] weave(String name, byte[] bytes) {
+        if (indigo && INDIGO.equals(name) && !INDIGO_SHA256.equals(decaf.rt.sandbox.AsyncFiles.digest(bytes))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Indigo plugin changed");
+        }
         if (transferClass(name) && !TransferApi.matches(name, bytes)) {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
@@ -510,19 +534,24 @@ final class FabricClassLoader extends ModClassLoader {
         super.rewrite(code, element, source, siteOffset, sandboxPass);
     }
 
+    private boolean localClass(String name) {
+        return (indigo && INDIGO.equals(name)) || transferClass(name);
+    }
+
     private boolean transferClass(String name) {
         return transferEpoch != 0 && TransferApi.contains(name);
     }
 
     @Override
     protected boolean localImplementation(String internal) {
-        return transferEpoch != 0 && internal.startsWith("net/fabricmc/fabric/")
-                && transferClass(internal.replace('/', '.'));
+        return (indigo || transferEpoch != 0) && internal.startsWith("net/fabricmc/fabric/")
+                && localClass(internal.replace('/', '.'));
     }
 
     @Override
     protected CodeTransform implementationGuard(ClassModel owner, MethodModel method, CodeTransform next) {
-        return TransferApi.guard(owner, method, next);
+        return transferClass(owner.thisClass().asInternalName().replace('/', '.'))
+                ? TransferApi.guard(owner, method, next) : next;
     }
 
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
@@ -535,7 +564,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     public URL getResource(String name) {
         if (clientAppAbsent && name.equals(CLIENT_RESOURCE)) return null;
-        if (name.endsWith(".class") && (!parentFirstResource(name) || (transferEpoch != 0
+        if (name.endsWith(".class") && (!parentFirstResource(name) || ((indigo || transferEpoch != 0)
                 && localImplementation(name.substring(0, name.length() - 6))))) {
             URL selected = findResource(name);
             if (selected != null) return selected;
@@ -584,12 +613,13 @@ final class FabricClassLoader extends ModClassLoader {
         if (transferEpoch < 0 && transferClass(name)) {
             throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
         }
-        if (parentFirst(name) && !transferClass(name)) return super.loadClass(name, resolve);
+        if (parentFirst(name) && !localClass(name)) return super.loadClass(name, resolve);
         synchronized (getClassLoadingLock(name)) {
             Class<?> type = findLoadedClass(name);
             if (type == null) {
                 if (findResource(name.replace('.', '/') + ".class") == null) {
                     if (transferClass(name)) throw decaf.rt.Bridge.refuse(name + ": missing transfer implementation");
+                    if (indigo && INDIGO.equals(name)) throw decaf.rt.Bridge.refuse(name + ": missing Indigo plugin");
                     return super.loadClass(name, resolve);
                 }
                 type = findClass(name);
