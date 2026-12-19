@@ -44,11 +44,14 @@ fn a_linked_jars_resources_follow_the_running_jars() {
     // Only the explicit own.jar:lib.jar fixture establishes precedence.
     let mut unknown = fixture.jar.seed_host(StdHost::new());
     unknown.link_jar("lib", &lib).unwrap();
-    let result = fixture.jar.invoke_method(
+    // Isolate the collision. The later missing.properties lookup in run()
+    // would otherwise produce the same refusal even with a wrong first hit.
+    let result = fixture.jar.invoke_method_with_args(
         "demo/Probe",
-        "run",
-        "()Ljava/lang/String;",
+        "read",
+        "(Ljava/lang/String;)Ljava/lang/String;",
         None,
+        &[Value::Ref(Some("/shared.properties".into()))],
         &mut unknown,
     );
     assert!(

@@ -367,15 +367,16 @@ public class Probe {
             .with_sandbox_paths()
             .with_resource_bytes("fabric.mod.json", b"{}".to_vec()),
     );
-    assert_eq!(
-        fixture
-            .jar
-            .invoke_method("demo/Probe", "sandbox", "()Z", None, &mut sandbox)
-            .unwrap(),
-        Value::Int(1)
-    );
-    assert_eq!(sandbox.unknown_host_call_count(), 0);
     let mut failures = vec![];
+    let result = fixture
+        .jar
+        .invoke_method("demo/Probe", "sandbox", "()Z", None, &mut sandbox);
+    if !matches!(result, Ok(Value::Int(1))) || sandbox.unknown_host_call_count() != 0 {
+        failures.push(format!(
+            "sandbox: {result:?}, {:?}",
+            sandbox.unknown_host_calls()
+        ));
+    }
     for (name, desc, producer) in [
         ("clock", "()J", "currentTimeMillis"),
         ("objectHash", "()I", "hashCode"),

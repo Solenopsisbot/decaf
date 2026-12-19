@@ -135,20 +135,18 @@ fn policy_calls_after_a_task_are_counted() {
             &[horizon_native_java::Value::Ref(Some(name.to_string()))],
             &mut host,
         );
-        let counted = format!("{:?}", host.unknown_host_calls());
-        if name.contains("name") && counted.contains("java/lang/Thread#getName()Ljava/lang/String;")
-        {
-            continue;
-        }
-        assert!(
-            [
-                "ScheduledThreadPoolExecutor#set",
-                "ScheduledThreadPoolExecutor#get"
-            ]
-            .iter()
-            .any(|call| counted.contains(call)),
-            "{name}: {counted}"
-        );
+        let counted = host.unknown_host_calls();
+        let expected = if name.contains("name") {
+            counted
+                .iter()
+                .any(|(call, _)| call == "java/lang/Thread#getName()Ljava/lang/String;")
+        } else {
+            counted.iter().any(|(call, _)| {
+                call.starts_with("java/util/concurrent/ScheduledThreadPoolExecutor#set")
+                    || call.starts_with("java/util/concurrent/ScheduledThreadPoolExecutor#get")
+            })
+        };
+        assert!(expected, "{name}: {counted:?}");
     }
 }
 
