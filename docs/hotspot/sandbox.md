@@ -237,7 +237,7 @@ each would reach a host path. The presented install's own files (`/horizon/game/
 marked unknown in the default model, so calls on them are counted. See
 [fabric.md](fabric.md), "Mod roots".
 
-1. **The epoch.** **Every counted call** makes the whole modelled file system unknown (one
+1. **The epoch.** By default a counted call makes the whole modelled file system unknown (one
    `?unknown-path:/` row, `Runtime::io_set_epoch`, persisted with the files), unless it is on
    the file-inert allow-list (`io_epoch::file_inert_tier`). From then on every file call is
    counted; only `close` still answers. A call refused at its return was counted first, so it
@@ -268,7 +268,8 @@ marked unknown in the default model, so calls on them are counted. See
      interpreter also counts a mod object passed where a `File` is taken). As a receiver of a
      read, the interpreter also takes a stream the model built itself over a file or a text.
    - **Other**: anything else (a lambda or functional interface, a `Runnable`, `Callable` or
-     `Thread`, a mod type, a JDK stream that may wrap a mod's, a collection). Never inert.
+     `Thread`, a mod type, a JDK stream that may wrap a mod's, a collection). Only an
+     explicit rule for the operation can establish that it is file-inert.
 
    The entries:
    - A. the `final` value classes of `pure_jdk.rs` (boxes, `Math`, `StrictMath`, `String`,
@@ -289,6 +290,25 @@ marked unknown in the default model, so calls on them are counted. See
      `MixinBootstrap.init` before any config plugin. A plugin calling it to reach the bytecode
      provider used to set the epoch in the interpreter's run of that jar's plugins. A jar that
      ships its own `MixinService` is a jar owner and still sets the epoch.
+   - G. Thread identity and protocol observations listed in
+     `io_epoch::thread_protocol_file_inert` (M19). Supervision can also count an
+     observation of work that ran. Skipping `Thread.start` or an executor submission
+     can omit the body's file effects, so neither qualifies on that basis.
+
+   **When can a count affect fewer paths?** At the operation itself, establish the
+   actual implementation and bound the union of possible writes on every reachable
+   path, including class initialization, exceptions, callbacks and deferred work.
+   Check the defining loader, operands and live state that the proof depends on.
+   Account for aliases, directory creation up to missing parents, both ends of a
+   rename, open streams and watch events. A skipped callback with unbounded reach
+   leaves the root unknown, even if none of its arguments is a path.
+
+   Keep the count. If only a known file's contents can differ, mark
+   `?unknown-file:<path>` (the guarded `Properties.store` case below). If existence
+   or type can differ, cover each affected subtree with `?unknown-path:<path>`.
+   A listing must consider affected descendants. Preserve all earlier marks.
+   Leaving a path known requires proof that every possible effect is disjoint
+   from the observation. If the proof is missing, use the ordinary root mark.
 
    A jar class under a JDK name is never on the list. `createSymbolicLink` and `createLink` are
    never answered, so they always set the epoch. With `DECAF_EPOCH_TRACE=<file>` set, the first
@@ -1758,8 +1778,33 @@ Every allow-listed path above is paired with negative tests proving that:
 ## Runtime memory and background threads (`c2me-fabric`)
 
 - **`Runtime#maxMemory()J`, `freeMemory()J`, `totalMemory()J`, and JVM management beans (all counted/refused):** under the stock-launch model, `-Xmx` / heap sizing is a launch choice rather than a machine-fixed constant — Decaf's own embedded heap (512 MiB lowmem, 640 MiB board, 768 MiB throughput, or ergonomic default) does not match a real dedicated server's `-Xmx`, and passing it through caused mods like `c2me-fabric` to persist mis-sized worker counts and `distanthorizons` to emit false low-memory warnings. `Runtime#maxMemory()`, `Runtime#freeMemory()`, and `Runtime#totalMemory()` therefore all stay `Action.MODEL` (counted on HotSpot, matching the interpreter). The full heap/memory audit confirms `java.lang.management.*` (`ManagementFactory`, `MemoryMXBean`, `OperatingSystemMXBean`, `MemoryPoolMXBean`, `BufferPoolMXBean`) and `com.sun.management.*` (`OperatingSystemMXBean`, `HotSpotDiagnosticMXBean`) stay `Action.COUNT` (constructors `Action.REFUSE`), `javax.management.*` stays `Action.REFUSE`, `ByteBuffer#allocateDirect` stays `Action.COUNT`, and `sun.misc.*` / `jdk.internal.*` / `com.sun.jna.*` / `oshi.*` / `org.lwjgl.system.*` stay `Action.REFUSE`.
-- **`Thread#start()V` (stays counted):** in `c2me-fabric`, `com.ishland.flowsched.executor.ExecutorManager` starts three long-lived background worker threads (`WorkerThread` ×2, `UrgentWorkerThread` ×1) during Mixin config selection. Running arbitrary mod threads breaks determinism, shutdown isolation, `stageGuard` attribution, and file-epoch honesty; without a thread-execution policy, `Thread#start()` stays `Action.COUNT` and continues to advance the file epoch.
-- **Netty `PlatformDependent` (stays counted); `SystemPropertyUtil` (guarded):** `io/netty/util/internal/*` remains a `COUNT` family in `LibraryPolicy` because `PlatformDependent.<clinit>` probes `Unsafe`, direct-buffer internals, and `/etc/os-release`. In `c2me-fabric`, `ModuleEntryPoint` calls `PlatformDependent.isWindows()`/`isJ9Jvm()`, `C2MEStorageThread` calls `PlatformDependent.newMpscQueue()`, and `NativeLoader.<clinit>` calls `SystemPropertyUtil.get("os.arch", "")` (now guarded as `(a)` intrinsic exact, immediately before FFM `java.lang.foreign.SymbolLookup.libraryLookup`, which stays refused). Because `Thread#start` and `PlatformDependent` still advance the file epoch, Kiwi's subsequent `File#listFiles(FileFilter)` in a joint launch remains counted.
+The configured 198-jar Fabric server launch recorded the following calls during
+Mixin selection. These are observations of the gated launch. The worker count can
+depend on CPU and heap inputs, so it is not a constant of C2ME.
+
+* **Netty initialization.** C2ME's `ModuleEntryPoint.tryEvaluateExpression` calls
+  `PlatformDependent.isWindows()` and `isJ9Jvm()`. The first static call can run
+  the initializer. In Netty 4.2.16.Final, `tmpdir0` tries `io.netty.tmpdir`, then
+  `java.io.tmpdir`. Each non-null candidate goes through `File.mkdirs()` before
+  `isDirectory()`. If neither works, the Unix branch tries the environment's
+  `TMPDIR`, which may name a relative path. Even with no extra JVM flags and
+  no Netty property override, a default JDK path alone does not establish that
+  this fallback is unreachable. `NativeLibraryLoader` separately checks
+  `io.netty.native.workdir` and defaults to `PlatformDependent.tmpdir()`.
+  The platform probe stays counted and sets the epoch. Guarded reads through
+  `SystemPropertyUtil` still use the launch property model.
+* **Thread starts.** Stage 1 construction tags and dispatch origins agree on
+  `c2me` and `c2me-notickvd` in the plugin's `onLoad`. The observed starts
+  are one FlowSched `WorkerThread`, one `UrgentWorkerThread` and C2ME's
+  `SingleThreadExecutor`. The ordinary worker runs the mod's priority prologue
+  before waiting. Both FlowSched workers can dispatch `Task.run`. The scheduler
+  obtains a queue via Netty's `newMpscQueue()`, then polls it and invokes
+  `Runnable.run`. An empty queue at construction puts no bound on later submissions.
+* **Executor submission.** During Distant Horizons plugin initialization,
+  `DhLogger` submits its repeating ticker to a `ThreadPoolExecutor`. Its custom
+  thread factory and task run mod code. This is a separate skipped submission.
+  All three starts and this submission keep the root-wide mark. Attribution
+  identifies whose work was skipped, without bounding what the work can write.
 
 ## Host carrier `Object#hashCode` (Serilum Collective)
 
