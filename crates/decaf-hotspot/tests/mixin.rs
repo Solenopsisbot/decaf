@@ -629,6 +629,47 @@ public class Cross { public static void run() {
     assert_clean(&rt.launch(&[&nested], "main", true, ""));
 }
 
+/// Loader 0.20.1's PluginHandle catches Throwable at plugin construction,
+/// logs it, and keeps the config with a null plugin. Exercise the native
+/// linkage failure path without trying to load a native library.
+#[test]
+fn client_plugin_linkage_error_keeps_the_config() {
+    let work = work("plugin-linkage");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let failing = plugin("", "return false;").replace(
+        "public void onLoad",
+        r#"static { fail(); }
+    static void fail() { throw new UnsatisfiedLinkError("native unavailable"); }
+    public void onLoad"#,
+    );
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &failing),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    let jar = rt.jar(
+        "linkage.jar",
+        json!({"schemaVersion":1,"id":"linkage","version":"1","mixins":["linkage.json"],
+               "entrypoints":{"client":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe", "demo/Plug", "demo/mixin/OnlyMixin"],
+        vec![(
+            "linkage.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","client":["OnlyMixin"]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&jar], "fabric-client", true, "");
+    assert_eq!(observed(&report), "count=42", "{report}");
+    let log = report["mixin"]["log"].to_string();
+    assert!(
+        log.contains("Error loading companion plugin class")
+            && log.contains("UnsatisfiedLinkError"),
+        "{log}"
+    );
+}
+
 /// A config plugin (the Whiteout shape the interpreter counts, see
 /// `mixin_config_plugin_state_counts_the_second_java_initialization`): its `onLoad` sets
 /// a static the entrypoint reads, and `shouldApplyMixin` vetoes one of two mixins. Real

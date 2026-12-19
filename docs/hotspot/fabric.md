@@ -223,6 +223,15 @@ does not establish dispatch. Check `fabric_boot.selection_failure`, `booted`,
 `failed` and `unknown_host_calls` together. Fabric API entries served by
 parent shims can complete a slot by counting the omitted body.
 
+The release shims omit vanilla's key registries and client constructor state.
+For the pinned client, a host marker for `KeyMapping.Category`, `InputConstants.Key`
+or `Minecraft` cannot supply those Java objects. Both bridge transports count
+the producing member and refuse the result before allocating a carrier. The
+two [static accessor proxies](mixin.md#target-classes) also keep their private
+map reads counted. A successful Mixin selection can still have plugin errors.
+Loader 0.20.1's Mixin `PluginHandle` logs a linkage error during plugin
+initialization, drops the plugin and continues with the config's listed mixins.
+
 ## Loader contract
 
 The real Fabric Loader 0.20.1 selects every Fabric launch's mods ("The real resolver", below). Decaf does not choose among candidates, versions or aliases itself: it reads the jars Fabric selected, roots and nested, and refuses when its own reading of one differs from Fabric's (another id or version). The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader. That loader finds a class or resource through a package index (`decaf.rt.JarIndex`) that returns `URLClassLoader`'s own answer in `URLClassPath`'s order, and after resolve the host keeps the linked classes' bytes rather than their parsed form ([scale.md](scale.md), scale-2).
