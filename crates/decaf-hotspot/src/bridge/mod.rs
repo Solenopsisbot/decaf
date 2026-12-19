@@ -7711,7 +7711,7 @@ fn native_object<'l>(
     call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<Produced<'l>, Fail>,
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+    let out = worker_boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
@@ -10132,7 +10132,7 @@ extern "system" fn count_and_refuse<'l>(
     desc: JString<'l>,
     site: JString<'l>,
 ) -> jobject {
-    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let text = retrying(env, |s, env| {
             let owner: String = env.get_string(&owner)?.into();
             let name: String = env.get_string(&name)?.into();
@@ -10292,7 +10292,7 @@ extern "system" fn refuse_constructor(
     id: jint,
     parent: JString,
 ) -> jobject {
-    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         // The count is taken under the borrow. The exception is built after it,
         // since its constructor logs the refusal through a native.
         let text = retrying(env, |s, env| {
@@ -10355,7 +10355,7 @@ extern "system" fn declared_route(
 }
 
 fn crossing<'l, T: Copy>(env: &mut JNIEnv<'l>, fallback: T, run: impl FnOnce() -> T) -> T {
-    decaf_hotspot::native::boundary(env, fallback, |env| {
+    worker_boundary(env, fallback, |env| {
         if let Err(fail) = check_thread().and_then(|()| check_active()) {
             reject(env, fail);
             return fallback;

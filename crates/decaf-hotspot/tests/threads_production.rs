@@ -7,13 +7,32 @@ use std::{fs, process::Command, time::Duration};
 const DRIVER: &str = r#"package decaf.rt.sandbox;
 import decaf.rt.Driver;
 public class Production {
+    public static void target() {}
+    static void links() {
+        try {
+            // The first native on this raw thread must reject as a bound
+            // mod worker, even before any admitted file or counter calls.
+            try { decaf.rt.Bridge.nop(); throw new AssertionError("nop ran"); }
+            catch (decaf.rt.Refused e) {
+                if (!"bridge call from mod thread".equals(e.getMessage())) throw e;
+            }
+            var lookup = java.lang.invoke.MethodHandles.lookup();
+            var type = java.lang.invoke.MethodType.methodType(void.class);
+            decaf.rt.SymbolicCall.bootstrap(lookup, "target", type,
+                    lookup.findStatic(Production.class, "target", type), "fixture/Inherited");
+            // The bootstrap may install the fallback. The failed native link
+            // still belongs to this thread's refusal window.
+            if (Boundary.refusalCount() != 2 || decaf.rt.mixin.Counted.total() != 0)
+                throw new AssertionError("wrong worker window");
+        } catch (Throwable error) { throw new AssertionError(error); }
+    }
     public static void run(String jar, String facts, int mode) throws Throwable {
         Driver.open(new String[]{jar}, facts);
         ModThreads.pushDispatchOrigin("fixture", "main");
         try {
             Object file = JarRoots.answer("getPath", "fixture", jar, "/mods/fixture.jar", "worker.txt");
-            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class, java.nio.file.Path.class)
-                    .invoke(null, mode, file);
+            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
+                    .invoke(null, mode, file, (Runnable) Production::links);
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw e.getCause();
         } finally { ModThreads.popDispatchOrigin(); }
@@ -166,11 +185,24 @@ public class Real {
         check(timer.awaitTermination(10, TimeUnit.SECONDS));
         check(new File("missing").listFiles(f -> true) == null);
     }
-    public static void run(int mode, Path jarEntry) throws Exception {
+    public static void run(int mode, Path jarEntry, Runnable links) throws Exception {
         archive = jarEntry;
         if (mode < 4) files(mode);
         else if (mode == 4) futures();
-        else opening();
+        else if (mode == 6) {
+            Thread t = new Thread(() -> {
+                links.run();
+                result = "rejected";
+            });
+            t.start();
+            t.join();
+            check("rejected".equals(result));
+        } else if (mode == 7) {
+            Thread t = new Thread(() -> Thread.activeCount());
+            t.start();
+            t.join();
+            Files.exists(FILE);
+        } else opening();
     }
 }"#;
 
@@ -219,7 +251,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in 0..=5 {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -245,7 +277,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 let keys = host.unknown_host_calls();
                 assert_eq!(
                     (refused, outside),
-                    (usize::from(mode == 4), 0),
+                    (usize::from(mode == 4), if mode == 6 { 2 } else { 0 }),
                     "mode {mode}: {keys:?}"
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
@@ -290,6 +322,24 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                                 "{keys:?}"
                             );
                         }
+                    }
+                    6 => {
+                        let events = rt::bridge_events_for(sid);
+                        assert_eq!(count, 0);
+                        assert_eq!(events.len(), 2, "{events:?}");
+                        assert!(events.iter().all(|e| e.mod_ids == ["fixture"]
+                            && e.stage == "main"
+                            && e.reason == "bridge call from mod thread"));
+                    }
+                    7 => {
+                        assert_eq!(count, 2, "{keys:?}");
+                        assert!(rows.iter().any(|(m, k, n)| m == &["fixture"]
+                            && k.contains("#activeCount")
+                            && *n == 1));
+                        assert!(
+                            keys.iter().any(|(k, _)| k.contains("Files#exists")),
+                            "{keys:?}"
+                        );
                     }
                     _ => {
                         assert_eq!(count, 8, "{keys:?}");
