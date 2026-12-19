@@ -6625,6 +6625,12 @@ impl State {
         if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
+        if route.member.owner == FILE_TO_ID
+            && route.member.name == "json"
+            && matches!(args.as_slice(), [Value::Ref(None)])
+        {
+            return Err(Fail::Refuse("missing file converter prefix".into()));
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = if route.simple_registry_factory()
             && let Some(value) = self.register_simple(env, &args)?

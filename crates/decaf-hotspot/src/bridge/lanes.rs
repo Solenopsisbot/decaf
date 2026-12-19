@@ -185,6 +185,9 @@ macro_rules! lane {
                 let args = [$($arg),*];
                 if route.member.owner == super::FILE_TO_ID {
                     s.check_converter_route(id)?;
+                    if route.member.name == "json" && matches!(args.as_slice(), [0]) {
+                        return Err(Fail::Refuse("missing file converter prefix".into()));
+                    }
                 }
                 if super::chat_values::is_chat_route(&route, &s.facts) {
                     s.check_lane_chat(env, id, &route, &args)?;
