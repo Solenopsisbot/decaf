@@ -3848,7 +3848,7 @@ public class ComponentProbe {
     // Discard a counted setter result. A later build through the saved
     // receiver must not resurrect the old input or lose the other one.
     public static void overwrittenPersistent() {
-        Builder b = DataComponentType.builder().persistent(Codec.INT);
+        Builder b = DataComponentType.<Integer>builder().persistent(Codec.INT);
         b.networkSynchronized(UUIDUtil.STREAM_CODEC);
         DataComponentType original = b.build();
         Codec opaque = net.minecraft.world.item.component.CustomData.CODEC;
@@ -3861,7 +3861,7 @@ public class ComponentProbe {
         uncertain.codec().toString();
     }
     public static void overwrittenNetwork() {
-        Builder b = DataComponentType.builder().persistent(Codec.INT);
+        Builder b = DataComponentType.<Integer>builder().persistent(Codec.INT);
         b.networkSynchronized(UUIDUtil.STREAM_CODEC);
         DataComponentType original = b.build();
         var opaque = net.minecraft.world.item.component.CustomData.STREAM_CODEC;
