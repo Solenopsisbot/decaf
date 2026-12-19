@@ -3,7 +3,7 @@
 //! across a collection and a discarded unregistered block is collectible.
 
 use super::*;
-use hotspot_api::blocks::{DEFINITION, PropertySource, STATE};
+use hotspot_api::blocks::{BlockHooks, DEFINITION, PropertySource, STATE};
 mod enum_property;
 pub(crate) use enum_property::EnumProperty;
 
@@ -109,6 +109,50 @@ impl State {
         Ok(Some(value))
     }
 
+    /// Include intermediate vanilla classes, even when the constructor
+    /// reference is to a more specific base. No mod methods run here.
+    pub(super) fn constructor_hooks(
+        &mut self,
+        env: &mut JNIEnv,
+        recv: &JObject,
+        ctor: &MethodRef,
+    ) -> Result<BlockHooks, Fail> {
+        let mut bases = Vec::new();
+        let mut class = env.get_object_class(recv)?;
+        while let Some(parent) = env.get_superclass(&class)? {
+            env.delete_local_ref(class)?;
+            class = parent;
+            let name = JString::from(
+                env.call_method(&class, "getName", "()Ljava/lang/String;", &[])?
+                    .l()?,
+            );
+            let internal = string_value(env, &name)?.replace('.', "/");
+            env.delete_local_ref(name)?;
+            if internal == "java/lang/Object" {
+                break;
+            }
+            bases.push(internal);
+        }
+        env.delete_local_ref(class)?;
+        let hooks = self
+            .backend
+            .model_context()
+            .block_hooks(ctor, &bases)
+            .map_err(native_fail)?;
+        if hooks.graph || hooks.register {
+            self.backend.host_calls += 1;
+        }
+        Ok(hooks)
+    }
+
+    fn count_block_call(&mut self, member: &MethodRef) -> Result<(), Fail> {
+        self.backend.host_calls += 1;
+        self.backend
+            .model_context()
+            .record_unknown_host_call(member)
+            .map_err(native_fail)
+    }
+
     /// Called after the ordinary constructor route, including its counts.
     /// Read only static final fields declared in the already-initialized
     /// receiver chain. Use the actual JVM objects, never alias guesses
@@ -116,7 +160,7 @@ impl State {
     pub(super) fn capture_block_definition(
         &mut self,
         env: &mut JNIEnv,
-        route: &Route,
+        (route, hooks): (&Route, BlockHooks),
         receiver: &Value,
         recv: &JObject,
         args: &[Value],
@@ -143,7 +187,7 @@ impl State {
         let Some(plan) =
             self.backend
                 .model_context()
-                .block_declaration(&route.member, receiver, args)
+                .block_declaration(hooks, &route.member, receiver, args)
         else {
             return Ok(());
         };
@@ -241,6 +285,15 @@ impl State {
         if matches!(args.first(),Some(Value::Host(h)) if h.kind()==HostKind::JvmProperty && !h.property_created_in(self.session_id))
         {
             return Ok(None);
+        }
+        if route.member.name == "registerDefaultState"
+            && route.member.descriptor == "(Lnet/minecraft/world/level/block/state/BlockState;)V"
+            && self.backend.host().hooked_default_write(value)
+        {
+            self.count_block_call(&route.member)?;
+            // A counted void call publishes no default. Every observation
+            // of this owner's default stays on the refusal path.
+            return Ok(Some(Value::Void));
         }
         if typed
             && (matches!(args, [_, Value::Ref(Some(_))])

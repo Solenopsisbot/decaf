@@ -5971,6 +5971,22 @@ impl State {
         {
             return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
+        let constructor = if route.is_constructor
+            && hotspot_api::blocks::declaration_constructor(&route.member, &args)
+            && let Some(value) = receiver.as_ref().filter(|v| java_allocated(v))
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.is_instance_of(env, recv, "net/minecraft/world/level/block/Block")?
+        {
+            Door::Host.refuse_placeholder_arguments(&args)?;
+            let hooks = self.constructor_hooks(env, recv, &route.member)?;
+            if hooks.graph {
+                return Ok(Produced::Value(Value::Void, Arc::clone(&route.result)));
+            }
+            Some((value, hooks))
+        } else {
+            None
+        };
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = self.backend.dispatch_checked(
             &route,
@@ -5984,11 +6000,8 @@ impl State {
         {
             self.retain_rule_id(env, self.handles.id(arg).unwrap_or(0), &answer)?;
         }
-        if route.is_constructor
-            && hotspot_api::blocks::declaration_constructor(&route.member, &args)
-            && let Some(value) = receiver.as_ref()
-        {
-            self.capture_block_definition(env, &route, value, recv, &args, raw_arguments)?;
+        if let Some((value, hooks)) = constructor {
+            self.capture_block_definition(env, (&route, hooks), value, recv, &args, raw_arguments)?;
         }
         if route.member.name == "next"
             && route.member.descriptor == "()Ljava/lang/Object;"

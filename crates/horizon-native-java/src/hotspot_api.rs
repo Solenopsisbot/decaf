@@ -4610,6 +4610,115 @@ mod tests {
         out
     }
 
+    // A configured, CLASS-retained @Mixin with an @Inject(method=...,
+    // at=@At("RETURN")). Only the owner and method vary between fixtures.
+    fn state_injection(target: &str, selector: &str) -> Vec<u8> {
+        let mut out = mixin_class_bytes("demo/mixin/Extras", target);
+        let attributes = out.split_off(out.len() - 22);
+        out.truncate(out.len() - 2); // replace methods_count
+        let header = out.split_off(out.len() - 10);
+        out[8..10].copy_from_slice(&19u16.to_be_bytes());
+        for text in [
+            "intercept",
+            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+            "Code",
+            "RuntimeVisibleAnnotations",
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            "method",
+            selector,
+            "at",
+            "Lorg/spongepowered/asm/mixin/injection/At;",
+            "RETURN",
+        ] {
+            out.push(1);
+            out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        out.extend(header);
+        out.extend([
+            0, 1, 0, 2, 0, 9, 0, 10, 0, 2, 0, 11, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 0, 1, 0xb1, 0, 0,
+            0, 0,
+        ]);
+        let tag = [
+            0, 1, 0, 13, 0, 2, 0, 14, b'[', 0, 1, b's', 0, 15, 0, 16, b'[', 0, 1, b'@', 0, 17, 0,
+            1, 0, 7, b's', 0, 18,
+        ];
+        out.extend([0, 12, 0, 0, 0, tag.len() as u8]);
+        out.extend(tag);
+        out.extend(attributes);
+        out
+    }
+
+    #[test]
+    fn verified_block_hooks_follow_selected_targets() {
+        let block = "net/minecraft/world/level/block/";
+        for (class, selector) in [
+            ("Block", "registerDefaultState"),
+            ("Block", "getStateDefinition"),
+            ("Block", "createBlockStateDefinition"),
+            ("Block", "defaultBlockState"),
+            ("BaseEntityBlock", "<init>"),
+            ("AbstractChestBlock", "<init>"),
+            ("HorizontalDirectionalBlock", "<init>"),
+            ("FenceBlock", "createBlockStateDefinition"),
+            ("CrossCollisionBlock", "<init>"),
+            ("TurtleEggBlock", "<init>"),
+            ("state/BlockBehaviour", "<init>"),
+            ("state/StateDefinition$Builder", "<init>"),
+            ("state/StateDefinition$Builder", "add"),
+            ("state/StateDefinition", "any"),
+            ("state/StateDefinition", "createMultiPropertyStates"),
+            ("state/StateDefinition", "getOwner"),
+            ("state/StateHolder", "setValue"),
+            ("state/StateHolder", "trySetValue"),
+            ("state/StateHolder", "valueIndex"),
+            ("state/StateHolder", "hasProperty"),
+            ("state/BlockBehaviour$BlockStateBase", "getBlock"),
+            ("state/BlockState", "<init>"),
+            ("Block", "*"),
+            ("Block", "playerDestroy"),
+        ] {
+            let target = format!("{block}{class}");
+            let bytes = state_injection(&target, selector);
+            let jar=jar_from_entries(&[
+                ("demo/mixin/Extras.class",&bytes),
+                ("demo.mixins.json",br#"{"package":"demo.mixin","mixins":["Extras"]}"#),
+                ("fabric.mod.json",br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#)
+            ]);
+            let mut session = HostSession::new(
+                jar,
+                StdHost::with_counted_history(),
+                Arc::new(Routes::default()),
+            );
+            let mut ctx = session.enter();
+            assert!(ctx.runtime.has_mixin_for_target(&target), "{target}");
+            let mut bases = vec![
+                BLOCK_CLASS.to_owned(),
+                format!("{block}state/BlockBehaviour"),
+            ];
+            if !class.starts_with("state/") && class != "Block" {
+                bases.insert(0, target.clone());
+            }
+            let ctor = block_member(&bases[0], "<init>", &format!("({BLOCK_PROPERTIES_DESC})V"));
+            let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
+            assert_eq!(
+                hooks.register,
+                selector == "registerDefaultState",
+                "{target} {selector}"
+            );
+            assert_eq!(
+                hooks.graph,
+                !matches!(selector, "registerDefaultState" | "playerDestroy"),
+                "{target} {selector}"
+            );
+            assert_eq!(
+                ctx.host().unknown_host_call_count(),
+                usize::from(selector != "playerDestroy"),
+                "{target} {selector}"
+            );
+        }
+    }
+
     fn jar_from_entries(entries: &[(&str, &[u8])]) -> NativeJar {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));

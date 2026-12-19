@@ -359,6 +359,7 @@ mod tests {
                 owner: owner.clone(),
                 vanilla_base: BLOCK_CLASS.into(),
                 inherits_getter: false,
+                register_hook: false,
                 fields: fields
                     .iter()
                     .cloned()
@@ -445,6 +446,7 @@ mod tests {
             owner,
             vanilla_base: BLOCK_CLASS.into(),
             inherits_getter: false,
+            register_hook: false,
             fields: vec![PropertySource::Captured(property.clone())],
         };
         assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));

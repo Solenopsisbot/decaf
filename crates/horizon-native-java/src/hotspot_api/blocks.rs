@@ -6,8 +6,10 @@
 use super::*;
 
 pub(crate) mod created;
+mod hooks;
 mod mixins;
 pub use created::{EnumPlan, factory};
+pub use hooks::BlockHooks;
 
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
 pub const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
@@ -40,12 +42,14 @@ pub(crate) struct JvmBlockOwner {
     block: HostRef,
     vanilla_base: String,
     inherits_getter: bool,
+    register_hook: bool,
 }
 
 pub struct BlockDeclaration {
     owner: HostRef,
     vanilla_base: String,
     inherits_getter: bool,
+    register_hook: bool,
     fields: Vec<PropertySource>,
 }
 
@@ -146,6 +150,7 @@ impl BlockDeclaration {
                 block: self.owner,
                 vanilla_base: self.vanilla_base,
                 inherits_getter: self.inherits_getter,
+                register_hook: self.register_hook,
             },
         );
         true
@@ -407,10 +412,14 @@ impl HostContext<'_, '_> {
     /// into an inferred content declaration.
     pub fn block_declaration(
         &self,
+        hooks: BlockHooks,
         ctor: &MethodRef,
         block: &Value,
         args: &[Value],
     ) -> Option<BlockDeclaration> {
+        if hooks.graph {
+            return None;
+        }
         let Value::Host(block) = block else {
             return None;
         };
@@ -484,6 +493,7 @@ impl HostContext<'_, '_> {
             declaration_fields(self.runtime.host, &classes, depth, method)?
         };
         Some(BlockDeclaration {
+            register_hook: hooks.register,
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
             // 26.3 BaseEntityBlock extends Block without a getter. Block's
@@ -513,6 +523,10 @@ impl StdHost {
     pub fn owns_jvm_definition(&self, receiver: &Value) -> bool {
         matches!(receiver, Value::Host(h) if h.kind() == HostKind::JarObject
             && self.jvm_block_owners.contains_key(h.key()))
+    }
+
+    pub fn hooked_default_write(&self, receiver: &Value) -> bool {
+        matches!(receiver,Value::Host(h) if java_block(h).and_then(|key| self.jvm_block_owners.get(key)).is_some_and(|entry|entry.register_hook && entry.block.origin()==h.origin()))
     }
 
     /// Integer bounds coming from arbitrary JVM calculations have no
@@ -598,6 +612,16 @@ impl StdHost {
                 return Ok(None);
             };
             if !self.known_jvm_definition(owner) || actual.block.origin() != handle.origin() {
+                return Ok(None);
+            }
+            // A selected injection can replace the state after the store.
+            // Neither the constructor default nor later writes are known.
+            if actual.register_hook
+                && matches!(
+                    r.name.as_str(),
+                    "defaultBlockState" | "registerDefaultState"
+                )
+            {
                 return Ok(None);
             }
             // SymbolicCall may carry the immediate vanilla superclass,
@@ -859,6 +883,7 @@ mod tests {
             owner: HostRef::new(HostKind::JarObject, owner),
             vanilla_base: ENTITY_BASE.to_owned(),
             inherits_getter: false,
+            register_hook: false,
             fields: fields
                 .iter()
                 .map(|field| PropertySource::Captured(property(field)))
@@ -1416,6 +1441,18 @@ mod tests {
             Some(changed.clone())
         );
         assert_eq!(host.block_default_states[owner]["lit"], "false");
+        host.jvm_block_owners.get_mut(owner).unwrap().register_hook = true;
+        assert!(host.hooked_default_write(&block));
+        assert_eq!(
+            host.jvm_block_call(&register, &block, std::slice::from_ref(&first))
+                .unwrap(),
+            None
+        );
+        assert_eq!(host.jvm_block_call(&default, &block, &[]).unwrap(), None);
+        assert_eq!(
+            host.jvm_block_call(&any, &def, &[]).unwrap(),
+            Some(first.clone())
+        );
         host.unknown_block_state_definitions.insert(owner.into());
         assert!(host.jvm_block_graph(state).is_none());
         assert!(host.jvm_block_call(&any, &def, &[]).unwrap().is_none());
