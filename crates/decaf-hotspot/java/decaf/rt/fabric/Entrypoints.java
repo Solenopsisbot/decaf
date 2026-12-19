@@ -696,17 +696,11 @@ public final class Entrypoints {
         return fabric.weaving.auditRows();
     }
 
-    // JNI after opening. A live Mixin processor can select additional plugins
-    // and configs later. Its current target list is not a sealed upper bound.
+    // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.
     private static String[] gameFileChanges() {
-        if (!(Driver.loader instanceof FabricClassLoader fabric) || !fabric.emptyServerArguments
-                || auditNeedsWeaver || fabric.weaving != null) return new String[]{"?"};
-        var table = fabric.gameFileTweaks;
-        var changed = new java.util.HashSet<>(table.classes().keySet());
-        changed.addAll(table.injected().keySet());
-        changed.addAll(table.enums().keySet());
-        for (String field : table.fields().keySet()) changed.add(field.substring(0, field.indexOf('#')));
-        return changed.toArray(String[]::new);
+        if (!(Driver.loader instanceof FabricClassLoader fabric)
+                || (auditNeedsWeaver && fabric.weaving == null)) return new String[]{"?"};
+        return fabric.gameFileChanges();
     }
 
     public static String invoke(String binaryName, String method, int slot) throws Throwable {

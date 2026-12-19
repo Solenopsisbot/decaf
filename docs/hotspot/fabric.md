@@ -168,8 +168,9 @@ accepted is the empty Java constructor of `Object`. External libraries, file
 APIs, reflection, native and abstract methods, unresolved inherited methods,
 dynamic constants, method handles and all `invokedynamic` sites block a
 proof. The latter includes lambdas and string concatenation. The output
-contains positive proofs with the classes they depend on. Absence means
-the call may touch files.
+contains positive proofs with every reachable method and initializer, including
+synthetic empty class initializers. Absence means the call may touch files.
+Regenerate the file after upgrading from the class-only v1 format.
 
 The standalone server checks the entire artifact against the reviewed digest
 and requires the pinned `fdcd7c055` Fabric facts. Both the inner game jar digest
@@ -180,11 +181,25 @@ to keep the earlier cache key and epoch rules.
 `fabric_game_file_effects` lists the two hashes and classifies the counted
 Minecraft methods against vanilla bytecode. `game_file_proofs_active` reports
 how many proofs survived launch checks. Activation requires the verified
-server surface and excludes closures touched by a class tweaker. A live
-Mixin processor can select more configs after opening. Its initial list
-cannot certify unmodified game code for the rest of dispatch, so this version
-activates no proofs on that launch. The [counting rule](sandbox.md) keeps
-unknown calls and their original file effects in this case.
+server surface. The loader checks each method in each proof against the
+launch's own side-selected Mixin configs, including entries removed from
+the documents served to the mod weaver. It includes plugin additions from
+the prepared selection. The same sorted veto set enters H7's rewrite-cache
+selection dependency before cache reads resume. The report records its
+SHA-256 as `game_file_selection_sha256`. Without Mixin the existing tweak
+digest already covers the transformation inputs.
+
+A descriptor selector vetoes that method. A plain name vetoes every overload.
+Initializers copied from a mixin constructor can affect all constructors.
+Class tweakers, added interfaces, unresolved selectors, non-default reference
+maps and plugin edits can affect a whole target. In particular, a plugin
+cannot certify rejection of a game mixin filtered before `shouldApplyMixin`.
+Keep every such target, including string names resolved by the prepared
+config's reference mapper. An extension that can edit mixins before application
+widens each affected target to its entire class. Unknown targets or an
+unavailable selection disable all proofs. A late selection revokes the
+snapshot across threads. No veto changes whether a call counts. See the
+[counting rule](sandbox.md) for the effect of a count on the file model.
 
 ## Running the settled 198 with explicit settings
 

@@ -578,9 +578,13 @@ public class ModClassLoader extends URLClassLoader {
      * cannot resolve through one (see Rewrite).
      */
     protected void weaveTargets(java.util.Map<String, String> targets) {
+        weaveTargets(targets, null);
+    }
+
+    protected void weaveTargets(java.util.Map<String, String> targets, String[] gameFileHooks) {
         var internal = new java.util.HashMap<String, String>();
         targets.forEach((name, mixins) -> internal.put(name.replace('.', '/'), mixins));
-        inputs.kept(internal);
+        inputs.kept(internal, gameFileHooks);
     }
 
     /**

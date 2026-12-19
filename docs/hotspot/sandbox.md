@@ -324,6 +324,14 @@ marked unknown in the default model, so calls on them are counted. See
    that callback entirely. An open receiver or listener edge therefore ends
    the traversal with an unknown effect. Always keep the root mark in that case.
 
+   A proof covers its full transitive method and initialization closure.
+   Any selected Mixin that can edit a member of that closure invalidates
+   the proof, including game mixins left to H5a. Use the unfiltered launch
+   inventory and the prepared reference maps. Widen an unresolved edit to
+   the entire target, and an unresolved target to the entire game. Revoke
+   the snapshot if Mixin selects a late config. An unchanged caller alone
+   cannot establish that its callees are unchanged.
+
    An eligible direct host or model invocation must record exactly one new
    count for that same member. A different or additional count cannot borrow
    the proof. In the model session the scope ends on return, error or unwind.

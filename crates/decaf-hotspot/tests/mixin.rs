@@ -1755,6 +1755,105 @@ public class BothMixin {
     assert!(calls.contains("demo/Target#<load>()V"), "{report}");
 }
 
+#[test]
+fn game_file_hooks_use_the_unfiltered_side_and_cache_selection() {
+    let work = work("game-file-hooks");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile_with(&[
+        ("hooks/Fixture.java",r#"package hooks;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets="net.minecraft.Leaf")
+abstract class Hook {
+    @Inject(method={"touch()V", "all"}, at=@At("HEAD"))
+    private void invoke(CallbackInfo ci) {}
+}
+@Mixin(targets="net.minecraft.Opaque")
+abstract class PluginHook {}
+@Mixin(targets="net.minecraft.Client")
+abstract class ClientHook {}
+"#),
+        ("decaf/rt/mixin/impl/Check.java",r#"package decaf.rt.mixin.impl;
+import decaf.rt.mixin.Weaving;
+import java.net.*;
+import java.util.*;
+import org.spongepowered.asm.mixin.refmap.*;
+public class Check {
+    public static void main(String[] args) throws Exception {
+        URL[] urls = {new java.io.File(args[0]).toURI().toURL()};
+        Service.loader = new URLClassLoader(urls);
+        var configs = new Configs(Service.loader, urls, new Weaving.Owners() {
+            public int owner(String name) { return Weaving.ABSENT; }
+            public boolean isLoaded(String name) { return false; }
+        }, "SERVER");
+        configs.read(new String[]{"one","one.json","10000","0","two","two.json","10000","0"});
+        if (configs.excluded != 2 || configs.keptBy.containsKey("net.minecraft.Leaf"))
+            throw new AssertionError("expected two excluded game mixins");
+        Map<String,IReferenceMapper> refs = new HashMap<>();
+        for (var config : configs.selected) refs.put(config.path(), ReferenceMapper.DEFAULT_MAPPER);
+        String[] hooks = configs.gameFileHooks(false, refs);
+        var keys = Arrays.asList(hooks);
+        if (!keys.containsAll(List.of("net/minecraft/Leaf#touch()V", "net/minecraft/Leaf#all",
+                "net/minecraft/Opaque")) || keys.contains("net/minecraft/Leaf")
+                || keys.contains("net/minecraft/Leaf#<init>") || keys.contains("net/minecraft/Client")
+                || keys.contains("?")) throw new AssertionError(keys);
+        if (!Arrays.asList(configs.gameFileHooks(true, refs)).contains("net/minecraft/Leaf"))
+            throw new AssertionError("unresolved extension");
+        var mapper = new ReferenceMapper();
+        mapper.addMapping(null, "hooks/Hook", "net.minecraft.Leaf", "net.minecraft.Other");
+        refs.put("one.json", mapper);
+        String[] mapped = configs.gameFileHooks(false, refs);
+        if (!Arrays.asList(mapped).contains("net/minecraft/Other"))
+            throw new AssertionError(Arrays.toString(mapped));
+        decaf.rt.sandbox.VerifyCache.check(hooks, mapped);
+    }
+}"#),
+        ("decaf/rt/sandbox/VerifyCache.java", r#"package decaf.rt.sandbox;
+import java.util.*;
+public class VerifyCache {
+    public static void check(String[] first, String[] second) {
+        var inputs = new ClassInputs(name -> null);
+        inputs.kept(Map.of(), first);
+        String digest = inputs.hash(ClassInputs.SELECTION);
+        inputs.kept(Map.of(), second);
+        if (digest.equals(inputs.hash(ClassInputs.SELECTION))) throw new AssertionError("selection reused");
+    }
+}"#),
+    ],std::slice::from_ref(&rt.classes));
+    let jar = rt.jar(
+        "hooks.jar",
+        json!({}),
+        &["hooks/Hook", "hooks/PluginHook", "hooks/ClientHook"],
+        vec![
+            (
+                "one.json",
+                br#"{"package":"hooks","server":["Hook"],"client":["ClientHook"]}"#.to_vec(),
+            ),
+            (
+                "two.json",
+                br#"{"package":"hooks","plugin":"hooks.Plugin","mixins":["PluginHook"]}"#.to_vec(),
+            ),
+        ],
+    );
+    let libs = parent_library_jars(&rt.libs);
+    let mut paths = vec![rt.classes.as_path(), rt.fixture.as_path()];
+    paths.extend(libs.iter().map(PathBuf::as_path));
+    let result = Command::new("java")
+        .args(["-cp", &class_path(&paths), "decaf.rt.mixin.impl.Check"])
+        .arg(jar)
+        .current_dir(&work.0)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 /// A config plugin whose `onLoad` fails stops Mixin's config selection. CrashAssistant's
 /// plugin does this on the corpus: it reads `FabricLoader.getLaunchArguments`, a counted
 /// array HotSpot refuses at return. Mixin's state is then unknown, so the launch stops like a
