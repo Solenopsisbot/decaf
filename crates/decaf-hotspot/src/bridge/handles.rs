@@ -47,7 +47,11 @@ impl<'a> View<'a> {
         if !handle.canonical()
             && (matches!(
                 handle.kind(),
-                HostKind::Identifier | HostKind::BlockItemId | HostKind::Optional | HostKind::Path
+                HostKind::Identifier
+                    | HostKind::BlockItemId
+                    | HostKind::FileToIdConverter
+                    | HostKind::Optional
+                    | HostKind::Path
             ) || handle.chat_value_class().is_some())
         {
             Self::Origin(handle.kind(), handle.origin())

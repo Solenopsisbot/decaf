@@ -18,6 +18,7 @@ pub(crate) mod bench;
 mod block_items;
 mod chat_values;
 mod colors;
+mod file_to_id;
 mod handles;
 mod lanes;
 mod routes;
@@ -31,6 +32,7 @@ use stream_captures::StreamCaptures;
 use crate::facts::Facts;
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
+use file_to_id::FILE_TO_ID;
 use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
@@ -3739,6 +3741,11 @@ impl State {
                 "stale cross-session host carrier {cls}"
             )));
         }
+        // json(String) is the only audited producer. A raw constructor
+        // receiver cannot be linked as an ordinary JarObject instead.
+        if cls == FILE_TO_ID && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse("direct FileToIdConverter construction".into()));
+        }
         if cls == BLOCK_ITEM_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct BlockItemId construction".into()));
         }
@@ -3988,6 +3995,13 @@ impl State {
                 || !matches!(handle.key(), "vanilla:1" | "empty:0")
                 || !self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        if exact == FILE_TO_ID
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !file_to_id::json_parts(handle))
         {
             return None;
         }
@@ -4464,6 +4478,16 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
+        self.encode_with_converter(env, value, ty, None)
+    }
+
+    fn encode_with_converter<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: Value,
+        ty: &str,
+        converter_prefix: Option<&JObject>,
+    ) -> Result<JObject<'l>, Fail> {
         // #705: a counted call's placeholder crosses as a Java object that refuses
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
@@ -4569,6 +4593,12 @@ impl State {
             && self.exact_shim_class(handle).is_none()
         {
             return Err(Fail::Refuse("unverified BlockItemId".into()));
+        }
+        if (ty == file_to_id::DESC
+            || matches!(&value, Value::Host(h) if h.class() == Some(FILE_TO_ID)))
+            && !matches!(&value, Value::Host(h) if self.exact_shim_class(h) == Some(FILE_TO_ID))
+        {
+            return Err(Fail::Refuse("unverified file converter".into()));
         }
         let chat = self.require_chat_value(env, &value, ty)?;
         if let Some(id) = self.handles.id(&value) {
@@ -4799,6 +4829,10 @@ impl State {
                 "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
             )));
         }
+        // No Java strings can be recovered from a host key or dead record.
+        if carrier == FILE_TO_ID && converter_prefix.is_none() {
+            return Err(Fail::Refuse("missing file converter origin".into()));
+        }
         // A ColorCollection is a JVM record with genuine private components.
         // Only its audited constructor can create one, including the two Items roots.
         if carrier == COLOR_COLLECTION {
@@ -4829,6 +4863,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if carrier == FILE_TO_ID
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isJsonConverterShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited file converter shim".into()));
+            }
             if matches!(carrier, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
                 && !env
                     .call_static_method(
@@ -4880,6 +4926,11 @@ impl State {
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
+        if carrier == FILE_TO_ID {
+            let prefix = converter_prefix
+                .ok_or_else(|| Fail::Refuse("missing file converter prefix".into()))?;
+            file_to_id::initialize(env, &obj, &value, prefix)?;
+        }
         if let Some(colour) = colour {
             env.set_field(
                 &obj,
@@ -5685,6 +5736,17 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        if route.member.owner == FILE_TO_ID {
+            self.check_converter_route(id)?;
+            let n = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))?;
+            if n as usize != route.params.len()
+                || (route.kind == RouteKind::Static && !recv.is_null())
+            {
+                return Err(Fail::Refuse("invalid file converter invocation".into()));
+            }
+        }
         if route.member.owner == BLOCK_ITEM_ID {
             let n = args
                 .filter(|a| !a.is_null())
@@ -5944,6 +6006,17 @@ impl State {
             )?
         {
             return Ok(result);
+        }
+        if route.member.owner == FILE_TO_ID {
+            if file_to_id::factory(&route, &answer) {
+                let array =
+                    boxed.ok_or_else(|| Fail::Refuse("missing file converter arguments".into()))?;
+                let prefix = env.get_object_array_element(array, 0)?;
+                return Ok(Produced::JsonConverter(answer, prefix, self.session_id));
+            }
+            if let Some(result) = self.converter_read(env, &route, receiver.as_ref(), &answer)? {
+                return Ok(result);
+            }
         }
         if self.enum_factory(id, &route, &answer) {
             let operands = boxed.ok_or_else(|| Fail::Refuse("missing enum supplier".into()))?;
@@ -6416,6 +6489,39 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        if r.owner != FILE_TO_ID
+            && matches!(r.name.as_str(), "prefix" | "extension")
+            && matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::FileToIdConverter)
+        {
+            return Err(Fail::Refuse("unverified file converter accessor".into()));
+        }
+        if r.owner == FILE_TO_ID
+            && matches!(route.kind, RouteKind::InstanceField | RouteKind::Virtual)
+        {
+            let Some(Value::Host(handle)) = receiver else {
+                return Err(Fail::Refuse("invalid file converter receiver".into()));
+            };
+            let Some((prefix, extension)) = handle.file_converter_parts() else {
+                return Err(Fail::Refuse("unverified file converter receiver".into()));
+            };
+            if route.is_constructor {
+                return Err(Fail::Refuse("file converter reinitialization".into()));
+            }
+            if route.kind == RouteKind::InstanceField
+                && r.descriptor == "Ljava/lang/String;"
+                && matches!(r.name.as_str(), "prefix" | "extension")
+            {
+                self.host_calls += 1;
+                return Ok(Value::Ref(Some(
+                    if r.name == "prefix" {
+                        prefix
+                    } else {
+                        extension
+                    }
+                    .to_owned(),
+                )));
+            }
+        }
         // Only construction is audited. Never answer a guessed string or let a
         // neutral DataResult escape through DFU's inherited default methods.
         if r.owner == COMPRESSED_CODEC
@@ -6504,6 +6610,7 @@ impl Backend {
                 | HostKind::CauldronLevels
                 | HostKind::ColorCollection
                 | HostKind::GameRuleCategory
+                | HostKind::FileToIdConverter
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
                 || transfer::static_root(h)
@@ -6913,6 +7020,8 @@ pub(crate) enum Produced<'l> {
     StreamCodec(Value, Arc<str>, StreamCaptures<'l>),
     /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
     LoaderDirectory(Value, Arc<str>),
+    /// A fresh typed json(String) answer plus the original Java argument.
+    JsonConverter(Value, JObject<'l>, u64),
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
@@ -7795,6 +7904,21 @@ fn native_object<'l>(
                 stream = Some(captures);
                 (answer, ty, false, None)
             }
+            Ok(Produced::JsonConverter(answer, prefix, session)) => {
+                return match retrying(env, |state, env| {
+                    if session != state.session_id {
+                        return Err(Fail::Refuse("stale file converter factory".into()));
+                    }
+                    let value = state.checked_output(answer.clone())?;
+                    state.encode_with_converter(env, value, file_to_id::DESC, Some(&prefix))
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::Stored {
                 text,
                 receiver,
@@ -8162,6 +8286,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::ResourceKey
             | HostKind::BlockItemId
             | HostKind::FabricVersion
+            | HostKind::FileToIdConverter
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::BlockStateProperty
@@ -8303,6 +8428,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: FILE_TO_ID,
+        pin: PinPolicy::ValueObject(
+            "fresh per json(String) call, with Java-owned String components",
+        ),
+        why: "Fabric fdcd7c055 only. Carriers.isJsonConverterShim verifies the final record, routed Object methods, fields and absence of interfaces.",
     },
     ExactShimEntry {
         class: BLOCK_ITEM_ID,

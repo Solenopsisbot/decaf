@@ -499,6 +499,31 @@ public final class Carriers {
         }
     }
 
+    /** Only the pinned Fabric json(String) factory can initialize these final fields. */
+    static boolean isJsonConverterShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/resources/FileToIdConverter";
+            if (cls != load(owner) || !cls.isRecord() || cls.getSuperclass() != Record.class
+                    || cls.getModifiers() != (Modifier.PUBLIC | Modifier.FINAL)
+                    || cls.getInterfaces().length != 0 || !isSafeFinalShim(owner)
+                    || !pinnedClass(cls, "58b1046ad9e413309fb0baf8b8e65d44d690281f52d0bcd682814106fcf4b132")
+                    || !Modifier.isStatic(cls.getDeclaredMethod("json", String.class).getModifiers())
+                    || !shimDeclaresMethod(owner, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")) return false;
+            var components = cls.getRecordComponents();
+            String[] names = { "prefix", "extension" };
+            if (components.length != names.length) return false;
+            for (int i = 0; i < names.length; i++) {
+                var field = cls.getDeclaredField(names[i]);
+                if (!components[i].getName().equals(names[i]) || components[i].getType() != String.class
+                        || field.getType() != String.class || field.getModifiers() != (Modifier.PRIVATE | Modifier.FINAL)
+                        || !shimDeclaresMethod(owner, names[i], "()Ljava/lang/String;")) return false;
+            }
+            return true;
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     /** The two Items roots and records initialized by the canonical shim constructor. */
     static boolean isColorCollectionShim(Class<?> cls) {
         try {

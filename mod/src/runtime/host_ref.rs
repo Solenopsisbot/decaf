@@ -3694,6 +3694,18 @@ impl HostRef {
         handle
     }
 
+    /// The actual components retained by a converter producer. A handle
+    /// rebuilt from its textual key has no evidence of either argument.
+    pub fn file_converter_parts(&self) -> Option<(&str, &str)> {
+        match (self.kind(), self.held()) {
+            (
+                HostKind::FileToIdConverter,
+                [Value::Ref(Some(prefix)), Value::Ref(Some(extension))],
+            ) => Some((prefix, extension)),
+            _ => None,
+        }
+    }
+
     /// The values a handle holds: exactly what [`Self::of_values`] was
     /// given, or, for a handle rebuilt from a key, the key read back as
     /// untrusted text (`parse_value_marker`), so no callback comes out of

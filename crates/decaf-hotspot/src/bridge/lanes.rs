@@ -102,6 +102,13 @@ pub(super) fn invoke<const N: usize>(
     {
         state.check_chat_route(id)?;
     }
+    if state
+        .routes
+        .get(id)
+        .is_some_and(|route| route.member.owner == super::FILE_TO_ID)
+    {
+        state.check_converter_route(id)?;
+    }
     if N == 0
         && recv != 0
         && let Some(env) = env.as_deref_mut()
@@ -176,6 +183,9 @@ macro_rules! lane {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
                 }
                 let args = [$($arg),*];
+                if route.member.owner == super::FILE_TO_ID {
+                    s.check_converter_route(id)?;
+                }
                 if super::chat_values::is_chat_route(&route, &s.facts) {
                     s.check_lane_chat(env, id, &route, &args)?;
                 }
@@ -330,6 +340,18 @@ macro_rules! lane {
                     };
                     let supplier = object_for_id(env, raw)?;
                     return Ok(Produced::FromEnum(answer, Arc::clone(&route.result), supplier));
+                }
+                if route.member.owner == super::FILE_TO_ID {
+                    if super::file_to_id::factory(&route, &answer) {
+                        let &[argument] = args.as_slice() else {
+                            return Err(Fail::Refuse("missing file converter argument".into()));
+                        };
+                        let prefix = object_for_id(env, argument)?;
+                        return Ok(Produced::JsonConverter(answer, prefix, s.session_id));
+                    }
+                    if let Some(result) = s.converter_read(env, &route, s.handles.get(recv), &answer)? {
+                        return Ok(result);
+                    }
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(&route, id, Some(recv), answer))

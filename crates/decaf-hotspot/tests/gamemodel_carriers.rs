@@ -13495,3 +13495,120 @@ public class EnumFields {{
         );
     }
 }
+#[test]
+fn pinned_json_converter_preserves_prefix_and_record_identity() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "json-converter";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Converter.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.resources.FileToIdConverter;
+import net.minecraft.resources.Identifier;
+public class Converter {{
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "converter_record",
+        r#"
+        String a = new String("textures");
+        String b = new String("textures");
+        var left = FileToIdConverter.json(a);
+        var right = FileToIdConverter.json(b);
+        var again = FileToIdConverter.json(a);
+        var different = FileToIdConverter.json("textures/other");
+        if (again == left || again.prefix() != a || !again.equals(left)
+                || left.equals(null) || left.equals(a) || left.equals(different))
+            throw new AssertionError("converter freshness and component inequality");
+        if (left.getClass() != FileToIdConverter.class || left == right
+                || !left.equals(right) || !right.equals(left)
+                || left.hashCode() != 31 * a.hashCode() + ".json".hashCode()
+                || !left.toString().equals("FileToIdConverter[prefix=textures, extension=.json]"))
+            throw new AssertionError("converter record");
+        if (left.prefix() != a || right.prefix() != b || left.prefix() != left.prefix()
+                || left.extension() != ".json" || left.extension() != right.extension())
+            throw new AssertionError("converter string identities");
+        var input = Identifier.parse("demo:foo/bar");
+        var file = left.idToFile(input);
+        if (!file.toString().equals("demo:textures/foo/bar.json") || !left.matches(file)
+                || !left.extensionMatches(file) || !left.prefixMatches(file) || left.matches(input)
+                || !input.equals(left.fileToId(file)))
+            throw new AssertionError("converter path round trip");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, surface, error) in [
+        (
+            "converter_unpinned",
+            r#"FileToIdConverter.json("textures");"#,
+            &altered,
+            "unverified file converter",
+        ),
+        (
+            "converter_direct",
+            r#"new FileToIdConverter("textures", ".json");"#,
+            &facts,
+            "direct FileToIdConverter construction",
+        ),
+        (
+            "converter_null",
+            "FileToIdConverter.json(null);",
+            &facts,
+            "missing file converter prefix",
+        ),
+        (
+            "converter_path",
+            r#"FileToIdConverter.json("bad prefix");"#,
+            &facts,
+            "unsupported file converter resource path",
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failures = report["failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{report}");
+        assert!(failures[0].as_str().unwrap().contains(error), "{report}");
+        assert!(
+            !report["bridge_refusals"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+    }
+}
