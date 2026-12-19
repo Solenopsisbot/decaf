@@ -165,6 +165,7 @@ public final class MixinWeaver implements Weaving {
         Service.side = side;
         var configs = new Configs(loader, urls, owners, side);
         configs.read(rows);
+        decaf.rt.GameMixins.install(configs.missing);
 
         requireOwnService();
         System.setProperty("mixin.service", net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class.getName());
@@ -393,6 +394,10 @@ public final class MixinWeaver implements Weaving {
                     if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
                         partial = true;
                         selectedNonModTarget = true;
+                        if (Configs.isGame(name)) {
+                            configs.gameTarget(configs.auditMixins.get(mixin.getClassName()).getKey(),
+                                    mixin.getClassName(), name);
+                        }
                         if (owner == Weaving.PARENT && !Configs.isGame(name) && Configs.knotTransforms(name)) {
                             configs.unwovenParents.add(name);
                         }
@@ -406,6 +411,7 @@ public final class MixinWeaver implements Weaving {
                 }
             }
         }
+        decaf.rt.GameMixins.install(configs.missing);
         candidates.addAll(configs.keptBy.keySet());
         candidates.addAll(kept.keySet());
         configs.keptBy.clear();
@@ -740,6 +746,7 @@ public final class MixinWeaver implements Weaving {
         out.append(",\"config_order\":").append(list(order));
         out.append(",\"mixins\":").append(configs.woven);
         out.append(",\"left_to_h5a\":").append(configs.excluded);
+        out.append(",\"filtered_game_mixins\":").append(configs.gameReport());
         out.append(",\"unwoven_targets\":").append(list(configs.unwoven));
         out.append(",\"unwoven_library_targets\":").append(list(configs.unwovenParents));
         out.append(",\"selection_counted\":").append(selectionCounted);

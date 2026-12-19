@@ -9883,3 +9883,241 @@ fn tweaker_weave_replaces_inherited_default_with_subclass_method() {
 fn tweaker_weave_adds_parent_to_injection_index() {
     check_tweaker_weave("tweak-parent", true);
 }
+
+/// A parent enum cannot be retrofitted with ServerCore's duck. Axiom observes
+/// a subclass of its actual mixin target. Exercise both with a real child loader.
+#[test]
+fn filtered_game_interfaces_refuse_observations() {
+    let work = work("game-interface");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let parent = [
+        ("MobCategory", "enum MobCategory { MONSTER }"),
+        ("MinecraftServer", "class MinecraftServer {}"),
+        (
+            "ServerLevel",
+            "class ServerLevel implements decaf.rt.UnknownClassCarrier {}",
+        ),
+        (
+            "IntegratedServer",
+            "class IntegratedServer extends MinecraftServer {}",
+        ),
+    ];
+    let files: Vec<_> = parent
+        .iter()
+        .map(|(name, source)| {
+            write(
+                &rt.work.join(format!("parent/{name}.java")),
+                &format!("package net.minecraft; public {source}"),
+            )
+        })
+        .collect();
+    javac(&["-cp", rt.classes.to_str().unwrap()], &files, &rt.classes);
+    rt.compile_with(&[
+        ("demo/IMobCategory.java", "package demo; public interface IMobCategory { static IMobCategory of(Object value) { return (IMobCategory)value; } }"),
+        ("demo/Parent.java","package demo; public interface Parent {}"),
+        ("demo/MinecraftServerExt.java","package demo; public interface MinecraftServerExt extends Parent {}"),
+        ("demo/ServerLevelExt.java","package demo; public interface ServerLevelExt {}"),
+        ("patch/Level.java","package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.ServerLevel.class) public class Level implements demo.ServerLevelExt {}"),
+        ("demo/Soft.java","package demo; public interface Soft {}"),
+        ("patch/Mob.java","package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.MobCategory.class) public class Mob implements demo.IMobCategory {}"),
+        ("patch/Server.java",r#"package patch; import org.spongepowered.asm.mixin.*;
+@Mixin(net.minecraft.MinecraftServer.class)
+@Implements(@Interface(iface=demo.Soft.class, prefix="soft$"))
+public class Server implements demo.MinecraftServerExt {}"#),
+        ("patch/Access.java",r#"package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.MinecraftServer.class)
+public interface Access { @org.spongepowered.asm.mixin.gen.Accessor("port") int getPort(); }"#),
+        ("demo/Check.java",r#"package demo;
+import net.minecraft.*;
+import java.lang.invoke.*;
+public class Check {
+    static Object server = new IntegratedServer();
+    static Class<?> ext = MinecraftServerExt.class;
+    static Class<?> base = MinecraftServer.class;
+    public static void mob() { try { IMobCategory.of(MobCategory.MONSTER); } catch (ClassCastException wrong) {} }
+    public static void cast() { MinecraftServerExt x = (MinecraftServerExt) server; }
+    public static void test() { boolean x = server instanceof MinecraftServerExt; }
+    public static void inherited() { boolean x = server instanceof Parent; }
+    public static void soft() { boolean x = server instanceof Soft; }
+    public static void access() { boolean x = server instanceof patch.Access; }
+    public static void instance() { ext.isInstance(server); }
+    public static void assign() { ext.isAssignableFrom(IntegratedServer.class); }
+    public static void subclass() { base.asSubclass(ext); }
+    public static void interfaces() { base.getInterfaces(); }
+    public static void generic() { base.getGenericInterfaces(); }
+    public static void annotated() { base.getAnnotatedInterfaces(); }
+    public static void array() { boolean x = (Object)new IntegratedServer[0] instanceof MinecraftServerExt[]; }
+    public static void pattern() { int x = switch(server) { case MinecraftServerExt e -> 1; default -> 0; }; }
+    public static void reference() { java.util.function.Predicate<Object> p = ext::isInstance; p.test(server); }
+    public static void reflect() throws Throwable {
+        Class.class.getMethod("isInstance", Object.class).invoke(ext, server);
+    }
+    public static void virtual() throws Throwable {
+        MethodHandles.lookup().findVirtual(Class.class, "isAssignableFrom",
+            MethodType.methodType(boolean.class, Class.class)).invoke(ext, base);
+    }
+    public static void bound() throws Throwable {
+        MethodHandles.lookup().bind(ext, "cast", MethodType.methodType(Object.class, Object.class)).invoke(server);
+    }
+    public static void unreflect() throws Throwable {
+        MethodHandles.lookup().unreflect(Class.class.getMethod("getInterfaces")).invoke(base);
+    }
+    public static void carrier() { ServerLevelExt x = (ServerLevelExt)(Object)new ServerLevel(); }
+    public static void genericHandle() throws Throwable { MethodHandles.identity(ext).invokeWithArguments(server); }
+    public static void binding() throws Throwable { MethodHandles.identity(ext).bindTo(server); }
+    public static void implicit() throws Throwable { MethodHandles.identity(ext).invoke(server); }
+    public static void adapter() throws Throwable {
+        Object x = MethodHandles.identity(ext).asType(MethodType.methodType(Object.class, Object.class)).invokeExact(server);
+    }
+    public static void narrowed() throws Throwable {
+        MinecraftServerExt e = (MinecraftServerExt)MethodHandles.identity(Object.class).invoke(server);
+    }
+    public static void accept(MinecraftServerExt e) {}
+    public static void parameter() throws Throwable {
+        Check.class.getMethod("accept", ext).invoke(null, server);
+    }
+    public static void reflectedArray() { java.lang.reflect.Array.set(new MinecraftServerExt[1], 0, server); }
+    public static void store() { Object[] a = new MinecraftServerExt[1]; a[0] = server; }
+    public static void copy() { System.arraycopy(new Object[]{server}, 0, new MinecraftServerExt[1], 0, 1); }
+    public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
+    public static void exact() {
+        if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
+                || !(server instanceof MinecraftServer) || IntegratedServer.class.getInterfaces().length != 0
+                || ext.isAssignableFrom(String.class)) throw new AssertionError();
+    }
+}"#),
+    ],std::slice::from_ref(&rt.classes));
+    let checks = [
+        "mob",
+        "cast",
+        "test",
+        "inherited",
+        "soft",
+        "access",
+        "instance",
+        "assign",
+        "subclass",
+        "interfaces",
+        "generic",
+        "annotated",
+        "array",
+        "pattern",
+        "reference",
+        "reflect",
+        "virtual",
+        "bound",
+        "unreflect",
+        "carrier",
+        "genericHandle",
+        "binding",
+        "implicit",
+        "adapter",
+        "narrowed",
+        "parameter",
+        "reflectedArray",
+        "store",
+        "copy",
+        "caught",
+    ];
+    let entries: Vec<_> = checks
+        .iter()
+        .chain(["exact"].iter())
+        .map(|s| format!("demo.Check::{s}"))
+        .collect();
+    let jar = rt.jar(
+        "ducks.jar",
+        json!({"schemaVersion":1,"id":"ducks","version":"1","mixins":["ducks.json"],
+            "entrypoints":{"main":entries}}),
+        &[
+            "demo/IMobCategory",
+            "demo/Parent",
+            "demo/MinecraftServerExt",
+            "demo/Soft",
+            "demo/ServerLevelExt",
+            "patch/Level",
+            "demo/Check",
+            "patch/Mob",
+            "patch/Server",
+            "patch/Access",
+        ],
+        vec![(
+            "ducks.json",
+            br#"{"package":"patch","mixins":["Mob","Server","Access","Level"],"client":["Ignored"]}"#
+                .to_vec(),
+        )],
+    );
+    let embedded = std::env::var_os("DECAF_GAME_INTERFACE_CHILD").is_some();
+    let (failures, filtered) = if embedded {
+        use decaf_hotspot::{
+            embed,
+            vm::{Vm, VmConfig},
+        };
+        let mut parent = vec![rt.classes.as_path()];
+        parent.extend(rt.libs.iter().map(PathBuf::as_path));
+        let vm = Vm::create(&VmConfig::from_env(&class_path(&parent)).unwrap()).unwrap();
+        let mut att = vm.attach().unwrap();
+        let mut env = unsafe { att.raw_env() };
+        let launch = embed::FabricLaunch {
+            jars: &[jar.to_str().unwrap().to_owned()],
+            kind: "main",
+            facts: rt.facts.to_str().unwrap(),
+            resolver: &std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap(),
+            game_version: Some("26.3"),
+        };
+        let selection = embed::select_fabric(&mut env, &launch).unwrap();
+        att.detach().unwrap();
+        let prepared = embed::prepare_fabric(&launch, selection).unwrap();
+        let mut att = vm.attach().unwrap();
+        let mut env = unsafe { att.raw_env() };
+        let (start, mut session) = embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+        session.close(&mut env);
+        att.detach().unwrap();
+        let _ = unsafe { vm.destroy() };
+        assert_eq!(start.ran, 1, "{:?}", start.failures);
+        (start.failures, start.filtered_game_mixins)
+    } else {
+        let report = rt.launch(&[&jar], "main", true, "");
+        assert_eq!(
+            report["bridge_refusals"].as_array().unwrap().len(),
+            checks.len(),
+            "{report}"
+        );
+        (
+            serde_json::from_value(report["failed"].clone()).unwrap(),
+            report["mixin"]["filtered_game_mixins"].clone(),
+        )
+    };
+    assert_eq!(failures.len(), checks.len(), "{failures:?}");
+    for (check, failure) in checks.iter().zip(failures) {
+        let expected = match *check {
+            "carrier" => "mod=ducks mixin=patch.Level target=net.minecraft.ServerLevel",
+            "mob" => "mod=ducks mixin=patch.Mob target=net.minecraft.MobCategory",
+            "access" => "mod=ducks mixin=patch.Access target=net.minecraft.MinecraftServer",
+            _ => "mod=ducks mixin=patch.Server target=net.minecraft.MinecraftServer",
+        };
+        assert!(failure.contains(expected), "{check}: {failure}");
+    }
+    assert_eq!(
+        filtered,
+        json!({"ducks":{"patch.Mob":["net.minecraft.MobCategory"],
+        "patch.Level":["net.minecraft.ServerLevel"],"patch.Server":["net.minecraft.MinecraftServer"],"patch.Access":["net.minecraft.MinecraftServer"]}})
+    );
+    if !embedded {
+        // One JVM per process. Keep the embedded launch isolated from the other tests.
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "filtered_game_interfaces_refuse_observations",
+                    "--nocapture"
+                ])
+                .current_dir(&rt.work)
+                .env("DECAF_SPIKE_FACTS", "1")
+                .env("DECAF_GAME_INTERFACE_CHILD", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}

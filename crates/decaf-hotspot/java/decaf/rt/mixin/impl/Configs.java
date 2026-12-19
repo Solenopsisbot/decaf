@@ -1,6 +1,7 @@
 package decaf.rt.mixin.impl;
 
 import decaf.rt.mixin.Weaving;
+import decaf.rt.GameMixins;
 import org.spongepowered.asm.mixin.refmap.IClassReferenceMapper;
 import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
 
@@ -235,7 +236,7 @@ final class Configs {
                     }
                 } else if (applies) {
                     droppedHere++;
-                    unwovenTargets(name, required);
+                    unwovenTargets(modId, name, required);
                 }
             }
             config.add(list, kept);
@@ -296,7 +297,60 @@ final class Configs {
         return true;
     }
 
-    private void unwovenTargets(String name, boolean required) {
+    final Map<String, Map<String, Set<String>>> filteredGame = new LinkedHashMap<>();
+    final List<GameMixins.Missing> missing = new ArrayList<>();
+
+    void gameTarget(String modId, String name, String target) {
+        if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
+                .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
+        Set<String> interfaces = new LinkedHashSet<>();
+        try {
+            ClassModel model = CLASS_FILE.parse(Service.classBytes(name));
+            // An accessor/invoker mixin is itself an interface added to its targets.
+            if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0) interfaces.add(name.replace('.', '/'));
+            for (var iface : model.interfaces()) interfaces.add(iface.asInternalName());
+            model.findAttribute(Attributes.runtimeInvisibleAnnotations()).ifPresent(a -> soft(a.annotations(), interfaces));
+            model.findAttribute(Attributes.runtimeVisibleAnnotations()).ifPresent(a -> soft(a.annotations(), interfaces));
+            for (String iface : List.copyOf(interfaces)) parents(iface, interfaces);
+        } catch (IOException | ClassNotFoundException e) {
+            throw new IllegalStateException("Cannot inspect filtered mixin " + modId + " " + name + " " + target, e);
+        }
+        if (!interfaces.isEmpty()) missing.add(new GameMixins.Missing(modId, name, target, Set.copyOf(interfaces)));
+    }
+
+    private static void soft(List<Annotation> annotations, Set<String> interfaces) {
+        for (var annotation : annotations) {
+            if (!annotation.className().equalsString("Lorg/spongepowered/asm/mixin/Implements;")) continue;
+            for (var element : annotation.elements()) {
+                if (!(element.value() instanceof AnnotationValue.OfArray array)) continue;
+                for (var item : array.values()) {
+                    if (!(item instanceof AnnotationValue.OfAnnotation nested)) continue;
+                    for (var pair : nested.annotation().elements()) {
+                        if (pair.name().equalsString("iface") && pair.value() instanceof AnnotationValue.OfClass type) {
+                            String descriptor = type.className().stringValue();
+                            interfaces.add(descriptor.substring(1, descriptor.length() - 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void parents(String name, Set<String> interfaces) throws IOException {
+        try {
+            for (var parent : CLASS_FILE.parse(Service.classBytes(name)).interfaces()) {
+                if (interfaces.add(parent.asInternalName())) parents(parent.asInternalName(), interfaces);
+            }
+        } catch (ClassNotFoundException optional) {
+            // Keep the name itself. Resolving it here would load an optional dependency.
+        }
+    }
+
+    String gameReport() {
+        return GSON.toJson(filteredGame);
+    }
+
+    private void unwovenTargets(String modId, String name, boolean required) {
         List<String> targets = targets(name);
         if (targets == null) return;
         for (String target : targets) {
@@ -304,6 +358,8 @@ final class Configs {
                 if (isGameModClass(target)) {
                     unwoven.add(target);
                     if (required) unwovenRequired.add(target);
+                } else {
+                    gameTarget(modId, name, target);
                 }
                 continue;
             }

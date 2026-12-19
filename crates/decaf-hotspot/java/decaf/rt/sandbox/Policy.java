@@ -472,7 +472,7 @@ final class Policy {
             case "java/lang/constant/ClassDesc", "java/lang/constant/ConstantDesc",
                     "java/lang/constant/MethodTypeDesc", "java/lang/Enum$EnumDesc" ->
                     name.equals("resolveConstantDesc") ? Action.GUARD : other(owner, name, type);
-            case "java/lang/Class" -> switch (name) {
+            case "java/lang/Class" -> decaf.rt.GameMixins.query(name) ? Action.GUARD : switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
                 case "getProtectionDomain" -> Action.MODEL;
                 case "newInstance" -> Action.GUARD;
@@ -530,6 +530,7 @@ final class Policy {
                 default -> other(owner, name, type);
             };
             case "java/nio/charset/CodingErrorAction" -> Action.PASS;
+            case "java/lang/reflect/Array" -> name.equals("set") ? Action.GUARD : Action.PASS;
             // hotspot-calls-r3: Proxy#getInvocationHandler is guarded in Boundary so mod/bundled
             // proxies return their exact InvocationHandler identity (dazzleconf in servercore),
             // Decaf stand-in/runtime proxies (e.g. ParallelStreams) are refused, and JDK/parent

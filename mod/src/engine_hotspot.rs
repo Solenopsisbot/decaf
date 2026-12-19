@@ -621,6 +621,7 @@ fn loaded(
     };
     let jar = Arc::new(jar);
     let mut row = JarRow::refused(&first.file, first.id.clone(), String::new());
+    row.filtered_game_mixins = Some(Arc::new(start.filtered_game_mixins));
     row.host_calls = usize::try_from(host_calls).unwrap_or(usize::MAX);
     if ran == 0 {
         row.unknown_host_calls = host.unknown_host_call_count();
@@ -3492,6 +3493,7 @@ mod tests {
                 failures: vec!["main b.B: java.lang.IllegalStateException: no".into()],
                 causes: vec![embed::FailureCause::Refused],
                 nested_entrypoints: false,
+                filtered_game_mixins: serde_json::Value::Null,
             },
             host: StdHost::default(),
             host_calls: 3,

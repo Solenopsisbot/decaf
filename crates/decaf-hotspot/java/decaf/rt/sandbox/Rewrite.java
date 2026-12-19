@@ -157,7 +157,7 @@ public final class Rewrite {
         // H6: `getClass()` through any owner is rewritten so a stand-in reports its JDK class.
         // Stage 1 (M11'/M20): `toString()` / String-returning formatters & sinks pass through
         // the same guards for direct calls and method references.
-        return site(i).action != Action.PASS || getClassCall(i)
+        return handleConversion(i) || gameInterface(i) || site(i).action != Action.PASS || getClassCall(i)
                 || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null;
     }
 
@@ -436,7 +436,37 @@ public final class Rewrite {
         return true;
     }
 
+    private static boolean handleConversion(InvokeInstruction i) {
+        return i.opcode() == Opcode.INVOKEVIRTUAL && i.owner().asInternalName().equals("java/lang/invoke/MethodHandle")
+                && (i.name().equalsString("invoke") || i.name().equalsString("asType")
+                    || i.name().equalsString("invokeWithArguments") || i.name().equalsString("bindTo"));
+    }
+
+    private static boolean gameInterface(InvokeInstruction i) {
+        return i.opcode() == Opcode.INVOKEINTERFACE && decaf.rt.GameMixins.added(i.owner().asInternalName());
+    }
+
     public boolean rewrite(CodeBuilder code, CodeElement element) {
+        // A caller compiled against an injected interface can use invokeinterface
+        // without any preceding checkcast. Keep its actual verifier stack intact.
+        if (element instanceof InvokeInstruction call && (gameInterface(call) || handleConversion(call))) {
+            int[] slots = spillArguments(code, call.typeSymbol());
+            ClassDesc guards = ClassDesc.of("decaf.rt.GameMixins");
+            if (gameInterface(call)) {
+                code.dup().ldc(call.owner().asInternalName()).invokestatic(guards,
+                        "receiver", MethodTypeDesc.of(CD_void, CD_Object, CD_String));
+            } else if (call.name().equalsString("invokeWithArguments")) {
+                code.invokestatic(guards, "generic", MethodTypeDesc.of(CD_MethodHandle, CD_MethodHandle));
+            } else if (call.name().equalsString("bindTo")) {
+                code.dup().aload(slots[0]).invokestatic(guards, "bind", MethodTypeDesc.of(CD_void, CD_MethodHandle, CD_Object));
+            } else {
+                if (call.name().equalsString("invoke")) code.ldc(call.typeSymbol());
+                else code.aload(slots[0]);
+                code.invokestatic(guards, "adapt", MethodTypeDesc.of(CD_MethodHandle, CD_MethodHandle, CD_MethodType));
+            }
+            for (int p = 0; p < slots.length; p++)
+                code.loadLocal(TypeKind.from(call.typeSymbol().parameterType(p)), slots[p]);
+        }
         // H2: refuse a counted call's placeholder before mod code observes it without a call.
         boolean guarded = placeholderUse(element);
         if (guarded && guardPlaceholder(code, element)) return true;
@@ -948,8 +978,8 @@ public final class Rewrite {
                     .invokestatic(CARRIERS, "unknownInstanceOf", UNKNOWN_INSTANCE_OF)
                     .goto_(done)
                     .labelBinding(normal)
-                    .ldc("instanceof " + target)
-                    .invokestatic(PLACEHOLDERS, "checked", CHECKED)
+                    .ldc(target)
+                    .invokestatic(CARRIERS, "checkInstanceOf", CHECK_CAST)
                     .with(t)
                     .labelBinding(done);
                 return true;
@@ -975,6 +1005,17 @@ public final class Rewrite {
 
     private record Forwarder(String name, MethodTypeDesc type, Site site, String originClass, String enumTargets) {}
 
+    private static int[] spillArguments(CodeBuilder code, MethodTypeDesc type) {
+        int count = type.parameterCount();
+        int[] slots = new int[count];
+        for (int p = count - 1; p >= 0; p--) {
+            TypeKind kind = TypeKind.from(type.parameterType(p));
+            slots[p] = code.allocateLocal(kind);
+            code.storeLocal(kind, slots[p]);
+        }
+        return slots;
+    }
+
     /**
      * A null receiver at a virtual or interface site the boundary links must raise the JVM's own
      * {@code NullPointerException} at the call, with the helpful message unsandboxed code gets
@@ -986,12 +1027,7 @@ public final class Rewrite {
     private static void nullGuard(CodeBuilder code, InvokeInstruction i) {
         MethodTypeDesc type = i.typeSymbol();
         int count = type.parameterCount();
-        int[] slots = new int[count];
-        for (int p = count - 1; p >= 0; p--) {
-            TypeKind kind = TypeKind.from(type.parameterType(p));
-            slots[p] = code.allocateLocal(kind);
-            code.storeLocal(kind, slots[p]);
-        }
+        int[] slots = spillArguments(code, type);
         Label present = code.newLabel();
         code.dup();
         code.ifnonnull(present);

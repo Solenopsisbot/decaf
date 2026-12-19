@@ -1,6 +1,7 @@
 package decaf.rt.sandbox;
 
 import decaf.rt.Bridge;
+import decaf.rt.GameMixins;
 import decaf.rt.ModClassLoader;
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -1238,7 +1239,8 @@ public final class Boundary {
                 MethodHandle test = Handles.REFLECTION_PASSES.bindTo(this)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0), Object.class));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
-            } else if (plan == Action.GUARD && !isStatic && owner.equals("java/lang/Class") && !name.equals("newInstance")) {
+            } else if (plan == Action.GUARD && !isStatic && owner.equals("java/lang/Class") && !name.equals("newInstance")
+                    && !GameMixins.query(name)) {
                 MethodHandle test = Handles.CLASS_REFLECTION_PASSES.bindTo(name)
                         .asType(MethodType.methodType(boolean.class, type.parameterType(0)));
                 callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
@@ -1507,6 +1509,14 @@ public final class Boundary {
                     return counted(owner, name, desc, result);
                 } else {
                     Object target = args.length > 1 ? args[1] : null;
+                    if (GameMixins.reflective(member)) GameMixins.conversions(member, name, args);
+                    if (name.equals("invoke") && member.getDeclaringClass() == Class.class
+                            && GameMixins.query(member.getName()) && target instanceof Class<?> cls) {
+                        // Use the checked snapshot even if a caller mutates the supplied array.
+                        Object[] supplied = args[2] instanceof Object[] a ? a.clone() : null;
+                        args[2] = supplied;
+                        GameMixins.observe(member.getName(), cls, supplied != null && supplied.length == 1 ? supplied[0] : null);
+                    }
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
                     if (name.equals("invoke") && decision.action == Action.MODEL
@@ -1640,6 +1650,16 @@ public final class Boundary {
                 if (name.equals("findClass") && args[1] instanceof String className && DecafNames.unsupportedLookup(className)) {
                     throw Bridge.refuse(owner + "#" + name + desc + " " + className);
                 }
+                if (!mixinLookup && name.equals("unreflect") && args[1] instanceof Method method
+                        && method.getDeclaringClass() == Class.class && GameMixins.query(method.getName())) {
+                    return GameMixins.guard((MethodHandle) (Object) originalArray.invokeExact(args), method.getName(), null);
+                }
+                if (!mixinLookup && args.length > 2 && args[2] instanceof String query && GameMixins.query(query)
+                        && (name.equals("findVirtual") && args[1] == Class.class
+                            || name.equals("bind") && args[1] instanceof Class<?>)) {
+                    return GameMixins.guard((MethodHandle) (Object) originalArray.invokeExact(args), query,
+                            name.equals("bind") ? (Class<?>) args[1] : null);
+                }
                 if (args[1] instanceof Member target) {
                     // Review round 3: `unreflect(Object.class.getMethod("getClass"))` is the
                     // handle `findVirtual` counts below: it would see a stand-in's own class.
@@ -1739,6 +1759,9 @@ public final class Boundary {
                         return MixinNodes.getter((MethodHandle) (Object) originalArray.invokeExact(args));
                     }
                 }
+            } else if (isStatic && owner.equals("java/lang/reflect/Array") && name.equals("set")) {
+                if (args[0] instanceof Object[] array && (int) args[1] >= 0 && (int) args[1] < array.length)
+                    GameMixins.check(array.getClass().componentType(), args[2]);
             } else if (isStatic && owner.equals("java/lang/reflect/Proxy") && name.equals("getInvocationHandler")) {
                 // hotspot-calls-r3 (docs/hotspot/sandbox.md, "Proxy#getInvocationHandler"):
                 // return the exact InvocationHandler identity for proxies whose handler belongs to
@@ -1812,6 +1835,7 @@ public final class Boundary {
                     throw Bridge.refuse(internal(target) + "#<init>()V");
                 }
             } else if (receiver instanceof Class<?> target) {
+                if (GameMixins.query(name)) GameMixins.observe(name, target, args.length > 1 ? args[1] : null);
                 if (!classReflectionPasses(name, target)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
@@ -2222,6 +2246,8 @@ public final class Boundary {
 
         private boolean reflectionPasses(Member member, Object receiver) {
             if (member == null || FileStreams.standIn(receiver)) return false;
+            if (member.getDeclaringClass() == Class.class && GameMixins.query(member.getName())
+                    || GameMixins.reflective(member)) return false;
             if (member instanceof Field && member.getName().equals("classNode")
                     && MixinNodes.models(member.getDeclaringClass(), member.getName())) return false;
             var decision = reflectionRule(member).decision(receiver);

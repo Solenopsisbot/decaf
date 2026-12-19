@@ -762,6 +762,30 @@ game mixins. Phase 1's value is that mod targets are now **exact** instead of re
 becomes a correct answer. Grade movement on H8 is limited for the same reason (see
 [Corpus parity](#corpus-parity)).
 
+### Observing an omitted interface on HotSpot
+
+The CLI reports `mixin.filtered_game_mixins`, keyed by mod ID and then mixin class, with a list of
+binary target names. The embedded launcher carries the same map on `FabricStart` and writes it once
+on the primary pack row as `filtered_game_mixins`. It includes nested providers. This records the
+selected side's filtering decisions before plugin vetoes, plus game targets discovered in plugin
+selection. A row does not prove a callback ran.
+
+A parent shim lacks interfaces that Fabric would add before class definition. A JVM cast could
+therefore throw a catchable `ClassCastException`, or a type test return false and silently select a
+fallback. `GameMixins` indexes the declared interfaces, their parents, soft interfaces and interface
+mixins by name before plugin execution. The index remains installed for live listeners. An observation
+of a missing relationship raises a counted `Refused` naming the provider, mixin and target. The usual
+stage guard also sees a swallowed refusal. Tests against a subclass see its base's missing interface,
+while `getInterfaces` observes only the direct declarations on the class queried. Null operands,
+unrelated types and existing assignability keep their ordinary behaviour.
+
+The CLI and embedded fixture `filtered_game_interfaces_refuse_observations` covers an enum,
+a server subclass and a level carrier. It exercises bytecode casts, tests, pattern switches, Class
+queries, method references, reflection, handle conversions and typed array stores. The interpreter's
+model of a game interface does not establish JVM interface identity on a parent shim.
+
+### Game target categories
+
 Game classes are never woven in phase 1, because a game class's body is a native into Decaf's host. The game itself
 runs in Rust, so weaving the shim would change nothing the game executes. Each game-target mixin falls into one of
 three classes:
