@@ -4275,6 +4275,21 @@ mod tests {
             );
             assert_eq!(bridge::with(|s| s.refusals.len()), n + 1);
         }
+        // Without a dispatch owner, only the trusted test hook can create
+        // the inline pools used by the dropped-task probes.
+        let hooks = env.new_string("decaf.threads.test.hooks").unwrap();
+        let enabled = env.new_string("1").unwrap();
+        let previous = env
+            .call_static_method(
+                "java/lang/System",
+                "setProperty",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&hooks), JValue::Object(&enabled)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        assert!(previous.is_null());
         // A discarded runAsync result needs no Java carrier. The callback stays
         // blocked and every invocation still charges the original key, the calling
         // context and the file epoch. Reuse discardRun with different operands to
@@ -4399,6 +4414,13 @@ mod tests {
                 }
             });
         }
+        env.call_static_method(
+            "java/lang/System",
+            "clearProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&hooks)],
+        )
+        .unwrap();
         // Probes whose interpreter answer became a refusal with #705, and the
         // counted call each refusal names. See the comment in the loop below.
         // Each probe the interpreter refuses since #705, the call it refuses, and
