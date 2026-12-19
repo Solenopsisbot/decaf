@@ -1269,6 +1269,31 @@ mod tests {
     }
 
     #[test]
+    fn verified_block_counts_intercepted_constructor_defaults() {
+        let hooks = BlockHooks {
+            register: true,
+            ..Default::default()
+        };
+        for name in [
+            "Block",
+            "SlabBlock",
+            "RotatedPillarBlock",
+            "WallBlock",
+            "CropBlock",
+            "SnowLayerBlock",
+        ] {
+            let owner = format!("net/minecraft/world/level/block/{name}");
+            let ctor = member(&owner, "<init>", PROPS_CTOR);
+            assert_eq!(
+                hooks.intercepted_calls(&ctor),
+                if name == "Block" { 1 } else { 2 },
+                "{name}"
+            );
+            assert_eq!(BlockHooks::default().intercepted_calls(&ctor), 0);
+        }
+    }
+
+    #[test]
     fn verified_block_fence_declaration_respects_the_default_hook() {
         let owner = "sample/Fence#01";
         for hooked in [false, true] {
