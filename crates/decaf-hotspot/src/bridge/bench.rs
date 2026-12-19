@@ -2140,6 +2140,26 @@ mod tests {
         super::super::scope(&mut env, |env| {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let armor = "net/minecraft/world/item/equipment/ArmorType";
+            for (field, text) in [
+                ("HELMET", "helmet"),
+                ("CHESTPLATE", "chestplate"),
+                ("LEGGINGS", "leggings"),
+                ("BOOTS", "boots"),
+                ("BODY", "body"),
+            ] {
+                let raw = env
+                    .get_static_field(armor, field, format!("L{armor};"))
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let expected = super::super::intern_string(env, text).unwrap();
+                let actual = env
+                    .call_method(&raw, "getName", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&actual, &expected).unwrap(), "{field}");
+            }
             let variant = "net/minecraft/data/BlockFamily$Variant";
             for (field, text) in [
                 ("SIGN", "sign"),

@@ -1,8 +1,9 @@
-//! Two 26.3 methods whose operands and results are already JVM constants.
+//! 26.3 methods whose operands and results are already JVM constants.
 //! Match the live parent field, so a name in another loader cannot qualify.
 use super::*;
 
 const VARIANT: &str = "net/minecraft/data/BlockFamily$Variant";
+const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 
@@ -83,7 +84,7 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let r = &route.member;
-        if !matches!(r.owner.as_str(), VARIANT | GROUP)
+        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR)
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -98,6 +99,22 @@ impl State {
             r.descriptor.as_str(),
             count,
         ) {
+            // ArmorType.getName reads the string literal stored by
+            // <clinit> at 12, 32, 52, 72 and 92 respectively.
+            (RouteKind::Virtual, ARMOR, "getName", "()Ljava/lang/String;", 0) => {
+                let Some(name) = self.block_enum_name(env, recv, ARMOR)? else {
+                    return Ok(None);
+                };
+                let literal = match name.as_str() {
+                    "HELMET" => "helmet",
+                    "CHESTPLATE" => "chestplate",
+                    "LEGGINGS" => "leggings",
+                    "BOOTS" => "boots",
+                    "BODY" => "body",
+                    _ => return Ok(None),
+                };
+                intern_string(env, literal)?
+            }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {
                     return Ok(None);
