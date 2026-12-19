@@ -614,6 +614,40 @@ mod tests {
     }
 
     #[test]
+    fn simple_registry_counts_a_fresh_object_at_an_occupied_location() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let registry = host
+            .register_simple_registry(
+                &host_ids::registry_key_of("demo:types"),
+                &crate::runtime::callback_marker::test_token("bootstrap"),
+            )
+            .unwrap();
+        let register = MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: "register".into(),
+            descriptor: "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;".into(),
+        };
+        let id = host_ids::identifier_of_text("demo:occupied");
+        let first = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#01"));
+        let fresh = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#02"));
+        let args = [registry.clone(), id.clone(), first.clone()];
+        assert_eq!(host.invoke(&register, &args).unwrap(), first);
+        // MappedRegistry.register rejects the duplicate key even though byValue
+        // has never seen the second object. Count before recording any row.
+        let duplicate = [registry.clone(), id, fresh];
+        assert!(!host.accept_simple_registration(&register, &registry, &duplicate));
+        assert!(matches!(
+            host.invoke(&register, &duplicate),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(host.registrations().len(), 1);
+        assert_eq!(registry_contents::values(&host, "demo:types"), vec![first]);
+    }
+
+    #[test]
     fn simple_registry_rejects_unproven_or_conflicting_inputs() {
         let mut host = StdHost::new().with_real_fabric_selection();
         let callback = crate::runtime::callback_marker::test_token("bootstrap");

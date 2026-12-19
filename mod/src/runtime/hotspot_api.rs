@@ -3138,6 +3138,13 @@ mod tests {
             "networkSynchronized",
             &format!("(Ljava/lang/Object;)L{BUILDER};"),
         );
+        let erased_persistent = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "persistent",
+            &format!("(Ljava/lang/Object;)L{BUILDER};"),
+        );
         let sibling = bind(
             &mut routes,
             Access::Virtual,
@@ -3328,6 +3335,9 @@ mod tests {
             let cleared = ctx.call(build, Some(&b), &[])?;
             let Some(RegistryDeclaration::Custom { properties, .. }) = ctx.host().content_builders.component_declaration(jar_object::object_key(&cleared).unwrap()) else { panic!() };
             assert!(!properties.contains_key("persistent") && !properties.contains_key("codec"));
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(
+                erased_persistent, Some(&b), std::slice::from_ref(&null)
+            )?));
             let erased_result = ctx.call_keeping_placeholder(erased, Some(&b), std::slice::from_ref(&null))?;
             assert!(is_unknown_value(&erased_result));
             assert_eq!(ctx.call(network, Some(&b), &[null])?, b);
