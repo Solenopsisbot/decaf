@@ -460,6 +460,18 @@ impl StdHost {
             value(&entry.registry, out);
             value(&entry.bootstrap, out);
         }
+        // The intrusive map holds its product even before registration.
+        for holder in &self.block_entity_holders {
+            for root in holder.roots() {
+                value(root, out);
+            }
+        }
+        // Only the current bootstrap callback retains its verified codecs.
+        if let Some(write) = &self.mapper_write {
+            for codec in write.codecs() {
+                value(codec, out);
+            }
+        }
         // The `BlockPlaceContext` snapshots of the placements running now:
         // each is released when its invocation ends (#635), so this roots a
         // snapshot only while the jar can reach it through the call.
@@ -3481,6 +3493,23 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_block_entity_product_survives_while_its_holder_is_retained() {
+        let mut host = StdHost::new();
+        host.real_fabric_selection = true;
+        let mut heap = JavaHeap::default();
+        let key = "net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType#1";
+        let product = crate::jar_object::handle(key.to_owned());
+        host.begin_block_entity(&product, std::sync::Arc::new(true.into()))
+            .unwrap();
+        heap.fields.insert(field(key, "data"), Value::Int(42));
+        collect(&mut heap, &mut host, &[]);
+        assert_eq!(objects(&heap), vec![key]);
+        host.block_entity_holders.clear();
+        collect(&mut heap, &mut host, &[]);
+        assert!(objects(&heap).is_empty());
+    }
+
+    #[test]
     fn entity_registration_handles_follow_callback_collection_roots() {
         let mut host = StdHost::new();
         let mut heap = JavaHeap::default();
@@ -3653,6 +3682,8 @@ mod tests {
             "registrations",
             "registered_locations",
             "simple_registries",
+            "block_entity_holders",
+            "mapper_write",
             "placement_contexts",
             "placement_arrays",
             "content_builders",
@@ -3762,6 +3793,10 @@ mod tests {
             "level_sound",
         ];
         const HOLDS_NO_OBJECT: &[&str] = &[
+            // Static registry ids and hook state, and a method plus two offsets.
+            "root_additions",
+            "root_add_hooks_exposed",
+            "game_file_proof",
             // The collection-store generation already covered by saturation.
             "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).

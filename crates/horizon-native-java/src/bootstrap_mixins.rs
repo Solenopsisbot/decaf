@@ -222,6 +222,10 @@ pub(super) struct MapperWrite {
 }
 
 impl MapperWrite {
+    pub(super) fn codecs(&self) -> &[Value] {
+        &self.enum_codecs
+    }
+
     fn watch(plan: &MixinInjectionPlan) -> Option<Self> {
         (plan.target.name == "bootstrap"
             && matches!(

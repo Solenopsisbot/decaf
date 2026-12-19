@@ -317,6 +317,12 @@ pub(crate) struct BlockEntityHolder {
     uninterrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl BlockEntityHolder {
+    pub(super) fn roots(&self) -> [&Value; 2] {
+        [&self.product, &self.reference]
+    }
+}
+
 impl StdHost {
     /// Called by the verified BlockEntityType constructor route, after the
     /// constructor charge. No other jar object can claim the reference.
