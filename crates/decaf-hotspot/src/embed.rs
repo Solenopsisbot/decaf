@@ -42,7 +42,7 @@ pub mod vanilla_commands;
 pub struct FabricLaunch<'a> {
     /// The root jars, as files. Nested jars are selected and copied by the loader.
     pub jars: &'a [String],
-    /// The stages to run: `fabric` is `main` then `server`; see `loader::fabric::stages`.
+    /// `fabric` runs main then server, `fabric-client` main then client.
     pub kind: &'a str,
     /// The facts file the shims on the VM's class path were generated from. Route ids are
     /// positions in it, so it must be the one that generated those shims.
@@ -329,6 +329,25 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Check what the resolver actually prepared before the owner starts it.
+    pub fn production_client_plan(
+        &self,
+        config_key: &str,
+        load_late: Option<&str>,
+    ) -> Result<(usize, usize, usize), String> {
+        let entries = &self.plan.entries;
+        let main = entries
+            .iter()
+            .take_while(|(stage, _)| stage == "main")
+            .count();
+        if !self.plan.matches_production_client(config_key, load_late)
+            || entries[main..].iter().any(|(stage, _)| stage != "client")
+        {
+            return Err("unexpected embedded Fabric production client plan".into());
+        }
+        Ok((self.selected_roots.len(), main, entries.len() - main))
+    }
+
     /// Use the same deadline for supervision as for selection and entrypoint dispatch.
     pub fn with_start_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.start_deadline = Some(deadline);

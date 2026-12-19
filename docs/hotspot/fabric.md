@@ -250,6 +250,33 @@ map reads counted. A successful Mixin selection can still have plugin errors.
 Loader 0.20.1's Mixin `PluginHandle` logs a linkage error during plugin
 initialization, drops the plugin and continues with the config's listed mixins.
 
+### Embedded client recipe
+
+Use the client array above and the matching runtime, Fabric release shims,
+facts and resolver classpath from the embedded server setup. Set `CP` to
+the full client classpath including both Java libraries in the order above.
+In an integrated client process, export these inputs before starting Sunrise.
+
+```bash
+test "${pack[6]}" = --fabric-production-client || exit 1
+export DECAF_ENGINE=hotspot DECAF_HOTSPOT_CP="$CP"
+export DECAF_FABRIC_PRODUCTION_CLIENT=1
+export DECAF_FABRIC_LOAD_LATE="${pack[1]}"
+export DECAF_FABRIC_CONFIG="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${pack[3]}" "${pack[5]}")"
+```
+
+Copy the 198 roots starting at `${pack[7]}` with the same numbered prefixes
+as on the server. The owner checks that both production properties are absent
+in the running JVM before asking Fabric to select the pack. Even a value of
+`false` fails the check. An unset flag or `0` retains server selection.
+Other flag values decline the pack.
+
+For the settled pack, check the owner log for 198 selected roots, 213 main
+declarations followed by 170 client declarations, the config digest and the
+five late IDs. Check the dispatch results separately. The interpreter skips
+its own client pass for this pack. Client callbacks outside the embedded
+dispatcher remain counted.
+
 ## Loader contract
 
 The real Fabric Loader 0.20.1 selects every Fabric launch's mods ("The real resolver", below). Decaf does not choose among candidates, versions or aliases itself: it reads the jars Fabric selected, roots and nested, and refuses when its own reading of one differs from Fabric's (another id or version). The selected archives supply bytes, classes, resources, metadata and services to one host and one Java mod class loader. That loader finds a class or resource through a package index (`decaf.rt.JarIndex`) that returns `URLClassLoader`'s own answer in `URLClassPath`'s order, and after resolve the host keeps the linked classes' bytes rather than their parsed form ([scale.md](scale.md), scale-2).

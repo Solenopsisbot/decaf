@@ -209,8 +209,8 @@ impl std::fmt::Display for Row {
 }
 
 /// Why the client pass refuses a jar of a pack the HotSpot engine holds.
-pub(crate) const CLIENT_ON_HOTSPOT: &str = "the pack runs on HotSpot, and its client side is not \
-     built there: none of its Java runs on the interpreter (one pack, one engine)";
+pub(crate) const CLIENT_ON_HOTSPOT: &str = "the pack is reserved for HotSpot, and the separate client pass is \
+     disabled on the interpreter (one pack, one engine)";
 
 impl State {
     #[cfg(test)]
@@ -241,8 +241,8 @@ impl State {
         };
         for (file, bytes) in files {
             // A jar of a pack the HotSpot engine holds runs none of its Java here: no client
-            // entrypoint, no bootstrap Mixin callback (H10 in-game review M1). The client pass on
-            // HotSpot is not built, so its client side is refused, never interpreted.
+            // entrypoint, no bootstrap Mixin callback (H10 in-game review M1). An embedded
+            // production client already runs its client stage on the same JVM as main.
             if !crate::engine::client_may_interpret(&file) {
                 self.refused.push(Row::refused(
                     &file,
