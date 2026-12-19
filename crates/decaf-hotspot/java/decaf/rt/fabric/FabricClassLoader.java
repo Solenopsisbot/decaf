@@ -610,7 +610,8 @@ final class FabricClassLoader extends ModClassLoader {
         try {
             weaving.start();
         } finally {
-            weaveTargets(weaving.keptTargets());
+            var artifact = weaving.artifact();
+            weaveTargets(weaving.keptTargets(), artifact == null ? null : artifact.digest());
             Scale.end(Scale.MIXIN_SELECT);
         }
     }

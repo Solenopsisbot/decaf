@@ -328,6 +328,51 @@ then. The set holds:
   when selection ends too, since the library can use the class without any mod loading it;
 - the counted-call cases above.
 
+### Launch selection API
+
+Use `decaf_hotspot::mixin_selection::current(env)` after Fabric selection. It reads
+`decaf.rt.fabric.Entrypoints.mixinSelection()`, the immutable JSON snapshot published by
+`Weaving.artifact()`. The CLI exposes the same object in `mixin.selection_artifact`.
+`Selection::from_artifact` parses that field from a trusted runtime report. A missing weaver,
+an incomplete boot or an error provides no evidence for suppressing a hook. Fetch once for
+a stable selection, outside a host-call loop. Invalidate at re-selection and launch teardown.
+Never share snapshots across loaders.
+
+`Selection::entries()` contains one decision per provider, config resource path, mixin
+internal name and target internal name. Keep the tuple intact. Joining sets of mixins and
+targets per config would assign unrelated hooks to a class. Multi-target declarations may
+have different votes on each target. The snapshot includes plugin additions discovered by
+the processor, even if absent from the static inventory.
+
+| State | Evidence | Guard treatment |
+|---|---|---|
+| `prepared` | Sponge's prepared MixinInfo names the target | Include the hook. Selection alone does not prove application. |
+| `vetoed` | A recorded negative shouldApplyMixin result on this pair | Skip only this contribution when `exact_veto` returns true. |
+| `filtered` | The ownership or compatibility filter kept it from Sponge | Keep the declaration. A filtered game hook has no observed veto. |
+| `unresolved` | No conclusive preparation or veto, possibly an unreadable or absent target | Keep it. Treat `?` as unknown. |
+
+`config_exact(path)` reports the config-level count analysis. Check each entry's
+`exact` and `reason` for the actual decision. An unobserved callback is never an exact
+negative. With skipped declarations an opaque selector cannot establish an exact veto
+even if it made no counted call. Conflicts, unknowns and late changes also fail closed.
+
+For the blocks and file-inert guards, start with the static inventory plus observed additions.
+For each candidate, use `selection.exact_veto(provider, config, mixin, target)`. A false result,
+an absent snapshot, a decoding error or an unmatched entry preserves the existing guard.
+One veto says nothing about a second hook, a different target, or a different config.
+Keep method, descriptor, field, inheritance and side-effect checks in the consumers.
+Neither consumer is changed here.
+
+The version 1 payload has `data.current`, `data.configs` (config to uncertainty reason,
+empty for clean), and `data.entries`. The top-level `digest` is SHA-256 over the runtime's
+UTF-8 serialization of `data`. Use the supplied `Selection::digest()` together with the
+consumer's other inputs, including class bytes and policy. Re-serializing parsed JSON may
+change the order of keys. The H6 rewrite cache includes the digest in its existing
+`~mixin-selection` dependency on every rewrite. Late selection invalidates the snapshot,
+bypasses the cache, and publishes diagnostic rows with `current=false` and no exact
+decisions. The regression `selection_artifact_keys_the_cache_by_veto_certainty` changes
+only certainty while the prepared set remains empty.
+
 ### Fabric fidelity
 
 | Matches Fabric Loader 0.20.1 | Differs, and how it is handled |

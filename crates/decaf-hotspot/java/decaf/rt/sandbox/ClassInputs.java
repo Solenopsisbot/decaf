@@ -161,11 +161,13 @@ public final class ClassInputs {
      * H7: the selected weave's targets (internal names), each with a digest of the mixins
      * Mixin will apply to it. Ends {@link #selecting}.
      */
-    public void kept(Map<String, String> targets) {
+    public void kept(Map<String, String> targets, String decisions) {
         Map<String, String> previous = kept;
         kept = Map.copyOf(targets);
         var lines = new java.util.TreeSet<String>();
         kept.forEach((name, mixins) -> lines.add(name + "=" + mixins));
+        // Kept targets alone cannot distinguish an exact veto from a counted one.
+        lines.add("~decisions=" + decisions);
         selection = digest(String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         // A value computed before now named the old weave.
         previous.keySet().forEach(hashes::remove);

@@ -577,10 +577,11 @@ public class ModClassLoader extends URLClassLoader {
      * them by that value, never as implied by the jar, and H6 fails closed on a call it
      * cannot resolve through one (see Rewrite).
      */
-    protected void weaveTargets(java.util.Map<String, String> targets) {
+    protected void weaveTargets(java.util.Map<String, String> targets, String decisions) {
         var internal = new java.util.HashMap<String, String>();
         targets.forEach((name, mixins) -> internal.put(name.replace('.', '/'), mixins));
-        inputs.kept(internal);
+        if (decisions == null) inputs.bypassCache();
+        inputs.kept(internal, decisions);
     }
 
     /**
@@ -589,8 +590,7 @@ public class ModClassLoader extends URLClassLoader {
      * and those this launch stored, were made for the first selection.
      */
     protected void weaveReselected(java.util.Map<String, String> targets) {
-        weaveTargets(targets);
-        inputs.bypassCache();
+        weaveTargets(targets, null);
     }
 
     /**

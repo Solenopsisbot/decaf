@@ -89,6 +89,10 @@ public interface Weaving {
      */
     Map<String, String> keptTargets();
 
+    /** Immutable, versioned per-launch decisions. Null until successful selection. */
+    record Artifact(String digest, String json) {}
+    default Artifact artifact() { return null; }
+
     /**
      * Realpack-r20 (docs/hotspot/fabric-api-audit.md): one row per mixin that applies on this
      * side, kept or not ({@code modId \t mixin \t targets \t names}), or null when they are not

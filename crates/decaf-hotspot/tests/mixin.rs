@@ -3134,6 +3134,89 @@ fn scoped_selection_unbalanced_callback_keeps_global_fallback() {
     assert!(counted(&report, "demo/Target"), "{report}");
 }
 
+/// Identical jar, side, prepared set and class bytes. A counted call changes
+/// only the certainty of the negative vote. Old warm entries must miss.
+#[test]
+fn selection_artifact_keys_the_cache_by_veto_certainty() {
+    use decaf_hotspot::mixin_selection::{Selection, State};
+    let work = work("decision-key");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plugin("", "if (System.identityHashCode(new Object()) == 1) new Date(); return false;")),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+        ("demo/mixin/Game.java", r#"package demo.mixin; @org.spongepowered.asm.mixin.Mixin(targets="net.minecraft.server.MinecraftServer") public class Game {}"#),
+    ]);
+    let build = |file, mixins: &str| {
+        rt.jar(
+        file,
+        json!({"schemaVersion":1,"id":"flip","version":"1","mixins":["flip.json"],"entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target","demo/Observe","demo/Plug","demo/mixin/OnlyMixin","demo/mixin/Game"],
+        vec![("flip.json", mixins.as_bytes().to_vec())],
+    )
+    };
+    let jar = build(
+        "flip.jar",
+        r#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#,
+    );
+    let mixed = build(
+        "mixed.jar",
+        r#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin","Game"]}"#,
+    );
+    let report = rt.launch(&[&mixed], "main", true, "-Ddecaf.rewrite.cache=off");
+    let guarded = Selection::from_artifact(&report["mixin"]["selection_artifact"]).unwrap();
+    assert!(guarded.config_exact("flip.json"));
+    assert!(!guarded.exact_veto("flip", "flip.json", "demo/mixin/OnlyMixin", "demo/Target"));
+    assert!(guarded.entries().iter().any(|e| e.state == State::Filtered
+        && !e.exact
+        && e.target == "net/minecraft/server/MinecraftServer"));
+    let cache = work.0.join("decisions");
+    let launch = |dirty| {
+        let flags = if dirty {
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+        } else {
+            ""
+        };
+        let report = rt.launch(
+            &[&jar],
+            "main",
+            true,
+            &format!("-Ddecaf.rewrite.cache={} {flags}", cache.display()),
+        );
+        assert_eq!(observed(&report), "count=5", "{report}");
+        let artifact = &report["mixin"]["selection_artifact"];
+        let selection = Selection::from_artifact(artifact).expect("valid artifact");
+        assert_eq!(
+            selection.exact_veto("flip", "flip.json", "demo/mixin/OnlyMixin", "demo/Target"),
+            !dirty,
+            "{artifact}"
+        );
+        assert!(!selection.exact_veto("flip", "other.json", "demo/mixin/OnlyMixin", "demo/Target"));
+        assert_eq!(selection.config_exact("flip.json"), !dirty);
+        assert!(
+            selection
+                .entries()
+                .iter()
+                .any(|e| e.state == State::Vetoed && e.exact != dirty)
+        );
+        (
+            selection.digest().to_string(),
+            report["scale"]["rewrite_cache_hits"].as_u64().unwrap(),
+        )
+    };
+    let (clear, _) = launch(false);
+    let (same, hits) = launch(false);
+    assert_eq!(same, clear);
+    assert!(hits > 0);
+    let (uncertain, hits) = launch(true);
+    assert_ne!(uncertain, clear);
+    assert_eq!(hits, 0, "reused an exact veto after a count");
+    assert_eq!(launch(true).0, uncertain);
+}
+
 /// A plugin's `shouldApplyMixin` reads a counted reference call: `Integer.getInteger` answers
 /// a #705 placeholder, which the sandbox refuses where it would reach the plugin, naming the
 /// call (the interpreter refuses the same call at the plugin's `!= null`). Mixin's selection
@@ -3822,6 +3905,18 @@ fn plugin_get_mixins_targets_are_kept() {
     );
     for stage in ["a", "b", "c"] {
         let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        let selection = decaf_hotspot::mixin_selection::Selection::from_artifact(
+            &report["mixin"]["selection_artifact"],
+        )
+        .unwrap();
+        assert!(
+            selection.entries().iter().any(|e| e.state
+                == decaf_hotspot::mixin_selection::State::Prepared
+                && e.exact
+                && e.mixin == "demo/mixin/BagMixin"
+                && e.target == "demo/Bag"),
+            "{report}"
+        );
         assert_stream_not_real(&report);
     }
 }
@@ -4177,6 +4272,17 @@ fn late_config_from_an_entrypoint_is_read_before_the_next_rewrite() {
     );
     for stage in ["k", "l"] {
         let report = rt.launch(&[&jar], stage, true, "-Ddecaf.rewrite.cache=off");
+        let selection = decaf_hotspot::mixin_selection::Selection::from_artifact(
+            &report["mixin"]["selection_artifact"],
+        )
+        .unwrap();
+        assert!(
+            selection
+                .entries()
+                .iter()
+                .any(|e| e.config == "late.mixins.json" && e.target == "demo/Bag" && !e.exact)
+        );
+        assert!(selection.entries().iter().all(|e| !e.exact));
         assert_stream_not_real(&report);
         assert!(counted(&report, "demo/Bag"), "{report}");
     }

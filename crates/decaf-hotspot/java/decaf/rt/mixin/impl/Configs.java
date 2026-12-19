@@ -81,6 +81,7 @@ final class Configs {
 
     // Preserve vetoed declarations as well as Mixin's eventual prepared targets.
     final Map<String, Set<String>> declarations = new LinkedHashMap<>();
+    final Map<String, Set<String>> filtered = new LinkedHashMap<>();
     final Map<String, Set<String>> offered = new LinkedHashMap<>();
     final List<Selected> selected = new ArrayList<>();
     /** Mod classes a mixin left out of the weave also targets: every load counts. */
@@ -225,6 +226,7 @@ final class Configs {
                     }
                 } else if (applies) {
                     droppedHere++;
+                    filtered.computeIfAbsent(path, k -> new LinkedHashSet<>()).add(name);
                     unwovenTargets(modId, name, required);
                 }
             }

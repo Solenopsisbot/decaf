@@ -160,6 +160,13 @@ public final class Entrypoints {
         return weaving == null ? null : weaving.summary();
     }
 
+    /** Host API. A missing or failed weaver supplies no evidence of absence. */
+    public static String mixinSelection() {
+        if (!(Driver.loader instanceof FabricClassLoader loader) || loader.weaving == null) return null;
+        var artifact = loader.weaving.artifact();
+        return artifact == null ? null : artifact.json();
+    }
+
     public static int[] refusedCounts() {
         return ((FabricClassLoader) Driver.loader).refusedCounts();
     }

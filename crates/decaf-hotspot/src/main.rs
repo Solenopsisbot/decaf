@@ -39,6 +39,7 @@ pub use loader::exact::{ExactShim, LOADER_EXACT_SHIMS};
 pub use loader::fabric_view;
 /// H7: Mixin on HotSpot (docs/hotspot/mixin.md).
 mod mixin;
+pub mod mixin_selection;
 #[path = "bin/parity.rs"]
 mod parity;
 mod sandbox;

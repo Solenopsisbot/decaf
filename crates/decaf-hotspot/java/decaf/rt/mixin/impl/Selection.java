@@ -34,6 +34,23 @@ final class Selection {
     }
 
     private record Frame(String path, String phase) {}
+    private final Decisions decisions = new Decisions();
+
+    void decision(boolean accepted, String target, String mixin) {
+        Frame frame = stack.peek();
+        if (frame == null || !frame.phase.equals("shouldApplyMixin")) incomplete = true;
+        else decisions.vote(frame.path, mixin, target, accepted);
+    }
+
+    void beginRead() { decisions.beginRead(); }
+
+    decaf.rt.mixin.Weaving.Artifact artifact(Configs configs, boolean late) {
+        for (var entry : rows.entrySet()) {
+            var row = entry.getValue();
+            decisions.include(configs, entry.getKey(), row.mod, row.plugin, row.mixins, row.reason);
+        }
+        return decisions.freeze(!late && finished && !incomplete);
+    }
     private final Map<String, Row> rows = new LinkedHashMap<>();
     private final ArrayDeque<Frame> stack = new ArrayDeque<>();
     private final Set<String> uncertain = new LinkedHashSet<>();
@@ -55,7 +72,9 @@ final class Selection {
         }
     }
 
-    void selected(org.spongepowered.asm.mixin.extensibility.IMixinConfig config, String mixin, List<String> targets) {
+    void selected(org.spongepowered.asm.mixin.extensibility.IMixinConfig config, String mixin,
+                  List<String> targets, List<String> prepared) {
+        decisions.prepared(config.getName(), mixin, prepared);
         var row = rows.computeIfAbsent(config.getName(), k -> {
             var dynamic = new Row("?", null);
             dynamic.reason = finished ? "late config" : "dynamic config";

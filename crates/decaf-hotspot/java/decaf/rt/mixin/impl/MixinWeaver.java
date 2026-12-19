@@ -87,6 +87,11 @@ public final class MixinWeaver implements Weaving {
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
     private final Selection selection;
+    private volatile Artifact artifact;
+
+    @Override public Artifact artifact() {
+        return started && failure == null ? artifact : null;
+    }
     /** B1: whether a non-builtin IExtension + game/parent-target mixin was counted for this launch. */
     private boolean h5aExtensionCounted;
     /** N1: whether {@link #readSelection} saw any selected mixin with a game or parent target. */
@@ -293,6 +298,7 @@ public final class MixinWeaver implements Weaving {
         }
         selectionCounted = countedHere() != counted;
         selection.finish(selectionCounted, candidates);
+        artifact = selection.artifact(configs, false);
         for (String target : candidates) {
             if (selection.uncertain(target) && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
         }
@@ -365,6 +371,7 @@ public final class MixinWeaver implements Weaving {
     @SuppressWarnings("unchecked")
     private void readSelection() throws ReflectiveOperationException {
         Map<String, java.util.TreeSet<String>> kept = new java.util.LinkedHashMap<>();
+        selection.beginRead();
         List<Object> selected = selectedConfigs();
         selectedRead = selected.size();
         for (Object mixinConfig : selected) {
@@ -405,7 +412,7 @@ public final class MixinWeaver implements Weaving {
                     }
                 }
                 selection.selected((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig,
-                        mixin.getClassName(), modTargets);
+                        mixin.getClassName(), modTargets, mixin.getTargetClasses());
                 for (String target : modTargets) {
                     kept.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(mixin.getClassName());
                     if (partial && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
@@ -461,6 +468,7 @@ public final class MixinWeaver implements Weaving {
             } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException(e);
             }
+            artifact = null;
             Set<String> keptBefore = Set.copyOf(configs.keptBy.keySet());
             Set<String> parentsBefore = Set.copyOf(configs.unwovenParents);
             try {
@@ -477,6 +485,7 @@ public final class MixinWeaver implements Weaving {
                 if (!parentsBefore.contains(target)) count(target);
             }
             Service.owners.reselected(keptTargets());
+            artifact = selection.artifact(configs, true);
         }
     }
 
@@ -739,6 +748,7 @@ public final class MixinWeaver implements Weaving {
         out.append(",\"unwoven_library_targets\":").append(list(configs.unwovenParents));
         out.append(",\"selection_counted\":").append(selectionCounted);
         out.append(",\"selection\":").append(selection.report());
+        if (artifact != null) out.append(",\"selection_artifact\":").append(artifact.json());
         out.append(",\"woven_classes\":").append(woven);
         out.append(",\"generated_classes\":").append(generated);
         out.append(",\"failed_transformations\":").append(failed);

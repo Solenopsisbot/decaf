@@ -92,7 +92,16 @@ public final class SelectionHooks {
                 begin(code, name);
             }
             @Override public void accept(CodeBuilder code, CodeElement element) {
-                if (element instanceof ReturnInstruction) end(code);
+                if (element instanceof ReturnInstruction) {
+                    if (name.equals("shouldApplyMixin")) {
+                        // Preserve the actual boolean and both arguments, including a veto
+                        // that leaves no MixinInfo in the processor's prepared list.
+                        code.dup().aload(1).aload(2).invokestatic(SELF, "decision",
+                                MethodTypeDesc.of(CD_void, java.lang.constant.ConstantDescs.CD_boolean,
+                                        CD_String, CD_String));
+                    }
+                    end(code);
+                }
                 code.with(element);
             }
         };
@@ -114,6 +123,11 @@ public final class SelectionHooks {
     public static void enter(String path, String phase) {
         Selection trace = Selection.active.get();
         if (trace != null) trace.enter(path, phase);
+    }
+
+    public static void decision(boolean accepted, String target, String mixin) {
+        Selection trace = Selection.active.get();
+        if (trace != null) trace.decision(accepted, target, mixin);
     }
 
     public static void leave() {
