@@ -7294,8 +7294,8 @@ public class CodecFields {{
             &changed,
         ),
         (
-            "dfu_component_name",
-            r#"net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").toString();"#,
+            "dfu_component_value",
+            r#"net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").codec().parse(JavaOps.INSTANCE, Map.of("components", 42));"#,
             "DataComponentPatch#CODEC",
             &facts,
         ),
@@ -8866,6 +8866,20 @@ public class TagCodec {
             throw new AssertionError("plain identifier round trip");
         if (!codec.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:metals")).isError())
             throw new AssertionError("hashed syntax accepted by plain tag codec");
+        var hashed = TagKey.hashedCodec(key);
+        var encoded = new JsonPrimitive("#test:metals");
+        if (hashed == TagKey.hashedCodec(key)
+                || !"ListCodec[String[comapFlatMapped]]".equals(hashed.listOf().toString())
+                || hashed.parse(JsonOps.INSTANCE, encoded).getOrThrow() != parsed
+                || !encoded.equals(hashed.encodeStart(JsonOps.INSTANCE, parsed).getOrThrow()))
+            throw new AssertionError("hashed tag round trip");
+        var missing = hashed.parse(JsonOps.INSTANCE, input).error().orElseThrow();
+        if (!"Not a tag id".equals(missing.message())
+                || !hashed.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:BAD")).isError())
+            throw new AssertionError("expected invalid tag");
+        Object defaultId = hashed.parse(JsonOps.INSTANCE, new JsonPrimitive("#iron")).getOrThrow();
+        if (defaultId != TagKey.create(key, Identifier.parse("minecraft:iron")))
+            throw new AssertionError("default namespace");
     }
 }"##,
     );

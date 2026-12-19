@@ -4449,7 +4449,11 @@ impl State {
     fn is_dfu_factory_available(&mut self, env: &mut JNIEnv, kind: &str) -> Result<bool, Fail> {
         if matches!(
             kind,
-            "tagKeyCodec" | "registryByNameCodec" | "byIdMapContinuous" | "resourceKeyStreamCodec"
+            "tagKeyCodec"
+                | "hashedTagKeyCodec"
+                | "registryByNameCodec"
+                | "byIdMapContinuous"
+                | "resourceKeyStreamCodec"
         ) && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
@@ -8259,7 +8263,8 @@ impl<'l> DfuCodecCallOp<'l> {
             }
             DfuCodecCall::ResourceKeyCodec
             | DfuCodecCall::ResourceKeyStreamCodec
-            | DfuCodecCall::TagKeyCodec => {
+            | DfuCodecCall::TagKeyCodec
+            | DfuCodecCall::HashedTagKeyCodec => {
                 let [registry_key] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(format!(
                         "{} expects 1 object arg",

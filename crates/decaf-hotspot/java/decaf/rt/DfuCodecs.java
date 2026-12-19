@@ -320,6 +320,7 @@ public final class DfuCodecs {
         Object soundNameCodec;
         Object itemNameCodec;
         Object patchNameCodec;
+        Supplier<String> notTag;
         Object blockStateNameCodec;
         Object particleNameCodec;
         String optionalStackName;
@@ -918,7 +919,7 @@ public final class DfuCodecs {
                 }
                 case "registryByNameCodec" -> isRegistryByNameLazyAvailable(codecCls, parent)
                         && isAvailable(IDENTIFIER, "CODEC");
-                case "tagKeyCodec" -> {
+                case "tagKeyCodec", "hashedTagKeyCodec" -> {
                     if (Driver.loader == null || !isAvailable(IDENTIFIER, "CODEC")) yield false;
                     Class<?> tag = Driver.classFor(TAG_KEY);
                     Class<?> key = Driver.classFor(RESOURCE_KEY);
@@ -1667,6 +1668,53 @@ public final class DfuCodecs {
         }
         return invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
                 getOrBuildIdentifierCodec(codec, result), toTag, fromTag);
+    }
+
+    // 26.3 TagKey.hashedCodec uses STRING.comapFlatMap directly. In
+    // particular Identifier.CODEC would add a stable lifecycle, whereas
+    // Identifier.read(...).map(TagKey::create) preserves the default one.
+    public static Object hashedTagKeyCodec(Object registryKey) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> tag = Driver.classFor(TAG_KEY);
+        Class<?> id = Driver.classFor(IDENTIFIER);
+        Method create = tag.getMethod("create", Driver.classFor(RESOURCE_KEY), id);
+        Method location = tag.getMethod("location");
+        Method parse = id.getMethod("parse", String.class);
+        Supplier<String> notTag = notTagMessage();
+        String desc = "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;";
+        Function<Object, Object> decode = raw -> {
+            if (!(raw instanceof String input))
+                throw Bridge.countAndRefuse(TAG_KEY, "hashedCodec", desc, "invalid tag input");
+            if (!input.startsWith("#")) return dataResultError(notTag);
+            String text = input.substring(1);
+            String error = validateIdentifierRaw(text);
+            if (error != null) return dataResultError(newIdentifierReadErr(text, error));
+            return dataResultSuccess(invokeUnwrapped(create, null, registryKey, invokeUnwrapped(parse, null, text)));
+        };
+        Function<Object, Object> encode = raw -> {
+            if (!tag.isInstance(raw))
+                throw Bridge.countAndRefuse(TAG_KEY, "hashedCodec", desc, "invalid tag value");
+            return "#" + invokeUnwrapped(location, raw);
+        };
+        return invokeUnwrapped(codec.getMethod("comapFlatMap", Function.class, Function.class),
+                codec.getField("STRING").get(null), decode, encode);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Supplier<String> notTagMessage() throws Throwable {
+        SessionState st = session();
+        synchronized (st) {
+            if (st.notTag == null) {
+                // TagKey.lambda$hashedCodec$2 has no captures, hence one
+                // supplier per session even across fresh codec instances.
+                MethodHandle make = defineExactLambda(TAG_KEY, SUP_DESC, "get",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object), new ClassDesc[0], new Class<?>[0],
+                        (self, mb) -> mb.ldc("Not a tag id").areturn(), true);
+                st.notTag = (Supplier<String>) make.invoke();
+            }
+            return st.notTag;
+        }
     }
 
     /** The registry is captured by the pinned (ResourceKey, Identifier) -> ResourceKey

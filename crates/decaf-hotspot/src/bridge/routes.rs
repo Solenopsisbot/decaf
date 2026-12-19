@@ -125,6 +125,7 @@ pub(super) enum DfuCodecCall {
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
+    HashedTagKeyCodec,
     RegistryByNameCodec { defaulted: bool, holder: bool },
     WeightedFromMapCodec,
     WeightedFromCodec,
@@ -161,6 +162,7 @@ impl DfuCodecCall {
             Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
+            Self::HashedTagKeyCodec => "hashedTagKeyCodec",
             Self::RegistryByNameCodec { .. } => "registryByNameCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
@@ -261,6 +263,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "codec",
             "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::TagKeyCodec),
+        (
+            "net/minecraft/tags/TagKey",
+            "hashedCodec",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::HashedTagKeyCodec),
         (
             "net/minecraft/util/random/Weighted",
             "codec",
