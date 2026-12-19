@@ -9596,6 +9596,8 @@ public class Check {
     public static void fill() { java.util.Arrays.fill(new MinecraftServerExt[1], server); }
     public static void multi() { Object a = new MinecraftServerExt[1][2]; }
     public static void partial() { Object a = new MinecraftServerExt[1][]; }
+    public static void literalArray() { Class<?> type = MinecraftServerExt[][].class; }
+    public static void constructorArray() { MethodHandles.arrayConstructor(ext.arrayType()); }
     public static void dynamicArray() { java.lang.reflect.Array.newInstance(ext, 1); }
     public static void dimensions() { java.lang.reflect.Array.newInstance(ext, 1, 2); }
     public static void dynamicCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, ext.arrayType().asSubclass(Object[].class)); }
@@ -9629,6 +9631,10 @@ public class Check {
     }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
+        if (java.lang.reflect.Array.newInstance(String.class, 1).getClass() != String[].class
+                || java.util.Arrays.copyOf(new Object[]{"a"}, 1, String[].class)[0] != "a"
+                || MethodHandles.identity(String.class).asSpreader(Object[].class, 1).type().parameterCount() != 1)
+            throw new AssertionError("unrelated component or adapter");
         Runnable[] inherited = new Runnable[1];
         java.util.function.Consumer<Runnable> run = Runnable::run;
         inherited[0] = (Runnable) server;
@@ -9675,6 +9681,8 @@ public class Check {
         "fill",
         "multi",
         "partial",
+        "literalArray",
+        "constructorArray",
         "dynamicArray",
         "dimensions",
         "dynamicCopy",
