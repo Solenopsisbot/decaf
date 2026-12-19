@@ -549,18 +549,33 @@ impl crate::runtime::StdHost {
                 "net/minecraft/server/level/ServerPlayer",
                 "connection",
                 "Lnet/minecraft/server/network/ServerGamePacketListenerImpl;",
-            ) => Some(marker(format!(
-                "game/connection/{:032x}",
-                crate::runtime::game_object::player_uuid(text)?
-            ))),
+            ) => {
+                let facade = &self.game_event.as_deref()?.facade;
+                let uuid = crate::runtime::game_object::player_uuid(text)?;
+                // A retained player from another login cannot lend this
+                // session's connection. A previous life in this login can.
+                if let Some(p) = crate::runtime::game_object::facade_player(facade, uuid)
+                    && p.session != 0
+                    && !text.starts_with(&format!("game/player/{uuid:032x}/{}.", p.session))
+                {
+                    return None;
+                }
+                Some(self.scope_server_level(crate::runtime::game_object::play_connection(facade, uuid)))
+            }
             (
                 "net/minecraft/server/network/ServerGamePacketListenerImpl",
                 "player",
                 "Lnet/minecraft/server/level/ServerPlayer;",
-            ) => Some(crate::runtime::game_object::player_value(
-                &self.game_event.as_deref()?.facade,
-                u128::from_str_radix(text.strip_prefix("game/connection/")?, 16).ok()?,
-            )),
+            ) => {
+                if self.stale_server(receiver) {
+                    return None;
+                }
+                let facade = &self.game_event.as_deref()?.facade;
+                let uuid = crate::runtime::game_object::connected_player(facade, text).or_else(|| {
+                    u128::from_str_radix(text.strip_prefix("game/connection/")?, 16).ok()
+                })?;
+                Some(crate::runtime::game_object::player_value(facade, uuid))
+            }
             _ => None,
         }
     }

@@ -2084,6 +2084,12 @@ impl StdHost {
             .and_then(crate::runtime::game_object::text)
             .and_then(|text| match facade(text) {
                 Some(Facade::Player(uuid) | Facade::Connection(uuid)) => Some(uuid),
+                // A live play listener can use only its own login's
+                // advertised channels. No advertisement snapshot is unknown.
+                _ if !self.stale_server(&args[0]) => {
+                    crate::runtime::game_object::connected_player(&firing.facade, text)
+                        .filter(|id| firing.facade.server.client_channels.contains_key(id))
+                }
                 _ => None,
             });
         let channel = args.get(1).and_then(|value| {
@@ -2257,6 +2263,21 @@ impl StdHost {
                 Some(id) => Ok(Value::Int(id)),
                 None => self.unknown_host_call(r),
             });
+        }
+        if text.starts_with("game/server-owned/play/") {
+            let answer = self.game_event.as_deref().and_then(|firing| {
+                if self.stale_server(receiver)
+                    || !args.is_empty()
+                    || r.name != "getPlayer"
+                    || r.owner != "net/minecraft/server/network/ServerGamePacketListenerImpl"
+                    || r.descriptor != "()Lnet/minecraft/server/level/ServerPlayer;"
+                {
+                    return None;
+                }
+                let uuid = crate::runtime::game_object::connected_player(&firing.facade, text)?;
+                Some(player_marker(&firing.facade, uuid))
+            });
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // The clone's old player, keyed as its previous life: the original's facts.
         let kind = match facade(text)? {
@@ -3257,7 +3278,7 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
         Shape::Join => {
             let connection = context.player.map_or_else(
                 || missing("connection"),
-                |uuid| marker(format!("game/connection/{uuid:032x}")),
+                |uuid| crate::runtime::game_object::play_connection(&firing.facade, uuid),
             );
             let sender = context.player.map_or_else(
                 || missing("packet sender"),
@@ -3268,7 +3289,7 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
         Shape::Disconnect => vec![
             context.player.map_or_else(
                 || missing("connection"),
-                |uuid| marker(format!("game/connection/{uuid:032x}")),
+                |uuid| crate::runtime::game_object::play_connection(&firing.facade, uuid),
             ),
             server(),
         ],

@@ -191,6 +191,17 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
 }
 
 impl Plan {
+    pub(crate) fn matches_production_client(
+        &self,
+        config_key: &str,
+        load_late: Option<&str>,
+    ) -> bool {
+        self.side == "CLIENT"
+            && self.production_client
+            && self.config_key.as_deref() == Some(config_key)
+            && self.load_late.as_deref() == load_late
+    }
+
     /// Re-allocate all owned buffers of this plan onto the current thread's
     /// allocator arena so it does not pin pages in the ephemeral resolve arena.
     fn rehome(self) -> Self {

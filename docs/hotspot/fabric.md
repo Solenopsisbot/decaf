@@ -251,8 +251,26 @@ This determines which duplicate resource wins even when the property is absent,
 empty or matches no selected ID.
 MixinExtras remains parent-loaded and its config follows the requested order.
 The raw property is visible to plugins, participates in the rewrite cache key
-and appears as `fabric_load_late` in the report. Embedded launches keep their
-existing inputs.
+and appears as `fabric_load_late` in the report.
+
+The Sunrise HotSpot engine accepts these inputs through
+`DECAF_FABRIC_LOAD_LATE` (the raw property) and `DECAF_FABRIC_CONFIG` (a JSON
+array of `NAME=TEXT` strings). Use the Bash array above to export both.
+
+```bash
+export DECAF_ENGINE=hotspot
+export DECAF_FABRIC_LOAD_LATE="${pack[1]}"
+export DECAF_FABRIC_CONFIG="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${pack[3]}" "${pack[5]}")"
+```
+
+The engine validates the same flat filenames, seeds the same virtual bytes and
+uses the same plugin and rewrite configuration as the CLI. Malformed inputs
+decline the pack before JVM creation. Leave both variables unset for the
+original embedded defaults. Sunrise has no standalone dedicated-server argument
+contract, so these inputs do not enable the CLI's server argument policy.
+The mod reads regular `.jar` files from `config/horizon_java/java-mods` in
+filename order. To preserve settlement order, copy the 198 paths starting at
+`${pack[6]}` with zero-padded numeric prefixes into an empty directory.
 
 Check `booted`, `verdict` and `failed` together. In the tested launch,
 `booted: true` means the loader reached the main and server stages. Of 229
@@ -342,6 +360,33 @@ two [static accessor proxies](mixin.md#target-classes) also keep their private
 map reads counted. A successful Mixin selection can still have plugin errors.
 Loader 0.20.1's Mixin `PluginHandle` logs a linkage error during plugin
 initialization, drops the plugin and continues with the config's listed mixins.
+
+### Embedded client recipe
+
+Use the client array above and the matching runtime, Fabric release shims,
+facts and resolver classpath from the embedded server setup. Set `CP` to
+the full client classpath including both Java libraries in the order above.
+In an integrated client process, export these inputs before starting Sunrise.
+
+```bash
+test "${pack[6]}" = --fabric-production-client || exit 1
+export DECAF_ENGINE=hotspot DECAF_HOTSPOT_CP="$CP"
+export DECAF_FABRIC_PRODUCTION_CLIENT=1
+export DECAF_FABRIC_LOAD_LATE="${pack[1]}"
+export DECAF_FABRIC_CONFIG="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${pack[3]}" "${pack[5]}")"
+```
+
+Copy the 198 roots starting at `${pack[7]}` with the same numbered prefixes
+as on the server. The owner checks that both production properties are absent
+in the running JVM before asking Fabric to select the pack. Even a value of
+`false` fails the check. An unset flag or `0` retains server selection.
+Other flag values decline the pack.
+
+For the settled pack, check the owner log for 198 selected roots, 213 main
+declarations followed by 170 client declarations, the config digest and the
+five late IDs. Check the dispatch results separately. The interpreter skips
+its own client pass for this pack. Client callbacks outside the embedded
+dispatcher remain counted.
 
 ## Loader contract
 
@@ -727,7 +772,9 @@ Access kinds are case insensitive. Access rows use slash-separated class names. 
 
 After Mixin weaves a class, the planner drops its old shape and rebuilds the injection index on demand. The persistent rewrite cache identifies the selected mixins independently of class load order. A tweaker lookup that reads a selected target can see different declarations before and after its weave, so the loader keeps that rewrite out of the persistent cache. Other rewrites remain eligible.
 
-A one-shot Fabric `run` or `ticks` can apply a subset of the selected access rows before HotSpot defines the game classes. The CLI reserves a private resource directory at the front of its application class path. The existing reader supplies the original row tokens to `LaunchAccess` while building the table. Installation begins only after every file parses. Neither mod jars nor the shared surface are modified. The directory lives through VM shutdown. Reusable VMs and application archive modes keep the shared surface.
+Fabric `run`, `ticks` and the Sunrise single-pack owner can apply a subset of the selected access rows before HotSpot defines the game classes. Each reserves a private resource directory at the front of its application class path before creating the VM. The existing reader supplies the original row tokens to `LaunchAccess` while building the table. Installation begins only after every file parses. Neither mod jars nor the shared surface are modified. The directory lives through VM shutdown. A VM allowed to load another pack and application archive modes keep the shared surface.
+
+The Sunrise JVM lives through callbacks and world changes but selects one pack only. Its owner reserves the directory through the same JNI call as the CLI after successful Fabric selection. Before dispatch, `LaunchAccess.install` checks the chosen resource, bytes, defining loader and code source for every altered class. A class already defined from the original jar stops installation. There is no redefinition. If shutdown times out or the owner has to abandon a running VM, its private directory stays available to that VM.
 
 A candidate must be a `net/minecraft/` shim in the active facts, served by the same local jar as the matching index marker. A top-level owner must be public, unsealed and have generated marker constructors through its entire superclass chain to `Object`. Allocation targets in the exact carrier tables are excluded. Eligible changes comprise the following.
 

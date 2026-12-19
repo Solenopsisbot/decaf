@@ -30,10 +30,12 @@ mod handles;
 mod lanes;
 mod root_stream;
 mod routes;
+mod server_objects;
 mod server_views;
 mod stream_captures;
 mod transfer;
 mod worker_files;
+use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -2905,11 +2907,20 @@ impl State {
     /// Between two servers ([`Self::end_server`]) neither: no server holds them, and
     /// `encode_value` refuses them before asking.
     fn exact_game_class(&self, handle: &HostRef) -> Option<&'static str> {
+        // LevelResource.ROOT is a JVM static, independent of any world.
+        if server_objects::is_root(handle) {
+            return self.pinned_fabric_surface().then_some(LEVEL_RESOURCE);
+        }
         if self.server_stopped {
             return None;
         }
         let class = match handle.kind() {
             HostKind::GameSingleton if handle.key() == PLAYER_LIST_KEY => self.player_list_class?,
+            HostKind::GameSingleton
+                if self.player_list_class.is_some() && self.pinned_fabric_surface() =>
+            {
+                server_objects::owned_class(handle.key())?
+            }
             HostKind::GameEntity
                 if handle.key().starts_with(PLAYER_PREFIX) && handle.canonical() =>
             {
@@ -2981,6 +2992,15 @@ impl State {
         reason = "hand-off API (bridge.md, r22): the in-game embedder calls it; tests drive it here"
     )]
     pub fn player_left(&mut self, uuid: u128) -> bool {
+        // Release the server's root. A mod retaining the old Java listener
+        // keeps its handle, never a reference into the next login.
+        let prefix = format!("game/server-owned/play/{uuid:032x}/");
+        for id in self.handles.ids_where(|value| {
+            matches!(value, Value::Host(h)
+                if h.kind() == HostKind::GameSingleton && h.key().starts_with(&prefix))
+        }) {
+            self.session_pins.remove(&id);
+        }
         self.player_pins
             .get_mut(&uuid)
             .and_then(|pin| pin.object.take())
@@ -3044,6 +3064,7 @@ impl State {
                 HostKind::GameLevel => handle.key().starts_with("game/level/"),
                 HostKind::GameSingleton => {
                     matches!(handle.key(), "game/server" | "game/player-list")
+                        || handle.key().starts_with("game/server-owned/")
                 }
                 _ => false,
             }
@@ -3209,6 +3230,7 @@ impl State {
         // class, which the handle itself does not name (`HostRef::class` is `None`). A player's
         // object is held per life instead (`pin_current_player`), never for the session.
         if self.exact_server_class(handle).is_some()
+            || (server_objects::is_root(handle) && self.exact_game_class(handle).is_some())
             || (handle.kind() == HostKind::GameSingleton && self.exact_game_class(handle).is_some())
         {
             return true;
@@ -4319,6 +4341,11 @@ impl State {
             || !self.routes.uses_facts(&self.facts)
             || self.backend.host().jvm_block_owner(handle).is_none())
         {
+            return None;
+        }
+        // Only exact_game_class may authorize these producer-specific
+        // identities. A class name on a different host handle never does.
+        if matches!(exact, OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE) {
             return None;
         }
         if matches!(exact, STYLE | TEXT_COLOR)
@@ -5553,6 +5580,20 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if matches!(carrier, LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER)
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isServerObjectShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse(format!(
+                    "unaudited server object shim {carrier}"
+                )));
+            }
             if carrier == DATA_PATCH
                 && !env
                     .call_static_method(
@@ -7173,6 +7214,16 @@ impl State {
             )?
         {
             return Ok(result);
+        }
+        // 26.3 LevelResource.<clinit> passes ldc "." to the constructor.
+        // Only ROOT's id is this literal, never intern a user-created id.
+        if route.member.owner == LEVEL_RESOURCE
+            && route.member.name == "id"
+            && route.member.descriptor == "()Ljava/lang/String;"
+            && matches!(&receiver, Some(Value::Host(h)) if server_objects::is_root(h))
+            && matches!(&answer, Value::Ref(Some(id)) if id == ".")
+        {
+            return Ok(Produced::Interned(".".into()));
         }
         if route.member.owner == FILE_TO_ID {
             if file_to_id::factory(&route, &answer) {
@@ -10051,6 +10102,11 @@ pub(crate) struct ExactShimEntry {
 /// [`EXACT_SHIM_IDENTITY_OBJECT`].
 pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
+        class: LEVEL_RESOURCE,
+        pin: PinPolicy::Always("only the static final LevelResource.ROOT"),
+        why: "Fabric fdcd7c055 Record, no interfaces, routed Object methods, byte-pinned by Carriers.isServerObjectShim",
+    },
+    ExactShimEntry {
         class: GAME_RULE_CATEGORY,
         pin: PinPolicy::Always("static final fields of GameRuleCategory"),
         why: "Fabric fdcd7c055 only, Record, no interfaces, all Object overrides routed and byte-pinned by Carriers.isGameRuleShim",
@@ -10302,6 +10358,23 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "four registered weathering copper chests owned by Blocks.COPPER_CHEST",
         ),
         why: "Fabric fdcd7c055, registry capture only. Same inherited identity as CopperChestBlock. Both additional WeatheringCopper interfaces are pinned shims.",
+    },
+    ExactShimEntry {
+        class: OPS,
+        pin: PinPolicy::Always("PlayerList.ops until server stop"),
+        why: "26.3 ServerOpList -> StoredUserList -> Object, no interfaces or Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: SCOREBOARD,
+        pin: PinPolicy::Always("MinecraftServer.scoreboard until server stop"),
+        why: "26.3 ServerScoreboard -> Scoreboard -> Object, no interfaces or Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: PLAY_LISTENER,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "one per login, released on player_left or server stop",
+        ),
+        why: "26.3 ServerGamePacketListenerImpl -> ServerCommonPacketListenerImpl -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked",
     },
     ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,
@@ -13334,7 +13407,7 @@ mod lock_tests {
             "net/minecraft/network/codec/StreamCodec$01",
             "net/minecraft/network/codec/StreamCodec$0",
             "net/minecraft/network/codec/StreamCodec$21",
-            "net/minecraft/world/level/storage/LevelResource",
+            "net/minecraft/world/level/storage/SomeUnverifiedRecord",
             "net/minecraft/core/SomeUnverifiedRegistry",
         ] {
             assert!(

@@ -11,13 +11,13 @@
 //!   the interpreter), `hotspot` (HotSpot or nothing: a pack it cannot take is refused, never
 //!   quietly interpreted) or `interpreter`. HotSpot takes a pack when a Java 25 runtime and
 //!   generated shims with their facts are configured, every jar of the pack is a Fabric jar (no
-//!   NeoForge entrypoint), one of them has a server-side entrypoint, the real Fabric Loader and
+//!   NeoForge entrypoint), one of them has an entrypoint for the selected side, the real Fabric Loader and
 //!   Decaf's resolver accept the pack, and the JVM starts.
 //! * **One pack, one host.** Every jar of the pack is on one mod class loader, as Fabric puts
 //!   them, and the bridge's models write into one host. So the pack is one [`LoadedJar`] (the
 //!   first root Fabric selected), and each other jar Fabric selected is a [`crate::PackMember`]
 //!   whose report row is the pack's row under its own file and id: its verdict and counts are
-//!   the pack's, and never read cleaner. A jar Fabric did not select for the server is refused.
+//!   the pack's, and never read cleaner. A jar Fabric did not select for this side is refused.
 //! * **Thread.** Everything runs on one owner thread this module starts (`decaf-jvm`, 32 MiB of
 //!   native stack like the CLI's): the JVM's creation, the real Fabric Loader's selection of the
 //!   pack (`embed::select_fabric`, attached, before any mod class loader exists), then, detached
@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::hotspot::embed::{self, FabricLaunch, FabricStart, ListenerOutcome};
+use crate::hotspot::fabric_config::FabricConfig;
 use crate::hotspot::vm::{Vm, VmConfig, VmError};
 
 use crate::engine::{Declined, Engine, JarFile};
@@ -177,8 +178,35 @@ impl Collect {
     }
 }
 
+const PRODUCTION_CLIENT: &str = "DECAF_FABRIC_PRODUCTION_CLIENT";
+const LOAD_LATE: &str = "DECAF_FABRIC_LOAD_LATE";
+const CONFIG_FILES: &str = "DECAF_FABRIC_CONFIG";
+
+/// The same explicit inputs as the CLI, without inventing dedicated-server argv for Sunrise.
+/// A JSON array keeps newlines, additional equals signs and duplicate names intact for validation.
+fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
+    let mut config = FabricConfig::default();
+    config.production_client = match text(env, PRODUCTION_CLIENT)?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => return Err(format!("{PRODUCTION_CLIENT} expects 0 or 1")),
+    };
+    config.load_late = text(env, LOAD_LATE)?;
+    if let Some(raw) = text(env, CONFIG_FILES)? {
+        let files: Vec<String> = serde_json::from_str(&raw)
+            .map_err(|_| format!("{CONFIG_FILES} expects a JSON array of NAME=TEXT strings"))?;
+        for file in files {
+            config
+                .add(&file)
+                .map_err(|e| format!("{CONFIG_FILES}: {e}"))?;
+        }
+    }
+    Ok(config)
+}
+
 /// What the engine needs before it may take a pack.
 struct Config {
+    fabric: FabricConfig,
     vm: VmConfig,
     facts: PathBuf,
     resolver: String,
@@ -223,6 +251,7 @@ impl Config {
         // Last, so no option before it turns it off again.
         vm.options.push("-Xrs".into());
         Ok(Self {
+            fabric: fabric_inputs(env)?,
             vm,
             facts,
             resolver,
@@ -287,7 +316,7 @@ fn start_within(
         Ok(config) => config,
         Err(reason) => return give_up(state, files, reason),
     };
-    let pack = match supported_pack(&files) {
+    let pack = match supported_pack(&files, config.fabric.production_client) {
         Ok(pack) => pack,
         Err(reason) => return give_up(state, files, reason),
     };
@@ -296,6 +325,7 @@ fn start_within(
     }
     let launched = Owner::launch(
         config.vm,
+        config.fabric,
         &files,
         &config.facts,
         &config.resolver,
@@ -432,8 +462,8 @@ struct Member {
     file: String,
     id: String,
     /// `game hook <site> not bound`, once per hook the jar registers, and its registration
-    /// tally. Counted only when the real Fabric Loader selects the jar for the server: a
-    /// client-only root runs nothing there (H10 in-game review m2).
+    /// tally. Counted only for roots selected by Fabric Loader on this side.
+    /// A client-only root runs nothing on a server (H10 in-game review m2).
     hooks: Vec<String>,
     tally: game_hooks::Tally,
 }
@@ -441,6 +471,7 @@ struct Member {
 /// A pack HotSpot takes: its jars, in the pack's order, with the game-class Mixin hooks each
 /// declares, none of which the engine binds yet (each selected jar's are counted at the start).
 struct Pack {
+    client: bool,
     members: Vec<Member>,
 }
 
@@ -469,7 +500,7 @@ impl Pack {
 }
 
 /// The packs HotSpot takes: every jar a Fabric jar (one pack, one loader), and at least one with
-/// a server-side entrypoint. A jar is a Fabric jar when it has a `fabric.mod.json`: a jar built
+/// an entrypoint for the requested side. A jar is a Fabric jar when it has a `fabric.mod.json`: a jar built
 /// for several loaders (FallingTree: `fabric.mod.json` beside `neoforge.mods.toml` and `@Mod`
 /// classes) is one too, as on a real Fabric launch, where Fabric Loader reads only
 /// `fabric.mod.json` and never runs the NeoForge side (H10 in-game round 2: the smoke run's
@@ -480,12 +511,12 @@ impl Pack {
 /// declares (`game_hooks::register`), which the start counts as not bound. A dual-loader jar is
 /// read as Fabric reads it (`fabric_view`, H10 in-game r4 B5): the Mixins its NeoForge or Forge
 /// metadata names never run on a Fabric launch, so they are no game hook of the pack.
-fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
+fn supported_pack(files: &[JarFile], client: bool) -> Result<Pack, String> {
     if files.is_empty() {
         return Err("the pack has no jar".into());
     }
     let mut members = Vec::with_capacity(files.len());
-    let mut server_side = false;
+    let mut has_entrypoint = false;
     for (file, bytes) in files {
         let view = crate::hotspot::fabric_view::fabric_view(bytes);
         let read = match &view {
@@ -500,7 +531,7 @@ fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
                 "{file}: not a Fabric jar; HotSpot runs a pack of Fabric jars only"
             ));
         }
-        server_side |= !jar.role_entrypoints(false).is_empty();
+        has_entrypoint |= !jar.role_entrypoints(client).is_empty();
         let mut tally = game_hooks::Tally::default();
         let registered = game_hooks::register(&jar, &mut tally);
         members.push(Member {
@@ -513,10 +544,13 @@ fn supported_pack(files: &[JarFile]) -> Result<Pack, String> {
             tally,
         });
     }
-    if !server_side {
-        return Err("no jar of the pack has a main or server entrypoint".into());
+    if !has_entrypoint {
+        let side = if client { "client" } else { "server" };
+        return Err(format!(
+            "no jar of the pack has a main or {side} entrypoint"
+        ));
     }
-    Ok(Pack { members })
+    Ok(Pack { client, members })
 }
 
 /// A pack whose start ran at least one entrypoint: the pack's [`LoadedJar`] (its first root
@@ -611,28 +645,29 @@ fn loaded(
     // lazyparse: the root jar's classes were dropped after resolve, so this read may parse one
     // again from the jar on disk. A jar that changed since the start refuses that, counted in
     // the host, and the pack is refused: nothing it would bind is known.
-    let listeners = match embed::read_jar(&mut host, |host| withhold(&jar, host, &hooks)) {
-        Ok(listeners) => listeners,
-        Err(refused) => {
-            row.unknown_host_calls = host.unknown_host_call_count();
-            row.reason = Some(refused.clone());
-            let mut rows = vec![row];
-            rows.extend(
-                pack.members
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| *index != primary)
-                    .map(|(_, member)| {
-                        JarRow::refused(
-                            &member.file,
-                            member.id.clone(),
-                            format!("its HotSpot pack was refused: {refused}"),
-                        )
-                    }),
-            );
-            return Err(rows);
-        }
-    };
+    let listeners =
+        match embed::read_jar(&mut host, |host| withhold(&jar, host, &hooks, pack.client)) {
+            Ok(listeners) => listeners,
+            Err(refused) => {
+                row.unknown_host_calls = host.unknown_host_call_count();
+                row.reason = Some(refused.clone());
+                let mut rows = vec![row];
+                rows.extend(
+                    pack.members
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != primary)
+                        .map(|(_, member)| {
+                            JarRow::refused(
+                                &member.file,
+                                member.id.clone(),
+                                format!("its HotSpot pack was refused: {refused}"),
+                            )
+                        }),
+                );
+                return Err(rows);
+            }
+        };
     row.unknown_host_calls = host.unknown_host_call_count();
     row.verdict = runtime::verdict::verdict(ran, failures.len(), row.unknown_host_calls);
     row.reason =
@@ -649,8 +684,10 @@ fn loaded(
             refused.push(JarRow::refused(
                 &member.file,
                 member.id.clone(),
-                "the real Fabric Loader did not select it for the server; none of its code ran"
-                    .into(),
+                format!(
+                    "the real Fabric Loader did not select it for the {}; none of its code ran",
+                    if pack.client { "client" } else { "server" }
+                ),
             ));
             continue;
         }
@@ -725,8 +762,11 @@ fn withhold(
     jar: &NativeJar,
     host: &mut StdHost,
     hooks: &[String],
+    client: bool,
 ) -> runtime::events::GameListeners {
-    let mut registered = host.game_listeners_in_jvm(jar, true);
+    // Client entrypoints may register client events. They are not fired by
+    // the embedded dispatcher, so retain them for the withholding count.
+    let mut registered = host.game_listeners_in_jvm(jar, !client);
     let mut withheld: Vec<String> = Vec::new();
     registered.listeners.retain(|listener| {
         let runs = embed::dispatched(listener);
@@ -1116,6 +1156,7 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
         embed::ServerBoundary::Start { .. } | embed::ServerBoundary::Levels(_) => {
             GameEvent::ServerStarting
         }
+        embed::ServerBoundary::PlayerLeft(_) => GameEvent::PlayerLeave,
         _ => GameEvent::ServerStopped,
     };
     let mut firing = EventFiring::new(
@@ -1509,6 +1550,7 @@ impl Owner {
     /// deadline.
     fn launch(
         config: VmConfig,
+        fabric: FabricConfig,
         files: &[JarFile],
         facts: &Path,
         resolver: &str,
@@ -1528,6 +1570,7 @@ impl Owner {
             jars.push(jar);
         }
         let launch = Launch {
+            fabric,
             deadline,
             jars,
             facts: facts.to_owned(),
@@ -1618,6 +1661,7 @@ impl Owner {
 
 /// The pack the owner thread starts.
 struct Launch {
+    fabric: FabricConfig,
     deadline: Instant,
     jars: Vec<PathBuf>,
     facts: PathBuf,
@@ -1625,10 +1669,39 @@ struct Launch {
     game_version: Option<String>,
 }
 
+fn launch_kind(config: &FabricConfig) -> &'static str {
+    if config.production_client {
+        "fabric-client"
+    } else {
+        "fabric"
+    }
+}
+
+/// Check the actual VM before Fabric selection. A value of "false" is
+/// still present. VM startup options can also come from JAVA_TOOL_OPTIONS.
+fn check_production_properties(env: &mut jni::JNIEnv<'_>) -> Result<(), String> {
+    for key in ["fabric.development", "fabric.client.gametest"] {
+        let name = env.new_string(key).map_err(|e| e.to_string())?;
+        let value = env
+            .call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[jni::objects::JValue::Object(&name)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|e| format!("checking {key}: {e}"))?;
+        if !value.is_null() {
+            return Err(format!("{PRODUCTION_CLIENT} requires {key} to be absent"));
+        }
+    }
+    Ok(())
+}
+
 /// The owner thread: create the JVM, have the real Fabric Loader select the pack's mods, prepare
 /// them with the thread detached, then attach, start the pack and serve jobs until shutdown.
 fn owner_main(
-    config: VmConfig,
+    mut config: VmConfig,
     launch: Launch,
     ready: Sender<Result<(), String>>,
     started: Sender<Result<Started, String>>,
@@ -1642,10 +1715,20 @@ fn owner_main(
     let facts = launch.facts.display().to_string();
     let fabric = FabricLaunch {
         jars: &jars,
-        kind: "fabric",
+        kind: launch_kind(&launch.fabric),
         facts: &facts,
         resolver: &launch.resolver,
         game_version: launch.game_version.as_deref(),
+    };
+    // The owner persists across worlds, but starts exactly one pack. This is
+    // a fresh VM and no other pack can inherit these parent definitions.
+    let mut overlay = None;
+    config.class_path = match embed::single_pack_class_path(&config.class_path, &mut overlay) {
+        Ok(cp) => cp,
+        Err(reason) => {
+            let _ = ready.send(Err(reason));
+            return;
+        }
     };
     let vm = match Vm::create(&config) {
         Ok(vm) => vm,
@@ -1660,14 +1743,22 @@ fn owner_main(
     // engine's decline; the JVM it started stays until shutdown, like any other decline after
     // creation. A declined pack's JVM is destroyed here once this thread has detached; after a
     // failed attach or detach it is left running, as `serve` leaves it.
-    let prepared = match select_and_prepare(&vm, &fabric) {
+    // A detached owner, panic or timed-out destroy can leave Java running.
+    // Never delete its class path until DestroyJavaVM has actually succeeded.
+    if let Some(dir) = &mut overlay {
+        dir.disable_cleanup(true);
+    }
+    let prepared = match select_and_prepare(&vm, &fabric, &launch.fabric, overlay.as_ref()) {
         Ok(prepared) => prepared.with_start_deadline(launch.deadline),
         Err((reason, detached)) => {
             if detached {
                 // SAFETY: this thread is detached and made no JNI reference that outlives
                 // `select_and_prepare`; no native worker of ours exists yet.
-                if let Err(error) = unsafe { vm.destroy() } {
-                    log::warn!("{LOG}: HotSpot shutdown after a declined pack: {error}");
+                match unsafe { vm.destroy() } {
+                    Ok(()) => release_overlay(overlay),
+                    Err(error) => {
+                        log::warn!("{LOG}: HotSpot shutdown after a declined pack: {error}")
+                    }
                 }
             }
             let _ = ready.send(Err(reason));
@@ -1692,8 +1783,19 @@ fn owner_main(
                     .to_owned(),
                 other => other.to_string(),
             });
+            if result.is_ok() {
+                release_overlay(overlay);
+            }
             let _ = reply.send(result);
         }
+    }
+}
+
+fn release_overlay(overlay: Option<tempfile::TempDir>) {
+    if let Some(dir) = overlay
+        && let Err(error) = dir.close()
+    {
+        log::warn!("{LOG}: removing the pack's private shim directory: {error}");
     }
 }
 
@@ -1702,6 +1804,8 @@ fn owner_main(
 fn select_and_prepare(
     vm: &Vm,
     fabric: &FabricLaunch<'_>,
+    config: &FabricConfig,
+    overlay: Option<&tempfile::TempDir>,
 ) -> Result<embed::Prepared, (String, bool)> {
     let mut attachment = vm.attach().map_err(|e| (e.to_string(), false))?;
     let selection = {
@@ -1709,14 +1813,31 @@ fn select_and_prepare(
         // on this thread, before the attachment is detached.
         let mut env = unsafe { attachment.raw_env() };
         crate::caught("the Fabric resolver", || {
-            embed::select_fabric(&mut env, fabric)
+            if config.production_client {
+                check_production_properties(&mut env)?;
+            }
+            let selection = embed::select_fabric(&mut env, fabric)?;
+            embed::reserve_game_access(&mut env, overlay)?;
+            Ok(selection)
         })
         .unwrap_or_else(|panic| Err(format!("the Fabric resolver panicked: {panic}")))
     };
     attachment.detach().map_err(|e| (e.to_string(), false))?;
     let selection = selection.map_err(|reason| (reason, true))?;
     crate::caught("the HotSpot resolver", || {
-        embed::prepare_fabric(fabric, selection)
+        let prepared = embed::prepare_fabric_with_config(fabric, selection, config)?;
+        if config.production_client {
+            let key = config.cache_key().ok_or("missing production client cache key")?;
+            let (roots, main, client) = prepared.production_client_plan(&key, config.load_late.as_deref())?;
+            let plan = format!(
+                "HotSpot Fabric CLIENT prepared {roots} roots, {main} main then {client} client declarations, production config {key}, late {:?}",
+                config.load_late
+            );
+            #[cfg(test)]
+            eprintln!("Embedded production plan: {plan}");
+            log::info!("{LOG}: {plan}");
+        }
+        Ok(prepared)
     })
     .unwrap_or_else(|panic| Err(format!("the resolver panicked: {panic}")))
     .map_err(|reason| (reason, true))
@@ -2412,13 +2533,13 @@ mod tests {
             .collect()
     }
 
-    /// A pack of Fabric jars is taken when one of them has a server-side entrypoint; a pack with
-    /// any other jar, or with no server side, is not (a skeleton took exactly one jar).
+    /// A pack of Fabric jars is taken when one of them has an entrypoint for the selected side; a pack with
+    /// any other jar, or with no entrypoints for that side, is not.
     #[test]
     fn a_pack_of_fabric_jars_with_a_server_side_entrypoint_is_taken() {
         let main = fabric_jar(r#"{"main":["probe.Main"]}"#);
         let client = fabric_jar(r#"{"client":["probe.Client"]}"#);
-        let pack = supported_pack(&[("a.jar".into(), main.clone())]).unwrap();
+        let pack = supported_pack(&[("a.jar".into(), main.clone())], false).unwrap();
         assert_eq!(pack.members.len(), 1);
         assert_eq!(
             (pack.members[0].file.as_str(), pack.members[0].id.as_str()),
@@ -2428,14 +2549,19 @@ mod tests {
             ("a.jar".into(), main.clone()),
             ("b.jar".into(), client.clone()),
         ];
-        let pack = supported_pack(&two).unwrap();
+        let pack = supported_pack(&two, false).unwrap();
         let files: Vec<_> = pack.members.iter().map(|m| m.file.as_str()).collect();
         assert_eq!(files, ["a.jar", "b.jar"]);
         assert!(pack.members.iter().all(|member| member.hooks.is_empty()));
         let none: Vec<JarFile> = Vec::new();
-        assert!(supported_pack(&none).err().unwrap().contains("no jar"));
         assert!(
-            supported_pack(&[("c.jar".into(), client)])
+            supported_pack(&none, false)
+                .err()
+                .unwrap()
+                .contains("no jar")
+        );
+        assert!(
+            supported_pack(&[("c.jar".into(), client)], false)
                 .err()
                 .unwrap()
                 .contains("no jar of the pack has a main or server entrypoint")
@@ -2450,7 +2576,7 @@ mod tests {
         );
         // Real Fabric Loader reads only `fabric.mod.json`: a jar that also ships NeoForge
         // entrypoints is taken (FallingTree, in greedy-188).
-        let taken = supported_pack(&dual);
+        let taken = supported_pack(&dual, false);
         assert!(
             taken.is_ok(),
             "a dual-loader jar is refused: {:?}",
@@ -2460,7 +2586,7 @@ mod tests {
         let files: Vec<_> = pack.members.iter().map(|m| m.file.as_str()).collect();
         assert_eq!(files, ["a.jar", "e.jar"]);
         let mixed = [("a.jar".into(), main), ("d.jar".into(), empty_jar())];
-        let refused = supported_pack(&mixed).err().unwrap();
+        let refused = supported_pack(&mixed, false).err().unwrap();
         assert!(refused.contains("d.jar: not a Fabric jar"), "{refused}");
     }
 
@@ -2607,6 +2733,161 @@ mod tests {
             mode(&[(ENGINE, "jvm")])
                 .unwrap_err()
                 .contains("neither interpreter, hotspot nor auto")
+        );
+    }
+
+    #[test]
+    fn embedded_fabric_inputs_preserve_loader_property_and_virtual_file_bytes() {
+        use crate::runtime::Host;
+        let scratch = Scratch::new("fabric-inputs");
+        let discover = |extra: &[(&str, &str)]| {
+            let mut env = env_of(&[
+                ("JAVA_HOME", &scratch.home),
+                (CLASS_PATH, "shims.jar"),
+                (FACTS, &scratch.facts),
+                (RESOLVER, "fabric-loader-0.20.1.jar"),
+            ]);
+            env.extend(env_of(extra));
+            Config::discover_in(&|key| env.get(key).cloned()).map(|config| config.fabric)
+        };
+        assert!(discover(&[]).unwrap().is_empty());
+        let raw = "core, c2me-base,core";
+        let config = discover(&[
+            (LOAD_LATE, raw),
+            (
+                CONFIG_FILES,
+                r#"["vmp.properties=use_async_logging=false\n","c2me.toml=version = 3\n"]"#,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(config.load_late.as_deref(), Some(raw));
+        assert!(!config.use_server_arguments);
+        let mut host = StdHost::default();
+        config.seed(&mut host).unwrap();
+        let bytes = host.persistent_io_state().2;
+        assert_eq!(
+            bytes["/horizon/game/config/vmp.properties"],
+            b"use_async_logging=false\n"
+        );
+        assert_eq!(bytes["/horizon/game/config/c2me.toml"], b"version = 3\n");
+        for bad in ["", "{}", r#"["../a=b"]"#, r#"["a=x","a=y"]"#] {
+            assert!(discover(&[(CONFIG_FILES, bad)]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn embedded_production_client_selects_the_same_side_before_and_after_resolution() {
+        let client = [(
+            "client.jar".into(),
+            fabric_jar(r#"{"client":["probe.Client"]}"#),
+        )];
+        let server = [(
+            "server.jar".into(),
+            fabric_jar(r#"{"server":["probe.Server"]}"#),
+        )];
+        let config = |raw: &str| {
+            let vars = env_of(&[(PRODUCTION_CLIENT, raw)]);
+            fabric_inputs(&|key| vars.get(key).cloned())
+        };
+        let production = config("1").unwrap();
+        assert_eq!(launch_kind(&production), "fabric-client");
+        assert!(!production.use_server_arguments);
+        assert!(supported_pack(&client, production.production_client).is_ok());
+        assert!(supported_pack(&server, production.production_client).is_err());
+        assert!(config("true").is_err());
+        let ordinary = config("0").unwrap();
+        assert_eq!(launch_kind(&ordinary), "fabric");
+        assert!(supported_pack(&client, ordinary.production_client).is_err());
+        assert_ne!(production.cache_key(), ordinary.cache_key());
+    }
+
+    #[test]
+    #[ignore = "requires the configured 198 client roots, production shims and Java 25"]
+    fn configured_client_runs_on_the_embedded_owner() {
+        configured_pack(true);
+    }
+
+    #[test]
+    #[ignore = "requires the configured 198 server inputs, production shims and Java 25"]
+    fn configured_server_runs_on_the_embedded_owner() {
+        configured_pack(false);
+    }
+
+    fn configured_pack(client: bool) {
+        configured();
+        let paths = std::fs::read_to_string(required("DECAF_PACK_LIST")).unwrap();
+        let files: Vec<JarFile> = paths
+            .lines()
+            .map(|file| {
+                let path = Path::new(file);
+                (
+                    path.file_name().unwrap().to_str().unwrap().into(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(files.len(), 198);
+        let mut state = State::default();
+        if let Err(declined) = HotSpot.start_pack(&mut state, files, &[], Some("26.3")) {
+            panic!("{}", declined.reason);
+        }
+        shutdown();
+        if let Some(property) = std::env::var_os("DECAF_EXPECT_PRESENT_PROPERTY") {
+            let key = property.to_str().unwrap();
+            assert_eq!(state.refused.len(), 198);
+            assert!(state.refused.iter().all(|row| {
+                row.reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(&format!("requires {key} to be absent"))
+            }));
+            return;
+        }
+        let (side, selected, entries) = if client {
+            ("CLIENT", 198, 383)
+        } else {
+            ("SERVER", 186, 229)
+        };
+        assert_eq!(
+            state.refused.len(),
+            198 - selected,
+            "first refusal: {:?}",
+            state.refused.first().and_then(|r| r.reason.as_ref())
+        );
+        assert_eq!(state.jars.len() + state.pack_members.len(), selected);
+        let jar = &state.jars[0];
+        assert_eq!(jar.stages_ran + jar.failures.len(), entries);
+        assert_eq!(
+            jar.failures.iter().any(|f| f.starts_with("client ")),
+            client
+        );
+        assert_eq!(
+            jar.failures.iter().any(|f| f.starts_with("server ")),
+            !client
+        );
+        eprintln!(
+            "Embedded {side}: {selected} roots, {} returned, {} failed, {} unknown, {} registrations",
+            jar.stages_ran,
+            jar.failures.len(),
+            jar.host.unknown_host_call_count(),
+            jar.host.registrations().len()
+        );
+        // These classes override a final method and extend a final class on
+        // the shared surface. Neither can link without the selected access rows.
+        if std::env::var_os("DECAF_ARCHIVE_MODE").is_none() {
+            let blocked: Vec<_> = jar.failures.iter().filter(|f| {
+                f.starts_with("main net.tslat.smartbrainlib.SmartBrainLib: ")
+                    || f.starts_with("client de.ambertation.wover.entrypoint.client.LibWoverWorldGeneratorClient: ")
+            }).collect();
+            assert!(
+                blocked.is_empty(),
+                "selected class tweaker failed: {blocked:?}"
+            );
+        }
+        eprintln!("Embedded failures: {}", serde_json::json!(&jar.failures));
+        eprintln!(
+            "Embedded counts: {}",
+            serde_json::json!(jar.host.unknown_host_calls())
         );
     }
 
@@ -2837,6 +3118,9 @@ mod tests {
                                 embed::ServerBoundary::FailedBeforeStart { dedicated } => {
                                     format!("FailedBeforeStart {{ dedicated: {dedicated} }}")
                                 }
+                                embed::ServerBoundary::PlayerLeft(uuid) => {
+                                    format!("PlayerLeft {uuid}")
+                                }
                                 embed::ServerBoundary::EndIntegrated => "EndIntegrated".to_owned(),
                             };
                             seen.lock().unwrap().push(label);
@@ -2996,6 +3280,28 @@ mod tests {
             .into_iter()
             .find(|(site, _)| site == key)
             .map_or(0, |(_, count)| count)
+    }
+
+    #[test]
+    fn logout_retires_the_login_even_without_a_java_listener() {
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("leaving.jar", Vec::new()));
+        }
+        java.fire_bridged(
+            None,
+            crate::Lifecycle::Left(42),
+            GameEvent::PlayerLeave,
+            false,
+            runtime::events::EventContext::default(),
+            |_| true,
+        );
+        shutdown();
+        assert_eq!(*log.lock().unwrap(), ["PlayerLeft 42", "shutdown"]);
     }
 
     /// A firing's listeners run on the owner thread with the pack's host, which comes back with
@@ -3176,7 +3482,7 @@ mod tests {
             ("a.jar".into(), fabric_jar(r#"{"main":["a.A"]}"#)),
             ("b.jar".into(), fabric_jar(r#"{"main":["b.B"]}"#)),
         ];
-        let pack = supported_pack(&files).unwrap();
+        let pack = supported_pack(&files, false).unwrap();
         let started = |ran| Started {
             start: FabricStart {
                 jar: NativeJar::from_bytes(&files[1].1).unwrap(),
@@ -3291,6 +3597,7 @@ mod tests {
             }
         };
         let pack = Pack {
+            client: false,
             members: vec![
                 member("server.jar", &["game hook a not bound"]),
                 member(

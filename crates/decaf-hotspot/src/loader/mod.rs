@@ -13,19 +13,26 @@ pub(super) use ticks::run as ticks;
 use jni::JNIEnv;
 use jni::objects::JValue;
 
-/// Reserve an initially empty, private parent-loader resource directory before
-/// starting the one-shot VM. The trusted runtime receives its path directly from
-/// this invocation. No option or system property can opt an embedded VM in.
+/// The command owns one VM for one Fabric pack.
 fn create_fabric_vm<'vm>(
     owner: &'vm mut Option<crate::vm::Vm>,
     cp: &str,
     overlay: &mut Option<tempfile::TempDir>,
     declared_tmpdir: bool,
 ) -> Result<(&'vm crate::vm::Vm, f64), String> {
-    // Application archives require an immutable all-jar class path. Keep the
-    // ordinary shared surface for these launches and the reusable embedder.
+    let cp = single_pack_class_path(cp, overlay)?;
+    crate::create_vm_with_tmpdir(owner, &cp, declared_tmpdir)
+}
+
+/// A fresh VM dedicated to one pack can put its own private resource directory
+/// first. Keep it alive through VM shutdown, including the last listener.
+/// Application archives require an immutable all-jar class path.
+pub(crate) fn single_pack_class_path(
+    cp: &str,
+    overlay: &mut Option<tempfile::TempDir>,
+) -> Result<String, String> {
     if std::env::var_os("DECAF_ARCHIVE_MODE").is_some() {
-        return crate::create_vm_with_tmpdir(owner, cp, declared_tmpdir);
+        return Ok(cp.to_owned());
     }
     let mut builder = tempfile::Builder::new();
     builder.prefix("decaf-access-");
@@ -39,18 +46,14 @@ fn create_fabric_vm<'vm>(
     let path = dir.path().canonicalize().map_err(|e| e.to_string())?;
     let class_path = std::env::join_paths(std::iter::once(path).chain(std::env::split_paths(cp)))
         .map_err(|e| format!("Fabric shim class path: {e}"))?;
-    crate::create_vm_with_tmpdir(
-        owner,
-        class_path
-            .to_str()
-            .ok_or("non-Unicode Fabric shim class path")?,
-        declared_tmpdir,
-    )
+    class_path
+        .into_string()
+        .map_err(|_| "non-Unicode Fabric shim class path".into())
 }
 
 /// Use the resolver's existing attachment only after a successful selection.
 /// A launch refused by the resolver must keep its original diagnostic.
-fn reserve_game_access(
+pub(crate) fn reserve_game_access(
     env: &mut JNIEnv,
     overlay: Option<&tempfile::TempDir>,
 ) -> Result<(), String> {

@@ -1,0 +1,318 @@
+//! These handles name objects, never snapshots of their contents. In particular,
+//! an operator entry cannot be inferred from the player's command permission.
+use super::{HostKind, HostRef};
+
+pub(super) const OPS: &str = "net/minecraft/server/players/ServerOpList";
+pub(super) const SCOREBOARD: &str = "net/minecraft/server/ServerScoreboard";
+pub(super) const PLAY_LISTENER: &str = "net/minecraft/server/network/ServerGamePacketListenerImpl";
+pub(super) const LEVEL_RESOURCE: &str = "net/minecraft/world/level/storage/LevelResource";
+
+pub(super) fn is_root(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::GameValue && handle.key() == "level-resource/."
+}
+
+pub(super) fn owned_class(key: &str) -> Option<&'static str> {
+    match key {
+        "game/server-owned/ops" => Some(OPS),
+        "game/server-owned/scoreboard" => Some(SCOREBOARD),
+        _ => {
+            let (uuid, session) = key
+                .strip_prefix("game/server-owned/play/")?
+                .split_once('/')?;
+            let id = u128::from_str_radix(uuid, 16).ok()?;
+            let login = session.parse::<u32>().ok()?;
+            (login != 0 && uuid == format!("{id:032x}") && session == login.to_string())
+                .then_some(PLAY_LISTENER)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{Facts, State, install, retrying, scope, with};
+    use crate::vm::{Vm, VmConfig};
+    use horizon_native_java::events::{
+        EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
+    };
+    use horizon_native_java::{Host, MethodRef, StdHost, Value};
+    use std::process::Command;
+
+    fn member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        }
+    }
+
+    fn firing(session: u32, life: u32) -> EventFiring {
+        let facade = EventFacade {
+            players: vec![FacadePlayer {
+                uuid: 42,
+                name: "Alex".into(),
+                level: Some("minecraft:overworld".into()),
+                entity_id: Some(7),
+                session,
+                life,
+            }],
+            ..EventFacade::default()
+        };
+        EventFiring::new(
+            GameEvent::ServerStarted,
+            facade.into(),
+            EventContext::default(),
+        )
+    }
+
+    fn player(session: u32, life: u32) -> Value {
+        Value::Host(HostRef::new(
+            HostKind::GameEntity,
+            format!("game/player/{:032x}/{session}.{life}/7", 42),
+        ))
+    }
+
+    fn connection() -> MethodRef {
+        member(
+            "net/minecraft/server/level/ServerPlayer",
+            "connection",
+            &format!("L{PLAY_LISTENER};"),
+        )
+    }
+
+    #[test]
+    fn listener_follows_respawn_but_never_another_login() {
+        let mut host = StdHost::with_counted_history();
+        host.start_server_views();
+        host.set_game_event_firing(Some(firing(1, 0)));
+        let first = host.get_field(&player(1, 0), &connection()).unwrap();
+        assert!(
+            matches!(&first,Value::Host(h) if h.canonical() && owned_class(h.key()) == Some(PLAY_LISTENER))
+        );
+        let current = member(
+            PLAY_LISTENER,
+            "player",
+            "Lnet/minecraft/server/level/ServerPlayer;",
+        );
+        let get_player = member(
+            PLAY_LISTENER,
+            "getPlayer",
+            "()Lnet/minecraft/server/level/ServerPlayer;",
+        );
+        host.set_game_event_firing(Some(firing(1, 1)));
+        assert_eq!(first, host.get_field(&player(1, 1), &connection()).unwrap());
+        assert_eq!(host.get_field(&first, &current).unwrap(), player(1, 1));
+        assert_eq!(
+            host.invoke_instance(&get_player, &first, &[]).unwrap(),
+            player(1, 1)
+        );
+        host.set_game_event_firing(Some(firing(2, 0)));
+        let next = host.get_field(&player(2, 0), &connection()).unwrap();
+        assert_ne!(first, next);
+        assert_ne!(host.get_field(&first, &current).ok(), Some(player(2, 0)));
+        assert_ne!(
+            host.invoke_instance(&get_player, &first, &[]).ok(),
+            Some(player(2, 0))
+        );
+        assert_ne!(
+            host.get_field(&player(1, 1), &connection()).ok(),
+            Some(next)
+        );
+        host.start_server_views();
+        assert!(host.stale_server(&first));
+    }
+
+    #[test]
+    fn a_login_requires_its_own_channel_advertisement() {
+        let mut host = StdHost::with_counted_history();
+        host.start_server_views();
+        host.set_game_event_firing(Some(firing(1, 0)));
+        let listener = host.get_field(&player(1, 0), &connection()).unwrap();
+        let send = member(
+            "net/fabricmc/fabric/api/networking/v1/ServerPlayNetworking",
+            "canSend",
+            "(Lnet/minecraft/server/network/ServerGamePacketListenerImpl;Lnet/minecraft/resources/Identifier;)Z",
+        );
+        let ask = |host: &mut StdHost, channel| {
+            host.invoke(
+                &send,
+                &[
+                    listener.clone(),
+                    Value::Host(HostRef::new(HostKind::Identifier, channel)),
+                ],
+            )
+        };
+        assert!(ask(&mut host, "test:sync").is_err());
+        for session in [1, 2] {
+            let mut event = firing(session, 0);
+            let facade = std::sync::Arc::make_mut(&mut event.facade);
+            std::sync::Arc::make_mut(&mut facade.server)
+                .client_channels
+                .insert(42, ["test:sync".into()].into());
+            host.set_game_event_firing(Some(event));
+            if session == 1 {
+                assert_eq!(ask(&mut host, "test:sync").unwrap(), Value::Int(1));
+                assert_eq!(ask(&mut host, "test:other").unwrap(), Value::Int(0));
+            } else {
+                assert!(ask(&mut host, "test:sync").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn server_fields_are_scoped_even_when_stop_is_missed() {
+        // javap 26.3. Both getters return a final field constructed once by
+        // their receiver. No proof of list membership follows from that.
+        for (key, owner, name, class) in [
+            (
+                "game/player-list",
+                "net/minecraft/server/players/PlayerList",
+                "getOps",
+                OPS,
+            ),
+            (
+                "game/server",
+                "net/minecraft/server/MinecraftServer",
+                "getScoreboard",
+                SCOREBOARD,
+            ),
+        ] {
+            let mut host = StdHost::with_counted_history();
+            let r = member(owner, name, &format!("()L{class};"));
+            let receiver = Value::Host(HostRef::new(HostKind::GameSingleton, key));
+            host.start_server_views();
+            let receiver = host.scope_server_level(receiver);
+            let result = host.invoke_instance(&r, &receiver, &[]);
+            assert!(result.is_ok(), "missing {name}: {result:?}");
+            let first = result.unwrap();
+            assert!(
+                matches!(&first,Value::Host(h) if h.canonical() && owned_class(h.key())==Some(class))
+            );
+            host.begin_server_stopped(None);
+            assert_eq!(host.invoke_instance(&r, &receiver, &[]).unwrap(), first);
+            host.start_server_views();
+            assert!(host.stale_server(&first));
+            assert_ne!(host.invoke_instance(&r, &receiver, &[]).ok(), Some(first));
+        }
+    }
+
+    #[test]
+    fn live_server_objects_keep_java_identity() {
+        let (Ok(shims), Ok(cp)) = (
+            std::env::var("DECAF_MODMETA_SHIMS"),
+            std::env::var("DECAF_FABRIC_CP"),
+        ) else {
+            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+            eprintln!("skipped: needs production Fabric shims and runtime");
+            return;
+        };
+        if std::env::var_os("DECAF_SERVER_OBJECT_CHILD").is_none() {
+            let name = format!(
+                "{}::live_server_objects_keep_java_identity",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("DECAF_SERVER_OBJECT_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let facts = Facts::read(&format!("{shims}/facts.txt")).unwrap();
+        let vm =
+            Vm::create(&VmConfig::from_env(&format!("{shims}/shims.jar:{cp}")).unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references remain inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let result = scope(&mut env, |env| {
+            crate::sandbox::register(env)?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            with(|s| s.start_server(false))?;
+            let root = with(|state| {
+                state.backend.host().get_static(&member(
+                    LEVEL_RESOURCE,
+                    "ROOT",
+                    &format!("L{LEVEL_RESOURCE};"),
+                ))
+            })
+            .unwrap();
+            assert!(matches!(&root, Value::Host(h) if is_root(h)));
+            let other = HostRef::new(HostKind::GameValue, "level-resource/players/data");
+            assert!(with(|s| s.exact_game_class(&other).is_none()));
+            assert!(
+                owned_class("game/server-owned/play/0000000000000000000000000000002a/0").is_none()
+            );
+            for (key, class) in [
+                ("game/server-owned/ops", OPS),
+                ("game/server-owned/scoreboard", SCOREBOARD),
+                (
+                    "game/server-owned/play/0000000000000000000000000000002a/1",
+                    PLAY_LISTENER,
+                ),
+                ("level-resource/.", LEVEL_RESOURCE),
+            ] {
+                let value = if class == LEVEL_RESOURCE {
+                    root.clone()
+                } else {
+                    Value::Host(HostRef::new(HostKind::GameSingleton, key))
+                };
+                let desc = format!("L{class};");
+                let first = retrying(env, |s, e| s.encode_value(e, value.clone(), &desc));
+                assert!(first.is_ok(), "missing {class} {first:?}");
+                let first = first.unwrap();
+                let second = retrying(env, |s, e| s.encode_value(e, value.clone(), &desc)).unwrap();
+                assert!(env.is_same_object(&first, &second).unwrap());
+                let expected = env.find_class(class).unwrap();
+                let actual = env.get_object_class(&first).unwrap();
+                assert!(env.is_same_object(expected, actual).unwrap());
+                assert!(with(|s| s
+                    .handles
+                    .id(&value)
+                    .is_some_and(|id| s.session_pins.contains_key(&id))));
+                if class == PLAY_LISTENER {
+                    crate::embed::server_boundary(
+                        env,
+                        crate::embed::ServerBoundary::PlayerLeft(42),
+                    )?;
+                    assert!(with(|s| s
+                        .handles
+                        .id(&value)
+                        .is_none_or(|id| !s.session_pins.contains_key(&id))));
+                }
+                if class == LEVEL_RESOURCE {
+                    let id = env
+                        .call_method(&first, "id", "()Ljava/lang/String;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    let literal = crate::bridge::intern_string(env, ".").unwrap();
+                    assert!(env.is_same_object(id, literal).unwrap());
+                    assert_eq!(
+                        env.call_method(&first, "hashCode", "()I", &[])
+                            .unwrap()
+                            .i()
+                            .unwrap(),
+                        46
+                    );
+                }
+                with(|s| s.start_server(false))?;
+                let next = retrying(env, |s, e| s.encode_value(e, value.clone(), &desc)).unwrap();
+                assert_eq!(
+                    env.is_same_object(&first, &next).unwrap(),
+                    class == LEVEL_RESOURCE
+                );
+            }
+            Ok(())
+        });
+        attachment.detach().unwrap();
+        // SAFETY: the test's only attachment is gone.
+        unsafe { vm.destroy() }.unwrap();
+        result.unwrap();
+    }
+}

@@ -941,6 +941,7 @@ mod tests {
                 !matches!(
                     class,
                     super::super::PROVIDER_CHECK
+                        | super::super::LEVEL_RESOURCE
                         | super::super::ENUM_PROPERTY
                         | super::super::BOOLEAN_PROPERTY
                         | super::super::INTEGER_PROPERTY
@@ -1211,6 +1212,38 @@ mod tests {
             assert!(state.exact_shim_class(&fake).is_none());
             assert!(super::super::requires_exact_shim(kind));
             assert!(!state.should_session_pin(&Value::Host(fake)));
+        }
+    }
+
+    #[test]
+    fn server_objects_require_the_production_fabric_surface() {
+        let mut facts = Facts::default();
+        let root = super::super::LEVEL_RESOURCE;
+        for class in [
+            root,
+            super::super::PLAY_LISTENER,
+            super::super::OPS,
+            super::super::SCOREBOARD,
+        ] {
+            facts.insert_class(class, Shim::default());
+        }
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        assert!(!audited_object_classes(&facts).contains(&root));
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        state.start_server(false).unwrap();
+        for (kind, key) in [
+            (HostKind::GameValue, "level-resource/."),
+            (HostKind::GameSingleton, "game/server-owned/ops"),
+            (HostKind::GameSingleton, "game/server-owned/scoreboard"),
+            (
+                HostKind::GameSingleton,
+                "game/server-owned/play/0000000000000000000000000000002a/1",
+            ),
+        ] {
+            let h = HostRef::new(kind, key);
+            assert!(state.exact_game_class(&h).is_none());
         }
     }
 

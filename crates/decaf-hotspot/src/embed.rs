@@ -38,11 +38,16 @@ use jni::JNIEnv;
 pub mod commands;
 pub mod vanilla_commands;
 
+// The vendored Sunrise owner dedicates a fresh VM to one Fabric pack.
+// Keep this opt-in internal. Generic embed callers may reuse their VM.
+#[allow(unused_imports)]
+pub(crate) use crate::loader::{reserve_game_access, single_pack_class_path};
+
 /// One Fabric launch: the pack's root jars on one class loader, as `decaf-hotspot run` takes them.
 pub struct FabricLaunch<'a> {
     /// The root jars, as files. Nested jars are selected and copied by the loader.
     pub jars: &'a [String],
-    /// The stages to run: `fabric` is `main` then `server`; see `loader::fabric::stages`.
+    /// `fabric` runs main then server, `fabric-client` main then client.
     pub kind: &'a str,
     /// The facts file the shims on the VM's class path were generated from. Route ids are
     /// positions in it, so it must be the one that generated those shims.
@@ -329,6 +334,25 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Check what the resolver actually prepared before the owner starts it.
+    pub fn production_client_plan(
+        &self,
+        config_key: &str,
+        load_late: Option<&str>,
+    ) -> Result<(usize, usize, usize), String> {
+        let entries = &self.plan.entries;
+        let main = entries
+            .iter()
+            .take_while(|(stage, _)| stage == "main")
+            .count();
+        if !self.plan.matches_production_client(config_key, load_late)
+            || entries[main..].iter().any(|(stage, _)| stage != "client")
+        {
+            return Err("unexpected embedded Fabric production client plan".into());
+        }
+        Ok((self.selected_roots.len(), main, entries.len() - main))
+    }
+
     /// Use the same deadline for supervision as for selection and entrypoint dispatch.
     pub fn with_start_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.start_deadline = Some(deadline);
@@ -845,6 +869,8 @@ pub enum ServerBoundary {
     FailedBeforeStart {
         dedicated: bool,
     },
+    /// After all logout listeners, even when no listener was registered.
+    PlayerLeft(u128),
     EndIntegrated,
 }
 
@@ -863,6 +889,10 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
             bridge::begin_server_stopped(env, levels.as_deref())
         }
         ServerBoundary::FailedBeforeStart { .. } => bridge::begin_failed_server_stopped(env),
+        ServerBoundary::PlayerLeft(uuid) => bridge::try_with(|state| {
+            state.player_left(uuid);
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}")),
         ServerBoundary::EndIntegrated => {
             let released = bridge::try_with(|state| state.end_server());
             commands::forget(env);
