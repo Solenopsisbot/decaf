@@ -1025,6 +1025,134 @@ fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
     serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
 }
 
+/// Mixin 0.17.5 generates proxies for these static @Accessor methods. The
+/// original interfaces from the 198 pack throw AssertionError if left unwoven.
+/// A map may neither be fabricated nor observed as a successful empty read.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn client_accessor_proxies_count_the_actual_maps() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut mods = Vec::new();
+    let mut changed = Vec::new();
+    let runtime = i.cp.clone();
+    for (id, config, file, package, getter) in [
+        (
+            "creativecore",
+            "creativecore.fabric.mixins.json",
+            "CreativeCore_FABRIC_v2.14.25_mc26.3.jar",
+            "team.creative.creativecore.mixin",
+            "ArgumentTypeInfosAccessor",
+        ),
+        (
+            "sodium",
+            "sodium-common.mixins.json",
+            "sodium-fabric-0.9.4+mc26.3.jar",
+            "net.caffeinemc.mods.sodium.mixin",
+            "features.gui.hooks.debug.DebugScreenEntriesAccessor",
+        ),
+    ] {
+        let path = w.path().join(format!("{id}.jar"));
+        let mut archive = ZipArchive::new(fs::File::open(dir.join(file)).unwrap()).unwrap();
+        let name = format!("{package}.{getter}").replace('.', "/") + ".class";
+        let mut bytes = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let meta = json!({"schemaVersion":1, "id":id, "version":"1", "mixins":[config]});
+        let mut cfg = json!({"required":true, "package":package, "compatibilityLevel":"JAVA_21"});
+        cfg[if id == "creativecore" {
+            "mixins"
+        } else {
+            "client"
+        }] = json!([getter]);
+        let mut files = vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            (config.into(), cfg.to_string().into_bytes()),
+            (name, bytes),
+        ];
+        fs::write(&path, zip(files.clone())).unwrap();
+        // A different @Accessor target under the same binary name must
+        // stay outside the exception, even with the same config.
+        let field: &[u8] = if id == "sodium" {
+            b"ENTRIES_BY_ID"
+        } else {
+            b"BY_CLASS"
+        };
+        let class = &mut files.last_mut().unwrap().1;
+        let start = class.windows(field.len()).position(|v| v == field).unwrap();
+        class[start] = b'X';
+        changed.push(zip(files));
+        i.cp.push_str(&format!(":{}", path.display()));
+        mods.push(path);
+    }
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "mapprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
+import net.caffeinemc.mods.sodium.mixin.features.gui.hooks.debug.DebugScreenEntriesAccessor;
+public class Access {
+    public static void arguments() { ArgumentTypeInfosAccessor.getByClass().size(); }
+    public static void debug() { DebugScreenEntriesAccessor.sodium$getEntries().size(); }
+}"#,
+        )),
+        json!({"main":["fx.Access::arguments","fx.Access::debug"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 2, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;",
+        "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "{}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+    for (path, bytes) in mods.iter().zip(changed) {
+        fs::write(path, bytes).unwrap();
+    }
+    let other = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(
+        other["mixin"]["failed_transformations"], 2,
+        "{}",
+        other["failed"]
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#BY_CLASS")
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#ENTRIES_BY_ID")
+    );
+}
+
 /// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
 /// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
 /// The plugin should choose only the highest applicable version.

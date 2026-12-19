@@ -160,6 +160,7 @@ final class FabricClassLoader extends ModClassLoader {
     private final boolean indigo;
     private final boolean lattice;
     private final boolean clientMods;
+    private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
 
     private static boolean selectsIndigo(String side, String[] rows) {
         if (!"CLIENT".equals(side)) return false;
@@ -251,7 +252,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
-                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
@@ -278,6 +279,21 @@ final class FabricClassLoader extends ModClassLoader {
         weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
+            @Override public boolean shimAccessor(String mod, String path, String name) {
+                ClientMapAccessor getter = clientMods ? ClientMapAccessor.named(name) : null;
+                if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
+                        || !isShim(getter.target()) || owner(name) != Weaving.MOD
+                        || owner(getter.target().replace('/', '.')) != Weaving.PARENT) return false;
+                URL url = findResource(name.replace('.', '/') + ".class");
+                if (url == null) return false;
+                try (var in = openResource(url)) {
+                    if (!getter.digest().equals(decaf.rt.sandbox.AsyncFiles.digest(in.readAllBytes()))) return false;
+                } catch (IOException unreadable) {
+                    return false;
+                }
+                accessors.put(getter.source(), getter);
+                return true;
+            }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
             @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
         }, side, mixinRows);
@@ -511,7 +527,8 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
         if (!(element instanceof InvokeInstruction call)) return false;
-        return clientModList(call) || launchArgumentsQuery(call)
+        return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
+                || clientModList(call) || launchArgumentsQuery(call)
                 || entrypointQuery(call, "getEntrypoints")
                 || entrypointQuery(call, "getEntrypointContainers")
                 || invokeEntrypointsQuery(call)
@@ -523,6 +540,13 @@ final class FabricClassLoader extends ModClassLoader {
             Rewrite.Pass sandboxPass) {
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
+            if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
+                var getter = accessors.get(source);
+                if (getter != null && getter.target().equals(call.owner().asInternalName())) {
+                    getter.emit(code);
+                    return;
+                }
+            }
             if (clientModList(call)) {
                 code.dup();
                 super.rewrite(code, element, source, siteOffset, sandboxPass);
