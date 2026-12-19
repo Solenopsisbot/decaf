@@ -15186,6 +15186,25 @@ public class EnumFields {{
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
     fs::write(&changed, text).unwrap();
+    let values = launch(
+        "small_values",
+        r#"
+        Codec<Mode> first = StringRepresentable.fromValues(EnumFields::effectful);
+        Codec<Mode> second = StringRepresentable.fromValues(EnumFields::effectful);
+        Codec<?> dispatched = first.dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        if (first == null || first == second || effects != 2 || names != 0 || dispatched == null
+                || !first.toString().startsWith("net.minecraft.util.StringRepresentable$StringRepresentableCodec@"))
+            throw new AssertionError("small values factory");
+        RuntimeException expected = new RuntimeException("supplier");
+        try {
+            StringRepresentable.<Mode>fromValues(() -> { throw expected; });
+            throw new AssertionError("missing supplier failure");
+        } catch (RuntimeException failure) { if (failure != expected) throw failure; }
+    "#,
+        &facts,
+    );
+    assert_eq!(values["failed"], serde_json::json!([]), "{values}");
+    assert!(hotspot_counts(&values).is_empty(), "{values}");
     let unused = launch("enum_unused_unpinned", "mode();", &changed);
     assert_eq!(unused["failed"], serde_json::json!([]), "{unused}");
     assert!(

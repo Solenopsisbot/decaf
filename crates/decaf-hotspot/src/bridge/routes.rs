@@ -116,6 +116,7 @@ impl HolderSetMode {
 pub(super) enum DfuCodecCall {
     IdResolverCodec,
     IdResolverCodecInt,
+    FromValues,
     OrCompressed,
     IntRange,
     IntProvidersCodec,
@@ -153,6 +154,7 @@ impl DfuCodecCall {
         match self {
             Self::IdResolverCodec => "idResolverCodec",
             Self::IdResolverCodecInt => "idResolverCodecInt",
+            Self::FromValues => "fromValues",
             Self::OrCompressed => "orCompressed",
             Self::IntRange => "intRange",
             Self::IntProvidersCodec => "intProvidersCodec",
@@ -222,6 +224,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "idResolverCodec",
             "(Ljava/util/function/ToIntFunction;Ljava/util/function/IntFunction;I)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::IdResolverCodecInt),
+        (
+            "net/minecraft/util/StringRepresentable",
+            "fromValues",
+            "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::FromValues),
         (
             "net/minecraft/util/ExtraCodecs",
             "orCompressed",

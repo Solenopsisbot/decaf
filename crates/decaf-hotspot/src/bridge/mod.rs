@@ -4498,7 +4498,7 @@ impl State {
         {
             return Ok(false);
         }
-        if kind == "orCompressed"
+        if matches!(kind, "orCompressed" | "fromValues")
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || self
@@ -4779,6 +4779,7 @@ impl State {
         if matches!(
             call,
             DfuCodecCall::IdResolverCodecInt
+                | DfuCodecCall::FromValues
                 | DfuCodecCall::ByIdMapContinuous
                 | DfuCodecCall::ResourceKeyStreamCodec
         ) && !recv.is_null()
@@ -8299,6 +8300,18 @@ impl<'l> DfuCodecCallOp<'l> {
                         JValue::Object(second),
                         JValue::Object(third),
                     ],
+                )?
+                .l()?
+            }
+            DfuCodecCall::FromValues => {
+                let [source] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse("fromValues expects one supplier".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "fromValues",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(source)],
                 )?
                 .l()?
             }

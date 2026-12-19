@@ -873,6 +873,14 @@ public final class DfuCodecs {
             }
             ClassLoader parent = DfuCodecs.class.getClassLoader();
             Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+            if ("fromValues".equals(kind)) {
+                return isFactoryAvailable("orCompressed") && isFactoryAvailable("idResolverCodecInt")
+                        && isShimCodecAvailable(STRING_REPRESENTABLE_CODEC, codecCls, parent)
+                        && Carriers.pinnedClass(Driver.classFor("net/minecraft/util/StringRepresentable"),
+                                "c931e696889f6f6fe58900790c7a25b4359596160cfaed036617ed63e855541d")
+                        && Carriers.pinnedClass(Driver.classFor(STRING_REPRESENTABLE_CODEC),
+                                "3bd6efd5e024b616c53ed33944d3d701664583825d091787a9a6145004e6b0af");
+            }
             if ("orCompressed".equals(kind)) {
                 return Driver.loader != null && Carriers.isCompressedCodecShim(Driver.classFor(EXTRA_CODECS + "$2"));
             }
@@ -1155,6 +1163,44 @@ public final class DfuCodecs {
     }
 
     // ---- JVM-side DFU factory implementations ---------------------------------------------
+
+    // StringRepresentable.fromValues, 26.3. Below eight entries both
+    // lookup functions merely capture the original array. Larger arrays
+    // can run arbitrary hashCode/equals code while building the index.
+    public static Object fromValues(Object source) throws Throwable {
+        String owner = "net/minecraft/util/StringRepresentable";
+        String desc = "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/Codec;";
+        if (!(source instanceof Supplier<?> supplier))
+            throw Bridge.countAndRefuse(owner, "fromValues", desc, "unverified values supplier");
+        Object supplied = supplier.get();
+        Class<?> type = Driver.classFor(owner);
+        if (!(supplied instanceof Object[] values) || !type.arrayType().isInstance(values) || values.length >= 8)
+            throw Bridge.countAndRefuse(owner, "fromValues", desc, "unsupported values index");
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", false, parent);
+        Method serialized = type.getMethod("getSerializedName");
+        Function<Object, String> name = value -> {
+            try { return (String) invokeUnwrapped(serialized, value); }
+            catch (RuntimeException | Error failure) { throw failure; }
+            catch (Throwable failure) { throw new AssertionError(failure); }
+        };
+        Function<String, Object> find = text -> {
+            for (Object value : values) if (name.apply(value).equals(text)) return value;
+            return null;
+        };
+        Object normal = invokeUnwrapped(codec.getMethod("stringResolver", Function.class, Function.class),
+                null, name, find);
+        ToIntFunction<Object> index = java.util.Arrays.asList(values)::indexOf;
+        IntFunction<Object> byId = id -> id < 0 || id >= values.length ? null : values[id];
+        Object compressed = idResolverCodecInt(index, byId, -1);
+        Object combined = invokeUnwrapped(Driver.classFor(EXTRA_CODECS).getMethod("orCompressed", codec, codec),
+                null, normal, compressed);
+        Object result = allocateShimCodec(STRING_REPRESENTABLE_CODEC, codec, parent);
+        var field = result.getClass().getDeclaredField("codec");
+        field.setAccessible(true);
+        field.set(result, combined);
+        return result;
+    }
 
     /**
      * Exact MC 26.3 {@code ExtraCodecs.idResolverCodec(Codec<I>, Function<I, E>, Function<E, I>)}.
