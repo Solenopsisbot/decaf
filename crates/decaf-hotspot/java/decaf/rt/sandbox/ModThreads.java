@@ -2221,7 +2221,8 @@ public final class ModThreads {
             if (!pool.quiescent) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
                         "mod thread outlived session", "()V", true);
-                appendReason(poisonReasons, "pool unjoined or failed to park/exit (" + pool.origin.modIds() + ")");
+                String cause = unjoined.contains(pool) ? "pool has unjoined tasks" : "pool worker failed to park/exit";
+                appendReason(poisonReasons, cause + " (" + pool.origin.modIds() + ")");
             }
         }
         synchronized (STATE_LOCK) {
