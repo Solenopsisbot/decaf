@@ -1431,7 +1431,10 @@ public final class Boundary {
                 if (args[0] != null) ModThreads.requireOwned((Thread) args[0]);
                 return (Object) originalArray.invokeExact(args);
             }
-            if (owner.equals("java/lang/Object") || owner.equals("java/util/concurrent/TimeUnit")
+            // A guarded Object.getClass must still go through the stand-in mapping below.
+            if ((owner.equals("java/lang/Object")
+                    && (name.equals("wait") || name.equals("notify") || name.equals("notifyAll")))
+                    || owner.equals("java/util/concurrent/TimeUnit")
                     || owner.equals("java/util/concurrent/CountDownLatch")) {
                 if (name.startsWith("timed") || ((name.equals("await") || name.equals("wait")) && args.length > 1))
                     ModThreads.countThreadProtocol(owner, name, desc);
@@ -1445,6 +1448,10 @@ public final class Boundary {
                     || owner.equals("java/util/concurrent/CompletionStage")
                     || (receiver instanceof java.util.concurrent.Future<?> && owner.endsWith("Future"))
                     || owner.equals("java/util/concurrent/FutureTask")) {
+                // Both ForkJoinTask.get overloads are final. A Future view cannot
+                // turn those counted calls into waits on an untracked task.
+                if (name.equals("get") && receiver instanceof java.util.concurrent.ForkJoinTask<?>)
+                    return counted("java/util/concurrent/ForkJoinTask", name, desc, result);
                 return ModThreads.futureCall(owner, name, desc, result, originalArray, args);
             }
             if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
