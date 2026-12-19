@@ -1038,9 +1038,10 @@ public class Reg {
         return ResourceKey.createRegistryKey(Identifier.fromNamespaceAndPath("regprobe", id));
     }
     static Object bootstrap(Registry<Object> r) { throw new AssertionError("eager bootstrap"); }
+    static final ResourceKey<Registry<Object>> KEY = key("types");
     public static void mainProbe() {
-        var k = key("types");
-        if (BuiltInRegistries.registerSimple(k, Reg::bootstrap).key() != k)
+        Registry<Object> reg = BuiltInRegistries.registerSimple(KEY, Reg::bootstrap);
+        if (reg.key() != KEY)
             throw new AssertionError("registry changed key identity");
     }
     public static void probe() { BuiltInRegistries.registerSimple(key("extra"), Reg::bootstrap); }
@@ -1088,6 +1089,8 @@ public class Reg {
     let main = launch(&i, work, "main", &i.api, &jar, "main");
     assert_eq!(main.counted(REGISTER), 0);
     let server = launch(&i, work, "server", &i.api, &jar, "fabric");
+    // Conservative boundary. Registry Sync 8.0.7 actually defers freeze past
+    // server entrypoints too. Only main is verified for the current answer.
     assert_eq!(server.counted(REGISTER), 1);
     let early = launch(&i, work, "early", &i.api, &jar, "preLaunch");
     assert_eq!(early.counted(REGISTER), 1);

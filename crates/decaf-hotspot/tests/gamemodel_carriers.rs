@@ -15851,12 +15851,18 @@ fn loot_condition_list_defers_its_element() {
             "condition_list",
             r#"
             var list = net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf();
-            Codec<?> expected = net.minecraft.core.registries.BuiltInRegistries.LOOT_CONDITION_TYPE.byNameCodec()
-                    .dispatch(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); });
+            // 26.3 LootItemCondition.<clinit> 0..23, Registry.referenceHolderWithLifecycle
+            // and DFU 10.0.21 KeyDispatchCodec. No modeled registry on the expected side.
+            String registry = "net.minecraft.core.Registry$$Lambda/id";
+            String byName = "String[comapFlatMapped][comapFlatMapped][mapResult WithLifecycle["
+                    + registry + " " + registry + "]][flatComapMapped]";
+            String function = "java.util.function.Function$$Lambda/id";
+            String expected = "ListCodec[KeyDispatchCodec[Field[type: " + byName + "] "
+                    + function + " " + function + "]]";
             String pattern = "0x[0-9a-f]+@[0-9a-f]+";
             String actual = list.toString();
             if (!actual.equals(list.toString())
-                    || !actual.replaceAll(pattern,"id").equals(expected.listOf().toString().replaceAll(pattern,"id")))
+                    || !actual.replaceAll(pattern,"id").equals(expected))
                 throw new AssertionError("condition name " + actual);
             java.util.List<net.minecraft.world.level.storage.loot.predicates.LootItemCondition> fallback = java.util.List.of();
             if (list.getClass() != Codec.INT.listOf().getClass()
@@ -16103,14 +16109,17 @@ public class CodecFields {{
         r#"
         Codec<?> item = net.minecraft.world.item.Item.CODEC;
         Codec<?> particle = net.minecraft.core.particles.ParticleTypes.CODEC;
-        Codec<?> itemReference = net.minecraft.core.registries.BuiltInRegistries.ITEM.holderByNameCodec()
-            .validate(x -> { throw new AssertionError(); });
-        Codec<?> particleReference = net.minecraft.core.registries.BuiltInRegistries.PARTICLE_TYPE.byNameCodec()
-            .dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
-        Codec<?> full = net.minecraft.core.registries.BuiltInRegistries.BLOCK.byNameCodec()
-            .dispatch("id", x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); }).stable();
-        Codec<?> blockReference = Codec.either(net.minecraft.core.registries.BuiltInRegistries.BLOCK.byNameCodec(), full)
-            .xmap(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        // javap 26.3 Registry.referenceHolderWithLifecycle, ExtraCodecs$4 and
+        // the three static initializers. DFU 10.0.21 Codec$1 (stable) delegates toString.
+        String registry = "net.minecraft.core.Registry$$Lambda/id";
+        String byName = "String[comapFlatMapped][comapFlatMapped][mapResult WithLifecycle["
+                + registry + " " + registry + "]][flatComapMapped]";
+        String function = "java.util.function.Function$$Lambda/id";
+        String dispatch = ": " + byName + "] " + function + " " + function + "]";
+        String itemReference = byName + "[flatXmapped]";
+        String particleReference = "KeyDispatchCodec[Field[type" + dispatch;
+        String blockReference = "EitherCodec[first=" + byName + ", second=KeyDispatchCodec[Field[id"
+                + dispatch + "][xmapped]";
         String direct = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString();
         String holder = net.minecraft.sounds.SoundEvent.CODEC.fieldOf("event").toString();
         String expectedSound = "Field[event: RegistryFileCodec[" + net.minecraft.core.registries.Registries.SOUND_EVENT
@@ -16123,11 +16132,11 @@ public class CodecFields {{
             throw new AssertionError("template shares item and patch identities: " + template + " / " + components);
         String pattern = "0x[0-9a-f]+@[0-9a-f]+";
         var actual = List.of(item.fieldOf("x"), particle.fieldOf("x"), BlockState.CODEC.fieldOf("x"));
-        var expected = List.of(itemReference.fieldOf("x"), particleReference.fieldOf("x"), blockReference.fieldOf("x"));
+        var expected = List.of(itemReference, particleReference, blockReference);
         for (int i = 0; i < actual.size(); ++i) {
             String name = actual.get(i).toString();
             if (!name.equals(actual.get(i).toString())
-                    || !name.replaceAll(pattern, "id").equals(expected.get(i).toString().replaceAll(pattern, "id")))
+                    || !name.replaceAll(pattern, "id").equals("Field[x: " + expected.get(i) + "]"))
                 throw new AssertionError(name + " != " + expected.get(i));
         }
         if (!net.minecraft.world.level.levelgen.material.rule.MaterialRule.CODEC.listOf()
