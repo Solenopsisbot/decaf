@@ -107,14 +107,23 @@ impl<'l> EnumProperty<'l> {
                 env.delete_local_ref(element)?;
             }
         }
-        let values = env
-            .call_method(
+        // A pinned shim may declare unrelated methods with types outside
+        // the launch classpath (Direction and JOML). Class.getEnumConstants
+        // reflectively resolves those signatures. Its values() target is
+        // known here, and the generated method clones the same universe.
+        let values = if let Some(owner) = self.plan.captured_class() {
+            let class = JClass::from(env.new_local_ref(&self.class)?);
+            env.call_static_method(class, "values", format!("()[L{owner};"), &[])?
+                .l()?
+        } else {
+            env.call_method(
                 &self.class,
                 "getEnumConstants",
                 "()[Ljava/lang/Object;",
                 &[],
             )?
-            .l()?;
+            .l()?
+        };
         if values.is_null() {
             return Ok(None);
         }

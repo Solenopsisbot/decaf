@@ -184,6 +184,10 @@ impl EnumPlan {
         }
     }
 
+    pub fn captured_class(&self) -> Option<&str> {
+        self.captured().then_some(&self.class)
+    }
+
     pub fn captured(&self) -> bool {
         matches!(self.source, Source::Captured(_))
     }
