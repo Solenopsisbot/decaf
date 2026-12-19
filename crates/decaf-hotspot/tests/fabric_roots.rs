@@ -479,12 +479,12 @@ public class Probe implements ModInitializer {{
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
     // 3. What stays counted, each once. A container's `findPath` is counted under the member
-    // its shim stub names, twice (the built-in's, the `null` name); so are `getCodeSourcePaths`
-    // and the origin's `getPaths`.
+    // its shim stub names. The four cases are Minecraft, two loader paths,
+    // and a null name on an otherwise exact mod.
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
     let mut counts = counted(&report);
     for (suffix, expected) in [
-        ("#findPath(Ljava/lang/String;)Ljava/util/Optional;", 2),
+        ("#findPath(Ljava/lang/String;)Ljava/util/Optional;", 4),
         ("#getPaths()Ljava/util/List;", 1),
         ("#getCodeSourcePaths()Ljava/util/List;", 1),
     ] {
@@ -794,6 +794,12 @@ public class Counted implements DedicatedServerModInitializer {
         keep(() -> container.getOrigin().getPaths());
         keep(() -> ((net.fabricmc.loader.impl.ModContainerImpl) container).getCodeSourcePaths());
         keep(() -> loader.getModContainer("minecraft").get().findPath("x"));
+        // Loader 0.20.1 resolves against the container roots and runs
+        // Files.exists. Metadata alone proves neither a visible installation
+        // path nor absence of a resource. Keep both observations counted.
+        var self = loader.getModContainer("fabricloader").get();
+        keep(() -> self.findPath("fabric.mod.json"));
+        keep(() -> self.findPath("data/" + self.getMetadata().getId() + "/moogs_structures/replace_vanilla.json"));
         keep(() -> container.findPath(null));
         keep(() -> Files.copy(json, Path.of("copied.json")));
         keep(() -> Path.of("x").getFileSystem());
