@@ -313,6 +313,8 @@ public final class DfuCodecs {
         MethodHandle intProviderValidateCtor;
         // Actual #705 placeholder objects only. Never compare their keys, classes or equals.
         final IdentityHashMap<Object, CodecField> countedCodecFields = new IdentityHashMap<>();
+        Object tagCodec;
+        long tagEpoch;
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -425,7 +427,31 @@ public final class DfuCodecs {
         }
     }
 
-    private record CodecField(long epoch, boolean compoundTag) {}
+    // Keep this producer separate from all registration authorities. The
+    // TagEntry value stays opaque, even after a counted mutable-field write.
+    private static void admitTagCodec(Object receiver, long epoch) {
+        if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
+        SessionState state = session();
+        synchronized (state.countedCodecFields) {
+            state.tagCodec = receiver;
+            state.tagEpoch = epoch;
+        }
+    }
+
+    static boolean admittedTagCodec(Object receiver) {
+        SessionSlot slot = activeSession;
+        if (receiver == null || slot == null || slot.loader() != Driver.loader) return false;
+        var state = slot.state();
+        long epoch;
+        synchronized (state.countedCodecFields) {
+            if (state.tagCodec != receiver) return false;
+            epoch = state.tagEpoch;
+        }
+        return epoch == Carriers.factsEpoch();
+    }
+
+    private record CodecField(long epoch, boolean mappingSource, boolean authlib,
+            boolean blockState, boolean placement) {}
 
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
@@ -433,11 +459,12 @@ public final class DfuCodecs {
      * only after checking the original static route, surface and handle provenance.
      * This JNI upcall holds the bridge state, so it must never call mod code.
      */
-    private static void admitCodecField(Object receiver, long epoch, boolean compoundTag) {
+    private static void admitCodecField(Object receiver, long epoch, boolean mappingSource,
+            boolean authlib, boolean blockState, boolean placement) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
-            fields.put(receiver, new CodecField(epoch, compoundTag));
+            fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement));
         }
     }
 
@@ -448,7 +475,7 @@ public final class DfuCodecs {
      * receiver stays inside each wrapper. All data operations and any attempt to
      * stringify that receiver still reach the ordinary counted refusal. In
      * particular xmap reads the receiver's name eagerly. The separate
-     * CompoundTag mapping path counts that operation and returns another #705.
+     * CompoundTag and EntityType mapping path counts that operation and returns another #705.
      */
     static boolean pinnedRegistrationDefaults(Class<?> type) {
         // Once per placeholder class, with no class initialization or mod lookup.
@@ -515,16 +542,39 @@ public final class DfuCodecs {
         }
     }
 
-    static boolean admittedCodecField(Object receiver, boolean compoundTagOnly) {
+    private static CodecField liveCodecField(Object receiver) {
         SessionSlot slot = activeSession;
-        if (slot == null || slot.loader() != Driver.loader) return false;
+        if (slot == null || slot.loader() != Driver.loader) return null;
         var fields = slot.state().countedCodecFields;
         CodecField field;
         synchronized (fields) {
             field = fields.get(receiver);
         }
-        return field != null && (!compoundTagOnly || field.compoundTag())
-                && field.epoch() == Carriers.factsEpoch();
+        return field != null && field.epoch() == Carriers.factsEpoch() ? field : null;
+    }
+
+    static boolean admittedCodecField(Object receiver, boolean mappingOnly) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && (!mappingOnly || field.mappingSource());
+    }
+
+    static boolean admittedPlacement(Object receiver) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && field.placement();
+    }
+
+    static boolean admittedBlockStateCodec(Object receiver) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && field.blockState();
+    }
+
+    static boolean admittedBlockState(Object receiver) {
+        return admittedBlockStateCodec(receiver);
+    }
+
+    static boolean admittedAuthlib(Object receiver) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && field.authlib();
     }
 
     /**
@@ -1457,7 +1507,8 @@ public final class DfuCodecs {
     }
 
     /**
-     * Exact MC 26.3 {@code ExtraCodecs.nonEmptyList(Codec<List<T>>)}.
+     * MC 26.3 {@code ExtraCodecs.nonEmptyList(Codec<List<T>>)}. A counted
+     * placement list retains its unknown name and never runs the checker.
      */
     @SuppressWarnings("unchecked")
     public static Object nonEmptyList(Object listCodec) throws Throwable {
@@ -1473,6 +1524,8 @@ public final class DfuCodecs {
             }
             return invokeUnwrapped(drSuccess, null, list);
         };
+        Object counted = Placeholders.validatedPlacementList(listCodec, checker);
+        if (counted != null) return counted;
         return invokeOp(getOpNonEmptyListValidate(), listCodec, checker);
     }
 

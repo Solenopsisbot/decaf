@@ -5113,21 +5113,39 @@ impl State {
         if field.desc != "Lcom/mojang/serialization/Codec;" {
             return Ok(());
         }
-        // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these three
+        // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these four
         // fields are non-null, distinct Codec$2 instances with no overrides.
         let oracle = matches!(
             (field.owner, field.name),
             ("net/minecraft/world/level/block/state/BlockState", "CODEC")
-                | ("net/minecraft/core/UUIDUtil", "CODEC" | "AUTHLIB_CODEC")
+                | (
+                    "net/minecraft/core/UUIDUtil",
+                    "CODEC" | "AUTHLIB_CODEC" | "STRING_CODEC"
+                )
         );
         // The full Fabric surface and DFU 10.0.21 declare no applicable
         // overrides of the three defaults on any Codec implementation.
         // The loot field is dereferenced by vanilla commonFields (dfu_codec.rs).
         // The ItemStackTemplate oracle captures the components codec and its
         // DataComponentPatch value function. This field stays counted, too.
+        // VanillaValueProviderOracle and VanillaPlacementOracle both parse
+        // through the corresponding fields on the pinned 26.3 server.
+        // ItemStack.<clinit> stores the Codec.xmap result at bci 139.
+        // The pinned Fabric server completed the five sound field
+        // registrations in WoverCodecs$SoundTypeData (bridge.md).
+        // The same launch dereferences ExtraCodecs.JSON when the
+        // default Shogi scope initializes ConstantEffect.
         let registration = matches!(
             (field.owner, field.name),
             ("net/minecraft/core/component/DataComponentPatch", "CODEC")
+                | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
+                | ("net/minecraft/util/ExtraCodecs", "JSON")
+                | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
+                | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/placement/PlacementModifier",
+                    "CODEC"
+                )
                 | (
                     "net/minecraft/world/level/storage/loot/predicates/LootItemCondition",
                     "CODEC"
@@ -5138,10 +5156,49 @@ impl State {
         let template_pool = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool"
             && field.name == "CODEC";
+        // Public static final Codec fields directly dereferenced by record
+        // registration sites. Their non-null initialization is inferred.
+        // No applicable listOf(), fieldOf(String) or optionalFieldOf(String)
+        // overrides occur in the pinned game or parent DFU hierarchies.
+        let generation = matches!(
+            (field.owner, field.name),
+            ("net/minecraft/advancements/triggers/Criterion", "CODEC")
+                | (
+                    "net/minecraft/world/level/biome/Climate$ParameterPoint",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/level/block/Rotation", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/feature/stateproviders/BlockStateProvider",
+                    "CODEC" | "DIRECT_CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/placement/PlacedFeature",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/structure/BoundingBox",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/phys/Vec3", "CODEC")
+                | ("net/minecraft/world/level/Level", "RESOURCE_KEY_CODEC")
+        );
         // attachment_codec.rs identifies the non-null CompoundTag.CODEC.
-        // Its xmap operations need a second, explicit counted result.
-        let compound_tag = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
-        if !oracle && !registration && !template_pool && !compound_tag {
+        // Static records also dereference EntityType.CODEC for xmap.
+        // The eager name makes the mapping a second counted operation.
+        let mapping_source = field.name == "CODEC"
+            && matches!(
+                field.owner,
+                "net/minecraft/nbt/CompoundTag" | "net/minecraft/world/entity/EntityType"
+            );
+        let tag_entry = field.owner == "net/minecraft/tags/TagEntry" && field.name == "CODEC";
+        if !oracle
+            && !registration
+            && !template_pool
+            && !mapping_source
+            && !generation
+            && !tag_entry
+        {
             return Ok(());
         }
         let Some(id) = self.handles.id(value) else {
@@ -5150,16 +5207,44 @@ impl State {
         if self.handles.java_origin(id) {
             return Ok(());
         }
+        // This field can only be passed through a counted Either mapping.
+        // Do not grant any defaults or registration rights to the leaf.
+        if tag_entry {
+            env.call_static_method(
+                "decaf/rt/DfuCodecs",
+                "admitTagCodec",
+                "(Ljava/lang/Object;J)V",
+                &[
+                    JValue::Object(obj),
+                    JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                ],
+            )?;
+            return Ok(());
+        }
+        let authlib = field.owner == "net/minecraft/core/UUIDUtil" && field.name == "AUTHLIB_CODEC";
+        let placement = field.name == "CODEC"
+            && matches!(
+                field.owner,
+                "net/minecraft/world/level/levelgen/placement/PlacementModifier"
+                    | "net/minecraft/world/level/levelgen/placement/PlacedFeature"
+            );
         // The JVM table retains this exact placeholder until DfuCodecs.resetSession.
         // The epoch also revokes it on bridge teardown without a loader change.
         env.call_static_method(
             "decaf/rt/DfuCodecs",
             "admitCodecField",
-            "(Ljava/lang/Object;JZ)V",
+            "(Ljava/lang/Object;JZZZZ)V",
             &[
                 JValue::Object(obj),
                 JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
-                JValue::Bool(compound_tag.into()),
+                JValue::Bool(mapping_source.into()),
+                JValue::Bool(authlib.into()),
+                JValue::Bool(
+                    (field.owner == "net/minecraft/world/level/block/state/BlockState"
+                        && field.name == "CODEC")
+                        .into(),
+                ),
+                JValue::Bool(placement.into()),
             ],
         )?;
         Ok(())

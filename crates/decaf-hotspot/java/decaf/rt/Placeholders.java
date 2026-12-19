@@ -88,7 +88,7 @@ public final class Placeholders {
     /** The producing call's interpreter key ({@code ["owner","name","descriptor"]}). */
     private static final String KEY = "$decaf$key";
     private static final String MAPPING = "$decaf$mapping";
-    private static final String MAP_SIG = "(Ljava/util/function/Function;Ljava/util/function/Function;)"
+    static final String MAP_SIG = "(Ljava/util/function/Function;Ljava/util/function/Function;)"
             + "Lcom/mojang/serialization/Codec;";
     /** The producing call as {@code owner#name descriptor}, for the refusal text. */
     private static final String CALL = "$decaf$call";
@@ -370,12 +370,14 @@ public final class Placeholders {
     }
 
     public static void checkCodecField(Object self, Object data, String site) {
-        if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)) throw used(self, site);
+        if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
+                && !mappedListField(self, data, site)) throw used(self, site);
     }
 
-    /** Only the derived mapping may use optionalFieldOf(String, default). */
+    /** The derived mapping and verified BlockState.CODEC can use this
+     * overload. DFU captures the default and defers the name in MapCodec.xmap. */
     public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
-        if (!mapped(self, data)) throw used(self, site);
+        if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)) throw used(self, site);
         if (isPlaceholder(fallback)) throw used(fallback, site);
     }
 
@@ -407,6 +409,183 @@ public final class Placeholders {
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             throw used(self, owner + "#" + name + MAP_SIG);
         }
+    }
+
+    private record TagMapping(Object encoder, Object decoder) {}
+
+    private record EitherPlan(Class<?> type, MethodHandle first, MethodHandle second,
+            MethodHandle comap, MethodHandle map) {
+        static final EitherPlan PLAN = plan();
+
+        private static EitherPlan plan() {
+            try {
+                ListPlan defaults = ListPlan.PLAN;
+                if (defaults == null) return null;
+                String pkg = "com.mojang.serialization.";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> type = Class.forName(pkg + "codecs.EitherCodec", false, parent);
+                Class<?> fn = java.util.function.Function.class;
+                if (!Carriers.pinnedClass(type, "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3")
+                        || type.getMethod("xmap", fn, fn).getDeclaringClass() != defaults.codec()) return null;
+                var lookup = MethodHandles.publicLookup();
+                return new EitherPlan(type,
+                        lookup.findVirtual(type, "first", MethodType.methodType(defaults.codec())),
+                        lookup.findVirtual(type, "second", MethodType.methodType(defaults.codec())),
+                        lookup.findVirtual(type, "comap", MethodType.methodType(
+                                Class.forName(pkg + "Encoder", false, parent), fn)),
+                        lookup.findVirtual(type, "map", MethodType.methodType(
+                                Class.forName(pkg + "Decoder", false, parent), fn)));
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+    }
+
+    /** A counted xmap consumed immediately by a counted class-tweaker put. */
+    public static Object tagMapping(Object either, Object to, Object from) throws Throwable {
+        EitherPlan p = EitherPlan.PLAN;
+        ModClassLoader loader = Driver.loader;
+        if (p == null || either == null || either.getClass() != p.type() || loader == null
+                || !(to instanceof java.util.function.Function<?, ?>)
+                || !(from instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(to) || isPlaceholder(from)) return null;
+        Object first = p.first().invoke(either);
+        if (!loader.hasPlainCodecName(first) || !DfuCodecs.admittedTagCodec(p.second().invoke(either))) return null;
+        Object encoder = p.comap().invoke(either, from);
+        Object decoder = p.map().invoke(either, to);
+        // This first component inherits both Object.toString and Object.hashCode.
+        // Preserve the identity hash computation. The second name remains unknown.
+        first.toString();
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
+        Object result = forCall(ListPlan.PLAN.codec(), owner, "xmap", MAP_SIG);
+        ListPlan.PLAN.data().set(result, new TagMapping(encoder, decoder));
+        return result;
+    }
+
+    // DFU 10.0.21's ListCodec inherits Codec.xmap and Codec.validate.
+    // Codec$2.toString would expose its eager name. Keep this result a #705.
+    private record ListMapping(Object result, Object source, Object encoder, Object decoder) {}
+
+    private record ListPlan(Class<?> codec, Class<?> list, MethodHandle element, MethodHandle min,
+            MethodHandle max, MethodHandle comap, MethodHandle map,
+            MethodHandle flatComap, MethodHandle flatMap, Field data) {
+        static final ListPlan PLAN = plan();
+
+        private static ListPlan plan() {
+            try {
+                String pkg = "com.mojang.serialization.";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                Class<?> codec = Class.forName(pkg + "Codec", false, parent);
+                Class<?> list = Class.forName(pkg + "codecs.ListCodec", false, parent);
+                Class<?> fn = java.util.function.Function.class;
+                if (!DfuCodecs.pinnedRegistrationDefaults(codec)
+                        || !DfuCodecs.pinnedMappingDefaults()
+                        || list.getMethod("xmap", fn, fn).getDeclaringClass() != codec
+                        || list.getMethod("validate", fn).getDeclaringClass() != codec
+                        || list.getMethod("flatXmap", fn, fn).getDeclaringClass() != codec) return null;
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                Field data = PLANS.get(codec).carrier().getDeclaredField(MAPPING);
+                data.setAccessible(true);
+                return new ListPlan(codec, list,
+                        lookup.findVirtual(list, "elementCodec", MethodType.methodType(codec)),
+                        lookup.findVirtual(list, "minSize", MethodType.methodType(int.class)),
+                        lookup.findVirtual(list, "maxSize", MethodType.methodType(int.class)),
+                        lookup.findVirtual(list, "comap", MethodType.methodType(
+                                Class.forName(pkg + "Encoder", false, parent), fn)),
+                        lookup.findVirtual(list, "map", MethodType.methodType(
+                                Class.forName(pkg + "Decoder", false, parent), fn)),
+                        lookup.findVirtual(list, "flatComap", MethodType.methodType(
+                                Class.forName(pkg + "Encoder", false, parent), fn)),
+                        lookup.findVirtual(list, "flatMap", MethodType.methodType(
+                                Class.forName(pkg + "Decoder", false, parent), fn)),
+                        data);
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+    }
+
+    private static final class PairPlan {
+        static final boolean PINNED = pinned();
+
+        private static boolean pinned() {
+            String pkg = "com.mojang.serialization.";
+            ClassLoader parent = Placeholders.class.getClassLoader();
+            try {
+                return Carriers.pinnedClass(Class.forName(pkg + "codecs.PairMapCodec", false, parent),
+                                "a879cc893b849034069b28b18194e063bc0852ba1de59bc9a4855ccc4d1abb1d")
+                        && Carriers.pinnedClass(Class.forName(pkg + "MapCodec$MapCodecCodec", false, parent),
+                                "3f318987c98601f968c275a694dcb642312a5ba36a412fa840ea022fc8b35bab");
+            } catch (Exception | LinkageError unavailable) {
+                return false;
+            }
+        }
+    }
+
+    /** Both fields and the whole pair pipeline have run in the original order. */
+    public static Object pairListMapping(Object list, Object to, Object from,
+            Object left, Object right) throws Throwable {
+        ModClassLoader loader = Driver.loader;
+        if (loader == null) return null;
+        Object leaf = loader.pairCodecLeaf(left, right);
+        if (!DfuCodecs.admittedBlockState(leaf) || !PairPlan.PINNED) return null;
+        return listMapping(list, to, from, leaf);
+    }
+
+    /** Return null for original interface dispatch, including any mod implementation. */
+    public static Object listMapping(Object list, Object to, Object from) throws Throwable {
+        return listMapping(list, to, from, null);
+    }
+
+    private static Object listMapping(Object list, Object to, Object from, Object pairLeaf) throws Throwable {
+        if (list == null || list.getClass().getClassLoader() != Placeholders.class.getClassLoader()
+                || !list.getClass().getName().equals("com.mojang.serialization.codecs.ListCodec")
+                || !(to instanceof java.util.function.Function<?, ?>) || !(from instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(to) || isPlaceholder(from)) return null;
+        ListPlan p = ListPlan.PLAN;
+        if (p == null || list.getClass() != p.list()) return null;
+        Object leaf = pairLeaf == null ? p.element().invoke(list) : pairLeaf;
+        if ((pairLeaf == null && !DfuCodecs.admittedAuthlib(leaf)) || (int) p.min().invoke(list) != 0
+                || (int) p.max().invoke(list) != Integer.MAX_VALUE) return null;
+        // Codec.xmap bytecodes 0..13. The remaining instructions concatenate
+        // the list name and pass it only to the new Codec$2 constructor.
+        Object encoder = p.comap().invoke(list, from);
+        Object decoder = p.map().invoke(list, to);
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
+        Object result = forCall(p.codec(), owner, "xmap", MAP_SIG);
+        p.data().set(result, new ListMapping(result, leaf, encoder, decoder));
+        return result;
+    }
+
+    private static boolean mappedListField(Object self, Object data, String site) {
+        return data instanceof ListMapping m && m.result() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && (DfuCodecs.admittedAuthlib(m.source()) || DfuCodecs.admittedBlockState(m.source())
+                        || DfuCodecs.admittedPlacement(m.source()));
+    }
+
+    /** Only called by the exact ExtraCodecs.nonEmptyList shim with its own checker. */
+    static Object validatedPlacementList(Object list, java.util.function.Function<?, ?> checker) throws Throwable {
+        if (list == null || list.getClass().getClassLoader() != Placeholders.class.getClassLoader()
+                || !list.getClass().getName().equals("com.mojang.serialization.codecs.ListCodec")) return null;
+        ListPlan p = ListPlan.PLAN;
+        if (p == null || list.getClass() != p.list()) return null;
+        Object leaf = p.element().invoke(list);
+        if (!DfuCodecs.admittedPlacement(leaf) || (int) p.min().invoke(list) != 0
+                || (int) p.max().invoke(list) != Integer.MAX_VALUE) return null;
+        // Codec.validate passes the same checker twice to flatXmap. Match
+        // its bytecodes 0..13, then stop before computing the list's name.
+        Object encoder = p.flatComap().invoke(list, checker);
+        Object decoder = p.flatMap().invoke(list, checker);
+        String owner = "net/minecraft/util/ExtraCodecs";
+        String desc = "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "nonEmptyList", desc);
+        Object result = forCall(p.codec(), owner, "nonEmptyList", desc);
+        p.data().set(result, new ListMapping(result, leaf, encoder, decoder));
+        return result;
     }
 
     /**
@@ -821,7 +1000,7 @@ public final class Placeholders {
         return type.getName().replace('.', '/');
     }
 
-    /** Two verified DFU mapping signatures, and the default-valued optional field on their result. */
+    /** Two verified DFU mappings and a default-valued optional field. */
     private static boolean writeCountedMapping(java.lang.classfile.ClassBuilder cb,
             ClassDesc declared, ClassDesc carrier, String method, String descriptor, String site) {
         int flags = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
