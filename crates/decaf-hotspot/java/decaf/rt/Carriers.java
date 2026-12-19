@@ -61,8 +61,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *       never inheriting {@code Object}'s versions.</li>
  *   <li>Implements every unimplemented abstract method (including {@code Comparable#compareTo})
  *       and, for library/JDK interfaces, every non-static overridable method via
- *       {@link Bridge#callNamed}. A verified fromEnum factory result can use three
- *       inherited Codec field methods for registration.</li>
+ *       {@link Bridge#callNamed}. A verified fromEnum factory result can use
+ *       the pinned inherited Codec registration defaults.</li>
  *   <li>Implements {@link UnknownClassCarrier} so rewritten mod bytecode routes direct
  *       {@code instanceof}, {@code checkcast}, {@code getClass}, {@code Class#isInstance},
  *       {@code Class#cast}, and pattern switches to Rust instead of answering from the synthetic
@@ -1164,6 +1164,7 @@ public final class Carriers {
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_FIELD);
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_OPTIONAL);
                 emitEnumField(cb, carrier, parent, emitted, "dispatch", ENUM_DISPATCH);
+                emitEnumField(cb, carrier, parent, emitted, "listOf", ENUM_LIST);
             }
             // 1. Route Object methods to the host unless the exact inherited
             // method and a live factory origin have both been established.
@@ -1261,6 +1262,7 @@ public final class Carriers {
 
     private static final String ENUM_SOURCE = "decaf$fromEnum";
     private static final String ENUM_CODEC = "net/minecraft/util/StringRepresentable$EnumCodec";
+    private static final String ENUM_LIST = "()Lcom/mojang/serialization/Codec;";
     private static final String ENUM_FIELD =
             "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;";
     private static final String ENUM_DISPATCH =
@@ -1312,7 +1314,7 @@ public final class Carriers {
         return name != null && liveEnum(receiver, source);
     }
 
-    private static boolean liveEnum(Object receiver, Object source) {
+    public static boolean liveEnum(Object receiver, Object source) {
         if (!Bridge.isDispatchThread() || decaf.rt.sandbox.ModThreads.inTaskWindow()
                 || !(source instanceof EnumSource origin)
                 || Driver.loader == null || origin.loader() != Driver.loader
@@ -1363,7 +1365,8 @@ public final class Carriers {
             return enumDefault(type, codec, "fieldOf", ENUM_FIELD)
                     && enumDefault(type, codec, "optionalFieldOf", ENUM_FIELD)
                     && enumDefault(type, codec, "optionalFieldOf", ENUM_OPTIONAL)
-                    && enumDefault(type, codec, "dispatch", ENUM_DISPATCH);
+                    && enumDefault(type, codec, "dispatch", ENUM_DISPATCH)
+                    && enumDefault(type, codec, "listOf", ENUM_LIST);
         } catch (Exception | LinkageError unavailable) {
             return false;
         }
@@ -1377,16 +1380,22 @@ public final class Carriers {
         ClassDesc guard = ClassDesc.of("decaf.rt.Carriers");
         cb.withMethodBody(method, mt, ACC_PUBLIC, code -> {
             var ordinary = code.newLabel();
-            code.aload(0).aload(0).getfield(carrier, ENUM_SOURCE, CD_Object).aload(1);
-            if (hasDefault) {
+            code.aload(0).aload(0).getfield(carrier, ENUM_SOURCE, CD_Object);
+            // Codec.listOf() invokes static Codec.list(this) without
+            // traversing the values or formatting the codec name.
+            if (mt.parameterCount() == 0) {
+                code.invokestatic(guard, "liveEnum", MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object));
+            } else if (hasDefault) {
+                code.aload(1);
                 code.aload(2).invokestatic(guard, "enumOptional",
                         MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_String, CD_Object));
             } else {
-                code.invokestatic(guard, "enumField",
+                code.aload(1).invokestatic(guard, "enumField",
                         MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_String));
             }
             code.ifeq(ordinary);
-            code.aload(0).aload(1);
+            code.aload(0);
+            if (mt.parameterCount() > 0) code.aload(1);
             // Named dispatch starts with fieldOf and passes both original
             // functions to MapCodec.dispatch. Let DFU call andThen itself.
             if (hasDefault) code.aload(2);

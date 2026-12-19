@@ -15225,6 +15225,13 @@ public class EnumFields {{
           if (calls[0] != 3 || names != 0) throw new AssertionError("transport supplier timing");
           Codec<Mode> codec = mode();
           if (codec == mode()) throw new AssertionError("shared factory result");
+          var modes = codec.listOf();
+          var fallback = java.util.List.of(Mode.AUTO);
+          if (modes == codec.listOf() || modes.getClass() != Codec.INT.listOf().getClass()
+                  || !modes.parse(JavaOps.INSTANCE, java.util.List.of()).getOrThrow().isEmpty()
+                  || modes.optionalFieldOf("modes", fallback).codec()
+                          .parse(JavaOps.INSTANCE, java.util.Map.of()).getOrThrow() != fallback)
+              throw new AssertionError("enum list default");
           String first = codec.toString();
           String next = codec.toString();
           if (!first.equals(StringRepresentable.EnumCodec.class.getName() + "@"
