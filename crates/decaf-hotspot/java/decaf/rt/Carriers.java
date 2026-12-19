@@ -747,6 +747,8 @@ public final class Carriers {
                         && pinnedClass(owner, "53ec21b33a8695fabf7f5efa4a56603fd3c63d54b697b83c333e3b18893d541b") ? 1 : -1;
                 case "net/minecraft/nbt/CompoundTag" -> owner == load(name)
                         && pinnedClass(owner, "cb5a3d280f8949d99773755b5e2f551763e1bb4c78f20ee8698b3f73e951629a") ? 2 : -1;
+                case "net/minecraft/world/level/block/state/BlockState" -> owner == load(name)
+                        && pinnedClass(owner, "2791c794824fbbbc2a0b788758a62c17c423c54b2ee5ba76d40252d78e5e71b7") ? 4 : -1;
                 default -> -1;
             };
         } catch (Exception | LinkageError unavailable) {

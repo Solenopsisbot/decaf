@@ -901,6 +901,7 @@ public class ModClassLoader extends URLClassLoader {
 
     private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
     private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
+    private static final String BLOCK_STATE = "net/minecraft/world/level/block/state/BlockState";
     private static final String UUID_UTIL = "net/minecraft/core/UUIDUtil";
     private static final String COMPOUND_TAG = "net/minecraft/nbt/CompoundTag";
     private static final String CUSTOM_DATA = "net/minecraft/world/item/component/CustomData";
@@ -982,7 +983,7 @@ public class ModClassLoader extends URLClassLoader {
      * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
      * carrier implements the API but cannot inhabit that final implementation class. Use
      * the API only when the very next element consumes the singleton in an environment
-     * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC and
+     * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC BlockState.CODEC and
      * both CustomData codecs directly on its own component builder, with no
      * intermediate Java object.
      * Even a label between instructions could introduce a different operand.
@@ -1045,7 +1046,8 @@ public class ModClassLoader extends URLClassLoader {
                     pending = null;
                     boolean network = field.name().equalsString("STREAM_CODEC");
                     if ((field.owner().asInternalName().equals(CUSTOM_DATA) || field.owner().asInternalName().equals(UUID_UTIL)
-                            || field.owner().asInternalName().equals(COMPOUND_TAG))
+                            || field.owner().asInternalName().equals(COMPOUND_TAG)
+                            || field.owner().asInternalName().equals(BLOCK_STATE))
                             && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
                             && !call.isInterface() && call.owner().asInternalName().equals(DATA_BUILDER)
                             && call.name().equalsString(network ? "networkSynchronized" : "persistent")
@@ -1113,6 +1115,7 @@ public class ModClassLoader extends URLClassLoader {
                             || (f.name().equalsString("CODEC")
                                 && (f.owner().asInternalName().equals(UUID_UTIL)
                                     || f.owner().asInternalName().equals(COMPOUND_TAG)
+                                    || f.owner().asInternalName().equals(BLOCK_STATE)
                                     || f.owner().asInternalName().equals(CUSTOM_DATA))
                                 && f.type().equalsString("Lcom/mojang/serialization/Codec;")
                                 && isShim(f.owner().asInternalName()) && isShim(DATA_BUILDER) && !needsCustomRewrite(f))

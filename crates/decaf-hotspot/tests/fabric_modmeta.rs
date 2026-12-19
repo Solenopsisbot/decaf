@@ -4147,6 +4147,24 @@ public class ComponentProbe {
             throw new AssertionError("registration re-minted a component or codec");
     }
 
+    public static void blockState() {
+        Builder b = DataComponentType.builder();
+        DataComponentType type = b.persistent(net.minecraft.world.level.block.state.BlockState.CODEC).build();
+        if (type.isTransient() || type.ignoreSwapAnimation())
+            throw new AssertionError("block state flags");
+        if (Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
+                Identifier.fromNamespaceAndPath("probe", "block_state"), type) != type)
+            throw new AssertionError("block state registration identity");
+    }
+    public static void storedBlockState() {
+        Builder b = DataComponentType.builder();
+        Codec codec = net.minecraft.world.level.block.state.BlockState.CODEC;
+        b.persistent(codec).build();
+    }
+    public static void readBlockState() {
+        Builder b = DataComponentType.builder();
+        b.persistent(net.minecraft.world.level.block.state.BlockState.CODEC).build().codec().toString();
+    }
     public static void compound() {
         Builder b = DataComponentType.builder();
         DataComponentType type = b.persistent(net.minecraft.nbt.CompoundTag.CODEC).build();
@@ -4209,6 +4227,9 @@ public class ComponentProbe {
             "custom_builder":["probe.ComponentProbe::customBuilder"],
             "overwritten_persistent":["probe.ComponentProbe::overwrittenPersistent"],
             "overwritten_network":["probe.ComponentProbe::overwrittenNetwork"],
+            "block_state":["probe.ComponentProbe::blockState"],
+            "stored_block_state":["probe.ComponentProbe::storedBlockState"],
+            "read_block_state":["probe.ComponentProbe::readBlockState"],
             "compound":["probe.ComponentProbe::compound"],
             "stored_compound":["probe.ComponentProbe::storedCompound"],
             "read_compound":["probe.ComponentProbe::readCompound"],
@@ -4281,6 +4302,21 @@ public class ComponentProbe {
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert!(counted(&report).is_empty(), "{report}");
 
+    let report = launch(&inputs, "block_state", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+    assert!(
+        report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["registry"] == "minecraft:data_component_type"
+                && row["id"] == "probe:block_state"
+                && row["typed"] == true),
+        "{report}"
+    );
+    const BLOCK_STATE: &str =
+        "net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec;";
     let report = launch(&inputs, "compound", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert!(counted(&report).is_empty(), "{report}");
@@ -4332,6 +4368,8 @@ public class ComponentProbe {
     }
     for (case, member) in [
         ("stored", FIELD),
+        ("stored_block_state", BLOCK_STATE),
+        ("read_block_state", GETTER),
         ("stored_compound", COMPOUND),
         ("read_compound", GETTER),
         ("raw_field", FIELD),
@@ -4364,6 +4402,9 @@ public class ComponentProbe {
         "{report}"
     );
     assert_eq!(counted(&report).get("net/minecraft/core/component/DataComponentType$Builder#persistent(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;"), Some(&1), "{report}");
+    let report = launch(&inputs, "block_state", &jars);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(counted(&report).get(BLOCK_STATE), Some(&1), "{report}");
     let report = launch(&inputs, "compound", &jars);
     assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
     assert_eq!(counted(&report).get(COMPOUND), Some(&1), "{report}");

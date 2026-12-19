@@ -3168,6 +3168,13 @@ mod tests {
             &format!("(Ljava/lang/String;)L{BUILDER};"),
         );
         let field = bind(&mut routes, Access::GetStatic, UUID, "CODEC", CODEC);
+        let block_state = bind(
+            &mut routes,
+            Access::GetStatic,
+            "net/minecraft/world/level/block/state/BlockState",
+            "CODEC",
+            CODEC,
+        );
         let tag = bind(
             &mut routes,
             Access::GetStatic,
@@ -3236,6 +3243,17 @@ mod tests {
             assert!(!properties.contains_key("network"));
             let b = ctx.call(factory, None, &[])?;
             let p = ctx.call(field, None, &[])?;
+            let state = ctx.call(block_state, None, &[])?;
+            assert_ne!(p, state);
+            assert!(matches!(&state, Value::Host(h)
+                if h.kind() == HostKind::OpaqueCodec
+                    && h.class() == Some("com/mojang/serialization/Codec$2")
+                    && h.canonical() && ctx.host().is_strongly_reachable_handle(h)));
+            assert_eq!(
+                ctx.call(persistent, Some(&b), std::slice::from_ref(&state))?,
+                b
+            );
+            let block_type = ctx.call(build, Some(&b), &[])?;
             let n = ctx.call(wire, None, &[])?;
             assert!(matches!(&p, Value::Host(h)
                 if h.kind() == HostKind::OpaqueCodec
@@ -3243,6 +3261,11 @@ mod tests {
             assert_eq!(ctx.call(persistent, Some(&b), std::slice::from_ref(&p))?, b);
             assert_eq!(ctx.call(network, Some(&b), std::slice::from_ref(&n))?, b);
             let first = ctx.call(build, Some(&b), &[])?;
+            assert_eq!(
+                ctx.host().data_component_inputs(&block_type),
+                Some([Some(&state), None])
+            );
+            assert_eq!(ctx.call(read, Some(&block_type), &[])?, state);
             let replacement = ctx.call(other, None, &[])?;
             assert_ne!(p, replacement);
             assert_eq!(
