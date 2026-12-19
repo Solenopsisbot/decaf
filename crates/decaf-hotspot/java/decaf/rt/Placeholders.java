@@ -555,7 +555,9 @@ public final class Placeholders {
 
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
-                && !mappedListField(self, data, site)) throw used(self, site);
+                && !mappedListField(self, data, site) && !mappedEitherField(self, data, site)) {
+            throw used(self, site);
+        }
     }
 
     /** The derived mapping and verified BlockState.CODEC can use this
@@ -597,7 +599,7 @@ public final class Placeholders {
 
     private record TagMapping(Object encoder, Object decoder) {}
 
-    private record EitherPlan(Class<?> type, MethodHandle first, MethodHandle second,
+    private record EitherPlan(Class<?> type, Class<?> named, MethodHandle first, MethodHandle second,
             MethodHandle comap, MethodHandle map) {
         static final EitherPlan PLAN = plan();
 
@@ -612,7 +614,7 @@ public final class Placeholders {
                 if (!Carriers.pinnedClass(type, "2f3827571901f4a2e5535e9090c8610890764c800ebc3147bfcba60299668db3")
                         || type.getMethod("xmap", fn, fn).getDeclaringClass() != defaults.codec()) return null;
                 var lookup = MethodHandles.publicLookup();
-                return new EitherPlan(type,
+                return new EitherPlan(type, Class.forName(pkg + "Codec$2", false, parent),
                         lookup.findVirtual(type, "first", MethodType.methodType(defaults.codec())),
                         lookup.findVirtual(type, "second", MethodType.methodType(defaults.codec())),
                         lookup.findVirtual(type, "comap", MethodType.methodType(
@@ -769,9 +771,40 @@ public final class Placeholders {
         return listMapping(list, to, from, leaf);
     }
 
+    // The pinned EitherCodec formats the two component names. Codec$2
+    // just returns its stored String. The second name, also a Codec$2 in
+    // the oracle, is still unknown. Never substitute text for either.
+    private record EitherMapping(Object result, Object source, Object encoder, Object decoder) {}
+
     /** Return null for original interface dispatch, including any mod implementation. */
-    public static Object listMapping(Object list, Object to, Object from) throws Throwable {
-        return listMapping(list, to, from, null);
+    public static Object initializerMapping(Object self, Object to, Object from) throws Throwable {
+        if (self == null || self.getClass().getClassLoader() != Placeholders.class.getClassLoader()
+                || !self.getClass().getName().equals("com.mojang.serialization.codecs.EitherCodec")) {
+            return listMapping(self, to, from, null);
+        }
+        EitherPlan p = EitherPlan.PLAN;
+        if (p == null || self.getClass() != p.type()
+                || !(to instanceof java.util.function.Function<?, ?>)
+                || !(from instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(to) || isPlaceholder(from)) return null;
+        Object first = p.first().invoke(self);
+        if (first == null || first.getClass() != p.named()) return null;
+        Object leaf = p.second().invoke(self);
+        if (!DfuCodecs.admittedBlockState(leaf)) return null;
+        Object encoder = p.comap().invoke(self, from);
+        Object decoder = p.map().invoke(self, to);
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
+        Object result = forCall(ListPlan.PLAN.codec(), owner, "xmap", MAP_SIG);
+        ListPlan.PLAN.data().set(result, new EitherMapping(result, leaf, encoder, decoder));
+        return result;
+    }
+
+    private static boolean mappedEitherField(Object self, Object data, String site) {
+        return data instanceof EitherMapping m && m.result() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && DfuCodecs.admittedBlockState(m.source());
     }
 
     private static Object listMapping(Object list, Object to, Object from, Object pairLeaf) throws Throwable {

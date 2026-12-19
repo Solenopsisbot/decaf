@@ -8101,6 +8101,185 @@ public class CompoundMappings {{
     }
 }
 
+/// Only direct initializer mappings with a stored first name and an
+/// admitted BlockState source can register a field without reading the name.
+#[test]
+fn counted_either_mapping_keeps_the_leaf_and_original_dispatch() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-either-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, init: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/EitherMapping.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.world.level.block.state.BlockState;
+import java.util.List;
+import java.util.Map;
+public class EitherMapping {{
+    private static int calls;
+    private static Codec<String> first() {{
+        Codec<String> strings = Codec.STRING;
+        return strings.xmap(s -> s, s -> s);
+    }}
+    private static class Registration {{
+        static final Codec<Integer> stored = {init}.xmap(
+                e -> {{ calls++; return 7; }}, n -> {{ calls++; return null; }});
+    }}
+    private record Wrapper(int value) {{}}
+    public void onInitialize() {{
+        Codec<Integer> saved = Registration.stored;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let init = "Codec.either(first(), BlockState.CODEC)";
+    let report = launch(
+        "dfu_either_fields",
+        init,
+        r#"
+        var one = saved.fieldOf("portal");
+        var two = saved.fieldOf("other");
+        var record = RecordCodecBuilder.<Wrapper>mapCodec(i -> i.group(
+                one.forGetter(Wrapper::value)).apply(i, Wrapper::new));
+        if (calls != 0 || one == two || one.getClass() != Codec.INT.fieldOf("n").getClass()
+                || !record.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("portal"))
+                || !two.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("other")))
+            throw new AssertionError("eager callback or wrong field");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let block = "BlockState#CODEC";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    for key in [block, xmap] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+            "{report}"
+        );
+    }
+    let ordinary = launch(
+        "dfu_either_plain",
+        "Codec.either(first(), Codec.INT)",
+        r#"
+        if (calls != 0 || saved.parse(JavaOps.INSTANCE, "abc").getOrThrow() != 7 || calls != 1)
+            throw new AssertionError("ordinary mapping changed");
+        "#,
+        &facts,
+    );
+    assert_eq!(ordinary["failed"], serde_json::json!([]), "{ordinary}");
+    assert!(hotspot_counts(&ordinary).is_empty(), "{ordinary}");
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, expr, code, member, surface) in [
+        ("dfu_either_unpinned", init, "", block, &changed),
+        (
+            "dfu_either_foreign",
+            "Codec.either(first(), UUIDUtil.CODEC)",
+            "",
+            "UUIDUtil#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_either_reverse",
+            "Codec.either(BlockState.CODEC, first())",
+            "",
+            block,
+            &facts,
+        ),
+        (
+            "dfu_either_primitive",
+            "Codec.either(Codec.STRING, BlockState.CODEC)",
+            "",
+            block,
+            &facts,
+        ),
+        ("dfu_either_direct", "BlockState.CODEC", "", block, &facts),
+        (
+            "dfu_either_mapped_name",
+            init,
+            r#"saved.fieldOf("x").toString();"#,
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_either_mapped_data",
+            init,
+            r#"saved.fieldOf("x").codec().parse(JavaOps.INSTANCE, Map.of("x", 4));"#,
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_either_repeated",
+            init,
+            "saved.xmap(n -> n, n -> n);",
+            xmap,
+            &facts,
+        ),
+        ("dfu_either_list", init, "saved.listOf();", xmap, &facts),
+        (
+            "dfu_either_outside",
+            "Codec.either(first(), Codec.INT)",
+            "Codec.either(first(), BlockState.CODEC).xmap(e -> 3, n -> null);",
+            block,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, expr, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let message = failed[0].as_str().unwrap();
+        assert!(
+            message.contains(member) && message.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(
+            counts.len(),
+            if member == xmap { 2 } else { 1 },
+            "{name}: {report}"
+        );
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+            "{name}: {report}"
+        );
+        if member == xmap {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(block) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// A sealed Holder may be retained in a mod record, with no claim about
 /// which implementation, registry key or value the counted field holds.
 #[test]
