@@ -3880,6 +3880,11 @@ pub trait Host {
     /// no declaration table ignores it.
     fn note_content_builder(&mut self, _event: ContentBuilderEvent) {}
 
+    /// Whether a component builder has an input from which build can derive its stream codec.
+    fn component_buildable(&self, _builder: &str) -> Option<bool> {
+        None
+    }
+
     /// The runtime constructed `instance`, the object of declaration `declaration` (0 for the
     /// first, counting only `class`'s own declarations of `kind`) of the entrypoint `kind`
     /// (`main`, `client`...) whose class is `class` (internal name): the object a loader's own
@@ -10867,6 +10872,10 @@ impl Host for StdHost {
         ordinal: usize,
     ) -> Option<Value> {
         self.fabric_entrypoint_object(kind, class, Some(requested), ordinal)
+    }
+
+    fn component_buildable(&self, builder: &str) -> Option<bool> {
+        self.content_builders.buildable(builder)
     }
 
     fn note_content_builder(&mut self, event: ContentBuilderEvent) {

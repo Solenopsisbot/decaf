@@ -126,12 +126,14 @@ public final class Identifier {
 }"#,
         "com/mojang/serialization/Codec.java" => r#"package com.mojang.serialization;
     public interface Codec<A> { Codec<Integer> INT = null; }"#,
+        "net/minecraft/network/codec/StreamCodec.java" => "package net.minecraft.network.codec; public interface StreamCodec {}",
+        "net/minecraft/network/codec/ByteBufCodecs.java" => "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec VAR_INT = null; }",
         "net/minecraft/core/component/DataComponentType.java" => r#"package net.minecraft.core.component;
 public interface DataComponentType<T> {
     static <T> Builder<T> builder() { return new Builder<>(); }
     final class Builder<T> {
         public Builder<T> persistent(com.mojang.serialization.Codec<T> codec) { return this; }
-        public Builder<T> networkSynchronized(Object codec) { return this; }
+        public Builder<T> networkSynchronized(net.minecraft.network.codec.StreamCodec codec) { return this; }
         public Builder<T> cacheEncoding() { return this; }
         public DataComponentType<T> build() { return null; }
     }
@@ -189,9 +191,9 @@ public final class ContentMod implements ModInitializer {
     @Override
     public void onInitialize() {
         Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, id("charge"),
-                DataComponentType.<Integer>builder().persistent(Codec.INT).networkSynchronized(null).build());
+                DataComponentType.<Integer>builder().persistent(Codec.INT).networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT).build());
         Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, id("cached"),
-                DataComponentType.<Integer>builder().cacheEncoding().build());
+                DataComponentType.<Integer>builder().networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT).cacheEncoding().build());
         AttachmentType<Integer> plain = AttachmentRegistry.create(id("plain"));
         AttachmentType<Integer> saved = AttachmentRegistry.createPersistent(id("saved"), Codec.INT);
         AttachmentType<Integer> chain = AttachmentRegistry.<Integer>builder()
@@ -253,7 +255,7 @@ fn builder_chains_type_data_components_and_attachments() {
             "persistent=true"
         ]
     );
-    assert_eq!(component("cached"), ["cache_encoding=true"]);
+    assert_eq!(component("cached"), ["cache_encoding=true", "network=true"]);
     assert!(attachment("plain").is_empty());
     assert_eq!(
         attachment("saved"),

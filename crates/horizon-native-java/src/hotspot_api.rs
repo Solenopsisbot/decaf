@@ -3340,7 +3340,22 @@ mod tests {
                 ctx.host().data_component_inputs(&b),
                 Some([None, Some(&custom_stream)])
             );
-            assert_eq!(ctx.call(erased, Some(&b), &[null])?, b);
+            let cleared = ctx.call(build, Some(&b), &[])?;
+            let Some(RegistryDeclaration::Custom { properties, .. }) = ctx.host().content_builders.component_declaration(jar_object::object_key(&cleared).unwrap()) else { panic!() };
+            assert!(!properties.contains_key("persistent") && !properties.contains_key("codec"));
+            let erased_result = ctx.call_keeping_placeholder(erased, Some(&b), std::slice::from_ref(&null))?;
+            assert!(is_unknown_value(&erased_result));
+            assert_eq!(ctx.call(network, Some(&b), &[null])?, b);
+            let fresh = ctx.call(factory, None, &[])?;
+            for empty in [&b, &fresh] {
+                assert!(matches!(ctx.call(build, Some(empty), &[]),
+                    Err(NativeError::UncaughtException {class, message:Some(message), ..})
+                    if class == "java/lang/NullPointerException" && message == "Missing Codec for component"));
+            }
+            let start = ctx.host().unknown_host_call_count();
+            ctx.call_keeping_placeholder(persistent, Some(&fresh), &[erased_result])?;
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
+            assert_eq!(ctx.host().unknown_host_call_count(),start+2);
             assert_eq!(ctx.host().data_component_inputs(&b), Some([None, None]));
             assert_eq!(ctx.host().data_component_inputs(&first), original);
             assert_eq!(ctx.host().data_component_inputs(&second), replaced);

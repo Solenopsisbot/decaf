@@ -113,6 +113,8 @@ pub(crate) struct ContentBuilders {
 struct ComponentCodecs {
     persistent: Option<Value>,
     network: Option<Value>,
+    persistent_unknown: bool,
+    network_unknown: bool,
 }
 
 impl ContentBuilders {
@@ -177,19 +179,32 @@ impl ContentBuilders {
                 None
             }
             ContentBuilderEvent::PersistentCodec { builder, codec } => {
+                if matches!(codec, Value::Ref(None))
+                    && let Some(flags) = self.builders.get_mut(&builder)
+                {
+                    flags.flags.remove("persistent");
+                    flags.codec = None;
+                }
                 if let Some(codecs) = self.inputs_mut(builder) {
+                    codecs.persistent_unknown = false;
                     codecs.persistent = (!matches!(codec, Value::Ref(None))).then_some(codec);
                 }
                 None
             }
             ContentBuilderEvent::NetworkCodec { builder, codec } => {
+                if matches!(codec, Value::Ref(None))
+                    && let Some(flags) = self.builders.get_mut(&builder)
+                {
+                    flags.flags.remove("network");
+                }
                 if let Some(codecs) = self.inputs_mut(builder) {
+                    codecs.network_unknown = false;
                     codecs.network = (!matches!(codec, Value::Ref(None))).then_some(codec);
                 }
                 None
             }
             ContentBuilderEvent::CountedCodec { builder, network } => {
-                // Do not allocate a row or store a placeholder. Snapshots made
+                // Preserve uncertainty even on the first setter. Snapshots made
                 // before this call and the other input are still authoritative.
                 if let Some(flags) = self.builders.get_mut(&builder) {
                     flags
@@ -199,11 +214,13 @@ impl ContentBuilders {
                         flags.codec = None;
                     }
                 }
-                if let Some(inputs) = self.builder_codecs.get_mut(&builder) {
+                if let Some(inputs) = self.inputs_mut(builder) {
                     if network {
                         inputs.network = None;
+                        inputs.network_unknown = true;
                     } else {
                         inputs.persistent = None;
+                        inputs.persistent_unknown = true;
                     }
                 }
                 None
@@ -242,6 +259,21 @@ impl ContentBuilders {
             return None;
         }
         Some(self.builder_codecs.entry(builder).or_default())
+    }
+
+    // The stream codec wins. Otherwise build requires a non-null
+    // persistent codec for the implicit network adapter.
+    pub(crate) fn buildable(&self, builder: &str) -> Option<bool> {
+        let Some(inputs) = self.builder_codecs.get(builder) else {
+            return (self.builder_codecs.len() < MAX_CONTENT_BUILDERS).then_some(false);
+        };
+        if inputs.network.is_some() || inputs.persistent.is_some() {
+            Some(true)
+        } else if inputs.network_unknown || inputs.persistent_unknown {
+            None
+        } else {
+            Some(false)
+        }
     }
 
     /// Get only explicit, non-null inputs of a type this host actually built. A cached
@@ -399,6 +431,17 @@ impl<H: Host> Runtime<'_, H> {
                 let builder = handle.key().to_owned();
                 let flag = match (r.name.as_str(), r.descriptor.as_str(), args) {
                     ("build", "()Lnet/minecraft/core/component/DataComponentType;", []) => {
+                        match self.host.component_buildable(&builder) {
+                            Some(true) => {}
+                            Some(false) => {
+                                return Err(NativeError::UncaughtException {
+                                    class: "java/lang/NullPointerException".into(),
+                                    message: Some("Missing Codec for component".into()),
+                                    frame: None,
+                                });
+                            }
+                            None => return self.host.unknown_operand_call(r).map(Some),
+                        }
                         let built = self.new_object(COMPONENT_TYPE);
                         if let Some(marker) = jar_object::object_key(&built) {
                             self.host.note_content_builder(ContentBuilderEvent::Built {
@@ -434,34 +477,6 @@ impl<H: Host> Runtime<'_, H> {
                             });
                         "network"
                     }
-                    // Existing erased declaration-only surface. Object arguments do not
-                    // establish a Codec or StreamCodec that a getter could return.
-                    (
-                        "persistent",
-                        "(Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentType$Builder;",
-                        [arg],
-                    ) => {
-                        refuse_unknown_value(arg)?;
-                        self.host
-                            .note_content_builder(ContentBuilderEvent::PersistentCodec {
-                                builder: builder.clone(),
-                                codec: Value::Ref(None),
-                            });
-                        "persistent"
-                    }
-                    (
-                        "networkSynchronized",
-                        "(Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentType$Builder;",
-                        [arg],
-                    ) => {
-                        refuse_unknown_value(arg)?;
-                        self.host
-                            .note_content_builder(ContentBuilderEvent::NetworkCodec {
-                                builder: builder.clone(),
-                                codec: Value::Ref(None),
-                            });
-                        "network"
-                    }
                     (
                         "cacheEncoding",
                         "()Lnet/minecraft/core/component/DataComponentType$Builder;",
@@ -474,6 +489,9 @@ impl<H: Host> Runtime<'_, H> {
                     ) => "ignore_swap_animation",
                     _ => return Ok(None),
                 };
+                if matches!(args, [Value::Ref(None)]) {
+                    return Ok(Some(value.clone()));
+                }
                 self.host.note_content_builder(ContentBuilderEvent::Flag {
                     kind: ContentBuilderKind::DataComponent,
                     builder,
