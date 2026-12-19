@@ -1845,15 +1845,15 @@ public class ModClassLoader extends URLClassLoader {
 
     // Only direct initializer registrations whose original interface call
     // passed the sandbox and has no shim route. Preserve original dispatch
-    // for every receiver except the verified parent ListCodec and EitherCodec cases.
-    private boolean codecRegistration(CodeBuilder code, InvokeInstruction call, String source) {
+    // for every receiver except the verified parent ListCodec case.
+    private boolean listRegistration(CodeBuilder code, InvokeInstruction call, String source) {
         if (call.opcode() != Opcode.INVOKEINTERFACE || !call.isInterface()
                 || !call.name().equalsString("xmap") || !source.endsWith("#<clinit>")
                 || !call.owner().asInternalName().equals("com/mojang/serialization/Codec")
                 || !call.type().equalsString(Placeholders.MAP_SIG) || !hasFabricLoader()
                 || needsCustomRewrite(call) || definesItself(call.owner().asInternalName())
                 || tweakPlan(source.substring(0, source.lastIndexOf('#')), call) != null) return false;
-        emitCodecMapping(code, call, null, "initializerMapping");
+        emitCodecMapping(code, call, null, "listMapping");
         return true;
     }
 
@@ -1882,7 +1882,7 @@ public class ModClassLoader extends URLClassLoader {
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
             if (symbolic == null) {
-                if (!codecRegistration(cob, call, source)) cob.with(coe);
+                if (!listRegistration(cob, call, source)) cob.with(coe);
                 return;
             }
             var kind = switch (call.opcode()) {

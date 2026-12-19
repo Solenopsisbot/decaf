@@ -5620,6 +5620,11 @@ impl State {
             (field.owner, field.name),
             ("net/minecraft/advancements/triggers/Criterion", "CODEC")
                 | ("net/minecraft/world/item/Item", "CODEC")
+                | ("net/minecraft/core/particles/ParticleTypes", "CODEC")
+                | ("net/minecraft/sounds/SoundEvent", "CODEC")
+                // 26.3 material <clinit> maps the holder codec via xmap.
+                | ("net/minecraft/world/level/levelgen/material/rule/MaterialRule", "CODEC")
+                | ("net/minecraft/world/level/levelgen/material/condition/MaterialCondition", "CODEC")
                 // 26.3: fromEnum (two placements), RecordCodecBuilder.create
                 // (exclusion zone) and the processor holder codec at bci 85.
                 | ("net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod", "CODEC")

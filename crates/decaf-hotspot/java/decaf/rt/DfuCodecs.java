@@ -318,6 +318,10 @@ public final class DfuCodecs {
         long tagEpoch;
         Object identifierCodec;
         Object soundNameCodec;
+        Object itemNameCodec;
+        Object patchNameCodec;
+        Object blockStateNameCodec;
+        Object particleNameCodec;
         String optionalStackName;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -1526,12 +1530,9 @@ public final class DfuCodecs {
         Class<?> p3Cls = Class.forName("com.mojang.datafixers.Products$P3", true, parent);
         Class<?> fn3Cls = Class.forName("com.mojang.datafixers.util.Function3", true, parent);
 
-        Method validate = codecCls.getMethod("validate", Function.class);
-        Method flatXmap = codecCls.getMethod("flatXmap", Function.class, Function.class);
         Method xmap = codecCls.getMethod("xmap", Function.class, Function.class);
         Method fieldOf = codecCls.getMethod("fieldOf", String.class);
         Method optFieldOf = codecCls.getMethod("optionalFieldOf", String.class, Object.class);
-        Method dispatchedMap = codecCls.getMethod("dispatchedMap", codecCls, Function.class);
         Method codecEither = codecCls.getMethod("either", codecCls, codecCls);
         Method mapToCodec = mapCodecCls.getMethod("codec");
         Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
@@ -1554,25 +1555,13 @@ public final class DfuCodecs {
                     "com/mojang/serialization/Encoder#encode");
         };
 
-        Object holderByName = buildRegistryByNameLazyCodec(
-                codecCls,
-                dataResultCls,
-                parent,
-                ITEM_STACK_TEMPLATE,
-                "CODEC",
-                "Lcom/mojang/serialization/Codec;");
-        if (holderByName == null) return null;
-        Object itemCodec = invokeUnwrapped(validate, holderByName, refuseDecode);
-
+        Object itemCodec = templateLeaf(codecCls, dataResultCls, parent, false);
+        if (itemCodec == null) return null;
         Object countCodec = intRange(1, 99);
         Object idField = invokeUnwrapped(fieldOf, itemCodec, "id");
         Object countField = invokeUnwrapped(optFieldOf, countCodec, "count", Integer.valueOf(1));
 
-        Object stringCodec = codecCls.getField("STRING").get(null);
-        Object patchKeyCodec = invokeUnwrapped(flatXmap, stringCodec, refuseDecode, refuseEncode);
-        Function<Object, Object> valueCodecFn = getOrBuildDataComponentPatchFunction();
-        Object rawPatchCodec = invokeUnwrapped(dispatchedMap, null, patchKeyCodec, valueCodecFn);
-        Object patchCodec = invokeUnwrapped(xmap, rawPatchCodec, refuseDecode, refuseEncode);
+        Object patchCodec = templateLeaf(codecCls, dataResultCls, parent, true);
         Object componentsField = invokeUnwrapped(optFieldOf, patchCodec, "components", new Object());
 
         Object ctorFn3 = getOrBuildItemStackTemplateFunction3();
@@ -4387,6 +4376,84 @@ public final class DfuCodecs {
                         codecCls, dataResultCls, 0, Integer.MAX_VALUE, getOrBuildNonNegativeIntMsgFn());
             }
             return st.nonNegativeIntCodec;
+        }
+    }
+
+    // ItemStackTemplate and direct field reads must print the very same
+    // lambda identities. Both use Item.CODEC and DataComponentPatch.CODEC.
+    private static Object templateLeaf(Class<?> codec, Class<?> result, ClassLoader parent, boolean patch)
+            throws Throwable {
+        SessionState state = session();
+        synchronized (state) {
+            Object cached = patch ? state.patchNameCodec : state.itemNameCodec;
+            if (cached != null) return cached;
+            String desc = "Lcom/mojang/serialization/Codec;";
+            Function<Object, Object> decode = raw -> {
+                throw Bridge.countAndRefuse(ITEM_STACK_TEMPLATE, "CODEC", desc, "com/mojang/serialization/Decoder#decode");
+            };
+            if (!patch) {
+                Object holders = buildRegistryByNameLazyCodec(codec, result, parent, ITEM_STACK_TEMPLATE, "CODEC", desc);
+                if (holders == null) return null;
+                state.itemNameCodec = invokeUnwrapped(codec.getMethod("validate", Function.class), holders, decode);
+                return state.itemNameCodec;
+            }
+            Function<Object, Object> encode = raw -> {
+                throw Bridge.countAndRefuse(ITEM_STACK_TEMPLATE, "CODEC", desc, "com/mojang/serialization/Encoder#encode");
+            };
+            Object key = invokeUnwrapped(codec.getMethod("flatXmap", Function.class, Function.class),
+                    codec.getField("STRING").get(null), decode, encode);
+            Object raw = invokeUnwrapped(codec.getMethod("dispatchedMap", codec, Function.class),
+                    null, key, getOrBuildDataComponentPatchFunction());
+            state.patchNameCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class), raw, decode, encode);
+            return state.patchNameCodec;
+        }
+    }
+
+    // Only .toString is exposed. In 10.0.21 dispatchMap wraps both
+    // callbacks via Function.andThen. KeyDispatchCodec names those actual
+    // wrappers, not their captures. flatXmap and xmap snapshot their names.
+    // Never call a game conversion or replace the counted leaf.
+    static String registryFieldText(String owner) throws Throwable {
+        SessionState state = session();
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codec = Class.forName("com.mojang.serialization.Codec", false, parent);
+        Class<?> result = Class.forName("com.mojang.serialization.DataResult", false, parent);
+        if (!isRegistryByNameLazyAvailable(codec, parent)) return null;
+        String desc = "Lcom/mojang/serialization/Codec;";
+        Function<Object, Object> unused = value -> {
+            throw Bridge.countAndRefuse(owner, "CODEC", desc, "codec name conversion");
+        };
+        switch (owner) {
+            case "net/minecraft/world/item/Item", DATA_COMPONENT_PATCH -> {
+                Object leaf = templateLeaf(codec, result, parent, owner.equals(DATA_COMPONENT_PATCH));
+                return leaf == null ? null : leaf.toString();
+            }
+            case "net/minecraft/world/level/block/state/BlockState" -> {
+                if (state.blockStateNameCodec == null) {
+                    // 26.3 StateHolder.codec uses dispatch("id", ...).
+                    // BlockState.<clinit> calls byNameCodec twice, producing
+                    // distinct lifecycle identities even for the same registry.
+                    Object fullKey = buildRegistryByNameLazyCodec(codec, result, parent, owner, "CODEC", desc);
+                    Method dispatch = codec.getMethod("dispatch", String.class, Function.class, Function.class);
+                    Object full = invokeUnwrapped(dispatch, fullKey, "id", unused, unused);
+                    Object stable = invokeUnwrapped(codec.getMethod("stable"), full);
+                    Object simple = buildRegistryByNameLazyCodec(codec, result, parent, owner, "CODEC", desc);
+                    Object either = invokeUnwrapped(codec.getMethod("either", codec, codec), null, simple, stable);
+                    state.blockStateNameCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                            either, unused, unused);
+                }
+                return state.blockStateNameCodec.toString();
+            }
+            case "net/minecraft/core/particles/ParticleTypes" -> {
+                if (state.particleNameCodec == null) {
+                    // 26.3 ParticleTypes.<clinit> 1466..1489.
+                    Object type = buildRegistryByNameLazyCodec(codec, result, parent, owner, "CODEC", desc);
+                    state.particleNameCodec = invokeUnwrapped(codec.getMethod("dispatch", Function.class, Function.class),
+                            type, unused, unused);
+                }
+                return state.particleNameCodec.toString();
+            }
+            default -> { return null; }
         }
     }
 
