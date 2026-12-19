@@ -336,6 +336,15 @@ public class ModClassLoader extends URLClassLoader {
                 : null;
     }
 
+    private FabricSources fabricSources;
+
+    public final void installFabricSources(String[] pairs) throws IOException {
+        if (fabricSources != null) throw new IllegalStateException("Fabric sources already installed");
+        fabricSources = new FabricSources(pairs);
+    }
+
+    public final FabricSources fabricSources() { return fabricSources; }
+
     static URL[] urls(String[] jars) throws IOException {
         URL[] out = new URL[jars.length];
         for (int i = 0; i < jars.length; i++) out[i] = Path.of(jars[i]).toUri().toURL();
@@ -460,7 +469,7 @@ public class ModClassLoader extends URLClassLoader {
             if (rawGen == null) throw new ClassNotFoundException(name);
             byte[] generated = timedTransform(rawGen);
             refuseUntweakedDefinition(generated);
-            return timedDefine(name, generated, generated != rawGen);
+            return timedDefine(name, generated, generated != rawGen, null);
         }
         byte[] bytes;
         try (InputStream in = openResource(url)) {
@@ -512,8 +521,8 @@ public class ModClassLoader extends URLClassLoader {
         }
         recordTransformNanos(System.nanoTime() - t0);
         refuseUntweakedDefinition(bytes);
-        Class<?> defined = timedDefine(name, bytes, bytes != woven);
-        // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
+        Class<?> defined = timedDefine(name, bytes, bytes != woven, url);
+        // Stage 1 (M13'): attribution uses the private resource key, independent of CodeSource.
         ModThreads.recordClassOwner(defined, url.toString());
         if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);
         return defined;
@@ -547,10 +556,14 @@ public class ModClassLoader extends URLClassLoader {
      * failures on rewritten bytecode (for example a v51 non-static {@code <clinit>}) into a
      * recorded refusal.
      */
-    private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten) {
+    private Class<?> timedDefine(String name, byte[] bytes, boolean rewritten, URL resource) {
         Scale.begin();
         try {
-            Class<?> defined = defineClass(name, bytes, 0, bytes.length);
+            // Like KnotClassLoader.defineClassFwd, use SecureClassLoader's domain
+            // cache. Only presented URLs can enter a mod's protection domain.
+            var source = fabricSources == null ? null : fabricSources.codeSource(resource);
+            Class<?> defined = source == null ? defineClass(name, bytes, 0, bytes.length)
+                    : defineClass(name, bytes, 0, bytes.length, source);
             if (ModThreads.inPluginHierarchy(defined)) {
                 ModThreads.recordConstructorCalls(defined, new ConstructorCalls(bytes));
             }

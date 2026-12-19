@@ -81,7 +81,7 @@ public final class RootsOracle {
         if (!Path.of(container.getOrigin().toString()).getParent().equals(modsDir.toRealPath())) {
             throw new AssertionError("the root jar's origin is not in the mods folder: " + container.getOrigin());
         }
-        System.out.print(RootLines.render(args[1], container));
+        if (args.length == 5) System.out.print(RootLines.render(args[1], container));
 
         byte[] nestedJson;
         try (var zip = new java.util.zip.ZipInputStream(new ByteArrayInputStream(nested))) {
@@ -97,8 +97,28 @@ public final class RootsOracle {
         Object nestedCandidate = createPlain.invoke(null, List.of(copy.toRealPath()), nestedMeta, false, List.of());
         var nestedContainer = (net.fabricmc.loader.api.ModContainer) containerClass.getConstructor(cand)
                 .newInstance(nestedCandidate);
-        System.out.print(RootLines.render(args[3], nestedContainer));
+        if (args.length == 5) System.out.print(RootLines.render(args[3], nestedContainer));
 
+        if (args.length == 6) {
+            // Ask the real Knot delegate to add each archive, in resolved id order.
+            // No transformer or game provider is needed for these plain classes.
+            Class<?> knot = Class.forName("net.fabricmc.loader.impl.launch.knot.KnotClassLoader");
+            var ctor = knot.getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            ClassLoader cl = (ClassLoader) ctor.newInstance(false, net.fabricmc.api.EnvType.SERVER, null);
+            Method getDelegate = knot.getDeclaredMethod("getDelegate");
+            getDelegate.setAccessible(true);
+            Object delegate = getDelegate.invoke(cl);
+            Class<?> api = Class.forName("net.fabricmc.loader.impl.launch.knot.KnotClassLoaderInterface");
+            Method add = api.getDeclaredMethod("addCodeSource", Path.class);
+            add.setAccessible(true);
+            add.invoke(delegate, copy);
+            add.invoke(delegate, jar);
+            Class<?> routes = cl.loadClass(args[5]);
+            if (routes.getClassLoader() != cl) throw new AssertionError("not defined by Knot");
+            String urls = (String) routes.getMethod("render").invoke(null);
+            System.out.println("KNOT " + urls.replace(install.toString(), ""));
+        }
         var api = (net.fabricmc.loader.api.FabricLoader) realLoader;
         System.out.print(RootLines.folders(api.getGameDir(), api.getConfigDir(), modsDir));
     }

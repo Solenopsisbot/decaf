@@ -80,6 +80,9 @@ pub struct Plan {
     /// with `paths`, passed to `ModThreads.registerJarOwners` so nested/shared JiJ jars attribute
     /// to every surviving root mod that ships them (no `CodeSource`).
     jar_owner_mods: Vec<String>,
+    /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
+    /// An empty presentation marks an ambiguous or otherwise unprovable path.
+    source_paths: Vec<String>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -176,6 +179,7 @@ impl Plan {
         Self {
             paths: self.paths.to_vec(),
             jar_owner_mods: self.jar_owner_mods.to_vec(),
+            source_paths: self.source_paths.to_vec(),
             entries: self
                 .entries
                 .iter()
@@ -291,58 +295,47 @@ impl Plan {
         crate::bridge::try_with(|s| s.empty_server_arguments = self.empty_server_arguments)
             .map_err(|e| format!("installing Fabric server arguments: {e:?}"))?;
         // The side-exclusive shim lookup needs the verified pin even without config files.
-        let mut args = vec![
-            JValue::Object(&jars),
-            JValue::Object(facts),
-            JValue::Object(&refused),
-            JValue::Object(&counted),
-            JValue::Object(&weave_refused),
-            JValue::Object(&weave_counted),
-            JValue::Object(&plugin_counted),
-            JValue::Object(&side),
-            JValue::Object(&mixin_rows),
-            JValue::Object(&declared),
-        ];
-        let digest;
-        let late;
         let transfer = self.side == "SERVER"
             && crate::bridge::try_with(|s| s.supports_transfer_api())
                 .map_err(|e| format!("checking transfer API surface: {e:?}"))?
             && self
                 .transfer_modules
                 .is_some_and(|m| pinned_transfer_modules(&self.paths, m));
-        let key = self
-            .config_key
-            .as_deref()
-            .or((pinned_server || transfer).then_some(""));
-        let suffix = if let Some(key) = key {
-            digest = env.new_string(key).map_err(|e| e.to_string())?;
-            args.push(JValue::Object(&digest));
-            if pinned_server || transfer || self.load_late.is_some() {
-                late = match &self.load_late {
-                    Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
-                    None => JObject::null(),
-                };
-                args.push(JValue::Object(&late));
-                if pinned_server || transfer {
-                    args.push(JValue::Bool(u8::from(pinned_server)));
-                    args.push(JValue::Bool(u8::from(self.empty_server_arguments)));
-                    args.push(JValue::Bool(u8::from(transfer)));
-                    "Ljava/lang/String;Ljava/lang/String;ZZZ"
-                } else {
-                    "Ljava/lang/String;Ljava/lang/String;"
-                }
-            } else {
-                "Ljava/lang/String;"
-            }
-        } else {
-            ""
+        let digest = env
+            .new_string(self.config_key.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        let late = match &self.load_late {
+            Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
+            None => JObject::null(),
         };
+        let sources = crate::jstrings(env, &self.source_paths)?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
-            format!("([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;{suffix})V"),
-            &args,
+            concat!(
+                "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;",
+                "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;",
+                "[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
+                "ZZZ[Ljava/lang/String;)V"
+            ),
+            &[
+                JValue::Object(&jars),
+                JValue::Object(facts),
+                JValue::Object(&refused),
+                JValue::Object(&counted),
+                JValue::Object(&weave_refused),
+                JValue::Object(&weave_counted),
+                JValue::Object(&plugin_counted),
+                JValue::Object(&side),
+                JValue::Object(&mixin_rows),
+                JValue::Object(&declared),
+                JValue::Object(&digest),
+                JValue::Object(&late),
+                JValue::Bool(u8::from(pinned_server)),
+                JValue::Bool(u8::from(self.empty_server_arguments)),
+                JValue::Bool(u8::from(transfer)),
+                JValue::Object(&sources),
+            ],
         )
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
@@ -1200,6 +1193,20 @@ fn resolve(
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // The definition path is still the actual selected archive. Resource lookup
+    // follows Fabric's resolver order (including loadLate), independently of input order.
+    let source_paths = nodes
+        .iter()
+        .flat_map(|(i, _)| {
+            [
+                urls[*i].clone(),
+                exact_jars[*i]
+                    .as_ref()
+                    .map(|jar| jar.shown.clone())
+                    .unwrap_or_default(),
+            ]
+        })
+        .collect();
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
@@ -1502,6 +1509,7 @@ fn resolve(
         Plan {
             paths: urls,
             jar_owner_mods,
+            source_paths,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),

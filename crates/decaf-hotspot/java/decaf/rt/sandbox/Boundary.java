@@ -356,7 +356,7 @@ public final class Boundary {
         return error ? CONSOLE_ERR : CONSOLE_OUT;
     }
     public static native int refusalCount();
-    /** Realpack-r16: the session's counted host calls so far; -1 when there is no session. */
+    /** Realpack-r16: counted calls in this execution context; -1 when there is no session. */
     static native long countedCalls();
     /**
      * Realpack-r16 review B2: whole-file model calls and file-stream calls so far, on any thread
@@ -365,7 +365,7 @@ public final class Boundary {
     static native long fileCalls();
     public static native String refusalAt(int index);
     public static native void logRefusal(String message);
-    /** H2: a refusal of a use the host already counted, seen by {@link #stageGuard} only. */
+    /** H2: a refusal of a use the host already counted, also fails the owning stage on a worker. */
     public static native void logRaised(String message);
 
     /** Wrap a trusted loader's call into one mod entrypoint or event listener. */
@@ -431,6 +431,12 @@ public final class Boundary {
     /** realpack-r6 NB1: the rewrite's hook after a mod's JUL handler constructor (JulErrors). */
     public static void containHandler(java.util.logging.Handler handler) {
         JulErrors.contain(handler);
+    }
+
+    public static void checkManifestURL(String spec) {
+        if (CALLER_WALKER.getCallerClass().getClassLoader() instanceof ModClassLoader mod
+                && mod.fabricSources() != null && mod.fabricSources().isManifest(spec)) return;
+        throw Bridge.refuse("java/net/URL#<init>(Ljava/lang/String;)V");
     }
 
     public static void checkInlineConstructor(String key) {
@@ -1344,7 +1350,7 @@ public final class Boundary {
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own
             // `notify` on that guard, which no thread waits on, has no effect.
-            if (plan == Action.COUNT && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
+            if (plan == Action.GUARD && !isStatic && owner.equals("java/lang/Object") && desc.equals("()V")) {
                 if (name.equals("wait") && AsyncFiles.waitOn(args[0])) return null;
                 if ((name.equals("notify") || name.equals("notifyAll")) && AsyncFiles.notifyFromHandler(args[0])) {
                     return null;
@@ -1389,6 +1395,62 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            if (owner.equals("java/util/Timer") && receiver instanceof java.util.Timer timer)
+                return ModThreads.timerCall(timer, name, originalArray, args);
+            if (owner.equals("java/lang/Thread") && receiver instanceof Thread t) {
+                if (name.equals("start")) return ModThreads.start(t, originalArray, args);
+                if (name.equals("join")) {
+                    if (args.length != 1) ModThreads.countThreadProtocol(owner, name, desc);
+                    Object value = (Object) originalArray.invokeExact(args);
+                    if (args.length == 1) ModThreads.joined(t);
+                    return value;
+                }
+                if (name.equals("isAlive") || name.equals("getState"))
+                    ModThreads.pollThread(t, name, desc);
+                else ModThreads.requireOwned(t);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/util/concurrent/locks/LockSupport")) {
+                if (args[0] != null) ModThreads.requireOwned((Thread) args[0]);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/lang/Object") || owner.equals("java/util/concurrent/TimeUnit")
+                    || owner.equals("java/util/concurrent/CountDownLatch")) {
+                if (name.startsWith("timed") || ((name.equals("await") || name.equals("wait")) && args.length > 1))
+                    ModThreads.countThreadProtocol(owner, name, desc);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/util/concurrent/ConcurrentHashMap")) {
+                if ((long) args[1] != Long.MAX_VALUE) return counted(owner, name, desc, result);
+                return (Object) originalArray.invokeExact(args);
+            }
+            if (owner.equals("java/util/concurrent/CompletableFuture")
+                    || owner.equals("java/util/concurrent/CompletionStage")
+                    || (receiver instanceof java.util.concurrent.Future<?> && owner.endsWith("Future"))
+                    || owner.equals("java/util/concurrent/FutureTask")) {
+                return ModThreads.futureCall(owner, name, desc, result, originalArray, args);
+            }
+            if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
+                switch (name) {
+                    case "getThreadFactory": return ModThreads.unwrapFactory(((ThreadPoolExecutor) pool).getThreadFactory());
+                    case "setThreadFactory":
+                        ModThreads.setFactory((ThreadPoolExecutor) pool, (ThreadFactory) args[1]);
+                        return null;
+                    case "schedule", "scheduleAtFixedRate", "scheduleWithFixedDelay":
+                        return ModThreads.schedule((java.util.concurrent.ScheduledExecutorService) pool, name, desc, args);
+                    case "setExecuteExistingDelayedTasksAfterShutdownPolicy",
+                            "getExecuteExistingDelayedTasksAfterShutdownPolicy",
+                            "setContinueExistingPeriodicTasksAfterShutdownPolicy",
+                            "getContinueExistingPeriodicTasksAfterShutdownPolicy",
+                            "setRemoveOnCancelPolicy", "getRemoveOnCancelPolicy": break;
+                    case "submit": return ModThreads.submit(pool, desc, args);
+                    case "execute": ModThreads.execute(pool, (Runnable) args[1]); return null;
+                    case "awaitTermination": ModThreads.countThreadProtocol(owner, name, desc); break;
+                    case "shutdown", "isShutdown", "isTerminated", "getCorePoolSize": break;
+                    default: return counted(owner, name, desc, result);
+                }
+                return (Object) originalArray.invokeExact(args);
+            }
             // A simulated pool task has neither the caller's monitor ownership
             // nor access to its thread-local map. Do not even run initialValue.
             if (InlineExecutor.inTask()) {
@@ -1414,6 +1476,26 @@ public final class Boundary {
                     Object target = args.length > 1 ? args[1] : null;
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
+                    if (name.equals("invoke") && decision.action == Action.MODEL
+                            && decision.member instanceof Method method && sourceLookup(method.getDeclaringClass(),
+                                    method.getName(), descriptor(method))) {
+                        // Snapshot the array once. Only valid public calls can be
+                        // answered here. Let Method.invoke diagnose invalid shapes.
+                        Object[] supplied = args[2] == null ? new Object[0] : ((Object[]) args[2]).clone();
+                        if (!method.getDeclaringClass().isInstance(target)
+                                || supplied.length != method.getParameterCount()
+                                || (supplied.length == 1 && supplied[0] != null && !(supplied[0] instanceof String))) {
+                            args[2] = supplied;
+                            return (Object) originalArray.invokeExact(args);
+                        }
+                        try {
+                            return Models.invoke(lookup.lookupClass().getClassLoader(),
+                                    internal(method.getDeclaringClass()), method.getName(), descriptor(method),
+                                    supplied.length == 0 ? new Object[]{target} : new Object[]{target, supplied[0]});
+                        } catch (Throwable failure) {
+                            throw new java.lang.reflect.InvocationTargetException(failure);
+                        }
+                    }
                     if (decision.action == Action.MODEL && member instanceof Field field
                             && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
                         // The raw setter never runs. Validate the live copy even on a cached site.
@@ -1542,7 +1624,8 @@ public final class Boundary {
                         }
                     } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
                         if (name.equals("unreflect") && target instanceof Method method
-                                && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                                && (sourceLookup(method.getDeclaringClass(), method.getName(), descriptor(method))
+                                    || conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method)))) {
                             return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
                                     descriptor(method), Modifier.isStatic(method.getModifiers()), memberAction(method));
                         }
@@ -1560,6 +1643,15 @@ public final class Boundary {
                     String type = "";
                     for (Object arg : args) {
                         if (arg instanceof MethodType mt) type = mt.toMethodDescriptorString();
+                    }
+                    // bind takes a receiver, even when that receiver is itself a Class.
+                    if (name.equals("bind") && !mixinLookup && args[1] instanceof Class<?>
+                            && sourceLookup(Class.class, member, type)) {
+                        MethodHandle bound = (MethodHandle) (Object) originalArray.invokeExact(args);
+                        MethodHandle virtual = MethodHandles.dropArguments(bound, 0, Class.class);
+                        Site site = new Site(lk, "java/lang/Class", member, type, Action.MODEL, 0,
+                                virtual, virtual.type(), bound.type());
+                        return site.callSite.dynamicInvoker().bindTo(args[1]);
                     }
                     // H6 review round 2: a handle to `getClass` would see a stand-in stream's
                     // own class. Counted, like the reflective call.
@@ -1587,7 +1679,8 @@ public final class Boundary {
                         }
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
                         if ((name.equals("findVirtual") || name.equals("findStatic"))
-                                && conditionalLibraryMethod(target, member, type)) {
+                                && (name.equals("findVirtual") && sourceLookup(target, member, type)
+                                    || conditionalLibraryMethod(target, member, type))) {
                             return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), action(target, member, type));
                         }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
@@ -1861,16 +1954,13 @@ public final class Boundary {
                 }
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
-                if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {
+                if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class
+                        || !name.endsWith("Policy")) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||
                     receiver instanceof java.net.http.HttpClient || receiver instanceof java.net.http.HttpClient.Builder) {
-                if (receiver.getClass() == ThreadPoolExecutor.class) {
-                    // JDK construction validates the parameters but creates no workers.
-                    // Work through the Executor interface uses the interpreter's inline rule.
-                    args[0] = InlineExecutor.forPool((ThreadPoolExecutor) receiver);
-                } else if (!Models.isLocalModel(receiver)) {
+                if (!Models.isLocalModel(receiver)) {
                     return counted(owner, name, desc, result);
                 }
             } else if (receiver instanceof StackWalker.StackFrame frame && name.equals("getByteCodeIndex")) {
@@ -2040,6 +2130,13 @@ public final class Boundary {
             } catch (ReflectiveOperationException e) {
                 throw new IncompatibleClassChangeError(declaring + "#" + name + desc + ": " + e);
             }
+        }
+
+        private static boolean sourceLookup(Class<?> type, String member, String desc) {
+            return type == Class.class && member.equals("getProtectionDomain")
+                    && desc.equals("()Ljava/security/ProtectionDomain;")
+                    || (type == Class.class || type == ClassLoader.class) && member.equals("getResource")
+                    && desc.equals("(Ljava/lang/String;)Ljava/net/URL;");
         }
 
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
@@ -2283,6 +2380,10 @@ public final class Boundary {
             }
 
             MemberDecision decision(Object receiver) {
+                // The public ClassLoader method on the private Fabric implementation
+                // must use the same presented URL as the direct site.
+                if (owner == ClassLoader.class && direct.member.getName().equals("getResource")
+                        && receiver instanceof ModClassLoader mod && mod.fabricSources() != null) return direct;
                 if (direct.denied || !virtual || receiver == null ||
                         receiver.getClass() == owner || !owner.isInstance(receiver)) return direct;
                 return receivers.get(receiver.getClass());
@@ -2793,7 +2894,9 @@ public final class Boundary {
 
     /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
     static Object countedFileInert(String owner, String name, String desc, Class<?> result) {
-        return neutral(countFileInert(owner, name, desc), owner, name, desc, result);
+        int shape = countFileInert(owner, name, desc);
+        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return neutral(shape, owner, name, desc, result);
     }
 
     /** The neutral answer of a counted call of {@code shape} ({@link #count}). */

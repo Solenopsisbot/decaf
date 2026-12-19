@@ -1892,8 +1892,8 @@ public final class Stage1Probe {
             try {
                 Thread caller = ModThreads.getForTest(ModThreads.submitForTest(callerRuns,
                         Thread::currentThread, "mod/cap/Main"));
-                check(caller == Thread.currentThread() && Counted.total() == beforeSaturation + 2,
-                        "caller-runs saturation was not charged once per submission");
+                check(caller == Thread.currentThread() && Counted.total() == beforeSaturation + 1,
+                        "caller-runs saturation was not charged once per pool and submission key");
             } finally {
                 release.countDown();
             }
@@ -2225,7 +2225,8 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
                 ("s5-handler", 1),
                 ("s5-caught", 1),
                 ("s5-rethrown", 1),
-                ("s5-already", 0),
+                // The call is counted once. The worker refusal must still fail its owner.
+                ("s5-already", 1),
             ] {
                 assert_eq!(
                     l.off_thread_refusals

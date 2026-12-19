@@ -717,13 +717,13 @@ fn worker_evidence_and_late_attribution() {
     );
     assert!(threads.contains("WorkerExitProbe.beforeBind();"));
     let threads = threads.replacen(
-        "return (String) Boundary.counted(owner, name, desc, String.class);",
-        "WorkerExitProbe.beforeCount();\n        return (String) Boundary.counted(owner, name, desc, String.class);",
+        "return (String) Boundary.countedFileInert(owner, name, desc, String.class);",
+        "WorkerExitProbe.beforeCount();\n        return (String) Boundary.countedFileInert(owner, name, desc, String.class);",
         1,
     );
     let threads = threads.replacen(
-        "Boundary.countNative(owner, name, desc, Boundary.OTHER);",
-        "WorkerExitProbe.beforeCount();\n        Boundary.countNative(owner, name, desc, Boundary.OTHER);",
+        "Boundary.countFileInert(owner, name, desc);",
+        "WorkerExitProbe.beforeCount();\n        Boundary.countFileInert(owner, name, desc);",
         1,
     );
     let threads = threads.replacen(
@@ -912,7 +912,7 @@ fn worker_evidence(mode: &str) {
             if let Err(why) = reuse {
                 assert!(why.contains("JVM poisoned"), "{why}");
             }
-            let owners = usize::from(dirty && !unobserved) + usize::from(mode == "query-held");
+            let owners = usize::from(dirty) + usize::from(mode == "query-held");
             let polls = match mode {
                 "cold-poll" => 2,
                 "cold-inherit" | "foreign-poll" => 1,

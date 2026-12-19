@@ -190,9 +190,9 @@ public class Access {
 
             // Session 1 counts must include both poll counts and unjoined/outlived counts.
             let counts = s1::off_thread_counts_for(sid);
-            for (cause, owners) in [
-                ("mod thread outlived session", vec!["poison-mod"]),
-                ("mod thread not joined", vec!["consumer", "lib"]),
+            for (cause, owners, expected) in [
+                ("mod thread outlived session", vec!["poison-mod"], 2),
+                ("mod thread not joined", vec!["consumer", "lib"], 1),
             ] {
                 let matching: Vec<_> = counts
                     .iter()
@@ -200,12 +200,12 @@ public class Access {
                     .collect();
                 assert_eq!(matching.len(), 1, "{cause}: {counts:?}");
                 assert_eq!(matching[0].0, owners);
-                assert_eq!(matching[0].2, 1);
+                assert_eq!(matching[0].2, expected);
             }
 
             // Close Session 1 while late-worker is still blocked on POST_CLOSE_RELEASE.
             let (unknown, _refusals, _outside, _host) = s1::close_empty_session()?;
-            assert_eq!(unknown, 4, "isDone + state + each independent close cause");
+            assert_eq!(unknown, 5, "isDone + state + each independent close cause");
 
             // Now release the blocked worker AFTER close_with_host!
             let done = env

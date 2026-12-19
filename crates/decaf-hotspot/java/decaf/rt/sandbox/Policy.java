@@ -259,8 +259,9 @@ final class Policy {
             case "java/lang/Process", "java/lang/ProcessHandle", "java/lang/ProcessBuilder$Redirect" -> Action.COUNT;
             case "java/lang/IO" -> Action.REFUSE;
             case "java/lang/Thread" -> switch (name) {
-                case "start", "sleep", "join", "yield", "onSpinWait", "interrupt", "interrupted", "setPriority", "activeCount",
-                        "setContextClassLoader", "getId", "threadId", "getStackTrace" -> Action.COUNT;
+                case "sleep", "yield", "onSpinWait", "interrupted" -> Action.PASS;
+                case "start", "join", "interrupt", "getPriority", "setPriority", "setContextClassLoader" -> Action.GUARD;
+                case "activeCount", "getId", "threadId", "getStackTrace" -> Action.COUNT;
                 case "<init>" -> Action.INIT;
                 case "setName", "getName", "isDaemon", "setDaemon", "getContextClassLoader",
                         "getUncaughtExceptionHandler", "setUncaughtExceptionHandler",
@@ -268,7 +269,8 @@ final class Policy {
                 // Keep Stage 1 thread traces counted, including on simulated workers.
                 case "currentThread" -> Action.MODEL;
                 case "holdsLock" -> Action.GUARD;
-                case "run", "isInterrupted", "isAlive" -> Action.PASS;
+                case "run", "isInterrupted" -> Action.PASS;
+                case "isAlive", "getState" -> Action.GUARD;
                 default -> Action.COUNT;
             };
             case "java/lang/ThreadLocal", "java/lang/InheritableThreadLocal" -> switch (name) {
@@ -286,11 +288,22 @@ final class Policy {
                 case "walk", "forEach", "getCallerClass" -> Action.GUARD;
                 default -> Action.PASS;
             };
-            case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
+            case "java/lang/ThreadGroup" -> Action.REFUSE;
+            case "java/util/Timer" -> switch (name) {
+                case "<init>" -> type.equals("(Ljava/lang/String;Z)V") ? Action.INIT : Action.REFUSE;
+                case "schedule", "scheduleAtFixedRate" -> type.equals("(Ljava/util/TimerTask;JJ)V")
+                        ? Action.GUARD : Action.REFUSE;
+                case "cancel", "purge" -> Action.GUARD;
+                default -> Action.REFUSE;
+            };
+            case "java/util/TimerTask" -> switch (name) {
+                case "cancel", "scheduledExecutionTime" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
             case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
                     name.equals("<init>") ? Action.PASS : Action.COUNT;
             case "java/util/concurrent/TimeUnit" -> switch (name) {
-                case "sleep", "timedWait", "timedJoin" -> Action.COUNT;
+                case "timedWait", "timedJoin" -> Action.GUARD;
                 default -> Action.PASS;
             };
             case "java/util/concurrent/Executors" -> name.startsWith("new") || name.equals("defaultThreadFactory")
@@ -298,12 +311,17 @@ final class Policy {
             case "java/util/concurrent/ForkJoinPool", "java/util/concurrent/ForkJoinTask",
                     "java/util/concurrent/SubmissionPublisher",
                     "java/util/concurrent/ExecutorCompletionService",
-                    "java/util/concurrent/StructuredTaskScope", "java/util/concurrent/locks/LockSupport" ->
+                    "java/util/concurrent/StructuredTaskScope" ->
                     name.equals("<init>") ? Action.REFUSE : Action.COUNT;
+            case "java/util/concurrent/locks/LockSupport" ->
+                    name.startsWith("park") ? Action.PASS : name.equals("unpark") ? Action.GUARD : Action.COUNT;
             case "java/util/concurrent/ScheduledThreadPoolExecutor" -> switch (name) {
-                case "<init>" -> Action.PASS;
+                case "<init>" -> Action.INIT;
+                case "execute", "submit", "getThreadFactory", "setThreadFactory", "shutdown",
+                        "isShutdown", "isTerminated", "awaitTermination", "getCorePoolSize",
+                        "schedule", "scheduleWithFixedDelay", "scheduleAtFixedRate" -> Action.GUARD;
                 // Pure policy flag accessors: guarded in Boundary to the exact JDK class so mod
-                // subclasses stay counted. Task scheduling and pool lifecycle methods stay counted.
+                // subclasses stay counted.
                 case "setExecuteExistingDelayedTasksAfterShutdownPolicy",
                         "getExecuteExistingDelayedTasksAfterShutdownPolicy",
                         "setContinueExistingPeriodicTasksAfterShutdownPolicy",
@@ -312,13 +330,25 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
-                case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
+                case "<init>" -> Action.INIT;
+                case "execute", "submit", "getThreadFactory", "setThreadFactory", "shutdown", "isShutdown", "isTerminated",
+                        "awaitTermination", "getCorePoolSize" -> Action.GUARD;
+                case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
             };
-            case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.MODEL : Action.PASS;
-            case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage" ->
-                    name.contains("Async") || name.equals("orTimeout") || name.equals("completeOnTimeout")
-                            || name.equals("delayedExecutor") ? Action.COUNT : Action.PASS;
+            case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.GUARD : Action.PASS;
+            case "java/util/concurrent/CompletableFuture", "java/util/concurrent/CompletionStage",
+                    "java/util/concurrent/Future", "java/util/concurrent/FutureTask",
+                    "java/util/concurrent/RunnableFuture", "java/util/concurrent/ScheduledFuture" -> switch (name) {
+                case "runAsync", "supplyAsync", "join", "get", "getNow", "isDone", "state", "resultNow",
+                        "exceptionNow", "isCompletedExceptionally", "isCancelled", "allOf", "anyOf",
+                        "thenApply", "thenAccept", "thenRun", "whenComplete", "handle", "exceptionally",
+                        "thenCompose", "exceptionallyCompose", "thenCombine", "thenAcceptBoth", "runAfterBoth",
+                        "obtrudeValue", "obtrudeException", "getNumberOfDependents" -> Action.GUARD;
+                case "orTimeout", "completeOnTimeout", "delayedExecutor", "defaultExecutor",
+                        "copy", "minimalCompletionStage" -> Action.COUNT;
+                default -> name.contains("Async") || name.contains("Either") ? Action.COUNT : Action.PASS;
+            };
             case "java/util/concurrent/Executor", "java/util/concurrent/ExecutorService",
                     "java/util/concurrent/AbstractExecutorService",
                     "java/util/concurrent/ScheduledExecutorService", "java/util/concurrent/ThreadFactory" ->
@@ -351,7 +381,7 @@ final class Policy {
                 default -> name.equals("<init>") ? Action.REFUSE : Action.COUNT;
             };
             case "java/lang/Object" -> switch (name) {
-                case "wait", "notify", "notifyAll" -> Action.COUNT;
+                case "wait", "notify", "notifyAll" -> Action.GUARD;
                 default -> Action.PASS;
             };
             case "java/io/File" -> fileModel(name) ? Action.MODEL : switch (name) {
@@ -397,8 +427,11 @@ final class Policy {
             case "java/util/Scanner" -> name.equals("<init>") &&
                     (type.startsWith("(Ljava/io/File;") || type.startsWith("(Ljava/nio/file/Path;"))
                     ? Action.REFUSE : Action.PASS;
-            case "java/net/URL" -> name.equals("<init>") ? Action.REFUSE :
-                    urlLexical(name) ? Action.PASS : Action.COUNT;
+            case "java/net/URL" -> switch (name) {
+                case "<init>" -> type.equals("(Ljava/lang/String;)V") ? Action.INIT : Action.REFUSE;
+                case "openStream" -> Action.MODEL;
+                default -> urlLexical(name) ? Action.PASS : Action.COUNT;
+            };
             case "java/net/Socket" -> name.equals("<init>") ?
                     (type.equals("()V") ? Action.PASS : Action.REFUSE) : Action.COUNT;
             case "java/net/URLConnection", "java/net/HttpURLConnection" ->
@@ -440,10 +473,7 @@ final class Policy {
                     name.equals("resolveConstantDesc") ? Action.GUARD : other(owner, name, type);
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
-                // realpack-r8: the domain's code source is the jar Decaf's class loader read
-                // (a host URL), and its `toString` prints it with no call of the mod's to count
-                // (concatenation, a logger). Fabric's would name the presented install's jar.
-                case "getProtectionDomain" -> Action.COUNT;
+                case "getProtectionDomain" -> Action.MODEL;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
                 default -> serviceClassExact(name) && !hiddenClassShape(name) ? Action.PASS : Action.GUARD;
@@ -546,7 +576,7 @@ final class Policy {
                     name.equals("setDefault") ? Action.COUNT : Action.PASS;
             case "java/util/concurrent/ConcurrentHashMap" ->
                     type.startsWith("(J") && (name.startsWith("forEach") || name.startsWith("search")
-                            || name.startsWith("reduce")) ? Action.COUNT : Action.PASS;
+                            || name.startsWith("reduce")) ? Action.GUARD : Action.PASS;
             case "java/util/Collections" ->
                     name.equals("shuffle") && type.equals("(Ljava/util/List;)V") ? Action.COUNT : Action.PASS;
             case "java/util/ServiceLoader" -> switch (name) {
@@ -571,6 +601,8 @@ final class Policy {
                     ? Action.COUNT : Action.PASS;
             case "java/util/SplittableRandom" -> name.equals("<init>") && !type.equals("(J)V")
                     ? Action.REFUSE : Action.PASS;
+            case "java/security/ProtectionDomain" -> name.equals("getCodeSource") ? Action.PASS : other(owner, name, type);
+            case "java/security/CodeSource" -> name.equals("getLocation") ? Action.PASS : other(owner, name, type);
             case "java/security/MessageDigest" -> Action.PASS;
             case "java/security/AccessController" -> name.startsWith("doPrivileged") ? Action.PASS : Action.COUNT;
             case "java/util/logging/FileHandler", "java/util/logging/SocketHandler" -> Action.REFUSE;

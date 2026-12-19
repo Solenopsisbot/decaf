@@ -17,8 +17,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /** Translate the JDK carriers of model values. */
 final class Models {
@@ -192,19 +190,15 @@ final class Models {
             return system(loader, owner, name, desc, args);
         }
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
-        if (owner.equals("java/util/concurrent/Executors")) return InlineExecutor.factory(name, desc, args);
-        if (owner.equals("java/util/concurrent/CountDownLatch")) {
-            long count = ((CountDownLatch) args[0]).getCount();
-            if (args.length == 1) {
-                if (count != 0) Boundary.count(owner, name, desc);
-                return null;
-            }
-            long nanos = ((TimeUnit) args[2]).toNanos((long) args[1]);
-            if (count == 0) return true;
-            if (nanos > 0) Boundary.count(owner, name, desc);
-            return false;
-        }
+        if (owner.equals("java/util/concurrent/Executors")) return ModThreads.executor(name, desc, args);
         if (owner.equals("java/net/http/HttpClient")) return OfflineHttpClient.builder();
+        if (owner.equals("java/net/URL") && name.equals("openStream")) {
+            if (loader instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                var stream = mod.fabricSources().openManifest((URL) args[0]);
+                if (stream != null) return stream;
+            }
+            return Boundary.counted(owner, name, desc, java.io.InputStream.class);
+        }
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
             return url == null ? null : url(URI.create(url), url);
@@ -212,6 +206,13 @@ final class Models {
         if (name.equals("findClass") && (owner.equals("org/spongepowered/asm/service/IClassProvider")
                 || owner.equals(Policy.MIXIN_SERVICE))) {
             return mixinFindClass(loader, owner, desc, args);
+        }
+        if (owner.equals("java/lang/Class") && name.equals("getProtectionDomain")) {
+            Class<?> type = (Class<?>) args[0];
+            if (type.getClassLoader() instanceof ModClassLoader mod && mod.fabricSources() != null)
+                return mod.fabricSources().domain(type);
+            // Preserve the existing count on foreign classes and other loaders.
+            return Boundary.counted(owner, name, desc, java.security.ProtectionDomain.class);
         }
         // Realpack-r20 (Policy.serviceClassExact): a resource read through the Mixin service's
         // class would be Decaf's runtime's; Knot's class reads the loader jar's. Counted.
@@ -544,6 +545,23 @@ final class Models {
 
     private static Object resource(String name, Object[] args) {
         String path = (String) args[args.length - 1];
+        if (name.equals("getResource")) {
+            Class<?> type = args[0] instanceof Class<?> c ? c : null;
+            Object receiver = type == null ? args[0] : type.getClassLoader();
+            if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                // Class.resolveName strips one leading slash or prefixes the package.
+                // A ClassLoader request already names an absolute resource.
+                if (type != null) {
+                    if (path.startsWith("/")) path = path.substring(1);
+                    else if (!type.getPackageName().isEmpty())
+                        path = type.getPackageName().replace('.', '/') + "/" + path;
+                }
+                URL found = mod.fabricSources().resource(mod, path);
+                if (found != null) return found;
+                if (type != null && path.equals(type.getName().replace('.', '/') + ".class"))
+                    throw Bridge.refuse("no exact Fabric class resource for " + type.getName());
+            }
+        }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});

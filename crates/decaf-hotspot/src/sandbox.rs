@@ -241,6 +241,16 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_current_exec_context_id as *mut c_void,
             },
             NativeMethod {
+                name: "timerThreadNative".into(),
+                sig: "(Ljava/util/Timer;)Ljava/lang/Thread;".into(),
+                fn_ptr: mt_timer_thread as *mut c_void,
+            },
+            NativeMethod {
+                name: "fileEdgeNative".into(),
+                sig: "(JZ)V".into(),
+                fn_ptr: mt_file_edge as *mut c_void,
+            },
+            NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
                 sig: "(J)Z".into(),
                 fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
@@ -530,6 +540,41 @@ extern "system" fn mt_wait_in_flight_worker_natives<'l>(
     })
 }
 
+// JDK 25 Timer.<init>(String, boolean) stores and starts this final
+// TimerThread before returning. No STATE borrow and no reflective access
+// granted to mod code. A layout mismatch must prevent publication.
+extern "system" fn mt_timer_thread<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    timer: JObject<'l>,
+) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        env.get_field(&timer, "thread", "Ljava/util/TimerThread;")
+            .and_then(|value| value.l())
+            .map_or(std::ptr::null_mut(), JObject::into_raw)
+    })
+}
+
+extern "system" fn mt_file_edge<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    context: i64,
+    observed: u8,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let key = if context < 0 {
+            bridge::ExecContextId::Task((context & i64::MAX) as u64)
+        } else {
+            bridge::ExecContextId::Thread(context as u64)
+        };
+        if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
+        }
+    });
+}
+
 extern "system" fn mt_modelled_processors<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i32 {
     native::boundary(&mut env, 1, |_| {
         std::thread::available_parallelism().map_or(1, |n| n.get() as i32)
@@ -637,6 +682,19 @@ fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) 
     }
 }
 
+fn with_worker_model<R>(
+    env: &mut JNIEnv<'_>,
+    f: impl FnOnce(&mut bridge::State) -> R,
+) -> Option<R> {
+    match bridge::try_with_context_model(f) {
+        Ok(answer) => Some(answer),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
 /// Like [`with_model`], for `ExecContext`-admitted natives (`refusalCount`, `refusalAt`, `writeConsole`).
 fn with_context<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
     match bridge::try_with_context(f) {
@@ -655,11 +713,11 @@ extern "system" fn refusal_count(mut env: JNIEnv<'_>, _: JClass<'_>) -> i32 {
     })
 }
 
-/// `Boundary.countedCalls`: the model session's counted host calls so far, or -1 when there is
-/// no session to ask (Java then treats every step as counted).
+/// File channel steps compare their own context's counts. An unrelated worker
+/// must not invalidate a successful step. No session returns -1 (fail closed).
 extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
-    native::boundary(&mut env, -1, |_| {
-        bridge::try_with_model(|s| s.host().unknown_host_call_count() as i64).unwrap_or(-1)
+    bridge::worker_boundary(&mut env, -1, |_| {
+        bridge::try_with_thread_counted().map_or(-1, |n| n as i64)
     })
 }
 
@@ -874,7 +932,7 @@ extern "system" fn model<'l>(
     args: JObjectArray<'l>,
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let out = bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let mut values = Vec::new();
@@ -898,8 +956,15 @@ extern "system" fn model<'l>(
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
-            let Some(answer) = with_model(env, |s| {
+            let Some(answer) = with_worker_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
+                let access = (files && !pure_path_call(&call)).then(|| {
+                    let ctx = s.model_context();
+                    let paths = path_operands(&call, &values)
+                        .filter_map(|p| ctx.stream_file(Some(&Value::Ref(Some(p.into())))))
+                        .collect();
+                    (paths, !ctx.read_only_file_call(&call))
+                });
                 let answer = model_answer(s, &call, files, values);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
@@ -909,12 +974,16 @@ extern "system" fn model<'l>(
                     // Fileio round 11: a listing's filter is the mod's object, which the
                     // interpreter classifies `Other` (its counted listing sets the epoch); the
                     // bridge sends only that there is one, so it gives the tier here.
+                    bridge::attribute_member(s, &call);
                     let tier = if listing_call(&call) && filtered {
                         OperandTier::Other
                     } else {
                         OperandTier::JdkData
                     };
                     s.model_context().note_counted_call(&call, tier);
+                }
+                if let Some((paths, write)) = access {
+                    s.file_access(paths, write);
                 }
                 answer
             }) else {
@@ -1067,7 +1136,7 @@ extern "system" fn io<'l>(
 ) -> jobject {
     FILE_CALLS.fetch_add(1, Ordering::SeqCst);
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let out = bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let receiver: Option<String> = if receiver.is_null() {
@@ -1095,7 +1164,7 @@ extern "system" fn io<'l>(
                 }
             };
             // A poisoned session refuses (lazyjars): the streams answer from its model.
-            let Some(outcome) = with_model(env, |s| {
+            let Some(outcome) = with_worker_model(env, |s| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
                 let session = s.stream_session;
                 let ours = |text: &str| {
@@ -1130,22 +1199,52 @@ extern "system" fn io<'l>(
                         }
                     },
                 };
-                stream_call(s, access, &call, receiver, &forgotten, &operands).map(
-                    |(answer, copies)| {
-                        let answer = match answer {
-                            // A stream marker goes back to Java with this session's number.
-                            IoAnswer::Text(marker)
-                                if access == IO_CONSTRUCTOR
-                                    || (access == IO_STATIC
-                                        && call.descriptor.ends_with("Stream;")) =>
-                            {
-                                IoAnswer::Text(format!("{session}|{marker}"))
+                let path = match &receiver {
+                    Some(Value::Host(h)) => s.model_context().stream_file_of(h.key()),
+                    None if matches!(access, IO_CONSTRUCTOR | IO_STATIC) => {
+                        match operands.first() {
+                            Some(Operand::Value(value)) => {
+                                s.model_context().stream_file(Some(value))
                             }
-                            other => other,
-                        };
-                        (answer, copies)
-                    },
-                )
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let before = s.host().unknown_host_call_count();
+                let result = stream_call(s, access, &call, receiver, &forgotten, &operands);
+                if s.host().unknown_host_call_count() > before {
+                    bridge::attribute_member(s, &call);
+                }
+                if let Some(path) = path {
+                    let writes = matches!(access, IO_POISON | IO_SCOPED)
+                        || matches!(
+                            call.name.as_str(),
+                            "write"
+                                | "append"
+                                | "flush"
+                                | "truncate"
+                                | "newOutputStream"
+                                | "newBufferedWriter"
+                        )
+                        || (access == IO_CONSTRUCTOR
+                            && (call.owner.contains("Output") || call.owner.contains("Writer")));
+                    s.file_access(vec![path], writes);
+                }
+                result.map(|(answer, copies)| {
+                    let answer = match answer {
+                        // A stream marker goes back to Java with this session's number.
+                        IoAnswer::Text(marker)
+                            if access == IO_CONSTRUCTOR
+                                || (access == IO_STATIC
+                                    && call.descriptor.ends_with("Stream;")) =>
+                        {
+                            IoAnswer::Text(format!("{session}|{marker}"))
+                        }
+                        other => other,
+                    };
+                    (answer, copies)
+                })
             }) else {
                 return Ok(JObject::null());
             };
@@ -2499,7 +2598,6 @@ mod tests {
                 "false|decaf.rt.Refused",
                 &[
                     ("java/lang/System#gc()V", 5),
-                    ("java/lang/Thread#sleep(J)V", 5),
                     (
                         "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
                         1,
@@ -3770,6 +3868,12 @@ mod tests {
                     s.refusals[refusal_count..].to_vec(),
                 )
             });
+            if method == "inheritedStart" {
+                // No mod owns this comparison harness. Supervision refuses the start.
+                assert!(matches!(actual, Err(e) if e.contains("unattributable mod thread start")));
+                assert_eq!(refusals, ["unattributable mod thread start"]);
+                continue;
+            }
             if method == "threadStack" {
                 // Threads Stage 1 (Stage 0 follow-up review): `Thread#getStackTrace` counts on
                 // HotSpot, since every trace from mod code ends in Decaf's frames where real
@@ -3792,6 +3896,8 @@ mod tests {
             let exact_answer = match method {
                 "reentrantLock" | "semaphore" | "printStackTrace" | "identityHash" => Some("true"),
                 "threadInterruptedFlag" => Some("false"),
+                "inheritedStatic" => Some("slept"),
+                "timerTaskSub" => Some("false"),
                 "messageDigest" => Some("20"),
                 "rwLock" => Some("ok"),
                 "bitSet" | "atomicUpdate" => Some("2"),
@@ -4182,6 +4288,36 @@ mod tests {
                     s.refusals[refused..].to_vec(),
                 )
             });
+            if method == "poolAndLatch" {
+                // No dispatch origin in H6. Count the skipped execute and both timed waits.
+                assert_eq!(actual, Ok(Some("false|false|true".into())));
+                assert_eq!(hotspot_counts, [
+                    ("java/util/concurrent/CountDownLatch#await(JLjava/util/concurrent/TimeUnit;)Z".into(), 2),
+                    ("java/util/concurrent/ExecutorService#execute(Ljava/lang/Runnable;)V".into(), 1)
+                ]);
+                assert!(refusals.is_empty());
+                continue;
+            }
+            if matches!(method, "threads" | "threadJoin" | "poolCast" | "executor") {
+                assert!(actual.is_err(), "{method}: {actual:?}");
+                assert_eq!(refusals, ["unattributable mod thread start"], "{method}");
+                continue;
+            }
+            if method == "threadInterrupted" {
+                assert_eq!(actual, Ok(Some("true".into())));
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                continue;
+            }
+            if matches!(method, "yieldSpin" | "notifyAllLocal" | "sleep") {
+                assert_eq!(
+                    actual,
+                    Ok(Some(
+                        if method == "sleep" { "continued" } else { "ok" }.into()
+                    ))
+                );
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                continue;
+            }
             if method == "propertySetter" {
                 // hotspot-calls-r3 (B1): mod-owned keys run against the per-launch
                 // SystemProperties overlay AND write through to host System.props so

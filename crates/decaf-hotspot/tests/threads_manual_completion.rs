@@ -529,6 +529,8 @@ fn exercise(case: &str) {
             );
             // Clean cases also prove immediate same-attachment reuse. A losing
             // running supplier still incurs its body count and missing join.
+            // Direct and helped suppliers also leave a supervised pool unjoined.
+            // The manually held allOf input has no corresponding worker pool.
             let (clean, expected, expected_window) = match case {
                 "controls" => (true, 5, case),
                 "accessor" => (true, 1, case),
@@ -536,16 +538,27 @@ fn exercise(case: &str) {
                 _ if case.starts_with("plain-") => (true, 0, case),
                 "skipped-all" | "skipped-pair" => (true, 3, case),
                 _ if case.starts_with("skipped-") => (true, 4, case),
-                "help-supplier" => (false, 3, case),
+                "help-supplier" => (false, 4, case),
                 _ if case.starts_with("help-") => (true, 2, case),
                 _ if case.starts_with("format-all-") => (true, 0, case),
                 _ if case.starts_with("format-") => (true, 1, case),
                 _ if case.starts_with("all-") => (false, 3, "0/0/1/false"),
-                _ => (false, 2, "0/0/0/false"),
+                _ => (false, 3, "0/0/0/false"),
             };
             assert_eq!(window, expected_window);
             assert_eq!((host, refusals, outside), (expected, 0, 0));
             assert_eq!(missing, usize::from(!clean), "{entries:?}");
+            let outlived: Vec<_> = entries
+                .iter()
+                .filter(|(_, key, _)| key == "hotspot#mod thread outlived session()V")
+                .collect();
+            if case.starts_with("direct-") || case == "help-supplier" {
+                assert_eq!(outlived.len(), 1, "{entries:?}");
+                assert_eq!(outlived[0].0, ["manual"]);
+                assert_eq!(outlived[0].2, 1);
+            } else {
+                assert!(outlived.is_empty(), "{entries:?}");
+            }
             assert_eq!(reason.is_none(), clean);
             assert_eq!(s1::jvm_poisoned().is_none(), clean);
             if clean {
