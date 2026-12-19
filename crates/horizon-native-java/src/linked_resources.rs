@@ -1,18 +1,10 @@
 //! A linked jar's resources, found by `Class.getResourceAsStream` and
 //! `getResource` the way a JVM class path finds them.
 //!
-//! A JVM's class loader looks a resource up across every jar on the class
-//! path, the running jar first and then the others in order, and the first jar
-//! that holds the name answers. The host used to answer only the running jar's
-//! own resources, so a linked library reading its bundled defaults got `null`:
-//! Forge Config API Port's `ForgeConfigApiPortConfig.loadFrom` does
-//! `Objects.requireNonNull(getClass().getResourceAsStream("/forgeconfigapiport.toml"))`
-//! and failed with an NPE in every Fabric jar that links it.
-//!
-//! The linked table keeps each linked jar's resources (the bytes `NativeJar`
-//! already bounds: 4 MiB a resource, 32 MiB a jar) under the first jar that
-//! names them, as it keeps classes. The running jar's own resources still
-//! answer first.
+//! Knot searches its code sources in add order. The host does not know
+//! where the running jar falls in that order, so a duplicate lookup
+//! counts unless a fixture explicitly supplies the search order.
+//! Data-pack ordering is independent of class-loader lookup.
 
 use super::*;
 
@@ -22,6 +14,11 @@ impl LinkedClassTable {
     pub(crate) fn link_resources(&mut self, id: &str, jar: &NativeJar) {
         self.bump_cache_id();
         let mut data_layer = BTreeMap::new();
+        for name in jar.resources.keys() {
+            if !jar.resource_bytes.contains_key(name) || self.resources.contains_key(name) {
+                self.uncertain_resources.insert(name.clone());
+            }
+        }
         for (name, bytes) in &jar.resource_bytes {
             if name.ends_with(".class") {
                 continue;

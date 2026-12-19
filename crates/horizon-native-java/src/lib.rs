@@ -6051,6 +6051,13 @@ impl StdHost {
     fn resource_query(&mut self, r: &MethodRef, name: &str) -> Result<Value, NativeError> {
         // The system class loader is not Knot. Nor can a first-hit table
         // establish an exhaustive enumeration or an absent classpath name.
+        if !self.resources_complete
+            && (self.linked_classes.uncertain_resources.contains(name)
+                || (self.resources.contains_key(name)
+                    && self.linked_classes.resources.contains_key(name)))
+        {
+            return self.unknown_host_call(r);
+        }
         if name.starts_with('/') || (r.name.starts_with("getSystem") && !self.resources_complete) {
             return self.unknown_host_call(r);
         }
@@ -23128,6 +23135,9 @@ pub struct LinkedClassTable {
     /// Each linked jar's resources by name, with the marker the host answers
     /// for them (`linked_resources.rs`).
     resources: BTreeMap<String, (String, ResourceBytes)>,
+    /// A linked source has no retained bytes, or more than one source
+    /// supplies this name. Link order does not establish Knot search order.
+    uncertain_resources: BTreeSet<String>,
     /// Per-jar `data/` resource layers with Fabric metadata for datapack recipe/tag ordering.
     data_layers: Vec<pack_order::JarDataLayer>,
     /// Per-linked-jar Mixin configs, config sides, cached config plugins, and declared

@@ -41,6 +41,21 @@ fn a_linked_jars_resources_follow_the_running_jars() {
         ("lib-defaults.properties", b"from=lib\n"),
         ("shared.properties", b"from=lib\n"),
     ]);
+    // Only the explicit own.jar:lib.jar fixture establishes precedence.
+    let mut unknown = fixture.jar.seed_host(StdHost::new());
+    unknown.link_jar("lib", &lib).unwrap();
+    let result = fixture.jar.invoke_method(
+        "demo/Probe",
+        "run",
+        "()Ljava/lang/String;",
+        None,
+        &mut unknown,
+    );
+    assert!(
+        matches!(result, Err(horizon_native_java::NativeError::UnknownValueUsed { ref call }) if call.name == "getResourceAsStream"),
+        "{result:?}"
+    );
+    assert_eq!(unknown.unknown_host_call_count(), 1);
     let mut host = fixture
         .jar
         .seed_host(StdHost::new().with_complete_resources());
