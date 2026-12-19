@@ -305,6 +305,7 @@ public final class ModThreads {
         volatile boolean bound;
         volatile boolean poolWorker;
         volatile boolean rawStarted;
+        int startCalls; // guarded by this tag, never by the mod-visible Thread
         volatile WorkerExit exit;
 
         ThreadTag(long sessionId, long threadKey, Origin origin) {
@@ -2506,41 +2507,51 @@ public final class ModThreads {
         return task;
     }
 
-    // Keep invokespecial for an override calling super.start(). Publish the
-    // tag before the JVM can enter a subclass run() without our Runnable.
+    // JDK 25 takes the public monitor inside Thread.start, after virtual dispatch.
+    // Serialize only enrollment. In particular, neither our private lock nor the
+    // Thread monitor may surround a mod override or its call to super.start().
     static Object start(Thread t, java.lang.invoke.MethodHandle original, Object[] args) throws Throwable {
-        synchronized (t) {
-            ThreadTag tag;
-            synchronized (STATE_LOCK) {
-                checkAccepting();
-                tag = THREAD_TAGS.get(t);
-            }
-            if (tag == null || tag.sessionId != currentSessionId || tag.poolWorker)
-                throw new Refused("unregistered mod thread");
-            if (tag.rawStarted) return (Object) original.invokeExact(args);
-            requireOrigin(tag.origin);
-            reserveModThreads(1, "Thread#start");
-            reserveHardSafetyFuse();
-            TrackedTask task = prepareRawWorker(t, tag);
-            t.setDaemon(true);
-            SupervisedThread st = new SupervisedThread(t, tag, task);
-            synchronized (STATE_LOCK) {
-                checkAccepting();
-                tag.rawStarted = true;
-                SESSION_THREADS.add(st);
-                THREAD_RECORDS.put(t, st);
-            }
-            try {
-                return (Object) original.invokeExact(args);
-            } catch (Throwable failure) {
+        ThreadTag tag;
+        synchronized (STATE_LOCK) {
+            checkAccepting();
+            tag = THREAD_TAGS.get(t);
+        }
+        if (tag == null || tag.sessionId != currentSessionId || tag.poolWorker)
+            throw new Refused("unregistered mod thread");
+        synchronized (tag) {
+            if (!tag.rawStarted) {
+                requireOrigin(tag.origin);
+                reserveModThreads(1, "Thread#start");
+                reserveHardSafetyFuse();
+                TrackedTask task = prepareRawWorker(t, tag);
+                t.setDaemon(true);
+                SupervisedThread st = new SupervisedThread(t, tag, task);
                 synchronized (STATE_LOCK) {
-                    if (!t.isAlive() && t.getThreadGroup() != null) {
+                    checkAccepting();
+                    tag.rawStarted = true;
+                    SESSION_THREADS.add(st);
+                    THREAD_RECORDS.put(t, st);
+                }
+            }
+            tag.startCalls++;
+        }
+        try {
+            return (Object) original.invokeExact(args);
+        } finally {
+            synchronized (tag) {
+                // A competing or nested start may still enter start0. Only the
+                // last return can roll back a thread left NEW by an override.
+                if (--tag.startCalls == 0 && !t.isAlive() && t.getThreadGroup() != null) {
+                    synchronized (STATE_LOCK) {
                         tag.rawStarted = false;
-                        SESSION_THREADS.remove(st);
+                        SupervisedThread st = THREAD_RECORDS.get(t);
                         THREAD_RECORDS.remove(t);
+                        if (st != null) {
+                            SESSION_THREADS.remove(st);
+                            SESSION_TASKS.remove(st.task);
+                        }
                     }
                 }
-                throw failure;
             }
         }
     }

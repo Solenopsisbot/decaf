@@ -39,6 +39,17 @@ public class Production {
             Class<?> mod = Class.forName("mod.Real", true, Driver.loader);
             mod.getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
                     .invoke(null, mode, file, (Runnable) Production::links);
+            if (mode == 12) {
+                // Also exercise the guarded virtual handle directly. An ordinary
+                // virtual site may link straight to a rewritten mod override.
+                Thread target = (Thread) mod.getMethod("override").invoke(null);
+                var start = java.lang.invoke.MethodHandles.lookup()
+                        .findVirtual(Thread.class, "start", java.lang.invoke.MethodType.methodType(void.class))
+                        .asSpreader(Object[].class, 1)
+                        .asType(java.lang.invoke.MethodType.methodType(Object.class, Object[].class));
+                ModThreads.start(target, start, new Object[]{target});
+                mod.getMethod("verify", Thread.class).invoke(null, target);
+            }
             if (mode == 10) {
                 Thread foreign = new Thread();
                 int priority = foreign.getPriority();
@@ -239,6 +250,45 @@ public class Real {
         try { t.setPriority(4); throw new AssertionError(); }
         catch (Error e) { check("thread outside mod session".equals(e.getMessage())); }
     }
+    static final class OverrideStart extends Thread {
+        final CountDownLatch entered = new CountDownLatch(1);
+        public void start() {
+            check(!Thread.holdsLock(this));
+            super.start();
+            try { entered.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        }
+        public void run() { synchronized (this) { entered.countDown(); } }
+    }
+    public static Thread override() { return new OverrideStart(); }
+    public static void verify(Thread t) throws InterruptedException {
+        t.join();
+        check(t.getState() == Thread.State.TERMINATED);
+    }
+    static void starts() throws Exception {
+        Thread t = override();
+        t.start();
+        verify(t);
+        // Both callers must reach the JDK. Exactly one can enter start0.
+        for (int i = 0; i < 12; i++) {
+            Thread child = new Thread(() -> {});
+            CountDownLatch go = new CountDownLatch(1);
+            var wins = new java.util.concurrent.atomic.AtomicInteger();
+            var losses = new java.util.concurrent.atomic.AtomicInteger();
+            Runnable attempt = () -> {
+                try { go.await(); child.start(); wins.incrementAndGet(); }
+                catch (IllegalThreadStateException expected) { losses.incrementAndGet(); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+            };
+            Thread a = new Thread(attempt), b = new Thread(attempt);
+            a.start();
+            b.start();
+            go.countDown();
+            a.join();
+            b.join();
+            child.join();
+            check(wins.get() == 1 && losses.get() == 1);
+        }
+    }
     static void poolPolls() throws Exception {
         var pool = Executors.newFixedThreadPool(2);
         Thread first = pool.submit(() -> Thread.currentThread()).get();
@@ -334,6 +384,7 @@ public class Real {
         else if (mode == 9) timerGuards();
         else if (mode == 10) protocol();
         else if (mode == 11) poolPolls();
+        else if (mode == 12) starts();
         else opening();
     }
 }"#;
@@ -383,7 +434,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -421,7 +472,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                 );
                 assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
                 match mode {
-                    0 => assert_eq!(count, 0, "{keys:?}"),
+                    0 | 12 => assert_eq!(count, 0, "{keys:?}"),
                     1..=3 => {
                         let expected = if mode == 3 {
                             "worker file mutation"
