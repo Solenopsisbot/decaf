@@ -521,6 +521,7 @@ impl PackMember {
     /// This jar's row: the pack's, as it stands now, under this jar's file and id.
     fn row(&self, pack: &JarRow) -> JarRow {
         let mut row = pack.clone();
+        row.filtered_game_mixins = None;
         row.file = self.file.clone();
         row.id = self.id.clone();
         let mut reason = format!(
@@ -3884,6 +3885,8 @@ struct JarRow {
     /// The game's declaration fence would refuse them, so they are skipped; a baked content
     /// package of that namespace declares them instead.
     content_skipped: BTreeMap<String, (usize, usize)>,
+    /// All providers, including nested jars, once on the primary HotSpot pack row.
+    filtered_game_mixins: Option<Arc<serde_json::Value>>,
     /// Game-class Mixin callbacks: bound or not, and what their firings did (`game_hooks.rs`).
     game_hooks: game_hooks::Tally,
     /// Block-use hooks (`use_item_on` / `use_without_item`) and `openMenu` bridge outcomes (`block_use.rs`).
@@ -3945,6 +3948,7 @@ impl JarRow {
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
             counted_at_start: BTreeMap::new(),
@@ -4018,6 +4022,7 @@ impl JarRow {
             },
             "entity_interact_client_skipped": self.entity_interact_client_skipped,
             "entity_interact_try_empty_hand": self.entity_interact_try_empty_hand,
+            "filtered_game_mixins": self.filtered_game_mixins.as_deref(),
             "game_hooks": self.game_hooks.json(),
             "block_use": self.block_use.json(),
             // By name: the start's (`unknown_host_call_count` above is their total) and every
@@ -4290,6 +4295,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
             counted_at_start: BTreeMap::new(),
@@ -4324,6 +4330,7 @@ pub(crate) fn run_prepared(prepared: PreparedJar, boot: Option<&str>) -> Result<
             content_blocks: 0,
             content_items: 0,
             content_skipped: BTreeMap::new(),
+            filtered_game_mixins: None,
             game_hooks: game_hooks::Tally::default(),
             block_use: block_use::Tally::default(),
             counted_at_start: BTreeMap::new(),

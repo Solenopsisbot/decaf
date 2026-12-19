@@ -79,6 +79,8 @@ pub struct FabricStart {
     pub causes: Vec<FailureCause>,
     /// Whether a selected nested jar contributed an entrypoint (H8's field).
     pub nested_entrypoints: bool,
+    /// As in the CLI mixin summary, keyed by provider, then mixin class.
+    pub filtered_game_mixins: serde_json::Value,
 }
 
 /// What one start failure traces back to ([`FabricStart::causes`]).
@@ -534,9 +536,16 @@ pub fn start_prepared(
         if let Some(why) = poisoned {
             return Err(format!("bridge session poisoned: {why}"));
         }
-        Ok((ran, failures, causes))
+        let filtered = crate::mixin::summary(env)?
+            .and_then(|mut summary| {
+                summary
+                    .get_mut("filtered_game_mixins")
+                    .map(serde_json::Value::take)
+            })
+            .unwrap_or_default();
+        Ok((ran, failures, causes, filtered))
     })();
-    let (ran, failures, causes) = match body {
+    let (ran, failures, causes, filtered_game_mixins) = match body {
         Ok(answer) => answer,
         Err(error) => {
             session.close(env);
@@ -554,6 +563,7 @@ pub fn start_prepared(
         failures,
         causes,
         nested_entrypoints: session._plan.nested_entrypoints,
+        filtered_game_mixins,
     };
     Ok((start, session))
 }
