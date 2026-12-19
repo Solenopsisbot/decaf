@@ -6372,13 +6372,13 @@ public class TagMapping {{
             );
         }
         let counts = hotspot_counts(&report);
-        assert_eq!(counts.len(), if mapped { 3 } else { 1 }, "{name}: {report}");
+        assert_eq!(counts.len(), if mapped { 4 } else { 1 }, "{name}: {report}");
         assert!(
             counts.iter().any(|(k, n)| k.contains(read) && *n == reads),
             "{name}: {report}"
         );
         if mapped {
-            for key in [xmap, put] {
+            for key in [xmap, put, "Codec$2#toString()Ljava/lang/String;"] {
                 assert!(
                     counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
                     "{name}: {report}"
@@ -6577,6 +6577,8 @@ fn counted_uuid_set_encodes_only_the_empty_json_default() {
             r#"
             var array = saved.encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
             var field = saved.fieldOf("uuids").codec().encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
+            var reference = Codec.INT.listOf().encodeStart(JsonOps.INSTANCE, java.util.List.of()).getOrThrow();
+            if (!array.equals(reference) || !field.toString().equals("{\"uuids\":[]}")) throw new AssertionError(field);
             if (!array.isJsonArray() || array.getAsJsonArray().size() != 0
                     || !field.isJsonObject() || field.getAsJsonObject().size() != 1
                     || !array.equals(field.getAsJsonObject().get("uuids")))
@@ -6668,8 +6670,12 @@ public class UuidSet {{
             );
         }
         let counts = hotspot_counts(&report);
-        assert_eq!(counts.len(), 2, "{name}: {report}");
-        for key in ["UUIDUtil#AUTHLIB_CODEC", xmap] {
+        assert_eq!(counts.len(), 3, "{name}: {report}");
+        for key in [
+            "UUIDUtil#AUTHLIB_CODEC",
+            xmap,
+            "Codec$2#toString()Ljava/lang/String;",
+        ] {
             assert!(
                 counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
                 "{name}: {report}"
@@ -6749,8 +6755,8 @@ public class UuidLists {{
     );
     assert_eq!(report["failed"], serde_json::json!([]), "{report}");
     let counts = hotspot_counts(&report);
-    assert_eq!(counts.len(), 2, "{report}");
-    for key in [leaf, xmap] {
+    assert_eq!(counts.len(), 3, "{report}");
+    for key in [leaf, xmap, "Codec$2#toString()Ljava/lang/String;"] {
         assert!(
             counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
             "{report}"
@@ -6839,7 +6845,7 @@ public class UuidLists {{
         let counts = hotspot_counts(&report);
         assert_eq!(
             counts.len(),
-            if member == xmap { 2 } else { 1 },
+            if member == xmap { 3 } else { 1 },
             "{name}: {report}"
         );
         let producer = if member == xmap { leaf } else { member };

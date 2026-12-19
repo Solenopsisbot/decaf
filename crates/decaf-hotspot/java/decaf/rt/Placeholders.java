@@ -740,6 +740,14 @@ public final class Placeholders {
         }
     }
 
+    // TagEntry.CODEC and UUIDUtil.AUTHLIB_CODEC are pinned Codec$2
+    // instances. The eager EitherCodec/ListCodec name reads that leaf's
+    // stored name. Account for this read independently of the outer xmap.
+    private static void countLeafName() {
+        decaf.rt.sandbox.Boundary.countTrusted("com/mojang/serialization/Codec$2", "toString",
+                "()Ljava/lang/String;");
+    }
+
     /** A counted xmap consumed immediately by a counted class-tweaker put. */
     public static Object tagMapping(Object either, Object to, Object from) throws Throwable {
         EitherPlan p = EitherPlan.PLAN;
@@ -755,6 +763,7 @@ public final class Placeholders {
         // This first component inherits both Object.toString and Object.hashCode.
         // Preserve the identity hash computation. The second name remains unknown.
         first.toString();
+        countLeafName();
         String owner = "com/mojang/serialization/Codec";
         decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
         Object result = forCall(ListPlan.PLAN.codec(), owner, "xmap", MAP_SIG);
@@ -903,6 +912,7 @@ public final class Placeholders {
         // the list name and pass it only to the new Codec$2 constructor.
         Object encoder = p.comap().invoke(list, from);
         Object decoder = p.map().invoke(list, to);
+        if (pairLeaf == null) countLeafName();
         String owner = "com/mojang/serialization/Codec";
         decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
         Object result = forCall(p.codec(), owner, "xmap", MAP_SIG);
