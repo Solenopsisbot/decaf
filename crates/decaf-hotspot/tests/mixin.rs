@@ -9501,7 +9501,10 @@ fn filtered_game_interfaces_refuse_observations() {
     };
     let parent = [
         ("MobCategory", "enum MobCategory { MONSTER }"),
-        ("MinecraftServer", "class MinecraftServer {}"),
+        (
+            "MinecraftServer",
+            "class MinecraftServer implements Runnable { public void run() {} }",
+        ),
         (
             "ServerLevel",
             "class ServerLevel implements decaf.rt.UnknownClassCarrier {}",
@@ -9532,7 +9535,7 @@ fn filtered_game_interfaces_refuse_observations() {
         ("patch/Server.java",r#"package patch; import org.spongepowered.asm.mixin.*;
 @Mixin(net.minecraft.MinecraftServer.class)
 @Implements(@Interface(iface=demo.Soft.class, prefix="soft$"))
-public class Server implements demo.MinecraftServerExt {}"#),
+public class Server implements demo.MinecraftServerExt, Runnable { public void run() {} }"#),
         ("patch/Access.java",r#"package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.MinecraftServer.class)
 public interface Access { @org.spongepowered.asm.mixin.gen.Accessor("port") int getPort(); }"#),
         ("demo/Check.java",r#"package demo;
@@ -9626,6 +9629,10 @@ public class Check {
     }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
+        Runnable[] inherited = new Runnable[1];
+        java.util.function.Consumer<Runnable> run = Runnable::run;
+        inherited[0] = (Runnable) server;
+        run.accept(inherited[0]);
         if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
                 || !(server instanceof MinecraftServer) || IntegratedServer.class.getInterfaces().length != 0
                 || ext.isAssignableFrom(String.class)) throw new AssertionError();
