@@ -484,8 +484,8 @@ Coverage lives in `ma3_tests.rs`, `tests/fixture_event_levels.rs` and `bridge/pl
 
 1. **MA3** is covered by the server collection lifetime contract above. Production integration must distinguish a failed attempt from a duplicate notification.
 2. **Single-world wrong answers.**
-   - **B5:** `BuiltInRegistries.ITEM` (`HostKind::Registry`, `2minecraft:item`) and `server.registryAccess().lookupOrThrow(Registries.ITEM)` (`game/registry/minecraft:item`) are two objects where 26.3 has one. Test: the two compare `==` in one world.
-   - **B6:** a retained logged-out player's `getId()` answers the relogged player's id (`player_left` drops the pin, but the façade looks up the current UUID). Test: retain id 42, relog as 57, `old.getId()` is 42 or counted.
+   - **B5 closed.** The static layer in `RegistryAccess` returns the same built-in handles as `BuiltInRegistries`. The test `registry_access_looks_up_only_registries_the_game_listed` checks block and item identity and server facts.
+   - **B6 closed.** A retained player reads the entity ID on its own life. In `retained_player_id_survives_relogin`, the old player keeps ID 42 when the same UUID logs in with ID 57. A missing ID counts and zero throws as in 26.3.
    - **mi5:** `mc.getSingleplayerServer()` (`client/integrated-server`) and the server events' `game/server` are two identities for one `IntegratedServer`. Test: the two compare `==` in one world.
    - **mi6:** the client's `HitResult.getEntity()` answers `game/entity/<id>`, the server entity's key, where an integrated client has two objects. Test: the client's entity is not `==` the server's.
    - **N2:** every read of `Stats.ITEM_*` after the first is a counted refusal (`GameTransient` is its own object each time, and the second read has another origin), base and head alike: honest, but a mod comparing against a cached copy is counted in world 1. The fix is a canonical key and a session pin for the stat types, their `Stat`s and `Bees.EMPTY` (which also has no shim class yet, N3). Test: `Stats.ITEM_USED == Stats.ITEM_USED` with nothing counted.

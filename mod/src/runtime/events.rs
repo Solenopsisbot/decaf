@@ -2242,6 +2242,22 @@ impl StdHost {
             }
             return Some(Err(NativeError::UnknownHostCall(r.clone())));
         }
+        // Entity.getId reads this object's field, even after a relog.
+        // The live UUID row may describe another player object entirely.
+        if r.name == "getId"
+            && r.descriptor == "()I"
+            && matches!(facade(text), Some(Facade::Player(_)))
+        {
+            return Some(match crate::runtime::game_object::entity_id_of(text) {
+                Some(0) => Err(NativeError::UncaughtException {
+                    class: "java/lang/IllegalStateException".into(),
+                    message: Some("Tried to access entity ID before ID assignment".into()),
+                    frame: None,
+                }),
+                Some(id) => Ok(Value::Int(id)),
+                None => self.unknown_host_call(r),
+            });
+        }
         // The clone's old player, keyed as its previous life: the original's facts.
         let kind = match facade(text)? {
             Facade::Player(uuid)
@@ -2462,11 +2478,6 @@ impl StdHost {
                 // name still needs the listed record, and a dimension is not
                 // part of `PlayerRef` at the pinned mod API (`sunrise-org/sunrise#2747`).
                 match (name, returns) {
-                    // Entity.getId reads this object's field. The current player
-                    // with the same UUID may be a different login.
-                    ("getId", "I") if r.descriptor == "()I" => {
-                        return crate::runtime::game_object::entity_id_of(receiver_marker).map(Value::Int);
-                    }
                     ("getUUID", _) => return uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => return Some(marker(uuid_text(*uuid))),
                     _ => {}
@@ -3884,10 +3895,23 @@ mod tests {
         };
         for (player, expected) in [(new, 57), (old, 42)] {
             assert_eq!(
-                host.game_event_call(&get_id, &player, &[]).unwrap().unwrap(),
+                host.game_event_call(&get_id, &player, &[])
+                    .unwrap()
+                    .unwrap(),
                 Value::Int(expected)
             );
         }
+        let zero = player_marker(&login(3, 0), 7);
+        assert!(matches!(
+            host.game_event_call(&get_id, &zero, &[]),
+            Some(Err(NativeError::UncaughtException { class, message: Some(message), .. }))
+                if class == "java/lang/IllegalStateException"
+                    && message == "Tried to access entity ID before ID assignment"
+        ));
+        let missing = player_marker(&EventFacade::default(), 7);
+        let before = host.unknown_host_call_count();
+        let _ = host.game_event_call(&get_id, &missing, &[]);
+        assert_eq!(host.unknown_host_call_count(), before + 1);
     }
 
     /// `PlayerRef` carries a player's UUID even when the server has already
