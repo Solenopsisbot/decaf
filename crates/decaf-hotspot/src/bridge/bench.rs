@@ -695,7 +695,15 @@ mod tests {
                 let object = super::super::native_object(
                     env,
                     |_| "directory".into(),
-                    |_, _| Ok(super::super::produced(field, 0, None, answer.clone())),
+                    |state, _| {
+                        Ok(super::super::produced(
+                            state,
+                            field,
+                            0,
+                            None,
+                            answer.clone(),
+                        ))
+                    },
                 );
                 assert!(!object.is_null(), "{owner}.{name}");
                 let pinned = with(|s| s.session_pins.contains_key(&s.handles.id(&answer).unwrap()));

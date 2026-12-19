@@ -3790,6 +3790,7 @@ mod tests {
             "fabric_exact_paths",
             // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.
             "fabric_exact_builtins",
+            "fabric_exact_children",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",

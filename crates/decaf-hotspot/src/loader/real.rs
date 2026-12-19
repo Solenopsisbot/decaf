@@ -25,6 +25,7 @@ use super::fabric::Refusal;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The class path variable: the loader jar, then the ASM jars.
@@ -113,6 +114,9 @@ pub struct Selection {
     pub builtins: Vec<(String, String)>,
     /// Both raw and sanitized arrays were verified empty by the pinned server provider.
     pub empty_server_arguments: bool,
+    /// The pinned loader's child id lists, including empty lists. The values preserve
+    /// candidate order and duplicates. An absent row cannot answer getContainedMods.
+    pub children: BTreeMap<String, Vec<String>>,
     /// Holds the extracted nested jars until the selection is dropped (the plan copies them).
     _folder: tempfile::TempDir,
 }
@@ -434,6 +438,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     let (mut roots, mut nested, mut builtins) = (Vec::new(), Vec::new(), Vec::new());
     let mut minecraft_dependencies = Vec::new();
     let mut empty_server_arguments = false;
+    let mut children = BTreeMap::new();
     for line in rest.split('\n').filter(|line| !line.is_empty()) {
         let fields = line
             .split('\t')
@@ -444,6 +449,16 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
         match fields.as_slice() {
             ["server-arguments", "0", "0"] if !empty_server_arguments => {
                 empty_server_arguments = true;
+            }
+            ["children", id, ids @ ..] => {
+                if id.is_empty()
+                    || ids.iter().any(|child| child.is_empty())
+                    || children
+                        .insert(id.to_string(), ids.iter().map(|s| s.to_string()).collect())
+                        .is_some()
+                {
+                    return Err(bad(line));
+                }
             }
             ["builtin", id, version] => builtins.push((id.to_string(), version.to_string())),
             ["dependency", "minecraft", kind, target, ranges] => {
@@ -484,6 +499,14 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 });
             }
             _ => return Err(bad(line)),
+        }
+    }
+    for id in children.keys() {
+        if !roots.iter().any(|(_, root, _)| root == id)
+            && !nested.iter().any(|nested| &nested.id == id)
+            && !builtins.iter().any(|(builtin, _)| builtin == id)
+        {
+            return Err(bad(&format!("children of unselected candidate {id}")));
         }
     }
     for (id, version) in &builtins {
@@ -548,6 +571,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
         nested,
         builtins,
         empty_server_arguments,
+        children,
         _folder: folder,
     })
 }
@@ -617,6 +641,26 @@ pub(crate) mod tests {
             &views.repeat(2),
         ] {
             assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resolver_child_lists_distinguish_missing_empty_and_ordered_rows() {
+        let selection = parse(
+            &answer("children\tfabricloader\tz\ta\tz\nchildren\tjava\n"),
+            0,
+            folder(),
+        )
+        .unwrap();
+        assert_eq!(selection.children["fabricloader"], ["z", "a", "z"]);
+        assert!(selection.children["java"].is_empty());
+        assert!(!selection.children.contains_key("minecraft"));
+        for bad in [
+            "children\tjava\nchildren\tjava\n",
+            "children\tunknown\tjava\n",
+            "children\tjava\t\n",
+        ] {
+            assert!(parse(&answer(bad), 0, folder()).is_err());
         }
     }
 
