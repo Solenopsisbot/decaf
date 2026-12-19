@@ -3792,6 +3792,7 @@ mod tests {
             "development_environment",
             "random_bit_scope",
             "console_out",
+            "io_epoch_cause", // MethodRef and OperandTier metadata, no heap values.
             "io_files",
             "io_file_bytes",
             "io_dirs",
