@@ -129,6 +129,12 @@ fn parse_args() -> Args {
                         Some("--fabric-load-late expects comma-separated mod ids".into())
                 }
             },
+            "--fabric-tmpdir" => {
+                if a.fabric_config.declared_tmpdir || it.next().as_deref() != Some("/tmp") {
+                    a.config_error = Some("--fabric-tmpdir expects /tmp exactly once".into());
+                }
+                a.fabric_config.declared_tmpdir = true;
+            }
             "--fabric-config" => {
                 if let Err(error) = a
                     .fabric_config
@@ -168,6 +174,18 @@ fn parse_args() -> Args {
     // from selection. Stage probes and embedders have no such argv contract.
     a.fabric_config.use_server_arguments =
         matches!(a.cmd.as_str(), "run" | "ticks") && a.kind == "fabric" && !a.facts_json;
+    if a.fabric_config.declared_tmpdir
+        && (!cfg!(target_os = "linux")
+            || a.cmd != "run"
+            || !a.fabric_config.use_server_arguments
+            || std::env::var_os("DECAF_RESOLVE_ONLY").is_some()
+            || std::env::var_os("TMPDIR").is_some())
+    {
+        a.config_error = Some(
+            "--fabric-tmpdir requires Linux run --kind fabric with a real JVM and TMPDIR unset"
+                .into(),
+        );
+    }
     a
 }
 
@@ -182,7 +200,20 @@ fn register(env: &mut JNIEnv) -> Result<(), String> {
 
 /// Keep the owner in the command dispatcher so every return path reaches shutdown.
 fn create_vm<'a>(owner: &'a mut Option<Vm>, cp: &str) -> Result<(&'a Vm, f64), String> {
-    let config = VmConfig::from_env(cp).map_err(|e| e.to_string())?;
+    create_vm_with_tmpdir(owner, cp, false)
+}
+
+fn create_vm_with_tmpdir<'a>(
+    owner: &'a mut Option<Vm>,
+    cp: &str,
+    declared: bool,
+) -> Result<(&'a Vm, f64), String> {
+    let mut config = VmConfig::from_env(cp).map_err(|e| e.to_string())?;
+    if declared {
+        // Verify the effective properties inside the VM as well. A later option
+        // overriding this one must cause a refusal before any plugin is run.
+        config.options.insert(0, "-Djava.io.tmpdir=/tmp".into());
+    }
     let t = Instant::now();
     let vm = owner.insert(Vm::create(&config).map_err(|e| e.to_string())?);
     Ok((vm, ms(t)))

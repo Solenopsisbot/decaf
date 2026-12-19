@@ -232,6 +232,8 @@ pub struct State {
     /// Realpack-r20: the audited Fabric API entrypoints' conditions for this session
     /// (`fabric_api_audit.rs`).
     pub(crate) fabric_api_audit: crate::fabric_api_audit::Session,
+    /// Present only for a verified one-shot Fabric server. Counts scoped effects.
+    pub(crate) tmpdir_counts: Option<u64>,
     /// This session's number among the sessions of the process. `FileStreams` keeps a
     /// stream's marker with it (`<session>|<marker>`), so a stand-in that outlives its
     /// session never reaches the next session's stream of the same number (review round 2:
@@ -2212,6 +2214,7 @@ impl State {
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
             fabric_api_audit: Default::default(),
+            tmpdir_counts: None,
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             report_sealed: false,
             session_id,
