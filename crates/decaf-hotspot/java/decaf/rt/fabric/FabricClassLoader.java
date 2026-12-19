@@ -256,10 +256,11 @@ final class FabricClassLoader extends ModClassLoader {
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
-                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+                        + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
+                versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
-        lattice = versionReader && hasSurface(FABRIC_26_3) && getResource("version.json") == null;
+        lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release

@@ -106,6 +106,8 @@ public class ModClassLoader extends URLClassLoader {
      */
     private final TweakSites tweaks;
     private final RewriteCache rewriteCache;
+    /** Same resource snapshot for a subclass rewrite decision and its cache key. */
+    protected final boolean cacheResourceVisible;
     private final ClassFile plainClassFile = ClassFile.of();
     private final java.util.concurrent.ConcurrentHashMap<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> hierarchyCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -186,6 +188,11 @@ public class ModClassLoader extends URLClassLoader {
      */
     protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
             Tweaks.Table table) throws IOException {
+        this(jars, facts, parent, cacheContext, table, null);
+    }
+
+    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
+            Tweaks.Table table, String cacheResource) throws IOException {
         super(urls(jars), parent);
         tweaks = new TweakSites(inputs, this::isShim, table);
         // H9 (docs/hotspot/scale.md): the constructor's own time, rewrite-cache jar scans and the
@@ -209,6 +216,8 @@ public class ModClassLoader extends URLClassLoader {
                 preScanned = map;
             }
         }
+        cacheResourceVisible = cacheResource != null && getResource(cacheResource) != null;
+        if (cacheResource != null) cacheContext += "\nresource:" + cacheResource + "=" + cacheResourceVisible;
         rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext, preScanned);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.

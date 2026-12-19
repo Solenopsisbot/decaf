@@ -1006,8 +1006,21 @@ public final class Versions {
 }
 
 fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
+    client_report_with_options(i, work, jars, None)
+}
+
+fn client_report_with_options(
+    i: &Inputs,
+    work: &Path,
+    jars: &[&Path],
+    opts: Option<&str>,
+) -> Value {
     let report = work.join("report.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    if let Some(opts) = opts {
+        cli.env("DECAF_JVM_OPTS", opts);
+    }
+    let output = cli
         .current_dir(work)
         .args(["run", "--kind", "main-client", "--facts"])
         .arg(&i.facts)
@@ -1428,10 +1441,26 @@ fn client_lattice_selects_263() {
     let mut i = inputs();
     let w = tempfile::tempdir().unwrap();
     let lattice = std::env::var("DECAF_LATTICE_JAR").unwrap();
+    // Test-only parent observer: the plugin's three branch decisions alone
+    // cannot distinguish 5023 from any other value at or above 4998.
+    let observer = write(
+        &w.path().join("observer/Version.java"),
+        r#"package observer;
+public class Version {
+    public static int read(Class<?> plugin) throws Exception {
+        var field = plugin.getDeclaredField("dataVersion");
+        field.setAccessible(true);
+        return field.getInt(null);
+    }
+}"#,
+    );
+    let support = w.path().join("support");
+    javac(&i.cp, &[observer], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
     let probe = r#"package fx;
 import com.moulberry.lattice.LatticeMixinConfigPlugin;
 public final class LatticeProbe {
-    public static void check() {
+    public static void check() throws Exception {
         for (int v = 261; v <= 263; v++) {
             var plugin = new LatticeMixinConfigPlugin();
             String pkg = "com.moulberry.lattice.mixin.v" + v;
@@ -1439,6 +1468,8 @@ public final class LatticeProbe {
             if (plugin.shouldApplyMixin("", pkg + ".MixinLatticeMultiversion") != (v == 263))
                 throw new AssertionError(v);
         }
+        int actual = observer.Version.read(LatticeMixinConfigPlugin.class);
+        if (actual != 5023) throw new AssertionError("world_version " + actual);
         if (LatticeProbe.class.getResourceAsStream("/version.json") != null)
             throw new AssertionError("leaked a game resource");
     }
@@ -1454,7 +1485,10 @@ public final class LatticeProbe {
         json!({"main":["fx.LatticeProbe::check"]}),
     );
     i.cp = runtime_cp;
-    let r = client_report(&i, w.path(), &[Path::new(&lattice), &jar]);
+    let opts = format!("-Ddecaf.rewrite.cache={}", w.path().join("cache").display());
+    let launch =
+        || client_report_with_options(&i, w.path(), &[Path::new(&lattice), &jar], Some(&opts));
+    let r = launch();
     assert_eq!(r["booted"], true, "{}", r["failed"]);
     assert_eq!(r["failed"], json!([]));
     assert!(
@@ -1466,6 +1500,64 @@ public final class LatticeProbe {
                 1
             ]))
     );
+    let warm = launch();
+    assert!(warm["scale"]["rewrite_cache_hits"].as_u64().unwrap() > 0);
+    // Keep the classpath and every class byte fixed. Change only an ordinary
+    // resource in the parent, then use the same cache in both directions.
+    // A visible resource may make the real plugin stop before the first
+    // cache lookup. Exercise the same config gate without running a plugin.
+    let stub = w.path().join("stub.jar");
+    fs::write(
+        &stub,
+        zip(vec![
+            (
+                "fabric.mod.json".into(),
+                json!({"schemaVersion":1,"id":"lattice","version":"1",
+            "mixins":["lattice263.mixins.json"],"entrypoints":{"main":["fx.Main"]}})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "lattice263.mixins.json".into(),
+                json!({"package":"fx.mixin","mixins":[],"compatibilityLevel":"JAVA_21"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "fx/Main.class".into(),
+                fs::read(w.path().join("classes/fx/Main.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let cache_probe = || {
+        let r = client_report_with_options(&i, w.path(), &[&stub], Some(&opts));
+        assert_eq!(r["failed"], json!([]));
+        r["scale"]["rewrite_cache_hits"].as_u64().unwrap()
+    };
+    assert_eq!(cache_probe(), 0);
+    assert!(cache_probe() > 0);
+    let version = write(&support.join("version.json"), r#"{"world_version":4764}"#);
+    assert_eq!(cache_probe(), 0);
+    assert!(cache_probe() > 0);
+    let visible = launch();
+    assert_eq!(
+        visible["scale"]["rewrite_cache_hits"], 0,
+        "reused cache with version.json: {}",
+        visible["failed"]
+    );
+    assert!(
+        !visible["unknown_host_calls"]
+            .to_string()
+            .contains("<versionResourceEffects>"),
+        "stale fold: {}",
+        visible["failed"]
+    );
+    fs::remove_file(version).unwrap();
+    let again = launch();
+    assert_eq!(again["failed"], json!([]));
+    assert!(again["scale"]["rewrite_cache_hits"].as_u64().unwrap() > 0);
+    assert_eq!(again["unknown_host_calls"], r["unknown_host_calls"]);
 }
 
 #[test]
