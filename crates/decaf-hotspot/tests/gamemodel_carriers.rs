@@ -7802,6 +7802,12 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 public class BlockItemKeys {{
     static Identifier id(String path) {{ return Identifier.fromNamespaceAndPath("fixture", path); }}
     static void check(boolean ok, String name) {{ if (!ok) throw new AssertionError(name); }}
+    static WeakReference<ResourceKey<Item>> registerById(Identifier first) {{
+        var key = ResourceKey.create(Registries.ITEM, first);
+        var item = new Item(new Item.Properties().setId(key));
+        Registry.register(BuiltInRegistries.ITEM, id("by_id"), item);
+        return new WeakReference<>(key);
+    }}
     static WeakReference<Object> temporary() {{
         return new WeakReference<>(BlockItemId.create(id("short"), id("short")));
     }}
@@ -7849,6 +7855,8 @@ public class BlockItemKeys {{
         check(BlockItemId.create("lamp").equals(BlockItemId.create("lamp", "lamp")), "string factories");
         var retained = BlockItemId.create(id("kept"), id("kept"));
         var key = new WeakReference<>(retained.item());
+        var original = id("by_id");
+        var registered = registerById(original);
         var shortLived = temporary();
         var junk = new ArrayList<byte[]>();
         for (int i = 0; i < 4 && shortLived.get() != null; ++i) {
@@ -7858,6 +7866,9 @@ public class BlockItemKeys {{
         junk.clear();
         check(shortLived.get() == null, "no permanent record root");
         check(key.get() != null && retained.item() == key.get(), "live record keeps key");
+        check(registered.get() != null && registered.get() == ResourceKey.create(Registries.ITEM, id("by_id")),
+                "Identifier registration keeps interned key");
+        check(registered.get().identifier() == original, "Identifier registration keeps first location");
         var block = new Block(BlockBehaviour.Properties.of().setId(pair.block()));
         var item = new Item(new Item.Properties().setId(pair.item()));
         check(Registry.register(BuiltInRegistries.BLOCK, pair.block(), block) == block, "registered block");
@@ -7878,6 +7889,7 @@ public class BlockItemKeys {{
     assert_eq!(
         report["registrations"],
         serde_json::json!([
+            {"registry":"minecraft:item","id":"fixture:by_id","typed":true,"type":"item"},
             {"registry":"minecraft:block","id":"fixture:tile","typed":true,"type":"block"},
             {"registry":"minecraft:item","id":"fixture:tile_item","typed":true,"type":"item"}
         ]),

@@ -471,6 +471,15 @@ pub fn block_item_components(handle: &HostRef) -> Option<[(Value, Value); 2]> {
     ])
 }
 
+/// Registry.register(Registry, Identifier, T) interns the same key as
+/// ResourceKey.create(registry.key(), identifier) before delegating.
+pub fn block_item_registration_key(registry: &Value, identifier: &Value) -> Option<Value> {
+    let registry = crate::host_registry::registry_id(registry)?;
+    let location = host_ids::identifier_key(identifier)?;
+    matches!(registry, "minecraft:block" | "minecraft:item")
+        .then(|| host_ids::resource_key_named(registry, location))
+}
+
 /// A direct `ResourceKey.create` can be the first intern of a block/item key.
 /// Keep its actual argument only for a named key with this exact location.
 pub fn block_item_key_matches(key: &Value, id: &Value) -> bool {
