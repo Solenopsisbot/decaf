@@ -438,14 +438,13 @@ public final class Boundary {
     }
 
     public static Object castExecutor(Object value) {
-        if (!(value instanceof InlineExecutor executor)) return value;
-        count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
-                "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;");
-        if (executor.dropped()) throw Bridge.refuse("java/util/concurrent/ThreadPoolExecutor#<checkcast>");
-        var pool = new ThreadPoolExecutor(0, 1, 0, java.util.concurrent.TimeUnit.SECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>());
-        InlineExecutor.linkPool(pool, executor);
-        return pool;
+        if (!(value instanceof InlineExecutor)) return value;
+        // A made-up pool cannot preserve factory settings, aliases or identity.
+        // Refuse before a JDK method can observe an invented view.
+        String owner = "java/util/concurrent/ThreadPoolExecutor";
+        String desc = "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;";
+        count(owner, "<checkcast>", desc);
+        throw Bridge.refuse(owner + "#<checkcast>" + desc);
     }
 
     // Resolve the symbolic field with the caller's access rights and exact descriptor.
@@ -1357,11 +1356,6 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             }
-            // Includes both counted pool members and guarded timeout flags.
-            if (!isStatic && args[0] instanceof ThreadPoolExecutor pool && InlineExecutor.droppedView(pool)) {
-                count(owner, name, desc);
-                throw Bridge.refuse(owner + "#" + name + desc);
-            }
             return switch (plan) {
                 case COUNT -> {
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
@@ -1882,7 +1876,7 @@ public final class Boundary {
                 }
             } else if (owner.equals("java/util/concurrent/ThreadPoolExecutor")
                     && (name.equals("allowCoreThreadTimeOut") || name.equals("allowsCoreThreadTimeOut"))) {
-                // Preserve the JDK flag on unmarked pools.
+                // Only real JDK pools reach these flag accessors.
                 return (Object) originalArray.invokeExact(args);
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
@@ -2227,7 +2221,8 @@ public final class Boundary {
                 // Object.getClass is final, so reflective invocation never selects an override
                 // and never runs the direct call's FileStreams.jdkClass filter.
                 if (action == Action.PASS) return !(member.getDeclaringClass() == Object.class
-                        && member.getName().equals("getClass") && isMixinLogger(receiver));
+                        && member.getName().equals("getClass")
+                        && (isMixinLogger(receiver) || receiver instanceof InlineExecutor));
                 String owner = internal(member.getDeclaringClass());
                 if (InlineExecutor.inTask()) return false;
                 if (Policy.inlineIdentity(owner, member.getName())) return true;

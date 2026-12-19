@@ -146,7 +146,7 @@ public final class Probe {
 
     public static String executor() throws Exception {
         var pool = Executors.newSingleThreadScheduledExecutor();
-        var later = pool.schedule(() -> "inline", 1, TimeUnit.DAYS);
+        var later = pool.schedule(() -> "inline", 0, TimeUnit.DAYS);
         pool.shutdown();
         return later.get();
     }
@@ -234,11 +234,38 @@ public final class Probe {
 
     public static String viewAfterDrop() {
         var pool = Executors.newFixedThreadPool(1);
-        var view = (java.util.concurrent.ThreadPoolExecutor) pool;
         discardRun(() -> runs++, pool);
-        try { view.allowCoreThreadTimeOut(false); return "setter answered"; } catch (Error e) {}
-        try { return "timeout=" + view.allowsCoreThreadTimeOut(); } catch (Error e) {}
-        return "terminated=" + view.isTerminated();
+        return "terminated=" + ((java.util.concurrent.ThreadPoolExecutor) pool).isTerminated();
+    }
+
+    public static String cachedTimeout() {
+        var pool = (java.util.concurrent.ThreadPoolExecutor) Executors.newCachedThreadPool();
+        pool.allowCoreThreadTimeOut(true);
+        return "" + pool.allowsCoreThreadTimeOut();
+    }
+
+    public static String poolString() { return Executors.newSingleThreadExecutor().toString(); }
+    public static String poolValue() { return String.valueOf(Executors.newSingleThreadExecutor()); }
+    public static String poolClass() { return Executors.newSingleThreadScheduledExecutor().getClass().getName(); }
+    public static String poolIdentity() { return java.util.Objects.toIdentityString(Executors.newCachedThreadPool()); }
+    public static String reflectedPoolClass() throws Exception {
+        return ((Class<?>) Object.class.getMethod("getClass").invoke(Executors.newSingleThreadExecutor())).getName();
+    }
+
+    public static String delayedRun() {
+        var pool = Executors.newSingleThreadScheduledExecutor();
+        int before = runs;
+        try {
+            pool.schedule(() -> { runs++; }, 1, TimeUnit.DAYS);
+            return "scheduled";
+        } finally {
+            if (runs != before) throw new AssertionError("ran early");
+        }
+    }
+
+    public static String delayedCall() throws Exception {
+        var pool = Executors.newScheduledThreadPool(1);
+        return pool.schedule(() -> "early", 1, TimeUnit.DAYS).get();
     }
 
     public static String keptRun() {

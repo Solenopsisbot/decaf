@@ -27,19 +27,12 @@ class InlineExecutor extends AbstractExecutorService {
     }
 
     private void check(String name, String desc) {
-        if (!dropped) return;
-        String owner = "java/util/concurrent/ExecutorService";
-        Boundary.count(owner, name, desc);
-        throw decaf.rt.Bridge.refuse(owner + "#" + name + desc);
+        if (dropped) throw refuse("java/util/concurrent/ExecutorService", name, desc);
     }
 
-    final boolean dropped() { return dropped; }
-
-    // A checkcast made *before* the drop may already have produced a
-    // ThreadPoolExecutor view. Its own lifecycle sites normally only count.
-    static boolean droppedView(ThreadPoolExecutor pool) {
-        var executor = CONSTRUCTED.get().get(pool);
-        return executor != null && executor.dropped;
+    private static Error refuse(String owner, String name, String desc) {
+        Boundary.count(owner, name, desc);
+        return decaf.rt.Bridge.refuse(owner + "#" + name + desc);
     }
 
     private static final ThreadLocal<ModThreads.WeakIdentityMap<ThreadPoolExecutor, InlineExecutor>> CONSTRUCTED =
@@ -58,13 +51,9 @@ class InlineExecutor extends AbstractExecutorService {
                 "()Ljava/lang/Thread;", Thread.class);
     }
 
-    static void linkPool(ThreadPoolExecutor pool, InlineExecutor executor) {
-        CONSTRUCTED.get().put(pool, executor);
-    }
-
     static InlineExecutor forPool(ThreadPoolExecutor pool) {
         InlineExecutor executor = CONSTRUCTED.get().get(pool);
-        if (executor == null) linkPool(pool, executor = new InlineExecutor());
+        if (executor == null) CONSTRUCTED.get().put(pool, executor = new InlineExecutor());
         return executor;
     }
 
@@ -131,8 +120,7 @@ class InlineExecutor extends AbstractExecutorService {
     }
 
     @Override public String toString() {
-        check("toString", "()Ljava/lang/String;");
-        return super.toString();
+        throw refuse("java/util/concurrent/ExecutorService", "toString", "()Ljava/lang/String;");
     }
 
     @Override public synchronized void shutdown() {
@@ -185,11 +173,24 @@ class InlineExecutor extends AbstractExecutorService {
 
     private static final class Scheduled extends InlineExecutor implements ScheduledExecutorService {
         @Override public ScheduledFuture<?> schedule(Runnable task, long delay, TimeUnit unit) {
-            return schedule(java.util.concurrent.Executors.callable(task), delay, unit);
+            return oneShot(java.util.concurrent.Executors.callable(task), delay, unit,
+                    "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;");
         }
 
         @Override public <T> ScheduledFuture<T> schedule(Callable<T> task, long delay, TimeUnit unit) {
+            return oneShot(task, delay, unit,
+                    "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;");
+        }
+
+        private <T> ScheduledFuture<T> oneShot(Callable<T> task, long delay, TimeUnit unit, String desc) {
+            Objects.requireNonNull(task);
             Objects.requireNonNull(unit);
+            // JDK 25 treats nonpositive delays as immediate. We have no timer
+            // and cannot expose a completed future for work due in the future.
+            if (delay > 0) {
+                discard();
+                throw refuse("java/util/concurrent/ScheduledExecutorService", "schedule", desc);
+            }
             return complete(task, new CompleteScheduled<>());
         }
 

@@ -23,6 +23,18 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | Class definition and instrumentation | The interpreter runs classes from its class table. `Lookup.defineClass` counts and answers null. It does not expose a live JVM instrumentation service. | Lookup class definition counts. Loader class definition, instrumentation entry points, unsupported bootstraps, and raw dynamic constants and method-handle constants are refused. |
 | Native libraries | `native_library.rs` ends the invocation with a named `NativeLibrary` error for `System.load`, `System.loadLibrary` and their `Runtime` counterparts. | The load is refused and logged before JNI loading. Mod classes declaring native methods are refused before definition. |
 
+## Inline executor limits
+
+A simulated service cannot supply a real pool's name, configuration or identity.
+String conversion and class observations count and refuse. A cast of the simulated
+service to `ThreadPoolExecutor` counts and refuses at the cast, before any code
+can use a substitute pool. A real `ThreadPoolExecutor` keeps its own timeout flags.
+
+The inline scheduler has no timer. A positive one-shot delay counts and refuses
+without running the task early or producing a completed future. The service
+remembers the omitted work if the caller catches the refusal. Nonpositive delays
+keep the inline path. These rules apply only to simulated executors.
+
 ## JVM clocks
 
 HotSpot mods share the game's JVM, including its wall clock, monotonic origin and default
