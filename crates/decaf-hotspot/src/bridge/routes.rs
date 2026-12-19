@@ -116,6 +116,7 @@ impl HolderSetMode {
 pub(super) enum DfuCodecCall {
     IdResolverCodec,
     IdResolverCodecInt,
+    FromValues,
     OrCompressed,
     IntRange,
     IntProvidersCodec,
@@ -125,6 +126,8 @@ pub(super) enum DfuCodecCall {
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
+    HashedTagKeyCodec,
+    RegistryByNameCodec { defaulted: bool, holder: bool },
     WeightedFromMapCodec,
     WeightedFromCodec,
     HolderSet { mode: HolderSetMode },
@@ -151,6 +154,7 @@ impl DfuCodecCall {
         match self {
             Self::IdResolverCodec => "idResolverCodec",
             Self::IdResolverCodecInt => "idResolverCodecInt",
+            Self::FromValues => "fromValues",
             Self::OrCompressed => "orCompressed",
             Self::IntRange => "intRange",
             Self::IntProvidersCodec => "intProvidersCodec",
@@ -160,6 +164,8 @@ impl DfuCodecCall {
             Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
+            Self::HashedTagKeyCodec => "hashedTagKeyCodec",
+            Self::RegistryByNameCodec { .. } => "registryByNameCodec",
             Self::WeightedFromMapCodec => "weightedCodecFromMapCodec",
             Self::WeightedFromCodec => "weightedCodecFromCodec",
             Self::HolderSet { .. } => "holderSetCodec",
@@ -193,6 +199,14 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
                 "apply",
                 "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
             ) => Some(DfuCodecCall::StreamCodecApply),
+            (
+                "net/minecraft/core/Registry" | "net/minecraft/core/DefaultedRegistry",
+                "byNameCodec" | "holderByNameCodec",
+                "()Lcom/mojang/serialization/Codec;",
+            ) => Some(DfuCodecCall::RegistryByNameCodec {
+                defaulted: m.owner == "net/minecraft/core/DefaultedRegistry",
+                holder: m.name == "holderByNameCodec",
+            }),
             _ => None,
         };
     }
@@ -210,6 +224,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "idResolverCodec",
             "(Ljava/util/function/ToIntFunction;Ljava/util/function/IntFunction;I)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::IdResolverCodecInt),
+        (
+            "net/minecraft/util/StringRepresentable",
+            "fromValues",
+            "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::FromValues),
         (
             "net/minecraft/util/ExtraCodecs",
             "orCompressed",
@@ -251,6 +270,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "codec",
             "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::TagKeyCodec),
+        (
+            "net/minecraft/tags/TagKey",
+            "hashedCodec",
+            "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::HashedTagKeyCodec),
         (
             "net/minecraft/util/random/Weighted",
             "codec",
@@ -375,6 +399,18 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
         && matches!(
             (m.owner.as_str(), m.name.as_str(), m.descriptor.as_str()),
             (
+                "net/minecraft/core/GlobalPos",
+                "CODEC",
+                "Lcom/mojang/serialization/Codec;"
+            ) | (
+                "net/minecraft/core/GlobalPos",
+                "MAP_CODEC",
+                "Lcom/mojang/serialization/MapCodec;"
+            ) | (
+                "net/minecraft/util/ExtraCodecs",
+                "JSON",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
                 "net/minecraft/world/item/crafting/Recipe$CommonInfo",
                 "MAP_CODEC",
                 "Lcom/mojang/serialization/MapCodec;",
@@ -419,7 +455,9 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "TEMPLATE_CODEC",
                 "Lcom/mojang/serialization/Codec;",
             ) | (
+                // DyeColor.<clinit> at 630..638 stores fromEnum(values).
                 "net/minecraft/core/Direction"
+                    | "net/minecraft/world/item/DyeColor"
                     | "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool$Projection",
                 "CODEC",
                 "Lnet/minecraft/util/StringRepresentable$EnumCodec;",
@@ -477,6 +515,10 @@ pub(super) enum Keeps {
     /// The argument, when the model accepted the call: `InterModComms.sendTo`
     /// keeps its supplier only when it answers `true`.
     Accepted(usize),
+    /// A registration returning a holder may also retain a built component type.
+    RegisteredComponent(usize),
+    /// Invalidate a previous root when a codec setter only counted.
+    BuilderCodec,
     Release(usize),
     /// A builder keeps one handler of each `role`. The argument is pinned, and
     /// the handler the same builder kept before this call is released: the
@@ -493,6 +535,32 @@ const ATTACHMENT_BUILDER: &str = "net/neoforged/neoforge/attachment/AttachmentTy
 
 impl Keeps {
     fn new(kind: RouteKind, m: &MethodRef, params: &[String]) -> Self {
+        if kind == RouteKind::Virtual
+            && horizon_native_java::ContentBuilderEvent::is_codec_setter(m)
+        {
+            return Self::BuilderCodec;
+        }
+        match (
+            kind,
+            m.owner.as_str(),
+            m.name.as_str(),
+            m.descriptor.as_str(),
+        ) {
+            (
+                RouteKind::Static,
+                "net/minecraft/core/Registry",
+                "registerForHolder",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                | "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;",
+            ) => return Self::RegisteredComponent(2),
+            (
+                RouteKind::Virtual,
+                "net/minecraft/core/MappedRegistry" | "net/minecraft/core/DefaultedMappedRegistry",
+                "register",
+                "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;",
+            ) => return Self::RegisteredComponent(1),
+            _ => {}
+        }
         let reference = |i: usize| params.get(i).is_some_and(|p| p.starts_with('L'));
         let last = params.len().checked_sub(1);
         let bus = matches!(
@@ -678,6 +746,26 @@ impl BrigadierBuilder {
 }
 
 impl Route {
+    pub(super) fn simple_registry_insertion(&self) -> bool {
+        self.registration_key.is_some()
+            || (self.kind == RouteKind::Static
+                && self.member.owner == "net/minecraft/core/Registry"
+                && self.member.name == "registerForHolder"
+                && matches!(
+                    self.member.descriptor.as_str(),
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                        | "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+                ))
+    }
+
+    pub(super) fn simple_registry_factory(&self) -> bool {
+        self.kind == RouteKind::Static
+            && self.member.owner == "net/minecraft/core/registries/BuiltInRegistries"
+            && self.member.name == "registerSimple"
+            && self.member.descriptor
+                == "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;"
+    }
+
     pub(super) fn command_permission_factory(&self) -> bool {
         self.member.name == "hasPermission"
             && self.member.owner == "net/minecraft/commands/Commands"
@@ -1286,6 +1374,10 @@ impl Routes {
             .is_some_and(|id| id >= 0 && (id as usize) < self.fact_len)
     }
 
+    pub(super) fn static_field(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
+        self.lookup(RouteKind::StaticField, owner, name, descriptor)
+    }
+
     /// The table's first row for a declared method, static or virtual: the ID a
     /// generated stub carries. Used when an inherited call's site is linked.
     pub(super) fn declared(&self, owner: &str, name: &str, descriptor: &str) -> Option<i32> {
@@ -1421,6 +1513,65 @@ mod tests {
                 name: name.into(),
                 descriptor: descriptor.into(),
             },
+        }
+    }
+
+    #[test]
+    fn holder_registration_retains_only_the_registered_component_argument() {
+        let keeps = |owner: &str, name: &str, descriptor: &str, kind| {
+            Route::new(RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            })
+            .unwrap()
+            .keeps
+        };
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const MAPPED: &str = "net/minecraft/core/MappedRegistry";
+        const REGISTER: &str = "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;";
+        for id in ["Identifier", "ResourceKey"] {
+            let desc = format!(
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/{id};Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;"
+            );
+            assert_eq!(
+                keeps(REGISTRY, "registerForHolder", &desc, RouteKind::Static),
+                Keeps::RegisteredComponent(2)
+            );
+            assert_eq!(
+                keeps(REGISTRY, "registerForHolder", &desc, RouteKind::Virtual),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(MAPPED, "registerForHolder", &desc, RouteKind::Static),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(REGISTRY, "register", &desc, RouteKind::Static),
+                Keeps::None
+            );
+        }
+        for owner in [MAPPED, "net/minecraft/core/DefaultedMappedRegistry"] {
+            assert_eq!(
+                keeps(owner, "register", REGISTER, RouteKind::Virtual),
+                Keeps::RegisteredComponent(1)
+            );
+            assert_eq!(
+                keeps(owner, "register", REGISTER, RouteKind::Static),
+                Keeps::None
+            );
+            assert_eq!(
+                keeps(
+                    owner,
+                    "register",
+                    "(Ljava/lang/Object;)V",
+                    RouteKind::Virtual
+                ),
+                Keeps::None
+            );
         }
     }
 

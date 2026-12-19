@@ -256,7 +256,6 @@ enum DirectModel {
     ContentBuilder,
     StringCodec,
     LoadedSpec,
-    EnumCodec,
     ShapeUnion,
     /// An `Identifier`'s text accessors and its `fromNamespaceAndPath` factory,
     /// which only the host answers. The invoke instruction reaches the host
@@ -315,11 +314,6 @@ impl DirectModel {
                 "net/minecraft/network/codec/StreamCodec",
             ],
             Self::LoadedSpec => &["net/neoforged/neoforge/common/ModConfigSpec"],
-            Self::EnumCodec => &[
-                "net/minecraft/util/StringRepresentable",
-                "java/util/function/Supplier",
-                "net/minecraft/util/StringRepresentable$EnumCodec",
-            ],
             Self::ShapeUnion => &[voxel_shape::SHAPES, voxel_shape::VOXEL_SHAPE],
             Self::IdentifierText => &["net/minecraft/resources/Identifier", "java/lang/String"],
             Self::RegistryContains => &[
@@ -371,12 +365,6 @@ impl DirectModel {
             (Access::Virtual, "net/neoforged/neoforge/common/ModConfigSpec", "isLoaded", "()Z") => {
                 Some(Self::LoadedSpec)
             }
-            (
-                Access::Static,
-                "net/minecraft/util/StringRepresentable",
-                "fromEnum",
-                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-            ) => Some(Self::EnumCodec),
             (Access::Static, voxel_shape::SHAPES, "or", voxel_shape::OR_ARRAY_DESC) => {
                 Some(Self::ShapeUnion)
             }
@@ -2136,9 +2124,6 @@ impl HostContext<'_, '_> {
             (DirectModel::StringCodec, None, [Value::Int(_)]) => {
                 stream_codec::static_call(m, args, rt.host.is_neoforge_game_classes())
             }
-            (DirectModel::EnumCodec, None, [Value::Host(h)]) if h.kind() == HostKind::Callback => {
-                rt.invoke_game_codec_factory(m)
-            }
             (DirectModel::LoadedSpec, Some(v), [])
                 if jar_object::object_class(v) == Some(m.owner.as_str())
                     && rt.uncertain_identity_root(v, m).is_none() =>
@@ -3363,6 +3348,277 @@ mod tests {
     }
 
     #[test]
+    fn component_builders_keep_real_codec_inputs_by_identity() {
+        const TYPE: &str = "net/minecraft/core/component/DataComponentType";
+        const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
+        const UUID: &str = "net/minecraft/core/UUIDUtil";
+        const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        const STREAM: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        let mut routes = Routes::default();
+        let factory = bind(
+            &mut routes,
+            Access::Static,
+            TYPE,
+            "builder",
+            &format!("()L{BUILDER};"),
+        );
+        let persistent = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "persistent",
+            &format!("({CODEC})L{BUILDER};"),
+        );
+        let network = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "networkSynchronized",
+            &format!("({STREAM})L{BUILDER};"),
+        );
+        let ignore = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "ignoreSwapAnimation",
+            &format!("()L{BUILDER};"),
+        );
+        let build = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "build",
+            &format!("()L{TYPE};"),
+        );
+        let erased = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "networkSynchronized",
+            &format!("(Ljava/lang/Object;)L{BUILDER};"),
+        );
+        let erased_persistent = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "persistent",
+            &format!("(Ljava/lang/Object;)L{BUILDER};"),
+        );
+        let sibling = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "notASetter",
+            &format!("()L{BUILDER};"),
+        );
+        let bad_desc = bind(
+            &mut routes,
+            Access::Virtual,
+            BUILDER,
+            "persistent",
+            &format!("(Ljava/lang/String;)L{BUILDER};"),
+        );
+        let field = bind(&mut routes, Access::GetStatic, UUID, "CODEC", CODEC);
+        let block_state = bind(
+            &mut routes,
+            Access::GetStatic,
+            "net/minecraft/world/level/block/state/BlockState",
+            "CODEC",
+            CODEC,
+        );
+        let tag = bind(
+            &mut routes,
+            Access::GetStatic,
+            "net/minecraft/nbt/CompoundTag",
+            "CODEC",
+            CODEC,
+        );
+        let other = bind(&mut routes, Access::GetStatic, UUID, "STRING_CODEC", CODEC);
+        let wire = bind(&mut routes, Access::GetStatic, UUID, "STREAM_CODEC", STREAM);
+        let custom = bind(
+            &mut routes,
+            Access::GetStatic,
+            "net/minecraft/world/item/component/CustomData",
+            "STREAM_CODEC",
+            STREAM,
+        );
+        let stream = bind(
+            &mut routes,
+            Access::Interface,
+            TYPE,
+            "streamCodec",
+            &format!("(){STREAM}"),
+        );
+        let read = bind(
+            &mut routes,
+            Access::Interface,
+            TYPE,
+            "codec",
+            &format!("(){CODEC}"),
+        );
+        let mut host = StdHost::with_counted_history();
+        with_host_context(&NativeJar::default(), &mut host, &routes, |ctx| {
+            let compound = ctx.call(tag, None, &[])?;
+            assert!(matches!(&compound, Value::Host(h)
+                if h.kind() == HostKind::ModelledCodec
+                    && h.key() == crate::host_codec::COMPOUND_TAG_KEY
+                    && h.canonical() && ctx.host().is_strongly_reachable_handle(h)));
+            assert!(
+                !ctx.host().is_strongly_reachable_handle(&HostRef::new(
+                    HostKind::ModelledCodec,
+                    "codec:1"
+                ))
+            );
+            let single = ctx.call(factory, None, &[])?;
+            assert_eq!(
+                ctx.call(persistent, Some(&single), std::slice::from_ref(&compound))?,
+                single
+            );
+            let saved = ctx.call(build, Some(&single), &[])?;
+            assert_eq!(
+                ctx.host().data_component_inputs(&saved),
+                Some([Some(&compound), None])
+            );
+            assert_eq!(ctx.call(read, Some(&saved), &[])?, compound);
+            let Some(RegistryDeclaration::Custom { properties, .. }) = ctx
+                .host()
+                .content_builders
+                .component_declaration(jar_object::object_key(&saved).unwrap())
+            else {
+                panic!("missing CompoundTag declaration");
+            };
+            assert_eq!(
+                properties.get("codec").map(String::as_str),
+                Some("net/minecraft/nbt/CompoundTag#CODEC")
+            );
+            assert!(!properties.contains_key("network"));
+            let b = ctx.call(factory, None, &[])?;
+            let p = ctx.call(field, None, &[])?;
+            let state = ctx.call(block_state, None, &[])?;
+            assert_ne!(p, state);
+            assert!(matches!(&state, Value::Host(h)
+                if h.kind() == HostKind::OpaqueCodec
+                    && h.class() == Some("com/mojang/serialization/Codec$2")
+                    && h.canonical() && ctx.host().is_strongly_reachable_handle(h)));
+            assert_eq!(
+                ctx.call(persistent, Some(&b), std::slice::from_ref(&state))?,
+                b
+            );
+            let block_type = ctx.call(build, Some(&b), &[])?;
+            let n = ctx.call(wire, None, &[])?;
+            assert!(matches!(&p, Value::Host(h)
+                if h.kind() == HostKind::OpaqueCodec
+                    && h.class() == Some("com/mojang/serialization/Codec$2")));
+            assert_eq!(ctx.call(persistent, Some(&b), std::slice::from_ref(&p))?, b);
+            assert_eq!(ctx.call(network, Some(&b), std::slice::from_ref(&n))?, b);
+            let first = ctx.call(build, Some(&b), &[])?;
+            assert_eq!(
+                ctx.host().data_component_inputs(&block_type),
+                Some([Some(&state), None])
+            );
+            assert_eq!(ctx.call(read, Some(&block_type), &[])?, state);
+            let replacement = ctx.call(other, None, &[])?;
+            assert_ne!(p, replacement);
+            assert_eq!(
+                ctx.call(persistent, Some(&b), std::slice::from_ref(&replacement))?,
+                b
+            );
+            assert_eq!(ctx.call(ignore, Some(&b), &[])?, b);
+            let custom_stream = ctx.call(custom, None, &[])?;
+            assert!(matches!(&custom_stream, Value::Host(h)
+                if h.kind() == HostKind::OpaqueCodec && h.canonical()
+                    && h.declared_types().contains(&"net/minecraft/network/codec/StreamCodec")
+                    && ctx.host().is_strongly_reachable_handle(h)));
+            assert_eq!(
+                ctx.call(network, Some(&b), std::slice::from_ref(&custom_stream))?,
+                b
+            );
+            let second = ctx.call(build, Some(&b), &[])?;
+            assert_eq!(ctx.call(stream, Some(&first), &[])?, n);
+            assert_eq!(ctx.call(stream, Some(&second), &[])?, custom_stream);
+            assert_ne!(first, second);
+            let original = Some([Some(&p), Some(&n)]);
+            let replaced = Some([Some(&replacement), Some(&custom_stream)]);
+            assert_eq!(ctx.host().data_component_inputs(&first), original);
+            assert_eq!(ctx.host().data_component_inputs(&second), replaced);
+            assert_eq!(ctx.call(read, Some(&first), &[])?, p);
+            assert_eq!(ctx.call(read, Some(&second), &[])?, replacement);
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
+            let marker = jar_object::object_key(&second).unwrap();
+            let Some(RegistryDeclaration::Custom { kind, properties }) =
+                ctx.host().content_builders.component_declaration(marker)
+            else {
+                panic!("expected typed data component");
+            };
+            assert_eq!(kind, "data_component");
+            for flag in ["persistent", "network", "ignore_swap_animation"] {
+                assert_eq!(properties.get(flag).map(String::as_str), Some("true"));
+            }
+            let wrong = ctx.call_keeping_placeholder(sibling, Some(&b), &[])?;
+            assert!(is_unknown_value(&wrong));
+            let bad = Value::Ref(Some("bad".into()));
+            let wrong = ctx.call_keeping_placeholder(bad_desc, Some(&b), &[bad])?;
+            assert!(is_unknown_value(&wrong));
+            assert_eq!(ctx.host().unknown_host_call_count(), 2);
+            assert_eq!(ctx.host().data_component_inputs(&b), replaced);
+            let counted = ctx.call_keeping_placeholder(persistent, Some(&b), &[wrong])?;
+            assert!(is_unknown_value(&counted));
+            assert_eq!(ctx.host().unknown_host_call_count(), 3);
+            let uncertain = ctx.call(build, Some(&b), &[])?;
+            for value in [&b, &uncertain] {
+                assert_eq!(
+                    ctx.host().data_component_inputs(value),
+                    Some([None, Some(&custom_stream)])
+                );
+            }
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(
+                read,
+                Some(&uncertain),
+                &[]
+            )?));
+            assert_eq!(ctx.host().unknown_host_call_count(), 4);
+            assert_eq!(
+                ctx.call(persistent, Some(&b), std::slice::from_ref(&replacement))?,
+                b
+            );
+            assert_eq!(ctx.host().data_component_inputs(&b), replaced);
+            let null = Value::Ref(None);
+            assert_eq!(
+                ctx.call(persistent, Some(&b), std::slice::from_ref(&null))?,
+                b
+            );
+            assert_eq!(
+                ctx.host().data_component_inputs(&b),
+                Some([None, Some(&custom_stream)])
+            );
+            let cleared = ctx.call(build, Some(&b), &[])?;
+            let Some(RegistryDeclaration::Custom { properties, .. }) = ctx.host().content_builders.component_declaration(jar_object::object_key(&cleared).unwrap()) else { panic!() };
+            assert!(!properties.contains_key("persistent") && !properties.contains_key("codec"));
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(
+                erased_persistent, Some(&b), std::slice::from_ref(&null)
+            )?));
+            let erased_result = ctx.call_keeping_placeholder(erased, Some(&b), std::slice::from_ref(&null))?;
+            assert!(is_unknown_value(&erased_result));
+            assert_eq!(ctx.call(network, Some(&b), &[null])?, b);
+            let fresh = ctx.call(factory, None, &[])?;
+            for empty in [&b, &fresh] {
+                assert!(matches!(ctx.call(build, Some(empty), &[]),
+                    Err(NativeError::UncaughtException {class, message:Some(message), ..})
+                    if class == "java/lang/NullPointerException" && message == "Missing Codec for component"));
+            }
+            let start = ctx.host().unknown_host_call_count();
+            ctx.call_keeping_placeholder(persistent, Some(&fresh), &[erased_result])?;
+            assert!(is_unknown_value(&ctx.call_keeping_placeholder(build,Some(&fresh),&[])?));
+            assert_eq!(ctx.host().unknown_host_call_count(),start+2);
+            assert_eq!(ctx.host().data_component_inputs(&b), Some([None, None]));
+            assert_eq!(ctx.host().data_component_inputs(&first), original);
+            assert_eq!(ctx.host().data_component_inputs(&second), replaced);
+            Ok(Value::Void)
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn unrelated_uncertainty_keeps_direct_dispatch_and_matching_counts() {
         let spec = "net/neoforged/neoforge/common/ModConfigSpec";
         let builder = format!("{spec}$Builder");
@@ -4359,13 +4615,6 @@ mod tests {
         );
         let spec_loaded =
             bind_leaf_and_general(&mut routes, Access::Virtual, spec_cls, "isLoaded", "()Z");
-        let enum_codec = bind_leaf_and_general(
-            &mut routes,
-            Access::Static,
-            "net/minecraft/util/StringRepresentable",
-            "fromEnum",
-            "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-        );
         let shape_union = bind_leaf_and_general(
             &mut routes,
             Access::Static,
@@ -4464,7 +4713,6 @@ mod tests {
             )
             .unwrap();
         let stone = Value::Host(HostRef::new(HostKind::Identifier, "minecraft:stone"));
-        let callback = Value::Host(HostRef::new(HostKind::Callback, "cb/enum"));
         let lit = host_component::literal("hello");
         let host_pos = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/10,-20,30"));
         let shape_arr_desc = format!("[L{};", voxel_shape::VOXEL_SHAPE);
@@ -4479,7 +4727,7 @@ mod tests {
                 &[Value::Int(1), Value::Int(2), Value::Int(3)],
             )?;
 
-            let cases: [(&str, (RouteId, RouteId), Option<Value>, Vec<Value>, bool); 15] = [
+            let cases: [(&str, (RouteId, RouteId), Option<Value>, Vec<Value>, bool); 14] = [
                 (
                     "ContentBuilder(DataComponent)",
                     data_builder,
@@ -4502,7 +4750,6 @@ mod tests {
                     false,
                 ),
                 ("LoadedSpec", spec_loaded, Some(spec), vec![], true),
-                ("EnumCodec", enum_codec, None, vec![callback], false),
                 (
                     "ShapeUnion",
                     shape_union,

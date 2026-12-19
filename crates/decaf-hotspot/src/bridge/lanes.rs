@@ -102,6 +102,13 @@ pub(super) fn invoke<const N: usize>(
     {
         state.check_chat_route(id)?;
     }
+    if state
+        .routes
+        .get(id)
+        .is_some_and(|route| route.member.owner == super::FILE_TO_ID)
+    {
+        state.check_converter_route(id)?;
+    }
     if N == 0
         && recv != 0
         && let Some(env) = env.as_deref_mut()
@@ -192,6 +199,12 @@ macro_rules! lane {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
                 }
                 let args = [$($arg),*];
+                if route.member.owner == super::FILE_TO_ID {
+                    s.check_converter_route(id)?;
+                    if route.member.name == "json" && matches!(args.as_slice(), [0]) {
+                        return Err(Fail::Refuse("missing file converter prefix".into()));
+                    }
+                }
                 if super::chat_values::is_chat_route(&route, &s.facts) {
                     s.check_lane_chat(env, id, &route, &args)?;
                 }
@@ -252,6 +265,28 @@ macro_rules! lane {
                             builder, consumer,
                         )));
                     }
+                    if super::weighted_method(&route) {
+                        if args.len() != route.params.len() || (route.kind == RouteKind::Static && recv != 0) {
+                            return Err(Fail::Refuse("invalid weighted list operands".into()));
+                        }
+                        let receiver = if recv == 0 {
+                            jni::objects::JObject::null()
+                        } else {
+                            handle(&s.handles, recv)?;
+                            object_for_id(env, recv)?
+                        };
+                        let operand = match args.as_slice() {
+                            [input] if *input != 0 => {
+                                handle(&s.handles, *input)?;
+                                Some(object_for_id(env, *input)?)
+                            }
+                            [_] => Some(jni::objects::JObject::null()),
+                            _ => None,
+                        };
+                        if let Some(result) = s.counted_weighted(env, id, &route, &receiver, operand)? {
+                            return Ok(result);
+                        }
+                    }
                     if route.dfu_static_codec {
                         if recv != 0 {
                             return Err(Fail::Refuse("static field route has a receiver".into()));
@@ -271,7 +306,9 @@ macro_rules! lane {
                         if route.kind == RouteKind::Static && recv != 0 {
                             return Err(Fail::Refuse("static route has a receiver".into()));
                         }
-                        if s.is_dfu_factory_available(env, dfu_call.factory_name())? {
+                        let receiver = s.handles.get(recv).cloned();
+                        if s.dfu_receiver_matches(dfu_call, receiver.as_ref())
+                            && s.is_dfu_factory_available(env, dfu_call.factory_name())? {
                             let mut op = s.prepare_dfu_call_lane(env, dfu_call, &route, recv, &args)?;
                             if op.compressed_inputs(s, env, recv != 0, &route)? && op.supports_inputs(env)? {
                                 return Ok(Produced::DfuCodecCall(op));
@@ -289,8 +326,45 @@ macro_rules! lane {
                             return Ok(Produced::Imc(read));
                         }
                     }
+                    if s.enum_factory(id, &route) && recv == 0
+                        && let &[raw] = args.as_slice()
+                        && matches!(s.handles.get(raw), Some(Value::Host(h)) if h.kind() == horizon_native_java::HostKind::Callback)
+                    {
+                        let supplier = object_for_id(env, raw)?;
+                        return Ok(Produced::FromEnum(s.enum_carrier()?, Arc::clone(&route.result), supplier));
+                    }
+                    if s.root_walk == super::root_stream::Walk::Issued && super::root_stream::provider(&route)
+                        && args.len()==route.params.len() {
+                        let receiver = if recv==0 { jni::objects::JObject::null() } else {object_for_id(env,recv)?};
+                        let arg=match args.as_slice(){ [id] if *id!=0=>object_for_id(env,*id)?, _=>jni::objects::JObject::null() };
+                        if let Some(answer)=s.root_lookup(env,&route,&receiver,arg)? {return Ok(answer);}
+                    }
+                    if s.root_walk != super::root_stream::Walk::Unknown && super::root_stream::candidate(&route) {
+                        let target = if route.simple_registry_insertion() { args.first().copied().unwrap_or_default() } else { recv };
+                        let receiver = if target == 0 { None } else { Some(handle(&s.handles,target)?.clone()) };
+                        if let Some(stream) = s.root_route(env,&route,receiver.as_ref(),args.len())? {
+                            return Ok(stream);
+                        }
+                    }
+                    if super::block_entities::constructor(&route) && s.registry_initialization == Some(true)
+                        && s.supports_transfer_api() {
+                        s.require_initialized("net/minecraft/core/Holder$Reference")?;
+                    }
                     let arrays = s.lane_arrays(env, &route, args)?;
-                    let answer = if let Some(captures) = &captures && captures.uses_components(s)
+                    let answer = if route.member.owner == super::COMPONENT_BUILDER && route.member.name == "persistent"
+                        && recv != 0 && let &[id] = args.as_slice()
+                        && let builder = value(&s.handles, b'L', recv)?
+                        && let Some(codec) = s.captured_component_codec(env, &route, &builder, &value(&s.handles, b'L', id)?)?
+                    {
+                        s.backend.dispatch(&route, Some(&builder), &[codec], &arrays)?
+                    } else if route.simple_registry_factory() && recv == 0
+                        && let &[key, loader] = args.as_slice()
+                        && let Some(value) = s.register_simple(env, &[
+                            value(&s.handles, b'L', key)?, value(&s.handles, b'L', loader)?
+                        ])?
+                    {
+                        value
+                    } else if let Some(captures) = &captures && captures.uses_components(s)
                         && recv == 0 && route.kind == RouteKind::Static && args.len() == route.params.len()
                     {
                         let mut inputs = Vec::with_capacity(args.len());
@@ -306,6 +380,19 @@ macro_rules! lane {
                     };
                     if route.member.name == "buildAndRegister" && let [id] = args.as_slice() {
                         s.retain_rule_id(env, *id, &answer)?;
+                    }
+                    if super::block_entities::constructor(&route)
+                        && let &[factory, blocks] = args.as_slice()
+                        && recv != 0 && factory != 0 && blocks != 0
+                    {
+                        let product = value(&s.handles, b'L', recv)?;
+                        let receiver = object_for_id(env, recv)?;
+                        let factory = object_for_id(env, factory)?;
+                        let blocks = object_for_id(env, blocks)?;
+                        s.block_entity_fields(env, &product, &receiver, &factory, &blocks)?;
+                    }
+                    if route.simple_registry_insertion() {
+                        s.pin_simple_entry(env, &args, &answer)?;
                     }
                     // As on the boxed path: a loader metadata/origin or game-model answer with no
                     // exact shim class crosses as a counted placeholder.
@@ -329,6 +416,12 @@ macro_rules! lane {
                     }
                     return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
                 }
+                if route.member.name == "uniformFields" && recv == 0
+                    && let [instance] = args.as_slice()
+                    && let Some(result) = s.counted_uniform_fields(env, &route, *instance, &answer)?
+                {
+                    return Ok(result);
+                }
                 if route.member.name == "createIndexLookup" && recv == 0
                     && let [list] = args.as_slice()
                     && s.deferred_lookup_source(env, id, &route, &answer, *list)?
@@ -344,6 +437,18 @@ macro_rules! lane {
                     )?
                 {
                     return Ok(result);
+                }
+                if route.member.owner == super::FILE_TO_ID {
+                    if super::file_to_id::factory(&route, &answer) {
+                        let &[argument] = args.as_slice() else {
+                            return Err(Fail::Refuse("missing file converter argument".into()));
+                        };
+                        let prefix = object_for_id(env, argument)?;
+                        return Ok(Produced::JsonConverter(answer, prefix, s.session_id));
+                    }
+                    if let Some(result) = s.converter_read(env, &route, s.handles.get(recv), &answer)? {
+                        return Ok(result);
+                    }
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(s, &route, id, Some(recv), answer))

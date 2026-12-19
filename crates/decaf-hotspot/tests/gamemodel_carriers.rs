@@ -6226,6 +6226,768 @@ public class PhCheck {{
     }
 }
 
+/// The real class tweaker must already provide a counted PUTSTATIC. Neither
+/// an ordinary write nor use of the unmodeled field gains any authority.
+#[test]
+fn counted_tag_mapping_requires_mutable_tweaker_and_opaque_write() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-tag-entry";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    let root = s.dir.join(tag);
+    // Compile against the visible mutable signature only. The launch uses
+    // the pinned final field and the optional access widener below.
+    let api = root.join("compile-only");
+    let source = write_file(
+        &api.join("net/minecraft/tags/TagEntry.java"),
+        "package net.minecraft.tags; public class TagEntry { public static com.mojang.serialization.Codec<TagEntry> CODEC; }",
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(std::env::join_paths(&cp).unwrap())
+        .arg("-d")
+        .arg(&api)
+        .arg(&source));
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    cp.insert(0, api);
+    let facts = dir.join("facts.txt");
+    let launch = |id, mutable: bool, extra: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &root,
+            id,
+            &cp,
+            "fabric",
+            "probe/TagMapping.java",
+            &format!(
+                r#"package probe;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.*;
+import net.minecraft.tags.TagEntry;
+import java.util.function.Function;
+public class TagMapping {{
+    private static int calls;
+    private static Codec<TagEntry> first(Function<TagEntry,Integer> encode, Function<Integer,TagEntry> decode) {{
+        return new Codec<TagEntry>() {{
+            public <T> DataResult<Pair<TagEntry,T>> decode(DynamicOps<T> ops, T in) {{
+                calls++; return Codec.INT.decode(ops, in).map(pair -> pair.mapFirst(decode));
+            }}
+            public <T> DataResult<T> encode(TagEntry a, DynamicOps<T> ops, T out) {{
+                calls++; return Codec.INT.encode(encode.apply(a), ops, out);
+            }}
+            {extra}
+        }};
+    }}
+    public static void install() {{
+        TagEntry.CODEC = Codec.either(first(x -> 1, n -> null), TagEntry.CODEC)
+                .xmap(e -> {{ calls++; return null; }}, t -> {{ calls++; return null; }});
+    }}
+    public void onInitialize() {{
+        install();
+        if (calls != 0) throw new AssertionError("mapper ran eagerly");
+        {body}
+    }}
+}}"#
+            ),
+        );
+        if mutable {
+            let classes = root.join(format!("mod-{id}/classes"));
+            write_file(
+                &classes.join("fabric.mod.json"),
+                &format!(
+                    r#"{{"schemaVersion":1,"id":"{id}","version":"1.0.0","accessWidener":"tag.aw","entrypoints":{{"main":["probe.TagMapping"]}}}}"#
+                ),
+            );
+            write_file(
+                &classes.join("tag.aw"),
+                "accessWidener v2 official\nmutable field net/minecraft/tags/TagEntry CODEC Lcom/mojang/serialization/Codec;\n",
+            );
+            run(Command::new("jar")
+                .arg("cf")
+                .arg(&jar)
+                .arg("-C")
+                .arg(&classes)
+                .arg("."));
+        }
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let changed = root.join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let read = "TagEntry#CODECLcom/mojang/serialization/Codec;";
+    let put = "TagEntry#CODEC:Lcom/mojang/serialization/Codec;";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    for (name, mutable, extra, body, surface, mapped, reads) in [
+        ("dfu_tag_write", true, "", "", &facts, true, 1),
+        (
+            "dfu_tag_read",
+            true,
+            "",
+            r#"TagEntry.CODEC.fieldOf("k");"#,
+            &facts,
+            true,
+            2,
+        ),
+        (
+            "dfu_tag_name",
+            true,
+            "",
+            "TagEntry.CODEC.toString();",
+            &facts,
+            true,
+            2,
+        ),
+        ("dfu_tag_final", false, "", "", &facts, false, 1),
+        ("dfu_tag_changed", true, "", "", &changed, false, 1),
+        (
+            "dfu_tag_custom",
+            true,
+            r#"public String toString() { return "other"; }"#,
+            "",
+            &facts,
+            false,
+            1,
+        ),
+    ] {
+        let report = launch(name, mutable, extra, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        if mapped && body.is_empty() {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let error = failed[0].as_str().unwrap();
+            assert!(
+                error.contains(read) && error.contains("unknown value from counted host call"),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), if mapped { 4 } else { 1 }, "{name}: {report}");
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(read) && *n == reads),
+            "{name}: {report}"
+        );
+        if mapped {
+            for key in [xmap, put, "Codec$2#toString()Ljava/lang/String;"] {
+                assert!(
+                    counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                    "{name}: {report}"
+                );
+            }
+        }
+    }
+}
+
+/// A name derived from a pair of real field suppliers is never exposed.
+/// The anonymous codec must have a single capture and a pure guarded name.
+#[test]
+fn counted_blockstate_pair_mapping_requires_a_guarded_name() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-block-pair";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, origin: &str, text: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/PairMapping.java",
+            &format!(
+                r#"package probe;
+import com.mojang.datafixers.util.Pair;
+import com.mojang.serialization.*;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+public class PairMapping {{
+    private static int calls;
+    private static <A> Codec<A> wrap(Codec<A> inner) {{
+        return new Codec<A>() {{
+            public <T> DataResult<Pair<A,T>> decode(DynamicOps<T> ops, T value) {{
+                return inner.decode(ops, value);
+            }}
+            public <T> DataResult<T> encode(A a, DynamicOps<T> ops, T out) {{
+                return inner.encode(a, ops, out);
+            }}
+            public String toString() {{ {text} }}
+        }};
+    }}
+    private record Value(int size) {{}}
+    private static class Registry {{
+        private static final Codec<?> WRAPPED = wrap({origin});
+        static final MapCodec<Value> RECORD = RecordCodecBuilder.mapCodec(i -> i.group(
+                Codec.mapPair(WRAPPED.fieldOf("left"), WRAPPED.fieldOf("right")).codec()
+                        .listOf().<Integer>xmap(
+                                pairs -> {{ calls++; return pairs.size(); }},
+                                n -> {{ calls++; return List.of(); }})
+                        .fieldOf("values").forGetter(Value::size)).apply(i, Value::new));
+    }}
+    public void onInitialize() {{
+        var registered = Registry.RECORD;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let block = "BlockState.CODEC";
+    let text = r#"return "Wrapped[" + String.valueOf(inner) + "]";"#;
+    let leaf = "BlockState#CODEC";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let report = launch(
+        "dfu_block_pair",
+        block,
+        text,
+        r#"
+        if (!registered.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("values")) || calls != 0)
+            throw new AssertionError("registration invoked a callback");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    for key in [leaf, xmap] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut altered = fs::read(&facts).unwrap();
+    altered.push(b'\n');
+    fs::write(&changed, altered).unwrap();
+    for (name, origin, method, body, member, surface) in [
+        ("dfu_pair_unpinned", block, text, "", leaf, &changed),
+        (
+            "dfu_pair_wrong_leaf",
+            "UUIDUtil.CODEC",
+            text,
+            "",
+            "UUIDUtil#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_pair_effectful",
+            block,
+            r#"calls++; return "Wrapped[" + String.valueOf(inner) + "]";"#,
+            "",
+            leaf,
+            &facts,
+        ),
+        (
+            "dfu_pair_leaf_name",
+            block,
+            text,
+            "Registry.WRAPPED.toString();",
+            leaf,
+            &facts,
+        ),
+        (
+            "dfu_pair_name",
+            block,
+            text,
+            "registered.toString();",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_pair_decode",
+            block,
+            text,
+            r#"registered.codec().parse(JavaOps.INSTANCE, java.util.Map.of("values", 1));"#,
+            xmap,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, origin, method, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let error = failed[0].as_str().unwrap();
+        assert!(
+            error.contains(member) && error.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        let mapped = member == xmap || name == "dfu_pair_leaf_name";
+        assert_eq!(counts.len(), if mapped { 2 } else { 1 }, "{name}: {report}");
+        let producer = if mapped { leaf } else { member };
+        for key in [producer, if mapped { xmap } else { member }] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+/// A pinned, non-capturing set copy and the empty Set.of() singleton cannot
+/// reach a UUID element. Exercise the actual parent JSON encoder and field.
+#[test]
+fn counted_uuid_set_encodes_only_the_empty_json_default() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-uuid-set";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let copy = "Lists::newArrayList";
+    let encode = "saved.encodeStart(JsonOps.INSTANCE, Set.of());";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    for (name, from, body, accepted) in [
+        (
+            "dfu_uuid_default",
+            copy,
+            r#"
+            var array = saved.encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
+            var field = saved.fieldOf("uuids").codec().encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow();
+            var reference = Codec.INT.listOf().encodeStart(JsonOps.INSTANCE, java.util.List.of()).getOrThrow();
+            if (!array.equals(reference) || !field.toString().equals("{\"uuids\":[]}")) throw new AssertionError(field);
+            if (!array.isJsonArray() || array.getAsJsonArray().size() != 0
+                    || !field.isJsonObject() || field.getAsJsonObject().size() != 1
+                    || !array.equals(field.getAsJsonObject().get("uuids")))
+                throw new AssertionError("empty set JSON does not match");
+            "#,
+            true,
+        ),
+        (
+            "dfu_uuid_nonempty",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, Set.of(new UUID(0, 1)));",
+            false,
+        ),
+        (
+            "dfu_uuid_mutable",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, new HashSet<>());",
+            false,
+        ),
+        (
+            "dfu_uuid_compressed",
+            copy,
+            "saved.encodeStart(JsonOps.COMPRESSED, Set.of());",
+            false,
+        ),
+        (
+            "dfu_uuid_custom",
+            r#"set -> { throw new AssertionError("unexpected callback"); }"#,
+            encode,
+            false,
+        ),
+        (
+            "dfu_uuid_set_decode",
+            copy,
+            "saved.parse(JsonOps.INSTANCE, new com.google.gson.JsonArray());",
+            false,
+        ),
+        (
+            "dfu_uuid_set_observe",
+            copy,
+            "saved.encodeStart(JsonOps.INSTANCE, Set.of()).getOrThrow(); saved.toString();",
+            false,
+        ),
+    ] {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/UuidSet.java",
+            &format!(
+                r#"package probe;
+import com.google.common.collect.Lists;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.UUIDUtil;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+public class UuidSet {{
+    private static class Registry {{
+        private static final Codec<UUID> source = UUIDUtil.AUTHLIB_CODEC;
+        static final Codec<Set<UUID>> values = source.listOf().xmap(HashSet::new, {from});
+    }}
+    public void onInitialize() {{
+        Codec<Set<UUID>> saved = Registry.values;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        let report = run_hotspot_full(
+            s,
+            "main",
+            &facts,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        );
+        let failed = report["failed"].as_array().unwrap();
+        if accepted {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let error = failed[0].as_str().unwrap();
+            assert!(
+                error.contains(xmap) && error.contains("unknown value from counted host call"),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 3, "{name}: {report}");
+        for key in [
+            "UUIDUtil#AUTHLIB_CODEC",
+            xmap,
+            "Codec$2#toString()Ljava/lang/String;",
+        ] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+/// ListCodec.xmap keeps its two captures alive without supplying a name.
+/// Static registration is counted. An actual observation must still fail.
+#[test]
+fn counted_uuid_list_mapping_registers_without_forcing_a_name() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-uuid-list";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, init: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/UuidLists.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+public class UuidLists {{
+    private static int calls;
+    private record Item(int size) {{}}
+    private static class Registry {{
+        static final Codec<Integer> values = {init}.xmap(
+            list -> {{ calls++; return list.size(); }},
+            n -> {{ calls++; return List.of(); }});
+    }}
+    public void onInitialize() {{
+        Codec<Integer> saved = Registry.values;
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let init = "UUIDUtil.AUTHLIB_CODEC.listOf()";
+    let leaf = "UUIDUtil#AUTHLIB_CODEC";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let report = launch(
+        "dfu_uuid_list",
+        init,
+        r#"
+        var field = saved.fieldOf("uuids");
+        MapCodec<Item> record = RecordCodecBuilder.mapCodec(i -> i.group(
+            field.forGetter(Item::size)).apply(i, Item::new));
+        if (field.getClass() != Codec.INT.fieldOf("sample").getClass()
+                || !record.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("uuids"))
+                || calls != 0)
+            throw new AssertionError("registration observed a callback or wrong field");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 3, "{report}");
+    for key in [leaf, xmap, "Codec$2#toString()Ljava/lang/String;"] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+            "{report}"
+        );
+    }
+    let ordinary = launch(
+        "dfu_plain_list",
+        "Codec.INT.listOf()",
+        r#"
+        if (calls != 0 || saved.parse(JavaOps.INSTANCE, List.of(1,2)).getOrThrow() != 2
+                || calls != 1 || !saved.encodeStart(JavaOps.INSTANCE, 0).getOrThrow().equals(List.of())
+                || calls != 2 || !saved.toString().equals(Codec.INT.listOf().<Integer>xmap(List::size, k -> List.of()).toString()))
+            throw new AssertionError("ordinary list mapping changed");
+        "#,
+        &facts,
+    );
+    assert_eq!(ordinary["failed"], serde_json::json!([]), "{ordinary}");
+    assert!(hotspot_counts(&ordinary).is_empty(), "{ordinary}");
+
+    let uuid = launch(
+        "dfu_uuid_sibling",
+        "UUIDUtil.CODEC.listOf()",
+        r#"
+        java.util.function.Function unused = value -> { throw new AssertionError(); };
+        Codec expected = Codec.INT_STREAM.comapFlatMap(unused, unused);
+        if (calls != 0 || !saved.toString().equals(expected.listOf().xmap(unused,unused).toString())
+                || !UUIDUtil.CODEC.fieldOf("in").toString().equals(expected.fieldOf("in").toString()))
+            throw new AssertionError("UUID field and list mapping");
+        "#,
+        &facts,
+    );
+    assert_eq!(uuid["failed"], serde_json::json!([]), "{uuid}");
+    let count = hotspot_counts(&uuid);
+    assert_eq!(count.len(), 1, "{uuid}");
+    assert!(
+        count[0].0.contains("UUIDUtil#CODEC") && count[0].1 == 2,
+        "{uuid}"
+    );
+
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, source, body, member, surface) in [
+        ("dfu_uuid_unpinned", init, "", leaf, &changed),
+        (
+            "dfu_uuid_bounded",
+            "Codec.list(UUIDUtil.AUTHLIB_CODEC, 1, 2)",
+            "",
+            leaf,
+            &facts,
+        ),
+        (
+            "dfu_uuid_name",
+            init,
+            r#"saved.fieldOf("x").toString();"#,
+            xmap,
+            &facts,
+        ),
+        ("dfu_uuid_class", init, "saved.getClass();", xmap, &facts),
+        (
+            "dfu_uuid_identity",
+            init,
+            "if (saved == Registry.values) throw new AssertionError();",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_uuid_decode",
+            init,
+            "saved.parse(JavaOps.INSTANCE, List.of());",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_uuid_encode",
+            init,
+            "saved.encodeStart(JavaOps.INSTANCE, 0);",
+            xmap,
+            &facts,
+        ),
+        ("dfu_uuid_chain", init, "saved.listOf();", xmap, &facts),
+        (
+            "dfu_uuid_argument",
+            init,
+            "net.minecraft.util.random.Weighted.codec(saved);",
+            xmap,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, source, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let error = failed[0].as_str().unwrap();
+        assert!(
+            error.contains(member) && error.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(
+            counts.len(),
+            if member == xmap { 3 } else { 1 },
+            "{name}: {report}"
+        );
+        let producer = if member == xmap { leaf } else { member };
+        for key in [producer, member] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
+/// Match 26.3 ExtraCodecs.converter(JsonOps.INSTANCE), including both
+/// Dynamic conversions, validation timing, and the original name callback.
+#[test]
+fn pinned_json_converter_runs_the_original_dfu_pipeline() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "pinned-json-converter";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let launch = |name, body: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/JsonFields.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonElement;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.*;
+import net.minecraft.util.ExtraCodecs;
+import java.util.List;
+import java.util.Map;
+public class JsonFields {{
+    interface Source {{ Codec<String> codec(); }}
+    private static Codec<String> dispatch() {{
+        return Codec.STRING.<String>xmap(v -> v, v -> v)
+            .<String>dispatch(v -> {{ throw new AssertionError(); }}, k -> {{ throw new AssertionError(); }});
+    }}
+    private static Codec<String> custom() {{
+        MapCodec<String> field = Codec.STRING.fieldOf("type");
+        return MapCodec.of(field, field, () -> {{ throw new AssertionError("custom name"); }})
+            .<String>dispatch(v -> v, k -> field);
+    }}
+    private static DataResult<JsonElement> check(JsonElement value) {{ throw new AssertionError("validate"); }}
+    private static String choose(Either<String, JsonElement> value) {{ throw new AssertionError("map"); }}
+    public static Codec<String> validated(Source source) {{
+        return Codec.either(source.codec(), ExtraCodecs.JSON.validate(JsonFields::check))
+                .xmap(JsonFields::choose, Either::left);
+    }}
+    public static Codec<String> escaped(Source source) {{
+        Codec<JsonElement> middle = ExtraCodecs.JSON.validate(JsonFields::check);
+        return Codec.either(source.codec(), middle).xmap(JsonFields::choose, Either::left);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let run = launch(
+        "json_codec",
+        r#"
+        Codec<JsonElement> actual = ExtraCodecs.JSON;
+        Codec<JsonElement> reference = Codec.PASSTHROUGH.xmap(
+            v -> v.convert(JsonOps.INSTANCE).getValue(), v -> new Dynamic<>(JsonOps.INSTANCE, v));
+        if (actual != ExtraCodecs.JSON || actual.getClass() != reference.getClass()
+                || !actual.toString().equals(reference.toString()))
+            throw new AssertionError("static JSON codec");
+        var input = Map.of("key", List.of(2, 3));
+        var json = actual.parse(JavaOps.INSTANCE, input).getOrThrow();
+        if (!json.equals(reference.parse(JavaOps.INSTANCE, input).getOrThrow())
+                || actual.parse(JsonOps.INSTANCE, json).getOrThrow() != json
+                || !actual.encodeStart(JavaOps.INSTANCE, json).equals(reference.encodeStart(JavaOps.INSTANCE, json)))
+            throw new AssertionError("DFU JSON conversion");
+        int[] calls = {0};
+        var checked = actual.validate(element -> { calls[0]++; return DataResult.success(element); });
+        if (!validated(JsonFields::dispatch).fieldOf("key").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("key"))
+                || !escaped(JsonFields::dispatch).toString().contains(actual.toString()) || calls[0] != 0)
+            throw new AssertionError("eager validation");
+        if (checked.parse(JsonOps.INSTANCE, json).getOrThrow() != json || calls[0] != 1)
+            throw new AssertionError("deferred validation");
+        try {
+            validated(JsonFields::custom);
+            throw new AssertionError("missed custom name");
+        } catch (AssertionError expected) {
+            if (!"custom name".equals(expected.getMessage())) throw expected;
+        }
+    "#,
+        &facts,
+    );
+    assert_eq!(run["failed"], serde_json::json!([]), "{run}");
+    assert!(hotspot_counts(&run).is_empty(), "{run}");
+    let report = launch("json_changed", "validated(JsonFields::dispatch);", &changed);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 1, "{report}");
+    assert!(counts[0].0.contains("ExtraCodecs#JSON"), "{report}");
+    assert_eq!(counts[0].1, 1, "{report}");
+}
+
 /// A static read still counts on every access. Three DFU defaults may wrap
 /// that exact reference, while observations, conversions and shim arguments
 /// keep the original #705 refusal. This test needs the full pinned surface.
@@ -6276,6 +7038,35 @@ public class CodecFields {{
         );
         run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
     };
+    let text = launch(
+        "dfu_leaf_names",
+        r#"
+        String stack = net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").toString();
+        if (!stack.matches("Field\\[filter: net\\.minecraft\\.util\\.ExtraCodecs\\$7@[0-9a-f]+\\[xmapped\\]\\]")
+                || !stack.equals(net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").toString()))
+            throw new AssertionError(stack);
+        String sound = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString();
+        String reference = RecordCodecBuilder.<Object>create(i -> i.group(
+               net.minecraft.resources.Identifier.CODEC.fieldOf("sound_id").forGetter(v -> null),
+               Codec.FLOAT.lenientOptionalFieldOf("range").forGetter(v -> null)
+            ).apply(i, (id, range) -> new Object())).fieldOf("event").toString();
+        String shape = "[a-zA-Z0-9_.$]+\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+";
+        if (!sound.contains("net.minecraft.sounds.SoundEvent$$Lambda/")
+                || !sound.replaceAll(shape, "ctor").equals(reference.replaceAll(shape, "ctor"))
+                || !sound.equals(net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString()))
+            throw new AssertionError(sound + " != " + reference);
+        "#,
+        &facts,
+    );
+    assert_eq!(text["failed"], serde_json::json!([]), "{text}");
+    let counts = hotspot_counts(&text);
+    assert_eq!(counts.len(), 2, "{text}");
+    for key in ["SoundEvent#DIRECT_CODEC", "ItemStack#OPTIONAL_CODEC"] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 2),
+            "{text}"
+        );
+    }
     let report = launch(
         "dfu_registration",
         r#"
@@ -6328,18 +7119,89 @@ public class CodecFields {{
         if (wrapped0.getClass() != Codec.INT.optionalFieldOf("k0").getClass()
                 || !wrapped0.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("k0")))
             throw new AssertionError("keys k0");
+        for (String name : List.of("break_sound", "step_sound", "place_sound", "hit_sound", "fall_sound")) {
+            var event = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf(name);
+            if (!event.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name)))
+                throw new AssertionError(name);
+        }
+        var json = net.minecraft.util.ExtraCodecs.JSON.fieldOf("value");
+        if (!json.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("value")))
+            throw new AssertionError("json key");
+        var roughness = net.minecraft.util.valueproviders.FloatProviders.CODEC.fieldOf("roughness");
+        var filter = net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter");
+        var second = net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter");
+        if (filter == second || filter.getClass() != Codec.INT.fieldOf("filter").getClass()
+                || !filter.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("filter"))
+                || !roughness.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("roughness")))
+            throw new AssertionError("expected independent lazy DFU fields");
+        var modifiers = net.minecraft.world.level.levelgen.placement.PlacementModifier.CODEC.listOf();
+        if (modifiers.getClass() != Codec.INT.listOf().getClass()
+                || !modifiers.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+            throw new AssertionError("empty modifier list");
+        var validated = net.minecraft.util.ExtraCodecs.nonEmptyList(modifiers).fieldOf("modifiers");
+        if (!validated.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("modifiers")))
+            throw new AssertionError("registration must not validate data");
         "#,
         &facts,
     );
     assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
     let counts = hotspot_counts(&fields);
-    assert_eq!(counts.len(), 1, "{fields}");
-    assert!(
-        counts
-            .iter()
-            .any(|(key, n)| key.contains("LootItemCondition#CODEC") && *n == 1),
-        "{fields}"
-    );
+    assert_eq!(counts.len(), 6, "{fields}");
+    for (member, expected) in [
+        ("LootItemCondition#CODEC", 1),
+        ("SoundEvent#DIRECT_CODEC", 5),
+        ("FloatProviders#CODEC", 1),
+        ("ItemStack#OPTIONAL_CODEC", 2),
+        ("PlacementModifier#CODEC", 1),
+        ("ExtraCodecs#nonEmptyList", 1),
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == expected),
+            "{fields}"
+        );
+    }
+    for (name, use_site) in [
+        ("dfu_nonempty_name", "result.toString();"),
+        ("dfu_nonempty_class", "result.getClass();"),
+        (
+            "dfu_nonempty_other",
+            r#"result.optionalFieldOf("modifiers");"#,
+        ),
+        (
+            "dfu_nonempty_empty",
+            "result.parse(JavaOps.INSTANCE, List.of());",
+        ),
+        (
+            "dfu_nonempty_data",
+            r#"result.fieldOf("modifiers").codec().parse(JavaOps.INSTANCE, Map.of("modifiers", List.of("bad")));"#,
+        ),
+    ] {
+        let code = format!(
+            "var result = net.minecraft.util.ExtraCodecs.nonEmptyList(\
+             net.minecraft.world.level.levelgen.placement.PlacementModifier.CODEC.listOf()); {use_site}"
+        );
+        let report = launch(name, &code, &facts);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call net/minecraft/util/ExtraCodecs#nonEmptyList"
+            ),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 2, "{name}: {report}");
+        for member in ["PlacementModifier#CODEC", "ExtraCodecs#nonEmptyList"] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
     let changed = s.dir.join(tag).join("changed.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
@@ -6353,13 +7215,67 @@ public class CodecFields {{
         ),
         (
             "dfu_loot_sibling",
-            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.optionalFieldOf("k0");"#,
+            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf().parse(JavaOps.INSTANCE, List.of("bad"));"#,
             "LootItemCondition#DIRECT_CODEC",
             &facts,
         ),
         (
-            "dfu_component_name",
-            r#"net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").toString();"#,
+            "dfu_sound_sibling",
+            r#"net.minecraft.sounds.SoundEvent.CODEC.fieldOf("event").codec().parse(JavaOps.INSTANCE, Map.of("event", 1));"#,
+            "SoundEvent#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_sound_data",
+            r#"net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").codec().parse(JavaOps.INSTANCE, Map.of("event", "bad"));"#,
+            "SoundEvent#DIRECT_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_stack_data",
+            r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter").codec().parse(JavaOps.INSTANCE, Map.of("filter", 1));"#,
+            "ItemStack#OPTIONAL_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_float_callback",
+            r#"net.minecraft.util.valueproviders.FloatProviders.CODEC.xmap(v -> { throw new AssertionError(); }, v -> { throw new AssertionError(); });"#,
+            "FloatProviders#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_placement_data",
+            r#"net.minecraft.world.level.levelgen.placement.PlacementModifier.CODEC.listOf().parse(JavaOps.INSTANCE, List.of("bad"));"#,
+            "PlacementModifier#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_nonempty_foreign",
+            "net.minecraft.util.ExtraCodecs.nonEmptyList(UUIDUtil.AUTHLIB_CODEC.listOf());",
+            "UUIDUtil#AUTHLIB_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_nonempty_bound",
+            "net.minecraft.util.ExtraCodecs.nonEmptyList(new com.mojang.serialization.codecs.ListCodec<>(net.minecraft.world.level.levelgen.placement.PlacementModifier.CODEC, 1, Integer.MAX_VALUE));",
+            "PlacementModifier#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_placement_validate",
+            "net.minecraft.world.level.levelgen.placement.PlacementModifier.CODEC.listOf().validate(v -> { throw new AssertionError(); });",
+            "PlacementModifier#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_stack_unpinned",
+            r#"net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.fieldOf("filter");"#,
+            "ItemStack#OPTIONAL_CODEC",
+            &changed,
+        ),
+        (
+            "dfu_component_value",
+            r#"net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").codec().parse(JavaOps.INSTANCE, Map.of("components", 42));"#,
             "DataComponentPatch#CODEC",
             &facts,
         ),
@@ -6373,12 +7289,6 @@ public class CodecFields {{
             "dfu_sibling",
             r#"BlockState.FULL_CODEC.fieldOf("in");"#,
             "BlockState#FULL_CODEC",
-            &facts,
-        ),
-        (
-            "dfu_name",
-            r#"stored = BlockState.CODEC; read().fieldOf("in").toString();"#,
-            "BlockState#CODEC",
             &facts,
         ),
         (
@@ -6442,8 +7352,719 @@ public class CodecFields {{
     }
 }
 
+#[test]
+fn counted_registry_codec_fields_keep_unread_leaves() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-registry-codec-fields";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CodecFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+import java.util.Map;
+public class CodecFields {{
+    private static Codec<BlockState> stored;
+    private record States(BlockState in, BlockState out) {{}}
+    private static Codec<BlockState> read() {{ return stored; }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    for (name, method, body, failed) in [
+        (
+            "dfu_entity_field",
+            "xmap",
+            r#"var f = result.fieldOf("entity");
+             if (!f.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("entity")))
+                 throw new AssertionError("field keys");"#,
+            false,
+        ),
+        (
+            "dfu_entity_flat",
+            "flatXmap",
+            r#"if (result.optionalFieldOf("entity", 3).codec()
+                     .parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != 3)
+                 throw new AssertionError("not deferred");"#,
+            false,
+        ),
+        (
+            "dfu_entity_name",
+            "xmap",
+            r#"result.fieldOf("entity").toString();"#,
+            true,
+        ),
+        (
+            "dfu_entity_data",
+            "xmap",
+            r#"result.listOf().parse(JavaOps.INSTANCE, List.of("bad"));"#,
+            true,
+        ),
+    ] {
+        let report = launch(
+            name,
+            &format!(
+                r#"
+            Codec<Integer> result = net.minecraft.world.entity.EntityType.CODEC.{method}(
+                entity -> {{ throw new AssertionError("eager decode"); }},
+                value -> {{ throw new AssertionError("eager encode"); }});
+            {body}"#
+            ),
+            &facts,
+        );
+        let errors = report["failed"].as_array().unwrap();
+        assert_eq!(errors.len(), usize::from(failed), "{report}");
+        let mapping = format!("com/mojang/serialization/Codec#{method}(");
+        if failed {
+            assert!(
+                errors[0].as_str().unwrap().contains(mapping.as_str()),
+                "{report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 2, "{report}");
+        for member in ["EntityType#CODEC", mapping.as_str()] {
+            assert!(
+                counts.iter().any(|(k, v)| k.contains(member) && *v == 1),
+                "{report}"
+            );
+        }
+    }
+    let chunk = launch(
+        "dfu_chunk_fields",
+        r#"
+        var fields = Map.of(
+                "biome_source", net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("biome_source"),
+                "settings", net.minecraft.world.level.levelgen.NoiseGeneratorSettings.CODEC.fieldOf("settings"),
+                "height", net.minecraft.world.level.levelgen.Heightmap.Types.CODEC.fieldOf("height"),
+                "decorators", net.minecraft.world.level.levelgen.feature.treedecorators.TreeDecorator.CODEC.listOf().fieldOf("decorators"),
+                "item", net.minecraft.world.item.Item.CODEC.fieldOf("item"));
+        fields.forEach((name, field) -> {
+            if (!field.keys(JavaOps.INSTANCE).toList().equals(
+                    Codec.INT.fieldOf(name).keys(JavaOps.INSTANCE).toList()))
+                throw new AssertionError("wrong DFU field keys");
+            field.forGetter(v -> { throw new AssertionError("eager field"); });
+        });
+        "#,
+        &facts,
+    );
+    assert_eq!(chunk["failed"], serde_json::json!([]), "{chunk}");
+    let counts = hotspot_counts(&chunk);
+    assert_eq!(counts.len(), 5, "{chunk}");
+    for member in [
+        "BiomeSource#CODEC",
+        "NoiseGeneratorSettings#CODEC",
+        "Heightmap$Types#CODEC",
+        "TreeDecorator#CODEC",
+        "Item#CODEC",
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == 1),
+            "{chunk}"
+        );
+    }
+    let defaulted = launch(
+        "dfu_state_defaulted",
+        r#"
+        Codec raw = BlockState.CODEC;
+        Object fallback = new Object();
+        var optional = raw.optionalFieldOf("block", fallback);
+        if (optional.getClass() != Codec.INT.optionalFieldOf("n", 1).getClass()
+                || optional.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != fallback)
+            throw new AssertionError("expected retained default");
+        "#,
+        &facts,
+    );
+    assert_eq!(defaulted["failed"], serde_json::json!([]), "{defaulted}");
+    let counts = hotspot_counts(&defaulted);
+    assert_eq!(counts.len(), 1, "{defaulted}");
+    assert!(counts[0].0.contains("BlockState#CODEC"), "{defaulted}");
+    assert_eq!(counts[0].1, 1, "{defaulted}");
+    let fields = launch(
+        "dfu_generation",
+        r#"
+        var list = net.minecraft.world.level.levelgen.placement.PlacedFeature.CODEC.listOf();
+        var placed = net.minecraft.util.ExtraCodecs.nonEmptyList(list).fieldOf("features");
+        if (!placed.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("features")))
+            throw new AssertionError("required features key");
+        var features = list.listOf();
+        if (!features.optionalFieldOf("features", List.of()).codec()
+                .parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isEmpty()
+                || !features.parse(JavaOps.INSTANCE, List.of(List.of())).getOrThrow().equals(List.of(List.of())))
+            throw new AssertionError("deferred feature lists");
+        var bounds = net.minecraft.world.level.levelgen.structure.BoundingBox.CODEC.listOf();
+        var footprint = bounds.optionalFieldOf("footprint", List.of());
+        var rotation = net.minecraft.world.level.block.Rotation.CODEC.optionalFieldOf("rotation");
+        var direct = net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.DIRECT_CODEC.fieldOf("state");
+        if (!footprint.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isEmpty()
+                || rotation.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent()
+                || !direct.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("state")))
+            throw new AssertionError("lazy feature registration");
+        var level = net.minecraft.world.level.Level.RESOURCE_KEY_CODEC.fieldOf("dimension");
+        if (!"Field[dimension: String[comapFlatMapped][xmapped]]".equals(level.toString()))
+            throw new AssertionError(level.toString());
+        var vector = net.minecraft.world.phys.Vec3.CODEC.fieldOf("position");
+        var player = UUIDUtil.STRING_CODEC.optionalFieldOf("player");
+        if (level.getClass() != Codec.INT.fieldOf("n").getClass() || vector.getClass() != level.getClass()
+                || player.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent())
+            throw new AssertionError("key, position and player fields");
+        var criterion = net.minecraft.advancements.triggers.Criterion.CODEC.fieldOf("criterion");
+        if (criterion.getClass() != Codec.INT.fieldOf("n").getClass()
+                || !criterion.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("criterion")))
+            throw new AssertionError("criterion field");
+        var climate = net.minecraft.world.level.biome.Climate.ParameterPoint.CODEC.listOf();
+        if (climate.getClass() != Codec.INT.listOf().getClass()
+                || !climate.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+            throw new AssertionError("empty parameter list");
+        var opt = climate.optionalFieldOf("parameter_points", List.of());
+        if (!opt.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isEmpty())
+            throw new AssertionError("absent parameter list");
+        var provider = net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.CODEC;
+        var log = provider.fieldOf("log");
+        var leaves = provider.listOf().fieldOf("leaves");
+        if (log.getClass() != criterion.getClass() || leaves.getClass() != log.getClass()
+                || !leaves.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("leaves")))
+            throw new AssertionError("provider fields");
+        net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.CODEC.fieldOf("again");
+        "#,
+        &facts,
+    );
+    assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
+    let counts = hotspot_counts(&fields);
+    assert_eq!(counts.len(), 11, "{fields}");
+    for (member, expected) in [
+        ("PlacedFeature#CODEC", 1),
+        ("ExtraCodecs#nonEmptyList", 1),
+        ("BoundingBox#CODEC", 1),
+        ("Rotation#CODEC", 1),
+        ("BlockStateProvider#DIRECT_CODEC", 1),
+        ("Level#RESOURCE_KEY_CODEC", 1),
+        ("Vec3#CODEC", 1),
+        ("UUIDUtil#STRING_CODEC", 1),
+        ("Criterion#CODEC", 1),
+        ("Climate$ParameterPoint#CODEC", 1),
+        ("BlockStateProvider#CODEC", 2),
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == expected),
+            "{fields}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        (
+            "dfu_state_defaulted_bad",
+            r#"Codec raw = BlockState.CODEC; raw.optionalFieldOf("block", raw);"#,
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_state_defaulted_data",
+            r#"Codec raw = BlockState.CODEC; raw.optionalFieldOf("block", new Object()).codec().parse(JavaOps.INSTANCE, Map.of("block", 1));"#,
+            "BlockState#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_nonstate_defaulted",
+            r#"Codec raw = UUIDUtil.CODEC; raw.optionalFieldOf("id", new Object());"#,
+            "UUIDUtil#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_footprint_data",
+            "net.minecraft.world.level.levelgen.structure.BoundingBox.CODEC.listOf().parse(JavaOps.INSTANCE, List.of(1));",
+            "BoundingBox#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_rotation_name",
+            r#"net.minecraft.world.level.block.Rotation.CODEC.optionalFieldOf("rotation").toString();"#,
+            "Rotation#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_direct_callback",
+            "net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.DIRECT_CODEC.xmap(v -> v, v -> v);",
+            "BlockStateProvider#DIRECT_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_feature_data",
+            "net.minecraft.world.level.levelgen.placement.PlacedFeature.CODEC.listOf().listOf().parse(JavaOps.INSTANCE, List.of(List.of(1)));",
+            "PlacedFeature#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_biome_data",
+            r#"net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("s").codec().parse(JavaOps.INSTANCE, Map.of("s", 1));"#,
+            "BiomeSource#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_settings_name",
+            r#"net.minecraft.world.level.levelgen.NoiseGeneratorSettings.CODEC.fieldOf("settings").toString();"#,
+            "NoiseGeneratorSettings#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_biome_unpinned",
+            r#"net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("biome_source");"#,
+            "BiomeSource#CODEC",
+            &changed,
+        ),
+        (
+            "dfu_dimension_value",
+            r#"net.minecraft.world.level.Level.RESOURCE_KEY_CODEC.fieldOf("dimension").codec().parse(JavaOps.INSTANCE, Map.of("dimension", 1));"#,
+            "Level#RESOURCE_KEY_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_position_data",
+            r#"net.minecraft.world.phys.Vec3.CODEC.fieldOf("pos").codec().parse(JavaOps.INSTANCE,Map.of("pos",1));"#,
+            "Vec3#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_player_data",
+            r#"UUIDUtil.STRING_CODEC.optionalFieldOf("player").codec().parse(JavaOps.INSTANCE,Map.of("player","bad"));"#,
+            "UUIDUtil#STRING_CODEC",
+            &facts,
+        ),
+        (
+            "dfu_criterion_data",
+            r#"net.minecraft.advancements.triggers.Criterion.CODEC.fieldOf("goal").codec().parse(JavaOps.INSTANCE, Map.of("goal", 1));"#,
+            "Criterion#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_climate_data",
+            "net.minecraft.world.level.biome.Climate.ParameterPoint.CODEC.listOf().parse(JavaOps.INSTANCE, List.of(1));",
+            "Climate$ParameterPoint#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_provider_name",
+            "net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.CODEC.listOf().toString();",
+            "BlockStateProvider#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_criterion_mapped",
+            "net.minecraft.advancements.triggers.Criterion.CODEC.xmap(v -> v, v -> v);",
+            "Criterion#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_climate_bounded",
+            "net.minecraft.world.level.biome.Climate.ParameterPoint.CODEC.listOf(0, 4);",
+            "Climate$ParameterPoint#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_provider_unpinned",
+            r#"net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider.CODEC.fieldOf("log");"#,
+            "BlockStateProvider#CODEC",
+            &changed,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(member)
+                && failed[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{name}: {report}");
+        assert!(counts[0].0.contains(member), "{name}: {report}");
+        assert_eq!(counts[0].1, 1, "{name}: {report}");
+    }
+}
+
+/// The inherited helper builds a fresh product for registration. Its original
+/// counted operation remains the sole charge when DFU later observes a field.
+#[test]
+fn counted_uniform_loot_fields_register_fresh_builders_and_refuse_data() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-uniform-fields";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+
+    // A test-only parent helper drives both transports including malformed
+    // boxed inputs. The mod itself also exercises the inherited shim call.
+    let helper = s.dir.join(tag).join("helper");
+    let src = write_file(
+        &helper.join("fixture/LootTransport.java"),
+        r#"package fixture;
+import decaf.rt.Bridge;
+public final class LootTransport {
+    private static int route(String owner) {
+        String prefix = "net/minecraft/world/level/storage/loot/entries/";
+        int declaration = Bridge.declaredRoute(prefix + "UniformContainerBase", "uniformFields",
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;");
+        return Bridge.alias(declaration, prefix + owner);
+    }
+    public static Object boxed(String owner, Object... args) {
+        return Bridge.call(route(owner), null, args);
+    }
+    public static Object lane(String owner, Object arg) {
+        try {
+            return Bridge.object1(route(owner), 0, Bridge.linkHandle(arg));
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(arg);
+        }
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(s.dir.join("runtime"))
+        .arg("-d")
+        .arg(&helper)
+        .arg(src));
+    cp.push(helper);
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/LootFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.datafixers.Products.P4;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import com.mojang.serialization.codecs.RecordCodecBuilder.Instance;
+import com.mojang.serialization.codecs.RecordCodecBuilder.Mu;
+import java.util.Optional;
+import fixture.LootTransport;
+import net.minecraft.world.level.storage.loot.entries.SingleEntryContainerBase;
+@SuppressWarnings({{"rawtypes", "unchecked"}})
+public class LootFields {{
+    private static final String SINGLE = "SingleEntryContainerBase";
+    private static final String BASE = "UniformContainerBase";
+    private record Entry(String item, int weight, int quality, Optional<?> condition, Optional<?> modifier) {{}}
+    private abstract static class Access extends SingleEntryContainerBase {{
+        Access() {{ super(1, 0, Optional.empty(), Optional.empty()); }}
+        static P4<Mu<Entry>, Integer, Integer, Optional<?>, Optional<?>> fields(Instance<Entry> instance) {{
+            return (P4) SingleEntryContainerBase.uniformFields((Instance) instance);
+        }}
+    }}
+    private static MapCodec<Entry> saved;
+    private static MapCodec<Entry> registration() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(Codec.STRING.fieldOf("item").forGetter(Entry::item))
+                .and(Access.fields(i)).apply(i, Entry::new));
+    }}
+    public void onInitialize() {{
+        Instance<Entry> i = RecordCodecBuilder.instance();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "uniform_registration",
+        r#"
+        var first = Access.fields(i);
+        var second = Access.fields(i);
+        if (first == second || first.equals(second) || first.getClass() != P4.class)
+            throw new AssertionError("shared or foreign product");
+        java.util.Set<Object> fields = java.util.Set.of(first.t1(), first.t2(), first.t3(), first.t4(),
+                second.t1(), second.t2(), second.t3(), second.t4());
+        for (Object field : fields) if (field.getClass() != RecordCodecBuilder.class)
+            throw new AssertionError("foreign builder");
+        var boxed = LootTransport.boxed(BASE, i);
+        var lane = LootTransport.lane(BASE, i);
+        if (boxed == lane || boxed.getClass() != P4.class || lane.getClass() != P4.class)
+            throw new AssertionError("ABI");
+        saved = registration();
+        if (!saved.getClass().getName().equals("com.mojang.serialization.codecs.RecordCodecBuilder$2"))
+            throw new AssertionError("parent record");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let calls = hotspot_counts(&report);
+    assert_eq!(calls.len(), 2, "{report}");
+    let inherited = "SingleEntryContainerBase#uniformFields";
+    for (member, n) in [(inherited, 3), ("UniformContainerBase#uniformFields", 2)] {
+        assert!(
+            calls
+                .iter()
+                .any(|(key, count)| key.contains(member) && *count == n),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        ("uniform_unpinned", "Access.fields(i);", inherited, &changed),
+        ("uniform_null", "Access.fields(null);", inherited, &facts),
+        (
+            "uniform_wrong_type",
+            "LootTransport.boxed(SINGLE, new Object());",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_extra",
+            "LootTransport.boxed(SINGLE, i, i);",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_lane_wrong",
+            "LootTransport.lane(SINGLE, new Object());",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_sibling",
+            "LootTransport.boxed(\"LootPoolEntryContainer\", i);",
+            "LootPoolEntryContainer#uniformFields",
+            &facts,
+        ),
+        (
+            "uniform_keys",
+            "saved = registration(); saved.keys(JavaOps.INSTANCE).toList();",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_name",
+            "registration().toString();",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_parse",
+            "registration().codec().parse(JavaOps.INSTANCE, java.util.Map.of(\"item\", \"stone\"));",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_encode",
+            "registration().codec().encodeStart(JavaOps.INSTANCE, new Entry(\"stone\", 1, 0, Optional.empty(), Optional.empty()));",
+            inherited,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let reason = failed[0].as_str().unwrap();
+        assert!(
+            reason.contains(member) && reason.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let calls = hotspot_counts(&report);
+        assert_eq!(calls.len(), 1, "{name}: {report}");
+        assert!(calls[0].0.contains(member), "{name}: {report}");
+        assert_eq!(calls[0].1, 1, "{name}: {report}");
+    }
+}
+
+/// Both unknown inputs and the default-valued registration count separately.
+/// Even an absent input would read a counted fallback, so it must refuse.
+#[test]
+fn counted_float_defaults_are_getter_registrations_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-float-defaults";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let launch = |name, (max, fallback): (&str, &str), use_site: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/FloatFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.*;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.valueproviders.*;
+public class FloatFields {{
+    public FloatFields() {{}}
+    private FloatFields(FloatProvider a, FloatProvider b, FloatProvider c) {{ throw new AssertionError("eager constructor"); }}
+    private static FloatProvider getter(FloatFields v) {{ throw new AssertionError("eager getter"); }}
+    private static float limit() {{ return 2f; }}
+    private static MapCodec<FloatFields> fields() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, {max})).optionalFieldOf("a", ConstantFloat.of({fallback})).forGetter(FloatFields::getter),
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, 2f)).optionalFieldOf("b", ConstantFloat.of(0.05f)).forGetter(FloatFields::getter),
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, 30f)).optionalFieldOf("c", ConstantFloat.of(1f)).forGetter(FloatFields::getter)
+        ).apply(i, FloatFields::new));
+    }}
+    public void onInitialize() {{
+        {use_site}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let args = ("2f", "1f");
+    for (name, code, passes) in [
+        (
+            "float_register",
+            r#"if (fields() == null) throw new AssertionError();"#,
+            true,
+        ),
+        (
+            "float_keys",
+            "fields().keys(JavaOps.INSTANCE).toList();",
+            false,
+        ),
+        (
+            "float_missing",
+            "fields().codec().parse(JavaOps.INSTANCE, java.util.Map.of());",
+            false,
+        ),
+        (
+            "float_present",
+            r#"fields().codec().parse(JavaOps.INSTANCE, java.util.Map.of("a", 1f));"#,
+            false,
+        ),
+    ] {
+        let report = launch(name, args, code, &facts);
+        let failed = report["failed"].as_array().unwrap();
+        if passes {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            assert!(failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call com/mojang/serialization/Codec#optionalFieldOf"), "{name}: {report}");
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 3, "{name}: {report}");
+        for member in [
+            "FloatProviders#codec(FF)",
+            "ConstantFloat#of(F)",
+            "Codec#optionalFieldOf",
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 3),
+                "{name}: {report}"
+            );
+        }
+    }
+    for (name, args, code, surface) in [
+        ("float_surface", args, "fields();", &changed),
+        ("float_computed", ("limit()", "1f"), "fields();", &facts),
+        ("float_range", ("3f", "1f"), "fields();", &facts),
+        ("float_other_default", ("2f", "0f"), "fields();", &facts),
+        (
+            "float_escape",
+            args,
+            r#"var field = FloatProviders.codec(0f, 2f).optionalFieldOf("x", ConstantFloat.of(1f));"#,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, args, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call net/minecraft/util/valueproviders/FloatProviders#codec(FF)"), "{name}: {report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 2, "{name}: {report}");
+        for member in ["FloatProviders#codec(FF)", "ConstantFloat#of(F)"] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
-/// just captures the getter. No other producer receives this placeholder.
+/// just captures the getter. Other MapCodec fields still refuse on read.
 #[test]
 fn counted_structure_settings_map_codec_registers_only_its_final_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
@@ -7396,6 +9017,132 @@ public class DirectionCodec {{
 }
 
 #[test]
+fn pinned_registry_by_name_creates_fresh_codecs_and_counts_data_use() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "registry-by-name";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/RegistryCodec.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonPrimitive;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.registries.BuiltInRegistries;
+public class RegistryCodec {{
+    public void onInitialize() {{
+        Codec codec = BuiltInRegistries.SOUND_EVENT.byNameCodec();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "registry_codec",
+        r#"
+        Codec next = BuiltInRegistries.SOUND_EVENT.byNameCodec();
+        Codec defaulted = BuiltInRegistries.ITEM.byNameCodec();
+        var result = BuiltInRegistries.ITEM.byNameCodec().encodeStart(JsonOps.INSTANCE, net.minecraft.world.item.Items.DIAMOND_PICKAXE);
+        var expected = Codec.STRING.stable().flatComapMap(x -> x, com.mojang.serialization.DataResult::success)
+                .encodeStart(JsonOps.INSTANCE, "minecraft:diamond_pickaxe");
+        if (!result.getOrThrow().equals(expected.getOrThrow()) || result.lifecycle() != expected.lifecycle())
+            throw new AssertionError("vanilla item registry " + result);
+        if (codec == next || codec.equals(next) || codec == defaulted)
+            throw new AssertionError("byNameCodec reused a wrapper");
+        String shape = "String\\[comapFlatMapped\\]\\[comapFlatMapped\\]\\[mapResult WithLifecycle\\[(net\\.minecraft\\.core\\.Registry\\$\\$Lambda/0x[0-9a-f]+@[0-9a-f]+) \\1\\]\\]\\[flatComapMapped\\]";
+        Codec holders = BuiltInRegistries.SOUND_EVENT.holderByNameCodec();
+        Codec other = BuiltInRegistries.ITEM.holderByNameCodec();
+        if (holders == other || holders == codec || other == defaulted
+                || holders == BuiltInRegistries.SOUND_EVENT.holderByNameCodec())
+            throw new AssertionError("holderByNameCodec reused wrapper");
+        for (Codec value : new Codec[] {codec, next, defaulted, holders, other}) {
+            String text = value.toString();
+            if (!text.matches(shape) || !("Field[id: " + text + "]").equals(value.fieldOf("id").toString()))
+                throw new AssertionError(text);
+        }
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let local = launch(
+        "registry_capture",
+        r#"
+        var key = net.minecraft.resources.ResourceKey.createRegistryKey(
+                net.minecraft.resources.Identifier.parse("test:captured"));
+        net.minecraft.core.Registry registry = new net.minecraft.core.MappedRegistry(key,
+                com.mojang.serialization.Lifecycle.stable());
+        Codec first = registry.byNameCodec();
+        if (first == registry.byNameCodec() || first.getClass() != codec.getClass())
+            throw new AssertionError("expected fresh wrapper");
+        Codec dispatch = first.dispatch(x -> { throw new AssertionError("eager type"); },
+                x -> { throw new AssertionError("eager codec"); });
+        if (!dispatch.fieldOf("type").keys(com.mojang.serialization.JavaOps.INSTANCE)
+                .distinct().toList().equals(java.util.List.of("type")))
+            throw new AssertionError("dispatch field");
+        "#,
+        &facts,
+    );
+    assert_eq!(local["failed"], serde_json::json!([]), "{local}");
+    let counts = hotspot_counts(&local);
+    assert_eq!(counts.len(), 1, "{local}");
+    assert!(counts[0].0.contains("MappedRegistry#<init>"), "{local}");
+    let holder = launch(
+        "holder_decode",
+        r#"BuiltInRegistries.ITEM.holderByNameCodec().parse(JsonOps.INSTANCE, new JsonPrimitive("demo:type"));"#,
+        &facts,
+    );
+    assert_eq!(holder["failed"].as_array().unwrap().len(), 1, "{holder}");
+    let counts = hotspot_counts(&holder);
+    assert_eq!(counts.len(), 1, "{holder}");
+    assert!(
+        counts[0].0.contains("DefaultedRegistry#holderByNameCodec"),
+        "{holder}"
+    );
+    for (name, body) in [
+        (
+            "item_registry_unknown",
+            "((Codec)BuiltInRegistries.ITEM.byNameCodec()).encodeStart(JsonOps.INSTANCE, new Object());",
+        ),
+        (
+            "registry_decode",
+            r#"codec.parse(JsonOps.INSTANCE, new JsonPrimitive("demo:type"));"#,
+        ),
+        (
+            "registry_encode",
+            "codec.encodeStart(JsonOps.INSTANCE, new Object());",
+        ),
+    ] {
+        let report = launch(name, body, &facts);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{report}");
+        assert!(counts[0].0.contains("Registry#byNameCodec"), "{report}");
+        assert_eq!(counts[0].1, 1, "{report}");
+    }
+}
+
+#[test]
 fn pinned_tag_codec_round_trips_plain_identifiers() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
@@ -7441,6 +9188,31 @@ public class TagCodec {
             throw new AssertionError("plain identifier round trip");
         if (!codec.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:metals")).isError())
             throw new AssertionError("hashed syntax accepted by plain tag codec");
+        var blocks = net.minecraft.core.registries.Registries.BLOCK;
+        var dirt = TagKey.create(blocks, Identifier.parse("minecraft:dirt"));
+        var motion = net.minecraft.tags.BlockTags.BLOCKS_MOTION_NO_LEAVES;
+        var crops = net.minecraft.tags.BlockTags.CROPS;
+        if (crops != TagKey.create(blocks, Identifier.parse("minecraft:crops"))
+                || !"minecraft:crops".equals(crops.location().toString()))
+            throw new AssertionError("crops registry and location");
+        if (dirt != net.minecraft.tags.BlockTags.DIRT || motion != TagKey.create(blocks,
+                Identifier.parse("minecraft:blocks_motion_no_leaves"))
+                || !"minecraft:blocks_motion_no_leaves".equals(motion.location().toString()))
+            throw new AssertionError("interned 26.3 block tags");
+        var hashed = TagKey.hashedCodec(key);
+        var encoded = new JsonPrimitive("#test:metals");
+        if (hashed == TagKey.hashedCodec(key)
+                || !"ListCodec[String[comapFlatMapped]]".equals(hashed.listOf().toString())
+                || hashed.parse(JsonOps.INSTANCE, encoded).getOrThrow() != parsed
+                || !encoded.equals(hashed.encodeStart(JsonOps.INSTANCE, parsed).getOrThrow()))
+            throw new AssertionError("hashed tag round trip");
+        var missing = hashed.parse(JsonOps.INSTANCE, input).error().orElseThrow();
+        if (!"Not a tag id".equals(missing.message())
+                || !hashed.parse(JsonOps.INSTANCE, new JsonPrimitive("#test:BAD")).isError())
+            throw new AssertionError("expected invalid tag");
+        Object defaultId = hashed.parse(JsonOps.INSTANCE, new JsonPrimitive("#iron")).getOrThrow();
+        if (defaultId != TagKey.create(key, Identifier.parse("minecraft:iron")))
+            throw new AssertionError("default namespace");
     }
 }"##,
     );
@@ -13692,4 +15464,1159 @@ fn codecs_r5_overridden_method_reference_observations() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+#[test]
+fn fresh_enum_codec_optional_requires_a_verified_receiver() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "from-enum-optionals";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let helper = s.dir.join(tag).join("helper");
+    let src = write_file(
+        &helper.join("fixture/EnumTransport.java"),
+        r#"package fixture;
+import decaf.rt.Bridge;
+public final class EnumTransport {
+    public static Object create(boolean boxed, java.util.function.Supplier<?> supplier) {
+        int id = Bridge.declaredRoute("net/minecraft/util/StringRepresentable", "fromEnum",
+                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;");
+        if (boxed) return Bridge.call(id, null, new Object[]{supplier});
+        try {
+            return Bridge.object1(id, 0, Bridge.linkHandle(supplier));
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(supplier);
+        }
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(s.dir.join("runtime"))
+        .arg("-d")
+        .arg(&helper)
+        .arg(src));
+    cp.push(helper);
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/EnumFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.StringRepresentable;
+@SuppressWarnings({{"rawtypes", "unchecked"}})
+public class EnumFields {{
+    static int names, effects, initialized;
+    public enum Other implements StringRepresentable {{
+        FIRST;
+        static {{ initialized++; }}
+        @Override public String getSerializedName() {{ names++; return name(); }}
+    }}
+    static Mode[] effectful() {{ effects++; return Mode.values(); }}
+    public enum Mode implements StringRepresentable {{
+        AUTO, MANUAL;
+        @Override public String getSerializedName() {{ names++; return name(); }}
+    }}
+    private record Entry(Mode mode) {{}}
+    private static Codec<Mode> mode() {{ return StringRepresentable.fromEnum(Mode::values); }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let values = launch(
+        "small_values",
+        r#"
+        Codec<Mode> first = StringRepresentable.fromValues(EnumFields::effectful);
+        Codec<Mode> second = StringRepresentable.fromValues(EnumFields::effectful);
+        Codec<?> dispatched = first.dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        if (first == null || first == second || effects != 2 || names != 0 || dispatched == null
+                || !first.toString().startsWith("net.minecraft.util.StringRepresentable$StringRepresentableCodec@"))
+            throw new AssertionError("small values factory");
+        RuntimeException expected = new RuntimeException("supplier");
+        try {
+            StringRepresentable.<Mode>fromValues(() -> { throw expected; });
+            throw new AssertionError("missing supplier failure");
+        } catch (RuntimeException failure) { if (failure != expected) throw failure; }
+    "#,
+        &facts,
+    );
+    assert_eq!(values["failed"], serde_json::json!([]), "{values}");
+    assert!(hotspot_counts(&values).is_empty(), "{values}");
+    let larger = launch(
+        "large_values",
+        "StringRepresentable.fromValues(() -> new Mode[8]);",
+        &facts,
+    );
+    assert_eq!(larger["failed"].as_array().unwrap().len(), 1, "{larger}");
+    assert!(
+        hotspot_counts(&larger)
+            .iter()
+            .any(|(key, count)| key.contains("StringRepresentable#fromValues") && *count == 1),
+        "{larger}"
+    );
+    let unused = launch("enum_unused_unpinned", "mode();", &changed);
+    assert_eq!(unused["failed"], serde_json::json!([]), "{unused}");
+    assert!(
+        hotspot_counts(&unused)
+            .iter()
+            .any(|(k, v)| k.contains("StringRepresentable#fromEnum(") && *v == 1),
+        "{unused}"
+    );
+    let report = launch(
+        "enum_optional",
+        r#"int[] calls = new int[1];
+          StringRepresentable.fromEnum(() -> { calls[0]++; return Mode.values(); }).fieldOf("captured");
+          StringRepresentable.fromEnum(EnumFields::effectful).fieldOf("first");
+          StringRepresentable.fromEnum(EnumFields::effectful).fieldOf("second");
+          RuntimeException expected = new RuntimeException();
+          try {
+              StringRepresentable.<Mode>fromEnum(() -> { throw expected; });
+              throw new AssertionError("supplier skipped");
+          } catch (RuntimeException actual) {
+              if (actual != expected) throw new AssertionError("supplier exception changed");
+          }
+          if (calls[0] != 1 || effects != 2 || names != 0) throw new AssertionError("supplier timing");
+          if (initialized != 0) throw new AssertionError("eager initialization");
+          StringRepresentable.fromEnum(Other::values);
+          if (initialized != 1) throw new AssertionError("missed enum initialization");
+          for (boolean boxed : new boolean[]{true, false}) {
+              Codec<?> result = (Codec<?>) fixture.EnumTransport.create(boxed,
+                      () -> { calls[0]++; return Mode.values(); });
+              result.fieldOf("either");
+              try {
+                  fixture.EnumTransport.create(boxed, () -> { throw expected; });
+                  throw new AssertionError("transport skipped supplier");
+              } catch (RuntimeException actual) {
+                  if (actual != expected) throw new AssertionError("transport changed supplier exception");
+              }
+          }
+          if (calls[0] != 3 || names != 0) throw new AssertionError("transport supplier timing");
+          Codec<Mode> codec = mode();
+          if (codec == mode()) throw new AssertionError("shared factory result");
+          var modes = codec.listOf();
+          var fallback = java.util.List.of(Mode.AUTO);
+          if (modes == codec.listOf() || modes.getClass() != Codec.INT.listOf().getClass()
+                  || !modes.parse(JavaOps.INSTANCE, java.util.List.of()).getOrThrow().isEmpty()
+                  || modes.optionalFieldOf("modes", fallback).codec()
+                          .parse(JavaOps.INSTANCE, java.util.Map.of()).getOrThrow() != fallback)
+              throw new AssertionError("enum list default");
+          String first = codec.toString();
+          String next = codec.toString();
+          if (!first.equals(StringRepresentable.EnumCodec.class.getName() + "@"
+                          + Integer.toHexString(System.identityHashCode(codec)))
+                  || !first.equals(next) || first == next || codec.hashCode() != System.identityHashCode(codec))
+              throw new AssertionError("inherited enum Object methods");
+          if (!codec.optionalFieldOf("where", Mode.AUTO).toString().contains(first))
+              throw new AssertionError("optional field lost its original enum codec");
+          Codec<Entry> dispatch = codec.dispatch("type", e -> { throw new AssertionError("type applied"); },
+                  k -> { throw new AssertionError("codec applied"); });
+          if (!dispatch.toString().contains("Field[type: " + first + "]")
+                  || !dispatch.fieldOf("to").keys(JavaOps.INSTANCE).distinct().toList()
+                          .equals(java.util.List.of("to")))
+              throw new AssertionError("wrong enum dispatch");
+          MapCodec<Mode> required = codec.fieldOf("must");
+          MapCodec<java.util.Optional<Mode>> absent = codec.optionalFieldOf("maybe");
+          // DFU can expose the same key from both its encoder and decoder.
+          // Compare complete key streams with the same pinned parent defaults.
+          if (!required.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.fieldOf("must").keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong required field");
+          if (!absent.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.optionalFieldOf("maybe").keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong absent field");
+          if (!absent.codec().parse(JavaOps.INSTANCE, java.util.Map.of()).getOrThrow().isEmpty())
+              throw new AssertionError("absent optional field");
+          MapCodec<Mode> field = codec.optionalFieldOf("mode", Mode.AUTO);
+          if (!field.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.optionalFieldOf("mode", 1).keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong optional field");
+          MapCodec<Entry> map = RecordCodecBuilder.mapCodec(i ->
+              i.group(field.forGetter(Entry::mode)).apply(i, Entry::new));
+          if (!map.keys(JavaOps.INSTANCE).toList().contains("mode"))
+              throw new AssertionError("missing registration");"#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    for (name, body, member, surface) in [
+        (
+            "enum_optional_wrong_default",
+            r#"((Codec) mode()).optionalFieldOf("mode", "auto");"#,
+            optional,
+            &facts,
+        ),
+        (
+            "enum_optional_other",
+            r#"mode().lenientOptionalFieldOf("mode");"#,
+            "com/mojang/serialization/Codec#lenientOptionalFieldOf(",
+            &facts,
+        ),
+        (
+            "enum_required_unpinned",
+            r#"mode().fieldOf("mode");"#,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
+            &changed,
+        ),
+        (
+            "enum_optional_simple_unpinned",
+            r#"mode().optionalFieldOf("mode");"#,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
+            &changed,
+        ),
+        (
+            "enum_optional_unpinned",
+            r#"mode().optionalFieldOf("mode", Mode.AUTO);"#,
+            "net/minecraft/util/StringRepresentable#fromEnum(",
+            &changed,
+        ),
+        (
+            "enum_optional_data",
+            r#"mode().optionalFieldOf("mode", Mode.AUTO).codec().parse(
+            JavaOps.INSTANCE, java.util.Map.of("mode", "auto"));"#,
+            "com/mojang/serialization/Decoder#parse(",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        let counts = hotspot_counts(&report);
+        assert_eq!(failed.len(), 1, "{name} {report}");
+        assert_eq!(counts.len(), 1, "{name} {report}");
+        assert!(
+            counts.iter().any(|(k, v)| k.contains(member) && *v == 1),
+            "{name} {report}"
+        );
+    }
+}
+#[test]
+fn pinned_json_converter_preserves_prefix_and_record_identity() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "json-converter";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/Converter.java",
+            &format!(
+                r#"package probe;
+import net.minecraft.resources.FileToIdConverter;
+import net.minecraft.resources.Identifier;
+public class Converter {{
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch(
+        "converter_record",
+        r#"
+        String a = new String("textures");
+        String b = new String("textures");
+        var left = FileToIdConverter.json(a);
+        var right = FileToIdConverter.json(b);
+        var again = FileToIdConverter.json(a);
+        var different = FileToIdConverter.json("textures/other");
+        if (again == left || again.prefix() != a || !again.equals(left)
+                || left.equals(null) || left.equals(a) || left.equals(different))
+            throw new AssertionError("converter freshness and component inequality");
+        if (left.getClass() != FileToIdConverter.class || left == right
+                || !left.equals(right) || !right.equals(left)
+                || left.hashCode() != 31 * a.hashCode() + ".json".hashCode()
+                || !left.toString().equals("FileToIdConverter[prefix=textures, extension=.json]"))
+            throw new AssertionError("converter record");
+        if (left.prefix() != a || right.prefix() != b || left.prefix() != left.prefix()
+                || left.extension() != ".json" || left.extension() != right.extension())
+            throw new AssertionError("converter string identities");
+        var input = Identifier.parse("demo:foo/bar");
+        var file = left.idToFile(input);
+        if (!file.toString().equals("demo:textures/foo/bar.json") || !left.matches(file)
+                || !left.extensionMatches(file) || !left.prefixMatches(file) || left.matches(input)
+                || !input.equals(left.fileToId(file)))
+            throw new AssertionError("converter path round trip");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let altered = s.dir.join(tag).join("unpinned.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&altered, text).unwrap();
+    for (name, body, surface, error) in [
+        (
+            "converter_unpinned",
+            r#"FileToIdConverter.json("textures");"#,
+            &altered,
+            "unverified file converter",
+        ),
+        (
+            "converter_direct",
+            r#"new FileToIdConverter("textures", ".json");"#,
+            &facts,
+            "direct FileToIdConverter construction",
+        ),
+        (
+            "converter_null",
+            "FileToIdConverter.json(null);",
+            &facts,
+            "missing file converter prefix",
+        ),
+        (
+            "converter_path",
+            r#"FileToIdConverter.json("bad prefix");"#,
+            &facts,
+            "unsupported file converter resource path",
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failures = report["failed"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{report}");
+        assert!(failures[0].as_str().unwrap().contains(error), "{report}");
+        assert!(
+            !report["bridge_refusals"].as_array().unwrap().is_empty(),
+            "{report}"
+        );
+    }
+}
+#[test]
+fn counted_weighted_spawns_only_permit_a_record_getter() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-weighted-spawns";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/SpawnWeights.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.level.biome.MobSpawnSettings.SpawnerData;
+public class SpawnWeights {{
+    private record Entry(WeightedList<SpawnerData> list) {{}}
+    private static MapCodec<WeightedList<SpawnerData>> spawns() {{
+        return WeightedList.codec(SpawnerData.CODEC).optionalFieldOf("spawns",
+                WeightedList.<SpawnerData>builder().build());
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let factory = "WeightedList#codec(";
+    let builder = "WeightedList#builder(";
+    let build = "WeightedList$Builder#build(";
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    let all = [factory, builder, build, optional];
+    for (name, body, failure, expected, surface) in [
+        (
+            "weighted_spawns",
+            r#"var field = spawns();
+               MapCodec<Entry> map = RecordCodecBuilder.mapCodec(i ->
+                   i.group(field.forGetter(Entry::list)).apply(i, Entry::new));
+               if (map == null) throw new AssertionError("missing DFU record");"#,
+            None,
+            all.as_slice(),
+            &facts,
+        ),
+        (
+            "weighted_keys",
+            "spawns().keys(JavaOps.INSTANCE);",
+            Some(optional),
+            all.as_slice(),
+            &facts,
+        ),
+        (
+            "weighted_read",
+            "WeightedList.builder().build().isEmpty();",
+            Some(build),
+            &all[1..3],
+            &facts,
+        ),
+        (
+            "weighted_string",
+            "WeightedList.builder().build().toString();",
+            Some(build),
+            &all[1..3],
+            &facts,
+        ),
+        (
+            "weighted_add",
+            "WeightedList.<Integer>builder().add(42);",
+            Some(builder),
+            &all[1..2],
+            &facts,
+        ),
+        (
+            "weighted_other",
+            r#"WeightedList.codec(Codec.INT.fieldOf("tag")).optionalFieldOf("data", WeightedList.<Integer>builder().build());"#,
+            Some(factory),
+            &all[..3],
+            &facts,
+        ),
+        (
+            "weighted_direct",
+            r#"WeightedList.codec(SpawnerData.CODEC).fieldOf("spawns");"#,
+            Some(factory),
+            &all[..1],
+            &facts,
+        ),
+        (
+            "weighted_unpinned",
+            "WeightedList.builder().build();",
+            Some(builder),
+            &all[1..2],
+            &changed,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(
+            failed.len(),
+            usize::from(failure.is_some()),
+            "{name}: {report}"
+        );
+        if let Some(member) = failure {
+            let msg = failed[0].as_str().unwrap();
+            assert!(
+                msg.contains("unknown value from counted host call") && msg.contains(member),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), expected.len(), "{name}: {report}");
+        for member in expected {
+            assert!(
+                counts.iter().any(|(k, v)| k.contains(*member) && *v == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+    // Both calls have the same #705 key. The registration permission is
+    // attached to the first placeholder only.
+    let report = launch(
+        "weighted_shared_key",
+        r#"var original = WeightedList.codec(SpawnerData.CODEC);
+           var fallback = WeightedList.<SpawnerData>builder().build();
+           original.optionalFieldOf("first", fallback);
+           WeightedList.codec(Codec.INT.fieldOf("other")).optionalFieldOf("second", WeightedList.<Integer>builder().build());"#,
+        &facts,
+    );
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert!(failed[0].as_str().unwrap().contains(factory), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 4, "{report}");
+    for (member, count) in [(factory, 2), (builder, 2), (build, 2), (optional, 1)] {
+        assert!(
+            counts
+                .iter()
+                .any(|(k, v)| k.contains(member) && *v == count),
+            "{report}"
+        );
+    }
+}
+
+fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -> Value, &Path)) {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    if tag == "global-position" {
+        for name in [
+            "joml-1.10.9.jar",
+            "netty-buffer-4.2.16.Final.jar",
+            "netty-common-4.2.16.Final.jar",
+        ] {
+            cp.push(real_libs_dir().unwrap().join(name));
+        }
+    }
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name: &str, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CodecFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.world.level.levelgen.structure.placement.AbstractSpreadingStructurePlacement.*;
+import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadType;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessorType;
+import java.util.List;
+import java.util.Map;
+public class CodecFields {{
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    probe(&launch, &facts);
+}
+
+#[test]
+fn custom_stat_type_is_static_and_the_cache_lookup_counts() {
+    registration_probe("custom-stat", |launch, facts| {
+        let custom = launch(
+            "custom_stat_type",
+            r#"
+        var type = net.minecraft.stats.Stats.CUSTOM;
+        if (type == null || type != net.minecraft.stats.Stats.CUSTOM
+                || type == (Object) net.minecraft.stats.Stats.ITEM_USED)
+            throw new AssertionError("wrong custom stat type");
+        var id = net.minecraft.resources.Identifier.fromNamespaceAndPath("test","count");
+        net.minecraft.core.Registry.register(net.minecraft.core.registries.BuiltInRegistries.CUSTOM_STAT, id, id);
+        type.get(id, net.minecraft.stats.StatFormatter.DEFAULT);
+        "#,
+            facts,
+        );
+        assert_eq!(custom["failed"], serde_json::json!([]), "{custom}");
+        let counts = hotspot_counts(&custom);
+        assert_eq!(counts.len(), 2, "{custom}");
+        for member in ["StatFormatter#DEFAULT", "StatType#get("] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(member) && *n == 1),
+                "{custom}"
+            );
+        }
+    });
+}
+
+#[test]
+fn rgb_color_alternative_formats_both_operands_with_dfu() {
+    registration_probe("rgb-color", |launch, facts| {
+        let result = launch(
+            "rgb_alternative",
+            r#"
+            java.util.function.Function unused = x -> { throw new AssertionError("eager mapping"); };
+            Codec vector = Codec.FLOAT.listOf().comapFlatMap(unused, unused);
+            Codec rgb = Codec.withAlternative(Codec.INT, vector, unused);
+            Codec hex = Codec.STRING.comapFlatMap(unused, unused).xmap(unused, unused);
+            Codec expected = Codec.withAlternative(hex, rgb);
+            Codec actual = net.minecraft.util.ExtraCodecs.STRING_RGB_COLOR;
+            if (!expected.fieldOf("rgb").toString().equals(actual.fieldOf("rgb").toString())
+                   || !expected.withAlternative(Codec.INT).toString().equals(actual.withAlternative(Codec.INT).toString()))
+                throw new AssertionError("color codec");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("ExtraCodecs#STRING_RGB_COLOR") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn dye_codec_is_a_distinct_pinned_enum_with_lazy_fields() {
+    registration_probe("dye-codec", |launch, facts| {
+        let result = launch(
+            "dye_enum",
+            r#"
+            Codec<?> dye = net.minecraft.world.item.DyeColor.CODEC;
+            if (dye != net.minecraft.world.item.DyeColor.CODEC || dye == net.minecraft.core.Direction.CODEC
+                    || dye.getClass() != net.minecraft.util.StringRepresentable.EnumCodec.class)
+                throw new AssertionError("static dye codec identity");
+            String expected = dye.getClass().getName() + "@" + Integer.toHexString(dye.hashCode());
+            if (!("Field[color: " + expected + "]").equals(dye.fieldOf("color").toString())
+                    || dye.optionalFieldOf("color").codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent())
+                throw new AssertionError("dye codec fields");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (tag, body, surface, expected) in [
+            (
+                "dye_unpinned",
+                r#"net.minecraft.world.item.DyeColor.CODEC.optionalFieldOf("color");"#,
+                altered.as_path(),
+                "DyeColor#CODEC",
+            ),
+            (
+                "dye_parse",
+                r#"net.minecraft.world.item.DyeColor.CODEC.parse(JavaOps.INSTANCE, "white").result();"#,
+                facts,
+                "StringRepresentable$StringRepresentableCodec#decode",
+            ),
+        ] {
+            let report = launch(tag, body, surface);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(
+                report["failed"][0].as_str().unwrap().contains(expected),
+                "{report}"
+            );
+        }
+    });
+}
+
+#[test]
+fn loot_table_key_uses_resource_key_registration_defaults() {
+    registration_probe("loot-key", |launch, facts| {
+        let result = launch(
+            "loot_key",
+            r#"
+            var key = net.minecraft.world.level.storage.loot.LootTable.KEY_CODEC;
+            var optional = key.optionalFieldOf("table");
+            if (optional.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent()
+                    || !"Field[table: String[comapFlatMapped][xmapped]]".equals(key.fieldOf("table").toString()))
+                throw new AssertionError("loot table key");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("LootTable#KEY_CODEC") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn loot_condition_list_defers_its_element() {
+    registration_probe("condition-list", |launch, facts| {
+        let result = launch(
+            "condition_list",
+            r#"
+            var list = net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf();
+            // 26.3 LootItemCondition.<clinit> 0..23, Registry.referenceHolderWithLifecycle
+            // and DFU 10.0.21 KeyDispatchCodec. No modeled registry on the expected side.
+            String registry = "net.minecraft.core.Registry$$Lambda/id";
+            String byName = "String[comapFlatMapped][comapFlatMapped][mapResult WithLifecycle["
+                    + registry + " " + registry + "]][flatComapMapped]";
+            String function = "java.util.function.Function$$Lambda/id";
+            String expected = "ListCodec[KeyDispatchCodec[Field[type: " + byName + "] "
+                    + function + " " + function + "]]";
+            String pattern = "0x[0-9a-f]+@[0-9a-f]+";
+            String actual = list.toString();
+            if (!actual.equals(list.toString())
+                    || !actual.replaceAll(pattern,"id").equals(expected))
+                throw new AssertionError("condition name " + actual);
+            java.util.List<net.minecraft.world.level.storage.loot.predicates.LootItemCondition> fallback = java.util.List.of();
+            if (list.getClass() != Codec.INT.listOf().getClass()
+                    || !list.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()
+                    || list.optionalFieldOf("condition",fallback).codec().parse(JavaOps.INSTANCE,Map.of()).getOrThrow() != fallback)
+                throw new AssertionError("condition list");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("LootItemCondition#DIRECT_CODEC") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn registration_pairs_only_allow_getter_capture() {
+    registration_probe("registration-defaults", |launch, facts| {
+        let pairs = launch(
+            "registration_pairs",
+            r#"
+        ((Codec) net.minecraft.core.component.DataComponentMap.CODEC).optionalFieldOf(
+            "nbt", net.minecraft.core.component.DataComponentMap.EMPTY)
+            .forGetter(v -> { throw new AssertionError("component getter ran"); });
+        ((Codec) net.minecraft.world.level.saveddata.maps.MapDecorationType.CODEC).optionalFieldOf(
+            "mark", net.minecraft.world.level.saveddata.maps.MapDecorationTypes.TARGET_X)
+            .forGetter(v -> { throw new AssertionError("holder getter ran"); });
+        "#,
+            facts,
+        );
+        assert_eq!(pairs["failed"], serde_json::json!([]), "{pairs}");
+        let counts = hotspot_counts(&pairs);
+        assert_eq!(counts.len(), 5, "{pairs}");
+        for (member, count) in [
+            ("DataComponentMap#CODEC", 1),
+            ("DataComponentMap#EMPTY", 1),
+            ("MapDecorationType#CODEC", 1),
+            ("MapDecorationTypes#TARGET_X", 1),
+            ("Codec#optionalFieldOf", 2),
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, n)| k.contains(member) && *n == count),
+                "{pairs}"
+            );
+        }
+        for (name, body, member) in [
+            (
+                "registration_wrong_default",
+                r#"((Codec) net.minecraft.core.component.DataComponentMap.CODEC)
+            .optionalFieldOf("nbt", net.minecraft.world.level.saveddata.maps.MapDecorationTypes.TARGET_X);"#,
+                "DataComponentMap#CODEC",
+            ),
+            (
+                "registration_read_default",
+                r#"((Codec) net.minecraft.core.component.DataComponentMap.CODEC)
+            .optionalFieldOf("nbt", net.minecraft.core.component.DataComponentMap.EMPTY).codec();"#,
+                "Codec#optionalFieldOf",
+            ),
+        ] {
+            let report = launch(name, body, facts);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(
+                report["failed"][0].as_str().unwrap().contains(member),
+                "{report}"
+            );
+        }
+    });
+}
+
+#[test]
+fn processor_list_name_matches_dfu_composition() {
+    registration_probe("processor-name", |launch, facts| {
+        let processor = launch(
+            "processor_name",
+            r#"
+        Codec<?> dispatch = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_PROCESSOR.byNameCodec()
+            .dispatch("processor_type", x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        Codec<Object> list = dispatch.listOf().xmap(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        Codec<?> direct = Codec.withAlternative(list.fieldOf("processors").codec(), list);
+        String expected = "Field[x: RegistryFileCodec[" + net.minecraft.core.registries.Registries.PROCESSOR_LIST + " " + direct + "]]";
+        String actual = StructureProcessorType.LIST_CODEC.fieldOf("x").toString();
+        String pattern = "0x[0-9a-f]+@[0-9a-f]+";
+        if (!actual.equals(StructureProcessorType.LIST_CODEC.fieldOf("x").toString())
+                || !actual.replaceAll(pattern,"id").equals(expected.replaceAll(pattern,"id")))
+            throw new AssertionError(actual + " != " + expected);
+        "#,
+            facts,
+        );
+        assert_eq!(processor["failed"], serde_json::json!([]), "{processor}");
+        let counts = hotspot_counts(&processor);
+        assert_eq!(counts.len(), 1, "{processor}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("StructureProcessorType#LIST_CODEC") && *n == 2),
+            "{processor}"
+        );
+    });
+}
+
+#[test]
+fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
+    registration_probe("patch-spreading", |launch, facts| {
+        let patch = launch(
+            "empty_patch",
+            r#"
+        DataComponentPatch empty = DataComponentPatch.EMPTY;
+        if (empty == null || empty != DataComponentPatch.EMPTY
+                || empty.getClass() != DataComponentPatch.class || !empty.isEmpty()
+                || empty.size() != 0 || !"{}".equals(empty.toString()))
+            throw new AssertionError("wrong empty patch");
+        var field = ((Codec)DataComponentPatch.CODEC).optionalFieldOf("components", empty);
+        if (field.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != empty)
+            throw new AssertionError("changed default");
+        "#,
+            facts,
+        );
+        assert_eq!(patch["failed"], serde_json::json!([]), "{patch}");
+        let counts = hotspot_counts(&patch);
+        assert_eq!(counts.len(), 1, "{patch}");
+        assert!(counts[0].0.contains("DataComponentPatch#CODEC"), "{patch}");
+        let placement = launch(
+            "spreading_defaults",
+            r#"
+        var reduction = ((Codec) FrequencyReductionMethod.CODEC).optionalFieldOf("key", FrequencyReductionMethod.DEFAULT);
+        var spread = ((Codec) RandomSpreadType.CODEC).optionalFieldOf("key", RandomSpreadType.LINEAR);
+        if (!reduction.keys(JavaOps.INSTANCE).toList().equals(Codec.INT.optionalFieldOf("key", 4).keys(JavaOps.INSTANCE).toList())
+                || reduction.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != FrequencyReductionMethod.DEFAULT
+                || spread.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != RandomSpreadType.LINEAR)
+            throw new AssertionError("wrong enum default");
+        for (MapCodec m : new MapCodec[]{ExclusionZone.CODEC.optionalFieldOf("key"),
+                StructureProcessorType.LIST_CODEC.optionalFieldOf("key")}) {
+            if (!m.keys(JavaOps.INSTANCE).toList().equals(List.of("key"))
+                    || !java.util.Optional.empty().equals(m.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow()))
+                throw new AssertionError("wrong missing field");
+        }
+        "#,
+            facts,
+        );
+        assert_eq!(placement["failed"], serde_json::json!([]), "{placement}");
+        let counts = hotspot_counts(&placement);
+        assert_eq!(counts.len(), 4, "{placement}");
+        for key in [
+            "FrequencyReductionMethod#CODEC",
+            "RandomSpreadType#CODEC",
+            "ExclusionZone#CODEC",
+            "StructureProcessorType#LIST_CODEC",
+        ] {
+            assert!(
+                counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
+                "{placement}"
+            );
+        }
+        let present = launch(
+            "patch_present",
+            r#"((Codec)DataComponentPatch.CODEC).optionalFieldOf("p", DataComponentPatch.EMPTY)
+            .codec().parse(JavaOps.INSTANCE, Map.of("p", 1));"#,
+            facts,
+        );
+        assert_eq!(present["failed"].as_array().unwrap().len(), 1, "{present}");
+        assert!(
+            present["failed"][0]
+                .as_str()
+                .unwrap()
+                .contains("DataComponentPatch#CODEC"),
+            "{present}"
+        );
+        let work = tempfile::tempdir().unwrap();
+        let changed = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        for (name, body) in [
+            ("patch_unverified", "DataComponentPatch.EMPTY.isEmpty();"),
+            (
+                "placement_unverified",
+                "StructureProcessorType.LIST_CODEC.optionalFieldOf(\"key\");",
+            ),
+        ] {
+            let report = launch(name, body, &changed);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(!hotspot_counts(&report).is_empty(), "{report}");
+        }
+    });
+}
+
+#[test]
+fn registry_leaf_names_follow_the_live_dfu_wrappers() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "registry-leaf-names";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CodecFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.UUIDUtil;
+import java.util.List;
+import java.util.Map;
+public class CodecFields {{
+    private static Codec<BlockState> stored;
+    private record States(BlockState in, BlockState out) {{}}
+    private static Codec<BlockState> read() {{ return stored; }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let names = launch(
+        "registry_leaf_names",
+        r#"
+        Codec<?> item = net.minecraft.world.item.Item.CODEC;
+        Codec<?> particle = net.minecraft.core.particles.ParticleTypes.CODEC;
+        // javap 26.3 Registry.referenceHolderWithLifecycle, ExtraCodecs$4 and
+        // the three static initializers. DFU 10.0.21 Codec$1 (stable) delegates toString.
+        String registry = "net.minecraft.core.Registry$$Lambda/id";
+        String byName = "String[comapFlatMapped][comapFlatMapped][mapResult WithLifecycle["
+                + registry + " " + registry + "]][flatComapMapped]";
+        String function = "java.util.function.Function$$Lambda/id";
+        String dispatch = ": " + byName + "] " + function + " " + function + "]";
+        String itemReference = byName + "[flatXmapped]";
+        String particleReference = "KeyDispatchCodec[Field[type" + dispatch;
+        String blockReference = "EitherCodec[first=" + byName + ", second=KeyDispatchCodec[Field[id"
+                + dispatch + "][xmapped]";
+        String direct = net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").toString();
+        String holder = net.minecraft.sounds.SoundEvent.CODEC.fieldOf("event").toString();
+        String expectedSound = "Field[event: RegistryFileCodec[" + net.minecraft.core.registries.Registries.SOUND_EVENT
+                + " " + direct.substring("Field[event: ".length(), direct.length() - 1) + "]]";
+        if (!holder.equals(expectedSound)) throw new AssertionError(holder + " != " + expectedSound);
+        String template = net.minecraft.world.item.ItemStackTemplate.CODEC.toString();
+        String components = net.minecraft.core.component.DataComponentPatch.CODEC.fieldOf("components").toString();
+        if (!template.contains(item.fieldOf("id").toString())
+                || !template.contains(components.substring("Field[components: ".length(), components.length() - 1)))
+            throw new AssertionError("template shares item and patch identities: " + template + " / " + components);
+        String pattern = "0x[0-9a-f]+@[0-9a-f]+";
+        var actual = List.of(item.fieldOf("x"), particle.fieldOf("x"), BlockState.CODEC.fieldOf("x"));
+        var expected = List.of(itemReference, particleReference, blockReference);
+        for (int i = 0; i < actual.size(); ++i) {
+            String name = actual.get(i).toString();
+            if (!name.equals(actual.get(i).toString())
+                    || !name.replaceAll(pattern, "id").equals("Field[x: " + expected.get(i) + "]"))
+                throw new AssertionError(name + " != " + expected.get(i));
+        }
+        if (!net.minecraft.world.level.levelgen.material.rule.MaterialRule.CODEC.listOf()
+                .parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()
+                || !net.minecraft.world.level.levelgen.material.condition.MaterialCondition.CODEC
+                .fieldOf("m").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("m"))
+                || !net.minecraft.sounds.SoundEvent.CODEC.optionalFieldOf("s")
+                .keys(JavaOps.INSTANCE).toList().equals(List.of("s")))
+            throw new AssertionError("expected lazy fields");
+        "#,
+        &facts,
+    );
+    assert_eq!(names["failed"], serde_json::json!([]), "{names}");
+    let counts = hotspot_counts(&names);
+    assert_eq!(counts.len(), 8, "{names}");
+    assert!(
+        counts
+            .iter()
+            .any(|(k, n)| k.contains("SoundEvent#CODEC") && *n == 2),
+        "{names}"
+    );
+    for key in [
+        "DataComponentPatch#CODEC",
+        "Item#CODEC",
+        "ParticleTypes#CODEC",
+        "BlockState#CODEC",
+        "MaterialRule#CODEC",
+        "MaterialCondition#CODEC",
+        "SoundEvent#DIRECT_CODEC",
+    ] {
+        assert!(
+            counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
+            "{names}"
+        );
+    }
+}
+
+#[test]
+fn vector3f_alternative_keeps_the_original_dfu_name() {
+    registration_probe("vector-codec", |launch, facts| {
+        let result = launch(
+            "vector_name",
+            r#"
+            java.util.function.Function unused = value -> { throw new AssertionError("eager mapping"); };
+            Codec expected = Codec.FLOAT.listOf().comapFlatMap(unused, unused);
+            Codec actual = net.minecraft.util.ExtraCodecs.VECTOR3F;
+            if (!Codec.withAlternative(Codec.INT, expected, unused).toString()
+                    .equals(Codec.withAlternative(Codec.INT, actual, unused).toString()))
+                throw new AssertionError("vector alternative");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(
+            hotspot_counts(&result)
+                .iter()
+                .any(|(k, n)| k.contains("ExtraCodecs#VECTOR3F") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn nested_structure_set_names_and_holder_set_capture() {
+    registration_probe("structure-set", |launch, facts| {
+        let result = launch(
+            "structure_set",
+            r#"
+            Codec<Object> s = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_TYPE.byNameCodec()
+                    .dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+            Codec<Object> file = Codec.of(s, s, "RegistryFileCodec[" + net.minecraft.core.registries.Registries.STRUCTURE + " " + s + "]");
+            Codec<Object> p = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_PLACEMENT.byNameCodec()
+                    .dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+            Codec<Object> entry = RecordCodecBuilder.create(i -> i.group(
+                    file.fieldOf("structure").forGetter((Object o) -> o),
+                    net.minecraft.util.ExtraCodecs.POSITIVE_INT.fieldOf("weight").forGetter((Object o) -> 1)
+            ).apply(i, (left, right) -> { throw new AssertionError(); }));
+            Codec<Object> set = RecordCodecBuilder.create(i -> i.group(
+                    entry.listOf().fieldOf("structures").forGetter((Object o) -> List.of(o)),
+                    p.fieldOf("placement").forGetter((Object o) -> o)
+            ).apply(i, (left, right) -> { throw new AssertionError(); }));
+            var direct = net.minecraft.world.level.levelgen.structure.StructureSet.DIRECT_CODEC;
+            String outer = "net.minecraft.world.level.levelgen.structure.StructureSet";
+            String inner = outer + "$StructureSelectionEntry";
+            String actual = direct.fieldOf("x").toString();
+            String id = "0x[0-9a-f]+@[0-9a-f]+";
+            String expected = set.fieldOf("x").toString();
+            if (!actual.equals(direct.fieldOf("x").toString()) || !actual.contains(inner + "$$Lambda")
+                    || !actual.contains(outer + "$$Lambda")
+                    || !actual.replace(inner,"probe.CodecFields").replace(outer,"probe.CodecFields")
+                            .replaceAll(id, "id").equals(expected.replaceAll(id, "id")))
+                throw new AssertionError(actual + " != " + expected);
+            var key = net.minecraft.core.registries.Registries.STRUCTURE_SET;
+            var first = net.minecraft.core.registries.codec.RegistryCodecs.holderSet(key, direct);
+            if (first == null || first == net.minecraft.core.registries.codec.RegistryCodecs.holderSet(key, direct))
+                throw new AssertionError("holder set identity");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("StructureSet#DIRECT_CODEC") && *n == 1),
+            "{result}"
+        );
+        assert!(
+            !counts
+                .iter()
+                .any(|(k, _)| k.contains("RegistryCodecs#holderSet")),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn global_pos_shares_its_pinned_record_and_builder_input() {
+    registration_probe("global-position", |launch, facts| {
+        let result = launch(
+            "position_record",
+            r#"
+            var codec = net.minecraft.core.GlobalPos.CODEC;
+            var map = net.minecraft.core.GlobalPos.MAP_CODEC;
+            if (codec != net.minecraft.core.GlobalPos.CODEC || map != net.minecraft.core.GlobalPos.MAP_CODEC
+                    || ((MapCodec.MapCodecCodec<?>)codec).codec() != map
+                    || !map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("dimension", "pos"))
+                    || !codec.toString().contains("net.minecraft.core.GlobalPos$$Lambda"))
+                throw new AssertionError("position codec " + codec);
+            var builder = net.minecraft.core.component.DataComponentType.<net.minecraft.core.GlobalPos>builder();
+            if (builder.persistent(codec) != builder || builder.build().codec() != codec)
+                throw new AssertionError("captured position");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
+    });
 }

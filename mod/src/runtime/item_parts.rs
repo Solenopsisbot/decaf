@@ -1320,6 +1320,8 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
         return None;
     }
     let id = match r.name.as_str() {
+        // Stats.<clinit> bci 88..96 binds CUSTOM to CUSTOM_STAT.
+        "CUSTOM" => "custom",
         "ITEM_CRAFTED" => "crafted",
         "ITEM_USED" => "used",
         "ITEM_BROKEN" => "broken",
@@ -1399,6 +1401,11 @@ pub(crate) fn invoke_helper<H: Host>(
         return item_entity_call(rt, r, receiver, args);
     }
     if let Some(stat_type) = key.strip_prefix("game/stat-type/") {
+        // CUSTOM indexes Identifiers by identity. Item resolution below
+        // cannot establish a Stat or its formatter for this registry.
+        if stat_type == "minecraft:custom" {
+            return Ok(None);
+        }
         if r.owner == STAT_TYPE
             && r.name == "get"
             && r.descriptor == "(Ljava/lang/Object;)Lnet/minecraft/stats/Stat;"

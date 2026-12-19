@@ -112,6 +112,11 @@ public final class Probe {
 }
 "#,
     );
+    sources.insert(
+        "net/minecraft/network/codec/StreamCodec.java",
+        "package net.minecraft.network.codec; public interface StreamCodec {}",
+    );
+    sources.insert("net/minecraft/network/codec/ByteBufCodecs.java", "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec VAR_INT = null; }");
     // Game and Gson stubs: compiled to type-check Main, excluded from the jar.
     sources.insert(
         "net/minecraft/core/component/DataComponentType.java",
@@ -119,8 +124,7 @@ public final class Probe {
 public interface DataComponentType<T> {
     static <T> Builder<T> builder() { return null; }
     interface Builder<T> {
-        Builder<T> persistent(Object codec);
-        Builder<T> networkSynchronized(Object codec);
+        Builder<T> networkSynchronized(net.minecraft.network.codec.StreamCodec codec);
         Builder<T> cacheEncoding();
         DataComponentType<T> build();
     }
@@ -198,7 +202,7 @@ public final class Main {
         // setter must answer the builder (`Objects.requireNonNull` refuses null).
         DataComponentType.Builder<Object> builder = DataComponentType.builder();
         Probe.check("component-builder", builder != null);
-        builder = builder.persistent("codec").networkSynchronized("stream").cacheEncoding();
+        builder = builder.networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT).cacheEncoding();
         Probe.check("component-value", builder.build() != null);
 
         // A codec bootstrap asks Gson for an adapter and checks it is present.
@@ -244,6 +248,8 @@ fn composition_and_constructor_references_keep_their_values() {
         &[
             "demo/Probe.class",
             "demo/Thing.class",
+            "net/minecraft/network/codec/StreamCodec.class",
+            "net/minecraft/network/codec/ByteBufCodecs.class",
             "net/minecraft/core/BlockPos.class",
             "net/minecraft/core/component/DataComponentType.class",
             "net/minecraft/core/component/DataComponentType$Builder.class",

@@ -3883,6 +3883,11 @@ pub trait Host {
     /// no declaration table ignores it.
     fn note_content_builder(&mut self, _event: ContentBuilderEvent) {}
 
+    /// Whether a component builder has an input from which build can derive its stream codec.
+    fn component_buildable(&self, _builder: &str) -> Option<bool> {
+        None
+    }
+
     /// The runtime constructed `instance`, the object of declaration `declaration` (0 for the
     /// first, counting only `class`'s own declarations of `kind`) of the entrypoint `kind`
     /// (`main`, `client`...) whose class is `class` (internal name): the object a loader's own
@@ -4920,6 +4925,13 @@ pub struct StdHost {
     /// (`FabricRegistryBuilder.buildAndRegister`), by id: the only ones whose
     /// every entry the host saw registered (`registry_contents.rs`).
     jar_registries: BTreeSet<String>,
+    /// Verified root additions made by class initialization mixins.
+    root_additions: Vec<String>,
+    /// Root entries and deferred loaders installed by registerSimple, in
+    /// insertion order. Never mix these with a jar registry named minecraft:root.
+    simple_registries: Vec<fabric_registry::SimpleRegistry>,
+    block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
+    root_add_hooks_exposed: bool,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5414,6 +5426,10 @@ impl StdHost {
             deferred_bus_registered: BTreeSet::new(),
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
+            root_additions: Vec::new(),
+            simple_registries: Vec::new(),
+            block_entity_holders: Vec::new(),
+            root_add_hooks_exposed: false,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -8812,6 +8828,13 @@ impl StdHost {
         {
             return None;
         }
+        if let Some(target) = receiver.or_else(|| args.first())
+            && let Some(id) = host_registry::registry_id(target)
+            && self.simple_registry(id).is_some()
+            && !self.accept_simple_registration(r, target, args)
+        {
+            return None;
+        }
         let registration_info = receiver.is_some()
             && r.descriptor
                 == "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;Lnet/minecraft/core/RegistrationInfo;)Lnet/minecraft/core/Holder$Reference;";
@@ -8847,7 +8870,9 @@ impl StdHost {
             (!namespace.is_empty() && !path.is_empty()).then(|| format!("{namespace}:{path}"))
         })?;
         let value = args.get(value_index).cloned().unwrap_or(Value::Void);
-        if self.rule_registration_conflict(registry, &id, &value) {
+        if self.block_entity_conflict(registry, &id, &value)
+            || self.rule_registration_conflict(registry, &id, &value)
+        {
             return None;
         }
         if registry == vanilla_entity_types::REGISTRY
@@ -8919,7 +8944,10 @@ impl StdHost {
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
-        Some(holder_return.unwrap_or(value))
+        Some(match holder_return {
+            Some(holder) => self.block_entity_holder(registry, &value).unwrap_or(holder),
+            None => value,
+        })
     }
 
     /// The unknown-call key of a registration whose builder record does not know a value its
@@ -10872,6 +10900,10 @@ impl Host for StdHost {
         ordinal: usize,
     ) -> Option<Value> {
         self.fabric_entrypoint_object(kind, class, Some(requested), ordinal)
+    }
+
+    fn component_buildable(&self, builder: &str) -> Option<bool> {
+        self.content_builders.buildable(builder)
     }
 
     fn note_content_builder(&mut self, event: ContentBuilderEvent) {
@@ -12914,11 +12946,17 @@ impl Host for StdHost {
                 self.next_fabric_event = self.next_fabric_event.saturating_add(1);
                 Ok(event)
             }
-            // Fabric's per-registry entry-added event: `event(registry)` names
-            // the one event for that registry (the loader keeps a map of them;
-            // this host names the registry in the marker). The game does not
-            // fire it here, so a listener on it is recorded as an event the
-            // game never fires rather than invented.
+            // allEntries registers its callback before walking existing entries.
+            (
+                "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback",
+                "allEntries",
+                _,
+            ) => {
+                if let Some(registry) = args.first() {
+                    self.expose_registry_hooks(registry);
+                }
+                self.unknown_host_call(r)
+            }
             (
                 "net/fabricmc/fabric/api/event/registry/RegistryEntryAddedCallback",
                 "event",
@@ -12931,6 +12969,7 @@ impl Host for StdHost {
                     if registry.kind() == HostKind::Registry
                         && host_registry::registry_class(registry.key()).is_some() =>
                 {
+                    self.expose_registry_hooks(&args[0]);
                     Ok(host_events::fabric_registry_event(registry.key()))
                 }
                 _ => self.unknown_host_call(r),
@@ -14150,6 +14189,9 @@ impl Host for StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Result<Value, NativeError> {
+        if matches!(r.name.as_str(), "fabric_getAddObjectEvent" | "addAlias") {
+            self.expose_registry_hooks(receiver);
+        }
         unknown_observation::check_host(self, r, Some(receiver), args)?;
         if let Value::Host(handle) = receiver
             && handle.kind() == HostKind::CauldronLevels
@@ -14220,6 +14262,11 @@ impl Host for StdHost {
         self.record(r, Some(receiver), args);
         if let Some(result) = self.rule_instance(r, receiver, args) {
             return result;
+        }
+        if args.is_empty()
+            && let Some(value) = self.content_builders.component_getter(r, receiver)
+        {
+            return Ok(value);
         }
         if let Some(value) = bootstrap_constants::virtual_call(receiver, r) {
             return Ok(value);
@@ -18258,7 +18305,7 @@ impl Host for StdHost {
                 if host_registry::is_root_registry(receiver) {
                     return self.unknown_host_call(r);
                 }
-                if !self.jar_registries.contains(&id) {
+                if !self.jar_registries.contains(&id) && !self.simple_registry_complete(receiver) {
                     self.unknown_host_call(r)?;
                 }
                 let values = registry_contents::values(self, &id);
@@ -18277,6 +18324,13 @@ impl Host for StdHost {
                 descriptor,
             ) if host_ids::is_resource_key(receiver) || host_ids::is_tag_key(receiver) => {
                 let tag = owner == "net/minecraft/tags/TagKey";
+                if !tag
+                    && descriptor == "()Lnet/minecraft/resources/Identifier;"
+                    && matches!(name, "identifier" | "registry")
+                    && self.simple_registry_key(receiver)
+                {
+                    return self.unknown_host_call(r);
+                }
                 let answer = match (name, descriptor) {
                     (
                         "identifier" | "location",
@@ -35141,6 +35195,19 @@ impl<H: Host> Runtime<'_, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
+        // A caller can discard the counted fluent result and still use the
+        // original receiver. Its old codec can no longer answer a later build.
+        if ContentBuilderEvent::is_codec_setter(r)
+            && let Some(Value::Host(handle)) = receiver
+            && handle.kind() == HostKind::JarObject
+            && handle.class() == Some(r.owner.as_str())
+        {
+            self.host
+                .note_content_builder(ContentBuilderEvent::CountedCodec {
+                    builder: handle.key().to_owned(),
+                    network: r.name == "networkSynchronized",
+                });
+        }
         if matches!(
             r.owner.as_str(),
             "java/lang/StringBuilder" | "java/lang/StringBuffer"
@@ -37688,9 +37755,6 @@ impl<H: Host> Runtime<'_, H> {
             .and_then(|receiver| stream_codec::instance_call(r, receiver, args, neoforge_game))
         {
             return value.map(Some);
-        }
-        if let Some(value) = self.invoke_game_codec_factory(r) {
-            return Ok(Some(value));
         }
         // A value-component builder is a fluent game object. Bootstrap code
         // only needs the builder to exist (`Objects.requireNonNull` refuses a

@@ -13,12 +13,13 @@
 //!
 //! * `Registry`: key one digit for what the host knows of its implementation
 //!   (`0` only a `Registry`, `1` a `MappedRegistry`, `2` a
-//!   `DefaultedMappedRegistry`, `3` the root `MappedRegistry`) followed by
-//!   the registry's id. One object per
-//!   registry key, so canonical. Its exact class is not known, so the class
-//!   is unknown ([`ClassRule::Unknown`](crate::runtime::host_ref::ClassRule)):
-//!   `getClass()` is counted, `instanceof` answers from the types it surely
-//!   is. A vanilla built-in registry is a `MappedRegistry` (a
+//!   `DefaultedMappedRegistry`, `3` the root `MappedRegistry`, `4` a
+//!   `MappedRegistry` created by `registerSimple`) followed by the registry's
+//!   id. Each key is canonical. The separate discriminant for simple
+//!   registries avoids aliasing a Fabric builder using the same id.
+//!   For `0` the exact class is unknown. Calls to `getClass()` count and
+//!   `instanceof` answers from the types the registry surely is.
+//!   A vanilla built-in registry is a `MappedRegistry` (a
 //!   `DefaultedMappedRegistry` for the ten defaulted ones), and so is one
 //!   Fabric's `FabricRegistryBuilder.create`/`createDefaulted` built
 //!   (fabric-registry-sync 8.0.4 bytecode); NeoForge's own only a `Registry`.
@@ -170,6 +171,9 @@ fn declared_instance_of(
 pub(crate) const ONLY_REGISTRY: char = '0';
 pub(crate) const MAPPED: char = '1';
 pub(crate) const DEFAULTED_MAPPED: char = '2';
+/// A loader-created mapped registry installed in the root. A separate
+/// builder using the same resource id has no claim to this identity.
+pub(crate) const SIMPLE_MAPPED: char = '4';
 
 /// BuiltInRegistries.REGISTRY is the root MappedRegistry. It isn't one of
 /// its own entries. A custom builder using the same id must not acquire
@@ -253,7 +257,7 @@ pub(crate) fn registry_class(key: &str) -> Option<&'static str> {
     match key.chars().next() {
         Some(DEFAULTED_MAPPED) => Some(DEFAULTED_MAPPED_REGISTRY),
         _ if key == ROOT_HANDLE => Some(MAPPED_REGISTRY),
-        Some(MAPPED) => Some(MAPPED_REGISTRY),
+        Some(MAPPED | SIMPLE_MAPPED) => Some(MAPPED_REGISTRY),
         _ => None,
     }
 }
@@ -304,7 +308,7 @@ pub(crate) fn registry_types(key: &str) -> &'static [&'static str] {
     match key.chars().next() {
         Some(DEFAULTED_MAPPED) => DEFAULTED_TYPES,
         _ if key == ROOT_HANDLE => BUILT_IN_TYPES,
-        Some(MAPPED) => BUILT_IN_TYPES,
+        Some(MAPPED | SIMPLE_MAPPED) => BUILT_IN_TYPES,
         _ => REGISTRY_TYPES,
     }
 }
@@ -1032,8 +1036,8 @@ impl crate::runtime::StdHost {
     /// `get_static` stays counted. A dynamic `ResourceKey.create(...)` for an unmodeled static
     /// key's id is unpinned (matching real MC whenever the declaring class has not been
     /// initialized yet, and differing only if real bootstrap already ran `<clinit>` on that
-    /// class). The same boundary applies to unmodeled static `TagKey` classes (e.g. `BlockTags`,
-    /// `ItemTags`) whose fields are not in `vanilla_values::ENTITY_TYPE_TAG_NAMES`.
+    /// class). The same boundary applies to unmodeled static `TagKey` fields
+    /// outside `vanilla_values::is_static_tag_key`.
     pub fn is_strongly_reachable_handle(&self, handle: &HostRef) -> bool {
         let neoforge = self.neoforge_game_classes.unwrap_or(false);
         match handle.kind() {
@@ -1046,6 +1050,8 @@ impl crate::runtime::StdHost {
             HostKind::OpaqueCodec => {
                 crate::runtime::host_codec::is_static_game_codec_handle(handle, neoforge)
             }
+            // Only CompoundTag.CODEC is a static field among attachment-codec nodes.
+            HostKind::ModelledCodec => handle.key() == crate::runtime::host_codec::COMPOUND_TAG_KEY,
             // Loader singletons (`FMLLoader.current` `AtomicReference` on NeoForge only).
             HostKind::LoaderSingleton => {
                 neoforge && handle.key() == "net/neoforged/fml/loading/FMLLoader"
@@ -1063,10 +1069,14 @@ impl crate::runtime::StdHost {
                     || crate::runtime::host_registry_holder::vanilla_block_or_item(&registry, &location)
                     // MappedRegistry retains the key as well as its Identifier.
                     || (!neoforge && self.fabric_rules.holds_key(&registry, &location))
+                    || (registry == "minecraft:root" && self.simple_registry(&location).is_some())
+                    || (self.simple_registry(&registry).is_some()
+                        && self.observed_registry_entry(&registry, &location).is_some())
             }),
-            // Static `BuiltInRegistries.*` (and `NeoForgeRegistries.*` on NeoForge only).
+            // Static built-ins and registries retained in the live root.
             HostKind::Registry => handle.key().get(1..).is_some_and(|id| {
                 handle.key() == ROOT_HANDLE
+                    || self.is_simple_registry(&Value::Host(handle.clone()))
                     || crate::runtime::vanilla_registries::is_built_in(id)
                     || (neoforge && crate::runtime::neoforge_registries::is_built_in(id))
             }),
@@ -1096,9 +1106,10 @@ impl crate::runtime::StdHost {
                     )
             }
             HostKind::GameRuleCategory => self.verified_rule_handle(handle),
+            HostKind::GameRegistryObject => handle.key() == "game/stat-type/minecraft:custom",
             // GameRuleEventsImpl.VALUE_UPDATES retains the event for the session.
             HostKind::FabricEvent => !neoforge && crate::runtime::host_events::is_rule_event(handle),
-            // Exact `public static final TagKey` fields (`EntityTypeTags.*` in `vanilla_values.rs`).
+            // Exact `public static final TagKey` fields in `vanilla_values.rs`.
             // Because `TagKey.create` interns through `TagKey.VALUES`, a dynamic `create` equal
             // to any static field shares the same handle and is also pinned.
             HostKind::TagKey => crate::runtime::host_ids::tag_key_parts(&Value::Host(handle.clone()))
@@ -1129,9 +1140,16 @@ impl crate::runtime::StdHost {
                 (handle.key().starts_with("sound-event/") && handle.key().ends_with("#static"))
                     || (handle.chat_value_class().is_some() && handle.canonical())
             }
-            // `ImmutablePair.nullPair()` is a `static final` singleton in commons-lang3.
+            // A data component registry holds the built type itself, never its mutable builder.
             HostKind::JarObject => {
                 handle.key() == "org/apache/commons/lang3/tuple/ImmutablePair#nullPair"
+                    || self.registered_component_type(handle)
+                    || (!self.simple_registries.is_empty()
+                        && self.registrations.iter().any(|entry| {
+                            matches!(&entry.value, Value::Host(registered)
+                                if registered.origin() == handle.origin())
+                                && self.simple_registry(&entry.registry).is_some()
+                        }))
             }
             _ => false,
         }

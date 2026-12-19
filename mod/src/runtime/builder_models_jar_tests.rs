@@ -73,8 +73,16 @@ const STUBS: &[(&str, &str)] = &[
         "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; public static final ResourceKey<Registry<net.minecraft.world.level.block.Block>> BLOCK = null; }",
     ),
     (
+        "net/minecraft/network/codec/StreamCodec.java",
+        "package net.minecraft.network.codec; public interface StreamCodec {}",
+    ),
+    (
+        "net/minecraft/network/codec/ByteBufCodecs.java",
+        "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec VAR_INT = null; }",
+    ),
+    (
         "net/minecraft/core/component/DataComponentType.java",
-        "package net.minecraft.core.component; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public DataComponentType<T> build() { return null; } } }",
+        "package net.minecraft.core.component; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> networkSynchronized(net.minecraft.network.codec.StreamCodec c) { return this; } public DataComponentType<T> build() { return null; } } }",
     ),
     (
         "net/minecraft/world/entity/EquipmentSlot.java",
@@ -190,7 +198,7 @@ public final class M implements ModInitializer {
  static void reg(String id, Item item) { Registry.register(BuiltInRegistries.ITEM, Identifier.fromNamespaceAndPath(\"z\", id), item); }
  static ResourceKey<Block> block(String id) { return ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id)); }
  static void regBlock(String id, Block block) { Registry.register(BuiltInRegistries.BLOCK, Identifier.fromNamespaceAndPath(\"z\", id), block); }
- static DataComponentType<Charge> type(String id) { return Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, Identifier.fromNamespaceAndPath(\"z\", id), DataComponentType.<Charge>builder().build()); }
+ static DataComponentType<Charge> type(String id) { return Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE, Identifier.fromNamespaceAndPath(\"z\", id), DataComponentType.<Charge>builder().networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT).build()); }
  // Round 19 (review18 M2, L2): numbers read back through a jar method or a field.
  static int cached;
  static int DUR = 300;

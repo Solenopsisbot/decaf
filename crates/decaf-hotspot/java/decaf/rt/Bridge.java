@@ -112,6 +112,27 @@ public final class Bridge {
         }
     }
 
+    /**
+     * A field consumed immediately by a component builder never needs a Java Codec.
+     * Initialize its declaring class before reading it, with the bridge lock released.
+     * For a null, placeholder, mod subclass or unrelated loader keep the original pair.
+     */
+    public static boolean tryComponentCodec(Object builder, Class<?> owner, boolean network) {
+        if (!(builder instanceof UnknownClassCarrier) || owner == null) return false;
+        int source = Carriers.componentCodecSource(builder.getClass().getSuperclass(), owner);
+        if (source < 0) return false;
+        try {
+            java.lang.invoke.MethodHandles.lookup().ensureInitialized(owner);
+        } catch (IllegalAccessException unavailable) {
+            return false;
+        }
+        return setComponentCodec(builder, source == 1 && !network ? 3 : source);
+    }
+
+    static native Object vanillaItemKey(Object registry, Object item);
+
+    private static native boolean setComponentCodec(Object builder, int source);
+
     /** A shim static field read ({@code getstatic} rewritten to an accessor). */
     public static native Object getStatic(int member);
 

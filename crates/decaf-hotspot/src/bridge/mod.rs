@@ -15,12 +15,16 @@
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
 pub(crate) mod bench;
+mod block_entities;
 mod block_items;
 mod chat_values;
 mod colors;
+mod component_fields;
 mod fabric_attachment;
+mod file_to_id;
 mod handles;
 mod lanes;
+mod root_stream;
 mod routes;
 mod server_views;
 mod stream_captures;
@@ -33,6 +37,9 @@ use stream_captures::StreamCaptures;
 use crate::facts::Facts;
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
+use file_to_id::FILE_TO_ID;
+
+const DATA_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
 use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
@@ -138,6 +145,10 @@ pub struct State {
     loader_exact: bool,
     /// Set only by the full CLI server plan after resolving both argument views.
     pub(crate) empty_server_arguments: bool,
+    /// None without pinned registry sync. Some(true) only while inside
+    /// a server-side Fabric main initializer.
+    registry_initialization: Option<bool>,
+    root_walk: root_stream::Walk,
     /// The exact class of the running server's object (`game/server`), once an embedder has
     /// said which server runs ([`State::set_server_class`]): `IntegratedServer` in a single
     /// player game, `DedicatedServer` on a dedicated server. Until then the server has no
@@ -292,6 +303,9 @@ pub struct SessionLedger {
     teardown_targets: Option<HashSet<u64>>,
     /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
     pub context_refusals: HashMap<ExecContextId, Vec<String>>,
+    // Unlike the per-task windows, a registry observation must survive
+    // destructive reads, task completion and off-thread refusals.
+    registry_window: Option<Arc<AtomicBool>>,
     /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
     pub context_counted: HashMap<ExecContextId, u64>,
     /// Attributed off-thread refusals raised during the active session.
@@ -311,6 +325,19 @@ pub struct SessionLedger {
 }
 
 impl SessionLedger {
+    fn registry_window(&mut self) -> Arc<AtomicBool> {
+        Arc::clone(
+            self.registry_window
+                .get_or_insert_with(|| Arc::new(AtomicBool::new(true))),
+        )
+    }
+
+    fn close_registry_window(&mut self) {
+        if let Some(valid) = self.registry_window.take() {
+            valid.store(false, Ordering::Release);
+        }
+    }
+
     fn teardown_diagnostic(&self) -> bool {
         self.teardown_in_progress
             && self.teardown_targets.as_ref().is_none_or(|targets| {
@@ -335,6 +362,7 @@ impl SessionLedger {
             teardown_in_progress: false,
             teardown_targets: None,
             context_refusals: HashMap::new(),
+            registry_window: None,
             context_counted: HashMap::new(),
             off_thread_refusals: Vec::new(),
             off_thread_counts: BTreeMap::new(),
@@ -433,6 +461,9 @@ pub struct Backend {
     pub neoforge_jar: Option<Arc<NativeJar>>,
     host_only: bool,
     pub(crate) game_effects: crate::game_file_effects::Active,
+    /// Java-created builder identities admitted at the constructor's own linkage.
+    /// No Java references are retained here. Releasing a handle removes its key.
+    raw_component_builders: HashSet<String>,
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
@@ -732,6 +763,7 @@ static SESSION_POISONED: AtomicBool = AtomicBool::new(false);
 const COMPRESSED_CODEC: &str = "net/minecraft/util/ExtraCodecs$2";
 const UTIL: &str = "net/minecraft/util/Util";
 const INDEX_LOOKUP_DESCRIPTOR: &str = "(Ljava/util/List;)Ljava/util/function/ToIntFunction;";
+const STRUCTURE_SET_ELEMENT: &str = "net/minecraft/world/level/levelgen/structure/StructureSet#DIRECT_CODECLcom/mojang/serialization/Codec;";
 const INDEX_LOOKUP_MEMBER: &str =
     "net/minecraft/util/Util#createIndexLookup(Ljava/util/List;)Ljava/util/function/ToIntFunction;";
 const MAKE_SUPPLIER: &str = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
@@ -1112,6 +1144,7 @@ pub fn merge_context_outcome(session_id: u64, counted_delta: u64, refusals: Vec<
     if refusals.is_empty() {
         return 0;
     }
+    l.close_registry_window();
     let window = l.context_refusals.entry(exec_ctx).or_default();
     let start = window.len();
     window.extend(refusals);
@@ -1586,6 +1619,7 @@ fn log_diagnostic(text: String, counted: bool, attribute: bool) {
         current_exec_context()
     };
     let record_ledger = |l: &mut SessionLedger, active: bool| {
+        l.close_registry_window();
         l.context_refusals
             .entry(exec_ctx)
             .or_default()
@@ -2170,6 +2204,7 @@ impl State {
             bound: 0,
             neoforge_jar: None,
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
+            raw_component_builders: HashSet::new(),
             facts: Arc::clone(&facts),
         };
         backend.open_session(host, Arc::default(), routes.len());
@@ -2192,6 +2227,8 @@ impl State {
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
+            registry_initialization: None,
+            root_walk: root_stream::Walk::Unknown,
             server_class: None,
             session_pins: BTreeMap::new(),
             counted_holder_fields: BTreeMap::new(),
@@ -2262,6 +2299,7 @@ impl State {
         table: impl IntoIterator<Item = RouteSpec>,
     ) -> Result<Self, String> {
         self.routes = Routes::from_table(table)?;
+        self.backend.raw_component_builders.clear();
         Ok(self)
     }
 
@@ -2349,7 +2387,7 @@ impl State {
         self.backend.host().retain(answer);
         self.live_lambdas.remove(&receiver);
         if let Some(previous) = self.handles.insert(receiver, answer.clone(), false) {
-            self.backend.host().release(&previous);
+            self.release_handle_value(receiver, &previous);
         }
         Ok(())
     }
@@ -2570,6 +2608,111 @@ impl State {
         true
     }
 
+    pub(crate) fn install_registry_sync(&mut self, selected: bool) {
+        self.registry_initialization = selected.then_some(false);
+    }
+
+    pub(crate) fn set_registry_initialization(&mut self, active: bool) {
+        if let Some(open) = &mut self.registry_initialization {
+            *open = active;
+        }
+    }
+
+    /// The real registerSimple installs a non-defaulted MappedRegistry
+    /// and keeps its loader for createContents. Only admit an actual
+    /// RegistryBootstrap from the typed JVM route. Invalid operands go
+    /// back through normal counted dispatch, including placeholder checks.
+    fn register_simple(&mut self, env: &mut JNIEnv, args: &[Value]) -> Result<Option<Value>, Fail> {
+        const SAM: &str = "net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap";
+        if self.registry_initialization != Some(true)
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return Ok(None);
+        }
+        let [key @ Value::Host(k), loader @ Value::Host(l)] = args else {
+            return Ok(None);
+        };
+        if k.kind() != HostKind::ResourceKey || l.kind() != HostKind::Callback {
+            return Ok(None);
+        }
+        let (Some(key_id), Some(loader_id)) = (self.handles.id(key), self.handles.id(loader))
+        else {
+            return Ok(None);
+        };
+        if !self.handles.java_origin(loader_id) {
+            return Ok(None);
+        }
+        let key_obj = self.object_for(env, key_id)?;
+        let loader_obj = self.object_for(env, loader_id)?;
+        if key_obj.is_null()
+            || loader_obj.is_null()
+            || !self.is_instance_of(env, &key_obj, "net/minecraft/resources/ResourceKey")?
+            || !self.is_instance_of(env, &loader_obj, SAM)?
+        {
+            return Ok(None);
+        }
+        let key_root = env.new_global_ref(&key_obj)?;
+        let loader_root = env.new_global_ref(&loader_obj)?;
+        let window = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry_window();
+        let Some(registry) = self
+            .backend
+            .host()
+            .install_simple_registry(key, loader, window)
+        else {
+            return Ok(None);
+        };
+        self.backend.host_calls += 1;
+        self.pin_global_for_session(key_id, key_root);
+        self.pin_global_for_session(loader_id, loader_root);
+        Ok(Some(registry))
+    }
+
+    /// A returned holder is a shim, so it does not physically hold its
+    /// registered Java value. Pin the exact object and any interned entry
+    /// key for the life of this registry, only after a successful write.
+    fn pin_simple_entry(
+        &mut self,
+        env: &mut JNIEnv,
+        ids: &[i64],
+        answer: &Value,
+    ) -> Result<(), Fail> {
+        let &[registry, key, value] = ids else {
+            return Ok(());
+        };
+        if !matches!(answer, Value::Host(h)
+                    if matches!(h.kind(), HostKind::JarObject | HostKind::RegistryHolder))
+            || !self
+                .handles
+                .get(registry)
+                .is_some_and(|v| self.backend.host().is_simple_registry(v))
+        {
+            return Ok(());
+        }
+        for id in [key, value] {
+            let Some(Value::Host(h)) = self.handles.get(id) else {
+                continue;
+            };
+            if !matches!(h.kind(), HostKind::JarObject | HostKind::ResourceKey)
+                || !self.backend.host().is_strongly_reachable_handle(h)
+                || self.session_pins.contains_key(&id)
+            {
+                continue;
+            }
+            let obj = self.object_for(env, id)?;
+            if obj.is_null() {
+                return Err(Fail::Refuse("collected registered object".into()));
+            }
+            self.pin_for_session(env, id, &obj)?;
+            env.delete_local_ref(obj)?;
+        }
+        Ok(())
+    }
+
     /// The Java object pinned for handle `id`, if a model holds it.
     pub fn pinned_object(&self, id: i64) -> Option<GlobalRef> {
         self.model_pins.get(&id).map(|pin| pin.object.clone())
@@ -2715,6 +2858,10 @@ impl State {
             }
         }
         if second {
+            self.ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close_registry_window();
             self.refusals
                 .push(horizon_native_java::SECOND_SERVER.to_owned());
         }
@@ -2725,6 +2872,10 @@ impl State {
     /// Count a refusal the bridge itself makes for an embedder's call, and give its reason
     /// back.
     fn counted_refusal(&mut self, reason: String) -> String {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_registry_window();
         self.refusals.push(reason.clone());
         reason
     }
@@ -2904,7 +3055,7 @@ impl State {
                 self.release_for_model(id);
             }
             if let Some(value) = self.handles.remove(id) {
-                self.backend.host().release(&value);
+                self.release_handle_value(id, &value);
                 self.handle_released(id);
             }
         }
@@ -3213,6 +3364,44 @@ impl State {
                     self.pin_java_object(env, id)?;
                 }
             }
+            Keeps::BuilderCodec => {
+                // A successful setter returns the builder and normal encoding
+                // updates its references. A counted answer encodes a different
+                // object, so release the obsolete root here on both transports.
+                if matches!(answer, Value::Host(h) if h.kind() == HostKind::UnknownValue)
+                    && let Some(value @ Value::Host(h)) = self.handles.get(receiver)
+                    && h.kind() == HostKind::JarObject
+                    && h.class() == Some(route.member.owner.as_str())
+                {
+                    let value = value.clone();
+                    let object = self.object_for(env, receiver)?;
+                    if object.is_null() {
+                        return Err(Fail::Refuse("collected codec builder".into()));
+                    }
+                    self.root_component_inputs(env, &value, &object)?;
+                    env.delete_local_ref(object)?;
+                }
+            }
+            Keeps::RegisteredComponent(i) => {
+                // A bare Holder$Reference carries a host key, so pinning that holder
+                // alone cannot keep the component's Java carrier and codecs alive.
+                // Check that the registry actually recorded this very built type.
+                if let Some(&id) = args.get(i)
+                    && let Some(value @ Value::Host(h)) = self.handles.get(id)
+                    && h.kind() == HostKind::JarObject
+                    && h.class() == Some(COMPONENT_TYPE)
+                    && !self.handles.java_origin(id)
+                    && !java_allocated(value)
+                    && self.backend.host().is_strongly_reachable_handle(h)
+                {
+                    let object = self.object_for(env, id)?;
+                    if object.is_null() {
+                        return Err(Fail::Refuse("collected registered data component".into()));
+                    }
+                    self.pin_for_session(env, id, &object)?;
+                    env.delete_local_ref(object)?;
+                }
+            }
             Keeps::Release(i) => {
                 if let Some(&id) = args.get(i) {
                     self.release_for_model(id);
@@ -3239,6 +3428,80 @@ impl State {
     fn pin_java_object(&mut self, env: &mut JNIEnv, id: i64) -> Result<(), Fail> {
         if id != 0 && self.handles.java_origin(id) {
             self.retain_for_model(env, id)?;
+        }
+        Ok(())
+    }
+
+    fn audited_raw_builder(env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
+        let class = env.get_object_class(object)?;
+        let audited = env
+            .call_static_method(
+                "decaf/rt/Carriers",
+                "isDataBuilderShim",
+                "(Ljava/lang/Class;)Z",
+                &[JValue::Object(&class)],
+            )?
+            .z()?;
+        env.delete_local_ref(class)?;
+        Ok(audited)
+    }
+
+    // On an ordinary setter the builder is a reused handle. On build the result is a new
+    // carrier. In both cases track the model's exact current inputs, releasing overwritten
+    // ones. An opaque game constant that has never crossed needs no JVM root.
+    fn root_component_inputs(
+        &mut self,
+        env: &mut JNIEnv,
+        value: &Value,
+        object: &JObject,
+    ) -> Result<(), Fail> {
+        if !matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject
+                && matches!(h.class(), Some(COMPONENT_BUILDER | COMPONENT_TYPE)))
+        {
+            return Ok(());
+        }
+        let Some(inputs) = self.backend.host().data_component_inputs(value) else {
+            return Ok(());
+        };
+        let ids = inputs.map(|input| input.and_then(|v| self.handles.id(v)));
+        let raw_builder = java_allocated(value);
+        let fields = if raw_builder {
+            // A mod directly constructing the exact builder shim gets none of the
+            // generated carrier fields. Use only its two verified, declared fields.
+            if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+                return Ok(());
+            }
+            if !Self::audited_raw_builder(env, object)? {
+                return Err(Fail::Refuse("unaudited data component builder".into()));
+            }
+            [
+                ("codec", "Lcom/mojang/serialization/Codec;"),
+                ("streamCodec", "Lnet/minecraft/network/codec/StreamCodec;"),
+            ]
+        } else {
+            [
+                ("decaf$persistentCodec", "Ljava/lang/Object;"),
+                ("decaf$networkCodec", "Ljava/lang/Object;"),
+            ]
+        };
+        for ((name, descriptor), id) in fields.into_iter().zip(ids) {
+            let codec = if let Some(id) = id {
+                let codec = self.object_for(env, id)?;
+                if codec.is_null() {
+                    return Err(Fail::Refuse("collected data component codec".into()));
+                }
+                codec
+            } else {
+                JObject::null()
+            };
+            if raw_builder
+                && !codec.is_null()
+                && !self.is_instance_of(env, &codec, &descriptor[1..descriptor.len() - 1])?
+            {
+                return Err(Fail::Refuse("wrong data component codec type".into()));
+            }
+            env.set_field(object, name, descriptor, JValue::Object(&codec))?;
+            env.delete_local_ref(codec)?;
         }
         Ok(())
     }
@@ -3761,6 +4024,16 @@ impl State {
                 "stale cross-session host carrier {cls}"
             )));
         }
+        // json(String) is the only audited producer. A raw constructor
+        // receiver cannot be linked as an ordinary JarObject instead.
+        if cls == FILE_TO_ID && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse("direct FileToIdConverter construction".into()));
+        }
+        if cls == DATA_PATCH && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct DataComponentPatch construction".into(),
+            ));
+        }
         if cls == BLOCK_ITEM_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct BlockItemId construction".into()));
         }
@@ -3790,6 +4063,11 @@ impl State {
             }
         };
         let obj = known_obj.unwrap_or_else(|| fetched.as_ref().expect("fetched handle object"));
+        // A final weighted list has no generated class name. Refuse a stale,
+        // unlinked marked list before it can be assigned an ordinary Java value.
+        if cls == WEIGHTED_LIST {
+            self.refuse_if_placeholder_jobject(env, obj)?;
+        }
         let value = if cls == "java/lang/String" {
             Value::Ref(Some(string_value(env, <&JString>::from(obj))?))
         } else if cls.starts_with(PLACEHOLDER_PACKAGE) {
@@ -3868,6 +4146,24 @@ impl State {
         } else {
             self.backend.java_object(&cls)?
         };
+        // Both boxed decode_constructor_receiver and scalar link_receiver reach
+        // this point before calling the constructor. A stale or unlinked object,
+        // a subclass or a replacement route table cannot earn this admission.
+        if allow_unlinked_exact_shim
+            && cls == COMPONENT_BUILDER
+            && !self.backend.host_only
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && let Value::Host(handle) = &value
+            && handle.kind() == HostKind::JarObject
+            && handle.class() == Some(COMPONENT_BUILDER)
+            && java_allocated(&value)
+            && Self::audited_raw_builder(env, obj)?
+        {
+            self.backend
+                .raw_component_builders
+                .insert(handle.key().to_owned());
+        }
         if let Some(o) = fetched {
             env.delete_local_ref(o)?;
         }
@@ -3893,8 +4189,20 @@ impl State {
         }
         self.backend.host().retain(&value);
         if let Some(previous) = self.handles.insert(id, value, java_origin) {
-            self.backend.host().release(&previous);
+            self.release_handle_value(id, &previous);
         }
+    }
+
+    fn release_handle_value(&mut self, id: i64, value: &Value) {
+        // A constructor may reinstall the same identity on the same handle.
+        if !self.backend.raw_component_builders.is_empty()
+            && let Value::Host(h) = value
+            && h.kind() == HostKind::JarObject
+            && self.handles.get(id) != Some(value)
+        {
+            self.backend.raw_component_builders.remove(h.key());
+        }
+        self.backend.host().release(value);
     }
 
     /// A creative tab can receive these real enum singletons in its constructor.
@@ -4019,6 +4327,23 @@ impl State {
         {
             return None;
         }
+        // DataComponentPatch.<clinit> bci 0..10 constructs the EMPTY singleton
+        // around Reference2ObjectMaps.emptyMap(). Only that key can be pinned.
+        if exact == DATA_PATCH
+            && (handle.kind() != HostKind::DataComponentPatch
+                || handle.key() != "empty"
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        if exact == FILE_TO_ID
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !file_to_id::json_parts(handle))
+        {
+            return None;
+        }
         if exact == BLOCK_ITEM_ID
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
@@ -4042,6 +4367,90 @@ impl State {
             .map(|_| exact)
     }
 
+    /// The three operations remain unknown. A builder receives no entries:
+    /// add, addAll, and every other operation still refuse. The only codec
+    /// source eligible here is the actual pinned SpawnerData map codec.
+    fn counted_weighted<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        id: i32,
+        route: &Route,
+        recv: &JObject,
+        argument: Option<JObject<'l>>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.facts.try_member(id as usize).is_some_and(|m| {
+                !m.field
+                    && m.owner == r.owner
+                    && m.name == r.name
+                    && m.desc == r.descriptor
+                    && m.is_static == (route.kind == RouteKind::Static)
+            })
+            || !env
+                .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")?
+                .z()?
+        {
+            return Ok(None);
+        }
+        let epoch = FACTS_EPOCH.load(Ordering::Acquire);
+        let source = match (route.kind, r.name.as_str(), argument) {
+            (RouteKind::Static, "builder", None) if recv.is_null() => JObject::null(),
+            (RouteKind::Static, "codec", Some(arg)) if recv.is_null() => {
+                let Some(map) = self.dfu_static_codecs.get(&(
+                    "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".into(),
+                    "CODEC".into(),
+                )) else {
+                    return Ok(None);
+                };
+                if !env.is_same_object(&arg, map.as_obj())? {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Virtual, "build", None) if !recv.is_null() => {
+                let Answer::Long(handle) =
+                    self.upcall(env, Upcall::Describe, &[JValue::Object(recv).as_jni()])?
+                else {
+                    return Err(Fail::Jni);
+                };
+                if handle <= 0
+                    || self.handles.java_origin(handle)
+                    || self
+                        .handles
+                        .get(handle)
+                        .and_then(placeholder_call)
+                        .as_deref()
+                        != Some(WEIGHTED_BUILDER_CALL)
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "weightedBuilder",
+                            "(Ljava/lang/Object;J)Z",
+                            &[JValue::Object(recv), JValue::Long(epoch as i64)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                JObject::null()
+            }
+            _ => return Err(Fail::Refuse("invalid weighted list operands".into())),
+        };
+        self.backend.host_calls += 1;
+        self.backend
+            .session()
+            .enter()
+            .record_unknown_host_call(r)
+            .map_err(native_fail)?;
+        Ok(Some(Produced::CountedWeighted(
+            placeholder_value(r),
+            source,
+            epoch,
+        )))
+    }
+
     /// Whether `decaf.rt.DfuCodecs.isAvailable(owner, name)` reports the exact DFU/shim codec
     /// can be materialized in this JVM/session without initializing any shim class.
     fn is_dfu_codec_available(
@@ -4050,9 +4459,12 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
-        // Fabric fdcd7c055 declares Direction.CODEC as EnumCodec<Direction>
+        // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
-        if owner == "net/minecraft/core/Direction"
+        if (owner == "net/minecraft/core/Direction"
+            || owner == "net/minecraft/core/GlobalPos"
+            || owner == "net/minecraft/world/item/DyeColor"
+            || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
@@ -4072,17 +4484,54 @@ impl State {
         Ok(available)
     }
 
+    /// Registry.byNameCodec is a default method on the pinned Registry.
+    /// The pinned mapped implementations inherit it unchanged. Never
+    /// substitute it for an override on a mod-supplied implementation.
+    fn dfu_receiver_matches(&mut self, call: DfuCodecCall, receiver: Option<&Value>) -> bool {
+        let DfuCodecCall::RegistryByNameCodec { defaulted, .. } = call else {
+            return true;
+        };
+        let Some(Value::Host(handle)) = receiver else {
+            return false;
+        };
+        // A mod may own a MappedRegistry outside the built-in root. The
+        // inherited defaults capture this object without reading any entries
+        // or its lifecycle. Check the actual parent class in supports_inputs.
+        // Its constructor stays counted and no host registry is installed.
+        if !defaulted
+            && handle.kind() == HostKind::JarObject
+            && handle.class() == Some("net/minecraft/core/MappedRegistry")
+        {
+            return receiver.is_some_and(java_allocated);
+        }
+        if handle.kind() != HostKind::Registry
+            || !handle.canonical()
+            || !self.backend.host().is_strongly_reachable_handle(handle)
+        {
+            return false;
+        }
+        match self.exact_shim_class(handle) {
+            Some("net/minecraft/core/DefaultedMappedRegistry") => true,
+            Some("net/minecraft/core/MappedRegistry") => !defaulted,
+            _ => false,
+        }
+    }
+
     /// Whether `decaf.rt.DfuCodecs.isFactoryAvailable(kind)` reports the named JVM-side DFU
     /// factory can run in this JVM/session without initializing any shim class.
     fn is_dfu_factory_available(&mut self, env: &mut JNIEnv, kind: &str) -> Result<bool, Fail> {
         if matches!(
             kind,
-            "tagKeyCodec" | "byIdMapContinuous" | "resourceKeyStreamCodec"
+            "tagKeyCodec"
+                | "hashedTagKeyCodec"
+                | "registryByNameCodec"
+                | "byIdMapContinuous"
+                | "resourceKeyStreamCodec"
         ) && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
         }
-        if kind == "orCompressed"
+        if matches!(kind, "orCompressed" | "fromValues")
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || self
@@ -4127,6 +4576,62 @@ impl State {
         }
         let key: String = env.get_string(&JString::from(key_obj))?.into();
         Err(Fail::Placeholder(placeholder_member(&key)))
+    }
+
+    /// The normal dispatch already charged this call. Only the actual DFU
+    /// instance can produce the fresh group. Keep a JNI local until construction
+    /// finishes outside the state borrow, never a pin on the unknown result.
+    fn counted_uniform_fields<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        input: i64,
+        answer: &Value,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        const DECLARING: &str =
+            "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
+        const INHERITED: &str =
+            "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
+        const DESC: &str = "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;";
+        const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
+        if route.kind != RouteKind::Static
+            || !matches!(route.member.owner.as_str(), DECLARING | INHERITED)
+            || route.member.name != "uniformFields"
+            || route.member.descriptor != DESC
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self
+                .routes
+                .declared(DECLARING, "uniformFields", DESC)
+                .and_then(|id| self.facts.try_member(id as usize))
+                .is_some_and(|declaration| {
+                    declaration.is_static
+                        && !declaration.field
+                        && declaration.owner == DECLARING
+                        && declaration.name == "uniformFields"
+                        && declaration.desc == DESC
+                })
+            || !self.handles.java_origin(input)
+            || !matches!(self.handles.get(input), Some(Value::Host(h))
+                if h.kind() == HostKind::JarObject && h.class() == Some(INSTANCE))
+            || !matches!(answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
+                && h.key() == placeholder_key(&route.member))
+        {
+            return Ok(None);
+        }
+        let instance = object_for_id(env, input)?;
+        if instance.is_null() {
+            return Ok(None);
+        }
+        self.refuse_if_placeholder_jobject(env, &instance)?;
+        let Value::Host(unknown) = self.checked_output(answer.clone())? else {
+            return Ok(None);
+        };
+        Ok(Some(Produced::CountedUniformFields(
+            instance,
+            unknown.key().to_owned(),
+            self.session_id,
+        )))
     }
 
     /// The regular host call already counted. A known enum list lets the integer
@@ -4184,6 +4689,26 @@ impl State {
         obj: &JObject,
     ) -> Result<(), Fail> {
         let checked = self.refuse_if_placeholder_jobject(env, obj);
+        if matches!(
+            call,
+            DfuCodecCall::HolderSet {
+                mode: routes::HolderSetMode::RegistryWithCodec
+            }
+        ) && index == 1
+            && matches!(&checked, Err(Fail::Placeholder(name)) if name == STRUCTURE_SET_ELEMENT)
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && env
+                .call_static_method(
+                    "decaf/rt/Placeholders",
+                    "structureSetElement",
+                    "(Ljava/lang/Object;)Z",
+                    &[JValue::Object(obj)],
+                )?
+                .z()?
+        {
+            return Ok(());
+        }
         if call == DfuCodecCall::IdResolverCodecInt
             && index == 0
             && matches!(&checked, Err(Fail::Placeholder(name)) if name == INDEX_LOOKUP_MEMBER)
@@ -4235,6 +4760,13 @@ impl State {
             match code {
                 b'L' | b'[' => {
                     if let Some(member) = self.handles.get(raw).and_then(placeholder_call)
+                        && !(matches!(
+                            call,
+                            DfuCodecCall::HolderSet {
+                                mode: routes::HolderSetMode::RegistryWithCodec
+                            }
+                        ) && index == 1
+                            && member == STRUCTURE_SET_ELEMENT)
                         && !(call == DfuCodecCall::IdResolverCodecInt
                             && index == 0
                             && self.handles.can_defer_lookup(raw))
@@ -4280,6 +4812,7 @@ impl State {
         if matches!(
             call,
             DfuCodecCall::IdResolverCodecInt
+                | DfuCodecCall::FromValues
                 | DfuCodecCall::ByIdMapContinuous
                 | DfuCodecCall::ResourceKeyStreamCodec
         ) && !recv.is_null()
@@ -4493,6 +5026,16 @@ impl State {
         value: Value,
         ty: &str,
     ) -> Result<JObject<'l>, Fail> {
+        self.encode_with_converter(env, value, ty, None)
+    }
+
+    fn encode_with_converter<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: Value,
+        ty: &str,
+        converter_prefix: Option<&JObject>,
+    ) -> Result<JObject<'l>, Fail> {
         // #705: a counted call's placeholder crosses as a Java object that refuses
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
@@ -4623,6 +5166,12 @@ impl State {
         {
             return Err(Fail::Refuse("unverified entity type".into()));
         }
+        if (ty == file_to_id::DESC
+            || matches!(&value, Value::Host(h) if h.class() == Some(FILE_TO_ID)))
+            && !matches!(&value, Value::Host(h) if self.exact_shim_class(h) == Some(FILE_TO_ID))
+        {
+            return Err(Fail::Refuse("unverified file converter".into()));
+        }
         let chat = self.require_chat_value(env, &value, ty)?;
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
@@ -4658,6 +5207,7 @@ impl State {
                         "existing handle does not implement {ty}"
                     )));
                 }
+                self.root_component_inputs(env, &value, &obj)?;
                 self.pin_current_player(env, &value, &obj)?;
                 if self.should_session_pin(&value) {
                     self.pin_for_session(env, id, &obj)?;
@@ -4854,6 +5404,7 @@ impl State {
                 )));
             }
             self.replace_attachment_root(env, &value, &obj)?;
+            self.root_component_inputs(env, &value, &obj)?;
             if self.backend.host().is_server_level_view(&value) {
                 self.attach_level_view(env, &obj)?;
             }
@@ -4871,6 +5422,10 @@ impl State {
             return Err(Fail::Refuse(format!(
                 "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
             )));
+        }
+        // No Java strings can be recovered from a host key or dead record.
+        if carrier == FILE_TO_ID && converter_prefix.is_none() {
+            return Err(Fail::Refuse("missing file converter origin".into()));
         }
         // A ColorCollection is a JVM record with genuine private components.
         // Only its audited constructor can create one, including the two Items roots.
@@ -4902,6 +5457,30 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if carrier == DATA_PATCH
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isEmptyPatchShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited component patch shim".into()));
+            }
+            if carrier == FILE_TO_ID
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isJsonConverterShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited file converter shim".into()));
+            }
             if matches!(carrier, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
                 && !env
                     .call_static_method(
@@ -4953,6 +5532,11 @@ impl State {
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
         };
+        if carrier == FILE_TO_ID {
+            let prefix = converter_prefix
+                .ok_or_else(|| Fail::Refuse("missing file converter prefix".into()))?;
+            file_to_id::initialize(env, &obj, &value, prefix)?;
+        }
         if let Some(colour) = colour {
             env.set_field(
                 &obj,
@@ -5054,6 +5638,34 @@ impl State {
         }
     }
 
+    // Require the original fact route on either transport. A Java-created
+    // codec, a named call or an unrelated result cannot confer permission.
+    fn enum_factory(&self, id: i32, route: &Route) -> bool {
+        route.kind == RouteKind::Static
+            && route.member.name == "fromEnum"
+            && route.member.owner == STRING_REPRESENTABLE
+            && route.member.descriptor == FROM_ENUM
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.facts.try_member(id as usize).is_some_and(|m| {
+                !m.field
+                    && m.is_static
+                    && m.owner == STRING_REPRESENTABLE
+                    && m.name == "fromEnum"
+                    && m.desc == FROM_ENUM
+            })
+    }
+
+    // Allocate only on the path which returns Produced::FromEnum and
+    // runs the original Java supplier after releasing the bridge.
+    fn enum_carrier(&mut self) -> Result<Value, Fail> {
+        self.backend.host_calls += 1;
+        self.backend
+            .model_context()
+            .allocate(FRESH_ENUM_CODEC)
+            .map_err(|e| Fail::Refuse(format!("enum codec allocation: {e}")))
+    }
+
     /// Only a real read of a pinned field can retain its counted placeholder
     /// or admit a specific deferred DFU operation. Check the original route
     /// after encoding, with the Java identity in this session.
@@ -5072,6 +5684,38 @@ impl State {
         };
         if !field.field || !field.is_static {
             return Ok(());
+        }
+        // 26.3 DataComponentMap.<clinit> constructs EMPTY at bci 0..7.
+        // MapDecorationTypes.TARGET_X is a registered static final holder.
+        // Only their original, counted getstatic results can be captured.
+        let map_default = (field.owner, field.name, field.desc)
+            == (
+                "net/minecraft/core/component/DataComponentMap",
+                "EMPTY",
+                "Lnet/minecraft/core/component/DataComponentMap;",
+            );
+        let target_default = (field.owner, field.name, field.desc)
+            == (
+                "net/minecraft/world/level/saveddata/maps/MapDecorationTypes",
+                "TARGET_X",
+                "Lnet/minecraft/core/Holder;",
+            );
+        if (map_default || target_default)
+            && self
+                .handles
+                .id(value)
+                .is_some_and(|id| !self.handles.java_origin(id))
+        {
+            env.call_static_method(
+                "decaf/rt/DfuCodecs",
+                "admitOptionalDefault",
+                "(Ljava/lang/Object;JZ)V",
+                &[
+                    JValue::Object(obj),
+                    JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                    JValue::Bool(map_default.into()),
+                ],
+            )?;
         }
         // MemberRef omits ACC_FINAL. In the pinned facts every static Holder
         // on these six owners is 0x19 (222 public static final fields). No
@@ -5116,24 +5760,50 @@ impl State {
         if field.desc != "Lcom/mojang/serialization/Codec;" {
             return Ok(());
         }
-        // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these three
+        // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these four
         // fields are non-null, distinct Codec$2 instances with no overrides.
         let oracle = matches!(
             (field.owner, field.name),
             ("net/minecraft/world/level/block/state/BlockState", "CODEC")
-                | ("net/minecraft/core/UUIDUtil", "CODEC" | "AUTHLIB_CODEC")
+                | (
+                    "net/minecraft/core/UUIDUtil",
+                    "CODEC" | "AUTHLIB_CODEC" | "STRING_CODEC"
+                )
         );
         // The full Fabric surface and DFU 10.0.21 declare no applicable
         // overrides of the three defaults on any Codec implementation.
         // The loot field is dereferenced by vanilla commonFields (dfu_codec.rs).
         // The ItemStackTemplate oracle captures the components codec and its
         // DataComponentPatch value function. This field stays counted, too.
+        // VanillaValueProviderOracle and VanillaPlacementOracle both parse
+        // through the corresponding fields on the pinned 26.3 server.
+        // ItemStack.<clinit> stores the Codec.xmap result at bci 139.
+        // The pinned Fabric server completed the five sound field
+        // registrations in WoverCodecs$SoundTypeData (bridge.md).
         let registration = matches!(
             (field.owner, field.name),
             ("net/minecraft/core/component/DataComponentPatch", "CODEC")
+                // DataComponentMap.makeCodecFromMap and holderByNameCodec
+                // both inherit the pinned DFU registration defaults.
+                | ("net/minecraft/core/component/DataComponentMap", "CODEC")
+                | ("net/minecraft/world/level/saveddata/maps/MapDecorationType", "CODEC")
+                // ExtraCodecs.<clinit> bci 289..315 stores a DFU Codec$2.
+                | ("net/minecraft/util/ExtraCodecs", "STRING_RGB_COLOR" | "VECTOR3F")
+                | ("net/minecraft/world/level/levelgen/structure/StructureSet", "DIRECT_CODEC")
+                // LootTable.<clinit> 6..12 uses ResourceKey.codec(LOOT_TABLE).
+                | ("net/minecraft/world/level/storage/loot/LootTable", "KEY_CODEC")
+                | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
+                | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
+                | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
                 | (
-                    "net/minecraft/world/level/storage/loot/predicates/LootItemCondition",
+                    "net/minecraft/world/level/levelgen/placement/PlacementModifier",
                     "CODEC"
+                )
+                | (
+                    // <clinit> stores Registry.byNameCodec().dispatch(...)
+                    // in DIRECT_CODEC at bci 23, before CODEC at bci 35.
+                    "net/minecraft/world/level/storage/loot/predicates/LootItemCondition",
+                    "CODEC" | "DIRECT_CODEC"
                 )
         );
         // This public static final field is also dereferenced at registration.
@@ -5141,10 +5811,78 @@ impl State {
         let template_pool = field.owner
             == "net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool"
             && field.name == "CODEC";
+        // Public static final Codec fields directly dereferenced by record
+        // registration sites, after server bootstrap. The 26.3 server
+        // bootstrap class list covers these owners except Criterion, whose
+        // straight-line <clinit> stores MAP_CODEC.codec() at bci 29.
+        // This surface does not model reads from a mod-injected vanilla
+        // <clinit> cycle.
+        // No applicable listOf(), fieldOf(String) or optionalFieldOf(String)
+        // overrides occur in the pinned game or parent DFU hierarchies.
+        let generation = matches!(
+            (field.owner, field.name),
+            ("net/minecraft/advancements/triggers/Criterion", "CODEC")
+                | ("net/minecraft/world/item/Item", "CODEC")
+                | ("net/minecraft/core/particles/ParticleTypes", "CODEC")
+                | ("net/minecraft/sounds/SoundEvent", "CODEC")
+                // 26.3 material <clinit> maps the holder codec via xmap.
+                | ("net/minecraft/world/level/levelgen/material/rule/MaterialRule", "CODEC")
+                | ("net/minecraft/world/level/levelgen/material/condition/MaterialCondition", "CODEC")
+                // 26.3: fromEnum (two placements), RecordCodecBuilder.create
+                // (exclusion zone) and the processor holder codec at bci 85.
+                | ("net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$ExclusionZone", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType", "LIST_CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/Heightmap$Types",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/level/biome/BiomeSource", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/NoiseGeneratorSettings",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/biome/Climate$ParameterPoint",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/level/block/Rotation", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/feature/stateproviders/BlockStateProvider",
+                    "CODEC" | "DIRECT_CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/placement/PlacedFeature",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/structure/BoundingBox",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/phys/Vec3", "CODEC")
+                | ("net/minecraft/world/level/Level", "RESOURCE_KEY_CODEC")
+        );
         // attachment_codec.rs identifies the non-null CompoundTag.CODEC.
-        // Its xmap operations need a second, explicit counted result.
-        let compound_tag = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
-        if !oracle && !registration && !template_pool && !compound_tag {
+        // Static records also dereference EntityType.CODEC for xmap.
+        // The eager name makes the mapping a second counted operation.
+        let mapping_source = field.name == "CODEC"
+            && matches!(
+                field.owner,
+                "net/minecraft/nbt/CompoundTag" | "net/minecraft/world/entity/EntityType"
+            );
+        let tag_entry = field.owner == "net/minecraft/tags/TagEntry" && field.name == "CODEC";
+        if !oracle
+            && !registration
+            && !template_pool
+            && !mapping_source
+            && !generation
+            && !tag_entry
+        {
             return Ok(());
         }
         let Some(id) = self.handles.id(value) else {
@@ -5153,16 +5891,44 @@ impl State {
         if self.handles.java_origin(id) {
             return Ok(());
         }
+        // This field can only be passed through a counted Either mapping.
+        // Do not grant any defaults or registration rights to the leaf.
+        if tag_entry {
+            env.call_static_method(
+                "decaf/rt/DfuCodecs",
+                "admitTagCodec",
+                "(Ljava/lang/Object;J)V",
+                &[
+                    JValue::Object(obj),
+                    JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                ],
+            )?;
+            return Ok(());
+        }
+        let authlib = field.owner == "net/minecraft/core/UUIDUtil" && field.name == "AUTHLIB_CODEC";
+        let placement = field.name == "CODEC"
+            && matches!(
+                field.owner,
+                "net/minecraft/world/level/levelgen/placement/PlacementModifier"
+                    | "net/minecraft/world/level/levelgen/placement/PlacedFeature"
+            );
         // The JVM table retains this exact placeholder until DfuCodecs.resetSession.
         // The epoch also revokes it on bridge teardown without a loader change.
         env.call_static_method(
             "decaf/rt/DfuCodecs",
             "admitCodecField",
-            "(Ljava/lang/Object;JZ)V",
+            "(Ljava/lang/Object;JZZZZ)V",
             &[
                 JValue::Object(obj),
                 JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
-                JValue::Bool(compound_tag.into()),
+                JValue::Bool(mapping_source.into()),
+                JValue::Bool(authlib.into()),
+                JValue::Bool(
+                    (field.owner == "net/minecraft/world/level/block/state/BlockState"
+                        && field.name == "CODEC")
+                        .into(),
+                ),
+                JValue::Bool(placement.into()),
             ],
         )?;
         Ok(())
@@ -5189,9 +5955,13 @@ impl State {
         let Some(declared) = ty.strip_prefix('L').and_then(|t| t.strip_suffix(';')) else {
             return Err(Fail::Placeholder(call));
         };
-        // The same producer's placeholder while it is live and of this type: a static field
-        // read twice is one object, and a read in a loop allocates nothing new.
-        if let Some(id) = self.handles.id(&value) {
+        // A weighted registration's permission belongs to one placeholder
+        // only. Never return it as the result of another invocation.
+        if !matches!(
+            call.as_str(),
+            WEIGHTED_CODEC_CALL | WEIGHTED_BUILD_CALL | WEIGHTED_BUILDER_CALL
+        ) && let Some(id) = self.handles.id(&value)
+        {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() && self.is_instance_of(env, &obj, declared)? {
                 // Pooled #705 identities may only lose eligibility on reuse.
@@ -5794,6 +6564,27 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        if route.member.owner == STRING_REPRESENTABLE
+            && route.member.name == "fromEnum"
+            && (!recv.is_null()
+                || args
+                    .filter(|array| !array.is_null())
+                    .map_or(Ok(0), |array| env.get_array_length(array))?
+                    != 1)
+        {
+            return Err(Fail::Refuse("invalid enum factory invocation".into()));
+        }
+        if route.member.owner == FILE_TO_ID {
+            self.check_converter_route(id)?;
+            let n = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))?;
+            if n as usize != route.params.len()
+                || (route.kind == RouteKind::Static && !recv.is_null())
+            {
+                return Err(Fail::Refuse("invalid file converter invocation".into()));
+            }
+        }
         if route.member.owner == BLOCK_ITEM_ID {
             let n = args
                 .filter(|a| !a.is_null())
@@ -5804,11 +6595,33 @@ impl State {
                 return Err(Fail::Refuse("invalid BlockItemId invocation".into()));
             }
         }
+        if block_entities::constructor(&route)
+            && self.registry_initialization == Some(true)
+            && self.supports_transfer_api()
+        {
+            // Resolve before charging the constructor or allocating its holder.
+            self.require_initialized("net/minecraft/core/Holder$Reference")?;
+        }
         if chat_values::is_chat_route(&route, &self.facts) {
             self.check_boxed_chat(env, id, &route, recv, args)?;
         }
         // The scalar entry validates the receiver and arity before dispatch. Check the
         // boxed factory here, before dropping a static receiver or decoding only a prefix.
+        if route.simple_registry_factory()
+            && (!recv.is_null() || args.is_none_or(|array| array.is_null()))
+        {
+            return Err(Fail::Refuse(
+                "invalid simple registry factory operands".into(),
+            ));
+        }
+        if route.simple_registry_factory()
+            && let Some(array) = args
+            && env.get_array_length(array)? != 2
+        {
+            return Err(Fail::Refuse(
+                "simple registry factory expects two arguments".into(),
+            ));
+        }
         if route.kind == RouteKind::Static && route.command_permission_factory() {
             if !recv.is_null() {
                 return Err(Fail::Refuse("static route has a receiver".into()));
@@ -5839,6 +6652,43 @@ impl State {
             }
             _ => None,
         };
+        if self.root_walk == root_stream::Walk::Issued
+            && root_stream::delegating(&route)
+            && let Some(answer) = self.root_forward(env, &route, recv, args)?
+        {
+            return Ok(answer);
+        }
+        if self.root_walk == root_stream::Walk::Issued && root_stream::provider(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            if arity != route.params.len() {
+                return Err(Fail::Refuse("wrong registry provider arity".into()));
+            }
+            let arg = if let Some(a) = args.filter(|_| arity > 0) {
+                env.get_object_array_element(a, 0)?
+            } else {
+                JObject::null()
+            };
+            if let Some(answer) = self.root_lookup(env, &route, recv, arg)? {
+                return Ok(answer);
+            }
+        }
+        if self.root_walk != root_stream::Walk::Unknown && root_stream::candidate(&route) {
+            let arity = args
+                .filter(|a| !a.is_null())
+                .map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+            let first = if route.simple_registry_insertion() && arity > 0 {
+                let arg = env.get_object_array_element(args.unwrap(), 0)?;
+                Some(self.decode_value(env, &arg, "Ljava/lang/Object;")?)
+            } else {
+                None
+            };
+            if let Some(stream) =
+                self.root_route(env, &route, receiver.as_ref().or(first.as_ref()), arity)?
+            {
+                return Ok(stream);
+            }
+        }
         if route.member.owner == COLOR_COLLECTION
             && self.supports_transfer_api()
             && let Some(answer) = self.color_answer(env, &route, receiver.as_ref(), recv, args)?
@@ -5847,6 +6697,23 @@ impl State {
         }
         if let Some(answer) = self.transfer_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
+        }
+        if weighted_method(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let n = match args {
+                Some(args) => env.get_array_length(args)? as usize,
+                None => 0,
+            };
+            if n != route.params.len() {
+                return Err(Fail::Refuse("invalid weighted list arity".into()));
+            }
+            let arg = match args {
+                Some(args) if n == 1 => Some(env.get_object_array_element(args, 0)?),
+                _ => None,
+            };
+            if let Some(result) = self.counted_weighted(env, id, &route, recv, arg)? {
+                return Ok(result);
+            }
         }
         if route.dfu_static_codec {
             let key = (route.member.owner.clone(), route.member.name.clone());
@@ -5861,6 +6728,7 @@ impl State {
             }
         }
         if let Some(dfu_call) = route.dfu_codec_call
+            && self.dfu_receiver_matches(dfu_call, receiver.as_ref())
             && self.is_dfu_factory_available(env, dfu_call.factory_name())?
         {
             let mut op =
@@ -5944,6 +6812,7 @@ impl State {
         if let Some(captures) = &captures {
             captures.receiver(env, recv)?;
         }
+        let boxed = args;
         let mut args = match args {
             Some(args) => self.args(env, args, &route.params, captures.as_ref())?,
             None => Vec::new(),
@@ -5970,14 +6839,59 @@ impl State {
         if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
+        if route.member.owner == FILE_TO_ID
+            && route.member.name == "json"
+            && matches!(args.as_slice(), [Value::Ref(None)])
+        {
+            return Err(Fail::Refuse("missing file converter prefix".into()));
+        }
+        if self.enum_factory(id, &route)
+            && recv.is_null()
+            && matches!(args.as_slice(), [Value::Host(h)] if h.kind() == HostKind::Callback)
+        {
+            let operands = boxed.ok_or_else(|| Fail::Refuse("missing enum supplier".into()))?;
+            let supplier = env.get_object_array_element(operands, 0)?;
+            return Ok(Produced::FromEnum(
+                self.enum_carrier()?,
+                Arc::clone(&route.result),
+                supplier,
+            ));
+        }
+        if let (Some(builder), [input]) = (receiver.as_ref(), args.as_mut_slice())
+            && let Some(codec) = self.captured_component_codec(env, &route, builder, input)?
+        {
+            *input = codec;
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let answer = self.backend.dispatch_checked(
-            &route,
-            receiver.as_ref(),
-            &args,
-            &arrays,
-            literal_rule,
-        )?;
+        let answer = if route.simple_registry_factory()
+            && let Some(value) = self.register_simple(env, &args)?
+        {
+            value
+        } else {
+            self.backend.dispatch_checked(
+                &route,
+                receiver.as_ref(),
+                &args,
+                &arrays,
+                literal_rule,
+            )?
+        };
+        if block_entities::constructor(&route)
+            && let Some(product) = &receiver
+            && let Some(array) = boxed
+            && env.get_array_length(array)? == 2
+        {
+            let factory = env.get_object_array_element(array, 0)?;
+            let blocks = env.get_object_array_element(array, 1)?;
+            self.block_entity_fields(env, product, recv, &factory, &blocks)?;
+        }
+        if route.simple_registry_insertion()
+            && let [registry, key, object] = args.as_slice()
+            && self.backend.host().is_simple_registry(registry)
+        {
+            let ids = [registry, key, object].map(|v| self.handles.id(v).unwrap_or(0));
+            self.pin_simple_entry(env, &ids, &answer)?;
+        }
         if matches!(route.member.name.as_str(), "register" | "registerForHolder")
             && matches!(
                 route.member.owner.as_str(),
@@ -6060,6 +6974,16 @@ impl State {
                 captures,
             ));
         }
+        if route.member.name == "uniformFields"
+            && recv.is_null()
+            && let Some(original) = boxed.filter(|args| !args.is_null())
+            && env.get_array_length(original)? == 1
+            && let [instance] = args.as_slice()
+            && let Some(input) = self.handles.id(instance)
+            && let Some(result) = self.counted_uniform_fields(env, &route, input, &answer)?
+        {
+            return Ok(result);
+        }
         if route.member.name == "createIndexLookup"
             && recv.is_null()
             && let [list] = args.as_slice()
@@ -6077,6 +7001,17 @@ impl State {
             )?
         {
             return Ok(result);
+        }
+        if route.member.owner == FILE_TO_ID {
+            if file_to_id::factory(&route, &answer) {
+                let array =
+                    boxed.ok_or_else(|| Fail::Refuse("missing file converter arguments".into()))?;
+                let prefix = env.get_object_array_element(array, 0)?;
+                return Ok(Produced::JsonConverter(answer, prefix, self.session_id));
+            }
+            if let Some(result) = self.converter_read(env, &route, receiver.as_ref(), &answer)? {
+                return Ok(result);
+            }
         }
         Ok(produced(self, &route, id, stored, answer))
     }
@@ -6572,6 +7507,39 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        if r.owner != FILE_TO_ID
+            && matches!(r.name.as_str(), "prefix" | "extension")
+            && matches!(receiver, Some(Value::Host(h)) if h.kind() == HostKind::FileToIdConverter)
+        {
+            return Err(Fail::Refuse("unverified file converter accessor".into()));
+        }
+        if r.owner == FILE_TO_ID
+            && matches!(route.kind, RouteKind::InstanceField | RouteKind::Virtual)
+        {
+            let Some(Value::Host(handle)) = receiver else {
+                return Err(Fail::Refuse("invalid file converter receiver".into()));
+            };
+            let Some((prefix, extension)) = handle.file_converter_parts() else {
+                return Err(Fail::Refuse("unverified file converter receiver".into()));
+            };
+            if route.is_constructor {
+                return Err(Fail::Refuse("file converter reinitialization".into()));
+            }
+            if route.kind == RouteKind::InstanceField
+                && r.descriptor == "Ljava/lang/String;"
+                && matches!(r.name.as_str(), "prefix" | "extension")
+            {
+                self.host_calls += 1;
+                return Ok(Value::Ref(Some(
+                    if r.name == "prefix" {
+                        prefix
+                    } else {
+                        extension
+                    }
+                    .to_owned(),
+                )));
+            }
+        }
         // Only construction is audited. Never answer a guessed string or let a
         // neutral DataResult escape through DFU's inherited default methods.
         if r.owner == COMPRESSED_CODEC
@@ -6660,13 +7628,22 @@ impl Backend {
                 | HostKind::CauldronLevels
                 | HostKind::ColorCollection
                 | HostKind::GameRuleCategory
+                | HostKind::FileToIdConverter
+                | HostKind::DataComponentPatch
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
                 || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
                 || h.is_vanilla_entity_type()
                 || self.host().is_built_entity_type(h)
                 || transfer::static_root(h)
-                || self.host().verified_rule_handle(h));
+                || self.host().verified_rule_handle(h)
+                || (h.kind() == HostKind::Registry && r.name == "containsKey"
+                    && self.host().is_simple_registry(&Value::Host(h.clone())))
+                || (h.kind() == HostKind::JarObject
+                    && h.class() == Some(COMPONENT_TYPE)
+                    && r.owner == COMPONENT_TYPE
+                    && matches!(r.name.as_str(), "isTransient" | "ignoreSwapAnimation")
+                    && r.descriptor == "()Z"));
         let before = (route.reference_result()
             || predicate_test
             || guarded_receiver
@@ -6803,6 +7780,36 @@ impl Backend {
         }
     }
 
+    /// Ordinary JVM-created mod objects bypass the interpreter. Route only these
+    /// exact members of a verified Java builder through the existing content model.
+    /// Its constructor remains a counted host call.
+    fn raw_component_call(&self, route: &Route, receiver: Option<&Value>) -> bool {
+        let r = &route.member;
+        if r.owner != COMPONENT_BUILDER
+            || route.kind != RouteKind::Virtual
+            || !matches!(receiver, Some(Value::Host(h))
+                if h.kind() == HostKind::JarObject && self.raw_component_builders.contains(h.key()))
+        {
+            return false;
+        }
+        matches!(
+            (r.name.as_str(), r.descriptor.as_str()),
+            (
+                "build",
+                "()Lnet/minecraft/core/component/DataComponentType;"
+            ) | (
+                "persistent",
+                "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;"
+            ) | (
+                "networkSynchronized",
+                "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;"
+            ) | (
+                "cacheEncoding" | "ignoreSwapAnimation",
+                "()Lnet/minecraft/core/component/DataComponentType$Builder;"
+            )
+        )
+    }
+
     /// A call the doors in front of the model session answer, or `None` for the session.
     fn invoke_through(
         &mut self,
@@ -6879,7 +7886,9 @@ impl Backend {
                 .rsplit_once('#')
                 .is_some_and(|(class, _)| self.facts.contains_class(class)))
         };
-        let model_object = route.config_model || (has_model && receiver.is_some_and(shim_class));
+        let model_object = route.config_model
+            || (has_model && receiver.is_some_and(shim_class))
+            || self.raw_component_call(route, receiver);
         let jar_object = !model_object && receiver.is_some_and(java_allocated);
         Ok(match receiver {
             Some(recv) if self.host_only || jar_object => Some(
@@ -7097,6 +8106,8 @@ fn initialize_class(env: &mut JNIEnv, class: &str) -> Result<(), Fail> {
 /// encode as its declared type, or a read of the IMC queue that must finish
 /// with the state released.
 pub(crate) enum Produced<'l> {
+    RootLookup(root_stream::Lookup<'l>),
+    RootForward(root_stream::Forward<'l>),
     /// The answer and its declared type, shared with the route.
     Value(Value, Arc<str>),
     /// The exact fresh codec owns these references for its Java lifetime.
@@ -7112,11 +8123,21 @@ pub(crate) enum Produced<'l> {
     LoaderDirectory(Value, Arc<str>),
     /// An exact loader collection and its JDK representation.
     FabricModList(Value, FabricExactModList),
+    /// A fresh typed json(String) answer plus the original Java argument.
+    JsonConverter(Value, JObject<'l>, u64),
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
+    /// A separately counted codec factory or its separately counted default.
+    CountedFloatFactory(Value, Arc<str>, bool),
+    /// A fresh EnumCodec. Verify the factory and linked object after encoding.
+    FromEnum(Value, Arc<str>, JObject<'l>),
     /// This one MapCodec field needs a normally constructed placeholder.
     CountedSettingsField(Value, Arc<str>, i32),
+    /// Three counted registrations need fresh, independently verified results.
+    CountedWeighted(Value, JObject<'l>, u64),
+    /// A fresh parent DFU product with four already-counted field captures.
+    CountedUniformFields(JObject<'l>, String, u64),
     /// Still a #705 placeholder, eligible only as an unevaluated DFU capture.
     CountedEnumLookup(Value, u64),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
@@ -7187,6 +8208,11 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
     Ok(interned)
 }
 
+const STRING_REPRESENTABLE: &str = "net/minecraft/util/StringRepresentable";
+const FRESH_ENUM_CODEC: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
+const FROM_ENUM: &str =
+    "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;";
+
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
 /// field) when a stored field or an exact loader list needs it.
 fn produced<'l>(
@@ -7211,10 +8237,49 @@ fn produced<'l>(
     {
         return Produced::FabricModList(answer, entries);
     }
+    // One immediately adjacent record registration may retain these two
+    // unknown results. Keep the underlying producers separately counted.
+    if route.kind == RouteKind::Static
+        && matches!(
+            route.member.owner.as_str(),
+            "net/minecraft/util/valueproviders/FloatProviders"
+                | "net/minecraft/util/valueproviders/ConstantFloat"
+        )
+        && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
+            && h.key() == placeholder_key(&route.member))
+        && state.pinned_fabric_surface()
+        && let Some(method) = state.facts.try_member(id as usize)
+        && method.owner == route.member.owner
+        && method.name == route.member.name
+        && method.desc == route.member.descriptor
+        && !method.field
+        && method.is_static
+        && matches!(
+            (method.owner, method.name, method.desc),
+            (
+                "net/minecraft/util/valueproviders/FloatProviders",
+                "codec",
+                "(FF)Lcom/mojang/serialization/Codec;"
+            ) | (
+                "net/minecraft/util/valueproviders/ConstantFloat",
+                "of",
+                "(F)Lnet/minecraft/util/valueproviders/ConstantFloat;"
+            )
+        )
+    {
+        return Produced::CountedFloatFactory(
+            answer,
+            Arc::clone(&route.result),
+            method.name == "codec",
+        );
+    }
+
     if route.kind == RouteKind::StaticField
         && matches!(
             route.member.descriptor.as_str(),
-            "Lcom/mojang/serialization/Codec;" | "Lnet/minecraft/core/Holder;"
+            "Lcom/mojang/serialization/Codec;"
+                | "Lnet/minecraft/core/Holder;"
+                | "Lnet/minecraft/core/component/DataComponentMap;"
         )
         && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
             && h.key() == placeholder_key(&route.member))
@@ -7346,6 +8411,19 @@ impl<'l> DfuCodecCallOp<'l> {
     /// The preflight copies the array and never invokes the supplied callback.
     /// Other inputs keep the ordinary counted-call and placeholder path.
     fn supports_inputs(&mut self, env: &mut JNIEnv<'l>) -> Result<bool, Fail> {
+        if let DfuCodecCall::RegistryByNameCodec { defaulted, .. } = self.call {
+            let [registry] = self.objs.as_slice() else {
+                return Ok(false);
+            };
+            return Ok(env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "exactMappedRegistry",
+                    "(Ljava/lang/Object;Z)Z",
+                    &[JValue::Object(registry), JValue::Bool(defaulted.into())],
+                )?
+                .z()?);
+        }
         if !matches!(self.call, DfuCodecCall::ByIdMapContinuous) {
             return Ok(true);
         }
@@ -7422,6 +8500,18 @@ impl<'l> DfuCodecCallOp<'l> {
                         JValue::Object(second),
                         JValue::Object(third),
                     ],
+                )?
+                .l()?
+            }
+            DfuCodecCall::FromValues => {
+                let [source] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse("fromValues expects one supplier".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "fromValues",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(source)],
                 )?
                 .l()?
             }
@@ -7525,7 +8615,8 @@ impl<'l> DfuCodecCallOp<'l> {
             }
             DfuCodecCall::ResourceKeyCodec
             | DfuCodecCall::ResourceKeyStreamCodec
-            | DfuCodecCall::TagKeyCodec => {
+            | DfuCodecCall::TagKeyCodec
+            | DfuCodecCall::HashedTagKeyCodec => {
                 let [registry_key] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(format!(
                         "{} expects 1 object arg",
@@ -7537,6 +8628,22 @@ impl<'l> DfuCodecCallOp<'l> {
                     self.call.factory_name(),
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(registry_key)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::RegistryByNameCodec { defaulted, holder } => {
+                let [registry] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse("byNameCodec expects a registry".into()));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    self.call.factory_name(),
+                    "(Ljava/lang/Object;ZZ)Ljava/lang/Object;",
+                    &[
+                        JValue::Object(registry),
+                        JValue::Bool(defaulted.into()),
+                        JValue::Bool(holder.into()),
+                    ],
                 )?
                 .l()?
             }
@@ -7883,6 +8990,78 @@ impl<'l> ImcRead<'l> {
     }
 }
 
+const WEIGHTED_LIST: &str = "net/minecraft/util/random/WeightedList";
+const WEIGHTED_BUILDER: &str = "net/minecraft/util/random/WeightedList$Builder";
+const WEIGHTED_BUILDER_CALL: &str = "net/minecraft/util/random/WeightedList#builder()Lnet/minecraft/util/random/WeightedList$Builder;";
+const WEIGHTED_BUILD_CALL: &str = "net/minecraft/util/random/WeightedList$Builder#build()Lnet/minecraft/util/random/WeightedList;";
+const WEIGHTED_CODEC_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+
+/// Each counted result gets its own placeholder. Sharing the codec result
+/// with an arbitrary MapCodec argument could let that argument through.
+fn weighted_method(route: &Route) -> bool {
+    matches!(
+        (
+            route.member.owner.as_str(),
+            route.member.name.as_str(),
+            route.member.descriptor.as_str()
+        ),
+        (
+            WEIGHTED_LIST,
+            "codec",
+            "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
+        ) | (
+            WEIGHTED_LIST,
+            "builder",
+            "()Lnet/minecraft/util/random/WeightedList$Builder;"
+        ) | (
+            WEIGHTED_BUILDER,
+            "build",
+            "()Lnet/minecraft/util/random/WeightedList;"
+        )
+    )
+}
+
+/// Generate the ordinary #705 result outside the state borrow. A final
+/// WeightedList is marked by identity and bound to its original UnknownValue.
+fn weighted_placeholder<'l>(
+    env: &mut JNIEnv<'l>,
+    answer: Value,
+    source: JObject<'l>,
+    epoch: u64,
+) -> Result<JObject<'l>, Fail> {
+    let Value::Host(handle) = &answer else {
+        return Err(Fail::Jni);
+    };
+    let call = placeholder_member(handle.key());
+    let key = env.new_string(handle.key())?;
+    let member = env.new_string(&call)?;
+    let object = env
+        .call_static_method(
+            "decaf/rt/Placeholders",
+            "makeWeighted",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;J)Ljava/lang/Object;",
+            &[
+                JValue::Object(&key),
+                JValue::Object(&member),
+                JValue::Object(&source),
+                JValue::Long(epoch as i64),
+            ],
+        )?
+        .l()?;
+    if object.is_null() {
+        return Err(Fail::Placeholder(call));
+    }
+    with_active_state(|state| {
+        if FACTS_EPOCH.load(Ordering::Acquire) != epoch {
+            return Err(Fail::Placeholder(call));
+        }
+        let answer = state.checked_output(answer)?;
+        state.adopt(env, &object, answer)?;
+        Ok(())
+    })?;
+    Ok(object)
+}
+
 const SETTINGS_OWNER: &str =
     "net/minecraft/world/level/levelgen/structure/Structure$StructureSettings";
 
@@ -7924,7 +9103,7 @@ fn prepare_settings_placeholder(env: &mut JNIEnv, route: i32, answer: &Value) ->
     let object = env
         .call_static_method(
             "decaf/rt/Placeholders",
-            "makeStructureSettings",
+            "makeCountedMapCodec",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             &[JValue::Object(&j_key), JValue::Object(&j_call)],
         )?
@@ -7953,7 +9132,46 @@ fn native_object<'l>(
     let out = worker_boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
         let mut attachment = None;
+        let mut float_factory = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
+            Ok(Produced::FromEnum(value, ty, supplier)) => {
+                if !env
+                    .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
+                    .and_then(|v| v.z())
+                    .unwrap_or(false)
+                {
+                    native_failure(env, Fail::Refuse("unguarded enum factory".into()), site);
+                    return std::ptr::null_mut();
+                }
+                // Initializing a shim can retry encoding. Invoke the supplier only
+                // once, outside both the retry loop and the session lock.
+                let object = retrying(env, |state, env| {
+                    let object = state.encode_value(env, value.clone(), &ty)?;
+                    let Some(id) = state.handles.id(&value) else {
+                        return Err(Fail::Refuse("unlinked enum codec".into()));
+                    };
+                    let bound = state.object_for(env, id)?;
+                    if state.handles.java_origin(id) || !env.is_same_object(&bound, &object)? {
+                        return Err(Fail::Refuse("invalid enum codec origin".into()));
+                    }
+                    Ok(object)
+                });
+                return match object.and_then(|object| {
+                    env.call_static_method(
+                        "decaf/rt/Carriers",
+                        "initializeEnum",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                        &[JValue::Object(&object), JValue::Object(&supplier)],
+                    )?;
+                    Ok(object)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
             Ok(Produced::FabricModList(answer, entries)) => {
@@ -7968,6 +9186,19 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),
+            Ok(Produced::CountedFloatFactory(answer, ty, codec)) => {
+                float_factory = Some(codec);
+                (answer, ty, false, None)
+            }
+            Ok(Produced::CountedWeighted(answer, source, epoch)) => {
+                return match weighted_placeholder(env, answer, source, epoch) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::CountedSettingsField(answer, ty, id)) => {
                 if let Err(fail) = prepare_settings_placeholder(env, id, &answer) {
                     native_failure(env, fail, encoding_site);
@@ -7984,6 +9215,21 @@ fn native_object<'l>(
             Ok(Produced::StreamCodec(answer, ty, captures)) => {
                 stream = Some(captures);
                 (answer, ty, false, None)
+            }
+            Ok(Produced::JsonConverter(answer, prefix, session)) => {
+                return match retrying(env, |state, env| {
+                    if session != state.session_id {
+                        return Err(Fail::Refuse("stale file converter factory".into()));
+                    }
+                    let value = state.checked_output(answer.clone())?;
+                    state.encode_with_converter(env, value, file_to_id::DESC, Some(&prefix))
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
             }
             Ok(Produced::Stored {
                 text,
@@ -8046,9 +9292,52 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::RootForward(lookup)) => {
+                return match lookup.run(env) {
+                    Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::RootLookup(lookup)) => {
+                return match lookup.run(env) {
+                    Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::ConfigureSpec(cfg)) => {
                 return match cfg.run(env) {
                     Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::CountedUniformFields(instance, key, session)) => {
+                let mut build = || -> Result<JObject<'l>, Fail> {
+                    let j_key = env.new_string(&key)?;
+                    let j_call = env.new_string(placeholder_member(&key))?;
+                    let result = env.call_static_method(
+                        "decaf/rt/Placeholders",
+                        "makeUniformFields",
+                        "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&instance), JValue::Object(&j_key), JValue::Object(&j_call)],
+                    )?.l()?;
+                    with_active_state(|state| {
+                        if state.session_id != session || result.is_null() {
+                            return Err(Fail::Placeholder(placeholder_member(&key)));
+                        }
+                        Ok(result)
+                    })
+                };
+                return match build() {
+                    Ok(product) => product.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
                         std::ptr::null_mut()
@@ -8166,6 +9455,29 @@ fn native_object<'l>(
             if let Some((_, output)) = &attachment {
                 output.install(state, env, &object)?;
             }
+            if let Some(codec) = float_factory
+                && state.pinned_fabric_surface()
+                && let Some(id) = state.handles.id(&answer)
+                && !state.handles.java_origin(id)
+                && !object.is_null()
+            {
+                let bound = state.object_for(env, id)?;
+                let same = env.is_same_object(&bound, &object)?;
+                env.delete_local_ref(bound)?;
+                if same {
+                    env.call_static_method(
+                        "decaf/rt/DfuCodecs",
+                        "observeFloatFactory",
+                        "(Ljava/lang/Object;JZ)V",
+                        &[
+                            JValue::Object(&object),
+                            JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                            JValue::Bool(codec.into()),
+                        ],
+                    )?;
+                }
+            }
+
             if let Some(route) = counted_static_field {
                 state.admit_counted_static_field(env, route, &answer, &object)?;
             }
@@ -8360,6 +9672,8 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::ResourceKey
             | HostKind::BlockItemId
             | HostKind::FabricVersion
+            | HostKind::FileToIdConverter
+            | HostKind::DataComponentPatch
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::BlockStateProperty
@@ -8501,6 +9815,18 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: DATA_PATCH,
+        pin: PinPolicy::Always("DataComponentPatch.EMPTY only"),
+        why: "Fabric fdcd7c055 final Object subclass, no interfaces, routed Object methods verified by Carriers.isEmptyPatchShim",
+    },
+    ExactShimEntry {
+        class: FILE_TO_ID,
+        pin: PinPolicy::ValueObject(
+            "fresh per json(String) call, with Java-owned String components",
+        ),
+        why: "Fabric fdcd7c055 only. Carriers.isJsonConverterShim verifies the final record, routed Object methods, fields and absence of interfaces.",
     },
     ExactShimEntry {
         class: BLOCK_ITEM_ID,
@@ -9273,7 +10599,7 @@ pub(crate) const EXACT_SHIM_DFU_CODEC: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/util/StringRepresentable$EnumCodec",
         pin: PinPolicy::Always(
-            "pinned for static final Direction.CODEC, GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
+            "pinned for static final Direction.CODEC, DyeColor.CODEC, GenerationStep$Decoration.CODEC and StructureTemplatePool$Projection.CODEC",
         ),
         why: "implements DFU Codec with audited Codec/Encoder/Decoder defaults only; super chain StringRepresentableCodec -> Object, all shim; Object equals/hashCode/toString, decode/encode/byName are shim bridge stubs",
     },
@@ -9462,6 +10788,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
         // never to whatever session happens to be CURRENT_LEDGER.
         if let Some(ledger) = ledger_for_session(tag_sid) {
             let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            l.close_registry_window();
             let event = AttributedEvent {
                 mod_ids,
                 stage,
@@ -9493,6 +10820,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     }
     let ledger = active_or_bootstrap_ledger();
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
+    l.close_registry_window();
     if is_reentrant {
         l.reentrant_refusals += 1;
     } else {
@@ -10360,7 +11688,7 @@ extern "system" fn release(mut env: JNIEnv, class: JClass, id: jlong) {
             }
             with_active_state(|s| {
                 if let Some(value) = s.handles.remove(id) {
-                    s.backend.host().release(&value);
+                    s.release_handle_value(id, &value);
                     s.handle_released(id);
                 }
                 Ok(())
@@ -10593,6 +11921,141 @@ extern "system" fn refuse_constructor(
             }
         }
     })
+}
+
+const COMPONENT_BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
+const COMPONENT_TYPE: &str = "net/minecraft/core/component/DataComponentType";
+
+/// These fields are canonical constants in the game models. UUIDUtil.CODEC and
+/// CustomData.CODEC and BlockState.CODEC have verified JVM classes. CompoundTag.CODEC is the attachment codec root.
+/// Dispatch both real members. The intermediate Value stays in the interpreter, exactly as
+/// it would between two interpreted instructions. An actual Codec result still goes through
+/// the regular exact-shim gate, including when the mod reads it back from a built type.
+extern "system" fn set_component_codec(
+    mut env: JNIEnv,
+    _class: JClass,
+    object: JObject,
+    source: jint,
+) -> jboolean {
+    // Carriers.componentCodecSource verifies the declaring class before selecting a tag.
+    const UUID: jint = 0;
+    const CUSTOM_DATA_STREAM: jint = 1;
+    const COMPOUND_TAG: jint = 2;
+    const CUSTOM_DATA: jint = 3;
+    const BLOCK_STATE: jint = 4;
+    let (owner, name, descriptor, method, setter_desc) = match source {
+        UUID | COMPOUND_TAG | CUSTOM_DATA | BLOCK_STATE => (
+            match source {
+                UUID => "net/minecraft/core/UUIDUtil",
+                BLOCK_STATE => "net/minecraft/world/level/block/state/BlockState",
+                CUSTOM_DATA => "net/minecraft/world/item/component/CustomData",
+                _ => "net/minecraft/nbt/CompoundTag",
+            },
+            "CODEC",
+            "Lcom/mojang/serialization/Codec;",
+            "persistent",
+            "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+        ),
+        CUSTOM_DATA_STREAM => (
+            "net/minecraft/world/item/component/CustomData",
+            "STREAM_CODEC",
+            "Lnet/minecraft/network/codec/StreamCodec;",
+            "networkSynchronized",
+            "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/core/component/DataComponentType$Builder;",
+        ),
+        _ => return 0,
+    };
+    native_call(
+        &mut env,
+        0,
+        |_| format!("{COMPONENT_BUILDER}#{method}{setter_desc}"),
+        |s, env| {
+            if object.is_null()
+                || s.backend.host_only
+                || !s.facts.pinned_fabric_surface()
+                || !s.routes.uses_facts(&s.facts)
+            {
+                return Ok(0);
+            }
+            let Answer::Long(id) =
+                s.upcall(env, Upcall::Describe, &[JValue::Object(&object).as_jni()])?
+            else {
+                return Err(Fail::Jni);
+            };
+            let Some(receiver @ Value::Host(h)) = s.handles.get(id) else {
+                return Ok(0);
+            };
+            if s.handles.java_origin(id)
+                || java_allocated(receiver)
+                || h.kind() != HostKind::JarObject
+                || h.class() != Some(COMPONENT_BUILDER)
+            {
+                return Ok(0);
+            }
+            let receiver = receiver.clone();
+            let (Some(field), Some(setter)) = (
+                s.routes.static_field(owner, name, descriptor),
+                s.routes.declared(COMPONENT_BUILDER, method, setter_desc),
+            ) else {
+                return Ok(0);
+            };
+            let field = Arc::clone(s.route(field)?);
+            let setter = Arc::clone(s.route(setter)?);
+            if setter.kind != RouteKind::Virtual {
+                return Ok(0);
+            }
+            s.ensure_models_bound()?;
+            let codec = s.backend.dispatch(&field, None, &[], &[])?;
+            if let Some(call) = placeholder_call(&codec) {
+                return Err(Fail::Placeholder(call));
+            }
+            let verified = match &codec {
+                Value::Host(h)
+                    if h.canonical() && s.backend.host().is_strongly_reachable_handle(h) =>
+                {
+                    match source {
+                        UUID | CUSTOM_DATA | BLOCK_STATE => {
+                            h.kind() == HostKind::OpaqueCodec
+                                && h.class() == Some("com/mojang/serialization/Codec$2")
+                        }
+                        CUSTOM_DATA_STREAM => {
+                            h.kind() == HostKind::OpaqueCodec
+                                && h.declared_types()
+                                    .contains(&"net/minecraft/network/codec/StreamCodec")
+                        }
+                        COMPOUND_TAG => {
+                            h.kind() == HostKind::ModelledCodec
+                                && h.declared_types()
+                                    .contains(&"com/mojang/serialization/Codec")
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if !verified {
+                return Err(Fail::Refuse("unverified component codec".into()));
+            }
+            let result =
+                s.backend
+                    .dispatch(&setter, Some(&receiver), std::slice::from_ref(&codec), &[])?;
+            if let Some(call) = placeholder_call(&result) {
+                return Err(Fail::Placeholder(call));
+            }
+            let stored = s
+                .backend
+                .host()
+                .data_component_inputs(&receiver)
+                .and_then(|inputs| inputs[usize::from(source == CUSTOM_DATA_STREAM)]);
+            if result != receiver || stored != Some(&codec) {
+                return Err(Fail::Refuse(
+                    "unconfirmed data component builder update".into(),
+                ));
+            }
+            s.root_component_inputs(env, &receiver, &object)?;
+            Ok(1)
+        },
+    )
 }
 
 /// `Bridge.declaredRoute`: the route of a shim's declared method, for an inherited
@@ -10981,6 +12444,16 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "carrierGetClass",
             "(Ljava/lang/Object;)V",
             carrier_get_class as *mut std::ffi::c_void,
+        ),
+        native(
+            "vanillaItemKey",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            root_stream::vanilla_item_key as *mut std::ffi::c_void,
+        ),
+        native(
+            "setComponentCodec",
+            "(Ljava/lang/Object;I)Z",
+            set_component_codec as *mut std::ffi::c_void,
         ),
         native(
             "getStatic",

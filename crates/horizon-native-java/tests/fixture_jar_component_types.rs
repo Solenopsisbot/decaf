@@ -137,8 +137,16 @@ const GAME_STUBS: &[(&str, &str)] = &[
         "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.resources.ResourceKey; import net.minecraft.world.item.Item; public final class Registries { public static final ResourceKey<Registry<Item>> ITEM = null; }",
     ),
     (
+        "net/minecraft/network/codec/StreamCodec.java",
+        "package net.minecraft.network.codec; public interface StreamCodec {}",
+    ),
+    (
+        "net/minecraft/network/codec/ByteBufCodecs.java",
+        "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec VAR_INT = null; }",
+    ),
+    (
         "net/minecraft/core/component/DataComponentType.java",
-        "package net.minecraft.core.component; import com.mojang.serialization.Codec; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> persistent(Codec<T> codec) { return this; } public Builder<T> cacheEncoding() { return this; } public DataComponentType<T> build() { return null; } } }",
+        "package net.minecraft.core.component; import com.mojang.serialization.Codec; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> networkSynchronized(net.minecraft.network.codec.StreamCodec c) { return this; } public Builder<T> persistent(Codec<T> codec) { return this; } public Builder<T> cacheEncoding() { return this; } public DataComponentType<T> build() { return null; } } }",
     ),
     (
         "net/minecraft/core/component/DataComponents.java",
@@ -357,7 +365,7 @@ public final class Probe implements ModInitializer {
       DataComponentType.<Pouch>builder().persistent(Pouch.CODEC).cacheEncoding().build();
   static final DataComponentType<Gauge> GAUGE =
       DataComponentType.<Gauge>builder().persistent(Gauge.CODEC).build();
-  static final DataComponentType<Integer> CHARGE = DataComponentType.<Integer>builder().build();
+  static final DataComponentType<Integer> CHARGE = DataComponentType.<Integer>builder().networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT).build();
   static final DataComponentType<Integer> LEVEL =
       DataComponentType.<Integer>builder().persistent(com.mojang.serialization.Codec.INT).build();
   static final DataComponentType<Pouch> NEVER_REGISTERED =

@@ -288,7 +288,7 @@ pub(crate) fn static_field(owner: &str, name: &str, descriptor: &str) -> Option<
 }
 
 pub(crate) fn static_call(
-    _host: &mut StdHost,
+    host: &mut StdHost,
     r: &MethodRef,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
@@ -314,7 +314,10 @@ pub(crate) fn static_call(
             "net/minecraft/resources/FileToIdConverter",
             "json",
             "(Ljava/lang/String;)Lnet/minecraft/resources/FileToIdConverter;",
-        ) => Some(Ok(converter(crate::expect_string(args.first()?)))),
+        ) => Some(match args {
+            [Value::Ref(Some(prefix))] => Ok(converter(prefix)),
+            _ => host.unknown_host_call(r),
+        }),
         _ => None,
     }
 }
@@ -343,7 +346,14 @@ fn id_transform(handle: &HostRef, id: &Value, to_file: bool) -> Result<Value, Na
             "Cannot invoke \"net.minecraft.resources.Identifier.getPath()\" because \"id\" is null",
         ));
     };
-    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let Some((namespace, path)) = id.split_once(':') else {
+        return Err(NativeError::UnknownHostCall(MethodRef {
+            owner: CONVERTER.into(),
+            name: if to_file { "idToFile" } else { "fileToId" }.into(),
+            descriptor:
+                "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/Identifier;".into(),
+        }));
+    };
     if to_file {
         return Ok(crate::host_ids::identifier(
             namespace,
@@ -450,6 +460,18 @@ pub(crate) fn host_instance_call(
         return None;
     }
     let missing = || NativeError::UnknownHostCall(r.clone());
+    if let [id] = args
+        && !matches!(id, Value::Ref(None))
+    {
+        let valid = id_text(id)
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(ns, path)| {
+                crate::java_identifier::checked(crate::host_ids::IDENTIFIER, ns, path).is_ok()
+            });
+        if !valid {
+            return Some(host.unknown_host_call(r));
+        }
+    }
     Some(match (r.name.as_str(), r.descriptor.as_str()) {
         (
             "idToFile",
@@ -468,7 +490,7 @@ pub(crate) fn host_instance_call(
                 }
                 return Some(Err(missing()));
             };
-            let (_, path) = id.split_once(':').unwrap_or(("minecraft", id));
+            let (_, path) = id.split_once(':')?;
             let answer = parts(handle).is_some_and(|(_, ext)| path.ends_with(&ext));
             Ok(Value::Int(i32::from(answer)))
         }
@@ -481,7 +503,7 @@ pub(crate) fn host_instance_call(
                 }
                 return Some(Err(missing()));
             };
-            let (_, path) = id.split_once(':').unwrap_or(("minecraft", id));
+            let (_, path) = id.split_once(':')?;
             let answer = parts(handle).is_some_and(|(prefix, _)| path.starts_with(&prefix));
             Ok(Value::Int(i32::from(answer)))
         }
@@ -494,7 +516,7 @@ pub(crate) fn host_instance_call(
                 }
                 return Some(Err(missing()));
             };
-            let (_, path) = id.split_once(':').unwrap_or(("minecraft", id));
+            let (_, path) = id.split_once(':')?;
             let answer = parts(handle)
                 .is_some_and(|(prefix, ext)| path.starts_with(&prefix) && path.ends_with(&ext));
             Ok(Value::Int(i32::from(answer)))
@@ -769,6 +791,45 @@ pub(crate) fn runtime_instance_call<H: Host>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn converter_null_prefix_and_unqualified_handles_count() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let factory = MethodRef {
+            owner: CONVERTER.into(),
+            name: "json".into(),
+            descriptor: "(Ljava/lang/String;)Lnet/minecraft/resources/FileToIdConverter;".into(),
+        };
+        assert!(matches!(
+            host.invoke(&factory, &[Value::Ref(None)]),
+            Err(NativeError::UnknownHostCall(_))
+        ));
+        let receiver = converter("foo");
+        for name in [
+            "fileToId",
+            "idToFile",
+            "prefixMatches",
+            "extensionMatches",
+            "matches",
+        ] {
+            let result = if name.ends_with("File") || name.ends_with("Id") {
+                "Lnet/minecraft/resources/Identifier;"
+            } else {
+                "Z"
+            };
+            let call = MethodRef {
+                owner: CONVERTER.into(),
+                name: name.into(),
+                descriptor: format!("(Lnet/minecraft/resources/Identifier;){result}"),
+            };
+            let malformed = Value::Host(HostRef::new(HostKind::Identifier, "foo/file.json"));
+            assert!(matches!(
+                host.invoke_instance(&call, &receiver, &[malformed]),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        assert_eq!(host.unknown_host_call_count(), 6);
+    }
+
     #[test]
     fn converter_transformations_follow_java_bytecode() {
         let converter = converter("textures");

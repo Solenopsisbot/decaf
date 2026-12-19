@@ -128,18 +128,26 @@ fn a_loader_object_cast_is_counted() {
     );
 }
 
-/// `StringRepresentable.fromEnum` answers an `EnumCodec` object, never text a
-/// cast reads as a `String` (#236's re-check): a cast to the method's own
-/// declared return type passes, as on the 26.3 game (Java 25 after
-/// `Bootstrap.bootStrap()`: `ok`, `instanceof` true). `ConfigTracker.INSTANCE`
+/// An unverified enum factory must count before its result reaches a
+/// checkcast. `ConfigTracker.INSTANCE`
 /// is a loader object whose class is not modelled: a cast to a jar interface
 /// is counted (Java: a CCE naming `ConfigTracker`).
 #[test]
 fn host_objects_that_were_text_cast_as_their_classes() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
-    assert_eq!(fixture.text_on(&mut host, "fromEnumCodec"), "ok|true");
-    assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
+    host.set_strict_unknown_host_calls(true);
+    let error = fixture
+        .jar
+        .invoke_method(
+            "demo/Probe",
+            "fromEnumCodec",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("fromEnum"), "{error}");
     let mut host = fixture.jar.seed_host(horizon_native_java::StdHost::new());
     assert_eq!(fixture.text_on(&mut host, "configTrackerIface"), "ok|false");
     assert_eq!(

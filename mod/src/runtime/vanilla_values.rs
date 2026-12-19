@@ -184,6 +184,12 @@ pub(crate) const RANGED_ATTRIBUTE_METHODS: Methods = Methods {
 };
 
 pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location: &str) -> bool {
+    if key_registry == "minecraft:root" && key_location == "minecraft:block" {
+        return matches!(
+            location,
+            "minecraft:blocks_motion_no_leaves" | "minecraft:dirt"
+        );
+    }
     if key_registry != "minecraft:root" || key_location != "minecraft:entity_type" {
         return false;
     }
@@ -202,6 +208,22 @@ pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location
 }
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
+    // 26.3 BlockTags.<clinit> 837..843 and 2457..2463 call create directly.
+    // At 369..375 DIRT reads BlockItemTags.DIRT.block(), whose paired
+    // tags share the literal "dirt" (BlockItemTags.<clinit> 465..471).
+    if r.owner == "net/minecraft/tags/BlockTags" && r.descriptor == "Lnet/minecraft/tags/TagKey;" {
+        let id = match r.name.as_str() {
+            "BLOCKS_MOTION_NO_LEAVES" => "minecraft:blocks_motion_no_leaves",
+            "CROPS" => "minecraft:crops",
+            "DIRT" => "minecraft:dirt",
+            _ => return None,
+        };
+        return Some(host_ids::tag_key(
+            &host_ids::registry_key_of("minecraft:block"),
+            &host_ids::identifier_of_text(id),
+            Some(id.to_owned()),
+        ));
+    }
     if r.owner == ENTITY_TYPE_TAGS
         && r.descriptor == format!("L{};", TAG_KEY)
         && ENTITY_TYPE_TAG_NAMES.contains(&r.name.as_str())

@@ -119,7 +119,22 @@ pub struct Plan {
     // Three selected source positions. The files are hashed at open, before
     // this launch can use the implementations in place of the parent shims.
     transfer_modules: Option<[usize; 3]>,
+    // An optional extension. The three storage modules also work without it.
+    object_builder_module: Option<usize>,
+    /// Path to the loader's private, hash-verified registry sync copy.
+    /// Check the active config against the final (possibly reordered) paths.
+    registry_sync: Option<String>,
     _archives: std::sync::Arc<Archives>,
+}
+
+const OBJECT_BUILDER: &str = "fabric-object-builder-api-v1";
+
+fn object_builder_module<'a>(providers: impl Iterator<Item = Option<&'a str>>) -> Option<usize> {
+    let mut positions = providers
+        .enumerate()
+        .filter_map(|(i, id)| (id == Some(OBJECT_BUILDER)).then_some(i));
+    let first = positions.next()?;
+    positions.next().is_none().then_some(first)
 }
 
 const TRANSFER_MODULES: [&str; 3] = [
@@ -147,18 +162,20 @@ fn transfer_modules<'a>(providers: impl Iterator<Item = Option<&'a str>>) -> Opt
 // ordinary mod selection, weaving and rewriting. Verify all modules again
 // after prepare. The loader also verifies the actual class path winners.
 fn pinned_transfer_modules(paths: &[String], modules: [usize; 3]) -> bool {
-    let pins = &crate::fabric_api_audit::audit().modules;
     TRANSFER_MODULES
         .into_iter()
         .zip(modules)
-        .all(|(id, index)| {
-            let (Some(path), Some((_, expected))) = (paths.get(index), pins.get(id)) else {
-                return false;
-            };
-            fs::File::open(path)
-                .and_then(crate::file_digest::hash)
-                .is_ok_and(|sha| Some(sha) == parse_transfer_digest(expected))
-        })
+        .all(|(id, index)| pinned_api_module(paths, id, index))
+}
+
+fn pinned_api_module(paths: &[String], id: &str, index: usize) -> bool {
+    let pins = &crate::fabric_api_audit::audit().modules;
+    let (Some(path), Some((_, expected))) = (paths.get(index), pins.get(id)) else {
+        return false;
+    };
+    fs::File::open(path)
+        .and_then(crate::file_digest::hash)
+        .is_ok_and(|sha| Some(sha) == parse_transfer_digest(expected))
 }
 
 fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
@@ -210,6 +227,8 @@ impl Plan {
             game_logging_ms: self.game_logging_ms,
             audit: self.audit.clone(),
             transfer_modules: self.transfer_modules,
+            object_builder_module: self.object_builder_module,
+            registry_sync: self.registry_sync.clone(),
             _archives: self._archives,
         }
     }
@@ -251,6 +270,8 @@ impl Plan {
             .and_then(|plan| plan.checked(&self.paths));
         let pinned_facts = crate::bridge::try_with(|s| {
             s.fabric_api_audit.install(audit);
+            s.install_registry_sync(false);
+            s.install_root_walk(None);
             self.side == "SERVER" && s.pinned_fabric_surface()
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
@@ -308,6 +329,10 @@ impl Plan {
             Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
             None => JObject::null(),
         };
+        let block_entities = transfer
+            && self
+                .object_builder_module
+                .is_some_and(|i| pinned_api_module(&self.paths, OBJECT_BUILDER, i));
         let sources = crate::jstrings(env, &self.source_paths)?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
@@ -316,7 +341,7 @@ impl Plan {
                 "([Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;",
                 "[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
-                "ZZZ[Ljava/lang/String;)V"
+                "ZZZZ[Ljava/lang/String;)V"
             ),
             &[
                 JValue::Object(&jars),
@@ -334,12 +359,36 @@ impl Plan {
                 JValue::Bool(u8::from(pinned_server)),
                 JValue::Bool(u8::from(self.empty_server_arguments)),
                 JValue::Bool(u8::from(transfer)),
+                JValue::Bool(u8::from(block_entities)),
                 JValue::Object(&sources),
             ],
         )
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
+        if self.bootstrap_failures.is_empty()
+            && let Some(path) = self.registry_sync.as_deref()
+            && registry_sync_selected(path, &self.paths, &self.mixin_rows)
+        {
+            let additions: Option<&[&str]> =
+                match root_plan(&self.paths, &self.mixin_rows).as_deref() {
+                    // Fabric API 0.168.0, server.
+                    Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
+                        Some(&[])
+                    }
+                    // 26.3 settled server. Repurposed Structures 7.8.5 injects at
+                    // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
+                    Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
+                        Some(&["repurposed_structures:json_conditions"])
+                    }
+                    _ => None,
+                };
+            crate::bridge::try_with(|s| {
+                s.install_registry_sync(true);
+                s.install_root_walk(additions)
+            })
+            .map_err(|e| format!("installing registry sync: {e:?}"))?;
+        }
         Ok(())
     }
 }
@@ -550,7 +599,74 @@ fn move_or_copy_nested_bytes(src: &Path, dst: &Path, try_rename: bool) -> Result
 }
 
 /// One nested jar's parse result: the extracted file and its parsed jar, or why it was refused.
-type NestedParse = Result<(PathBuf, NativeJar), Refusal>;
+type NestedParse = Result<(PathBuf, NativeJar, bool), Refusal>;
+
+// The selected module redirects Bootstrap.bootStrap to createContents,
+// cancels repeated createContents and delays freeze until after the
+// initializers. Hash the resolver's own bytes, before discarding them.
+fn delayed_registry_freeze(id: &str, bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    id == "fabric-registry-sync-v0"
+        && format!("{:x}", Sha256::digest(bytes))
+            == "b1045a1888b237af3c673d2a52bb68e1e1f0a8b65ba85b87aa266a41c913f229"
+}
+
+// A root walk also sees <clinit> injections. Pin every selected mixin
+// provider and its ordered server config rows, including nested jars.
+// Archive indices and extraction paths are incidental.
+fn root_plan(paths: &[String], rows: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let (configs, remainder) = rows.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    let mut archives = std::collections::BTreeMap::new();
+    for [provider, config, compatibility, index] in configs {
+        if index == "-1"
+            && provider == "mixinextras"
+            && config == "mixinextras.init.mixins.json"
+            && compatibility == "10000"
+        {
+            continue;
+        }
+        let path = paths.get(index.parse::<usize>().ok()?)?;
+        let archive = match archives.entry(path) {
+            std::collections::btree_map::Entry::Occupied(o) => *o.get(),
+            std::collections::btree_map::Entry::Vacant(v) => *v.insert(
+                fs::File::open(path)
+                    .and_then(crate::file_digest::hash)
+                    .ok()?,
+            ),
+        };
+        digest.update(archive);
+        for value in [provider, config, compatibility] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+    }
+    Some(format!("{:x}", digest.finalize()))
+}
+
+// A matching mod id alone does not identify the hash-verified source.
+// Resolve Mixin's actual path index again when the plan opens.
+fn registry_sync_selected(source: &str, paths: &[String], rows: &[String]) -> bool {
+    let (configs, remainder) = rows.as_chunks::<4>();
+    let mut matching = configs
+        .iter()
+        .filter(|row| row[1] == "fabric-registry-sync-v0.mixins.json");
+    let Some(row) = matching.next() else {
+        return false;
+    };
+    remainder.is_empty()
+        && matching.next().is_none()
+        && row[0] == "fabric-registry-sync-v0"
+        && row[3]
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| paths.get(i))
+            .is_some_and(|path| path == source)
+}
 
 /// Parse the nested jars Fabric selected, in parallel when there are several. Results come
 /// back in input order, so error reporting and provider ordering are identical to the serial
@@ -588,9 +704,10 @@ fn parse_nested(
         .map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
         // As for a root: a view error refuses, after the parse's own error.
         view.map_err(|e| Refusal::at("load", format!("{}: {e}", item.origin)))?;
+        let registry_sync = delayed_registry_freeze(&item.id, &bytes);
         drop(bytes);
         same_mod(&jar, &item.id, &item.version, &item.origin)?;
-        Ok((file, jar))
+        Ok((file, jar, registry_sync))
     };
     let workers = resolve_worker_count(nested.len());
     if workers <= 1 {
@@ -1079,9 +1196,13 @@ fn resolve(
     // The nested jars it selected, from Fabric's own extracted copies. The loader's own
     // MixinExtras is a builtin and not here; any other MixinExtras provider refuses below.
     let parsed_nested = parse_nested(&selection.nested, urls.len(), archives_dir, &archives);
+    let mut registry_sync = None;
     for (nested, parsed) in selection.nested.iter().zip(parsed_nested) {
-        let (file, jar) = parsed?;
+        let (file, jar, delayed) = parsed?;
         urls.push(file.to_string_lossy().into_owned());
+        if delayed {
+            registry_sync = urls.last().cloned();
+        }
         origins.push(nested.origin.clone());
         providers.push(jar);
         exact_origins.push(nested_origin(nested));
@@ -1276,6 +1397,9 @@ fn resolve(
             at..at,
             ["mixinextras", "mixinextras.init.mixins.json", "10000", "-1"].map(String::from),
         );
+    }
+    if client || !matches!(stages.as_slice(), ["main"] | ["main", "server"]) {
+        registry_sync = None;
     }
     steps.mark("mixin_rows");
     let links: Vec<_> = providers
@@ -1503,6 +1627,8 @@ fn resolve(
     // lazyparse: the root jar outlives resolve (the bridge keeps it). A class of it that
     // resolve parsed again goes back to its summary and bytes, like the linked classes.
     let transfer_modules = transfer_modules(providers.iter().map(|p| p.fabric_id.as_deref()));
+    let object_builder_module =
+        object_builder_module(providers.iter().map(|p| p.fabric_id.as_deref()));
     let mut root = providers.swap_remove(0);
     root.make_classes_dormant();
     steps.mark("dormant");
@@ -1535,6 +1661,8 @@ fn resolve(
             game_logging_ms: 0.0,
             audit,
             transfer_modules,
+            object_builder_module,
+            registry_sync,
             _archives: archives,
         },
     ))
@@ -1643,17 +1771,25 @@ pub fn invoke<'l>(
         (None, _) => return Err(format!("no invocation method for entrypoint kind {kind}")),
     };
     let method = env.new_string(method).map_err(|e| e.to_string())?;
-    env.call_static_method(
-        "decaf/rt/fabric/Entrypoints",
-        "invoke",
-        "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
-        &[
-            JValue::Object(class),
-            JValue::Object(&method),
-            JValue::Int(slot),
-        ],
-    )
-    .map_err(|_| crate::java_error(env))
+    let registration_phase = |active| {
+        crate::bridge::try_with(|s| s.set_registry_initialization(active))
+            .map_err(|e| format!("Fabric registry initialization: {e:?}"))
+    };
+    registration_phase(kind == "main")?;
+    let result = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "invoke",
+            "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+            &[
+                JValue::Object(class),
+                JValue::Object(&method),
+                JValue::Int(slot),
+            ],
+        )
+        .map_err(|_| crate::java_error(env));
+    registration_phase(false)?;
+    result
 }
 
 /// The adapter the declaration at `ordinal` of one key names, as Fabric Loader 0.20.1's
@@ -3658,6 +3794,50 @@ mod tests {
         assert_eq!(plan.entries.len(), 2);
     }
 
+    #[test]
+    fn root_plan_pins_selected_bytes_and_config_order() {
+        let w = tempfile::tempdir().unwrap();
+        let path = w.path().join("selected.jar");
+        fs::write(&path, b"first").unwrap();
+        let paths = [path.to_string_lossy().into_owned()];
+        let mut rows = ["a", "a.json", "10000", "0", "a", "b.json", "10000", "0"].map(String::from);
+        let digest = root_plan(&paths, &rows).unwrap();
+        assert_eq!(root_plan(&paths, &rows[..7]), None);
+        rows.swap(1, 5);
+        assert_ne!(root_plan(&paths, &rows).unwrap(), digest);
+        rows.swap(1, 5);
+        fs::write(&path, b"second").unwrap();
+        assert_ne!(root_plan(&paths, &rows).unwrap(), digest);
+        rows[3] = "1".into();
+        assert_eq!(root_plan(&paths, &rows), None);
+    }
+
+    #[test]
+    fn registry_sync_config_must_select_the_pinned_archive() {
+        let source = "nested/101.jar";
+        let mut paths = ["other.jar", source].map(String::from);
+        let mut rows = [
+            "fabric-registry-sync-v0",
+            "fabric-registry-sync-v0.mixins.json",
+            "10000",
+            "1",
+        ]
+        .map(String::from);
+        assert!(registry_sync_selected(source, &paths, &rows));
+        assert!(!registry_sync_selected(source, &paths, &rows[..3]));
+        assert!(!registry_sync_selected(
+            source,
+            &paths,
+            &[rows.as_slice(), rows.as_slice()].concat()
+        ));
+        paths.swap(0, 1);
+        assert!(!registry_sync_selected(source, &paths, &rows));
+        rows[3] = "0".into();
+        assert!(registry_sync_selected(source, &paths, &rows));
+        rows[0] = "other".into();
+        assert!(!registry_sync_selected(source, &paths, &rows));
+    }
+
     /// M2 regression: `parse_nested` preserves input order under parallel workers, reports the
     /// first failing nested jar's error deterministically when multiple fail, and falls back to
     /// read+write copy when `fs::rename` is unavailable (e.g. EXDEV).
@@ -3706,7 +3886,12 @@ mod tests {
         let parsed = parse_nested(&items, 10, &dst_dir.0, &dst_dir);
         assert_eq!(parsed.len(), 8);
         for (i, res) in parsed.into_iter().enumerate() {
-            let (path, jar) = res.expect("valid nested jar");
+            let (path, jar, delayed) = res.expect("valid nested jar");
+            assert!(!delayed);
+            assert!(!delayed_registry_freeze(
+                "fabric-registry-sync-v0",
+                b"unverified"
+            ));
             assert_eq!(
                 path.file_name().and_then(|s| s.to_str()),
                 Some(format!("{}.jar", 10 + i).as_str())
@@ -3757,6 +3942,29 @@ mod tests {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn block_entity_builder_needs_one_additional_pinned_module() {
+        assert_eq!(
+            object_builder_module(TRANSFER_MODULES.into_iter().map(Some)),
+            None
+        );
+        assert_eq!(
+            object_builder_module([None, Some(OBJECT_BUILDER)].into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            object_builder_module([Some(OBJECT_BUILDER); 2].into_iter()),
+            None
+        );
+        assert!(!pinned_api_module(&[], OBJECT_BUILDER, 0));
+        let wrong = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(!pinned_api_module(&[wrong.to_owned()], OBJECT_BUILDER, 0));
+        assert!(
+            parse_transfer_digest(&crate::fabric_api_audit::audit().modules[OBJECT_BUILDER].1)
+                .is_some()
+        );
+    }
 
     #[test]
     fn transfer_requires_unambiguous_selected_modules_and_matching_bytes() {

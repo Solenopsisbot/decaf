@@ -522,6 +522,7 @@ public class ModClassLoader extends URLClassLoader {
         recordTransformNanos(System.nanoTime() - t0);
         refuseUntweakedDefinition(bytes);
         Class<?> defined = timedDefine(name, bytes, bytes != woven, url);
+        rememberCodecName(defined, bytes);
         // Stage 1 (M13'): attribution uses the private resource key, independent of CodeSource.
         ModThreads.recordClassOwner(defined, url.toString());
         if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);
@@ -802,8 +803,12 @@ public class ModClassLoader extends URLClassLoader {
                         String mName = mm.methodName().stringValue();
                         String source = cls + "#" + mName;
                         String merged = mixinMergedOwner(mm);
+                        var floats = merged != null || localImplementation(cls) || !libraries.isEmpty()
+                                ? Set.<Integer>of() : floatFields(cls, mm);
                         Rewrite.setMethodOriginClass(merged != null ? merged : cls);
                         boolean wrapCallback = pluginCallback(mm);
+                        var pair = pairRegistration(cm, mm);
+                        int tagMapping = tagMappingSite(cls, mm);
                         boolean callerScan = InitializerCaller.matches(cm, mm, e ->
                                 needsCustomRewrite(e) || tweakPlan(cls, e) != null
                                 || e instanceof InvokeInstruction i && fullFields != null
@@ -830,7 +835,22 @@ public class ModClassLoader extends URLClassLoader {
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
                                         }
+                                        if (siteOffset == tagMapping && coe instanceof InvokeInstruction call) {
+                                            emitCodecMapping(cob, call, null, "tagMapping");
+                                            return;
+                                        }
+                                        if (coe instanceof InvokeInstruction call && !floats.isEmpty()
+                                                && floats.contains(siteOffset)) {
+                                            emitFloatOptional(cob, call);
+                                            return;
+                                        }
+                                        if (pair != null && siteOffset == pair.mapping
+                                                && pair.left >= 0 && pair.right >= 0 && coe instanceof InvokeInstruction call) {
+                                            emitCodecMapping(cob, call, pair, "pairListMapping");
+                                            return;
+                                        }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
+                                        if (pair != null && coe instanceof FieldInstruction) pair.capture(cob, siteOffset);
                                     });
                                     mb.transformCode(code, localImplementation(cls)
                                             ? implementationGuard(cm, mm, transform) : transform);
@@ -887,6 +907,11 @@ public class ModClassLoader extends URLClassLoader {
 
     private static final String LOADER_IMPL = "net/fabricmc/loader/impl/FabricLoaderImpl";
     private static final String LOADER_API = "net/fabricmc/loader/api/FabricLoader";
+    private static final String BLOCK_STATE = "net/minecraft/world/level/block/state/BlockState";
+    private static final String UUID_UTIL = "net/minecraft/core/UUIDUtil";
+    private static final String COMPOUND_TAG = "net/minecraft/nbt/CompoundTag";
+    private static final String CUSTOM_DATA = "net/minecraft/world/item/component/CustomData";
+    private static final String DATA_BUILDER = "net/minecraft/core/component/DataComponentType$Builder";
     private static final String WORLD_VERSION = "net/minecraft/WorldVersion";
     private static final String PACK_TYPE = "net/minecraft/server/packs/PackType";
     private static final String PACK_FORMAT = "net/minecraft/server/packs/metadata/pack/PackFormat";
@@ -964,13 +989,28 @@ public class ModClassLoader extends URLClassLoader {
      * Fabric Loader 0.20.1's API getInstance() reads FabricLoaderImpl.INSTANCE. The host
      * carrier implements the API but cannot inhabit that final implementation class. Use
      * the API only when the very next element consumes the singleton in an environment
-     * query. Even a label between the two could introduce a different receiver.
+     * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC BlockState.CODEC and
+     * both CustomData codecs directly on its own component builder, with no
+     * intermediate Java object.
+     * Even a label between instructions could introduce a different operand.
      */
     private CodeTransform adjacentCalls(ClassModel cm, CodeModel body, String caller, int[] offset, CodeTransform next) {
         // invokestatic with an InterfaceMethodref requires class file version 52.
         boolean loaderQueries = fullFields != null && hasFabricLoader() && cm.majorVersion() >= ClassFile.JAVA_8_VERSION;
         return new CodeTransform() {
-            Instruction pending;
+            InvokeInstruction pendingRun;
+            FieldInstruction pending;
+            // javac can start a fluent call's line after its last argument.
+            // Preserve that metadata in the ordinary branch. A jump or a
+            // handler anywhere in the method still breaks the proof.
+            List<CodeElement> between;
+            private void emitField(CodeBuilder code, FieldInstruction field) {
+                next.accept(code, field);
+                if (between != null) {
+                    for (var element : between) next.accept(code, element);
+                    between = null;
+                }
+            }
             InvokeInstruction version;
             int integers;
             boolean bool;
@@ -998,17 +1038,54 @@ public class ModClassLoader extends URLClassLoader {
                     }
                     next.accept(code, producer);
                 }
-                if (pending != null) {
-                    var first = pending;
-                    pending = null;
+                if (pendingRun != null) {
+                    var run = pendingRun;
+                    pendingRun = null;
                     // Only a directly adjacent POP is safe. A label could admit another value.
-                    if (first instanceof InvokeInstruction run && element instanceof Instruction pop
-                            && pop.opcode() == Opcode.POP && sandbox.discardRun(code, run)) {
+                    if (element instanceof Instruction pop && pop.opcode() == Opcode.POP
+                            && sandbox.discardRun(code, run)) {
                         offset[0] += run.sizeInBytes() + pop.sizeInBytes();
                         return;
                     }
-                    if (first instanceof FieldInstruction field && element instanceof InvokeInstruction call
-                            && call.opcode() == Opcode.INVOKEVIRTUAL
+                    next.accept(code, run);
+                }
+                if (pending != null) {
+                    if (!pending.owner().asInternalName().equals(LOADER_IMPL)
+                            && (element instanceof java.lang.classfile.instruction.LabelTarget
+                                || element instanceof java.lang.classfile.instruction.LineNumber)) {
+                        if (linear == null) linear = straightLine(body);
+                        if (linear) {
+                            if (between == null) between = new ArrayList<>();
+                            between.add(element);
+                            return;
+                        }
+                    }
+                    var field = pending;
+                    pending = null;
+                    boolean network = field.name().equalsString("STREAM_CODEC");
+                    if ((field.owner().asInternalName().equals(CUSTOM_DATA) || field.owner().asInternalName().equals(UUID_UTIL)
+                            || field.owner().asInternalName().equals(COMPOUND_TAG)
+                            || field.owner().asInternalName().equals(BLOCK_STATE))
+                            && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                            && !call.isInterface() && call.owner().asInternalName().equals(DATA_BUILDER)
+                            && call.name().equalsString(network ? "networkSynchronized" : "persistent")
+                            && call.type().equalsString("(" + field.type().stringValue() + ")L" + DATA_BUILDER + ";")
+                            && tweakPlan(caller, call) == null && !needsCustomRewrite(call)) {
+                        // Both paths leave the fluent result. Emit the ordinary path even when
+                        // eligible so an override, unpinned surface or null receiver keeps its
+                        // own field and method dispatch. It advances the original offsets once.
+                        var done = code.newLabel();
+                        code.dup().ldc(field.owner().asSymbol()).ldc(network ? 1 : 0)
+                                .invokestatic(ClassDesc.of("decaf.rt.Bridge"), "tryComponentCodec",
+                                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Class, CD_boolean))
+                                .ifne(done);
+                        emitField(code, field);
+                        next.accept(code, call);
+                        code.labelBinding(done);
+                        return;
+                    }
+                    if (field.owner().asInternalName().equals(LOADER_IMPL)
+                            && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
                             && !call.isInterface() && call.owner().asInternalName().equals(LOADER_IMPL)
                             && (call.name().equalsString("isDevelopmentEnvironment") && call.type().equalsString("()Z")
                                 || call.name().equalsString("getEnvironmentType")
@@ -1021,7 +1098,7 @@ public class ModClassLoader extends URLClassLoader {
                         offset[0] += field.sizeInBytes() + call.sizeInBytes();
                         return;
                     }
-                    next.accept(code, first);
+                    emitField(code, field);
                 }
                 if (loaderQueries && element instanceof InvokeInstruction call && literalRuleSite(caller, call, integers, bool)
                         && uninterrupted()) {
@@ -1045,7 +1122,7 @@ public class ModClassLoader extends URLClassLoader {
                 if (element instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
                         && i.name().equalsString("runAsync") && !needsCustomRewrite(i)
                         && tweakPlan(caller, i) == null) {
-                    pending = i;
+                    pendingRun = i;
                 } else if (loaderQueries && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
                         && call.isInterface() && call.name().equalsString("packVersion")
                         && call.owner().asInternalName().equals(WORLD_VERSION)
@@ -1053,11 +1130,21 @@ public class ModClassLoader extends URLClassLoader {
                         && isShim(WORLD_VERSION) && isShim(PACK_TYPE) && isShim(PACK_FORMAT)
                         && !sandbox.needs(call) && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
                     version = call;
-                } else if (loaderQueries && element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
-                        && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
-                        && f.type().equalsString("L" + LOADER_IMPL + ";")
-                        && isShim(LOADER_IMPL) && isShim(LOADER_API) && rewritesField(f)
-                        && tweakPlan(caller, f) == null) {
+                } else if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
+                        && ((loaderQueries && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
+                                && f.type().equalsString("L" + LOADER_IMPL + ";")
+                                && isShim(LOADER_IMPL) && isShim(LOADER_API))
+                            || (f.name().equalsString("CODEC")
+                                && (f.owner().asInternalName().equals(UUID_UTIL)
+                                    || f.owner().asInternalName().equals(COMPOUND_TAG)
+                                    || f.owner().asInternalName().equals(BLOCK_STATE)
+                                    || f.owner().asInternalName().equals(CUSTOM_DATA))
+                                && f.type().equalsString("Lcom/mojang/serialization/Codec;")
+                                && isShim(f.owner().asInternalName()) && isShim(DATA_BUILDER) && !needsCustomRewrite(f))
+                            || (f.name().equalsString("STREAM_CODEC") && f.owner().asInternalName().equals(CUSTOM_DATA)
+                                && f.type().equalsString("Lnet/minecraft/network/codec/StreamCodec;")
+                                && isShim(CUSTOM_DATA) && isShim(DATA_BUILDER) && !needsCustomRewrite(f)))
+                        && rewritesField(f) && tweakPlan(caller, f) == null) {
                     pending = f;
                 } else {
                     next.accept(code, element);
@@ -1066,7 +1153,8 @@ public class ModClassLoader extends URLClassLoader {
 
             @Override
             public void atEnd(CodeBuilder code) {
-                if (pending != null) next.accept(code, pending);
+                if (pendingRun != null) next.accept(code, pendingRun);
+                if (pending != null) emitField(code, pending);
                 if (version != null) next.accept(code, version);
             }
         };
@@ -1391,12 +1479,373 @@ public class ModClassLoader extends URLClassLoader {
         }
     }
 
+    private static final String TAG_ENTRY = "net/minecraft/tags/TagEntry";
+    private static final String TAG_CODEC = "Lcom/mojang/serialization/Codec;";
+    private final Set<Class<?>> plainCodecNames = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    final boolean hasPlainCodecName(Object value) {
+        return value != null && plainCodecNames.contains(value.getClass());
+    }
+
+    /**
+     * The only allowed sink for this opaque mapping is an existing counted
+     * mutable-field write. Never infer mutability from the mod or field name.
+     * The original get, either, lambda factories and put all run unchanged.
+     */
+    private int tagMappingSite(String caller, MethodModel method) {
+        if (fullFields == null || !hasFabricLoader() || !method.methodType().equalsString("()V")
+                || method.flags().flagsMask() != (ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC)
+                || !(method.code().orElse(null) instanceof CodeAttribute code)
+                || code.codeLength() < 28 || !straightLine(code)) return -1;
+        var ins = new ArrayList<Instruction>();
+        for (var element : code) if (element instanceof Instruction i) ins.add(i);
+        if (ins.size() < 8) return -1;
+        var tail = ins.subList(ins.size() - 7, ins.size());
+        if (!(tail.get(0) instanceof FieldInstruction read) || read.opcode() != Opcode.GETSTATIC
+                || !(tail.get(5) instanceof FieldInstruction put) || put.opcode() != Opcode.PUTSTATIC
+                || tail.get(6).opcode() != Opcode.RETURN) return -1;
+        for (var f : List.of(read, put)) {
+            if (!f.owner().asInternalName().equals(TAG_ENTRY) || !f.name().equalsString("CODEC")
+                    || !f.type().equalsString(TAG_CODEC) || needsCustomRewrite(f) || sandbox.fastNeeds(f)) return -1;
+        }
+        var write = tweakPlan(caller, put);
+        if (!isShim(TAG_ENTRY) || !rewritesField(read) || tweakPlan(caller, read) != null
+                || write == null || write.kind() != TweakSites.Kind.COUNT
+                || !write.key().equals("class tweaker field " + TAG_ENTRY + "#CODEC:" + TAG_CODEC)) return -1;
+        if (!(tail.get(1) instanceof InvokeInstruction either) || either.opcode() != Opcode.INVOKESTATIC
+                || !either.name().equalsString("either") || !either.type().equalsString("(" + TAG_CODEC + TAG_CODEC + ")" + TAG_CODEC)
+                || !(tail.get(4) instanceof InvokeInstruction map) || map.opcode() != Opcode.INVOKEINTERFACE
+                || !map.name().equalsString("xmap") || !map.type().equalsString(Placeholders.MAP_SIG)) return -1;
+        for (var call : List.of(either, map)) {
+            if (!call.isInterface() || !call.owner().asInternalName().equals("com/mojang/serialization/Codec")
+                    || needsCustomRewrite(call) || sandbox.fastNeeds(call) || sandbox.needsInvoke(call)
+                    || fullFields.routedOwner(call) != null || definesItself(call.owner().asInternalName())
+                    || tweakPlan(caller, call) != null) return -1;
+        }
+        for (int i = 2; i < 4; i++) {
+            if (!(tail.get(i) instanceof InvokeDynamicInstruction fn) || !isLambda(fn)
+                    || !fn.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")) return -1;
+        }
+        return code.codeLength() - map.sizeInBytes() - put.sizeInBytes() - 1;
+    }
+
+    private static final String FLOAT_PROVIDERS = "net/minecraft/util/valueproviders/FloatProviders";
+    private static final String CONSTANT_FLOAT = "net/minecraft/util/valueproviders/ConstantFloat";
+
+    private static boolean floatLiteral(Instruction ins, float expected) {
+        return ins instanceof java.lang.classfile.instruction.ConstantInstruction c
+                && Float.valueOf(expected).equals(c.constantValue());
+    }
+
+    // Only these literal tuples have a non-null receiver witness on the
+    // pinned surface. A computed float could itself be a counted result.
+    private Set<Integer> floatFields(String caller, MethodModel method) {
+        if (fullFields == null || !hasFabricLoader()
+                || !method.methodType().equalsString("(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)"
+                        + "Lcom/mojang/datafixers/kinds/App;")
+                || method.flags().flagsMask() != (ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC)
+                || !(method.code().orElse(null) instanceof CodeAttribute code) || !straightLine(code)
+                || !isShim(FLOAT_PROVIDERS) || !isShim(CONSTANT_FLOAT)
+                || definesItself(DFU_CODEC) || definesItself(DFU_MAP_CODEC)) return Set.of();
+        var ins = new ArrayList<Instruction>();
+        var sites = new HashSet<Integer>();
+        int offset = 0;
+        for (var element : code) {
+            if (!(element instanceof Instruction i)) continue;
+            int bci = offset;
+            offset = advanceOffset(offset, i);
+            ins.add(i);
+            int n = ins.size() - 9;
+            if (n < 0 || !codecCall(i, Opcode.INVOKEVIRTUAL, false, DFU_MAP_CODEC, "forGetter",
+                    "(Ljava/util/function/Function;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;")) continue;
+            var tail = ins.subList(n, n + 9);
+            if (!floatLiteral(tail.get(0), 0f)
+                    || !(floatLiteral(tail.get(1), 2f)
+                            && (floatLiteral(tail.get(4), 1f) || floatLiteral(tail.get(4), 0.05f))
+                            || floatLiteral(tail.get(1), 30f) && floatLiteral(tail.get(4), 1f))
+                    || !codecCall(tail.get(2), Opcode.INVOKESTATIC, false, FLOAT_PROVIDERS, "codec", "(FF)" + TAG_CODEC)
+                    || !(tail.get(3) instanceof java.lang.classfile.instruction.ConstantInstruction name)
+                    || !(name.constantValue() instanceof String)
+                    || !codecCall(tail.get(5), Opcode.INVOKESTATIC, false, CONSTANT_FLOAT, "of", "(F)L" + CONSTANT_FLOAT + ";")
+                    || !codecCall(tail.get(6), Opcode.INVOKEINTERFACE, true, DFU_CODEC, "optionalFieldOf",
+                            Placeholders.OPTIONAL_DEFAULT)
+                    || !(tail.get(7) instanceof InvokeDynamicInstruction getter) || !isLambda(getter)
+                    || !getter.bootstrapMethod().methodName().equals("metafactory")
+                    || !getter.name().equalsString("apply")
+                    || !getter.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")
+                    || getter.bootstrapArgs().size() != 3
+                    || !(getter.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)
+                    || target.kind() != DirectMethodHandleDesc.Kind.STATIC
+                    || !target.owner().descriptorString().equals("L" + caller + ";")
+                    || !target.lookupDescriptor().equals("(L" + caller + ";)Lnet/minecraft/util/valueproviders/FloatProvider;"))
+                continue;
+            for (var op : tail) {
+                if (needsCustomRewrite(op) || tweakPlan(caller, op) != null) return Set.of();
+                if (op instanceof InvokeInstruction call && (sandbox.needsInvoke(call) || sandbox.fastNeeds(call)
+                        || fullFields.routedOwner(call) != null)) {
+                    return Set.of();
+                }
+            }
+            sites.add(bci - getter.sizeInBytes() - tail.get(6).sizeInBytes());
+        }
+        return sites;
+    }
+
+    private static void emitFloatOptional(CodeBuilder code, InvokeInstruction call) {
+        int fallback = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int name = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int receiver = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        var ordinary = code.newLabel();
+        var end = code.newLabel();
+        code.astore(fallback).astore(name).astore(receiver).aload(receiver).aload(name).aload(fallback)
+                .invokestatic(ClassDesc.of("decaf.rt.Placeholders"), "floatOptional",
+                        MethodTypeDesc.of(CD_Object, CD_Object, CD_String, CD_Object))
+                .dup().ifnull(ordinary).checkcast(call.typeSymbol().returnType()).goto_(end)
+                .labelBinding(ordinary).pop().aload(receiver).aload(name).aload(fallback).with(call);
+        code.labelBinding(end);
+    }
+
+    private static final String DFU_CODEC = "com/mojang/serialization/Codec";
+    private static final String DFU_MAP_CODEC = "com/mojang/serialization/MapCodec";
+    private static final String DFU_FIELD = "(Ljava/lang/String;)L" + DFU_MAP_CODEC + ";";
+    private final java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field> codecNames =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Authenticate the exact class defined by this loader, including on a rewrite cache hit.
+     * Check one of two shapes, either a plain inherited name with two function
+     * captures or a guarded string around a single final Codec capture. Read neither
+     * arbitrary class resources nor methods of the wrapper. Its own code is untouched.
+     */
+    private void rememberCodecName(Class<?> type, byte[] bytes) {
+        if (fullFields == null || !hasFabricLoader() || type.getSuperclass() != Object.class) return;
+        Class<?>[] interfaces = type.getInterfaces();
+        if (interfaces.length != 1 || interfaces[0].getClassLoader() != ModClassLoader.class.getClassLoader()
+                || !interfaces[0].getName().equals("com.mojang.serialization.Codec")) return;
+        try {
+            ClassModel model = plainClassFile.parse(bytes);
+            if (model.fields().size() == 2) {
+                // The first branch of a counted tag Either inherits Object's
+                // name and hash. No mod method may run to produce its name.
+                for (var field : model.fields()) {
+                    if (field.flags().flagsMask() != (ClassFile.ACC_SYNTHETIC | ClassFile.ACC_FINAL)
+                            || !field.fieldType().equalsString("Ljava/util/function/Function;")) return;
+                }
+                for (var m : model.methods()) {
+                    if (m.methodName().equalsString("hashCode") || m.methodName().equalsString("toString")) return;
+                }
+                plainCodecNames.add(type);
+                return;
+            }
+            if (model.fields().size() != 1) return;
+            var f = model.fields().getFirst();
+            if (f.flags().flagsMask() != (ClassFile.ACC_SYNTHETIC | ClassFile.ACC_FINAL)
+                    || !f.fieldType().equalsString("L" + DFU_CODEC + ";")) return;
+            String name = f.fieldName().stringValue();
+            MethodModel text = null;
+            for (var method : model.methods()) {
+                switch (method.methodName().stringValue()) {
+                    case "<init>", "decode", "encode" -> { }
+                    case "toString" -> {
+                        if (text != null) return;
+                        text = method;
+                    }
+                    default -> { return; }
+                }
+            }
+            if (text == null || text.flags().flagsMask() != ClassFile.ACC_PUBLIC
+                    || !text.methodType().equalsString("()Ljava/lang/String;")
+                    || !(text.code().orElse(null) instanceof CodeAttribute code)
+                    || !code.exceptionHandlers().isEmpty()) return;
+            var ins = new ArrayList<Instruction>();
+            for (var e : code) if (e instanceof Instruction i) ins.add(i);
+            if (ins.size() != 9 || ins.get(0).opcode() != Opcode.ALOAD_0
+                    || !(ins.get(1) instanceof FieldInstruction get) || get.opcode() != Opcode.GETFIELD
+                    || !get.owner().asInternalName().equals(model.thisClass().asInternalName())
+                    || !get.name().equalsString(name) || !get.type().equalsString("L" + DFU_CODEC + ";")
+                    || ins.get(2).opcode() != Opcode.DUP
+                    || !(ins.get(3) instanceof java.lang.classfile.instruction.ConstantInstruction literal)
+                    || !"java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".equals(literal.constantValue())
+                    || !codecCall(ins.get(4), Opcode.INVOKESTATIC, false, "decaf/rt/Placeholders",
+                            "check", "(Ljava/lang/Object;Ljava/lang/String;)V")
+                    || !codecCall(ins.get(5), Opcode.INVOKESTATIC, false, "java/lang/String",
+                            "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;")
+                    || !codecCall(ins.get(6), Opcode.INVOKESTATIC, false, "decaf/rt/sandbox/ModThreads",
+                            "checkString", "(Ljava/lang/String;)Ljava/lang/String;")
+                    || !(ins.get(7) instanceof InvokeDynamicInstruction concat)
+                    || !guardedCodecConcat(concat) || ins.get(8).opcode() != Opcode.ARETURN) return;
+            var field = type.getDeclaredField(name);
+            if (field.getType() == interfaces[0] && field.trySetAccessible()) codecNames.put(type, field);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException unsupported) {
+            // Optional proof unavailable. Leave the original dispatch in place.
+        }
+    }
+
+    private static boolean guardedCodecConcat(InvokeDynamicInstruction concat) {
+        DirectMethodHandleDesc bootstrap = concat.bootstrapMethod();
+        return bootstrap.kind() == DirectMethodHandleDesc.Kind.STATIC
+                && bootstrap.owner().equals(ClassDesc.of("decaf.rt.Placeholders"))
+                && bootstrap.methodName().equals("makeConcatWithConstants")
+                && bootstrap.lookupDescriptor().equals("(Ljava/lang/invoke/MethodHandles$Lookup;"
+                        + "Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;"
+                        + "[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+                && concat.name().equalsString("makeConcatWithConstants")
+                && concat.typeSymbol().equals(MethodTypeDesc.of(CD_String, CD_String))
+                && concat.bootstrapArgs().size() == 1 && concat.bootstrapArgs().getFirst() instanceof String recipe
+                && recipe.indexOf(1) >= 0 && recipe.indexOf(1) == recipe.lastIndexOf(1)
+                && recipe.indexOf(2) < 0 && !recipe.contains("Thread[");
+    }
+
+    final Object pairCodecLeaf(Object left, Object right) {
+        if (left == null || left != right) return null;
+        var field = codecNames.get(left.getClass());
+        if (field == null) return null;
+        try {
+            return field.get(left);
+        } catch (IllegalAccessException unsupported) {
+            return null;
+        }
+    }
+
+    private static boolean codecCall(Instruction ins, Opcode op, boolean iface,
+            String owner, String method, String descriptor) {
+        return ins instanceof InvokeInstruction i && i.opcode() == op && i.isInterface() == iface
+                && i.owner().asInternalName().equals(owner)
+                && i.name().equalsString(method) && i.type().equalsString(descriptor);
+    }
+
+    /**
+     * Prove both MapCodec suppliers came directly from the two fieldOf calls.
+     * The first 17 instructions must be the straight-line pair registration.
+     * The two fields are read normally. Retain the actual values to authenticate
+     * the supplier receivers, including identity, just before the mapping.
+     */
+    private PairSite pairRegistration(ClassModel owner, MethodModel method) {
+        if (fullFields == null || !hasFabricLoader()
+                || !method.methodType().equalsString("(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)"
+                        + "Lcom/mojang/datafixers/kinds/App;")
+                || method.flags().flagsMask() != (ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC)
+                || !(method.code().orElse(null) instanceof CodeAttribute code) || !straightLine(code)) return null;
+        var ins = new ArrayList<Instruction>();
+        String self = owner.thisClass().asInternalName();
+        int[] pos = new int[17];
+        int offset = 0;
+        for (var element : code) {
+            if (!(element instanceof Instruction i)) continue;
+            if (ins.size() == pos.length) break;
+            pos[ins.size()] = offset;
+            offset = advanceOffset(offset, i);
+            ins.add(i);
+        }
+        if (ins.size() != pos.length || ins.get(0).opcode() != Opcode.ALOAD_0
+                || !(ins.get(1) instanceof FieldInstruction first)
+                || !(ins.get(4) instanceof FieldInstruction second)
+                || !first.name().equalsString(second.name().stringValue())) return null;
+        for (var f : List.of(first, second)) {
+            if (f.opcode() != Opcode.GETSTATIC || !f.owner().asInternalName().equals(self)
+                    || !f.type().equalsString("L" + DFU_CODEC + ";")
+                    || rewritesField(f) || needsCustomRewrite(f) || tweakPlan(self, f) != null) return null;
+        }
+        if (owner.fields().stream().noneMatch(f -> f.fieldName().equalsString(first.name().stringValue())
+                && f.fieldType().equalsString("L" + DFU_CODEC + ";")
+                && f.flags().flagsMask() == (ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_FINAL))) {
+            return null;
+        }
+        for (int n : new int[] {2, 5, 13}) {
+            if (!(ins.get(n) instanceof java.lang.classfile.instruction.ConstantInstruction c)
+                    || !(c.constantValue() instanceof String)
+                    || !codecCall(ins.get(n + 1), Opcode.INVOKEINTERFACE, true,
+                            DFU_CODEC, "fieldOf", DFU_FIELD)) return null;
+        }
+        for (int n : new int[] {10, 11, 15}) {
+            if (!(ins.get(n) instanceof InvokeDynamicInstruction fn) || !isLambda(fn)
+                    || !fn.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")) return null;
+        }
+        if (!codecCall(ins.get(7), Opcode.INVOKESTATIC, true, DFU_CODEC, "mapPair",
+                    "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/MapCodec;)"
+                            + "Lcom/mojang/serialization/MapCodec;")
+                || !codecCall(ins.get(8), Opcode.INVOKEVIRTUAL, false, DFU_MAP_CODEC,
+                        "codec", "()Lcom/mojang/serialization/Codec;")
+                || !codecCall(ins.get(9), Opcode.INVOKEINTERFACE, true, DFU_CODEC,
+                        "listOf", "()Lcom/mojang/serialization/Codec;")
+                || !codecCall(ins.get(12), Opcode.INVOKEINTERFACE, true, DFU_CODEC,
+                        "xmap", Placeholders.MAP_SIG)
+                || !codecCall(ins.get(16), Opcode.INVOKEVIRTUAL, false, DFU_MAP_CODEC,
+                        "forGetter", "(Ljava/util/function/Function;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;")) {
+            return null;
+        }
+        for (var i : ins) {
+            if (i instanceof InvokeInstruction call && (needsCustomRewrite(call) || sandbox.needsInvoke(call)
+                    || sandbox.fastNeeds(call) || fullFields.routedOwner(call) != null
+                    || definesItself(call.owner().asInternalName()) || tweakPlan(self, call) != null)) return null;
+        }
+        return new PairSite(pos[1], pos[4], pos[12]);
+    }
+
+    private static final class PairSite {
+        final int first;
+        final int second;
+        final int mapping;
+        int left = -1;
+        int right = -1;
+
+        PairSite(int first, int second, int mapping) {
+            this.first = first;
+            this.second = second;
+            this.mapping = mapping;
+        }
+
+        void capture(CodeBuilder code, int offset) {
+            if (offset != first && offset != second) return;
+            int local = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+            code.dup().astore(local);
+            if (offset == first) left = local;
+            else right = local;
+        }
+    }
+
+    // Only direct initializer registrations whose original interface call
+    // passed the sandbox and has no shim route. Preserve original dispatch
+    // for every receiver except the verified parent ListCodec case.
+    private boolean listRegistration(CodeBuilder code, InvokeInstruction call, String source) {
+        if (call.opcode() != Opcode.INVOKEINTERFACE || !call.isInterface()
+                || !call.name().equalsString("xmap") || !source.endsWith("#<clinit>")
+                || !call.owner().asInternalName().equals("com/mojang/serialization/Codec")
+                || !call.type().equalsString(Placeholders.MAP_SIG) || !hasFabricLoader()
+                || needsCustomRewrite(call) || definesItself(call.owner().asInternalName())
+                || tweakPlan(source.substring(0, source.lastIndexOf('#')), call) != null) return false;
+        emitCodecMapping(code, call, null, "listMapping");
+        return true;
+    }
+
+    private static void emitCodecMapping(CodeBuilder code, InvokeInstruction call, PairSite pair, String target) {
+        int from = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int to = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int receiver = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        Label ordinary = code.newLabel();
+        Label end = code.newLabel();
+        code.astore(from).astore(to).astore(receiver).aload(receiver).aload(to).aload(from);
+        var helper = ClassDesc.of("decaf.rt.Placeholders");
+        if (pair == null) {
+            code.invokestatic(helper, target, MethodTypeDesc.of(CD_Object, CD_Object, CD_Object, CD_Object));
+        } else {
+            code.aload(pair.left).aload(pair.right).invokestatic(helper, target,
+                    MethodTypeDesc.of(CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object));
+        }
+        code.dup().ifnull(ordinary).checkcast(call.owner().asSymbol()).goto_(end)
+                .labelBinding(ordinary).pop().aload(receiver).aload(to).aload(from).with(call);
+        code.labelBinding(end);
+    }
+
     private void rewriteOrdinary(CodeBuilder cob, CodeElement coe, String source, int siteOffset,
             Rewrite.Pass sandboxPass, String enumTargets) {
         if (sandbox.rewrite(cob, coe)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
-            if (symbolic == null) { cob.with(coe); return; }
+            if (symbolic == null) {
+                if (!listRegistration(cob, call, source)) cob.with(coe);
+                return;
+            }
             var kind = switch (call.opcode()) {
                 case INVOKEVIRTUAL -> DirectMethodHandleDesc.Kind.VIRTUAL;
                 case INVOKEINTERFACE -> DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL;

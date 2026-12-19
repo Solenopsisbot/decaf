@@ -455,6 +455,11 @@ impl StdHost {
         for entry in &self.registrations {
             value(&entry.value, out);
         }
+        for entry in &self.simple_registries {
+            value(&entry.key, out);
+            value(&entry.registry, out);
+            value(&entry.bootstrap, out);
+        }
         // The `BlockPlaceContext` snapshots of the placements running now:
         // each is released when its invocation ends (#635), so this roots a
         // snapshot only while the jar can reach it through the call.
@@ -3634,6 +3639,7 @@ mod tests {
             "posted_events",
             "registrations",
             "registered_locations",
+            "simple_registries",
             "placement_contexts",
             "placement_arrays",
             "content_builders",

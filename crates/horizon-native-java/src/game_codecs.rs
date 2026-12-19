@@ -1,31 +1,8 @@
-//! The game's codec factories that return an object a bootstrap only stores.
-//!
-//! `StringRepresentable.fromEnum(Supplier)` builds the `EnumCodec` a class
-//! keeps in a static field (fzzy_config's `ContextInput.CODEC`). It never
-//! returns null on the JVM, and a Kotlin bootstrap calls
-//! `Intrinsics.checkNotNullExpressionValue` on the result, so a neutral null
-//! turned a valid class initializer into a NullPointerException. The host
-//! answers the object, not its encode/decode behaviour: those calls stay
-//! unmodelled and are still reported.
+//! Pinned static game codecs. The eager StringRepresentable.fromEnum
+//! supplier needs a verified HotSpot route. Other calls use normal
+//! unmodelled dispatch, including an unused result in the interpreter.
 
-use crate::{Host, MethodRef, Runtime, Value, game_codec_fields, host_codec};
-
-impl<H: Host> Runtime<'_, H> {
-    /// The game codec factories this module answers; `None` for any other.
-    pub(super) fn invoke_game_codec_factory(&mut self, r: &MethodRef) -> Option<Value> {
-        match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
-            (
-                "net/minecraft/util/StringRepresentable",
-                "fromEnum",
-                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
-                // `fromEnumWithMapping` builds `new EnumCodec<>(..)`: an object
-                // of that class, one per call (it was text a cast read as a
-                // `String`, #236's re-check).
-            ) => Some(self.new_object("net/minecraft/util/StringRepresentable$EnumCodec")),
-            _ => None,
-        }
-    }
-}
+use crate::{MethodRef, Value, game_codec_fields, host_codec};
 
 /// A Minecraft-owned static `StreamCodec` or oracle-verified `Codec` constant
 /// is a canonical object in the game. Reading the field is pure and must not be
@@ -54,7 +31,8 @@ pub(super) fn static_field(r: &MethodRef, neoforge: bool) -> Option<Value> {
     None
 }
 
-/// Oracle-verified 26.3 `public static final Codec` fields (`26.3.jar` under
+/// Except for CustomData.CODEC (bytecode proof below), oracle-verified
+/// 26.3 `public static final Codec` fields (`26.3.jar` under
 /// `unshare -rn`, `OracleCodecs`, `OracleCodecsAlias`, and `OracleExact`, 2026-12-08):
 /// every entry is non-null, distinct from every other entry and every modelled
 /// DFU/`Codec` constant (36 checked, 0 aliases), and carries its exact 26.3 runtime
@@ -125,6 +103,14 @@ const VANILLA_DFU_CODEC_FIELDS: &[(&str, &str, &str, bool)] = &[
         "net/minecraft/world/item/ItemStack",
         "CODEC",
         "com/mojang/serialization/Codec$RecursiveCodec",
+        false,
+    ),
+    // CustomData.<clinit> bci 42..47 stores the fresh result of Codec.xmap.
+    // DFU 10.0.21 Codec.of(Encoder, Decoder, String) constructs Codec$2.
+    (
+        "net/minecraft/world/item/component/CustomData",
+        "CODEC",
+        "com/mojang/serialization/Codec$2",
         false,
     ),
     // Value-equals (`eqDecl == com.mojang.serialization.MapCodec$MapCodecCodec`):

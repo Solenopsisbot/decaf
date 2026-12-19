@@ -950,3 +950,297 @@ fn transfer_initialization() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn block_entity_builder_snapshots_and_lookup_registration() {
+    let inputs = inputs();
+    let work = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        "blockfixture",
+        None,
+        Some((
+            "fx/BlockEntityBuilderProbe.java",
+            include_str!("fixtures/BlockEntityBuilderProbe.java"),
+        )),
+        json!({"main":["fx.BlockEntityBuilderProbe", "fx.Main"]}),
+    );
+    let result = launch(
+        &inputs,
+        work.path(),
+        "blockentity",
+        &inputs.api,
+        &jar,
+        "fabric",
+    );
+    result.assert_all_counted("blockentity");
+    assert_eq!(result.counted(PROBE), 1);
+    assert_eq!(
+        result.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
+        3,
+        "all three superclass constructors must retain their accounting"
+    );
+    assert!(
+        result.report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["registry"] == "minecraft:block_entity_type" && row["id"] == "blockfixture:type"
+            })
+    );
+    for row in result.report["unknown_host_calls"].as_array().unwrap() {
+        let member = row[0].as_str().unwrap();
+        assert!(
+            !member.starts_with("net/fabricmc/fabric/api/object/builder/v1/block/entity/")
+                && !member.starts_with("net/fabricmc/fabric/api/lookup/v1/block/")
+                && !member.starts_with(
+                    "net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType#"
+                ),
+            "unexpected fallback {row}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn simple_registry_gate() {
+    const REGISTER: &str = "net/minecraft/core/registries/BuiltInRegistries#registerSimple(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let work = w.path();
+    // Compile against the widened ABI used by mods. Neither this class nor
+    // its SAM is packaged or placed on the launch class path.
+    let api = work.join("widened");
+    let source = write(
+        &work.join("api/net/minecraft/core/registries/BuiltInRegistries.java"),
+        r#"package net.minecraft.core.registries;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+public class BuiltInRegistries {
+    public static final Registry<? extends Registry<?>> REGISTRY = null;
+    public interface RegistryBootstrap<T> { Object run(Registry<T> registry); }
+    public static native <T> Registry<T> registerSimple(ResourceKey<? extends Registry<T>> key, RegistryBootstrap<T> bootstrap);
+}"#,
+    );
+    javac(&i.cp, &[source], &api);
+    let probe = write(
+        &work.join("src/fx/Reg.java"),
+        r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.*;
+import net.fabricmc.fabric.api.event.registry.RegistryEntryAddedCallback;
+public class Reg {
+    static ResourceKey<Registry<Object>> key(String id) {
+        return ResourceKey.createRegistryKey(Identifier.fromNamespaceAndPath("regprobe", id));
+    }
+    static Object bootstrap(Registry<Object> r) { throw new AssertionError("eager bootstrap"); }
+    static final ResourceKey<Registry<Object>> KEY = key("types");
+    public static void mainProbe() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(KEY, Reg::bootstrap);
+        if (reg.key() != KEY)
+            throw new AssertionError("registry changed key identity");
+    }
+    public static void probe() { BuiltInRegistries.registerSimple(key("extra"), Reg::bootstrap); }
+    public static void locations() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(KEY, Reg::bootstrap);
+        var entry = new Reg();
+        var id = Identifier.fromNamespaceAndPath("regprobe", "value");
+        var holder = Registry.registerForHolder(reg, id, entry);
+        if (holder.value() != entry) throw new AssertionError("holder lost its value");
+        try { holder.key().identifier(); } catch (Throwable refused) { }
+        reg.getResourceKey(entry);
+    }
+    public static void hooks() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(key("types"), Reg::bootstrap);
+        RegistryEntryAddedCallback.event(reg).register((raw, id, value) -> { throw new AssertionError(); });
+        Registry.register(reg, Identifier.fromNamespaceAndPath("regprobe", "value"), new Reg());
+        RegistryEntryAddedCallback.event(BuiltInRegistries.REGISTRY).register((raw, id, value) -> { throw new AssertionError(); });
+        probe();
+    }
+    public static void refusal() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(key("types"), Reg::bootstrap);
+        var id = Identifier.fromNamespaceAndPath("regprobe", "absent");
+        if (reg.containsKey(id)) throw new AssertionError("fresh registry");
+        try { FileToIdConverter.json(null); } catch (Throwable expected) { }
+        reg.containsKey(id);
+    }
+}"#,
+    );
+    let classes = work.join("classes");
+    javac(&format!("{}:{}", api.display(), i.cp), &[probe], &classes);
+    let meta = json!({"schemaVersion":1,"id":"regprobe","version":"1","depends":{"fabric-api":"*"},
+        "accessWidener":"probe.accesswidener",
+        "entrypoints":{"main":["fx.Reg::mainProbe"],"server":["fx.Reg::probe"],"preLaunch":["fx.Reg::probe"]}});
+    let jar = work.join("fixture.jar");
+    let widener = format!(
+        "accessWidener v2 official\naccessible class net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap\naccessible method {}\n",
+        REGISTER.replace('#', " ").replace('(', " (")
+    );
+    let write_probe = |meta: &Value| {
+        fs::write(
+            &jar,
+            zip(vec![
+                ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+                ("probe.accesswidener".into(), widener.as_bytes().to_vec()),
+                (
+                    "fx/Reg.class".into(),
+                    fs::read(classes.join("fx/Reg.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+    };
+    write_probe(&meta);
+    let main = launch(&i, work, "main", &i.api, &jar, "main");
+    assert_eq!(main.counted(REGISTER), 0);
+    let server = launch(&i, work, "server", &i.api, &jar, "fabric");
+    // Conservative boundary. Registry Sync 8.0.7 actually defers freeze past
+    // server entrypoints too. Only main is verified for the current answer.
+    assert_eq!(server.counted(REGISTER), 1);
+    let early = launch(&i, work, "early", &i.api, &jar, "preLaunch");
+    assert_eq!(early.counted(REGISTER), 1);
+
+    let mut archive = ZipArchive::new(fs::File::open(&i.api).unwrap()).unwrap();
+    let mut files = Vec::new();
+    let mut changed = false;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).unwrap();
+        if entry.is_dir() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("META-INF/jars/fabric-registry-sync-v0-") && name.ends_with(".jar") {
+            // Add one byte to the EOCD comment, leaving all entries intact.
+            assert!(bytes.ends_with(&[0, 0]));
+            let n = bytes.len();
+            bytes[n - 2] = 1;
+            bytes.push(b'x');
+            changed = true;
+        }
+        files.push((name, bytes));
+    }
+    assert!(changed);
+    let unpinned = work.join("repacked.jar");
+    fs::write(&unpinned, zip(files)).unwrap();
+    let other = launch_report(&i, work, "unpinned", &unpinned, &jar, "main");
+    assert_eq!(other.counted(REGISTER), 1, "unpinned registry sync");
+
+    let mut other_probe = meta;
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::hooks"]});
+    write_probe(&other_probe);
+    let hooks = launch(&i, work, "hooks", &i.api, &jar, "main");
+    assert_eq!(hooks.counted(REGISTER), 1, "root listener");
+    assert_eq!(hooks.counted("net/minecraft/core/Registry#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;"),1,"target listener");
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::locations"]});
+    write_probe(&other_probe);
+    let locations = launch_report(&i, work, "locations", &i.api, &jar, "main");
+    assert_eq!(locations.counted(REGISTER), 0);
+    // Both source paths reach the same retained Identifier on the JVM.
+    // Returning a freshly reconstructed Identifier would lose that identity.
+    for member in [
+        "net/minecraft/resources/ResourceKey#identifier()Lnet/minecraft/resources/Identifier;",
+        "net/minecraft/core/MappedRegistry#getResourceKey(Ljava/lang/Object;)Ljava/util/Optional;",
+    ] {
+        assert_eq!(
+            locations.counted(member),
+            1,
+            "{member}: {}",
+            locations.report
+        );
+    }
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::refusal"]});
+    write_probe(&other_probe);
+    let refused = launch_report(&i, work, "refused", &i.api, &jar, "main");
+    assert_eq!(refused.counted(REGISTER), 0);
+    assert!(
+        refused.report["bridge_refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.to_string().contains("missing file converter prefix")),
+        "{}",
+        refused.report
+    );
+    assert_eq!(
+        refused.counted(
+            "net/minecraft/core/MappedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z"
+        ),
+        1,
+        "{}",
+        refused.report
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn root_registry_stream() {
+    const STREAM: &str = "net/minecraft/core/Registry#stream()Ljava/util/stream/Stream;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public class Roots {
+    public static void probe() {
+        var root = BuiltInRegistries.REGISTRY;
+        var stream = root.stream();
+        if (stream.isParallel() || stream == root.stream()) throw new AssertionError("fresh sequential stream");
+        var split = stream.spliterator();
+        if (split.characteristics() != 0 || split.estimateSize() != Long.MAX_VALUE)
+            throw new AssertionError("Iterable spliterator");
+        int[] visited = {0};
+        var entries = root.stream().map(r -> { visited[0]++; return r; });
+        if (visited[0] != 0) throw new AssertionError("eager root traversal");
+        var values = entries.toList();
+        String[] ids = "ORDER".split(",");
+        if (visited[0] != ids.length || values.size() != ids.length) throw new AssertionError("root size");
+        for (int i = 0; i < ids.length; i++) {
+            var id = Identifier.parse(ids[i]);
+            if (values.get(i) != root.getValue(id) || !values.get(i).key().identifier().equals(id))
+                throw new AssertionError("wrong registry at " + i + " " + ids[i]);
+        }
+        if (values.get(0) != BuiltInRegistries.GAME_EVENT || values.get(4) != BuiltInRegistries.BLOCK
+                || values.getLast() != BuiltInRegistries.TEST_FUNCTION)
+            throw new AssertionError("static field identity");
+        var source = root.stream();
+        var provider = net.minecraft.core.HolderLookup.Provider.create((java.util.stream.Stream) source);
+        if (provider.lookup(net.minecraft.core.registries.Registries.BLOCK).orElseThrow() != BuiltInRegistries.BLOCK
+                || provider.lookup(net.minecraft.core.registries.Registries.BIOME).isPresent()
+                || provider.listRegistryKeys().count() != values.size())
+            throw new AssertionError("provider identity");
+        try { source.count(); throw new AssertionError("unconsumed stream"); }
+        catch (IllegalStateException expected) {}
+        var ops = com.mojang.serialization.JsonOps.INSTANCE;
+        com.mojang.serialization.DynamicOps<com.google.gson.JsonElement> context = provider.createSerializationContext(ops);
+        if (context == null || context == provider.createSerializationContext(ops))
+            throw new AssertionError("registry ops identity");
+        var list = context.listBuilder();
+        var record = context.mapBuilder();
+        if (list.ops() != context || record.ops() != context || context.compressMaps() != ops.compressMaps()
+                || context.empty() != ops.empty() || list.add(context.createInt(5)) != list
+                || record.add("test", context.createInt(6)) != record
+                || !list.build(context.empty()).getOrThrow().toString().equals("[5]")
+                || !record.build(context.empty()).getOrThrow().toString().equals("{\"test\":6}"))
+            throw new AssertionError("registry ops builder");
+    }
+}"#.replace("ORDER", &include_str!("fixtures/root-registry-order.txt").lines().collect::<Vec<_>>().join(","));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "rootprobe",
+        None,
+        Some(("fx/Roots.java", &source)),
+        json!({"main":["fx.Roots::probe"],"server":["fx.Roots::probe"]}),
+    );
+    let main = launch(&i, w.path(), "roots", &i.api, &jar, "main");
+    assert_eq!(main.counted(STREAM), 0);
+    let server = launch_report(&i, w.path(), "rootslate", &i.api, &jar, "server");
+    assert!(server.counted(STREAM) > 0);
+}

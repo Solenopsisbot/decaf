@@ -296,10 +296,75 @@ fn owner_supported(owner: &Value) -> bool {
         Value::Host(handle) if handle.kind() == HostKind::Registry => {
             handle.key().chars().next().is_some_and(|implementation| {
                 implementation == crate::host_registry::MAPPED
+                    || implementation == crate::host_registry::SIMPLE_MAPPED
                     || implementation == crate::host_registry::DEFAULTED_MAPPED
             })
         }
         _ => false,
+    }
+}
+
+const BLOCK_ENTITY: &str = "minecraft:block_entity_type";
+
+/// One intrusive reference per verified Fabric product. The registry retains
+/// the pair before registration in its identity map, then in byValue. Keep
+/// the same reference, including when it escaped to a Java collection.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockEntityHolder {
+    product: Value,
+    reference: Value,
+    counts: usize,
+    uninterrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StdHost {
+    /// Called by the verified BlockEntityType constructor route, after the
+    /// constructor charge. No other jar object can claim the reference.
+    pub fn begin_block_entity(
+        &mut self,
+        product: &Value,
+        uninterrupted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Value> {
+        if !self.real_fabric_selection
+            || self.is_neoforge_game_classes()
+            || !matches!(product, Value::Host(h) if h.kind() == HostKind::JarObject &&
+                h.class() == Some("net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType"))
+            || self.block_entity_holder(BLOCK_ENTITY, product).is_some()
+        {
+            return None;
+        }
+        let reference = intrusive_holder(
+            crate::host_registry::registry(BLOCK_ENTITY),
+            product.clone(),
+        );
+        self.block_entity_holders.push(BlockEntityHolder {
+            product: product.clone(),
+            reference: reference.clone(),
+            counts: self.unknown_host_call_count(),
+            uninterrupted,
+        });
+        Some(reference)
+    }
+
+    pub(crate) fn block_entity_holder(&self, registry: &str, product: &Value) -> Option<Value> {
+        if registry != BLOCK_ENTITY {
+            return None;
+        }
+        self.block_entity_holders
+            .iter()
+            .find(|row| row.product == *product)
+            .map(|row| row.reference.clone())
+    }
+
+    pub(crate) fn block_entity_conflict(&self, registry: &str, id: &str, product: &Value) -> bool {
+        registry == BLOCK_ENTITY
+            && self.block_entity_holders.iter().any(|row| {
+                self.registrations.iter().any(|entry| {
+                    entry.registry == registry
+                        && (entry.value == *product || entry.id == id)
+                        && (row.product == *product || row.product == entry.value)
+                })
+            })
     }
 }
 
@@ -437,8 +502,21 @@ pub(crate) fn static_call(
     let [registry, id_or_key, value] = args else {
         return Some(host.unknown_host_call(r));
     };
-    if crate::host_registry::is_root_registry(registry) {
+    if crate::host_registry::is_root_registry(registry)
+        || crate::host_registry::registry_id(registry).is_some_and(|id| {
+            host.simple_registry(id).is_some()
+                && !host.accept_simple_registration(r, registry, args)
+        })
+    {
         return Some(host.unknown_host_call(r));
+    }
+    if crate::host_registry::registry_id(registry) == Some(BLOCK_ENTITY) {
+        let id = host_ids::identifier_key(id_or_key)
+            .map(str::to_owned)
+            .or_else(|| host_ids::resource_key_parts(id_or_key).map(|(_, id)| id));
+        if id.is_some_and(|id| host.block_entity_conflict(BLOCK_ENTITY, &id, value)) {
+            return Some(host.unknown_host_call(r));
+        }
     }
     if crate::host_registry::registry_id(registry) == Some("minecraft:game_rule") {
         let id = host_ids::identifier_key(id_or_key)
@@ -494,6 +572,13 @@ pub(crate) fn static_call(
         }
         _ => None,
     };
+    let answer = answer.map(|holder| {
+        host.block_entity_holder(
+            crate::host_registry::registry_id(registry).unwrap_or_default(),
+            value,
+        )
+        .unwrap_or(holder)
+    });
     Some(answer.map_or_else(|| host.unknown_host_call(r), Ok))
 }
 
@@ -674,6 +759,19 @@ impl StdHost {
             .or_insert_with(|| location.clone());
         true
     }
+
+    /// 26.3 Items identities proved by the captured Java 25 field table.
+    /// A conflicting observed registration cannot establish a stable lifecycle.
+    pub fn vanilla_item_codec_key(&mut self, registry: &Value, item: &Value) -> Option<Value> {
+        if registry != &crate::host_registry::registry("minecraft:item") {
+            return None;
+        }
+        let id = vanilla_value_id("minecraft:item", item)?;
+        if self.observed_registry_entry("minecraft:item", id).is_some() {
+            return None;
+        }
+        Some(self.vanilla_location("minecraft:item", id))
+    }
 }
 
 fn registry_call(
@@ -688,6 +786,9 @@ fn registry_call(
         return None;
     }
     let registry = crate::host_registry::registry_id(receiver)?;
+    if host.simple_registry(registry).is_some() && !host.is_simple_registry(receiver) {
+        return Some(host.unknown_host_call(r));
+    }
     if let Some(answer) = crate::facade_server::built_in_query(host, registry, r, args) {
         return Some(answer);
     }
@@ -698,9 +799,10 @@ fn registry_call(
                 return Some(host.unknown_host_call(r));
             };
             Some(match registry_entry(host, registry, &id) {
-                Entry::Present(value) => Ok(crate::host_optional::optional_wrap(entry_holder(
-                    registry, &id, value, false,
-                ))),
+                Entry::Present(value) => Ok(crate::host_optional::optional_wrap(
+                    host.block_entity_holder(registry, &value)
+                        .unwrap_or_else(|| entry_holder(registry, &id, value, false)),
+                )),
                 Entry::PresentVanilla(value) => Ok(crate::host_optional::optional_wrap(
                     entry_holder(registry, &id, value, true),
                 )),
@@ -729,6 +831,9 @@ fn registry_call(
                 return Some(Ok(vanilla(registry, id, value.clone())));
             }
             if let Holding::Entry(entry) = host.registration_holding(registry, value) {
+                if let Some(holder) = host.block_entity_holder(registry, value) {
+                    return Some(Ok(holder));
+                }
                 return Some(Ok(entry_holder(
                     registry,
                     &entry.id,
@@ -764,6 +869,10 @@ fn registry_call(
             Some(host.unknown_host_call(r))
         }
         ("getResourceKey", "(Ljava/lang/Object;)Ljava/util/Optional;") => {
+            // Rebuilding the key from entry text loses its original Identifier.
+            if host.is_simple_registry(receiver) {
+                return Some(host.unknown_host_call(r));
+            }
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
@@ -792,6 +901,12 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            // A reverse lookup must preserve the Identifier of the first
+            // interned ResourceKey. Text or the latest registration operand
+            // alone cannot identify that Java object.
+            if host.is_simple_registry(receiver) {
+                return Some(host.unknown_host_call(r));
+            }
             if let Some(id) = vanilla_value_id(registry, value) {
                 if matches!(registry, "minecraft:block" | "minecraft:item") {
                     return Some(Ok(host.vanilla_location(registry, id)));
@@ -826,6 +941,16 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
+            // Only this host's new, untainted simple registry establishes
+            // absence. Vanilla and third-party misses retain their old policy.
+            if host.simple_registry_complete(receiver)
+                && r.descriptor == "(Lnet/minecraft/resources/Identifier;)Z"
+                && matches!(args, [arg] if host_ids::identifier_key(arg).is_some())
+            {
+                return Some(Ok(Value::Int(i32::from(
+                    host.observed_registry_entry(registry, &id).is_some(),
+                ))));
+            }
             // `registry_entry`'s answer without building the entry's value: H2 (decaf-hotspot's
             // bridge) answers `containsKey` on its hot path.
             Some(match registry_membership(host, registry, &id) {
@@ -850,7 +975,11 @@ fn holder_to_string(
     nested: &mut dyn Nested,
 ) -> Result<Option<String>, NativeError> {
     let value = Value::Host(handle.clone());
-    if let Some((value, _owner)) = intrusive_value(&value) {
+    if let Some((value, owner)) = intrusive_value(&value) {
+        // The serialized handle alone cannot distinguish pending from bound.
+        if crate::host_registry::registry_id(&owner) == Some(BLOCK_ENTITY) {
+            return Ok(None);
+        }
         let text = nested.text(&value)?;
         return Ok(text.map(|text| format!("Reference{{null={text}}}")));
     }
@@ -1121,7 +1250,36 @@ pub(crate) fn instance_call(
     if direct_parts(receiver).is_some() {
         return direct_holder_call(host, r, receiver, args);
     }
+    if r.owner == "net/minecraft/world/level/block/entity/BlockEntityType"
+        && r.name == "builtInRegistryHolder"
+        && r.descriptor == "()Lnet/minecraft/core/Holder$Reference;"
+        && let Some(holder) = host.block_entity_holder(BLOCK_ENTITY, receiver)
+    {
+        return Some(Ok(holder));
+    }
     if let Some((value, owner)) = intrusive_value(receiver) {
+        if crate::host_registry::registry_id(&owner) == Some(BLOCK_ENTITY)
+            && let Some(row) = host
+                .block_entity_holders
+                .iter()
+                .find(|row| row.reference == *receiver)
+        {
+            match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+                (OWNER | HOLDER, "value", "()Ljava/lang/Object;") => return Some(Ok(value)),
+                (OWNER | HOLDER, "isBound", "()Z") => {
+                    let known = row.counts == host.unknown_host_call_count()
+                        && row.uninterrupted.load(Ordering::Acquire);
+                    return Some(match host.registration_holding(BLOCK_ENTITY, &value) {
+                        Holding::Entry(_) => Ok(Value::Int(1)),
+                        Holding::NotSeen if known => Ok(Value::Int(0)),
+                        _ => host.unknown_host_call(r),
+                    });
+                }
+                // Do not reconstruct the ResourceKey from text. The first
+                // interned location may be a different Java Identifier.
+                _ => return Some(host.unknown_host_call(r)),
+            }
+        }
         let error_method = matches!(
             (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
             (

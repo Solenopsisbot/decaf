@@ -48,11 +48,13 @@ public final class Lambdas {
         final String targetDesc;
         final boolean fresh;
         final boolean ordinalAdapter;
+        final boolean copiesSet;
         private volatile String tail;
         private volatile String fixedKey;
 
         Site(Set<String> ownerMods, String source, int site, String ifaceName, String targetOwnerOrOverride,
-                String targetName, String targetDesc, boolean fresh, boolean ordinalAdapter) {
+                String targetName, String targetDesc, boolean fresh, boolean ordinalAdapter,
+                boolean copiesSet) {
             this.ownerMods = ownerMods;
             this.source = source;
             this.site = site;
@@ -62,6 +64,7 @@ public final class Lambdas {
             this.targetDesc = targetDesc;
             this.fresh = fresh;
             this.ordinalAdapter = ordinalAdapter;
+            this.copiesSet = copiesSet;
         }
 
         private String tail() {
@@ -237,6 +240,29 @@ public final class Lambdas {
         }
     }
 
+    /** A verified direct, non-capturing Lists::newArrayList reference. */
+    private static boolean copiesSet(String name, MethodType factory, Object kind,
+            Object[] original, MethodHandleInfo target) {
+        return name.equals("apply") && "meta".equals(kind) && original.length == 3
+                && factory.parameterCount() == 0 && factory.returnType() == java.util.function.Function.class
+                && target.getReferenceKind() == MethodHandleInfo.REF_invokeStatic
+                && target.getName().equals("newArrayList")
+                && target.getDeclaringClass().getClassLoader() == Lambdas.class.getClassLoader()
+                && target.getDeclaringClass().getName().equals("com.google.common.collect.Lists")
+                && target.getMethodType().equals(MethodType.methodType(java.util.ArrayList.class, Iterable.class))
+                && original[0].equals(MethodType.methodType(Object.class, Object.class))
+                && original[2].equals(MethodType.methodType(java.util.List.class, java.util.Set.class));
+    }
+
+    static boolean copiesSet(Object callback) {
+        Class<?> type = callback.getClass();
+        if (!type.isHidden() || type.getClassLoader() != Driver.loader) return false;
+        synchronized (SITES) {
+            Site site = SITES.get(type);
+            return site != null && site.copiesSet;
+        }
+    }
+
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
         Class<?> cls = o.getClass();
@@ -305,7 +331,7 @@ public final class Lambdas {
         Site site;
         if (!originalTarget.isEmpty()) {
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
-                    originalTarget, null, null, fresh, false);
+                    originalTarget, null, null, fresh, false, false);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
@@ -313,7 +339,8 @@ public final class Lambdas {
                     info.getMethodType().toMethodDescriptorString(), fresh,
                     "metaOrdinal".equals(args[n - 1]) && info.getDeclaringClass() == caller.lookupClass()
                             && info.getReferenceKind() == MethodHandleInfo.REF_invokeStatic
-                            && info.getMethodType().equals(MethodType.methodType(int.class, Enum.class)));
+                            && info.getMethodType().equals(MethodType.methodType(int.class, Enum.class)),
+                    copiesSet(name, factoryType, args[n - 1], original, info));
         }
         // Plan #9 strict allow-list: a non-capturing lambda linked as a ConstantCallSite already
         // holds its pre-instantiated singleton handle. Reading that constant executes no mod code,

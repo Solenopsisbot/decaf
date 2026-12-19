@@ -104,7 +104,7 @@ public final class TransferApi {
         return digest(bytes).equals(PINS.get(binaryName));
     }
 
-    private static String digest(byte[] bytes) {
+    static String digest(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (NoSuchAlgorithmException impossible) {
@@ -115,16 +115,21 @@ public final class TransferApi {
     // A different selected jar can shadow one of the modules. Never split
     // this group across loaders or fall back to a parent partway through.
     static boolean verify(FabricClassLoader loader) throws IOException {
-        for (var entry : SHIMS.entrySet()) {
+        return verify(loader, SHIMS, PINS);
+    }
+
+    static boolean verify(FabricClassLoader loader, Map<String, String> shims,
+            Map<String, String> selected) throws IOException {
+        for (var entry : shims.entrySet()) {
             try (var in = loader.getParent().getResourceAsStream(entry.getKey())) {
                 if (in == null || !digest(in.readNBytes(2 * 1024 * 1024)).equals(entry.getValue())) return false;
             }
         }
-        for (String name : PINS.keySet()) {
+        for (String name : selected.keySet()) {
             var resource = loader.findResource(name.replace('.', '/') + ".class");
             if (resource == null) return false;
             try (var in = loader.openResource(resource)) {
-                if (!matches(name, in.readNBytes(64 * 1024))) return false;
+                if (!digest(in.readNBytes(64 * 1024)).equals(selected.get(name))) return false;
             }
         }
         return true;
@@ -209,6 +214,7 @@ public final class TransferApi {
                     if (!type.isPrimitive()) code.ldc(type).aload(slot).invokestatic(SELF, "check", CHECK);
                     slot += TypeKind.from(type).slotSize();
                 }
+                BlockEntityBuilders.guard(owner, method, code);
                 next.atStart(code);
             }
 
@@ -218,7 +224,9 @@ public final class TransferApi {
     }
 
     public static void checkOwner(Class<?> owner) {
-        if (!active() || owner.getClassLoader() != Driver.loader || !contains(owner.getName())) {
+        if (!active() || owner.getClassLoader() != Driver.loader
+                || !(contains(owner.getName()) || ((FabricClassLoader) Driver.loader).verifiedBlockEntities
+                        && BlockEntityBuilders.contains(owner.getName()))) {
             throw Bridge.refuse("retired Fabric transfer implementation");
         }
         Bridge.checkApiOperand(null);

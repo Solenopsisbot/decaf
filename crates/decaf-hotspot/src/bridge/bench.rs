@@ -936,6 +936,7 @@ mod tests {
                         | super::super::BOOLEAN_PROPERTY
                         | super::super::INTEGER_PROPERTY
                         | super::super::COLOR_COLLECTION
+                        | super::super::FILE_TO_ID
                         | super::super::STYLE
                         | super::super::TEXT_COLOR
                 ) || facts.pinned_fabric_surface()
@@ -2320,6 +2321,133 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn json_converter_boxed_origin() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("json_converter_boxed_origin", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = None;
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let owner = super::super::FILE_TO_ID;
+                assert!(audited_object_classes(&facts).contains(&owner));
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let desc = "(Ljava/lang/String;)Lnet/minecraft/resources/FileToIdConverter;";
+                let ty = "Lnet/minecraft/resources/FileToIdConverter;";
+                let id = with(|s| s.routes.declared(owner, "json", desc).unwrap());
+                let arg = env.new_string("textures").unwrap();
+                let one = env.new_object_array(1, "java/lang/Object", &arg).unwrap();
+                let record = env
+                    .call_static_method(
+                        "decaf/rt/Bridge",
+                        "call",
+                        "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[
+                            JValue::Int(id),
+                            JValue::Object(&JObject::null()),
+                            JValue::Object(&one),
+                        ],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let prefix = env
+                    .call_method(&record, "prefix", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&arg, &prefix).unwrap());
+                let mut fields = Vec::new();
+                for name in ["prefix", "extension"] {
+                    let stored = env
+                        .get_field(&record, name, "Ljava/lang/String;")
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let via_field = env
+                        .call_static_method(
+                            owner,
+                            format!("$decaf$get${name}"),
+                            format!("({ty})Ljava/lang/String;"),
+                            &[JValue::Object(&record)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let read = env
+                        .call_method(&record, name, "()Ljava/lang/String;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&stored, &read).unwrap());
+                    assert!(env.is_same_object(&stored, &via_field).unwrap());
+                    fields.push(stored);
+                }
+                assert!(env.is_same_object(&fields[0], &arg).unwrap());
+                let value = super::super::linked_value(env, &record)?.unwrap();
+                let Value::Host(h) = &value else {
+                    panic!("missing converter handle")
+                };
+                assert_eq!(h.kind(), HostKind::FileToIdConverter);
+                let alias = super::super::java_for_or_why(env, value.clone(), ty)?;
+                assert!(env.is_same_object(&record, &alias).unwrap());
+                let copy = Value::Host(HostRef::new(h.kind(), h.key()));
+                for descriptor in [ty, "Ljava/lang/Object;"] {
+                    assert!(super::super::java_for_or_why(env, copy.clone(), descriptor).is_err());
+                    let erased = super::super::java_for_or_why(env, value.clone(), descriptor)?;
+                    assert!(env.is_same_object(&record, &erased).unwrap());
+                }
+                with(|s| {
+                    assert_eq!(s.unknown_count() + s.refusals.len(), 0);
+                    assert!(!s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
+                });
+                let bad = env
+                    .new_object_array(1, "java/lang/Object", &record)
+                    .unwrap();
+                let extra = env.new_object_array(2, "java/lang/Object", &arg).unwrap();
+                let null = JObject::null();
+                for (receiver, operands) in [(&record, &one), (&null, &bad), (&null, &extra)] {
+                    let before = with(|s| s.unknown_count() + s.refusals.len());
+                    assert!(
+                        env.call_static_method(
+                            "decaf/rt/Bridge",
+                            "call",
+                            "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                            &[
+                                JValue::Int(id),
+                                JValue::Object(receiver),
+                                JValue::Object(operands)
+                            ]
+                        )
+                        .is_err()
+                    );
+                    let why = crate::java_error(env);
+                    assert!(why.contains("decaf.rt.Refused"), "{why}");
+                    assert_eq!(with(|s| s.unknown_count() + s.refusals.len()), before + 1);
+                }
+                if let Some((old, old_value)) = previous.take() {
+                    assert!(super::super::java_for_or_why(env, old_value, ty).is_err());
+                    assert!(
+                        env.call_method(&old, "prefix", "()Ljava/lang/String;", &[])
+                            .is_err()
+                    );
+                    assert!(crate::java_error(env).contains("stale cross-session"));
+                }
+                previous = Some((alias, value));
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn typed_calls_and_vm_shutdown_on_attached_threads() {
         let Some((vm, out)) = bridge_fixture("typed_calls_and_vm_shutdown_on_attached_threads")
         else {
@@ -3390,6 +3518,10 @@ public final class B4B5Scanner {
                     || internal.equals("net/minecraft/network/chat/TextColor"))
                     && !Carriers.isChatValueShim(cls)) {
                 throw new AssertionError("Unaudited chat value shim: " + internal);
+            }
+            if (internal.equals("net/minecraft/resources/FileToIdConverter")
+                    && !Carriers.isJsonConverterShim(cls)) {
+                throw new AssertionError("JSON converter shim failed its record audit");
             }
             boolean registration = internal.equals("net/minecraft/server/permissions/PermissionProviderCheck");
             if (registration ? !Carriers.isRegistrationShim(cls)
