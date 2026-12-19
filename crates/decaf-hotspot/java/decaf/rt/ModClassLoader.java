@@ -1364,16 +1364,18 @@ public class ModClassLoader extends URLClassLoader {
         // Realpack-r22: a site a class tweaker makes run on Fabric is counted or refused here,
         // before any other rewrite of it.
         var tweak = tweakPlan(source.substring(0, source.lastIndexOf('#')), coe);
-        if (tweak != null) {
+        if (tweak != null && coe instanceof InvokeDynamicInstruction && tweak.kind() == TweakSites.Kind.GUARD_ENUM) {
+            rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass, tweak.targets());
+        } else if (tweak != null) {
             decaf.rt.sandbox.TweakSites.emit(cob, coe, tweak,
-                    () -> rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass));
-            return;
+                    () -> rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass, null));
+        } else {
+            rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass, null);
         }
-        rewriteOrdinary(cob, coe, source, siteOffset, sandboxPass);
     }
 
     private void rewriteOrdinary(CodeBuilder cob, CodeElement coe, String source, int siteOffset,
-            Rewrite.Pass sandboxPass) {
+            Rewrite.Pass sandboxPass, String enumTargets) {
         if (sandbox.rewrite(cob, coe)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);
@@ -1421,7 +1423,7 @@ public class ModClassLoader extends URLClassLoader {
                 return;
             }
             List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
-            args.add(sandboxPass.lambda(idi, args));
+            args.add(sandboxPass.lambda(idi, args, enumTargets));
             args.add(source);
             args.add(siteOffset);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt"

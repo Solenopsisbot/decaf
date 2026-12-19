@@ -458,6 +458,61 @@ fn class_tweaker_sites_are_counted_or_refused() {
 }
 
 #[test]
+fn bound_enum_suppliers_check_the_captured_class_only_when_invoked() {
+    let s = surface();
+    for (name, body, observes) in [
+        (
+            "other_supplier",
+            r#"
+            java.util.function.Supplier<Thread.State[]> get = Thread.State.class::getEnumConstants;
+            var first = get.get();
+            var second = get.get();
+            if (first == second || first[0] != Thread.State.NEW || !java.util.Arrays.equals(second, Thread.State.values()))
+                throw new AssertionError();
+            first[0] = null;
+            if (get.get()[0] != Thread.State.NEW) throw new AssertionError();"#,
+            false,
+        ),
+        (
+            "lazy_supplier",
+            "java.util.function.Supplier<Mode[]> get = Mode.class::getEnumConstants; KEPT = get;",
+            false,
+        ),
+        (
+            "used_supplier",
+            "java.util.function.Supplier<Mode[]> get = Mode.class::getEnumConstants; KEPT = get.get();",
+            true,
+        ),
+    ] {
+        for tweaked in [false, true] {
+            let jar = mod_jar(
+                s,
+                name,
+                body,
+                tweaked.then(|| fixture().join("mod.classtweaker")),
+            );
+            let r = hotspot(s, &jar);
+            let failed = r["failed"].as_array().unwrap();
+            let refusals = r["bridge_refusals"].as_array().unwrap();
+            if tweaked && observes {
+                assert_eq!(failed.len(), 1, "{name}: {r}");
+                assert_eq!(refusals.len(), 1, "{name}: {r}");
+                assert!(
+                    refusals[0]
+                        .as_str()
+                        .unwrap()
+                        .contains("class tweaker extend-enum game/Mode"),
+                    "{r}"
+                );
+            } else {
+                assert_eq!(r["verdict"], "ran-clean", "{name}: {r}");
+                assert!(failed.is_empty() && refusals.is_empty(), "{r}");
+            }
+        }
+    }
+}
+
+#[test]
 fn extension_queries_only_refuse_changed_answers() {
     let s = surface();
     let parent = "class tweaker inject-interface fixture/Parent on game/Item";
