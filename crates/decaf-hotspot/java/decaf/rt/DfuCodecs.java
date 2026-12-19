@@ -324,6 +324,9 @@ public final class DfuCodecs {
         Supplier<String> notTag;
         Object blockStateNameCodec;
         Object particleNameCodec;
+        Object processorNameCodec;
+        OptionalDefault emptyComponents;
+        OptionalDefault targetX;
         String optionalStackName;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
@@ -481,6 +484,28 @@ public final class DfuCodecs {
             s.floatDefault = null;
         }
         return epoch == Carriers.factsEpoch();
+    }
+
+    private record OptionalDefault(Object value, long epoch) {}
+
+    private static void admitOptionalDefault(Object value, long epoch, boolean components) {
+        if (Driver.loader == null || value == null) return;
+        var s = session();
+        synchronized (s.countedCodecFields) {
+            var field = new OptionalDefault(value, epoch);
+            if (components) s.emptyComponents = field;
+            else s.targetX = field;
+        }
+    }
+
+    static boolean optionalDefault(Object receiver, Object value, boolean components) {
+        var field = liveCodecField(receiver);
+        if (field == null || value == null) return false;
+        var s = session();
+        synchronized (s.countedCodecFields) {
+            var fallback = components ? s.emptyComponents : s.targetX;
+            return fallback != null && fallback.epoch() == field.epoch() && fallback.value() == value;
+        }
     }
 
     static boolean admittedTagCodec(Object receiver) {
@@ -4533,6 +4558,25 @@ public final class DfuCodecs {
                             either, unused, unused);
                 }
                 return state.blockStateNameCodec.toString();
+            }
+            case "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType" -> {
+                // 26.3 <clinit> bci 0..85. Keep the same wrapper for both
+                // alternatives and across reads, just as LIST_OBJECT_CODEC does.
+                if (state.processorNameCodec == null) {
+                    Object type = buildRegistryByNameLazyCodec(codec, result, parent, owner, "LIST_CODEC", desc);
+                    Object single = invokeUnwrapped(codec.getMethod("dispatch", String.class,
+                            Function.class, Function.class), type, "processor_type", unused, unused);
+                    Object list = invokeUnwrapped(codec.getMethod("listOf"), single);
+                    Object mapped = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                            list, unused, unused);
+                    Object field = invokeUnwrapped(codec.getMethod("fieldOf", String.class), mapped, "processors");
+                    Class<?> map = Class.forName("com.mojang.serialization.MapCodec", false, parent);
+                    Object required = invokeUnwrapped(map.getMethod("codec"), field);
+                    state.processorNameCodec = invokeUnwrapped(codec.getMethod("withAlternative", codec, codec),
+                            null, required, mapped);
+                }
+                return "RegistryFileCodec[ResourceKey[minecraft:root / minecraft:worldgen/processor_list] "
+                        + state.processorNameCodec + "]";
             }
             case "net/minecraft/core/particles/ParticleTypes" -> {
                 if (state.particleNameCodec == null) {

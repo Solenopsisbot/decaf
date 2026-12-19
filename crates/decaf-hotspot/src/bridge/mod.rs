@@ -5576,6 +5576,38 @@ impl State {
         if !field.field || !field.is_static {
             return Ok(());
         }
+        // 26.3 DataComponentMap.<clinit> constructs EMPTY at bci 0..7.
+        // MapDecorationTypes.TARGET_X is a registered static final holder.
+        // Only their original, counted getstatic results can be captured.
+        let map_default = (field.owner, field.name, field.desc)
+            == (
+                "net/minecraft/core/component/DataComponentMap",
+                "EMPTY",
+                "Lnet/minecraft/core/component/DataComponentMap;",
+            );
+        let target_default = (field.owner, field.name, field.desc)
+            == (
+                "net/minecraft/world/level/saveddata/maps/MapDecorationTypes",
+                "TARGET_X",
+                "Lnet/minecraft/core/Holder;",
+            );
+        if (map_default || target_default)
+            && self
+                .handles
+                .id(value)
+                .is_some_and(|id| !self.handles.java_origin(id))
+        {
+            env.call_static_method(
+                "decaf/rt/DfuCodecs",
+                "admitOptionalDefault",
+                "(Ljava/lang/Object;JZ)V",
+                &[
+                    JValue::Object(obj),
+                    JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                    JValue::Bool(map_default.into()),
+                ],
+            )?;
+        }
         // MemberRef omits ACC_FINAL. In the pinned facts every static Holder
         // on these six owners is 0x19 (222 public static final fields). No
         // method, private field or field of another type can acquire a root.
@@ -5642,6 +5674,10 @@ impl State {
         let registration = matches!(
             (field.owner, field.name),
             ("net/minecraft/core/component/DataComponentPatch", "CODEC")
+                // DataComponentMap.makeCodecFromMap and holderByNameCodec
+                // both inherit the pinned DFU registration defaults.
+                | ("net/minecraft/core/component/DataComponentMap", "CODEC")
+                | ("net/minecraft/world/level/saveddata/maps/MapDecorationType", "CODEC")
                 | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
                 | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
                 | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
@@ -5650,8 +5686,10 @@ impl State {
                     "CODEC"
                 )
                 | (
+                    // <clinit> stores Registry.byNameCodec().dispatch(...)
+                    // in DIRECT_CODEC at bci 23, before CODEC at bci 35.
                     "net/minecraft/world/level/storage/loot/predicates/LootItemCondition",
-                    "CODEC"
+                    "CODEC" | "DIRECT_CODEC"
                 )
         );
         // This public static final field is also dereferenced at registration.
@@ -7987,7 +8025,9 @@ fn produced<'l>(
     if route.kind == RouteKind::StaticField
         && matches!(
             route.member.descriptor.as_str(),
-            "Lcom/mojang/serialization/Codec;" | "Lnet/minecraft/core/Holder;"
+            "Lcom/mojang/serialization/Codec;"
+                | "Lnet/minecraft/core/Holder;"
+                | "Lnet/minecraft/core/component/DataComponentMap;"
         )
         && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
             && h.key() == placeholder_key(&route.member))

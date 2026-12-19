@@ -333,6 +333,10 @@ public final class Placeholders {
     public static Object floatOptional(Object leaf, String name, Object fallback) throws Throwable {
         if (!(leaf instanceof Placeholder) || !isPlaceholder(fallback)
                 || !DfuCodecs.consumeFloatPair(leaf, fallback)) return null;
+        return capturedOptional(leaf, name, fallback);
+    }
+
+    private static Object capturedOptional(Object leaf, String name, Object fallback) throws Throwable {
         var p = FloatOptional.PLAN;
         if (p == null || leaf.getClass() != ListPlan.PLAN.data().getDeclaringClass()) return null;
         Object captured = p.capture().invoke(leaf, name, fallback);
@@ -578,8 +582,21 @@ public final class Placeholders {
     /** A weighted fallback is unknown, so never run DFU's optional constructor
      * with that value. Count the field operation separately and admit only
      * MapCodec.forGetter. A null result preserves the existing parent default. */
-    public static Object weightedOptional(Object self, Object data, String name,
-            Object fallback, String site) {
+    public static Object countedOptional(Object self, Object data, String name,
+            Object fallback, String site) throws Throwable {
+        if (name != null && data == null && isPlaceholder(fallback) && Bridge.isDispatchThread()
+                && !decaf.rt.sandbox.ModThreads.inTaskWindow() && DfuCodecs.admittedCodecField(self, false)) {
+            boolean pair = switch (callOf(self)) {
+                case "net/minecraft/core/component/DataComponentMap#CODECLcom/mojang/serialization/Codec;" ->
+                    DfuCodecs.optionalDefault(self, fallback, true);
+                case "net/minecraft/world/level/saveddata/maps/MapDecorationType#CODECLcom/mojang/serialization/Codec;" ->
+                    DfuCodecs.optionalDefault(self, fallback, false);
+                default -> false;
+            };
+            // The pinned DFU constructor only captures the default. Keep
+            // the result counted and admit forGetter alone, as for floats.
+            if (pair) return capturedOptional(self, name, fallback);
+        }
         if (!(data instanceof WeightedSource source)) return null;
         long epoch = Carriers.factsEpoch();
         if (self != source.codec() || !source.scope().active(epoch) || name == null
@@ -629,7 +646,8 @@ public final class Placeholders {
                 && DfuCodecs.admittedCodecField(self, false)) {
             try {
                 String name = switch (callOf(self)) {
-                    case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
+                    case "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType#LIST_CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/item/Item#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/block/state/BlockState#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/core/particles/ParticleTypes#CODECLcom/mojang/serialization/Codec;" ->
@@ -1377,7 +1395,7 @@ public final class Placeholders {
             cb.withMethodBody(method, signature, flags, code -> {
                 var ordinary = code.newLabel();
                 code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object)
-                        .aload(1).aload(2).ldc(site).invokestatic(SELF, "weightedOptional",
+                        .aload(1).aload(2).ldc(site).invokestatic(SELF, "countedOptional",
                                 MethodTypeDesc.of(CD_Object, CD_Object, CD_Object, CD_String, CD_Object, CD_String));
                 code.astore(3).aload(3).ifnull(ordinary);
                 code.aload(3).checkcast(signature.returnType()).areturn();

@@ -7202,7 +7202,7 @@ public class CodecFields {{
         ),
         (
             "dfu_loot_sibling",
-            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.optionalFieldOf("k0");"#,
+            r#"net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf().parse(JavaOps.INSTANCE, List.of("bad"));"#,
             "LootItemCondition#DIRECT_CODEC",
             &facts,
         ),
@@ -15604,8 +15604,7 @@ public class SpawnWeights {{
     }
 }
 
-#[test]
-fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
+fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -> Value, &Path)) {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
         eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
@@ -15613,7 +15612,6 @@ fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
     let s = surface();
-    let tag = "patch-spreading";
     let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
         return;
     };
@@ -15622,7 +15620,7 @@ fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
     run_cp.extend(cp.iter().cloned());
     let facts = dir.join("facts.txt");
-    let launch = |name, body: &str, facts: &Path| {
+    let launch = |name: &str, body: &str, facts: &Path| {
         let jar = build_mod_jar_with_cp(
             &s.dir.join(tag),
             name,
@@ -15651,9 +15649,129 @@ public class CodecFields {{
         );
         run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
     };
-    let patch = launch(
-        "empty_patch",
-        r#"
+    probe(&launch, &facts);
+}
+
+#[test]
+fn loot_condition_list_defers_its_element() {
+    registration_probe("condition-list", |launch, facts| {
+        let result = launch(
+            "condition_list",
+            r#"
+            var list = net.minecraft.world.level.storage.loot.predicates.LootItemCondition.DIRECT_CODEC.listOf();
+            java.util.List<net.minecraft.world.level.storage.loot.predicates.LootItemCondition> fallback = java.util.List.of();
+            if (list.getClass() != Codec.INT.listOf().getClass()
+                    || !list.parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty()
+                    || list.optionalFieldOf("condition",fallback).codec().parse(JavaOps.INSTANCE,Map.of()).getOrThrow() != fallback)
+                throw new AssertionError("condition list");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("LootItemCondition#DIRECT_CODEC") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn registration_pairs_only_allow_getter_capture() {
+    registration_probe("registration-defaults", |launch, facts| {
+        let pairs = launch(
+            "registration_pairs",
+            r#"
+        ((Codec) net.minecraft.core.component.DataComponentMap.CODEC).optionalFieldOf(
+            "nbt", net.minecraft.core.component.DataComponentMap.EMPTY)
+            .forGetter(v -> { throw new AssertionError("component getter ran"); });
+        ((Codec) net.minecraft.world.level.saveddata.maps.MapDecorationType.CODEC).optionalFieldOf(
+            "mark", net.minecraft.world.level.saveddata.maps.MapDecorationTypes.TARGET_X)
+            .forGetter(v -> { throw new AssertionError("holder getter ran"); });
+        "#,
+            facts,
+        );
+        assert_eq!(pairs["failed"], serde_json::json!([]), "{pairs}");
+        let counts = hotspot_counts(&pairs);
+        assert_eq!(counts.len(), 5, "{pairs}");
+        for (member, count) in [
+            ("DataComponentMap#CODEC", 1),
+            ("DataComponentMap#EMPTY", 1),
+            ("MapDecorationType#CODEC", 1),
+            ("MapDecorationTypes#TARGET_X", 1),
+            ("Codec#optionalFieldOf", 2),
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, n)| k.contains(member) && *n == count),
+                "{pairs}"
+            );
+        }
+        for (name, body, member) in [
+            (
+                "registration_wrong_default",
+                r#"((Codec) net.minecraft.core.component.DataComponentMap.CODEC)
+            .optionalFieldOf("nbt", net.minecraft.world.level.saveddata.maps.MapDecorationTypes.TARGET_X);"#,
+                "DataComponentMap#CODEC",
+            ),
+            (
+                "registration_read_default",
+                r#"((Codec) net.minecraft.core.component.DataComponentMap.CODEC)
+            .optionalFieldOf("nbt", net.minecraft.core.component.DataComponentMap.EMPTY).codec();"#,
+                "Codec#optionalFieldOf",
+            ),
+        ] {
+            let report = launch(name, body, facts);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(
+                report["failed"][0].as_str().unwrap().contains(member),
+                "{report}"
+            );
+        }
+    });
+}
+
+#[test]
+fn processor_list_name_matches_dfu_composition() {
+    registration_probe("processor-name", |launch, facts| {
+        let processor = launch(
+            "processor_name",
+            r#"
+        Codec<?> dispatch = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_PROCESSOR.byNameCodec()
+            .dispatch("processor_type", x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        Codec<Object> list = dispatch.listOf().xmap(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+        Codec<?> direct = Codec.withAlternative(list.fieldOf("processors").codec(), list);
+        String expected = "Field[x: RegistryFileCodec[" + net.minecraft.core.registries.Registries.PROCESSOR_LIST + " " + direct + "]]";
+        String actual = StructureProcessorType.LIST_CODEC.fieldOf("x").toString();
+        String pattern = "0x[0-9a-f]+@[0-9a-f]+";
+        if (!actual.equals(StructureProcessorType.LIST_CODEC.fieldOf("x").toString())
+                || !actual.replaceAll(pattern,"id").equals(expected.replaceAll(pattern,"id")))
+            throw new AssertionError(actual + " != " + expected);
+        "#,
+            facts,
+        );
+        assert_eq!(processor["failed"], serde_json::json!([]), "{processor}");
+        let counts = hotspot_counts(&processor);
+        assert_eq!(counts.len(), 1, "{processor}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("StructureProcessorType#LIST_CODEC") && *n == 2),
+            "{processor}"
+        );
+    });
+}
+
+#[test]
+fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
+    registration_probe("patch-spreading", |launch, facts| {
+        let patch = launch(
+            "empty_patch",
+            r#"
         DataComponentPatch empty = DataComponentPatch.EMPTY;
         if (empty == null || empty != DataComponentPatch.EMPTY
                 || empty.getClass() != DataComponentPatch.class || !empty.isEmpty()
@@ -15663,15 +15781,15 @@ public class CodecFields {{
         if (field.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != empty)
             throw new AssertionError("changed default");
         "#,
-        &facts,
-    );
-    assert_eq!(patch["failed"], serde_json::json!([]), "{patch}");
-    let counts = hotspot_counts(&patch);
-    assert_eq!(counts.len(), 1, "{patch}");
-    assert!(counts[0].0.contains("DataComponentPatch#CODEC"), "{patch}");
-    let placement = launch(
-        "spreading_defaults",
-        r#"
+            facts,
+        );
+        assert_eq!(patch["failed"], serde_json::json!([]), "{patch}");
+        let counts = hotspot_counts(&patch);
+        assert_eq!(counts.len(), 1, "{patch}");
+        assert!(counts[0].0.contains("DataComponentPatch#CODEC"), "{patch}");
+        let placement = launch(
+            "spreading_defaults",
+            r#"
         var reduction = ((Codec) FrequencyReductionMethod.CODEC).optionalFieldOf("key", FrequencyReductionMethod.DEFAULT);
         var spread = ((Codec) RandomSpreadType.CODEC).optionalFieldOf("key", RandomSpreadType.LINEAR);
         if (!reduction.keys(JavaOps.INSTANCE).toList().equals(Codec.INT.optionalFieldOf("key", 4).keys(JavaOps.INSTANCE).toList())
@@ -15685,51 +15803,53 @@ public class CodecFields {{
                 throw new AssertionError("wrong missing field");
         }
         "#,
-        &facts,
-    );
-    assert_eq!(placement["failed"], serde_json::json!([]), "{placement}");
-    let counts = hotspot_counts(&placement);
-    assert_eq!(counts.len(), 4, "{placement}");
-    for key in [
-        "FrequencyReductionMethod#CODEC",
-        "RandomSpreadType#CODEC",
-        "ExclusionZone#CODEC",
-        "StructureProcessorType#LIST_CODEC",
-    ] {
-        assert!(
-            counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
-            "{placement}"
+            facts,
         );
-    }
-    let present = launch(
-        "patch_present",
-        r#"((Codec)DataComponentPatch.CODEC).optionalFieldOf("p", DataComponentPatch.EMPTY)
+        assert_eq!(placement["failed"], serde_json::json!([]), "{placement}");
+        let counts = hotspot_counts(&placement);
+        assert_eq!(counts.len(), 4, "{placement}");
+        for key in [
+            "FrequencyReductionMethod#CODEC",
+            "RandomSpreadType#CODEC",
+            "ExclusionZone#CODEC",
+            "StructureProcessorType#LIST_CODEC",
+        ] {
+            assert!(
+                counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
+                "{placement}"
+            );
+        }
+        let present = launch(
+            "patch_present",
+            r#"((Codec)DataComponentPatch.CODEC).optionalFieldOf("p", DataComponentPatch.EMPTY)
             .codec().parse(JavaOps.INSTANCE, Map.of("p", 1));"#,
-        &facts,
-    );
-    assert_eq!(present["failed"].as_array().unwrap().len(), 1, "{present}");
-    assert!(
-        present["failed"][0]
-            .as_str()
-            .unwrap()
-            .contains("DataComponentPatch#CODEC"),
-        "{present}"
-    );
-    let changed = s.dir.join(tag).join("changed.txt");
-    let mut text = fs::read(&facts).unwrap();
-    text.push(b'\n');
-    fs::write(&changed, text).unwrap();
-    for (name, body) in [
-        ("patch_unverified", "DataComponentPatch.EMPTY.isEmpty();"),
-        (
-            "placement_unverified",
-            "StructureProcessorType.LIST_CODEC.optionalFieldOf(\"key\");",
-        ),
-    ] {
-        let report = launch(name, body, &changed);
-        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
-        assert!(!hotspot_counts(&report).is_empty(), "{report}");
-    }
+            facts,
+        );
+        assert_eq!(present["failed"].as_array().unwrap().len(), 1, "{present}");
+        assert!(
+            present["failed"][0]
+                .as_str()
+                .unwrap()
+                .contains("DataComponentPatch#CODEC"),
+            "{present}"
+        );
+        let work = tempfile::tempdir().unwrap();
+        let changed = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        for (name, body) in [
+            ("patch_unverified", "DataComponentPatch.EMPTY.isEmpty();"),
+            (
+                "placement_unverified",
+                "StructureProcessorType.LIST_CODEC.optionalFieldOf(\"key\");",
+            ),
+        ] {
+            let report = launch(name, body, &changed);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            assert!(!hotspot_counts(&report).is_empty(), "{report}");
+        }
+    });
 }
 
 #[test]
