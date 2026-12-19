@@ -206,7 +206,10 @@ final class Configs {
                 // ModClassLoader resolves @MixinMerged from the actual class resource.
                 // A config whose fabric-compat Decaf cannot compute exactly weaves nothing:
                 // the compatibility level changes how Mixin applies injectors.
-                if (compat >= 0 && weaves(name, applies)) {
+                // A supported static accessor needs Mixin's real selection and
+                // coprocessor even though the target itself stays in the parent.
+                if (compat >= 0 && (weaves(name, applies)
+                        || (applies && client && owners.shimAccessor(modId, path, name)))) {
                     kept.add(entry);
                     if (applies) {
                         keptHere++;

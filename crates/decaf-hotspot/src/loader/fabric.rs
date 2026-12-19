@@ -96,6 +96,7 @@ pub struct Plan {
     /// H7: `decaf.rt.mixin.Weaving.open`'s config rows (`crate::mixin::config_rows`).
     mixin_rows: Vec<String>,
     config_key: Option<String>,
+    production_client: bool,
     load_late: Option<String>,
     pub(super) empty_server_arguments: bool,
     side: &'static str,
@@ -189,6 +190,7 @@ impl Plan {
             plugin_counted: self.plugin_counted.to_vec(),
             mixin_rows: self.mixin_rows.to_vec(),
             config_key: self.config_key.clone(),
+            production_client: self.production_client,
             load_late: self.load_late.clone(),
             empty_server_arguments: self.empty_server_arguments,
             side: self.side,
@@ -318,17 +320,22 @@ impl Plan {
         let suffix = if let Some(key) = key {
             digest = env.new_string(key).map_err(|e| e.to_string())?;
             args.push(JValue::Object(&digest));
-            if pinned_server || transfer || self.load_late.is_some() {
+            if pinned_server || transfer || self.production_client || self.load_late.is_some() {
                 late = match &self.load_late {
                     Some(value) => JObject::from(env.new_string(value).map_err(|e| e.to_string())?),
                     None => JObject::null(),
                 };
                 args.push(JValue::Object(&late));
-                if pinned_server || transfer {
+                if pinned_server || transfer || self.production_client {
                     args.push(JValue::Bool(u8::from(pinned_server)));
                     args.push(JValue::Bool(u8::from(self.empty_server_arguments)));
                     args.push(JValue::Bool(u8::from(transfer)));
-                    "Ljava/lang/String;Ljava/lang/String;ZZZ"
+                    if self.production_client {
+                        args.push(JValue::Bool(1));
+                        "Ljava/lang/String;Ljava/lang/String;ZZZZ"
+                    } else {
+                        "Ljava/lang/String;Ljava/lang/String;ZZZ"
+                    }
                 } else {
                     "Ljava/lang/String;Ljava/lang/String;"
                 }
@@ -1524,6 +1531,7 @@ fn resolve(
             plugin_counted: plugin_counted.into_iter().collect(),
             mixin_rows,
             config_key: config.cache_key(),
+            production_client: config.production_client,
             load_late: config.load_late.clone(),
             empty_server_arguments,
             side: if client { "CLIENT" } else { "SERVER" },

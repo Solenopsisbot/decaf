@@ -19,11 +19,12 @@
 //! build like `"1.0.0-"` / `"1.0.0+"`, and leading-zero components like `"01.02"`) returns `None`
 //! and stays counted at `ModMetadata.getVersion()` (never handed out as a plain `String`).
 //!
-//! Answered on a handle: `getFriendlyString`, `toString`, `getVersionComponentCount`,
+//! Answered on a metadata handle: `getFriendlyString`, `toString`, `getVersionComponentCount`,
 //! `getVersionComponent(int)` (negative: `RuntimeException`; at or past the count: `0`),
 //! `getPrereleaseKey`, `getBuildKey` (`java.util.Optional<String>`), `hasWildcard` (`false`), and
 //! `instanceof` of `Version`, `SemanticVersion` and `Comparable`. Counted: `compareTo`, `equals`,
-//! `hashCode`, `Version.parse` and `SemanticVersion.parse`.
+//! and `hashCode`. On the exact client, fresh numeric results from `Version.parse`
+//! and `SemanticVersion.parse` support pairwise comparison (see below).
 
 use crate::host_ref::{HostKind, HostRef};
 use crate::{MethodRef, NativeError, Value, host_optional};
@@ -170,8 +171,59 @@ pub(crate) fn version_value(text: &str) -> Option<Value> {
     mod_version("", text)
 }
 
+/// Loader 0.20.1 VersionParser.parse(text, false) and parseSemantic(text)
+/// both construct SemanticVersionImpl(text, false) at offset 21. Each
+/// parse constructs a new object, even for the same text. An allocation
+/// number cannot alias a metadata version's String provider id.
+pub(crate) fn parse_client(args: &[Value], next: &mut usize) -> Option<Value> {
+    let [Value::Ref(Some(text))] = args else {
+        return None;
+    };
+    let parsed = parse_semantic(text)?;
+    if parsed.prerelease.is_some() || !text.is_ascii() {
+        return None;
+    }
+    let number = *next;
+    *next = number.checked_add(1)?;
+    Some(Value::Host(HostRef::of_values(
+        HostKind::FabricVersion,
+        &[Value::Long(number as i64), args[0].clone()],
+    )))
+}
+
+impl HostRef {
+    /// Fresh parser results have no root in FabricLoader's metadata.
+    pub fn is_parsed_fabric_version(&self) -> bool {
+        self.kind() == HostKind::FabricVersion
+            && matches!(self.held(), [Value::Long(_), Value::Ref(Some(_))])
+    }
+}
+
+// SemanticVersionImpl.compareTo, offsets 21..129 and 354. Compare only
+// releases we parsed ourselves. Components past the end are zero, build
+// metadata is ignored, and Integer.compare returns exactly -1, 0 or 1.
+fn compare_parsed(left: &HostRef, right: &HostRef) -> Option<i32> {
+    let components = |h: &HostRef| {
+        let [Value::Long(_), Value::Ref(Some(text))] = h.held() else {
+            return None;
+        };
+        let parsed = parse_semantic(text)?;
+        (h.is_parsed_fabric_version() && parsed.prerelease.is_none()).then_some(parsed.components)
+    };
+    let a = components(left)?;
+    let b = components(right)?;
+    let len = a.len().max(b.len());
+    let padded = |v: Vec<i32>| v.into_iter().chain(std::iter::repeat(0)).take(len);
+    Some(padded(a).cmp(padded(b)) as i32)
+}
+
 /// Extract the original version text from a `HostKind::FabricVersion` handle.
 fn version_text(handle: &HostRef) -> Option<String> {
+    // A parsed version's friendly string is cached by the real object.
+    // Do not expose a copied String with unverified reference identity.
+    if handle.is_parsed_fabric_version() {
+        return None;
+    }
     match handle.values().as_deref() {
         Some([_, Value::Ref(Some(text))]) => Some(text.clone()),
         _ => Some(handle.key().to_owned()),
@@ -241,6 +293,17 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
     if handle.kind() != HostKind::FabricVersion {
         return Call::Other;
     }
+    if handle.is_parsed_fabric_version()
+        && (is_version_owner(&r.owner) || r.owner == "java/lang/Comparable")
+        && r.name == "compareTo"
+        && matches!(
+            r.descriptor.as_str(),
+            "(Ljava/lang/Object;)I" | "(Lnet/fabricmc/loader/api/Version;)I"
+        )
+    {
+        // The model runtime also reaches METHODS directly for Comparable.
+        return Call::Other;
+    }
     let Some(text) = version_text(handle) else {
         return Call::Counted;
     };
@@ -302,7 +365,12 @@ pub(crate) const METHODS: crate::host_ref::Methods = crate::host_ref::Methods {
     equals: |_, _, _| Ok(None),
     instance_of: version_instance_of,
     crosses_jars: |_, _| true,
-    compare_to: None,
+    compare_to: Some(|left, other, _| {
+        let Value::Host(right) = other else {
+            return Ok(None);
+        };
+        Ok(compare_parsed(left, right))
+    }),
 };
 
 #[cfg(test)]
@@ -315,6 +383,27 @@ mod tests {
             name: name.into(),
             descriptor: desc.into(),
         }
+    }
+
+    #[test]
+    fn fresh_numeric_versions_only() {
+        let mut next = 7;
+        let mut parse = |text: &str| parse_client(&[Value::Ref(Some(text.into()))], &mut next);
+        for text in ["", "1.0-pre", "v1", "2147483648", "1+é", "01.0"] {
+            assert_eq!(parse(text), None);
+        }
+        let first = parse("0.9.4").unwrap();
+        assert_ne!(first, parse("0.9.4").unwrap());
+        assert_ne!(first, mod_version("7", "0.9.4").unwrap());
+        assert_eq!(next, 9);
+        assert!(matches!(
+            instance_call(
+                &call("getFriendlyString", "()Ljava/lang/String;"),
+                &first,
+                &[]
+            ),
+            Call::Counted
+        ));
     }
 
     // Verified against Fabric Loader 0.20.1 (`fabric-loader-0.20.1.jar`, SHA-256

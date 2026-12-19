@@ -890,7 +890,515 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
     }
 }
 
-// Indigo's client plugin stops normal Mixin selection before any entrypoint.
+// Indigo 9.1.29's loadIfNeeded (javap offsets 6..65) tests key presence
+// across getAllMods(), even when the custom value itself is false.
+#[test]
+#[ignore = "requires pinned Fabric API, Mixin, runtime and release shims"]
+fn client_indigo_uses_selected_metadata() {
+    let i = inputs();
+    for disabled in [false, true] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "indigoprobe",
+            None,
+            Some((
+                "fx/Check.java",
+                r#"package fx;
+import net.fabricmc.fabric.impl.client.indigo.IndigoMixinConfigPlugin;
+public final class Check implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        var plugin = new IndigoMixinConfigPlugin();
+        boolean disabled = net.fabricmc.loader.api.FabricLoader.getInstance()
+            .getModContainer("indigoprobe").orElseThrow().getMetadata()
+            .containsCustomValue("fabric-renderer-api-v1:contains_renderer");
+        if (plugin.shouldApplyMixin("target", "mixin") == disabled)
+            throw new AssertionError("wrong renderer selection");
+    }
+}"#,
+            )),
+            json!({"main":["fx.Check"]}),
+        );
+        if disabled {
+            let mut archive = ZipArchive::new(Cursor::new(fs::read(&jar).unwrap())).unwrap();
+            let mut files = vec![];
+            for n in 0..archive.len() {
+                let mut entry = archive.by_index(n).unwrap();
+                let mut bytes = vec![];
+                entry.read_to_end(&mut bytes).unwrap();
+                if entry.name().unwrap() == "fabric.mod.json" {
+                    let mut meta: Value = serde_json::from_slice(&bytes).unwrap();
+                    meta["custom"] = json!({"fabric-renderer-api-v1:contains_renderer":false});
+                    bytes = serde_json::to_vec(&meta).unwrap();
+                }
+                files.push((entry.name().unwrap().into_owned(), bytes));
+            }
+            fs::write(&jar, zip(files)).unwrap();
+        }
+        let l = launch_report(&i, w.path(), "indigo", &i.api, &jar, "main-client");
+        assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+        assert_eq!(l.report["failed"], json!([]));
+        assert!(!l.report["bridge_refusals"].to_string().contains("Indigo"));
+        assert!(
+            !l.report["unknown_host_calls"]
+                .to_string()
+                .contains("IndigoMixinConfigPlugin#")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Fabric Loader, Fabric API, runtime and release shims"]
+fn client_version_parse_matches_loader() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.Version;
+import net.fabricmc.loader.api.SemanticVersion;
+public final class Versions {
+    public static void main(String[] args) throws Exception { check(); }
+    public static void check() throws Exception {
+        Version v = Version.parse("0.9.4+mc26.3");
+        Version minimum = Version.parse("0.7.0");
+        if (v == Version.parse("0.9.4+mc26.3")) throw new AssertionError("identity");
+        var semantic = SemanticVersion.parse("0.9.4");
+        if (semantic == SemanticVersion.parse("0.9.4") || semantic.compareTo(v) != 0)
+            throw new AssertionError("semantic");
+        int greater = v.compareTo(minimum);
+        if (greater != 1) throw new AssertionError(greater);
+        if (minimum.compareTo(v) != -1) throw new AssertionError("less");
+        if (v.compareTo(Version.parse("0.9.4.0")) != 0) throw new AssertionError("build");
+        if (!v.getClass().getName().equals("net.fabricmc.loader.impl.util.version.SemanticVersionImpl"))
+            throw new AssertionError(v.getClass().getName());
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "versionprobe",
+        None,
+        Some(("fx/Versions.java", probe)),
+        json!({"main":["fx.Versions::check"]}),
+    );
+    let loader = std::env::var("DECAF_FABRIC_LOADER_JAR").unwrap();
+    let oracle = Command::new("java")
+        .args(["-cp", &format!("{loader}:{}", jar.display()), "fx.Versions"])
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let l = launch_report(&i, w.path(), "versions", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    for row in l.report["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        assert!(
+            !key.contains("Version#parse")
+                && !key.contains("VersionImpl#compareTo")
+                && !key.contains("Comparable#compareTo"),
+            "{row}"
+        );
+    }
+}
+
+fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
+    let report = work.join("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(work)
+        .args(["run", "--kind", "main-client", "--facts"])
+        .arg(&i.facts)
+        .args(["--cp", &i.cp, "--report-file"])
+        .arg(&report)
+        .arg(&i.api)
+        .args(jars)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+/// Mixin 0.17.5 generates proxies for these static @Accessor methods. The
+/// original interfaces from the 198 pack throw AssertionError if left unwoven.
+/// A map may neither be fabricated nor observed as a successful empty read.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn client_accessor_proxies_count_the_actual_maps() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let mut mods = Vec::new();
+    let mut changed = Vec::new();
+    let runtime = i.cp.clone();
+    for (id, config, file, package, getter) in [
+        (
+            "creativecore",
+            "creativecore.fabric.mixins.json",
+            "CreativeCore_FABRIC_v2.14.25_mc26.3.jar",
+            "team.creative.creativecore.mixin",
+            "ArgumentTypeInfosAccessor",
+        ),
+        (
+            "sodium",
+            "sodium-common.mixins.json",
+            "sodium-fabric-0.9.4+mc26.3.jar",
+            "net.caffeinemc.mods.sodium.mixin",
+            "features.gui.hooks.debug.DebugScreenEntriesAccessor",
+        ),
+    ] {
+        let path = w.path().join(format!("{id}.jar"));
+        let mut archive = ZipArchive::new(fs::File::open(dir.join(file)).unwrap()).unwrap();
+        let name = format!("{package}.{getter}").replace('.', "/") + ".class";
+        let mut bytes = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let meta = json!({"schemaVersion":1, "id":id, "version":"1", "mixins":[config]});
+        let mut cfg = json!({"required":true, "package":package, "compatibilityLevel":"JAVA_21"});
+        cfg[if id == "creativecore" {
+            "mixins"
+        } else {
+            "client"
+        }] = json!([getter]);
+        let mut files = vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            (config.into(), cfg.to_string().into_bytes()),
+            (name, bytes),
+        ];
+        fs::write(&path, zip(files.clone())).unwrap();
+        // A different @Accessor target under the same binary name must
+        // stay outside the exception, even with the same config.
+        let field: &[u8] = if id == "sodium" {
+            b"ENTRIES_BY_ID"
+        } else {
+            b"BY_CLASS"
+        };
+        let class = &mut files.last_mut().unwrap().1;
+        let start = class.windows(field.len()).position(|v| v == field).unwrap();
+        class[start] = b'X';
+        changed.push(zip(files));
+        i.cp.push_str(&format!(":{}", path.display()));
+        mods.push(path);
+    }
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "mapprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
+import net.caffeinemc.mods.sodium.mixin.features.gui.hooks.debug.DebugScreenEntriesAccessor;
+public class Access {
+    public static void arguments() { ArgumentTypeInfosAccessor.getByClass().size(); }
+    public static void debug() { DebugScreenEntriesAccessor.sodium$getEntries().size(); }
+}"#,
+        )),
+        json!({"main":["fx.Access::arguments","fx.Access::debug"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 2, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;",
+        "net/minecraft/client/gui/components/debug/DebugScreenEntries#ENTRIES_BY_IDLjava/util/Map;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "{}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+    for (path, bytes) in mods.iter().zip(changed) {
+        fs::write(path, bytes).unwrap();
+    }
+    let other = client_report(&i, w.path(), &[&mods[0], &mods[1], &jar]);
+    assert_eq!(
+        other["mixin"]["failed_transformations"], 2,
+        "{}",
+        other["failed"]
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#BY_CLASS")
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#ENTRIES_BY_ID")
+    );
+}
+
+/// The pinned shims have no initialized category order, key maps or client.
+/// Even a discarded result must stop before allocating an empty final shim.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_missing_initializers_count_the_producer() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "stateprobe",
+        None,
+        Some((
+            "fx/State.java",
+            r#"package fx;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+import com.mojang.blaze3d.platform.InputConstants;
+public class State {
+    public static void inventory() { Object unused = Category.INVENTORY; }
+    public static void custom() { Category.register(Identifier.parse("probe:new")); }
+    public static void key() { Object unused = InputConstants.UNKNOWN; }
+    public static void client() { net.minecraft.client.Minecraft.getInstance(); }
+}"#,
+        )),
+        json!({"main":["fx.State::inventory","fx.State::custom","fx.State::key","fx.State::client"]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
+    for field in [
+        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+        "com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key;",
+        "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+    ] {
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!([field, 1])),
+            "missing {field}: {}",
+            r["failed"]
+        );
+        assert!(
+            r["failed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains(field)),
+            "{}",
+            r["failed"]
+        );
+    }
+}
+
+/// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
+/// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
+/// The plugin should choose only the highest applicable version.
+#[test]
+#[ignore = "requires DECAF_LATTICE_JAR, Fabric API, runtime and release shims"]
+fn client_lattice_selects_263() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let lattice = std::env::var("DECAF_LATTICE_JAR").unwrap();
+    let probe = r#"package fx;
+import com.moulberry.lattice.LatticeMixinConfigPlugin;
+public final class LatticeProbe {
+    public static void check() {
+        for (int v = 261; v <= 263; v++) {
+            var plugin = new LatticeMixinConfigPlugin();
+            String pkg = "com.moulberry.lattice.mixin.v" + v;
+            plugin.onLoad(pkg);
+            if (plugin.shouldApplyMixin("", pkg + ".MixinLatticeMultiversion") != (v == 263))
+                throw new AssertionError(v);
+        }
+        if (LatticeProbe.class.getResourceAsStream("/version.json") != null)
+            throw new AssertionError("leaked a game resource");
+    }
+}"#;
+    let runtime_cp = i.cp.clone();
+    i.cp.push_str(&format!(":{lattice}"));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "latticeprobe",
+        None,
+        Some(("fx/LatticeProbe.java", probe)),
+        json!({"main":["fx.LatticeProbe::check"]}),
+    );
+    i.cp = runtime_cp;
+    let r = client_report(&i, w.path(), &[Path::new(&lattice), &jar]);
+    assert_eq!(r["booted"], true, "{}", r["failed"]);
+    assert_eq!(r["failed"], json!([]));
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([
+                "com/moulberry/lattice/LatticeMixinConfigPlugin#<versionResourceEffects>()V",
+                1
+            ]))
+    );
+}
+
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mod_list_stream_is_lazy() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let probe = r#"package fx;
+import net.fabricmc.loader.api.FabricLoader;
+import java.util.*;
+public final class ModList {
+    static int predicates, mappers;
+    public static void check() {
+        var loader = FabricLoader.getInstance();
+        var mods = loader.getAllMods();
+        var again = loader.getAllMods();
+        var stream = mods.stream().filter(m -> {
+            predicates++;
+            return m.getMetadata().getId().equals("listprobe");
+        }).map(m -> { mappers++; return m; });
+        if (predicates != 0 || mappers != 0) throw new AssertionError("eager");
+        var found = stream.findFirst().orElseThrow();
+        if (mods == again || mods.getClass() != Collections.unmodifiableList(new ArrayList<>()).getClass())
+            throw new AssertionError("list identity or class");
+        int n = 0;
+        var it = again.iterator();
+        for (var m : mods) {
+            if (m != it.next()) throw new AssertionError("changed mod order or identity");
+            n++;
+            if (found == m) break;
+        }
+        if (predicates != n || mappers != 1 || found != loader.getModContainer("listprobe").orElseThrow())
+            throw new AssertionError("short circuit or container identity");
+        try { mods.clear(); throw new AssertionError("mutable"); }
+        catch (UnsupportedOperationException expected) {}
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "listprobe",
+        None,
+        Some(("fx/ModList.java", probe)),
+        json!({"main":["fx.ModList::check"]}),
+    );
+    let l = launch_report(&i, w.path(), "modlist", &i.api, &jar, "main-client");
+    assert_eq!(l.report["booted"], true, "{}", l.report["failed"]);
+    assert_eq!(l.report["failed"], json!([]));
+    assert!(
+        !l.report["unknown_host_calls"]
+            .to_string()
+            .contains("java/util/stream/Stream#")
+    );
+}
+
+/// Both 26.3 targets already contain built-in mappings before these TAILs.
+/// Count the complete unavailable operation. Never convert an actual throw
+/// in another handler on the same target to a successful bootstrap.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_bootstrap_counts_only_unsupported_registrations() {
+    let i = inputs();
+    for (target, throws) in [
+        (
+            "net.minecraft.client.renderer.special.SpecialModelRenderers",
+            false,
+        ),
+        (
+            "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
+            false,
+        ),
+        (
+            "net.minecraft.client.renderer.special.SpecialModelRenderers",
+            true,
+        ),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let body = if throws {
+            "throw new IllegalStateException(\"real failure\");"
+        } else {
+            "ID_MAPPER.put(Identifier.withDefaultNamespace(\"test\"), Fixture.VALUE);"
+        };
+        let probe = r#"package fx.mixin;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+@Mixin(targets="TARGET", remap=false)
+public class Mapper {
+    @Shadow @Final private static LateBoundIdMapper ID_MAPPER;
+    @Inject(method="bootstrap", at=@At("TAIL"))
+    private static void tail(CallbackInfo info) { BODY }
+}
+class Fixture { static Object VALUE = new Object(); }"#
+            .replace("TARGET", target)
+            .replace("BODY", body);
+        let source = write(&w.path().join("src/fx/mixin/Mapper.java"), &probe);
+        let classes = w.path().join("classes");
+        javac(&i.cp, &[source], &classes);
+        let jar = w.path().join("probe.jar");
+        let files = vec![
+            (
+                "fabric.mod.json".into(),
+                json!({"schemaVersion":1,"id":"mapperprobe","version":"1","mixins":["probe.json"]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "probe.json".into(),
+                json!({"package":"fx.mixin","client":["Mapper"],"compatibilityLevel":"JAVA_25"})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "fx/mixin/Mapper.class".into(),
+                fs::read(classes.join("fx/mixin/Mapper.class")).unwrap(),
+            ),
+            (
+                "fx/mixin/Fixture.class".into(),
+                fs::read(classes.join("fx/mixin/Fixture.class")).unwrap(),
+            ),
+        ];
+        fs::write(&jar, zip(files)).unwrap();
+        let r = client_report(&i, w.path(), &[&jar]);
+        assert_eq!(r["booted"], !throws, "{}", r["failed"]);
+        if throws {
+            assert!(
+                r["failed"].to_string().contains("real failure"),
+                "{}",
+                r["failed"]
+            );
+        } else {
+            let key = format!("{}#bootstrap", target.replace('.', "/"));
+            assert!(
+                r["unknown_host_calls"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!([key, 1]))
+            );
+        }
+    }
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);

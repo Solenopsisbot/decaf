@@ -208,6 +208,81 @@ struct Pending {
     plan: MixinInjectionPlan,
 }
 
+/// 26.3 ClientBootstrap calls both bootstrap methods before Hooks.startClient.
+/// Each private static final mapper already contains vanilla entries. Neither
+/// its HashBiMap nor its codec graph is available on this host. Count the
+/// entire registration callback, just as for other unsupported bootstrap
+/// shapes. Do not start it, invent an empty mapper or swallow a thrown error.
+/// A different body or a different target still runs normally.
+fn unsupported_client_mapper(jar: &NativeJar, plan: &MixinInjectionPlan) -> bool {
+    if plan.target.name != "bootstrap"
+        || !matches!(
+            plan.target.owner.as_str(),
+            "net/minecraft/client/renderer/special/SpecialModelRenderers"
+                | "net/minecraft/client/renderer/item/properties/select/SelectItemModelProperties"
+        )
+    {
+        return false;
+    }
+    let callback = &plan.callback;
+    let Some(class) = jar.classes.get(&callback.owner) else {
+        return false;
+    };
+    let Some(method) = class.method(&callback.name, &callback.descriptor) else {
+        return false;
+    };
+    // javap: shadow, id literal, id factory, static codec/type, put, pop, return.
+    let Some(code) = method.code.as_deref() else {
+        return false;
+    };
+    if !matches!(
+        code,
+        [
+            0xb2,
+            _,
+            _,
+            0x12,
+            _,
+            0xb8,
+            _,
+            _,
+            0xb2,
+            _,
+            _,
+            0xb6,
+            _,
+            _,
+            0x57,
+            0xb1
+        ]
+    ) {
+        return false;
+    }
+    let index = |i: usize| u16::from_be_bytes([code[i], code[i + 1]]);
+    let Ok(field) = class.field_ref(index(1)) else {
+        return false;
+    };
+    let Ok(put) = class.method_ref(index(12)) else {
+        return false;
+    };
+    field.owner == callback.owner
+        && field.name == "ID_MAPPER"
+        && field.descriptor == "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"
+        && put.owner == "net/minecraft/util/ExtraCodecs$LateBoundIdMapper"
+        && put.name == "put"
+        && put.descriptor
+            == "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"
+        && crate::runtime::game_hooks::member_annotations(class).is_ok_and(|(fields, _)| {
+            fields
+                .get(&format!("{}|{}", field.name, field.descriptor))
+                .is_some_and(|annotations| {
+                    annotations
+                        .iter()
+                        .any(|a| a == crate::runtime::game_hooks::MIXIN_SHADOW_DESCRIPTOR)
+                })
+        })
+}
+
 /// The callbacks into game classes' static initializers of one unit's mods, each with its turn or
 /// `None` when its shape, its config plugin or its target keeps it from running exactly.
 fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>, include_nested: bool) -> Vec<Pending> {
@@ -268,7 +343,10 @@ fn unit_callbacks(index: usize, unit: &BootstrapUnit<'_>, include_nested: bool) 
                 && plan.slice.is_none()
                 && plan.shift.is_none()
                 && plan.callback.descriptor == TAIL_HANDLER_DESCRIPTOR
-                && handler;
+                && handler
+                && (include_nested
+                    || side != MixinSide::Client
+                    || !unsupported_client_mapper(jar, &plan));
             // The server's bootstrap loads the class before mods only if Fabric's does; on the
             // client, the list ends where Fabric runs the first entrypoint.
             let loaded = side == MixinSide::Client

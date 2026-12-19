@@ -12311,6 +12311,24 @@ impl Host for StdHost {
         args: &[Value],
         next_object: &mut usize,
     ) -> Option<Result<Value, NativeError>> {
+        if receiver.is_none()
+            && r.name == "parse"
+            && matches!(
+                (r.owner.as_str(), r.descriptor.as_str()),
+                (
+                    "net/fabricmc/loader/api/Version",
+                    "(Ljava/lang/String;)Lnet/fabricmc/loader/api/Version;"
+                ) | (
+                    "net/fabricmc/loader/api/SemanticVersion",
+                    "(Ljava/lang/String;)Lnet/fabricmc/loader/api/SemanticVersion;"
+                )
+            )
+            && self.real_fabric_selection
+            && self.environment_type == "CLIENT"
+            && self.fabric_exact_mode()
+        {
+            return fabric_version::parse_client(args, next_object).map(Ok);
+        }
         let mut numbers = jar_object::Numbers::new(next_object);
         let answer = match receiver {
             None => entity_registration::static_call(

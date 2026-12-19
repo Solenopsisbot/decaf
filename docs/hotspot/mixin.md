@@ -306,7 +306,7 @@ then. The set holds:
 
 | Matches Fabric Loader 0.20.1 | Differs, and how it is handled |
 |---|---|
-| Mixin, ASM and MixinExtras versions and bytes | Only mixins whose targets are all mod (or absent) classes reach Mixin. Each config is served with its `mixins`/`client`/`server` lists filtered (`Configs.java`). Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set. |
+| Mixin, ASM and MixinExtras versions and bytes | Mixin receives mixins whose targets are all mod (or absent) classes, plus the two [client accessor proxies](#target-classes). Each config is served with its `mixins`/`client`/`server` lists filtered (`Configs.java`). Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set. |
 | Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. Their mod targets are kept targets. A game target there is inert: no game class is ever defined by the mod loader. When such a mixin also targets a game or library class, Decaf weaves only its mod targets, so those count on every load, and a library target Knot would weave counts once. |
 | Builtin MixinExtras 0.5.5 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.5) is refused before the JVM starts. |
@@ -740,6 +740,20 @@ library".
 3. **Parent classes** (shims, game libraries) are left to H5a. For a game library Knot would weave (everything but the
    JDK and log4j), the target counts: phase 2b.
 4. **Absent** names are skipped by Mixin with a warning, as on Fabric for an optional integration.
+
+**Client accessor proxies.** On the pinned Fabric 26.3 client surface, two static getters need Mixin's
+accessor coprocessor even though their game targets remain in the parent loader. CreativeCore 2.14.25 lists
+`ArgumentTypeInfosAccessor` in `creativecore.fabric.mixins.json`. Sodium 0.9.4 lists
+`DebugScreenEntriesAccessor` in `sodium-common.mixins.json`. Filtering them out makes their own mixin packages
+reject direct loads. `ClientMapAccessor` pins the two original interface digests. The loader checks the provider,
+config and class ownership before passing each interface through normal Mixin selection, including plugin vetoes.
+
+Mixin generates a static proxy calling a synthetic method that a parent shim cannot acquire. In those proxies
+the loader routes that call to a counted read of `ArgumentTypeInfos.BY_CLASS` or `DebugScreenEntries.ENTRIES_BY_ID`.
+The real fields are private static final maps with vanilla registrations. No populated map is available.
+The first map operation refuses. Changed accessor bytes retain the ordinary filter.
+`fabric_api_audit::client_accessor_proxies_count_the_actual_maps` takes the two original interfaces from
+the 198 pack directory in `DECAF_CLIENT_MODS` and tests both original and changed targets.
 
 Phase 1 weaves 101 mixin classes, 4% of the corpus, in 25 jars. Before the review round the code also handed Mixin the
 mixins that name a Fabric API class the shims lack (7 corpus mixins, by the review's count), taking those names for

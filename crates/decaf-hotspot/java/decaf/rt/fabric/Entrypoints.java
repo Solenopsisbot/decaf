@@ -6,6 +6,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -97,6 +98,14 @@ public final class Entrypoints {
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
             String[] rows, String configKey, String loadLate, boolean pinnedServer,
             boolean emptyServerArguments, boolean transfer) throws Exception {
+        open(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted, pluginCounted,
+                side, mixinRows, rows, configKey, loadLate, pinnedServer, emptyServerArguments, transfer, false);
+    }
+
+    public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
+            String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
+            String[] rows, String configKey, String loadLate, boolean pinnedServer,
+            boolean emptyServerArguments, boolean transfer, boolean productionClient) throws Exception {
         declarations = new Declaration[rows.length / 6];
         instances = new Object[declarations.length];
         @SuppressWarnings("unchecked")
@@ -114,7 +123,8 @@ public final class Entrypoints {
         decaf.rt.sandbox.ModThreads.clearPluginMods();
         // Stock-launch condition 4: the (b1)/(b2) property tables model a dedicated server only.
         decaf.rt.sandbox.SystemProperties.useLaunchModel(
-                "SERVER".equals(side) ? "fabric-server" : "fabric-client");
+                "SERVER".equals(side) ? "fabric-server"
+                        : productionClient ? "fabric-production-client" : "fabric-client");
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
         var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments, transfer);
@@ -443,6 +453,20 @@ public final class Entrypoints {
         }
         return (String[]) call(Class.forName(FABRIC_LOADER, false, Driver.loader)
                 .getMethod("getLaunchArguments", boolean.class), loader, sanitize);
+    }
+
+    /**
+     * Loader 0.20.1 returns Collections.unmodifiableList(mods) on every call.
+     * Its ArrayList is complete before plugin selection. Iterate the host view
+     * in loader order, retaining the pinned container identities. The JDK runs
+     * the resulting stream lazily, including every predicate and mapper.
+     */
+    public static Collection<?> clientModList(Object loader, Collection<?> mods) throws Throwable {
+        if (!(loader instanceof decaf.rt.HostCarrier) || decaf.rt.Placeholders.isPlaceholder(mods)
+                || !real(loader, "getAllMods", "()Ljava/util/Collection;")) return mods;
+        var copy = new ArrayList<>();
+        for (Object mod : mods) copy.add(mod);
+        return Collections.unmodifiableList(copy);
     }
 
     private static final String FABRIC_LOADER = "net.fabricmc.loader.api.FabricLoader";

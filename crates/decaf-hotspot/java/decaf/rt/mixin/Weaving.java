@@ -35,6 +35,9 @@ public interface Weaving {
         /** Whether the loader has already defined {@code binaryName}. */
         boolean isLoaded(String binaryName);
 
+        /** A static accessor whose generated proxy this loader can route to a parent shim. */
+        default boolean shimAccessor(String mod, String path, String name) { return false; }
+
         /**
          * Counted class loads the loader has made on this thread so far (a class H5a counts
          * and still defines). The weaver adds them to {@code Counted.total()}, which counts

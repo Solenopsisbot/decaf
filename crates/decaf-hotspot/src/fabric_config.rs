@@ -9,6 +9,7 @@ pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
+    pub production_client: bool,
 }
 
 impl FabricConfig {
@@ -33,7 +34,10 @@ impl FabricConfig {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.load_late.is_none() && !self.use_server_arguments
+        self.files.is_empty()
+            && self.load_late.is_none()
+            && !self.use_server_arguments
+            && !self.production_client
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -48,6 +52,9 @@ impl FabricConfig {
     }
 
     pub fn annotate(&self, report: &mut Value) {
+        if self.production_client {
+            report["fabric_client_unset"] = json!(["fabric.development", "fabric.client.gametest"]);
+        }
         if self.use_server_arguments {
             report["fabric_argument_policy"] = json!("resolver");
         }
@@ -62,12 +69,15 @@ impl FabricConfig {
     /// A plugin can change woven methods without changing the selected mixin names.
     pub fn cache_key(&self) -> Option<String> {
         (!self.is_empty()).then(|| {
-            let manifest = match (&self.load_late, self.use_server_arguments) {
+            let mut manifest = match (&self.load_late, self.use_server_arguments) {
                 (raw, true) => json!({"files": self.manifest(), "fabric_load_late": raw,
                     "fabric_argument_policy": "resolver"}),
                 (Some(raw), false) => json!({"files": self.manifest(), "fabric_load_late": raw}),
                 (None, false) => self.manifest(),
             };
+            if self.production_client {
+                manifest = json!({"production_client": true, "config": manifest});
+            }
             format!("{:x}", Sha256::digest(manifest.to_string()))
         })
     }
