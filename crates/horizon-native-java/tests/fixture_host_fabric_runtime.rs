@@ -94,9 +94,11 @@ fn run_with_output(test: &str, method: &str) -> (String, Vec<(String, usize)>, S
         .map(|(name, text)| (name.as_str(), text.as_str()))
         .collect::<Vec<_>>();
     let fixture = javac_fixture::Fixture::build(test, &sources);
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = fixture.jar.seed_host(
+        StdHost::new()
+            .with_property("line.separator", "\n")
+            .with_environment_type("SERVER"),
+    );
     fixture
         .jar
         .execute("demo.Probe", None, "main", &mut host)
@@ -496,9 +498,11 @@ fn constructor_failures_keep_the_loader_exception_chain() {
         &sources,
         r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Throwing","demo.Good"]}}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = fixture.jar.seed_host(
+        StdHost::new()
+            .with_property("line.separator", "\n")
+            .with_environment_type("SERVER"),
+    );
     assert!(
         fixture
             .jar
@@ -527,9 +531,11 @@ fn later_entrypoint_failures_are_suppressed_in_order() {
         &sources,
         r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = fixture.jar.seed_host(
+        StdHost::new()
+            .with_property("line.separator", "\n")
+            .with_environment_type("SERVER"),
+    );
     // Every declaration runs, each on an instance of its own, as an embedder runs them.
     for entry in fixture.jar.discover_entrypoints("main") {
         fixture
@@ -558,9 +564,11 @@ fn duplicate_entrypoint_rows_are_invoked_and_failures_continue() {
         &sources,
         r#"{"id":"probe-fixture","version":"1.0","entrypoints":{"main":["demo.Probe","demo.Probe"]}}"#,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_environment_type("SERVER"));
+    let mut host = fixture.jar.seed_host(
+        StdHost::new()
+            .with_property("line.separator", "\n")
+            .with_environment_type("SERVER"),
+    );
     // As an embedder does (and the loader's own `invokeEntrypoints`): every declaration runs,
     // each on an instance of its own.
     for entry in fixture.jar.discover_entrypoints("main") {

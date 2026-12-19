@@ -219,7 +219,7 @@ public final class Main {
 fn mod_owned_item_combiner_definition_runs_through_interpreter() {
     let (_root, jar_path) = build_jar();
     let jar = NativeJar::from_path(&jar_path).unwrap();
-    let mut host = jar.seed_host(StdHost::new());
+    let mut host = jar.seed_host(StdHost::new().with_property("line.separator", "\n"));
     if let Err(error) = jar.execute("demo.Main", None, "main", &mut host) {
         eprintln!("error={error:?} unknown={:?}", host.unknown_host_calls());
         panic!("{error:?}");

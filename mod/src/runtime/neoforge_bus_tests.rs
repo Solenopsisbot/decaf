@@ -113,7 +113,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let jar = NativeJar::from_bytes(fixture_jar_bytes()).unwrap();
-        let host = jar.seed_host(StdHost::new().with_environment_type("SERVER"));
+        let host = jar.seed_host(
+            StdHost::new()
+                .with_property("line.separator", "\n")
+                .with_environment_type("SERVER"),
+        );
         Self {
             jar,
             host,

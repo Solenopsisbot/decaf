@@ -220,9 +220,11 @@ impl Fixture {
 
     /// Run the entrypoint and return what it printed.
     fn printed(&self) -> String {
-        let mut host = self
-            .jar
-            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let mut host = self.jar.seed_host(
+            StdHost::new()
+                .with_property("line.separator", "\n")
+                .with_environment_type("SERVER"),
+        );
         let entries = self.jar.discover_entrypoints_on("main", "SERVER");
         for entry in &entries {
             self.jar
@@ -241,9 +243,11 @@ impl Fixture {
     }
 
     fn printed_jarjar(&self) -> String {
-        let mut host = self
-            .jar
-            .seed_host(StdHost::new().with_environment_type("SERVER"));
+        let mut host = self.jar.seed_host(
+            StdHost::new()
+                .with_property("line.separator", "\n")
+                .with_environment_type("SERVER"),
+        );
         self.jar
             .execute_with_budget(
                 "demo.Entry",

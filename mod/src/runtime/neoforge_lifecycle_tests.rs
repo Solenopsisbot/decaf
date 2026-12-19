@@ -96,7 +96,11 @@ pub(crate) fn fixture_jar_bytes() -> &'static [u8] {
 /// failures, and the host.
 fn load(side: &str) -> (Vec<String>, Vec<String>, NativeJar, StdHost) {
     let jar = NativeJar::from_bytes(fixture_jar_bytes()).unwrap();
-    let mut host = jar.seed_host(StdHost::new().with_environment_type(side));
+    let mut host = jar.seed_host(
+        StdHost::new()
+            .with_property("line.separator", "\n")
+            .with_environment_type(side),
+    );
     let budget = ExecutionBudget::within(Duration::from_secs(20));
     let mut out = Vec::new();
     let mut failures = Vec::new();

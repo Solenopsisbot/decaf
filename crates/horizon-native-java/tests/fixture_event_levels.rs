@@ -174,7 +174,11 @@ impl Fixture {
     /// gives), and return what the listener printed.
     fn fire(&self, before: &[(GameEvent, Option<&str>)], event: GameEvent) -> String {
         let jar = &self.jar;
-        let mut host = jar.seed_host(StdHost::new().with_environment_type("SERVER"));
+        let mut host = jar.seed_host(
+            StdHost::new()
+                .with_property("line.separator", "\n")
+                .with_environment_type("SERVER"),
+        );
         let entries = jar.discover_entrypoints_on("main", "SERVER");
         for entry in &entries {
             jar.execute_with_budget(

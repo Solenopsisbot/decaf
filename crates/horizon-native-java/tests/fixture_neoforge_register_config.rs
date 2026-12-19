@@ -490,7 +490,9 @@ fn registrations_the_model_cannot_see_are_counted() {
 #[test]
 fn the_mod_constructor_receives_its_own_container() {
     let fixture = fixture("register-config-entry");
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_property("line.separator", "\n"));
     fixture
         .jar
         .execute("demo.Entry", None, "neoforge", &mut host)

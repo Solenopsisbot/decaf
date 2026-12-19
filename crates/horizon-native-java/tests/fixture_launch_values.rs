@@ -478,7 +478,7 @@ fn stock_properties_and_partial_seeds_answer_only_known_keys() {
 }
 
 #[test]
-fn file_constants_and_writer_lines_use_launch_properties() {
+fn file_constants_use_launch_properties() {
     for (name, desc, expected) in [
         ("separator", "Ljava/lang/String;", string("X")),
         ("separatorChar", "C", Value::Int('X' as i32)),
@@ -492,6 +492,10 @@ fn file_constants_and_writer_lines_use_launch_properties() {
         let mut seeded = StdHost::new().with_property("file.separator", "X");
         assert_eq!(seeded.get_static(&field).unwrap(), expected);
     }
+}
+
+#[test]
+fn writer_lines_use_launch_properties() {
     let fixture = javac_fixture::Fixture::build(
         "writer-lines",
         &[(
