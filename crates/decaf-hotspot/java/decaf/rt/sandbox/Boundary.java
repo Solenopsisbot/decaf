@@ -441,6 +441,7 @@ public final class Boundary {
         if (!(value instanceof InlineExecutor executor)) return value;
         count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
                 "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;");
+        if (executor.dropped()) throw Bridge.refuse("java/util/concurrent/ThreadPoolExecutor#<checkcast>");
         var pool = new ThreadPoolExecutor(0, 1, 0, java.util.concurrent.TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>());
         InlineExecutor.linkPool(pool, executor);
@@ -1362,6 +1363,10 @@ public final class Boundary {
             }
             return switch (plan) {
                 case COUNT -> {
+                    if (!isStatic && args[0] instanceof ThreadPoolExecutor pool && InlineExecutor.droppedView(pool)) {
+                        count(owner, name, desc);
+                        throw Bridge.refuse(owner + "#" + name + desc);
+                    }
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
                             && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
                         table.skippedMutation();
@@ -1376,7 +1381,7 @@ public final class Boundary {
                             && !(isStatic && Rewrite.explicitRun(owner, name, desc) && args.length == 2
                                 && args[0] instanceof Runnable && !decaf.rt.Placeholders.isPlaceholder(args[0])
                                 && args[1] != null && args[1].getClass() == InlineExecutor.class
-                                && !((InlineExecutor) args[1]).isShutdown())) {
+                                && ((InlineExecutor) args[1]).discard())) {
                         answer = memberType.returnType();
                     }
                     yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));

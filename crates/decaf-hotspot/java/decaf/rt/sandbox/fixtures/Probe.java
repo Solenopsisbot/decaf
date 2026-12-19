@@ -173,6 +173,8 @@ public final class Probe {
         CompletableFuture.runAsync(task, executor);
     }
 
+    // Counted continuation only. Real Java calls this thread factory
+    // synchronously and its AssertionError escapes from runAsync.
     public static String discardedRun() {
         runs = 0;
         var pool = Executors.newSingleThreadExecutor(command -> {
@@ -184,6 +186,57 @@ public final class Probe {
         Runnable after = () -> runs += 10;
         after.run();
         return runs == 10 ? "discarded" : "unexpected";
+    }
+
+    private static volatile boolean ran;
+    private static int order;
+    private static java.util.concurrent.ExecutorService marked;
+
+    public static String awaitAfterDrop() throws InterruptedException {
+        ran = false;
+        var pool = Executors.newSingleThreadExecutor();
+        marked = pool;
+        discardRun(() -> ran = true, pool);
+        pool.shutdown();
+        return "await=" + pool.awaitTermination(1, TimeUnit.SECONDS) + " ran=" + ran;
+    }
+
+    public static String submitAfterDrop() throws Exception {
+        order = 0;
+        var pool = Executors.newSingleThreadExecutor();
+        discardRun(() -> order++, pool);
+        return "seen=" + pool.submit(() -> order).get();
+    }
+
+    public static String observeDrop() throws Exception {
+        // Catch each refusal and reuse the same pool after a refused shutdown.
+        int refused = 0;
+        Runnable task = () -> { throw new AssertionError("executed"); };
+        var tasks = java.util.List.<java.util.concurrent.Callable<Integer>>of(() -> 1);
+        try { marked.awaitTermination(1, TimeUnit.SECONDS); } catch (Error e) { refused++; }
+        try { marked.isShutdown(); } catch (Error e) { refused++; }
+        try { marked.isTerminated(); } catch (Error e) { refused++; }
+        try { marked.shutdownNow(); } catch (Error e) { refused++; }
+        try { marked.execute(task); } catch (Error e) { refused++; }
+        try { marked.submit(task); } catch (Error e) { refused++; }
+        try { marked.submit(task, 1); } catch (Error e) { refused++; }
+        try { marked.invokeAll(tasks); } catch (Error e) { refused++; }
+        try { marked.invokeAll(tasks, 1, TimeUnit.SECONDS); } catch (Error e) { refused++; }
+        try { marked.invokeAny(tasks); } catch (Error e) { refused++; }
+        try { marked.invokeAny(tasks, 1, TimeUnit.SECONDS); } catch (Error e) { refused++; }
+        try { marked.close(); } catch (Error e) { refused++; }
+        try { marked.toString(); } catch (Error e) { refused++; }
+        var other = Executors.newSingleThreadExecutor();
+        int value = other.submit(() -> 7).get();
+        other.shutdown();
+        return refused + "|" + value + "|" + other.isTerminated();
+    }
+
+    public static String viewAfterDrop() {
+        var pool = Executors.newFixedThreadPool(1);
+        var view = (java.util.concurrent.ThreadPoolExecutor) pool;
+        discardRun(() -> runs++, pool);
+        return "terminated=" + view.isTerminated();
     }
 
     public static String keptRun() {

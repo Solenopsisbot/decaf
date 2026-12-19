@@ -16,6 +16,32 @@ import java.util.concurrent.TimeUnit;
 /** Executor subset that Decaf completes inline. No pool, clock or worker thread. */
 class InlineExecutor extends AbstractExecutorService {
     private boolean shutdown;
+    private volatile boolean dropped;
+
+    // No queue or future represents this submission. Once it is counted,
+    // this particular service cannot answer subsequent work or lifecycle calls.
+    final synchronized boolean discard() {
+        if (shutdown || dropped) return false;
+        dropped = true;
+        return true;
+    }
+
+    private void check(String name, String desc) {
+        if (!dropped) return;
+        String owner = "java/util/concurrent/ExecutorService";
+        Boundary.count(owner, name, desc);
+        throw decaf.rt.Bridge.refuse(owner + "#" + name + desc);
+    }
+
+    final boolean dropped() { return dropped; }
+
+    // A checkcast made *before* the drop may already have produced a
+    // ThreadPoolExecutor view. Its own lifecycle sites normally only count.
+    static boolean droppedView(ThreadPoolExecutor pool) {
+        var executor = CONSTRUCTED.get().get(pool);
+        return executor != null && executor.dropped;
+    }
+
     private static final ThreadLocal<ModThreads.WeakIdentityMap<ThreadPoolExecutor, InlineExecutor>> CONSTRUCTED =
             ThreadLocal.withInitial(ModThreads.WeakIdentityMap::new);
     private static final ThreadLocal<Boolean> IN_TASK = new ThreadLocal<>();
@@ -67,6 +93,7 @@ class InlineExecutor extends AbstractExecutorService {
     }
 
     @Override public void execute(Runnable task) {
+        check("execute", "(Ljava/lang/Runnable;)V");
         Objects.requireNonNull(task);
         if (shutdown) throw new RejectedExecutionException();
         boolean nested = inTask();
@@ -78,9 +105,18 @@ class InlineExecutor extends AbstractExecutorService {
         }
     }
 
-    @Override public <T> Future<T> submit(Callable<T> task) { return complete(task, new CompletableFuture<>()); }
-    @Override public <T> Future<T> submit(Runnable task, T result) { return submit(java.util.concurrent.Executors.callable(task, result)); }
-    @Override public Future<?> submit(Runnable task) { return submit(task, null); }
+    @Override public <T> Future<T> submit(Callable<T> task) {
+        check("submit", "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;");
+        return complete(task, new CompletableFuture<>());
+    }
+    @Override public <T> Future<T> submit(Runnable task, T result) {
+        check("submit", "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;");
+        return submit(java.util.concurrent.Executors.callable(task, result));
+    }
+    @Override public Future<?> submit(Runnable task) {
+        check("submit", "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;");
+        return submit(task, null);
+    }
 
     final <T, F extends CompletableFuture<T>> F complete(Callable<T> task, F result) {
         Objects.requireNonNull(task);
@@ -94,26 +130,54 @@ class InlineExecutor extends AbstractExecutorService {
         return result;
     }
 
-    @Override public void shutdown() { shutdown = true; }
-    @Override public boolean isShutdown() { return shutdown; }
-    @Override public boolean isTerminated() { return shutdown; }
-    @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return shutdown; }
-    @Override public List<Runnable> shutdownNow() { shutdown(); return new java.util.ArrayList<>(); }
+    @Override public String toString() {
+        check("toString", "()Ljava/lang/String;");
+        return super.toString();
+    }
+
+    @Override public synchronized void shutdown() {
+        check("shutdown", "()V");
+        shutdown = true;
+    }
+    @Override public boolean isShutdown() {
+        check("isShutdown", "()Z");
+        return shutdown;
+    }
+    @Override public boolean isTerminated() {
+        check("isTerminated", "()Z");
+        return shutdown;
+    }
+    @Override public boolean awaitTermination(long timeout, TimeUnit unit) {
+        check("awaitTermination", "(JLjava/util/concurrent/TimeUnit;)Z");
+        return shutdown;
+    }
+    @Override public List<Runnable> shutdownNow() {
+        check("shutdownNow", "()Ljava/util/List;");
+        shutdown();
+        return new java.util.ArrayList<>();
+    }
+    @Override public void close() {
+        check("close", "()V");
+        super.close();
+    }
     @Override public <T> List<Future<T>> invokeAll(java.util.Collection<? extends Callable<T>> tasks) {
         return countedList("invokeAll", "(Ljava/util/Collection;)Ljava/util/List;");
     }
     @Override public <T> List<Future<T>> invokeAll(java.util.Collection<? extends Callable<T>> tasks, long t, TimeUnit unit) {
         return countedList("invokeAll", "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/util/List;");
     }
-    private static <T> List<Future<T>> countedList(String name, String desc) {
+    private <T> List<Future<T>> countedList(String name, String desc) {
+        check(name, desc);
         Boundary.count("java/util/concurrent/ExecutorService", name, desc);
         return new java.util.ArrayList<>();
     }
     @Override public <T> T invokeAny(java.util.Collection<? extends Callable<T>> tasks) {
+        check("invokeAny", "(Ljava/util/Collection;)Ljava/lang/Object;");
         Boundary.count("java/util/concurrent/ExecutorService", "invokeAny", "(Ljava/util/Collection;)Ljava/lang/Object;");
         return null;
     }
     @Override public <T> T invokeAny(java.util.Collection<? extends Callable<T>> tasks, long t, TimeUnit unit) {
+        check("invokeAny", "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;");
         Boundary.count("java/util/concurrent/ExecutorService", "invokeAny",
                 "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;");
         return null;

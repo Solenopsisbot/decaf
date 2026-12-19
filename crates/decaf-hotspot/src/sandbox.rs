@@ -3937,6 +3937,58 @@ mod tests {
         )
         .map_err(|_| crate::java_error(&mut env))
         .unwrap();
+        // A real single worker completes the first task before the next
+        // submitted read (seen=1) and before termination (await=true ran=true).
+        // Exercise both before asserting so a revert reports both stale answers.
+        let mut observed = Vec::new();
+        for (method, member) in [
+            ("awaitAfterDrop", "shutdown()V"),
+            (
+                "submitAfterDrop",
+                "submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
+            ),
+        ] {
+            let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let actual = hotspot(&mut env, &class, method);
+            let key = format!("java/util/concurrent/ExecutorService#{member}");
+            let (calls, refused) = bridge::with(|s| {
+                (
+                    delta(&before, s.host().unknown_host_calls()),
+                    s.refusals[n..].to_vec(),
+                )
+            });
+            if actual != Err(format!("decaf.rt.Refused: {key}"))
+                || refused != [key.clone()]
+                || sorted(&calls) != sorted(&[(EXPLICIT_RUN.into(), 1), (key, 1)])
+            {
+                observed.push(format!("{method} {actual:?} {calls:?} {refused:?}"));
+            }
+        }
+        assert!(observed.is_empty(), "{observed:#?}");
+        let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        assert_eq!(
+            hotspot(&mut env, &class, "observeDrop"),
+            Ok(Some("13|7|true".into()))
+        );
+        bridge::with(|s| {
+            let calls = delta(&before, s.host().unknown_host_calls());
+            assert_eq!(calls.len(), 13, "{calls:?}");
+            assert_eq!(s.refusals.len(), n + 13);
+            for (key, count) in calls {
+                assert_eq!(count, 1);
+                assert!(s.refusals[n..].contains(&key), "{key}");
+            }
+        });
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        let view = "java/util/concurrent/ThreadPoolExecutor#isTerminated()Z";
+        assert_eq!(
+            hotspot(&mut env, &class, "viewAfterDrop"),
+            Err(format!("decaf.rt.Refused: {view}"))
+        );
+        assert!(
+            bridge::with(|s| delta(&before, s.host().unknown_host_calls()))
+                .contains(&(view.to_owned(), 1))
+        );
         for (method, key, count) in [
             ("discardedRun", EXPLICIT_RUN, 2),
             ("keptRun", EXPLICIT_RUN, 1),
