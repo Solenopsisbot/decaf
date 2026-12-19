@@ -2195,8 +2195,8 @@ public class Main {
         fallback(case, run(&fixture(&src, server), ""));
     }
 
-    // A successful scan grants no authority to execute work. A counted submission
-    // still invalidates the next plugin's listing. Neither path can start a thread.
+    // Supervised submission reaches the custom factory, which throws before
+    // starting a worker. Selection logs that failure. The listing stays counted.
     let scheduled = CALLER_SCAN_PLUGIN.replace(
         "// SUBMIT",
         r#"static { pool.execute(() -> { throw new AssertionError("task ran"); }); }"#,
@@ -2206,16 +2206,22 @@ public class Main {
     let listing = "java/io/File#listFiles(Ljava/io/FileFilter;)[Ljava/io/File;";
     assert_eq!(report["verdict"], "refused", "{report}");
     assert_eq!(
-        report["fabric_boot"]["after_open"]["cause"]["member"], execute,
+        report["unknown_host_calls"],
+        json!([[listing, 1], [execute, 1]]),
         "{report}"
     );
-    assert_eq!(
-        report["bridge_refusals"],
-        json!([format!(
-            "{listing}: unknown value from counted host call {listing} was used"
-        )]),
+    assert!(
+        report["mixin"]["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| {
+                line.as_str()
+                    .is_some_and(|s| s.contains("AssertionError: factory called"))
+            }),
         "{report}"
     );
+    assert_eq!(report["bridge_refusals"], json!([]), "{report}");
 }
 
 /// The three diagnostics can name three different operations during one selection.
@@ -5377,8 +5383,11 @@ public class Ducks {
     static void out(String s) { throw new AssertionError("OBSERVED " + s); }
     static String start(Object w) {
         ((Startable) w).start();
-        boolean alive = ((Thread) w).isAlive();
+        Thread worker = (Thread) w;
+        boolean alive = worker.isAlive();
         Spin.STOP = true;
+        try { worker.join(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        if (worker.isAlive()) throw new AssertionError("join did not finish");
         return "alive=" + alive;
     }
     static String file(Object f) throws Exception {
@@ -5449,7 +5458,7 @@ fn duck_jar(rt: &Runtime) -> PathBuf {
 /// H6's dispatch hole: a call through a mod interface whose method a JDK class implements.
 /// `class DuckWorker extends Thread implements Startable` makes `((Startable) w).start()`
 /// select `Thread.start`, with or without Mixin (a mixin can add the interface too). The
-/// boundary applies `Thread.start`'s own policy to that receiver: counted, never started. A
+/// boundary supervises the worker and counts the pre-join liveness poll exactly once. A
 /// mod's own `start()` still runs, and a private interface method is never re-selected.
 #[test]
 fn duck_interface_start_gets_thread_start_policy() {
@@ -5461,11 +5470,10 @@ fn duck_interface_start_gets_thread_start_policy() {
     for (stage, with_mixin) in [("startPlain", false), ("startWoven", true)] {
         for cache in ["-Ddecaf.rewrite.cache=off", ""] {
             let report = rt.launch(&[&jar], stage, with_mixin, cache);
-            assert_eq!(observed(&report), "alive=false", "{stage}: {report}");
-            assert!(
-                report["unknown_host_calls"]
-                    .to_string()
-                    .contains("java/lang/Thread#start()V"),
+            assert_eq!(observed(&report), "alive=true", "{stage}: {report}");
+            assert_eq!(
+                report["unknown_host_calls"],
+                json!([["java/lang/Thread#isAlive()Z", 1]]),
                 "{stage}: {report}"
             );
         }
@@ -5855,7 +5863,7 @@ public class Libs {
         var decorated = com.google.common.util.concurrent.MoreExecutors.listeningDecorator(pool);
         out("thread=" + decorated.submit(() -> Thread.currentThread().getName()).get());
     }
-    public static void inlineLibrary() throws Exception {
+    public static void workerLibrary() throws Exception {
         var builder = com.google.common.cache.CacheBuilder.newBuilder();
         java.util.function.Supplier<com.google.common.cache.Cache<Object, Object>> build = builder::build;
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
@@ -5877,7 +5885,7 @@ public class Libs {
         serialize.accept(7, output);
         out("outside=" + output + "/" + build.get().size() + "/" + org.slf4j.MDC.get("caller"));
     }
-    public static void inlineMdc() throws Exception {
+    public static void workerMdc() throws Exception {
         var pool = Executors.newSingleThreadExecutor();
         var adapter = org.slf4j.MDC.getMDCAdapter();
         var binding = (org.apache.logging.slf4j.Log4jMDCAdapter) adapter;
@@ -6026,10 +6034,12 @@ public class Libs {
         method.invoke(entry);
         out("reflect=" + retained + "/" + org.slf4j.MDC.get("caller"));
     }
-    public static void inlineLibraryConstructor() {
+    public static void workerLibraryConstructor() throws Exception {
         java.util.function.Supplier<com.google.gson.Gson> make = com.google.gson.Gson::new;
         var pool = Executors.newSingleThreadExecutor();
-        try { pool.execute(make::get); }
+        try {
+            if (pool.submit(() -> make.get()).get() == null) throw new AssertionError("missing Gson");
+        }
         finally { pool.shutdown(); }
         out("constructor ran");
     }
@@ -6104,12 +6114,12 @@ fn parent_library_calls_are_gated() {
         "reference",
         "constructor",
         "executor",
-        "inlineLibrary",
-        "inlineLibraryConstructor",
+        "workerLibrary",
+        "workerLibraryConstructor",
         "indirectClose",
         "indirectHandles",
         "reflectiveClose",
-        "inlineMdc",
+        "workerMdc",
         "libraryHandles",
         "libraryHandleBind",
         "netty",
@@ -6172,121 +6182,36 @@ fn parent_library_calls_are_gated() {
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
         assert_eq!(files_under(&cwd), Vec::<String>::new(), "{stage}: {report}");
     }
-    let cwd = work.0.join("cwd-indirect");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "indirectClose", &extra, "");
-    assert_eq!(observed(&report), "indirect=intact", "{report}");
-    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([["org/slf4j/MDC$MDCCloseable#close()V", 1]]),
-        "{report}"
-    );
-    let cwd = work.0.join("cwd-mixed");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "indirectHandles", &extra, "");
-    assert_eq!(
-        observed(&report),
-        "mixed=intact/null/bound/null/intact/null/bound/null/4",
-        "{report}"
-    );
-    assert_eq!(report["unknown_host_call_count"], 4, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([["org/slf4j/MDC$MDCCloseable#close()V", 4]]),
-        "{report}"
-    );
-    // Ordinary reflection already selects the override and counts at Method.invoke.
-    let cwd = work.0.join("cwd-reflect");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "reflectiveClose", &extra, "");
-    assert_eq!(observed(&report), "reflect=intact/null", "{report}");
-    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([[
-            "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-            1
-        ]]),
-        "{report}"
-    );
-    let cwd = work.0.join("cwd-mdc");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "inlineMdc", &extra, "");
-    assert_eq!(
-        observed(&report),
-        "mdc=intact/intact/intact/intact/intact/intact/outside/null",
-        "{report}"
-    );
-    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([
-            [
-                "org/apache/logging/slf4j/Log4jMDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
-                2
-            ],
-            ["org/slf4j/MDC$MDCCloseable#close()V", 2],
-            [
-                "org/slf4j/spi/MDCAdapter#put(Ljava/lang/String;Ljava/lang/String;)V",
-                2
-            ]
-        ]),
-        "{report}"
-    );
-    let cwd = work.0.join("cwd-handles");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "libraryHandles", &extra, "");
-    assert_eq!(observed(&report), "handles=13/0/intact", "{report}");
-    assert_eq!(report["unknown_host_call_count"], 3, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([
-            [
-                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
-                1
-            ],
-            [
-                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
-                1
-            ],
-            [
-                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
-                1
-            ]
-        ]),
-        "{report}"
-    );
-    let cwd = work.0.join("cwd-inline");
-    fs::create_dir_all(&cwd).unwrap();
-    let report = rt.launch_with(&cwd, &[&jar], "inlineLibrary", &extra, "");
-    assert_eq!(observed(&report), "outside=7/0/intact", "{report}");
-    assert_eq!(report["unknown_host_call_count"], 6, "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([
-            [
-                "com/google/common/cache/CacheBuilder#build()Lcom/google/common/cache/Cache;",
-                2
-            ],
-            [
-                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
-                2
-            ],
-            ["org/slf4j/MDC#clear()V", 1],
-            [
-                "org/slf4j/MDC#put(Ljava/lang/String;Ljava/lang/String;)V",
-                1
-            ]
-        ]),
-        "{report}"
-    );
+    // Each Future.get observes a real worker's effects on shared objects.
+    // The worker's MDC remains separate from the dispatch thread's MDC, even
+    // through reflection, previously bound handles and repeated submissions.
+    for (stage, seen) in [
+        ("indirectClose", "indirect=intact"),
+        (
+            "indirectHandles",
+            "mixed=intact/null/bound/null/intact/null/bound/null/4",
+        ),
+        ("reflectiveClose", "reflect=intact/null"),
+        (
+            "workerMdc",
+            "mdc=intact/intact/intact/intact/intact/intact/outside/null",
+        ),
+        ("libraryHandles", "handles=123/0/intact"),
+        ("workerLibrary", "outside=127/0/intact"),
+        ("workerLibraryConstructor", "constructor ran"),
+    ] {
+        let cwd = work.0.join(format!("cwd-{stage}"));
+        fs::create_dir_all(&cwd).unwrap();
+        let report = rt.launch_with(&cwd, &[&jar], stage, &extra, "");
+        assert_eq!(observed(&report), seen, "{stage}: {report}");
+        assert_eq!(report["unknown_host_calls"], json!([]), "{stage}: {report}");
+        assert_eq!(report["bridge_refusals"], json!([]), "{stage}: {report}");
+    }
     for (stage, member) in [
         (
             "libraryHandleBind",
             "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
         ),
-        ("inlineLibraryConstructor", "com/google/gson/Gson#<init>()V"),
         (
             "constructor",
             "org/apache/commons/io/output/FileWriterWithEncoding#<init>(Ljava/io/File;Ljava/lang/String;)V",
@@ -6327,7 +6252,7 @@ fn parent_library_calls_are_gated() {
 }
 
 /// Gson's reflective entry points must run the same model as direct calls, even when a
-/// captured member crosses the inline executor boundary. Each refusal gets its own VM.
+/// captured member crosses the supervised executor boundary. Each refusal gets its own VM.
 #[test]
 fn gson_reflection_and_factory_handles() {
     let work = work("gson-reflection");
@@ -6442,7 +6367,7 @@ public class GsonCalls implements TypeAdapterFactory {
         TypeAdapterFactory.class.getMethod("create", Gson.class, TypeToken.class)
             .invoke(TypeAdapters.STRING_FACTORY, foreign(), TypeToken.get(String.class));
     }
-    public static void inline() throws Throwable {
+    public static void worker() throws Throwable {
         var ctor = Gson.class.getConstructor();
         var builder = new GsonBuilder();
         var create = GsonBuilder.class.getMethod("create");
@@ -6472,7 +6397,7 @@ public class GsonCalls implements TypeAdapterFactory {
             }).get();
         } finally { pool.shutdown(); }
         append.invoke(gson, 4, out);
-        if (!"14".contentEquals(out) || f.calls != 3) throw new AssertionError(out + "/" + f.calls);
+        if (!"1235554".contentEquals(out) || f.calls != 3) throw new AssertionError(out + "/" + f.calls);
     }
 }
 "#;
@@ -6480,7 +6405,7 @@ public class GsonCalls implements TypeAdapterFactory {
     let stages = [
         "reflection",
         "handles",
-        "inline",
+        "worker",
         "constructorFilter",
         "builderFilter",
         "foreignReceiver",
@@ -6505,31 +6430,11 @@ public class GsonCalls implements TypeAdapterFactory {
         assert_eq!(report["entrypoints"], json!(["demo.GsonCalls"]), "{report}");
         report
     };
-    for stage in ["reflection", "handles"] {
+    for stage in ["reflection", "handles", "worker"] {
         let report = run(stage);
         assert_eq!(report["verdict"], "ran-clean", "{stage}: {report}");
         assert_eq!(report["unknown_host_call_count"], 0, "{stage}: {report}");
     }
-    let report = run("inline");
-    assert_eq!(report["verdict"], "ran-hollow", "{report}");
-    assert_eq!(
-        report["unknown_host_calls"],
-        json!([
-            [
-                "com/google/gson/Gson#toJson(Ljava/lang/Object;Ljava/lang/Appendable;)V",
-                4
-            ],
-            [
-                "java/lang/reflect/Constructor#newInstance([Ljava/lang/Object;)Ljava/lang/Object;",
-                1
-            ],
-            [
-                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-                2
-            ]
-        ]),
-        "{report}"
-    );
     let filter =
         "com/google/gson/Gson: reflection into com/mojang/brigadier/CommandDispatcher (r5b B3')";
     let foreign = "com/google/gson/Gson: a Gson the sandbox did not make (r5b B3')";
@@ -6654,7 +6559,7 @@ public class Factories implements TypeAdapterFactory {
         array(h, m, false);
         array(h, m, true);
     }
-    static void array(MethodHandle h, Method m, boolean inline) throws Throwable {
+    static void array(MethodHandle h, Method m, boolean worker) throws Throwable {
         TypeAdapterFactory f = ArrayTypeAdapter.FACTORY;
         Factories recorder = new Factories();
         Gson g = new GsonBuilder().registerTypeAdapterFactory(recorder).create();
@@ -6666,7 +6571,7 @@ public class Factories implements TypeAdapterFactory {
                 else f.create(g, t);
             } catch (Throwable e) { throw new AssertionError(e); }
         };
-        if (!inline) {
+        if (!worker) {
             invoke.run();
             if (recorder.calls != 1) throw new AssertionError("outside Data callbacks=" + recorder.calls);
             return;
@@ -6676,7 +6581,7 @@ public class Factories implements TypeAdapterFactory {
             pool.submit(invoke).get();
         } finally {
             pool.shutdown();
-            if (recorder.calls != 0) throw new AssertionError("inline Data callbacks=" + recorder.calls);
+            if (recorder.calls != 1) throw new AssertionError("worker Data callbacks=" + recorder.calls);
         }
     }
     public static void arrayDirect() throws Throwable { array(null, null); }
@@ -6750,28 +6655,9 @@ public class Factories implements TypeAdapterFactory {
                 "{stage}: {report}"
             );
         } else {
-            let key = if stage == "arrayReflect" {
-                "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"
-            } else {
-                "com/google/gson/internal/bind/ArrayTypeAdapter$1#create(Lcom/google/gson/Gson;Lcom/google/gson/reflect/TypeToken;)Lcom/google/gson/TypeAdapter;"
-            };
-            assert_eq!(
-                report["unknown_host_calls"],
-                json!([[key, 1]]),
-                "{stage}: {report}"
-            );
-            if stage == "arrayReflect" {
-                assert_eq!(report["verdict"], "ran-hollow", "{report}");
-            } else {
-                // TypeAdapter cannot be represented by a placeholder. It refuses on return.
-                let reason = format!("{key}: unknown value from counted host call {key} was used");
-                assert_eq!(report["bridge_refusals"], json!([reason]), "{report}");
-                assert_eq!(
-                    report["failed"],
-                    json!([format!("{stage} demo.Factories: {reason}")]),
-                    "{report}"
-                );
-            }
+            assert!(stage.starts_with("array"));
+            assert_eq!(report["verdict"], "ran-clean", "{stage}: {report}");
+            assert_eq!(report["unknown_host_calls"], json!([]), "{stage}: {report}");
         }
     }
 }
