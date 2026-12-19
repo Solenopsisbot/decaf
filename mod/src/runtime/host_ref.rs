@@ -198,6 +198,8 @@ pub enum HostKind {
     /// `java.nio.file.Path`: key the path as `UnixPath` keeps it
     /// (`host_path.rs`).
     Path,
+    /// An existing regular entry on the running mod’s zip filesystem.
+    ZipEntryPath,
     /// A NeoForge `FMLPaths` constant: key its name.
     FmlPath,
     /// A `StandardWatchEventKinds` constant: key its name (`host_watch.rs`).
@@ -1321,6 +1323,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Fixed("sun/nio/fs/UnixPath"),
         canonical: never_canonical,
         methods: &crate::runtime::host_path::PATH,
+    },
+    KindInfo {
+        kind: HostKind::ZipEntryPath,
+        tag: "zpath",
+        class: ClassRule::Fixed("jdk/nio/zipfs/ZipPath"),
+        canonical: never_canonical,
+        methods: &crate::runtime::host_path::ZIP_ENTRY_PATH,
     },
     KindInfo {
         kind: HostKind::FmlPath,

@@ -1108,7 +1108,7 @@ reading, dispatch thread name or VM thread id. A missing input does not establis
 | `System.currentTimeMillis()` | Wall-clock milliseconds since the Unix epoch, as a signed long | Counted unless `with_current_time_millis` supplies the real reading. The seed is constant and is suitable for a single reading or a fixed-clock test. Explicit zero means the epoch. |
 | `System.nanoTime()` | Elapsed nanoseconds from an arbitrary origin shared by the whole VM | A real monotonic clock with one process-wide origin shared by all mod hosts. Only differences have meaning. |
 | `System.getenv(key)`, `getenv()` | Process value or null, and the entire unmodifiable environment | `with_environment_variable` establishes just one key. Unknown keys and the full map count. Only `with_environment` supplies a complete snapshot. A null key counts. |
-| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 and the Unix file separator are known. The launch can override `line.separator` and `path.separator`. They count unless supplied, as do `System.lineSeparator()`, formatter `%n` and the `File.pathSeparator` fields. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
+| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 is known. The launch can override `file.separator`, `line.separator` and `path.separator`. They count unless supplied, as do `System.lineSeparator()`, formatter `%n`, writer `println` and `newLine`, and the string and character separator fields on `File`. The default Unix filesystem's own separator stays `/`. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
 | `System.identityHashCode`, identity-based `Object.hashCode` | A VM identity hash | `identityHashCode(null)` is zero. Other identity hashes count and refuse observation. |
 | Netty `isLinux`, `isOsx`, `isWindows` | Cached platform predicates | Counted because the launch OS is unknown. |
 | `Thread.currentThread()` | A non-daemon launch or server thread with the Knot context loader | Startup on `main` and dedicated dispatch on `Server thread` have distinct handles. Server callbacks share the handle returned by `getRunningThread()`. Name, VM-assigned ids (including constructed threads), and changing the running thread's daemon status count. |
@@ -1128,6 +1128,9 @@ A mod class and the dispatch thread share a Knot loader handle. Bootstrap classe
 `String` have a null defining loader. Loader-owned classes, Mixin, ASM and logging libraries
 come from the parent loader. Requests for their defining loader count. A classpath name
 present in multiple jars counts when Knot’s first source cannot be established.
+Dependent jars are only part of Knot's search path. Unless the fixture supplies a complete
+resource table, lookups of `fabric.mod.json`, `META-INF/MANIFEST.MF`, `pack.mcmeta` and
+the Forge and NeoForge metadata files count even if only one copy is visible.
 `NativeJar::seed_host` supplies bundled resources and their available bytes. Class-relative names
 resolve against the class package. A missing name cannot prove absence from the whole class path,
 and a marker alone cannot supply stream bytes. The system loader has a different search path.
@@ -1233,6 +1236,12 @@ counts when there is no corresponding document. The game and probe supply the si
 Fabric and NeoForge game, config and mods directories, direct jar origins and container roots depend on the
 launch layout and count. Only fixtures that choose `with_sandbox_paths` use the virtual
 `/horizon` layout for these answers and for resolving a relative path against the working directory.
+File-opening constructors require the same opt-in. Opening a writer on a directory or below
+a missing parent counts because the failure message depends on the operating system.
+With the opt-in, `ModContainer.findPath` can answer a known file in the running jar.
+Its path is absolute inside the zip filesystem. `Files.exists` and `Files.isRegularFile`
+recognize that entry without exposing it at the same name on the default filesystem.
+Other containers, unconfirmed entries and unsupported zip operations count.
 Fabric's `getMappingResolver` returns an identity mapping marker for bounded
 `mapClassName`, `mapFieldName`, `mapMethodName`, `mapDescriptor`, and `unmapClassName` calls;
 the native path does not invent intermediary or obfuscated names. NeoForge's `ModList.get().isLoaded`, `getMods`, and `getModContainerById` use the same seeded map and

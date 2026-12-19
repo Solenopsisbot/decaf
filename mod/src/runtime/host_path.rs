@@ -195,6 +195,26 @@ pub(crate) const PATH: Methods = Methods {
     compare_to: Some(|handle, other, _| Ok(path_compare(handle.key(), other))),
 };
 
+/// A known file inside the running jar. Its absolute text is relative to
+/// the zip root, and is never a key into the default filesystem.
+pub(crate) fn is_zip_entry(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::ZipEntryPath)
+}
+
+pub(crate) const ZIP_ENTRY_PATH: Methods = Methods {
+    to_string: |handle, _| Ok(Some(handle.key().to_owned())),
+    hash_code: |_, _| Ok(None),
+    equals: |handle, other, _| {
+        Ok(Some(matches!(other, Value::Host(rhs)
+        if rhs.kind() == HostKind::ZipEntryPath && rhs.key() == handle.key())))
+    },
+    instance_of: |_, wanted, _| {
+        Some(wanted == "jdk/nio/zipfs/ZipPath" || PATH_TYPES[1..].contains(&wanted))
+    },
+    crosses_jars: |_, _| false,
+    compare_to: None,
+};
+
 /// `FMLPaths`.
 pub(crate) const FML_PATHS_CLASS: &str = "net/neoforged/fml/loading/FMLPaths";
 

@@ -62,6 +62,24 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.host.unknown_operand_call(r).map(Some);
         }
+        // A zip entry and a default-filesystem path can have identical
+        // text. Never let the latter's operations consume the former.
+        if r.owner == "java/nio/file/Files" && args.iter().any(host_path::is_zip_entry) {
+            return match r.name.as_str() {
+                "exists" | "isRegularFile" => Ok(Some(Value::Int(1))),
+                "notExists" | "isDirectory" => Ok(Some(Value::Int(0))),
+                _ => self.host.unknown_operand_call(r).map(Some),
+            };
+        }
+        if r.owner == "java/nio/file/Path"
+            && (receiver.is_some_and(host_path::is_zip_entry)
+                || args.iter().any(host_path::is_zip_entry))
+        {
+            return match r.name.as_str() {
+                "isAbsolute" => Ok(Some(Value::Int(1))),
+                _ => self.host.unknown_operand_call(r).map(Some),
+            };
+        }
         // `Class.forName` / `ClassLoader.loadClass` of a class real Fabric refuses to load,
         // from a method reference or handle as from a direct call (`mixin_class_loading.rs`).
         if let Some(counted) = self.count_refused_reflective_load(r, receiver, args)? {

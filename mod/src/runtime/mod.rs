@@ -4487,6 +4487,8 @@ pub struct StdHost {
     /// classes, for class precedence (`class_precedence.rs`).
     run_loader: class_precedence::RunLoader,
     own_loader_classes: BTreeSet<String>,
+    /// Only the running jar, before dependencies extend the classpath.
+    sandbox_jar_entries: Option<BTreeSet<String>>,
     /// The running jar's own mod id (its `fabric.mod.json`'s or `neoforge.mods.toml`'s): the one
     /// container whose files the host holds exactly (`fabric_builtin_pack.rs`).
     own_mod_id: Option<String>,
@@ -5020,6 +5022,7 @@ impl StdHost {
             neoforge_mod_files: BTreeMap::new(),
             run_loader: class_precedence::RunLoader::default(),
             own_loader_classes: BTreeSet::new(),
+            sandbox_jar_entries: None,
             own_mod_id: None,
             fabric_metadata: BTreeMap::new(),
             fabric_aliases: BTreeMap::new(),
@@ -17199,14 +17202,30 @@ impl Host for StdHost {
                 "findPath",
                 "(Ljava/lang/String;)Ljava/util/Optional;",
             ) => {
-                // A loader container resolves a resource path inside its own
-                // jar; the host already holds those bytes, so a present entry
-                // answers the path and a missing one answers an empty
-                // Optional, exactly as `ModContainer.findPath` does.
-                let name = expect_string(Self::argument(r, args, 0)?);
-                Ok(self.resource(name).map_or_else(empty_optional, |_| {
-                    optional_wrap(Value::Ref(Some(name.to_owned())))
-                }))
+                let Some(entries) = &self.sandbox_jar_entries else {
+                    return self.unknown_host_call(r);
+                };
+                let Some(id) = host_fabric_loader::container_id(receiver) else {
+                    return self.unknown_host_call(r);
+                };
+                let Some(name) = expect_ref(Self::argument(r, args, 0)?) else {
+                    return self.unknown_host_call(r);
+                };
+                let name = name.trim_start_matches('/');
+                if self.own_mod_id.as_ref() != Some(&id)
+                    || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || name.contains(['\\', '\0'])
+                {
+                    return self.unknown_host_call(r);
+                }
+                if entries.contains(name) {
+                    return Ok(optional_wrap(Value::Host(HostRef::new(
+                        HostKind::ZipEntryPath,
+                        format!("/{name}"),
+                    ))));
+                }
+                // The file table omits directories and ordinary class files.
+                self.unknown_host_call(r)
             }
             (
                 "net/fabricmc/loader/api/FabricLoader",
@@ -26504,6 +26523,9 @@ impl NativeJar {
         }
         host = host.with_run_loader(self.run_loader());
         host.own_loader_classes = self.loader_namespace_classes();
+        host.sandbox_jar_entries = host
+            .sandbox_paths
+            .then(|| self.resources.keys().cloned().collect());
         host.own_mod_id = self.fabric_id.clone().or_else(|| self.neoforge_id.clone());
         if let Some(id) = self.fabric_id.as_deref().or(self.neoforge_id.as_deref()) {
             let version = self
