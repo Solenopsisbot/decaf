@@ -458,10 +458,10 @@ unobserved future) depend on scheduler speed. We therefore:
        shared-state residue).
    - **Every other started thread or submitted task** gets a deterministic count (file-inert tier) —
      **whether or not it happened to terminate before close**:
-     - `hotspot: mod thread not joined in session (<mod_ids>: <role>)` (for unjoined one-shot
-       threads/tasks), or
-     - `hotspot: mod thread outlived session (<mod_ids>: <role>)` (for infinite/unjoined long-lived
-       workers like `DhLogger`, `c2me`, or `CoroutineScheduler` workers).
+     - Each unobserved submission charges `hotspot#mod thread not joined()V` to its submitter.
+     - Each unjoined raw thread and each pool with at least one unobserved submission charges
+       `hotspot#mod thread outlived session()V` to its owner, even after termination or idle park.
+       A fully observed pool still needs the quiescence proof below.
    - **Delayed/periodic tasks & saturable pools count at submission (file-inert tier — M17, M19):**
      - Every periodic or delayed task (`schedule` with non-zero delay, `scheduleAtFixedRate`,
        `scheduleWithFixedDelay`) counts **at submission** (`hotspot: scheduled delayed/periodic task
@@ -537,6 +537,8 @@ unobserved future) depend on scheduler speed. We therefore:
      1. **Attributed-refusal drain:** wait for submitted unjoined one-shot tasks
         (`CompletableFuture#*Async`, `submit`, zero-delay `schedule`) to finish so their attributed
         refusals and counts (`cicada`, `prickle`, `better-stats`) land before the report is printed.
+        Raw threads, `execute`, delayed submissions and the first periodic tick also participate
+        during the shared, bounded interval described in §7.1.
      2. **Quiescent-pool park/exit wait (M9, M16):** for every tracked pool whose submitted tasks
         were all observed complete via untimed blocking edges (B1‴, M18), wait for each worker to
         either reach its idle park (`getTask()` / work-stealing park, no mod frames) or become
@@ -1298,6 +1300,20 @@ Two distinct properties govern cross-thread file-model operations:
   interleaving (and `sandbox.md` rule 4 already counts any call on a path held open by a stream).
 - **Determinism:** Even when an answer is legal for *one* interleaving, an unsynchronized write on
   one thread racing a read on another can return different legal answers across machines or runs.
+
+**Bounded drain and remaining timing dependence.** Once admission closes, raw threads,
+`execute` bodies, delayed tasks and the first periodic iteration share at most 400 ms or half the
+remaining launch budget, whichever is smaller. A task epilogue signals publication even on failure.
+A ticker cannot spend the whole launch budget. Ordinary future tasks in the same pool retain the
+full drain. Only an observed untimed edge grants completion. The drain grants no poll permission
+and makes no file writes visible by assumption.
+
+The lifecycle keys, ownership and poison decision for unjoined work are independent of park and
+exit timing. Details of a refusal or write beyond the bound, a later clock-driven tick, or code
+branching on a counted poll can still vary. A post-close event goes to the old session's late
+ledger and may miss the final report snapshot. The submission remains counted and unjoined work
+blocks JVM reuse. The [timing test](../../crates/decaf-hotspot/tests/threads_timing.rs) compares
+full count keys and attributed refusals for finite bodies released before and during the drain.
 
 ### 7.2 Formal File-Epoch Rules (E1–E5 — M1)
 

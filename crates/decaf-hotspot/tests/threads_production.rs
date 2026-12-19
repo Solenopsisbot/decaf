@@ -439,7 +439,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         );
                     }
                     _ => {
-                        assert_eq!(count, 10, "{keys:?}");
+                        assert_eq!(count, 11, "{keys:?}");
                         assert!(
                             rows.iter().any(
                                 |(_, k, n)| k.contains("scheduled delayed/periodic") && *n == 2
@@ -454,7 +454,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         );
                         assert!(
                             rows.iter()
-                                .any(|(_, k, n)| k.contains("outlived") && *n == 5),
+                                .any(|(_, k, n)| k.contains("outlived") && *n == 6),
                             "{rows:?}"
                         );
                     }

@@ -115,6 +115,7 @@ public final class ModThreads {
 
     private static final int DEFAULT_MAX_MOD_THREADS = 64;
     private static final int HARD_SAFETY_FUSE_WORKERS = 512;
+    private static final long DETACHED_DRAIN_NANOS = TimeUnit.MILLISECONDS.toNanos(400);
     private static final long DEFAULT_DRAIN_NANOS = TimeUnit.MILLISECONDS.toNanos(1_000);
     private static final long DRAIN_POLL_MS = 2L;
     private static final long DEFAULT_NATIVE_DRAIN_MS = 250L;
@@ -2159,7 +2160,10 @@ public final class ModThreads {
         List<TrackedTask> tasks;
         List<TrackedScheduledTask> scheduled;
         // One budget across fencing, drain, dispatch restoration and teardown.
-        long deadline = System.nanoTime() + (remainingNanos < 0 ? DEFAULT_DRAIN_NANOS : remainingNanos);
+        long budget = remainingNanos < 0 ? DEFAULT_DRAIN_NANOS : remainingNanos;
+        long now = System.nanoTime();
+        long deadline = now + budget;
+        long detachedDeadline = now + Math.min(DETACHED_DRAIN_NANOS, budget / 2);
         synchronized (STATE_LOCK) {
             accepting = false;
             closeDeadline = deadline;
@@ -2169,11 +2173,11 @@ public final class ModThreads {
             scheduled = List.copyOf(SESSION_SCHEDULED_TASKS);
         }
 
-        // Drain one-shots, including those held by a deferred executor, even if
-        // their completion can never count as an observed join.
-        // Raw threads can live indefinitely. Waiting for one cannot establish a
-        // mod-observed join and would starve an unrelated pool's teardown.
-        while (!settled(pools, tasks) && deadline - System.nanoTime() > 0) {
+        // A ticker shares one bounded grace interval with all raw workers,
+        // execute submissions and first ticks. Never grant an observation here.
+        // Ordinary one-shots retain their full drain even on a mixed pool.
+        while (deadline - System.nanoTime() > 0
+                && !settled(threads, pools, tasks, detachedDeadline - System.nanoTime() > 0)) {
             try {
                 Thread.sleep(DRAIN_POLL_MS);
             } catch (InterruptedException e) {
@@ -2185,9 +2189,8 @@ public final class ModThreads {
         // 2. Deterministic classification (strictly by untimed-blocking observed completion, B1''').
         StringBuilder poisonReasons = new StringBuilder();
         for (SupervisedThread st : threads) {
-            boolean alive = st.thread.isAlive();
-            if (alive || !st.task.completedObserved.get()) {
-                String key = alive ? "mod thread outlived session" : "mod thread not joined";
+            if (!st.task.completedObserved.get()) {
+                String key = "mod thread outlived session";
                 recordAttributedCountNative(
                         sid, st.tag.origin.modIdsArray(), "hotspot", key, "()V", true);
                 appendReason(poisonReasons, key + " (" + st.tag.origin.modIds() + ")");
@@ -2211,13 +2214,14 @@ public final class ModThreads {
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
         }
         for (SupervisedPool pool : pools) {
-            boolean idle = poolWorkersSettled(pool, true, unjoined.contains(pool) ? 0 : deadline)
+            // An unobserved submission always leaves its pool outlived.
+            // A sample of the worker's park/exit state cannot discharge it.
+            pool.quiescent = !unjoined.contains(pool) && poolWorkersSettled(pool, true, deadline)
                     && emptyQueue(pool, deadline);
-            pool.quiescent = idle && !unjoined.contains(pool);
-            if (!idle) {
+            if (!pool.quiescent) {
                 recordAttributedCountNative(sid, pool.origin.modIdsArray(), "hotspot",
                         "mod thread outlived session", "()V", true);
-                appendReason(poisonReasons, "pool worker failed to park/exit (" + pool.origin.modIds() + ")");
+                appendReason(poisonReasons, "pool unjoined or failed to park/exit (" + pool.origin.modIds() + ")");
             }
         }
         synchronized (STATE_LOCK) {
@@ -2231,20 +2235,21 @@ public final class ModThreads {
         return null;
     }
 
-    private static boolean settled(List<SupervisedPool> pools, List<TrackedTask> tasks) {
+    private static boolean settled(List<SupervisedThread> threads, List<SupervisedPool> pools,
+                                   List<TrackedTask> tasks, boolean drainDetached) {
         synchronized (STATE_LOCK) {
             if (admissions != 0) return false;
         }
         for (TrackedTask t : tasks) {
-            if (t.fireAndForget) continue;
-            if (t.rawThread == null && t.started.get() && !t.rejected
-                    && !t.completedObserved.get() && t.epilogueDone.getCount() != 0) return false;
+            if (t.rawThread == null && (drainDetached || !t.fireAndForget)
+                    && t.started.get() && !t.rejected && !t.completedObserved.get()
+                    && t.epilogueDone.getCount() != 0) return false;
         }
-        for (SupervisedPool pool : pools) {
-            // execute() has no future. A ticker is allowed to run forever.
-            if (tasks.stream().anyMatch(t -> t.pool == pool && t.fireAndForget)) continue;
-            if (!poolWorkersSettled(pool, false)) return false;
+        if (drainDetached) {
+            for (SupervisedThread st : threads) if (st.thread.isAlive()) return false;
+            for (SupervisedPool pool : pools) if (!poolWorkersSettled(pool, false)) return false;
         }
+        // Joined pools still require a certified park/exit before close.
         return true;
     }
 
@@ -2702,7 +2707,12 @@ public final class ModThreads {
                 Runnable tick = () -> {
                     TrackedTask iteration = new TrackedTask(task.sessionId, NEXT_TASK_ID.getAndIncrement(),
                             task.origin, List.of(), false);
-                    runInTaskWindow(iteration, body);
+                    try { runInTaskWindow(iteration, body); }
+                    finally {
+                        // Drain through the first epilogue, even on refusal.
+                        // Later iterations never publish a periodic completion.
+                        task.epilogueDone.countDown();
+                    }
                 };
                 future = name.equals("scheduleAtFixedRate")
                         ? pool.scheduleAtFixedRate(tick, (long) args[2], (long) args[3], unit)

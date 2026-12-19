@@ -912,7 +912,7 @@ fn worker_evidence(mode: &str) {
             if let Err(why) = reuse {
                 assert!(why.contains("JVM poisoned"), "{why}");
             }
-            let owners = usize::from(dirty && !unobserved) + usize::from(mode == "query-held");
+            let owners = usize::from(dirty) + usize::from(mode == "query-held");
             let polls = match mode {
                 "cold-poll" => 2,
                 "cold-inherit" | "foreign-poll" => 1,
