@@ -953,6 +953,21 @@ fn model_answer(
     files: bool,
     values: Vec<Value>,
 ) -> Result<Answer, NativeError> {
+    if call.owner == "java/nio/file/Files"
+        && call.name == "copy"
+        && call.descriptor
+            == "(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J"
+    {
+        let [Value::Ref(Some(target)), Value::Ref(Some(payload))] = values.as_slice() else {
+            return Err(NativeError::Metadata(
+                "invalid resource copy operands".into(),
+            ));
+        };
+        let copied = s
+            .model_context()
+            .copy_resource_if_missing(target, payload)?;
+        return Ok(Answer::Value(copied.unwrap_or(Value::Ref(None))));
+    }
     // Files.move is normally counted by Models. Its one supported shape runs directly
     // in the session so it sees both open streams and the real watch state. Null here
     // means no operation was attempted. Models then takes its ordinary count path.
@@ -2355,6 +2370,7 @@ mod tests {
             "java/nio/file/Files#newInputStream(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
             2,
         )];
+        const RESOURCE_COPY: &str = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J";
         // Probes whose counted number or `Class` HotSpot refuses (no placeholder), by count.
         const REFUSED: &[(&str, usize)] = &[
             ("readerChecks", 3),
@@ -2405,6 +2421,40 @@ mod tests {
             ("r19ChannelWriteAppendCreate", 1),
         ];
         const PROBES: &[(&str, &str, Counts, Option<Counts>)] = &[
+            ("resourceCopyBulk", "opened|66", &[(RESOURCE_COPY, 1)], None),
+            ("resourceCopy", "2|AB|-1", &[], None),
+            ("resourceCopySuffix", "65|1|B|0|-1", &[], None),
+            (
+                "resourceCopyExisting",
+                "opened|65",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            (
+                "resourceCopyOption",
+                "opened|65",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            ("resourceCopyClosed", "opened", &[(RESOURCE_COPY, 1)], None),
+            (
+                "resourceCopyCaller",
+                "opened|false",
+                &[(RESOURCE_COPY, 1)],
+                None,
+            ),
+            (
+                "resourceCopyUnknown",
+                "opened|opened|65",
+                &[
+                    (RESOURCE_COPY, 1),
+                    (
+                        "java/nio/file/Files#writeString(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+                        1,
+                    ),
+                ],
+                None,
+            ),
             (
                 "atomicMoveSiblings",
                 "true|false|first|true|false|second",

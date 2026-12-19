@@ -624,6 +624,71 @@ public final class FileProbe {
         void start();
     }
 
+    // JDK 25, resource "AB": copy consumes only the suffix and leaves the stream open at EOF.
+    public static String resourceCopy() throws Exception {
+        Path target = Path.of("config/h6-fs-default.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            long size = Files.copy(in, target);
+            return size + "|" + Files.readString(target) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopySuffix() throws Exception {
+        Path target = Path.of("config/h6-fs-suffix.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            int first = in.read();
+            long size = Files.copy(in, target);
+            long empty = Files.copy(in, Path.of("config/h6-fs-empty.toml"));
+            return first + "|" + size + "|" + Files.readString(target) + "|" + empty + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyExisting() throws Exception {
+        Path target = Files.writeString(Path.of("config/h6-fs-existing.toml"), "old");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.copy(in, target)) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyUnknown() throws Exception {
+        Path target = Path.of("config/h6-fs-unknown.toml");
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.writeString(target, "x", StandardCharsets.ISO_8859_1))
+                    + "|" + opened(() -> Files.copy(in, target)) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyBulk() throws Exception {
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            in.read(new byte[1]);
+            return opened(() -> Files.copy(in, Path.of("config/h6-fs-bulk.toml"))) + "|" + in.read();
+        }
+    }
+
+    public static String resourceCopyClosed() throws Exception {
+        InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt");
+        in.close();
+        return opened(() -> Files.copy(in, Path.of("config/h6-fs-closed.toml")));
+    }
+
+    public static String resourceCopyOption() throws Exception {
+        try (InputStream in = FileProbe.class.getResourceAsStream("/sandbox-probe.txt")) {
+            return opened(() -> Files.copy(in, Path.of("config/h6-fs-option.toml"),
+                    StandardCopyOption.REPLACE_EXISTING)) + "|" + in.read();
+        }
+    }
+
+    private static final class CallerStream extends InputStream {
+        boolean called;
+        @Override public int read() { called = true; return -1; }
+        @Override public long transferTo(OutputStream out) { called = true; return 0; }
+    }
+
+    public static String resourceCopyCaller() {
+        CallerStream in = new CallerStream();
+        return opened(() -> Files.copy(in, Path.of("config/h6-fs-caller.toml"))) + "|" + in.called;
+    }
+
     public static String atomicMoveSiblings() throws Exception {
         Path from = Path.of("config/h6-fs-atomic.tmp");
         Path to = Path.of("config/h6-fs-atomic.txt");

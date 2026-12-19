@@ -1269,6 +1269,53 @@ impl HostContext<'_, '_> {
         self.runtime.io_closed.insert(key.to_owned());
     }
 
+    /// JDK 25 Files.copy(InputStream, Path) with no options. Only the private
+    /// ResourceStream can supply this payload. None leaves its Java cursor and
+    /// the session untouched so Models can count the original call.
+    pub fn copy_resource_if_missing(
+        &mut self,
+        target: &str,
+        encoded: &str,
+    ) -> Result<Option<Value>, NativeError> {
+        use base64_codec::{DecoderKind, decode};
+        if !crate::runtime::IO_ANSWER_WRITES
+            || target.len() > 4095
+            || self.runtime.io_file_unknown("/")
+            || self.runtime.has_class("java/nio/file/Files")
+            || self.runtime.linked.contains_key("java/nio/file/Files")
+        {
+            return Ok(None);
+        }
+        let path = host_path::sandbox_canonical(target);
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return Ok(None);
+        };
+        // Establish the parent before io_path_answerable: a file_kind probe
+        // of a missing ancestor can open a resource and drain its stream.
+        let rt = &*self.runtime;
+        let directory = |p| file_attributes::known_directory(&rt.io_dirs, &rt.io_files, p);
+        if !directory(parent)
+            || directory(&path)
+            || rt.io_files.contains_key(&path)
+            || rt.io_file_bytes.contains_key(&path)
+            || rt.host.query_resource(&path).is_some()
+            || rt.io_file_unknown(&path)
+            || rt.io_unknown_below(&path)
+            || self.stream_open_on(&path, None)
+            || rt.io_stream_open_on(&path, None)
+            || !self.runtime.io_path_answerable(target)
+        {
+            return Ok(None);
+        }
+        let bytes =
+            decode(DecoderKind::Basic, encoded.as_bytes()).map_err(NativeError::Metadata)?;
+        let size = bytes.len() + Runtime::<StdHost>::io_utf8_lossy(&bytes).len();
+        if self.runtime.ensure_io_capacity(&path, size).is_err() {
+            return Ok(None);
+        }
+        self.runtime.store_stream_copy(path, bytes).map(Some)
+    }
+
     /// Whether the session can move a closed, regular UTF-8 file onto a sibling with
     /// `ATOMIC_MOVE`. The caller still runs the real model instruction under the same lock.
     /// Neither a missing source (the exception carries two path fields) nor a resource
@@ -2246,6 +2293,63 @@ mod tests {
         assert_eq!(StdHost::new().world_pack_format(&current, &server), None);
         let other = StdHost::new().with_game_version("26.2");
         assert_eq!(other.world_pack_format(&current, &server), None);
+    }
+
+    #[test]
+    fn resource_copy_requires_known_absence_and_capacity() {
+        let host = StdHost::new()
+            .with_resource("horizon/game/config/parent-file", "parent-resource")
+            .with_resource_bytes("horizon/game/config/parent-file", b"AB".to_vec());
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let parent_bytes = ctx.host().resource_stream_peek("parent-resource");
+        assert_eq!(parent_bytes.as_deref(), Some(b"AB".as_slice()));
+        ctx.mark_file_unknown("/horizon/game/config/unknown");
+        ctx.mark_path_unknown("/horizon/game/config/sub/file");
+        ctx.mark_path_unknown("/horizon/game/config/child");
+        for path in [
+            "config",
+            "/tmp/config",
+            "config/missing/file",
+            "config/./file",
+            "config/parent-file",
+            "config/parent-file/file",
+            "config/unknown",
+            "config/sub",
+            "config/child/file",
+        ] {
+            assert_eq!(
+                ctx.copy_resource_if_missing(path, "QUI=").unwrap(),
+                None,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            ctx.host().resource_stream_peek("parent-resource"),
+            parent_bytes
+        );
+        let target = "config/default.toml";
+        let key = "/horizon/game/config/default.toml";
+        ctx.runtime
+            .io_files
+            .insert("full".into(), "x".repeat(MAX_PERSISTENT_IO_BYTES));
+        assert_eq!(ctx.copy_resource_if_missing(target, "QUI=").unwrap(), None);
+        assert!(!ctx.runtime.io_file_bytes.contains_key(key));
+        ctx.runtime.io_files.remove("full");
+        assert_eq!(
+            ctx.copy_resource_if_missing(target, "AP8=").unwrap(),
+            Some(Value::Long(2))
+        );
+        assert_eq!(ctx.copy_resource_if_missing(key, "QUI=").unwrap(), None);
+        assert_eq!(ctx.runtime.io_file_bytes[key], [0, 255]);
+        assert_eq!(ctx.file_epoch(), (false, None));
+        ctx.mark_path_unknown("/");
+        assert_eq!(
+            ctx.copy_resource_if_missing("config/other", "QUI=")
+                .unwrap(),
+            None
+        );
+        assert_eq!(ctx.file_epoch(), (true, None));
     }
 
     #[test]

@@ -364,6 +364,19 @@ marked unknown in the default model, so calls on them are counted. See
    alongside `REPLACE_EXISTING` in either order. The session executes the interpreter move
    with an owned option array and returns the Java target object. Other default moves keep
    the counted path. This rule never clears a file mark.
+
+   Under the same dispatch guard, HotSpot handles NightConfig's
+   `Files.copy(InputStream, Path, CopyOption...)` with no options. The source must be
+   an open private resource stream from an absolute, flat `Class.getResourceAsStream`
+   lookup on the calling mod loader. Its cursor must still follow from single-byte
+   reads or prior model copies, with at most 64 KiB remaining. A reset, external
+   transfer or untracked advance disqualifies the stream. Under its monitor the
+   session validates a strictly spelled, known missing default path with a known
+   parent, no resource alias, related marks or open streams, and room for both byte
+   and text views. It applies the interpreter's create and modify events and stores
+   the exact bytes. Only then does Java advance to EOF and return the byte count.
+   A declined copy counts without reading the source or calling caller code.
+
    `Files.write(path, lines, [charset,] options)` (round 11b, ferrite-core's config save)
    writes each element's `String.valueOf` and `\n` (JDK 25's `System.lineSeparator()` on
    Linux) through a UTF-8 `BufferedWriter`, after the open its options make
