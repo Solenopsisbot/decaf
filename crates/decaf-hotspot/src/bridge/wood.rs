@@ -1,0 +1,258 @@
+//! Static record graph captured in a JDK 25 run of vanilla 26.3 after bootstrap.
+//! Each edge names a public static final field found by **identity**, including
+//! WoodType.setType. The names are interned string constants. Only the two
+//! canonical constructors (plain field stores in javap) may restore components.
+//! No registry enumeration, custom type registration or codec is inferred.
+use super::*;
+
+const SET: &str = "net/minecraft/world/level/block/state/properties/BlockSetType";
+const WOOD: &str = "net/minecraft/world/level/block/state/properties/WoodType";
+const PRESSURE: &str =
+    "net/minecraft/world/level/block/state/properties/BlockSetType$PressurePlateSensitivity";
+const EVENT: &str = "net/minecraft/sounds/SoundEvent";
+const SOUND: &str = "net/minecraft/world/level/block/SoundType";
+const STRING: &str = "java/lang/String";
+const TABLE: &str = include_str!("wood_26_3.tsv");
+type Fields = &'static [(&'static str, &'static str)];
+const SET_FIELDS: Fields = &[
+    ("name", STRING),
+    ("canOpenByHand", "Z"),
+    ("canOpenByWindCharge", "Z"),
+    ("canButtonBeActivatedByArrows", "Z"),
+    ("pressurePlateSensitivity", PRESSURE),
+    ("soundType", SOUND),
+    ("doorClose", EVENT),
+    ("doorOpen", EVENT),
+    ("trapdoorClose", EVENT),
+    ("trapdoorOpen", EVENT),
+    ("pressurePlateClickOff", EVENT),
+    ("pressurePlateClickOn", EVENT),
+    ("buttonClickOff", EVENT),
+    ("buttonClickOn", EVENT),
+];
+const WOOD_FIELDS: Fields = &[
+    ("name", STRING),
+    ("setType", SET),
+    ("soundType", SOUND),
+    ("hangingSignSoundType", SOUND),
+    ("fenceGateClose", EVENT),
+    ("fenceGateOpen", EVENT),
+];
+
+fn descriptor(ty: &str) -> String {
+    if ty == "Z" {
+        ty.into()
+    } else {
+        format!("L{ty};")
+    }
+}
+
+fn constructor(fields: Fields) -> String {
+    let params: String = fields.iter().map(|(_, ty)| descriptor(ty)).collect();
+    format!("({params})V")
+}
+
+pub(crate) struct Read {
+    owner: &'static str,
+    name: &'static str,
+    fields: Fields,
+    values: Vec<&'static str>,
+    session: u64,
+}
+
+impl Read {
+    pub(super) fn run<'l>(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        // No state borrow across an initializer, a generated static getter or
+        // the canonical constructor. Each component uses its normal JVM route.
+        env.ensure_local_capacity(48)?;
+        let mut objects = Vec::new();
+        for (&(_, ty), &value) in self.fields.iter().zip(&self.values) {
+            let obj = match ty {
+                STRING => env
+                    .call_method(
+                        env.new_string(value)?,
+                        "intern",
+                        "()Ljava/lang/String;",
+                        &[],
+                    )?
+                    .l()?,
+                PRESSURE => env.get_static_field(ty, value, descriptor(ty))?.l()?,
+                "Z" => JObject::null(),
+                _ => {
+                    let class = if ty == EVENT {
+                        "net/minecraft/sounds/SoundEvents"
+                    } else {
+                        ty
+                    };
+                    env.call_static_method(
+                        class,
+                        format!("$decaf$get${value}"),
+                        format!("()L{ty};"),
+                        &[],
+                    )?
+                    .l()?
+                }
+            };
+            objects.push(obj);
+        }
+        let args: Vec<_> = objects
+            .iter()
+            .zip(&self.values)
+            .zip(self.fields)
+            .map(|((obj, &value), &(_, ty))| {
+                if ty == "Z" {
+                    JValue::Bool(u8::from(value == "true"))
+                } else {
+                    JValue::Object(obj)
+                }
+            })
+            .collect();
+        let record = env.new_object(self.owner, constructor(self.fields), &args)?;
+        retrying(env, |state, env| {
+            if state.session_id != self.session {
+                return Err(Fail::Refuse("wood record changed session".into()));
+            }
+            let key = (self.owner, self.name);
+            if let Some(id) = state.wood_roots.get(&key) {
+                return Ok(env.new_local_ref(state.session_pins[id].as_obj())?);
+            }
+            let object = state.decode_value(env, &record, "Ljava/lang/Object;")?;
+            let id = state
+                .handles
+                .id(&object)
+                .filter(|_| java_allocated(&object))
+                .ok_or_else(|| Fail::Refuse("unlinked wood record".into()))?;
+            state.pin_for_session(env, id, &record)?;
+            state.wood_roots.insert(key, id);
+            Ok(env.new_local_ref(&record)?)
+        })
+    }
+}
+
+impl State {
+    pub(super) fn wood_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        let (owner, fields) = match r.owner.as_str() {
+            SET => (SET, SET_FIELDS),
+            WOOD => (WOOD, WOOD_FIELDS),
+            _ => return Ok(None),
+        };
+        if !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !env
+                .call_static_method("decaf/rt/Carriers", "isWoodSurface", "()Z", &[])?
+                .z()?
+        {
+            return Ok(None);
+        }
+        let arity = args
+            .filter(|v| !v.is_null())
+            .map_or(Ok(0), |a| env.get_array_length(a))?;
+        if route.kind == RouteKind::StaticField
+            && recv.is_null()
+            && arity == 0
+            && r.descriptor == descriptor(owner)
+        {
+            let class = owner.rsplit('/').next().unwrap();
+            let Some((name, values)) = TABLE.lines().find_map(|line| {
+                let mut row = line.split('\t');
+                let kind = row.next()?;
+                let name = row.next()?;
+                (kind == class && name == r.name).then(|| (name, row.collect::<Vec<_>>()))
+            }) else {
+                return Ok(None);
+            };
+            if fields.len() != values.len()
+                || !self.routes.fact_static_field(owner, name, &r.descriptor)
+            {
+                return Ok(None);
+            }
+            self.backend.host_calls += 1;
+            if let Some(id) = self.wood_roots.get(&(owner, name)) {
+                return Ok(Some(Produced::GlobalObject(
+                    env.new_local_ref(self.session_pins[id].as_obj())?,
+                )));
+            }
+            return Ok(Some(Produced::Wood(Read {
+                owner,
+                name,
+                fields,
+                values,
+                session: self.session_id,
+            })));
+        }
+        let Some(object) = receiver else {
+            return Ok(None);
+        };
+        if route.kind != RouteKind::Virtual
+            || !java_allocated(object)
+            || !self.is_instance_of(env, recv, owner)?
+        {
+            return Ok(None);
+        }
+        if route.is_constructor
+            && r.descriptor == constructor(fields)
+            && arity as usize == fields.len()
+        {
+            let args = transfer::arguments(env, args, fields.len())?;
+            let mut values = Vec::new();
+            for (i, &(_, ty)) in fields.iter().enumerate() {
+                let arg = env.get_object_array_element(args, i as i32)?;
+                if ty == "Z" {
+                    if !self.is_instance_of(env, &arg, "java/lang/Boolean")? {
+                        return Ok(None);
+                    }
+                } else if !arg.is_null() {
+                    if !self.is_instance_of(env, &arg, ty)? {
+                        return Ok(None);
+                    }
+                    if ty != STRING && ty != PRESSURE {
+                        let v = self.decode_value(env, &arg, &descriptor(ty))?;
+                        Door::Host.refuse_placeholder_arguments(&[v])?;
+                    }
+                }
+                values.push(arg);
+            }
+            for (&(field, ty), arg) in fields.iter().zip(&values) {
+                let value = if ty == "Z" {
+                    JValue::Bool(u8::from(
+                        env.call_method(arg, "booleanValue", "()Z", &[])?.z()?,
+                    ))
+                } else {
+                    JValue::Object(arg)
+                };
+                env.set_field(recv, field, descriptor(ty), value)?;
+            }
+            self.backend.host_calls += 1;
+            return Ok(Some(Produced::Value(
+                Value::Void,
+                Arc::clone(&route.result),
+            )));
+        }
+        if arity == 0
+            && self
+                .handles
+                .id(object)
+                .is_some_and(|id| self.wood_roots.values().any(|&root| root == id))
+            && let Some(&(field, ty)) = fields.iter().find(|&&(field, ty)| {
+                field == r.name && r.descriptor == format!("(){}", descriptor(ty))
+            })
+        {
+            self.backend.host_calls += 1;
+            let value = env.get_field(recv, field, descriptor(ty))?;
+            return Ok(Some(if ty == "Z" {
+                Produced::Value(Value::Int(i32::from(value.z()?)), Arc::clone(&route.result))
+            } else {
+                Produced::GlobalObject(value.l()?)
+            }));
+        }
+        Ok(None)
+    }
+}

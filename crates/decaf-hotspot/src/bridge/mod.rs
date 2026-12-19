@@ -26,6 +26,7 @@ mod routes;
 mod server_views;
 mod stream_captures;
 mod transfer;
+mod wood;
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -174,6 +175,7 @@ pub struct State {
     /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
     /// reference identity (`==`) under GC and are released when `State` drops.
     dfu_static_codecs: HashMap<(String, String), GlobalRef>,
+    wood_roots: HashMap<(&'static str, &'static str), i64>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
     initialized: HashSet<String>,
@@ -2186,6 +2188,7 @@ impl State {
             servers_started: 0,
             deferred_pins: BTreeMap::new(),
             dfu_static_codecs: HashMap::new(),
+            wood_roots: HashMap::new(),
             initialized: HashSet::new(),
             carriers: HashMap::new(),
             jclasses: HashMap::new(),
@@ -5796,6 +5799,9 @@ impl State {
             }
             _ => None,
         };
+        if let Some(answer) = self.wood_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if route.member.owner == COLOR_COLLECTION
             && self.supports_transfer_api()
             && let Some(answer) = self.color_answer(env, &route, receiver.as_ref(), recv, args)?
@@ -7080,6 +7086,7 @@ pub(crate) enum Produced<'l> {
     Imc(ImcRead<'l>),
     /// Read a verified enum with the session released.
     EnumProperty(block_states::EnumProperty<'l>),
+    Wood(wood::Read),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -7939,6 +7946,15 @@ fn native_object<'l>(
                     state.encode_block_item_key(env, &key, &identifier)
                 }) {
                     Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::Wood(read)) => {
+                return match read.run(env) {
+                    Ok(record) => record.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
                         std::ptr::null_mut()

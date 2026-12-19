@@ -23,7 +23,23 @@ pub(crate) fn map_color(name: &str) -> Option<(i32, i32)> {
 // SoundType.<clinit> allocates separate objects at 27 and 135,
 // publishing them at 51 and 159. No sound-event accessor is implied.
 pub(crate) fn captured_sound(name: &str) -> bool {
-    matches!(name, "WOOD" | "STONE")
+    // Distinct static final fields reached by identity in the vanilla
+    // BlockSetType and WoodType initializer capture (wood_26_3.tsv).
+    matches!(
+        name,
+        "WOOD"
+            | "STONE"
+            | "IRON"
+            | "COPPER"
+            | "METAL"
+            | "CHERRY_WOOD"
+            | "BAMBOO_WOOD"
+            | "NETHER_WOOD"
+            | "HANGING_SIGN"
+            | "NETHER_WOOD_HANGING_SIGN"
+            | "BAMBOO_WOOD_HANGING_SIGN"
+            | "CHERRY_WOOD_HANGING_SIGN"
+    )
 }
 
 /// The static object is known, but the content declaration still has

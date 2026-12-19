@@ -2345,6 +2345,20 @@ mod tests {
                 None,
                 uncarried::OPAQUE_SOUND_TYPE,
             ),
+            (
+                bootstrap_constants::SOUND_TYPE,
+                "NETHER_WOOD",
+                "sound",
+                None,
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
+            (
+                bootstrap_constants::SOUND_TYPE,
+                "CHERRY_WOOD_HANGING_SIGN",
+                "sound",
+                None,
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
         ] {
             let desc = format!("L{owner};");
             let field = block_member(owner, name, &desc);

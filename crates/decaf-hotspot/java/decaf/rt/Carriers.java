@@ -289,6 +289,21 @@ public final class Carriers {
         }
     }
 
+    static boolean isWoodSurface() {
+        try {
+            var set = load("net/minecraft/world/level/block/state/properties/BlockSetType");
+            var wood = load("net/minecraft/world/level/block/state/properties/WoodType");
+            var pressure = load("net/minecraft/world/level/block/state/properties/BlockSetType$PressurePlateSensitivity");
+            return isShim(set) && isShim(wood) && isShim(pressure)
+                    && set.isRecord() && wood.isRecord() && pressure.isEnum()
+                    && pinnedClass(set, "6205e8b30b72252515aea66a429f8ec41bbe2ef96e4b9abc9ca2072ed84aec99")
+                    && pinnedClass(wood, "4ecc8599c0faecbe550e91f5826b1b548975bec9dd1d10f3ee79de4a5c793060")
+                    && pinnedClass(pressure, "68dadf9c1fdd1b45ac6d3bf884014247dab2fd0f4812fc38e6cca270e444ab98");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Match the class the host inspected to the defining loader and
     // resource. A plain classpath launch has no mod loader.
     static boolean isPropertyEnum(Class<?> type, String digest) {

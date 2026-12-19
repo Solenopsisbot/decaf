@@ -2056,6 +2056,119 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn wood_record_initializer_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("wood_record_initializer_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+
+            let set = "net/minecraft/world/level/block/state/properties/BlockSetType";
+            let wood = "net/minecraft/world/level/block/state/properties/WoodType";
+            let sound = "net/minecraft/world/level/block/SoundType";
+            let event = "net/minecraft/sounds/SoundEvent";
+            let mut roots = Vec::new();
+            for row in include_str!("wood_26_3.tsv").lines() {
+                let row: Vec<_> = row.split('\t').collect();
+                let owner = if row[0] == "BlockSetType" { set } else { wood };
+                let mut get = || {
+                    env.call_static_method(
+                        owner,
+                        format!("$decaf$get${}", row[1]),
+                        format!("()L{owner};"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+                };
+                let first = get()?;
+                let second = get()?;
+                assert!(!is_placeholder(env, &first));
+                assert!(env.is_same_object(&first, &second).unwrap());
+                assert!(
+                    roots
+                        .iter()
+                        .all(|other: &JObject| !env.is_same_object(&first, other).unwrap())
+                );
+                let name = env
+                    .call_method(&first, "name", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let actual: String = env
+                    .get_string(&jni::objects::JString::from(name))
+                    .unwrap()
+                    .into();
+                assert_eq!(actual, row[2]);
+                let edges = if owner == wood {
+                    vec![
+                        ("setType", set, set, row[3]),
+                        ("soundType", sound, sound, row[4]),
+                        ("hangingSignSoundType", sound, sound, row[5]),
+                        (
+                            "fenceGateOpen",
+                            event,
+                            "net/minecraft/sounds/SoundEvents",
+                            row[7],
+                        ),
+                    ]
+                } else {
+                    let hand = env
+                        .call_method(&first, "canOpenByHand", "()Z", &[])
+                        .and_then(|v| v.z())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert_eq!(hand, row[3] == "true");
+                    vec![
+                        ("soundType", sound, sound, row[7]),
+                        (
+                            "doorOpen",
+                            event,
+                            "net/minecraft/sounds/SoundEvents",
+                            row[9],
+                        ),
+                    ]
+                };
+                for (getter, ty, class, field) in edges {
+                    let expected = env
+                        .call_static_method(
+                            class,
+                            format!("$decaf$get${field}"),
+                            format!("()L{ty};"),
+                            &[],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let actual = env
+                        .call_method(&first, getter, format!("()L{ty};"), &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(!is_placeholder(env, &actual));
+                    assert!(env.is_same_object(&actual, &expected).unwrap());
+                    env.delete_local_ref(actual).unwrap();
+                    env.delete_local_ref(expected).unwrap();
+                }
+                roots.push(first);
+            }
+            assert_eq!(roots.len(), 31);
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn equipment_sound_and_asset_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
         let Some((vm, out)) =
