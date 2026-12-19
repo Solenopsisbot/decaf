@@ -366,8 +366,11 @@ fn equipment_sound_registry_wrap_uses_registered_object_identity() {
         let value = host.get_static(&field).unwrap();
         let key = crate::runtime::host_ids::resource_key_named(REGISTRY, id);
         let lookup = host.invoke_instance(&get, &registry, &[key]).unwrap();
-        let holder = crate::runtime::host_optional::optional_present(&lookup).unwrap();
-        assert_eq!(holder, reference(id));
+        let holder = reference(id);
+        assert_eq!(
+            crate::runtime::host_optional::optional_present(&lookup),
+            Some(holder.clone())
+        );
         if name == "SHEARS_SNIP" {
             assert_eq!(
                 host.invoke_instance(&wrap, &registry, &[value]).unwrap(),

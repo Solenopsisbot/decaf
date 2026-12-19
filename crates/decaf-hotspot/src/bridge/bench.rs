@@ -1010,12 +1010,14 @@ mod tests {
             });
             env.new_object(sample, format!("(L{props};)V"), &[JValue::Object(&builder)])
                 .map_err(|_| crate::java_error(env))?;
-            env.new_object(
-                format!("{sample}$Dyed"),
-                format!("(L{props};)V"),
-                &[JValue::Object(&builder)],
-            )
-            .map_err(|_| crate::java_error(env))?;
+            let dyed = env
+                .new_object(
+                    format!("{sample}$Dyed"),
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env));
+            assert!(dyed.is_ok(), "verified dye graph must construct: {dyed:?}");
             env.new_object(
                 format!("{sample}$Child"),
                 format!("(L{props};)V"),
@@ -1483,24 +1485,27 @@ mod tests {
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
             for (p, want) in [(&loaded[1], true), (&absent, false)] {
-                assert_eq!(
-                    env.call_method(
+                let present = env
+                    .call_method(
                         &first,
                         "hasProperty",
                         format!("(L{package}/Property;)Z"),
-                        &[JValue::Object(p)]
+                        &[JValue::Object(p)],
                     )
                     .and_then(|v| v.z())
-                    .map_err(|_| crate::java_error(env))?,
-                    want
-                );
+                    .map_err(|_| crate::java_error(env));
+                assert_eq!(present, Ok(want));
             }
             let operands = [JValue::Object(&absent), JValue::Object(&off)];
             let same = env
                 .call_method(&first, "trySetValue", &set, &operands)
                 .and_then(|v| v.l())
-                .map_err(|_| crate::java_error(env))?;
-            assert!(env.is_same_object(&first, &same).unwrap());
+                .map_err(|_| crate::java_error(env));
+            assert!(
+                same.is_ok(),
+                "missing property must preserve receiver: {same:?}"
+            );
+            assert!(env.is_same_object(&first, &same?).unwrap());
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 5);
             assert!(
                 env.call_method(&first, "setValue", &set, &operands)
