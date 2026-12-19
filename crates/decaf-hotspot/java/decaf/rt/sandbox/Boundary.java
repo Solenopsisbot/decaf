@@ -1423,6 +1423,16 @@ public final class Boundary {
             if (receiver instanceof java.util.concurrent.ExecutorService pool && ModThreads.supervised(pool)) {
                 switch (name) {
                     case "getThreadFactory": return ModThreads.unwrapFactory(((ThreadPoolExecutor) pool).getThreadFactory());
+                    case "setThreadFactory":
+                        ModThreads.setFactory((ThreadPoolExecutor) pool, (ThreadFactory) args[1]);
+                        return null;
+                    case "schedule", "scheduleAtFixedRate", "scheduleWithFixedDelay":
+                        return ModThreads.schedule((java.util.concurrent.ScheduledExecutorService) pool, name, desc, args);
+                    case "setExecuteExistingDelayedTasksAfterShutdownPolicy",
+                            "getExecuteExistingDelayedTasksAfterShutdownPolicy",
+                            "setContinueExistingPeriodicTasksAfterShutdownPolicy",
+                            "getContinueExistingPeriodicTasksAfterShutdownPolicy",
+                            "setRemoveOnCancelPolicy", "getRemoveOnCancelPolicy": break;
                     case "submit": return ModThreads.submit(pool, desc, args);
                     case "execute": ModThreads.execute(pool, (Runnable) args[1]); return null;
                     case "awaitTermination": ModThreads.countThreadProtocol(owner, name, desc); break;
@@ -1903,7 +1913,8 @@ public final class Boundary {
                 }
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
-                if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {
+                if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class
+                        || !name.endsWith("Policy")) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (receiver instanceof Executor || receiver instanceof ThreadFactory ||

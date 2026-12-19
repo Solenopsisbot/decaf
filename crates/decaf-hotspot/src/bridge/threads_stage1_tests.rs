@@ -1892,8 +1892,8 @@ public final class Stage1Probe {
             try {
                 Thread caller = ModThreads.getForTest(ModThreads.submitForTest(callerRuns,
                         Thread::currentThread, "mod/cap/Main"));
-                check(caller == Thread.currentThread() && Counted.total() == beforeSaturation + 2,
-                        "caller-runs saturation was not charged once per submission");
+                check(caller == Thread.currentThread() && Counted.total() == beforeSaturation + 1,
+                        "caller-runs saturation was not charged once per pool and submission key");
             } finally {
                 release.countDown();
             }

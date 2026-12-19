@@ -989,7 +989,8 @@ public final class Rewrite {
             if (gson) code.invokestatic(BOUNDARY, "madeGson", MethodTypeDesc.of(CD_void, CD_Object));
             return;
         }
-        boolean pool = site.owner.equals("java/util/concurrent/ThreadPoolExecutor");
+        boolean pool = site.owner.equals("java/util/concurrent/ThreadPoolExecutor")
+                || site.owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor");
         if (pool || site.owner.equals("java/lang/Thread")) {
             // Stage 1 (B2'a, B4, M13', m1, m8): construct as written, then record logical
             // daemon inheritance, explicit-name bit, and ThreadTag via ModThreads.
@@ -1005,7 +1006,7 @@ public final class Rewrite {
             }
             code.invokespecial(type, "<init>", ctor);
             if (pool) {
-                code.invokestatic(MOD_THREADS, "onPoolConstruct", MethodTypeDesc.of(CD_void, type));
+                code.invokestatic(MOD_THREADS, "onPoolConstruct", MethodTypeDesc.of(CD_void, ClassDesc.of("java.util.concurrent.ThreadPoolExecutor")));
                 return;
             }
             code.ldc(originCls == null ? "" : originCls);

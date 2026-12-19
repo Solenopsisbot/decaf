@@ -11,7 +11,9 @@ public class Production {
         Driver.open(new String[]{jar}, facts);
         ModThreads.pushDispatchOrigin("fixture", "main");
         try {
-            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class).invoke(null, mode);
+            Object file = JarRoots.answer("getPath", "fixture", jar, "/mods/fixture.jar", "worker.txt");
+            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class, java.nio.file.Path.class)
+                    .invoke(null, mode, file);
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw e.getCause();
         } finally { ModThreads.popDispatchOrigin(); }
@@ -26,6 +28,7 @@ import java.util.concurrent.*;
 public class Real {
     static final Path FILE = Path.of("config/race");
     static volatile String result;
+    static Path archive;
     static void check(boolean value) { if (!value) throw new AssertionError(); }
     static class Reader extends Thread {
         final int mode;
@@ -35,6 +38,9 @@ public class Real {
             try {
                 go.await();
                 check(Thread.currentThread() == this && getPriority() == 4 && !isDaemon());
+                if (mode == 0) {
+                    check("A".equals(Files.readString(archive)));
+                }
                 if (mode == 3) {
                     Files.writeString(FILE, "worker");
                     try { Files.newInputStream(FILE).read(); } catch (Throwable expected) { return; }
@@ -76,6 +82,14 @@ public class Real {
     static void futures() throws Exception {
         try { Thread.sleep(-1); throw new AssertionError(); } catch (IllegalArgumentException ok) {}
         try { new Object().wait(); throw new AssertionError(); } catch (IllegalMonitorStateException ok) {}
+        var timer = new ScheduledThreadPoolExecutor(1);
+        var replacement = Executors.defaultThreadFactory();
+        timer.setThreadFactory(replacement);
+        check(timer.getThreadFactory() == replacement);
+        timer.setRemoveOnCancelPolicy(true);
+        check(timer.getRemoveOnCancelPolicy());
+        check(timer.schedule(() -> 42, 0, TimeUnit.SECONDS).get() == 42);
+        timer.shutdown();
         var local = new ThreadLocal<String>();
         local.set("dispatch");
         var main = Thread.currentThread();
@@ -143,9 +157,17 @@ public class Real {
             try { for (;;) Thread.sleep(1000); } catch (InterruptedException e) { throw new AssertionError(); }
         });
         ready.await();
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        var ticks = new CountDownLatch(2);
+        var repeating = timer.scheduleWithFixedDelay(ticks::countDown, 0, 1, TimeUnit.MILLISECONDS);
+        ticks.await();
+        check(repeating.cancel(false));
+        timer.shutdown();
+        check(timer.awaitTermination(10, TimeUnit.SECONDS));
         check(new File("missing").listFiles(f -> true) == null);
     }
-    public static void run(int mode) throws Exception {
+    public static void run(int mode, Path jarEntry) throws Exception {
+        archive = jarEntry;
         if (mode < 4) files(mode);
         else if (mode == 4) futures();
         else opening();
@@ -166,6 +188,9 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
         ),
         ("jar", &["cf", "mod.jar", "-C", "mod-classes", "."][..]),
     ] {
+        if exe == "jar" {
+            fs::write(root.join("mod-classes/worker.txt"), "A").unwrap();
+        }
         assert!(
             Command::new(exe)
                 .current_dir(root)
@@ -267,11 +292,17 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                         }
                     }
                     _ => {
-                        assert_eq!(count, 5, "{keys:?}");
+                        assert_eq!(count, 8, "{keys:?}");
                         assert!(
-                            rows.iter().all(
-                                |(mods, k, _)| mods == &["fixture"] && k.contains("mod thread")
+                            rows.iter().any(
+                                |(_, k, n)| k.contains("scheduled delayed/periodic") && *n == 1
                             ),
+                            "{rows:?}"
+                        );
+                        assert!(
+                            rows.iter().all(|(mods, k, _)| mods == &["fixture"]
+                                && (k.contains("mod thread")
+                                    || k.contains("scheduled delayed/periodic"))),
                             "{rows:?}"
                         );
                         assert!(

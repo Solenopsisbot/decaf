@@ -304,9 +304,12 @@ final class Policy {
             case "java/util/concurrent/locks/LockSupport" ->
                     name.startsWith("park") ? Action.PASS : name.equals("unpark") ? Action.GUARD : Action.COUNT;
             case "java/util/concurrent/ScheduledThreadPoolExecutor" -> switch (name) {
-                case "<init>" -> Action.PASS;
+                case "<init>" -> Action.INIT;
+                case "execute", "submit", "getThreadFactory", "setThreadFactory", "shutdown",
+                        "isShutdown", "isTerminated", "awaitTermination", "getCorePoolSize",
+                        "schedule", "scheduleWithFixedDelay", "scheduleAtFixedRate" -> Action.GUARD;
                 // Pure policy flag accessors: guarded in Boundary to the exact JDK class so mod
-                // subclasses stay counted. Task scheduling and pool lifecycle methods stay counted.
+                // subclasses stay counted.
                 case "setExecuteExistingDelayedTasksAfterShutdownPolicy",
                         "getExecuteExistingDelayedTasksAfterShutdownPolicy",
                         "setContinueExistingPeriodicTasksAfterShutdownPolicy",
@@ -316,7 +319,7 @@ final class Policy {
             };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
                 case "<init>" -> Action.INIT;
-                case "execute", "submit", "getThreadFactory", "shutdown", "isShutdown", "isTerminated",
+                case "execute", "submit", "getThreadFactory", "setThreadFactory", "shutdown", "isShutdown", "isTerminated",
                         "awaitTermination", "getCorePoolSize" -> Action.GUARD;
                 case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
                 default -> Action.COUNT;
