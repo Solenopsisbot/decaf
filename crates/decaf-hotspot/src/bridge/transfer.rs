@@ -236,6 +236,37 @@ impl State {
                 let Some(receiver @ Value::Host(h)) = receiver else {
                     return Ok(None);
                 };
+                let event = route.host_member(Some(receiver));
+                if h.kind() == HostKind::FabricEvent
+                    && self.supports_transfer_api()
+                    && event.owner == "net/fabricmc/fabric/api/event/Event"
+                    && matches!(
+                        event.name.as_str(),
+                        "invoker" | "register" | "addPhaseOrdering"
+                    )
+                {
+                    let state = env
+                        .get_field(recv, "decaf$combinedState", "Ljava/lang/Object;")?
+                        .l()?;
+                    if !state.is_null() {
+                        let state = JObjectArray::from(state);
+                        if event.name == "invoker" && event.descriptor == "()Ljava/lang/Object;" {
+                            arguments(env, args, 0)?;
+                            if env.get_object_array_element(&state, 0)?.is_null() {
+                                return Err(Fail::Refuse(
+                                    "combined event changed after creation".into(),
+                                ));
+                            }
+                            self.backend.host_calls += 1;
+                            return Ok(Some(Produced::GlobalObject(
+                                env.get_object_array_element(&state, 1)?,
+                            )));
+                        }
+                        // Listener accounting below does not rebuild Fabric's handlers.
+                        // Invalidate the initial snapshot before any mutation.
+                        env.set_object_array_element(&state, 0, JObject::null())?;
+                    }
+                }
                 if h.kind() != HostKind::BlockStateProperty {
                     return Ok(None);
                 }

@@ -39,13 +39,17 @@ public final class TransferProbe {
         public void onInitialize() {
             int[] calls = {0};
             var type = FluidStorage.CombinedItemApiProvider.class;
-            net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> {
+            var empty = net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> {
                 check(callbacks.length == 0 && callbacks.getClass() == FluidStorage.CombinedItemApiProvider[].class,
                         "typed empty handlers");
                 calls[0]++;
                 return null;
             });
             check(calls[0] == 1, "invoker factory calls " + calls[0]);
+            check(empty.invoker() == null, "null factory result");
+            FluidStorage.CombinedItemApiProvider result = context -> null;
+            var event = net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> result);
+            check(event.invoker() == result && event.invoker() == result, "factory result identity");
             var marker = new IllegalStateException("stop");
             try {
                 net.fabricmc.fabric.api.event.EventFactory.createArrayBacked(type, callbacks -> {
