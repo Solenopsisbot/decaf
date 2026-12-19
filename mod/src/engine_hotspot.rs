@@ -1140,6 +1140,7 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
         embed::ServerBoundary::Start { .. } | embed::ServerBoundary::Levels(_) => {
             GameEvent::ServerStarting
         }
+        embed::ServerBoundary::PlayerLeft(_) => GameEvent::PlayerLeave,
         _ => GameEvent::ServerStopped,
     };
     let mut firing = EventFiring::new(
@@ -2904,6 +2905,9 @@ mod tests {
                                 embed::ServerBoundary::FailedBeforeStart { dedicated } => {
                                     format!("FailedBeforeStart {{ dedicated: {dedicated} }}")
                                 }
+                                embed::ServerBoundary::PlayerLeft(uuid) => {
+                                    format!("PlayerLeft {uuid}")
+                                }
                                 embed::ServerBoundary::EndIntegrated => "EndIntegrated".to_owned(),
                             };
                             seen.lock().unwrap().push(label);
@@ -3063,6 +3067,28 @@ mod tests {
             .into_iter()
             .find(|(site, _)| site == key)
             .map_or(0, |(_, count)| count)
+    }
+
+    #[test]
+    fn logout_retires_the_login_even_without_a_java_listener() {
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("leaving.jar", Vec::new()));
+        }
+        java.fire_bridged(
+            None,
+            crate::Lifecycle::Left(42),
+            GameEvent::PlayerLeave,
+            false,
+            runtime::events::EventContext::default(),
+            |_| true,
+        );
+        shutdown();
+        assert_eq!(*log.lock().unwrap(), ["PlayerLeft 42", "shutdown"]);
     }
 
     /// A firing's listeners run on the owner thread with the pack's host, which comes back with

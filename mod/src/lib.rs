@@ -2499,6 +2499,17 @@ impl HorizonJava {
                     }
                 }
             }
+            // Release both login and player roots after the final listener,
+            // including a logout with no subscribed Java listener.
+            #[cfg(decaf_hotspot)]
+            if let Lifecycle::Left(uuid) = lifecycle
+                && !engine::runs_on_interpreter(&loaded.row.file)
+            {
+                engine_hotspot::server_boundary(
+                    loaded,
+                    crate::hotspot::embed::ServerBoundary::PlayerLeft(uuid),
+                );
+            }
             let jar_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
             log_stdout(&id, &mut loaded.host);
             loaded.row.callbacks_ran += jar_ran;

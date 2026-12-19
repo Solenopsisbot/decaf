@@ -929,6 +929,9 @@ fn check_failed_member(class: &'static str, name: &'static str, desc: &'static s
                 Some(ServerBoundary::FailedBeforeStart { .. }) => {
                     return host.begin_failed_server_stopped();
                 }
+                Some(ServerBoundary::PlayerLeft(_)) => {
+                    panic!("unexpected logout in server lifetime test")
+                }
                 Some(ServerBoundary::EndIntegrated) => return host.end_server(),
                 None => {}
             }

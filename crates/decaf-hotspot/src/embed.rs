@@ -845,6 +845,8 @@ pub enum ServerBoundary {
     FailedBeforeStart {
         dedicated: bool,
     },
+    /// After all logout listeners, even when no listener was registered.
+    PlayerLeft(u128),
     EndIntegrated,
 }
 
@@ -863,6 +865,10 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
             bridge::begin_server_stopped(env, levels.as_deref())
         }
         ServerBoundary::FailedBeforeStart { .. } => bridge::begin_failed_server_stopped(env),
+        ServerBoundary::PlayerLeft(uuid) => bridge::try_with(|state| {
+            state.player_left(uuid);
+        })
+        .map_err(|fail| format!("bridge session: {fail:?}")),
         ServerBoundary::EndIntegrated => {
             let released = bridge::try_with(|state| state.end_server());
             commands::forget(env);
