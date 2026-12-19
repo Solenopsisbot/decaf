@@ -947,7 +947,7 @@ fn root_origin(jar: &Option<FabricExactJar>) -> Option<FabricExactOrigin> {
 /// `ModContainerImpl` builds a `NESTED` origin from `getParentMods().iterator().next()` and
 /// `getLocalPath()`. By then `ModResolver.resolve` has taken every candidate it left out of the
 /// parent set, so `parents` holds exactly the parents that survived selection. With one, the
-/// parent is known. With more, it depends on a hash set's iteration order, and stays counted.
+/// parent is known. With more, the sorted ids omit Fabric's discovery order, so it stays counted.
 ///
 /// The entry is another matter (review round 4). Discovery dedups nested jars by their bytes
 /// across its scanning threads, so `getLocalPath()` is the entry name of whichever parent was
@@ -1145,6 +1145,7 @@ fn resolve(
     let exact_builtins: BTreeMap<String, String> = selection.builtins.iter().cloned().collect();
     let empty_server_arguments =
         config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
+    let exact_children = selection.children.clone();
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
@@ -1304,6 +1305,7 @@ fn resolve(
     if loader_exact {
         host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
         host.set_exact_fabric_builtins(exact_builtins);
+        host.set_exact_fabric_children(exact_children);
     }
     // realpack-r9: the presented install holds these files and the file model does not, in
     // either mode (`getModsDir` answers `/horizon/game/mods` in both). Every launch jar is in the
@@ -2219,7 +2221,7 @@ mod tests {
                 })
             );
         }
-        // Both parents kept: the origin depends on Fabric's hash-set order, so it is counted.
+        // The sorted parent IDs do not identify the first parent in discovery order.
         let pc = write("pc", archive(meta("pc", "1", &[entry]), &[(entry, &leaf)]));
         let both = crate::loader::real::tests::select(&[pa, pc], "SERVER").unwrap();
         assert_eq!(both.nested.len(), 1);

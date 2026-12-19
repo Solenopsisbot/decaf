@@ -448,6 +448,7 @@ public final class Boundary {
         if (!(value instanceof InlineExecutor executor)) return value;
         count("java/util/concurrent/ThreadPoolExecutor", "<checkcast>",
                 "(Ljava/lang/Object;)Ljava/util/concurrent/ThreadPoolExecutor;");
+        if (executor.dropped()) throw Bridge.refuse("java/util/concurrent/ThreadPoolExecutor#<checkcast>");
         var pool = new ThreadPoolExecutor(0, 1, 0, java.util.concurrent.TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>());
         InlineExecutor.linkPool(pool, executor);
@@ -1367,6 +1368,11 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             }
+            // Includes both counted pool members and guarded timeout flags.
+            if (!isStatic && args[0] instanceof ThreadPoolExecutor pool && InlineExecutor.droppedView(pool)) {
+                count(owner, name, desc);
+                throw Bridge.refuse(owner + "#" + name + desc);
+            }
             return switch (plan) {
                 case COUNT -> {
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
@@ -1382,7 +1388,18 @@ public final class Boundary {
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
-                    yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    // Rewrite.discardRun consumes the POP. Keep the declared result (and
+                    // its refusal) unless this is the exact open model pool and a real
+                    // task. Neither the executor nor the task is invoked by this count.
+                    Class<?> answer = result;
+                    if (result == void.class && memberType.returnType() != void.class
+                            && !(isStatic && Rewrite.explicitRun(owner, name, desc) && args.length == 2
+                                && args[0] instanceof Runnable && !decaf.rt.Placeholders.isPlaceholder(args[0])
+                                && args[1] != null && args[1].getClass() == InlineExecutor.class
+                                && ((InlineExecutor) args[1]).discard())) {
+                        answer = memberType.returnType();
+                    }
+                    yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
                 }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
@@ -1471,7 +1488,13 @@ public final class Boundary {
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
-                        if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
+                        // Public Object methods are already accessible in every module.
+                        // Only change this Method's override flag. Invocation and
+                        // handle acquisition keep their own member checks.
+                        boolean publicObject = member instanceof Method method
+                                && method.getDeclaringClass() == Object.class
+                                && Modifier.isPublic(method.getModifiers());
+                        if (!publicObject && !realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
                     }
                 } else if (args.length > 1 && FileStreams.standIn(args[1])) {
                     // H6 review round 2: reflection on a stand-in stream would see the
@@ -1739,6 +1762,8 @@ public final class Boundary {
                     }
                     return handler;
                 }
+            } else if (isStatic && owner.equals("java/lang/invoke/LambdaMetafactory")) {
+                if (!localLambda(args)) throw Bridge.refuse(owner + "#" + name + desc);
             } else if (isStatic && owner.equals("java/lang/invoke/MethodHandles")) {
                 Class<?> target = (Class<?>) args[0];
                 if (!isRealMixinLookupTarget(target)) requireLocal(target);
@@ -1960,6 +1985,10 @@ public final class Boundary {
                 if (rawStream != null && !Models.isJarResourceStream(rawStream)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("java/util/concurrent/ThreadPoolExecutor")
+                    && (name.equals("allowCoreThreadTimeOut") || name.equals("allowsCoreThreadTimeOut"))) {
+                // Preserve the JDK flag on unmarked pools.
+                return (Object) originalArray.invokeExact(args);
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class
@@ -2400,6 +2429,46 @@ public final class Boundary {
 
         private boolean shim(Class<?> type) {
             return lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader && loader.isShim(internal(type));
+        }
+
+        // Explicit metafactory calls have runtime operands. Unlike a normal
+        // invokedynamic bootstrap, no rewrite pass can inspect the implementation
+        // in advance. Keep this check per invocation, including on warm sites.
+        private boolean localLambda(Object[] args) {
+            if (!(lookup.lookupClass().getClassLoader() instanceof ModClassLoader loader)
+                    || !(args[0] instanceof MethodHandles.Lookup caller)
+                    || caller.lookupClass() != lookup.lookupClass() || !caller.hasFullPrivilegeAccess()
+                    || !(args[1] instanceof String method) || !(args[2] instanceof MethodType factory)
+                    || !(args[3] instanceof MethodType sam) || !(args[4] instanceof MethodHandle impl)
+                    || !(args[5] instanceof MethodType instantiated)) return false;
+            Class<?> iface = factory.returnType();
+            if (!iface.isInterface() || iface.getClassLoader() != loader || shim(iface)
+                    || Policy.internal(internal(iface))) return false;
+            try {
+                Method declaration = iface.getDeclaredMethod(method, sam.parameterArray());
+                if (!Modifier.isAbstract(declaration.getModifiers())
+                        || declaration.getReturnType() != sam.returnType()
+                        || memberAction(declaration) != Action.PASS) return false;
+
+                // Piston binds a MethodHandle supplied later by its caller. The
+                // JDK 25 invoker is exactly MethodHandle.invoke at that signature.
+                // It neither resolves a member nor grants access to a new handle.
+                if (factory.parameterCount() == 1 && factory.parameterType(0) == MethodHandle.class
+                        && sam.equals(instantiated) && impl == MethodHandles.invoker(sam)) return true;
+
+                var info = caller.revealDirect(impl);
+                Class<?> target = info.getDeclaringClass();
+                if (target.getClassLoader() != loader || shim(target) || Policy.internal(internal(target))
+                        || target.isHidden()) return false;
+                int kind = info.getReferenceKind();
+                if (kind != java.lang.invoke.MethodHandleInfo.REF_invokeStatic
+                        && !(kind == java.lang.invoke.MethodHandleInfo.REF_invokeVirtual
+                            && (Modifier.isFinal(target.getModifiers()) || Modifier.isFinal(info.getModifiers()))))
+                    return false;
+                return action(target, info.getName(), info.getMethodType().toMethodDescriptorString()) == Action.PASS;
+            } catch (NoSuchMethodException | IllegalArgumentException | LinkageError unavailable) {
+                return false;
+            }
         }
 
         private void requireLocal(Class<?> target) {

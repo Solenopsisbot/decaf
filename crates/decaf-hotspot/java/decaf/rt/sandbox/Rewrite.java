@@ -300,8 +300,10 @@ public final class Rewrite {
         }
 
         /** The mod loader retains ownership of the LambdaMetafactory bootstrap and its keys. */
-        public String lambda(InvokeDynamicInstruction i, List<ConstantDesc> args) {
+        public String lambda(InvokeDynamicInstruction i, List<ConstantDesc> args, String enumTargets) {
             Site site = lambdaSite(i);
+            if (site == null && enumTargets != null)
+                site = new Site("java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", Action.PASS, 0);
             if (site == null) return "";
             if (names == null) {
                 names = new HashSet<>();
@@ -323,7 +325,7 @@ public final class Rewrite {
             for (int p = 0; p < captured.parameterCount() && p < type.parameterCount(); p++) {
                 type = type.changeParameterType(p, captured.parameterType(p));
             }
-            forwarders.add(new Forwarder(name, type, site, ORIGIN_CLASS.get()));
+            forwarders.add(new Forwarder(name, type, site, ORIGIN_CLASS.get(), enumTargets));
             DirectMethodHandleDesc.Kind kind = isInterface ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
                     : DirectMethodHandleDesc.Kind.STATIC;
             args.set(1, MethodHandleDesc.ofMethod(kind, owner, name, type));
@@ -348,6 +350,16 @@ public final class Rewrite {
             for (Forwarder f : forwarders) {
                 builder.withMethodBody(f.name, f.type,
                         access | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC, code -> {
+                    if (f.enumTargets != null) {
+                        code.aload(code.parameterSlot(0)).ldc(f.enumTargets)
+                                .invokestatic(ClassDesc.of("decaf.rt.sandbox.Tweaks"), "checkEnum",
+                                        MethodTypeDesc.of(CD_void, CD_Class, CD_String));
+                        if (f.site.action == Action.PASS) {
+                            code.aload(code.parameterSlot(0)).invokevirtual(CD_Class, "getEnumConstants",
+                                    MethodTypeDesc.of(CD_Object.arrayType())).areturn();
+                            return;
+                        }
+                    }
                     if (f.site.action == Action.INIT) {
                         ClassDesc type = f.type.returnType();
                         code.new_(type).dup();
@@ -396,6 +408,32 @@ public final class Rewrite {
                 });
             }
         }
+    }
+
+    static boolean explicitRun(String owner, String name, String desc) {
+        return owner.equals("java/util/concurrent/CompletableFuture") && name.equals("runAsync")
+                && desc.equals("(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;");
+    }
+
+    /**
+     * An immediate POP consumes this counted reference without observing it. Link the
+     * original member through the normal COUNT site, changing only the caller's stack
+     * effect to void. Boundary checks the operands on every execution of the site.
+     */
+    public boolean discardRun(CodeBuilder code, InvokeInstruction call) {
+        if (call.opcode() != Opcode.INVOKESTATIC || call.isInterface()
+                || !explicitRun(call.owner().asInternalName(), call.name().stringValue(), call.type().stringValue())) {
+            return false;
+        }
+        Site site = site(call);
+        // Even when other futures are supervised, this exact discarded submission
+        // keeps its count and the refusal for executors without an inline discard proof.
+        if (site.action == Action.GUARD) {
+            site = new Site(site.owner, site.name, site.descriptor, Action.COUNT, site.kind);
+        }
+        if (site.action != Action.COUNT) return false;
+        link(code, site, call.typeSymbol().changeReturnType(CD_void));
+        return true;
     }
 
     public boolean rewrite(CodeBuilder code, CodeElement element) {
@@ -935,7 +973,7 @@ public final class Rewrite {
         String key() { return owner + "#" + name + descriptor; }
     }
 
-    private record Forwarder(String name, MethodTypeDesc type, Site site, String originClass) {}
+    private record Forwarder(String name, MethodTypeDesc type, Site site, String originClass, String enumTargets) {}
 
     /**
      * A null receiver at a virtual or interface site the boundary links must raise the JVM's own

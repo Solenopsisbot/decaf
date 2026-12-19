@@ -359,6 +359,35 @@ public final class Carriers {
         return new ComponentLinks(siblings, arguments);
     }
 
+    // Fabric fdcd7c055. EntityType remains the superclass of a guarded
+    // UnknownClassCarrier. Both interfaces are shims, with only the
+    // FeatureElement.isEnabled default. Object equality and hashing are
+    // inherited in the game and re-routed by generate() on the carrier.
+    static boolean isVanillaEntityTypeSurface() {
+        try {
+            String owner = "net/minecraft/world/entity/EntityType";
+            Class<?> type = load(owner);
+            Class<?> fields = load("net/minecraft/world/entity/EntityTypes");
+            Class<?> test = load("net/minecraft/world/level/entity/EntityTypeTest");
+            Class<?> feature = load("net/minecraft/world/flag/FeatureElement");
+            return isShim(type) && isShim(fields) && isShim(test) && isShim(feature)
+                    && carrierable(type) && type.getSuperclass() == Object.class
+                    && Arrays.equals(type.getInterfaces(), new Class<?>[]{test, feature})
+                    && test.getInterfaces().length == 0 && feature.getInterfaces().length == 0
+                    && type.getMethod("equals", Object.class).getDeclaringClass() == Object.class
+                    && type.getMethod("hashCode").getDeclaringClass() == Object.class
+                    && shimDeclaresMethod(owner, "toString", "()Ljava/lang/String;")
+                    && shimDeclaresMethod(internal(feature), "isEnabled",
+                            "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z")
+                    && pinnedClass(type, "1732c819fb7c835e87ea3f82e98eee65341f3a652ca4e55a988df989287ea543")
+                    && pinnedClass(fields, "ab0368ea6ccb580ee06a9cb8830b31361fbbcbad09ec04ae5cdbdbc8076db763")
+                    && pinnedClass(test, "2cbaf8f0c42918931a041916cfa8375adb173766cd547b4724430ff3a766117b")
+                    && pinnedClass(feature, "bc58105190856a2ee756cdb2b797a5793c16688b31b7b06509ea8ba94dbdae46");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
     // The two static sets are admitted separately from generic final shims.
     static boolean isFeatureFlagSetShim(Class<?> cls) {
@@ -374,6 +403,43 @@ public final class Carriers {
                     && pinnedClass(load("net/minecraft/world/flag/FeatureFlags"),
                             "288034ac7311cf87055c295c9d63b159fe3561b41ea52491d7a7c806df8571ea");
         } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    private static final String ATTACHMENT = "net/fabricmc/fabric/api/attachment/v1/";
+    private static final String ATTACHMENT_BUILDER = ATTACHMENT + "AttachmentRegistry$Builder";
+    private static final String ATTACHMENT_TYPE = ATTACHMENT + "AttachmentType";
+
+    // Fabric 0.168.0+26.3. The builder has six abstract members. The type
+    // declares five abstract getters and one default, isPersistent, routed
+    // through the pinned shim. Neither has parents or unguarded inherited
+    // behavior. Never accept a mod implementation, even of the same interface.
+    private static boolean attachmentCarrier(Object value, boolean builder) {
+        try {
+            Class<?> cls = value.getClass();
+            Spec spec = NAME_OWNERS.get(cls.getName());
+            String impl = "net/fabricmc/fabric/impl/attachment/";
+            Class<?> iface = load(builder ? ATTACHMENT_BUILDER : ATTACHMENT_TYPE);
+            return spec != null && spec.epoch == factsEpoch() && spec.unknownClass
+                    && spec.superclass == Object.class && spec.interfaces.equals(List.of(iface))
+                    && CACHE.get(spec) == cls && isShim(iface)
+                    && iface.isInterface() && iface.getInterfaces().length == 0
+                    && pinnedClass(load(ATTACHMENT + "AttachmentRegistry"),
+                            "9e181c51ed2aabc7a73616a3726d51cbc4ba1a9cfa2b11847e72d1df18262952")
+                    && pinnedClass(load(ATTACHMENT_BUILDER),
+                            "5c8ba4b8aa96b2833b9447e48147f001db4ce9a65c00d42ec6df108ee7275341")
+                    && pinnedClass(load(ATTACHMENT_TYPE),
+                            "66b589b1af29e5b297eef76be0a4428f4d5ff71646e88908271fec8696956da6")
+                    && pinnedClass(load(impl + "AttachmentRegistryImpl"),
+                            "0d98c33f8aefade485a78ac1568e8aa55f95a4eec67857ebbf781311cbf79665")
+                    && pinnedClass(load(impl + "AttachmentRegistryImpl$BuilderImpl"),
+                            "1220b851c4c96601eae9032559b39fbfeb195fd737f871fcd700897c82a8ad6c")
+                    && pinnedClass(load(impl + "AttachmentTypeImpl"),
+                            "225a669cb5e76fcc5ded2dc11fea98313de7e81d00b3b47f713860c60a34bd72")
+                    && pinnedClass(load("net/minecraft/resources/Identifier"),
+                            "4ba62c19459f0540be61499fdc10469424ca4de7e1ad9a3146828e362aa86eae");
+        } catch (Exception | LinkageError unavailable) {
             return false;
         }
     }
@@ -1054,6 +1120,22 @@ public final class Carriers {
             cb.withFlags(ACC_PUBLIC | ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC);
             cb.withSuperclass(ClassDesc.of(spec.superclass.getName()));
             cb.withInterfaceSymbols(ifaceDescs);
+            // These two carriers retain actual Java references, including a
+            // mapped codec's captures. Nothing else gets these private fields.
+            if (spec.unknownClass && spec.superclass == Object.class && spec.interfaces.size() == 1) {
+                String api = internal(spec.interfaces.getFirst());
+                int privateField = java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC;
+                if (api.equals(ATTACHMENT_BUILDER) || api.equals(ATTACHMENT_TYPE)) {
+                    cb.withField("decaf$attachmentCodec", CD_Object, privateField);
+                    cb.withField("decaf$attachmentInitializer", CD_Object, privateField);
+                    if (api.equals(ATTACHMENT_BUILDER)) {
+                        cb.withField("decaf$attachmentFactory", CD_boolean, privateField);
+                        cb.withField("decaf$attachmentUncertain", CD_boolean, privateField);
+                    } else {
+                        cb.withField("decaf$attachmentId", CD_Object, privateField);
+                    }
+                }
+            }
             // The event owns the function that builds its combined invoker.
             // No static reference can outlive that event, even for a user-created event.
             if (spec.superclass.getName().equals("net.fabricmc.fabric.api.event.Event")) {

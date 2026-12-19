@@ -59,6 +59,8 @@ import java.util.zip.ZipFile;
  *     Fabric's selected candidate has it ({@code KIND} its key, {@code RANGES} its version
  *     predicates joined by {@code " || "}), so the caller can check the builtins are the real
  *     server's;
+ * <li>{@code children ID [CHILD ...]}: the candidate's {@code ModContainerImpl.childModIds}
+ *     in encounter order, before lookup in the selected loader's mod map;
  * <li>{@code root INDEX ID VERSION}: a selected launch jar, by its index in {@code jars};
  * <li>{@code nested FILE ID VERSION ORIGIN PARENTS ENTRY CERTAIN}: a selected nested jar, extracted by
  *     Fabric's own {@code ModCandidateImpl.copyToDir} to {@code FILE} under {@code out}.
@@ -237,6 +239,7 @@ public final class RealResolver {
         Method originPaths = candidate.getMethod("getOriginPaths");
         Method localPath = candidate.getMethod("getLocalPath");
         Method parentMods = candidate.getMethod("getParentMods");
+        Method nestedMods = candidate.getMethod("getNestedMods");
         Method copyToDir = candidate.getMethod("copyToDir", Path.class, boolean.class);
         Method getDependencies = candidate.getMethod("getDependencies");
         Method dependencyKind = dependencyApi.getMethod("getKind");
@@ -272,6 +275,20 @@ public final class RealResolver {
         for (Object c : selected) {
             String id = (String) getId.invoke(c);
             String version = (String) friendly.invoke(getVersion.invoke(c));
+            // ModContainerImpl.<init>, 0.20.1, offsets 104-177. The first parent is
+            // selected by object identity from this resolver's own candidate set, before
+            // the separate origin report sorts its copy of the parents. Do not invert
+            // the sorted origin rows, filter by candidate identity, or deduplicate ids.
+            List<String> children = new ArrayList<>();
+            children.add("children");
+            children.add(id);
+            for (Object child : (Collection<?>) nestedMods.invoke(c)) {
+                Collection<?> owners = (Collection<?>) parentMods.invoke(child);
+                if (owners.size() <= 1 || owners.iterator().next() == c) {
+                    children.add((String) getId.invoke(child));
+                }
+            }
+            line(answer, children.toArray(String[]::new));
             List<Object> parents = selectedParents(c, parentMods, getId, chosen);
             if ((Boolean) isBuiltin.invoke(c) || c == fabricLoader || parents.contains(fabricLoader)) {
                 line(answer, "builtin", id, version);
@@ -366,7 +383,7 @@ public final class RealResolver {
         return out.toString();
     }
 
-    /** The selected parents of {@code c}, sorted by id (Fabric keeps them in a hash set). */
+    /** A sorted copy for the origin report. Fabric keeps parents in discovery order. */
     private static List<Object> selectedParents(Object c, Method parentMods, Method getId, Map<Object, Boolean> chosen)
             throws Exception {
         List<Object> parents = new ArrayList<>();

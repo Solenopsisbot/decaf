@@ -451,6 +451,12 @@ pub(crate) fn static_call(
             return Some(host.unknown_host_call(r));
         }
     }
+    if crate::runtime::host_registry::registry_id(registry) == Some(crate::runtime::vanilla_entity_types::REGISTRY)
+        && let Some(id) = id_argument(crate::runtime::vanilla_entity_types::REGISTRY, id_or_key)
+        && crate::runtime::vanilla_entity_types::registration_conflict(&id, value)
+    {
+        return Some(host.unknown_host_call(r));
+    }
     // `registerForHolder` is `MappedRegistry.register`, which starts with
     // `Objects.requireNonNull(value)`: a null value throws and registers nothing, so the call
     // is counted and nothing is recorded or bound (r22 review M1, as `register` does, r21 FU1).
@@ -610,7 +616,9 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
     let prefix = match registry {
         "minecraft:block" => "game/block/",
         "minecraft:item" => "game/item/",
-        "minecraft:entity_type" => "game/entity_type/",
+        "minecraft:entity_type" if matches!(value, Value::Host(h) if h.is_vanilla_entity_type()) => {
+            "game/entity_type/"
+        }
         _ => return None,
     };
     let id = marker.strip_prefix(prefix)?;

@@ -5,9 +5,15 @@ import static java.lang.classfile.ClassFile.*;
 import decaf.rt.Bridge;
 import java.io.IOException;
 import java.lang.classfile.AccessFlags;
+import java.lang.classfile.AttributeMapper;
+import java.lang.classfile.AttributedElement;
 import java.lang.classfile.Attributes;
+import java.lang.classfile.BufWriter;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassReader;
+import java.lang.classfile.CustomAttribute;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
@@ -321,6 +327,43 @@ final class LaunchAccess {
         return InnerClassInfo.of(info.innerClass(), info.outerClass(), info.innerName(), makePublic(info.flagsMask()));
     }
 
+    static final String RECIPE = "net/minecraft/world/inventory/RecipeBookType";
+    private String recipeField;
+
+    /** Loader 0.20.1's EnumExtensionClassVisitor queues the other fields until
+     * after the constants and stubs. No constructor call or $VALUES update.
+     * One new field avoids inferring the visitation order of multiple mods. */
+    void recipeStub(Tweaks.Table table) throws IOException {
+        Set<String> names = table.enums().get(RECIPE);
+        if (names == null || names.size() != 1 || table.injected().containsKey(RECIPE)
+                || classes.containsKey(RECIPE) || methods.containsKey(RECIPE)) return;
+        String name = names.iterator().next();
+        if (!name.matches("[A-Za-z_][A-Za-z_0-9]{0,254}")) return;
+        ClassModel model = original(RECIPE);
+        if (model == null || model.fields().stream().anyMatch(f -> f.fieldName().equalsString(name))) return;
+        try (var in = ClassInputs.open(PARENT.getResource(RECIPE + ".class"))) {
+            if (!AsyncFiles.digest(in.readAllBytes()).equals(
+                    "5e3587969cbc6fc37eea1dbb08d83e97c5baefcd2740bf0c6f3719747d6619e8")) return;
+        }
+        recipeField = name;
+    }
+
+    private static final class StubEnumConstant extends CustomAttribute<StubEnumConstant> {
+        private static final AttributeMapper<StubEnumConstant> MAPPER = new AttributeMapper<>() {
+            public String name() { return "org.spongepowered.asm.mixin.StubEnumConstant"; }
+            public AttributeStability stability() { return AttributeStability.STATELESS; }
+            public StubEnumConstant readAttribute(AttributedElement owner, ClassReader reader, int pos) {
+                return new StubEnumConstant();
+            }
+            public void writeAttribute(BufWriter out, StubEnumConstant attr) {
+                out.writeIndex(attr.attributeName());
+                out.writeInt(0);
+            }
+        };
+
+        StubEnumConstant() { super(MAPPER); }
+    }
+
     private byte[] transform(String owner) {
         Map<Method, Integer> changed = changes.getOrDefault(owner, Map.of());
         return FILES.transformClass(originals.get(owner), (builder, element) -> {
@@ -331,6 +374,11 @@ final class LaunchAccess {
                 builder.withFlags(bits);
             } else if (element instanceof InnerClassesAttribute attribute) {
                 builder.with(InnerClassesAttribute.of(attribute.classes().stream().map(this::inner).toList()));
+            } else if (recipeField != null && owner.equals(RECIPE) && element instanceof FieldModel field
+                    && field.fieldName().equalsString("SMOKER")) {
+                builder.with(field);
+                builder.withField(recipeField, field.fieldTypeSymbol(), f ->
+                        f.withFlags(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM).with(new StubEnumConstant()));
             } else if (element instanceof MethodModel method) {
                 Method key = new Method(method.methodName().stringValue(), method.methodType().stringValue());
                 Integer bits = changed.get(key);
@@ -357,6 +405,7 @@ final class LaunchAccess {
         for (var group : methods.entrySet()) inspectMethods(group.getKey(), group.getValue());
         var targets = new HashSet<>(changes.keySet());
         targets.addAll(extended);
+        if (recipeField != null) targets.add(RECIPE);
         for (String owner : opened) {
             targets.add(owner);
             targets.add(owner.substring(0, owner.indexOf('$')));

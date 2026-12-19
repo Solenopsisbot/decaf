@@ -645,6 +645,26 @@ public class Probe implements ModInitializer {{
             if (container.getMetadata().getId().equals("modmeta_full")) seen++;
         }}
         if (seen != 1) throw new AssertionError("getAllMods: " + seen);
+        var loader = FabricLoader.getInstance();
+        var parent = loader.getModContainer("modmeta_full").orElseThrow();
+        var child = loader.getModContainer("modmeta_lib").orElseThrow();
+        var children = parent.getContainedMods();
+        if (children.getClass() != java.util.ArrayList.class || children.size() != 1
+                || children.iterator().next() != child || children == parent.getContainedMods())
+            throw new AssertionError("nested list class, identity, or freshness");
+        children.clear();
+        if (parent.getContainedMods().stream().findFirst().orElseThrow() != child)
+            throw new AssertionError("returned list changed the resolver");
+        if ((Object) child.getContainedMods() != java.util.Collections.emptyList())
+            throw new AssertionError("leaf is not Collections.emptyList()");
+        var containers = loader.getAllMods().stream().map(java.util.function.Function.identity())
+                .collect(java.util.stream.Collectors.toMap(java.util.function.Function.identity(),
+                        c -> c.getMetadata().getId(), (a, b) -> {{ throw new AssertionError("duplicate"); }}));
+        var nestedIds = new java.util.ArrayList<String>();
+        loader.getAllMods().forEach(c -> c.getContainedMods().stream().map(containers::get)
+                .forEach(nestedIds::add));
+        if (!nestedIds.contains("modmeta_lib") || !nestedIds.contains("mixinextras") || nestedIds.contains(null))
+            throw new AssertionError("unresolved child " + nestedIds);
     }}
 }}"#
         ),
@@ -792,8 +812,37 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 public class Race implements ModInitializer {
     public static Object kept;
+
+    public static void paFirst() { shared("pa", "pb"); }
+    public static void pbFirst() { shared("pb", "pa"); }
+    public static void sharedOrigin() {
+        kept = FabricLoader.getInstance().getModContainer("shared").orElseThrow().getOrigin();
+    }
+
+    static void shared(String first, String second) {
+        var loader = FabricLoader.getInstance();
+        var child = loader.getModContainer("shared").orElseThrow();
+        var yes = loader.getModContainer(first).orElseThrow().getContainedMods();
+        var no = loader.getModContainer(second).orElseThrow().getContainedMods();
+        if (yes.size() != 1 || yes.iterator().next() != child
+                || loader.getModContainer("shared_alias").orElseThrow() != child
+                || (Object) no != java.util.Collections.emptyList())
+            throw new AssertionError("shared child must belong only to " + first);
+        // The nested ZIP is in reverse ID and metadata order.
+        var leaves = child.getContainedMods().stream().toList();
+        if (leaves.size() != 2
+                || leaves.get(0) != loader.getModContainer("zeta_leaf").orElseThrow()
+                || leaves.get(1) != loader.getModContainer("alpha_leaf").orElseThrow())
+            throw new AssertionError("lost nested ZIP order");
+    }
+
     @Override public void onInitialize() {
-        var origin = FabricLoader.getInstance().getModContainer("leaf").get().getOrigin();
+        var loader = FabricLoader.getInstance();
+        var leaf = loader.getModContainer("leaf").orElseThrow();
+        var children = loader.getModContainer("pa").orElseThrow().getContainedMods();
+        if (children.size() != 1 || children.iterator().next() != leaf)
+            throw new AssertionError("child after version selection");
+        var origin = leaf.getOrigin();
         if (!origin.getKind().name().equals("NESTED")) throw new AssertionError("kind " + origin.getKind());
         if (!origin.getParentModId().equals("pa")) throw new AssertionError("parent " + origin.getParentModId());
         // Answered only where it is certain, and then it must be `pa`'s own name.
@@ -827,6 +876,65 @@ public class Race implements ModInitializer {
     let nests = |file: &str| format!(r#","jars":[{{"file":"{file}"}}]"#);
     let leaf = jar(&[("fabric.mod.json", meta("leaf", "1.0.0", ""))]);
     let from_pa = "META-INF/jars/from-pa.jar";
+
+    // ModDiscoverer attaches parents breadth first in discovery order. Reverse
+    // the root arguments while keeping resolution order (sorted by ID) fixed.
+    // A nested mod scans its own children in ZIP order, unlike a root mod.
+    let shared = jar(&[
+        (
+            "fabric.mod.json",
+            meta(
+                "shared",
+                "1.0.0",
+                r#","provides":["shared_alias"],"jars":[{"file":"a.jar"},{"file":"z.jar"}]"#,
+            ),
+        ),
+        (
+            "z.jar",
+            jar(&[("fabric.mod.json", meta("zeta_leaf", "1.0.0", ""))]),
+        ),
+        (
+            "a.jar",
+            jar(&[("fabric.mod.json", meta("alpha_leaf", "1.0.0", ""))]),
+        ),
+    ]);
+    let pa = work.0.join("pa.jar");
+    let pb = work.0.join("pb.jar");
+    fs::write(&pa, jar(&[
+        ("fabric.mod.json", meta("pa", "1.0.0",
+            r#","jars":[{"file":"from_pa.jar"}],"entrypoints":{"pa_first":["probe.Race::paFirst"],"pb_first":["probe.Race::pbFirst"],"shared_origin":["probe.Race::sharedOrigin"]}"#)),
+        ("from_pa.jar", shared.clone()),
+        ("probe/Race.class", race_class.clone()),
+    ])).unwrap();
+    fs::write(
+        &pb,
+        jar(&[
+            (
+                "fabric.mod.json",
+                meta("pb", "1.0.0", &nests("from_pb.jar")),
+            ),
+            ("from_pb.jar", shared),
+        ]),
+    )
+    .unwrap();
+    for (stage, jars) in [
+        ("pa_first", [pa.clone(), pb.clone()]),
+        ("pb_first", [pb.clone(), pa.clone()]),
+    ] {
+        let report = launch(&inputs, stage, &jars);
+        assert_eq!(
+            report["entrypoints"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "ran-clean", "{report}");
+        assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    }
+    let report = launch(&inputs, "shared_origin", &[pb, pa]);
+    assert_eq!(counted(&report), BTreeMap::from([(
+        "net/fabricmc/loader/impl/ModContainerImpl#getOrigin()Lnet/fabricmc/loader/api/metadata/ModOrigin;".to_owned(),
+        1,
+    )]), "{report}");
 
     for (case, pb_entry, counts) in [
         (
@@ -1885,6 +1993,50 @@ public final class LoaderProbe implements ModInitializer {
         if (!ok) throw new AssertionError(msg);
     }
 
+    private static void verifyModStream(Collection<ModContainer> all, ModContainer self, String tag) {
+        var expected = new java.util.ArrayList<ModContainer>();
+        for (ModContainer c : all) expected.add(c);
+        check(all.getClass() == java.util.Collections.unmodifiableList(expected).getClass(),
+                tag + " unmodifiable random-access list");
+        check(all != FabricLoader.getInstance().getAllMods(), tag + " fresh list view");
+        try {
+            all.clear();
+            throw new AssertionError(tag + " mutated the loader list");
+        } catch (UnsupportedOperationException expectedFailure) {}
+
+        var parallel = all.parallelStream().map(java.util.function.Function.identity());
+        check(parallel.isParallel(), tag + " parallel flag");
+        check(parallel.sequential().findFirst().orElseThrow() == expected.get(0),
+                tag + " sequential terminal");
+        int[] seen = { 0 };
+        var mapped = all.stream().map(c -> {
+            check(c == expected.get(seen[0]++), tag + " order and identity");
+            return c;
+        });
+        check(seen[0] == 0, tag + " eager map");
+        var byId = mapped.collect(java.util.stream.Collectors.toMap(
+                c -> c.getMetadata().getId(), java.util.function.Function.identity(),
+                (a, b) -> { throw new AssertionError(tag + " duplicate id"); }));
+        check(seen[0] == expected.size() && byId.get("loader_probe") == self, tag + " collect");
+        check(!byId.containsKey("probe_alias"), tag + " duplicate alias container");
+        try {
+            mapped.findFirst();
+            throw new AssertionError(tag + " stream reused");
+        } catch (IllegalStateException expectedFailure) {}
+
+        seen[0] = 0;
+        var first = all.stream().map(c -> { seen[0]++; return c; }).findFirst().orElseThrow();
+        check(first == expected.get(0) && seen[0] == 1, tag + " short circuit");
+        var failure = new IllegalArgumentException(tag);
+        var broken = all.stream().map(c -> { throw failure; });
+        try {
+            broken.findFirst();
+            throw new AssertionError(tag + " mapper exception swallowed");
+        } catch (IllegalArgumentException actual) {
+            check(actual == failure, tag + " mapper exception identity");
+        }
+    }
+
     private static void verifyBoth(EnvType expectedSide, boolean expectClientMod) {
         FabricLoader api = FabricLoader.getInstance();
         net.fabricmc.loader.FabricLoader legacy = net.fabricmc.loader.FabricLoader.INSTANCE;
@@ -1930,6 +2082,7 @@ public final class LoaderProbe implements ModInitializer {
             check(!dev, tag + " dev");
 
             Collection<ModContainer> all = pass == 0 ? api.getAllMods() : legacy.getAllMods();
+            verifyModStream(all, cSelf.orElseThrow(), tag);
             boolean sawSelf = false, sawClient = false;
             for (ModContainer m : all) {
                 String id = m.getMetadata().getId();
@@ -2009,6 +2162,20 @@ public final class LoaderProbe implements ModInitializer {
         placeholder.getLaunchArguments(false);
     }
 
+    public static void checkMappedLaunchArgsCounted() {
+        var loader = FabricLoader.getInstance();
+        loader.getAllMods().stream().map(c -> loader.getLaunchArguments(true).length).findFirst();
+    }
+
+    public static void checkParallelTerminalCounted() {
+        var all = FabricLoader.getInstance().getAllMods();
+        int[] seen = { 0 };
+        var mapped = all.parallelStream().map(c -> { seen[0]++; return c; });
+        check(mapped.isParallel() && seen[0] == 0, "eager parallel stream");
+        check(mapped.findFirst().orElseThrow() == all.iterator().next() && seen[0] == 1,
+                "terminal did not short-circuit in encounter order");
+    }
+
     public static void checkLaunchArgsCounted() {
         String[] args = FabricLoader.getInstance().getLaunchArguments(true);
         if (args.length < 0) throw new AssertionError("unreachable");
@@ -2057,6 +2224,56 @@ public final class LoaderProbe implements ModInitializer {
     let cli = launch(&inputs, "fabric-client", &[probe_jar, client_only_jar]);
     assert_eq!(cli["verdict"], "ran-clean", "{cli}");
     assert_eq!(counted(&cli), BTreeMap::new(), "{cli}");
+
+    // ParallelStreams keeps the flag and executes one counted, sequential terminal.
+    let parallel_jar = work.0.join("parallel-mods.jar");
+    fs::write(
+        &parallel_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"parallel_mods","version":"1.0.0","entrypoints":{"main":["probe.LoaderProbe::checkParallelTerminalCounted"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let parallel = launch(&inputs, "main", &[parallel_jar]);
+    assert_eq!(parallel["verdict"], "ran-hollow", "{parallel}");
+    assert_eq!(
+        counted(&parallel),
+        BTreeMap::from([(
+            "java/util/stream/Stream#parallel()Ljava/util/stream/BaseStream;".to_owned(),
+            1
+        )]),
+        "{parallel}"
+    );
+
+    // A mapper's unsupported call is counted exactly once. Its refusal propagates
+    // through the terminal, with no synthetic stream answer or secondary map count.
+    let mapped_jar = work.0.join("mapped-launch-args.jar");
+    fs::write(
+        &mapped_jar,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"mapped_launch_args","version":"1.0.0","entrypoints":{"main":["probe.LoaderProbe::checkMappedLaunchArgsCounted"]}}"#.to_vec(),
+            ),
+            ("probe/LoaderProbe.class", probe_bytes.clone()),
+        ]),
+    )
+    .unwrap();
+    let mapped = launch(&inputs, "main", &[mapped_jar]);
+    assert_eq!(mapped["verdict"], "refused", "{mapped}");
+    assert_eq!(
+        counted(&mapped),
+        BTreeMap::from([(
+            "net/fabricmc/loader/api/FabricLoader#getLaunchArguments(Z)[Ljava/lang/String;"
+                .to_owned(),
+            1
+        )]),
+        "{mapped}"
+    );
 
     // 3. The stage-only probe and client retain counted array refusal.
     let args_jar = work.0.join("launch-args.jar");
@@ -4253,4 +4470,136 @@ public final class UserDirProbe {
             counted(&r)
         );
     }
+}
+
+/// FabricTransformer only visits classes present on the selected side. Even
+/// an extension field reference must resolve the owner before the field.
+#[test]
+fn dedicated_server_ignores_a_tweaker_for_the_absent_recipe_category() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("recipe-category");
+    let src = work.0.join("SideRecipes.java");
+    let stub = work.0.join("SearchRecipeBookCategory.java");
+    fs::write(
+        &stub,
+        r#"package net.minecraft.client.gui.screens.recipebook;
+public enum SearchRecipeBookCategory { EXTRA }"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory;
+public class SideRecipes {
+    public static void server() throws Exception {
+        try {
+            Class.forName("net.minecraft.client.gui.screens.recipebook.SearchRecipeBookCategory",
+                    false, SideRecipes.class.getClassLoader());
+            throw new AssertionError("found a client class on the server");
+        } catch (ClassNotFoundException expected) {}
+        try {
+            throw new AssertionError(SearchRecipeBookCategory.EXTRA);
+        } catch (NoClassDefFoundError expected) {}
+    }
+    public static void present() {
+        if (SearchRecipeBookCategory.class == null) throw new AssertionError();
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[stub, src], &classes);
+    let side = work.0.join("side.jar");
+    fs::write(
+        &side,
+        jar(&[
+            ("fabric.mod.json", br#"{"schemaVersion":1,"id":"siderecipes","version":"1","accessWidener":"side.ct","entrypoints":{"server":["SideRecipes::server"],"client":["SideRecipes::present"]}}"#.to_vec()),
+            ("side.ct", b"classTweaker v2 official\ntransitive-extend-enum net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory EXTRA\n".to_vec()),
+            ("SideRecipes.class", fs::read(classes.join("SideRecipes.class")).unwrap()),
+        ]),
+    ).unwrap();
+    let server = launch(&inputs, "server", std::slice::from_ref(&side));
+    assert_eq!(server["failed"], serde_json::json!([]), "{server}");
+    assert_eq!(
+        counted(&server),
+        BTreeMap::from([(
+            "net/minecraft/client/gui/screens/recipebook/SearchRecipeBookCategory#<load>()V"
+                .to_owned(),
+            2
+        )]),
+        "{server}"
+    );
+    let client = launch(&inputs, "client", &[side]);
+    assert_eq!(client["verdict"], "ran-clean", "{client}");
+}
+
+/// Reader.java runs the pinned Loader visitor itself. A stub is a field,
+/// not an initialized entry in the enum's values array.
+#[test]
+fn recipe_book_extension_without_a_mixin_only_adds_a_stub() {
+    let Some(inputs) = inputs() else { return };
+    let work = work("recipe-stub");
+    let src = work.0.join("Cook.java");
+    let stub = work.0.join("RecipeBookType.java");
+    fs::write(
+        &stub,
+        r#"package net.minecraft.world.inventory;
+public enum RecipeBookType { CRAFTING, FURNACE, BLAST_FURNACE, SMOKER, EXTRA }"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"import net.minecraft.world.inventory.RecipeBookType;
+import static net.minecraft.world.inventory.RecipeBookType.*;
+public class Cook {
+    static int select(RecipeBookType t) {
+        return switch (t) { case SMOKER -> 1; case CRAFTING -> 2; default -> 3; };
+    }
+    public static void server() throws Exception {
+        var field = RecipeBookType.class.getField("EXTRA");
+        if (!field.isEnumConstant() || field.getModifiers() != 16409 || EXTRA != null)
+            throw new AssertionError("invalid stub");
+        var v = RecipeBookType.values();
+        if (v == RecipeBookType.values() || v.length != 4 || v[0] != CRAFTING || v[1] != FURNACE
+                || v[2] != BLAST_FURNACE || v[3] != SMOKER || select(SMOKER) != 1
+                || select(CRAFTING) != 2 || select(FURNACE) != 3) throw new AssertionError("enum order");
+        var constants = RecipeBookType.class.getEnumConstants();
+        if (constants.length != 4) throw new AssertionError();
+        for (int i = 0; i < v.length; i++) {
+            if (v[i].ordinal() != i || constants[i] != v[i] || RecipeBookType.valueOf(v[i].name()) != v[i])
+                throw new AssertionError("identity");
+        }
+        try {
+            RecipeBookType.valueOf("EXTRA");
+            throw new AssertionError("initialized the stub");
+        } catch (IllegalArgumentException expected) {
+            if (!"No enum constant net.minecraft.world.inventory.RecipeBookType.EXTRA".equals(expected.getMessage()))
+                throw expected;
+        }
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = work.0.join("classes");
+    javac(&[], &[stub, src], &classes);
+    let mut entries = vec![
+        ("fabric.mod.json", br#"{"schemaVersion":1,"id":"cook","version":"1","accessWidener":"cook.ct","entrypoints":{"server":["Cook::server"]}}"#.to_vec()),
+        ("cook.ct", b"classTweaker v2 official\ntransitive-extend-enum net/minecraft/world/inventory/RecipeBookType EXTRA\n".to_vec()),
+        ("Cook.class", fs::read(classes.join("Cook.class")).unwrap()),
+    ];
+    if let Ok(map) = fs::read(classes.join("Cook$1.class")) {
+        entries.push(("Cook$1.class", map));
+    }
+    let cook = work.0.join("cook.jar");
+    fs::write(&cook, jar(&entries)).unwrap();
+    let server = launch(&inputs, "server", std::slice::from_ref(&cook));
+    assert_eq!(server["verdict"], "ran-clean", "{server}");
+
+    // No proof about the post-Mixin enum in this case. Keep the guard.
+    entries[0].1 = br#"{"schemaVersion":1,"id":"cook","version":"1","mixins":[],"accessWidener":"cook.ct","entrypoints":{"server":["Cook::server"]}}"#.to_vec();
+    fs::write(&cook, jar(&entries)).unwrap();
+    let guarded = launch(&inputs, "server", &[cook]);
+    assert!(
+        guarded["failed"].to_string().contains("extend-enum"),
+        "{guarded}"
+    );
 }

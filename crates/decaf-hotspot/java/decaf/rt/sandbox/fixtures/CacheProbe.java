@@ -1,7 +1,7 @@
 package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.CD_boolean;
-import static java.lang.constant.ConstantDescs.CD_long;
+import static java.lang.constant.ConstantDescs.CD_String;
 import static java.lang.constant.ConstantDescs.CD_void;
 
 import decaf.rt.sandbox.ClassInputs;
@@ -69,9 +69,42 @@ public final class CacheProbe {
             Files.setLastModifiedTime(stray, java.nio.file.attribute.FileTime.fromMillis(0));
             if (!Arrays.equals(caller, transform(mod, facts, caller, 0))) throw new AssertionError("changed facts");
             if (Files.exists(stray)) throw new AssertionError("stray part left on disk");
+            discardedRuns(mod, facts);
         } finally {
             if (old == null) System.clearProperty("decaf.rewrite.cache");
             else System.setProperty("decaf.rewrite.cache", old);
+        }
+    }
+
+    /** The second POP has another incoming edge. It must retain the original typed site. */
+    private static void discardedRuns(Path mod, Path facts) throws Exception {
+        var cf = ClassFile.of();
+        var task = ClassDesc.of("java.lang.Runnable");
+        var executor = ClassDesc.of("java.util.concurrent.Executor");
+        var future = ClassDesc.of("java.util.concurrent.CompletableFuture");
+        var run = MethodTypeDesc.of(future, task, executor);
+        var body = MethodTypeDesc.of(CD_void, task, executor, CD_boolean);
+        byte[] raw = cf.build(ClassDesc.of("cacheprobe.Async"), cb -> cb.withMethodBody(
+                "call", body, ClassFile.ACC_STATIC, code -> {
+                    var second = code.newLabel();
+                    var join = code.newLabel();
+                    code.aload(0).aload(1).invokestatic(future, "runAsync", run).pop()
+                            .iload(2).ifne(second).aconst_null().goto_(join)
+                            .labelBinding(second).aload(0).aload(1).invokestatic(future, "runAsync", run)
+                            .labelBinding(join).pop().return_();
+                }));
+        byte[] cold = transform(mod, facts, raw, 0);
+        if (!Arrays.equals(cold, transform(mod, facts, raw, 1))) throw new AssertionError("warm runAsync");
+        if (!cf.verify(cold).isEmpty()) throw new AssertionError("invalid discarded runAsync rewrite");
+        var sites = cf.parse(cold).methods().getFirst().code().orElseThrow().elementStream()
+                .filter(InvokeDynamicInstruction.class::isInstance).map(InvokeDynamicInstruction.class::cast)
+                .toList();
+        if (sites.size() != 2 || !sites.getFirst().typeSymbol().equals(run.changeReturnType(CD_void))
+                || !sites.getLast().typeSymbol().equals(run)) throw new AssertionError("runAsync POP join");
+        for (var site : sites) {
+            if (!site.bootstrapArgs().get(2).equals(run.descriptorString())) {
+                throw new AssertionError("lost counted runAsync descriptor");
+            }
         }
     }
 
@@ -85,11 +118,11 @@ public final class CacheProbe {
         Path mod = root.resolve("clock.jar");
         Path facts = root.resolve("clock-facts");
         var classFile = ClassFile.of();
-        var longResult = MethodTypeDesc.of(CD_long);
+        var stringResult = MethodTypeDesc.of(CD_String);
         byte[] caller = classFile.build(ClassDesc.of("cacheprobe.Clock"), cb -> cb
-                .withMethodBody("call", longResult, ClassFile.ACC_STATIC,
-                        code -> code.invokestatic(ClassDesc.of("java.lang.System"), "currentTimeMillis",
-                                longResult).lreturn()));
+                .withMethodBody("call", stringResult, ClassFile.ACC_STATIC,
+                        code -> code.invokestatic(ClassDesc.of("java.lang.System"), "lineSeparator",
+                                stringResult).areturn()));
         if (!Files.exists(mod)) makeJar(mod, "cacheprobe/Clock.class", caller);
         if (!Files.exists(facts)) Files.createFile(facts);
         byte[] result = transform(mod, facts, caller, Integer.parseInt(args[1]));

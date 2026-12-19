@@ -369,6 +369,48 @@ public final class Placeholders {
                 && DfuCodecs.admittedCodecField(m.source(), true);
     }
 
+    /**
+     * Only a counted result still carrying its own live mapping may be stored
+     * in a verified Fabric attachment. A producer string is shared by distinct
+     * calls and provides no authority. Do not call any method on the codec.
+     */
+    private static boolean attachmentMapping(Object result) {
+        if (!(result instanceof Placeholder)) return false;
+        try {
+            Class<?> codec = Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader());
+            if (PLANS.get(codec).carrier != result.getClass()) return false;
+            Field data = result.getClass().getDeclaredField(MAPPING);
+            data.setAccessible(true);
+            return data.get(result) instanceof Mapping m && mapped(result, m)
+                    && m.source().getClass() == result.getClass()
+                    && key("net/minecraft/nbt/CompoundTag", "CODEC", "Lcom/mojang/serialization/Codec;")
+                            .equals(key(m.source()))
+                    && mappingCapture(m.encoder(), "Encoder", m.source())
+                    && mappingCapture(m.decoder(), "Decoder", m.source());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    // DFU 10.0.21. The anonymous wrappers were byte-pinned before the
+    // mapping defaults were installed. Check their actual outer references
+    // and functions without calling either function or any codec method.
+    private static boolean mappingCapture(Object capture, String family, Object source)
+            throws ReflectiveOperationException {
+        if (capture == null) return false;
+        String name = "com.mojang.serialization." + family;
+        ClassLoader parent = Placeholders.class.getClassLoader();
+        Class<?> cls = capture.getClass();
+        if (cls != Class.forName(name + "$1", false, parent)
+                && cls != Class.forName(name + "$2", false, parent)) return false;
+        Field outer = cls.getDeclaredField("this$0");
+        Field function = cls.getDeclaredField("val$function");
+        outer.setAccessible(true);
+        function.setAccessible(true);
+        return outer.get(capture) == source && function.get(capture) instanceof java.util.function.Function<?, ?>;
+    }
+
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)) throw used(self, site);
     }

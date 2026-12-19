@@ -18,6 +18,7 @@ pub(crate) mod bench;
 mod block_items;
 mod chat_values;
 mod colors;
+mod fabric_attachment;
 mod handles;
 mod lanes;
 mod routes;
@@ -36,8 +37,8 @@ use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
 use horizon_native_java::{
-    Boxed, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost, Value,
-    optional_present, optional_wrap,
+    Boxed, FabricExactModList, Host, HostKind, HostRef, MethodRef, NativeError, NativeJar, StdHost,
+    Value, optional_present, optional_wrap,
 };
 use jni::JNIEnv;
 use jni::objects::{
@@ -126,6 +127,9 @@ pub struct State {
     /// The handler each `AttachmentType$Builder` keeps, by builder handle and
     /// kind, so that a call which stores another one releases the previous.
     attachment_handlers: HashMap<(i64, &'static str), i64>,
+    /// Fabric's attachment map owns the first Identifier and latest registered type.
+    /// Only retain a map key observed through the verified factory path.
+    fabric_attachments: HashMap<String, (Option<GlobalRef>, GlobalRef)>,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
@@ -2184,6 +2188,7 @@ impl State {
             lambdas_crossed: 0,
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
+            fabric_attachments: HashMap::new(),
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
@@ -3009,6 +3014,9 @@ impl State {
         ) {
             return handle.kind() == HostKind::GameRuleCategory
                 && self.exact_shim_class(handle).is_some();
+        }
+        if is_entity_type_handle(handle) {
+            return self.verified_entity_type(handle);
         }
         if is_chat_handle(handle) {
             return self.exact_shim_class(handle).is_some()
@@ -3957,6 +3965,12 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
+    // A registry lookup and a static read produce the same canonical
+    // entity type. Neither a marker nor a replacement table proves it.
+    fn verified_entity_type(&self, handle: &HostRef) -> bool {
+        handle.is_vanilla_entity_type() && self.pinned_fabric_surface()
+    }
+
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
@@ -4398,9 +4412,10 @@ impl State {
         answer: Value,
     ) -> Result<Value, Fail> {
         if let Value::Host(handle) = &answer
-            && (requires_exact_shim(handle.kind()) || is_chat_handle(handle))
-            && !self.is_bound_color_record(&answer)
-            && self.exact_shim_class(handle).is_none()
+            && ((is_entity_type_handle(handle) && !self.verified_entity_type(handle))
+                || ((requires_exact_shim(handle.kind()) || is_chat_handle(handle))
+                    && !self.is_bound_color_record(&answer)
+                    && self.exact_shim_class(handle).is_none()))
             && !(matches!(handle.kind(), HostKind::DfuCodec | HostKind::OpaqueCodec)
                 && self.is_exact_dfu_codec(env, handle)?)
         {
@@ -4584,10 +4599,39 @@ impl State {
         {
             return Err(Fail::Refuse("unverified BlockItemId".into()));
         }
+        let entity_type = matches!(&value, Value::Host(h) if is_entity_type_handle(h));
+        // A modeled builder result may cross after erasure to Object.
+        // Verify its origin before looking up the key of a live object.
+        if (ty == "Lnet/minecraft/world/entity/EntityType;"
+            || matches!(&value, Value::Host(h) if h.kind() == HostKind::JarObject
+                && h.class() == Some("net/minecraft/world/entity/EntityType")))
+            && !entity_type
+            && !java_allocated(&value)
+            && !matches!(&value, Value::Host(h) if self.backend.host().is_built_entity_type(h))
+        {
+            return Err(Fail::Refuse("entity type without a producer".into()));
+        }
+        if entity_type
+            && (!matches!(&value, Value::Host(h) if self.verified_entity_type(h))
+                || !matches!(
+                    ty,
+                    "Lnet/minecraft/world/entity/EntityType;"
+                        | "Lnet/minecraft/world/level/entity/EntityTypeTest;"
+                        | "Lnet/minecraft/world/flag/FeatureElement;"
+                        | "Ljava/lang/Object;"
+                ))
+        {
+            return Err(Fail::Refuse("unverified entity type".into()));
+        }
         let chat = self.require_chat_value(env, &value, ty)?;
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() {
+                if entity_type
+                    && !matches!(self.handles.get(id), Some(Value::Host(old)) if old.is_vanilla_entity_type())
+                {
+                    return Err(Fail::Refuse("unverified existing entity type".into()));
+                }
                 if let Some(class) = chat
                     && (!matches!(self.handles.get(id), Some(Value::Host(old))
                         if old.chat_value_class() == Some(class))
@@ -4780,6 +4824,20 @@ impl State {
                     self.require_initialized(extra)?;
                 }
             }
+            // The capture identifies registry objects, not their exact classes.
+            // Keep every class observation on the guarded carrier path.
+            if entity_type
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isVanillaEntityTypeSurface",
+                        "()Z",
+                        &[],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited entity type surface".into()));
+            }
             let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
             if obj.is_null() {
                 // Never bypass `UnknownClassCarrier` or the explicit `EXACT_SHIM_ALLOWLIST`
@@ -4795,6 +4853,7 @@ impl State {
                     "carrier for {value:?} does not implement {ty}"
                 )));
             }
+            self.replace_attachment_root(env, &value, &obj)?;
             if self.backend.host().is_server_level_view(&value) {
                 self.attach_level_view(env, &obj)?;
             }
@@ -5262,6 +5321,61 @@ impl State {
         Ok((future, None))
     }
 
+    /// FabricLoaderImpl.getAllMods and ModContainerImpl.getContainedMods return JDK lists.
+    /// Materialize the already resolved containers via the normal exact, session-pinned
+    /// shim path. No mod callback runs under the state lock: all iteration, stream creation
+    /// and evaluation happen later, in Java, under the existing sandbox rewrites.
+    fn encode_fabric_mod_list<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        answer: &Value,
+        list: &FabricExactModList,
+    ) -> Result<JObject<'l>, Fail> {
+        let entries = match list {
+            FabricExactModList::All(entries) => entries,
+            FabricExactModList::Contained { capacity: 0, .. } => {
+                return match self.upcall(env, Upcall::EmptyList, &[])? {
+                    Answer::Object(o) => Ok(o),
+                    Answer::Long(_) => Err(Fail::Jni),
+                };
+            }
+            FabricExactModList::Contained { entries, .. } => entries,
+        };
+        let len = i32::try_from(entries.len())
+            .map_err(|_| Fail::Refuse("loader mod list too large".into()))?;
+        let array = env.new_object_array(len, "java/lang/Object", JObject::null())?;
+        for (index, entry) in (0..len).zip(entries) {
+            let item =
+                self.encode_value(env, entry.clone(), "Lnet/fabricmc/loader/api/ModContainer;")?;
+            env.set_object_array_element(&array, index, &item)?;
+            env.delete_local_ref(item)?;
+        }
+        let array_arg = JValue::Object(&array).as_jni();
+        let result = match list {
+            FabricExactModList::All(_) => self.upcall(env, Upcall::AllMods, &[array_arg]),
+            FabricExactModList::Contained { capacity, .. } => {
+                let capacity = i32::try_from(*capacity)
+                    .map_err(|_| Fail::Refuse("loader child list too large".into()))?;
+                self.upcall(
+                    env,
+                    Upcall::ContainedMods,
+                    &[array_arg, JValue::Int(capacity).as_jni()],
+                )
+            }
+        };
+        env.delete_local_ref(array)?;
+        let Answer::Object(object) = result? else {
+            return Err(Fail::Jni);
+        };
+        // The unmodifiable view may cross back as its host value. A fresh mutable
+        // child list is now wholly Java-owned. Never reuse its initial Rust snapshot
+        // after Java code has been able to mutate it.
+        if matches!(list, FabricExactModList::All(_)) {
+            self.adopt(env, &object, answer.clone())?;
+        }
+        Ok(object)
+    }
+
     fn encode_jdk_value<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -5707,6 +5821,11 @@ impl State {
                 return Err(Fail::Refuse(message.into()));
             }
         }
+        if let Some(call) = self.attachment_call(id, &route)
+            && let Some(answer) = call.boxed(self, env, &route, recv, args)?
+        {
+            return Ok(answer);
+        }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {
                 if recv.is_null() {
@@ -5917,9 +6036,17 @@ impl State {
                 self.keep_model_arguments(env, &route, receiver, &ids, &answer)?;
             }
         }
-        // A stored field's `String` keeps its identity per receiver; finding the receiver's
-        // handle is a reverse-index lookup, which only those routes pay for.
-        let stored = match (&receiver, route.stored_string || route.stored_double) {
+        // Stored fields keep identity per receiver. Exact loader list results additionally
+        // check receiver provenance. Only those routes need the reverse-index lookup.
+        let stored = match (
+            &receiver,
+            route.stored_string
+                || route.stored_double
+                || matches!(
+                    route.member.name.as_str(),
+                    "getAllMods" | "getContainedMods"
+                ),
+        ) {
             (_, false) => None,
             (None, true) => Some(0),
             (Some(value), true) => self.handles.id(value),
@@ -5951,7 +6078,7 @@ impl State {
         {
             return Ok(result);
         }
-        Ok(produced(&route, id, stored, answer))
+        Ok(produced(self, &route, id, stored, answer))
     }
 
     /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
@@ -6107,6 +6234,8 @@ enum Upcall {
     EmptyMap,
     EmptyList,
     Provides,
+    AllMods,
+    ContainedMods,
     CustomValuesMap,
     CustomArrayIter,
     CustomObjectIter,
@@ -6160,6 +6289,16 @@ impl Upcall {
             Self::OptionalEmpty => ("java/util/Optional", "empty", "()Ljava/util/Optional;"),
             Self::EmptyMap => ("java/util/Collections", "emptyMap", "()Ljava/util/Map;"),
             Self::EmptyList => ("java/util/Collections", "emptyList", "()Ljava/util/List;"),
+            Self::AllMods => (
+                "decaf/rt/fabric/ModLists",
+                "all",
+                "([Ljava/lang/Object;)Ljava/util/Collection;",
+            ),
+            Self::ContainedMods => (
+                "decaf/rt/fabric/ModLists",
+                "contained",
+                "([Ljava/lang/Object;I)Ljava/util/Collection;",
+            ),
             Self::Provides => (
                 "decaf/rt/fabric/Provides",
                 "of",
@@ -6291,6 +6430,26 @@ fn same_constant(value: &Value, constant: &Value) -> bool {
         (Value::Host(a), Value::Host(b)) => a.same_object(b) == Some(true),
         _ => false,
     }
+}
+
+// Public no-argument primitive getters declared by EntityType in 26.3.
+// Inherited Object methods such as hashCode still use ordinary dispatch.
+fn entity_setting_getter(name: &str, descriptor: &str) -> bool {
+    matches!(
+        (name, descriptor),
+        (
+            "canSerialize"
+                | "canSummon"
+                | "fireImmune"
+                | "canSpawnFarFromPlayer"
+                | "hasUpdateInterval"
+                | "trackDeltas"
+                | "isAllowedInPeaceful"
+                | "onlyOpCanSetNbt",
+            "()Z"
+        ) | ("clientTrackingRange" | "updateInterval", "()I")
+            | ("getWidth" | "getHeight", "()F")
+    )
 }
 
 impl Backend {
@@ -6494,8 +6653,8 @@ impl Backend {
                 r.descriptor.as_str(),
                 "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
             );
-        // A counted property or component observation must not leak a
-        // neutral primitive (e.g. hashCode or equals) on either transport.
+        // Never expose a counted primitive as a real property, component
+        // or entity setting on either transport.
         let guarded_receiver = matches!(receiver, Some(Value::Host(h))
             if matches!(h.kind(), HostKind::BlockStateProperty
                 | HostKind::CauldronLevels
@@ -6503,6 +6662,9 @@ impl Backend {
                 | HostKind::GameRuleCategory
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
+                || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
+                || h.is_vanilla_entity_type()
+                || self.host().is_built_entity_type(h)
                 || transfer::static_root(h)
                 || self.host().verified_rule_handle(h));
         let before = (route.reference_result()
@@ -6741,6 +6903,23 @@ impl Backend {
         args: &[Value],
         arrays: &[(usize, String, Vec<Value>)],
     ) -> Result<Value, Fail> {
+        // The entity registration model has already had first refusal in
+        // allocating_call. For a captured id or an unregistered builder
+        // result, the session has no primitive settings to read. Count the
+        // getter here before generic virtual dispatch can lose its origin.
+        let r = &route.member;
+        if route.kind == RouteKind::Virtual
+            && r.owner == "net/minecraft/world/entity/EntityType"
+            && args.is_empty()
+            && entity_setting_getter(&r.name, &r.descriptor)
+            && matches!(receiver, Some(Value::Host(h)) if h.is_vanilla_entity_type() || self.host().is_built_entity_type(h))
+        {
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         // A receiver of a known kind is called through its interface member, as
         // the interpreter's own dispatch does: a Fabric event answers `Event#register`.
         let models = self.models(route)?;
@@ -6922,8 +7101,17 @@ pub(crate) enum Produced<'l> {
     Value(Value, Arc<str>),
     /// The exact fresh codec owns these references for its Java lifetime.
     StreamCodec(Value, Arc<str>, StreamCaptures<'l>),
+    /// Link a verified builder or immutable registration after normal encoding.
+    Attachment(
+        Value,
+        Arc<str>,
+        u64,
+        fabric_attachment::AttachmentOutput<'l>,
+    ),
     /// FabricLoaderImpl owns these two Path objects strongly for the whole session.
     LoaderDirectory(Value, Arc<str>),
+    /// An exact loader collection and its JDK representation.
+    FabricModList(Value, FabricExactModList),
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
@@ -7000,9 +7188,29 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
 }
 
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
-/// field) when the route answers a stored field's `String` and the receiver has a handle; that
-/// answer is then encoded once per receiver, so repeated reads are one Java object.
-fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+/// field) when a stored field or an exact loader list needs it.
+fn produced<'l>(
+    state: &mut State,
+    route: &Route,
+    id: i32,
+    receiver: Option<i64>,
+    answer: Value,
+) -> Produced<'l> {
+    if state.loader_exact
+        && route.kind == RouteKind::Virtual
+        && matches!(
+            route.member.name.as_str(),
+            "getAllMods" | "getContainedMods"
+        )
+        && let Some(value) = receiver.and_then(|h| state.handles.get(h))
+        && let Some(entries) =
+            state
+                .backend
+                .host()
+                .fabric_exact_mod_list(&route.member, value, &answer)
+    {
+        return Produced::FabricModList(answer, entries);
+    }
     if route.kind == RouteKind::StaticField
         && matches!(
             route.member.descriptor.as_str(),
@@ -7744,9 +7952,21 @@ fn native_object<'l>(
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = worker_boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
+        let mut attachment = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
+            Ok(Produced::FabricModList(answer, entries)) => {
+                return match retrying(env, |state, env| {
+                    state.encode_fabric_mod_list(env, &answer, &entries)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),
             Ok(Produced::CountedSettingsField(answer, ty, id)) => {
                 if let Err(fail) = prepare_settings_placeholder(env, id, &answer) {
@@ -7755,6 +7975,10 @@ fn native_object<'l>(
                 }
                 // Normal encoding rechecks the declared type and reuses the
                 // placeholder bound to the original counted value.
+                (answer, ty, false, None)
+            }
+            Ok(Produced::Attachment(answer, ty, session, output)) => {
+                attachment = Some((session, output));
                 (answer, ty, false, None)
             }
             Ok(Produced::StreamCodec(answer, ty, captures)) => {
@@ -7933,7 +8157,15 @@ fn native_object<'l>(
             }
         };
         match retrying(env, |state, env| {
+            if let Some((session, _)) = &attachment
+                && *session != state.session_id
+            {
+                return Err(Fail::Refuse("stale Fabric attachment".into()));
+            }
             let object = state.encode_value(env, answer.clone(), &ty)?;
+            if let Some((_, output)) = &attachment {
+                output.install(state, env, &object)?;
+            }
             if let Some(route) = counted_static_field {
                 state.admit_counted_static_field(env, route, &answer, &object)?;
             }
@@ -8354,6 +8586,10 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
             || kind == HostKind::FabricExactProvides))
 }
 
+fn is_entity_type_handle(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::GameRegistryObject && handle.key().starts_with("game/entity_type/")
+}
+
 /// Verified Minecraft 26.3 `GameRegistryObject` families whose real classes (and every MC 26.3
 /// subclass/superclass verified from `facts.txt`) inherit `java.lang.Object#hashCode()` and
 /// `Object#equals(Object)` verbatim without overriding either:
@@ -8371,13 +8607,15 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
     if handle.kind() != HostKind::GameRegistryObject || !handle.canonical() {
         return false;
     }
+    if handle.is_vanilla_entity_type() {
+        return true;
+    }
     let key = handle.key();
     [
         "game/block/",
         "client/block/",
         "game/item/",
         "client/item/",
-        "game/entity_type/",
         "client/block-entity-type/",
         "client/mob-effect/",
         "client/attribute/",

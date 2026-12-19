@@ -115,8 +115,9 @@ mod fabric_creative_tab;
 mod fabric_exact;
 mod server_views;
 pub use fabric_exact::{
-    FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactOrigin,
-    FabricExactRoot, fabric_exact_provides, fabric_exact_root, fabric_version_display_class,
+    FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
+    FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
+    fabric_version_display_class,
 };
 mod fabric_game_rules;
 mod fabric_json;
@@ -4758,6 +4759,8 @@ pub struct StdHost {
     /// Exact builtin versions handed over by HotSpot's `RealResolver` (`java` -> `"25"`,
     /// `minecraft` -> `"26.3"`), used for `BuiltinMetadataWrapper` and `getRawGameVersion()`.
     fabric_exact_builtins: BTreeMap<String, String>,
+    /// Unresolved child IDs from the selected Fabric 0.20.1 candidate graph.
+    fabric_exact_children: BTreeMap<String, Vec<String>>,
     /// realpack-r7: a serial for each exact `findPath`/`getPath` answer, so that two calls are two
     /// handles, as Fabric's `Optional.of(path)` and `root.resolve(..)` are two objects.
     fabric_exact_paths: u64,
@@ -5360,6 +5363,7 @@ impl StdHost {
             fabric_origins: BTreeMap::new(),
             fabric_exact: None,
             fabric_exact_builtins: BTreeMap::new(),
+            fabric_exact_children: BTreeMap::new(),
             fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,
@@ -8846,6 +8850,11 @@ impl StdHost {
         if self.rule_registration_conflict(registry, &id, &value) {
             return None;
         }
+        if registry == vanilla_entity_types::REGISTRY
+            && vanilla_entity_types::registration_conflict(&id, &value)
+        {
+            return None;
+        }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
         // first act is `Objects.requireNonNull(value)` (26.3): a `null` value throws there and
         // registers nothing. The call stays counted, and nothing is recorded (r21 re-review
@@ -11983,6 +11992,9 @@ impl Host for StdHost {
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
         {
             return Ok(game_object::server_value("block-pos/0,0,0".into()));
+        }
+        if let Some(value) = vanilla_entity_types::static_field(r) {
+            return Ok(value);
         }
         if let Some(value) = block_entity_types::static_field(r) {
             return Ok(value);

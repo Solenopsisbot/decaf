@@ -23,7 +23,8 @@
 //!   the local path being `ZipEntry.getName()`). The launcher takes both from the real loader's
 //!   selection: the parents that survived it (`ModResolver.resolve` takes every candidate it
 //!   left out of `getParentMods()`) and `getLocalPath()`. An archive with two surviving parents
-//!   names the first in hash-set order, so the launcher leaves it out.
+//!   names the first in discovery order. The sorted parent report loses this order, so the
+//!   launcher leaves the origin out.
 //!
 //! The loader's own `fabricloader` mod is handed over too ([`FabricExactMod::fabric_loader`]):
 //! its metadata is the 0.20.1 jar's own document, verbatim, so it is exact, and its origin (the
@@ -786,11 +787,29 @@ pub(crate) const ORIGIN_METHODS: Methods = Methods {
     ..loader::OBJECT_METHODS
 };
 
+/// The two JDK list shapes that Fabric Loader 0.20.1 hands out. The child's capacity
+/// is the number of candidate ids before the loader skips missing containers.
+#[derive(Debug, PartialEq)]
+pub enum FabricExactModList {
+    All(Vec<Value>),
+    Contained {
+        entries: Vec<Value>,
+        capacity: usize,
+    },
+}
+
 impl StdHost {
     /// Turn on HotSpot's exact Fabric Loader 0.20.1 answers for these mods (keyed by mod id),
     /// and off the interpreter's 0.19.5 ones for every other container (module docs).
     pub fn set_exact_fabric_mods(&mut self, mods: BTreeMap<String, FabricExactMod>) {
         self.fabric_exact = Some(mods);
+        self.fabric_exact_children.clear();
+    }
+
+    /// Install only the child id lists returned by the real resolver for this selection.
+    /// A missing row never means a childless container.
+    pub fn set_exact_fabric_children(&mut self, children: BTreeMap<String, Vec<String>>) {
+        self.fabric_exact_children = children;
     }
 
     /// Hand over HotSpot's `RealResolver`-verified builtin versions (`java` -> `"25"`,
@@ -890,6 +909,18 @@ impl StdHost {
                     None => self.unknown_host_call(r),
                 },
             },
+            ("getContainedMods", "()Ljava/util/Collection;") if args.is_empty() => {
+                match self.exact_contained_mods(&id) {
+                    Some((_, 0)) => Ok(self.unmodifiable_from(
+                        "java/util/Collections",
+                        "emptyList",
+                        "list",
+                        vec![],
+                    )),
+                    Some((entries, _)) => Ok(self.fresh_list(entries)),
+                    None => self.unknown_host_call(r),
+                }
+            }
             ("getOrigin", "()Lnet/fabricmc/loader/api/metadata/ModOrigin;") => {
                 match self.exact_mod(&id).and_then(|exact| exact.origin.clone()) {
                     Some(exact) => Ok(origin(&id, &exact)),
@@ -904,6 +935,63 @@ impl StdHost {
             }
             _ => return None,
         })
+    }
+
+    /// ModContainerImpl.getContainedMods (0.20.1, offsets 16-96) resolves each candidate
+    /// id through getModContainer, retaining order, duplicates and alias identity.
+    fn exact_contained_mods(&self, id: &str) -> Option<(Vec<Value>, usize)> {
+        let ids = self.fabric_exact_children.get(id)?;
+        let entries = ids
+            .iter()
+            .filter(|child| self.fabric_mod_present(child))
+            .map(|child| self.fabric_container(child))
+            .collect();
+        Some((entries, ids.len()))
+    }
+
+    /// Check both the producing route and the host result before materializing a JDK
+    /// list. An arbitrary host collection of loader objects may be a live view.
+    pub fn fabric_exact_mod_list(
+        &self,
+        r: &MethodRef,
+        receiver: &Value,
+        answer: &Value,
+    ) -> Option<FabricExactModList> {
+        let Value::Host(list) = answer else {
+            return None;
+        };
+        if !self.fabric_exact_mode()
+            || r.descriptor != "()Ljava/util/Collection;"
+            || list.kind() != HostKind::Collection
+        {
+            return None;
+        }
+        match r.name.as_str() {
+            "getAllMods"
+                if LOADER_OWNERS.contains(&r.owner.as_str())
+                    && matches!(receiver, Value::Host(h) if h.kind() == HostKind::FabricLoaderInstance)
+                    && list.class()
+                        == Some("java/util/Collections$UnmodifiableRandomAccessList") =>
+            {
+                let source = self.unmodifiable_collections.get(list.key())?.as_ref()?;
+                let entries = self.fabric_containers();
+                (self.mutable_collections.get(source)? == &entries)
+                    .then_some(FabricExactModList::All(entries))
+            }
+            "getContainedMods" if CONTAINER_OWNERS.contains(&r.owner.as_str()) => {
+                let (entries, capacity) =
+                    self.exact_contained_mods(&loader::container_id(receiver)?)?;
+                let class = if capacity == 0 {
+                    "java/util/Collections$EmptyList"
+                } else {
+                    "java/util/ArrayList"
+                };
+                (list.class() == Some(class)
+                    && self.mutable_collections.get(list.key())? == &entries)
+                    .then_some(FabricExactModList::Contained { entries, capacity })
+            }
+            _ => None,
+        }
     }
 
     /// Exact answers for `FabricLoader` (both `net/fabricmc/loader/api/FabricLoader` and legacy
@@ -3181,6 +3269,100 @@ mod tests {
             &mut host,
             &jv,
             call(BUILTIN_METADATA_WRAPPER, "getName", "()Ljava/lang/String;"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn only_exact_loader_mod_lists_cross_as_real_jdk_lists() {
+        let mut h = host();
+        let fl = Value::Host(HostRef::new(HostKind::FabricLoaderInstance, ""));
+        let all = call(LOADER_OWNERS[0], "getAllMods", "()Ljava/util/Collection;");
+        let list = answer(&mut h, &fl, all.clone(), &[]);
+        let expected = h.fabric_containers();
+        assert!(!expected.is_empty());
+        for owner in LOADER_OWNERS {
+            let r = call(owner, "getAllMods", "()Ljava/util/Collection;");
+            let next = answer(&mut h, &fl, r.clone(), &[]);
+            assert_ne!(list, next);
+            assert_eq!(
+                h.fabric_exact_mod_list(&r, &fl, &next).unwrap(),
+                FabricExactModList::All(expected.clone())
+            );
+        }
+        for wrong in [
+            call("example/Loader", "getAllMods", "()Ljava/util/Collection;"),
+            call(LOADER_OWNERS[0], "other", "()Ljava/util/Collection;"),
+            call(LOADER_OWNERS[0], "getAllMods", "()Ljava/util/List;"),
+        ] {
+            assert!(h.fabric_exact_mod_list(&wrong, &fl, &list).is_none());
+        }
+        let arbitrary = h.fresh_list(vec![text("x")]);
+        let unrelated = h.unmodifiable_view("list", &arbitrary).unwrap();
+        assert!(h.fabric_exact_mod_list(&all, &fl, &unrelated).is_none());
+        assert!(h.fabric_exact_mod_list(&all, &fl, &arbitrary).is_none());
+        assert!(h.fabric_exact_mod_list(&all, &fl, &text("x")).is_none());
+        assert!(h.fabric_exact_mod_list(&all, &expected[0], &list).is_none());
+        h.fabric_exact = None;
+        assert!(h.fabric_exact_mod_list(&all, &fl, &list).is_none());
+    }
+
+    #[test]
+    fn contained_mods_follow_the_resolver_and_count_missing_rows() {
+        let mut h = host();
+        h.set_exact_fabric_children(BTreeMap::from([
+            (
+                "fabricloader".into(),
+                vec![
+                    "java".into(),
+                    "missing".into(),
+                    "minecraft".into(),
+                    "java".into(),
+                ],
+            ),
+            ("java".into(), vec![]),
+            ("minecraft".into(), vec!["missing".into()]),
+        ]));
+        let parent = h.fabric_container("fabricloader");
+        let java = h.fabric_container("java");
+        let minecraft = h.fabric_container("minecraft");
+        let missing = h.fabric_container("mixinextras");
+        for owner in CONTAINER_OWNERS {
+            let r = call(owner, "getContainedMods", "()Ljava/util/Collection;");
+            let response = answer(&mut h, &parent, r.clone(), &[]);
+            assert_ne!(response, answer(&mut h, &parent, r.clone(), &[]));
+            assert_eq!(
+                h.fabric_exact_mod_list(&r, &parent, &response),
+                Some(FabricExactModList::Contained {
+                    entries: vec![java.clone(), minecraft.clone(), java.clone()],
+                    capacity: 4,
+                })
+            );
+            assert!(h.fabric_exact_mod_list(&r, &java, &response).is_none());
+            let empty = answer(&mut h, &java, r.clone(), &[]);
+            assert_eq!(empty, answer(&mut h, &java, r.clone(), &[]));
+            let unresolved = answer(&mut h, &minecraft, r.clone(), &[]);
+            assert_ne!(empty, unresolved);
+            for (value, receiver, capacity) in [(&empty, &java, 0), (&unresolved, &minecraft, 1)] {
+                assert_eq!(
+                    h.fabric_exact_mod_list(&r, receiver, value),
+                    Some(FabricExactModList::Contained {
+                        entries: vec![],
+                        capacity
+                    })
+                );
+            }
+            counted_once(&mut h, &missing, r, &[]);
+        }
+        h.set_exact_fabric_mods(BTreeMap::new());
+        counted_once(
+            &mut h,
+            &java,
+            call(
+                CONTAINER_IMPL,
+                "getContainedMods",
+                "()Ljava/util/Collection;",
+            ),
             &[],
         );
     }

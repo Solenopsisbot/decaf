@@ -2374,9 +2374,9 @@ mod tests {
         let policy_overlay = scratch.0.join("policy-overlay");
         let mutated_policy = scratch.0.join("Policy.java");
         let policy = std::fs::read_to_string(rt.join("sandbox/Policy.java")).unwrap();
-        let changed = policy.replace("\"currentTimeMillis\", ", "").replace(
+        let changed = policy.replace(", \"lineSeparator\"", "").replace(
             "case \"exit\", \"gc\"",
-            "case \"currentTimeMillis\", \"exit\", \"gc\"",
+            "case \"lineSeparator\", \"exit\", \"gc\"",
         );
         assert_ne!(policy, changed);
         std::fs::write(&mutated_policy, changed).unwrap();
@@ -2508,6 +2508,52 @@ mod tests {
             return Ok(None);
         }
         Ok(Some(env.get_string(&answer.into()).unwrap().into()))
+    }
+
+    // Unrewritten JNI calls bracket each call inside the rewritten fixture.
+    // The VM's nanoTime origin is arbitrary, so compare differences.
+    fn system_clocks(env: &mut JNIEnv<'_>, class: &JClass<'_>) {
+        let read = |env: &mut JNIEnv<'_>, name: &str| {
+            env.call_static_method("java/lang/System", name, "()J", &[])
+                .unwrap()
+                .j()
+                .unwrap()
+        };
+        let mut failures = Vec::new();
+        for route in ["direct", "reflect", "handle", "reference"] {
+            for (suffix, name) in [("Millis", "currentTimeMillis"), ("Nanos", "nanoTime")] {
+                let method = format!("{route}{suffix}");
+                for _ in 0..2 {
+                    let (before, n) =
+                        bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                    let start = read(env, name);
+                    let answer = hotspot(env, class, &method);
+                    let end = read(env, name);
+                    let (counts, refused) = bridge::with(|s| {
+                        (
+                            delta(&before, s.host().unknown_host_calls()),
+                            s.refusals.len() - n,
+                        )
+                    });
+                    let value = answer
+                        .as_ref()
+                        .ok()
+                        .and_then(|s| s.as_ref()?.parse::<i64>().ok());
+                    let line = format!(
+                        "CLOCK {method} {start} {answer:?} {end} counts={counts:?} refused={refused}"
+                    );
+                    eprintln!("{line}");
+                    if !counts.is_empty()
+                        || refused != 0
+                        || !value
+                            .is_some_and(|v| v.wrapping_sub(start) >= 0 && end.wrapping_sub(v) >= 0)
+                    {
+                        failures.push(line);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Counted calls that `after` adds to `before`, per call.
@@ -4014,6 +4060,13 @@ mod tests {
             .unwrap();
         assert!(!class.is_null(), "fixture must transform and link");
         let class = JClass::from(class);
+        system_clocks(&mut env, &class);
+        let before = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        assert_eq!(hotspot(&mut env, &class, "javaTime"), Ok(Some("ok".into())));
+        assert_eq!(
+            bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len())),
+            before
+        );
         let mut interpreter = seeded(&jar);
 
         let extra_name = env.new_string("sandboxprobe/Extra").unwrap();
@@ -4194,6 +4247,158 @@ mod tests {
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
             eprintln!("H6REVIEW {grade} {method}");
         }
+        // The access flag belongs to one Method copy. Changing it on
+        // Object's public surface never opens a protected method.
+        assert_eq!(
+            hotspot(&mut env, &class, "publicObjectMethods"),
+            Ok(Some("ok".into()))
+        );
+        assert_eq!(
+            hotspot(&mut env, &class, "protectedObjectMethod"),
+            Err("decaf.rt.Refused: java/lang/reflect/Method#setAccessible(Z)V".into())
+        );
+        // Explicit Java 25 metafactory calls. A direct implementation and
+        // Piston's captured signature-polymorphic invoker both stay lazy.
+        // Reuse the exact link site with unsupported handles afterwards.
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        assert_eq!(
+            hotspot(&mut env, &class, "localConverter"),
+            Ok(Some("a!b!2".into()))
+        );
+        assert_eq!(bridge::with(|s| s.host().unknown_host_calls()), before);
+        for method in ["nonLocalConverter", "adaptedConverter"] {
+            let n = bridge::with(|s| s.refusals.len());
+            let error = hotspot(&mut env, &class, method).unwrap_err();
+            assert!(
+                error.contains("java/lang/invoke/LambdaMetafactory#metafactory("),
+                "{method}: {error}"
+            );
+            assert_eq!(bridge::with(|s| s.refusals.len()), n + 1);
+        }
+        // A discarded runAsync result needs no Java carrier. The callback stays
+        // blocked and every invocation still charges the original key, the calling
+        // context and the file epoch. Reuse discardRun with different operands to
+        // catch guards accidentally decided at linkage time.
+        const EXPLICIT_RUN: &str = "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;";
+        const DEFAULT_RUN: &str = "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;";
+        env.call_static_method(
+            "decaf/rt/sandbox/PolicyProbe",
+            "discardedOperands",
+            "(Ljava/lang/Class;)V",
+            &[JValue::Object(class.as_ref())],
+        )
+        .map_err(|_| crate::java_error(&mut env))
+        .unwrap();
+        // A real single worker completes the first task before the next
+        // submitted read (seen=1) and before termination (await=true ran=true).
+        // Exercise both before asserting so a revert reports both stale answers.
+        let mut observed = Vec::new();
+        for (method, member) in [
+            ("awaitAfterDrop", "shutdown()V"),
+            (
+                "submitAfterDrop",
+                "submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
+            ),
+        ] {
+            let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let actual = hotspot(&mut env, &class, method);
+            let key = format!("java/util/concurrent/ExecutorService#{member}");
+            let (calls, refused) = bridge::with(|s| {
+                (
+                    delta(&before, s.host().unknown_host_calls()),
+                    s.refusals[n..].to_vec(),
+                )
+            });
+            if actual != Err(format!("decaf.rt.Refused: {key}"))
+                || refused.as_slice() != std::slice::from_ref(&key)
+                || sorted(&calls) != sorted(&[(EXPLICIT_RUN.into(), 1), (key, 1)])
+            {
+                observed.push(format!("{method} {actual:?} {calls:?} {refused:?}"));
+            }
+        }
+        assert!(observed.is_empty(), "{observed:#?}");
+        let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        assert_eq!(
+            hotspot(&mut env, &class, "observeDrop"),
+            Ok(Some("13|7|true".into()))
+        );
+        bridge::with(|s| {
+            let calls = delta(&before, s.host().unknown_host_calls());
+            assert_eq!(calls.len(), 13, "{calls:?}");
+            assert_eq!(s.refusals.len(), n + 13);
+            for (key, count) in calls {
+                assert_eq!(count, 1);
+                assert!(s.refusals[n..].contains(&key), "{key}");
+            }
+        });
+        let before = bridge::with(|s| s.host().unknown_host_calls());
+        let view = "java/util/concurrent/ThreadPoolExecutor#isTerminated()Z";
+        assert_eq!(
+            hotspot(&mut env, &class, "viewAfterDrop"),
+            Err(format!("decaf.rt.Refused: {view}"))
+        );
+        let calls = bridge::with(|s| delta(&before, s.host().unknown_host_calls()));
+        for member in [
+            view,
+            "java/util/concurrent/ThreadPoolExecutor#allowCoreThreadTimeOut(Z)V",
+            "java/util/concurrent/ThreadPoolExecutor#allowsCoreThreadTimeOut()Z",
+        ] {
+            assert!(calls.contains(&(member.to_owned(), 1)), "{calls:?}");
+        }
+        for (method, key, count) in [
+            ("discardedRun", EXPLICIT_RUN, 2),
+            ("keptRun", EXPLICIT_RUN, 1),
+            ("customRun", EXPLICIT_RUN, 1),
+            ("closedRun", EXPLICIT_RUN, 1),
+            ("nullRun", EXPLICIT_RUN, 1),
+            ("nullExecutorRun", EXPLICIT_RUN, 1),
+            ("scheduledRun", EXPLICIT_RUN, 1),
+            ("constructedRun", EXPLICIT_RUN, 1),
+            ("unknownTaskRun", EXPLICIT_RUN, 1),
+            ("unknownExecutorRun", EXPLICIT_RUN, 1),
+            ("otherRun", DEFAULT_RUN, 1),
+        ] {
+            let (before, refused) = bridge::with(|s| {
+                s.model_context().reset_file_marks_for_test();
+                (s.host().unknown_host_calls(), s.refusals.len())
+            });
+            let context = bridge::try_with_thread_counted().unwrap();
+            let actual = hotspot(&mut env, &class, method);
+            assert_eq!(
+                bridge::try_with_thread_counted().unwrap() - context,
+                count as u64,
+                "{method}"
+            );
+            bridge::with(|s| {
+                assert_eq!(
+                    delta(&before, s.host().unknown_host_calls()),
+                    [(key.to_owned(), count)],
+                    "{method}"
+                );
+                let model = s.model_context();
+                let (unknown, cause) = model.file_epoch();
+                let (member, tier) = cause.expect("discarded callback may write files");
+                assert!(unknown);
+                assert_eq!(*tier, OperandTier::Other);
+                assert_eq!(
+                    format!("{}#{}{}", member.owner, member.name, member.descriptor),
+                    key
+                );
+                if method == "discardedRun" {
+                    assert_eq!(actual, Ok(Some("discarded".into())));
+                    assert!(s.refusals[refused..].is_empty());
+                } else {
+                    let message =
+                        format!("{key}: unknown value from counted host call {key} was used");
+                    assert_eq!(
+                        actual,
+                        Err(format!("decaf.rt.Refused: {message}")),
+                        "{method}"
+                    );
+                    assert_eq!(s.refusals[refused..], [message], "{method}");
+                }
+            });
+        }
         // Probes whose interpreter answer became a refusal with #705, and the
         // counted call each refusal names. See the comment in the loop below.
         // Each probe the interpreter refuses since #705, the call it refuses, and
@@ -4204,7 +4409,7 @@ mod tests {
         // H6's neutral null, and HotSpot refuses it, naming `call`: at its first
         // use (`REFUSED_AT_USE` below) or, when its type has no Java placeholder,
         // at return. That is the interpreter's own call, or an earlier counted call
-        // in the same chain (`reflectedTime`, `reflectFiles`) whose placeholder the
+        // in the same chain (`reflectFiles`) whose placeholder the
         // interpreter carries until a later use.
         const REFUSED_SINCE_705: &[(&str, &str, Option<&str>)] = &[
             (
@@ -4242,11 +4447,6 @@ mod tests {
                 ),
             ),
             (
-                "time",
-                "java/time/Instant#now()Ljava/time/Instant;",
-                Some("java/time/Instant#now()Ljava/time/Instant;"),
-            ),
-            (
                 "random",
                 "java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;",
                 Some("java/security/SecureRandom#getInstanceStrong()Ljava/security/SecureRandom;"),
@@ -4255,11 +4455,6 @@ mod tests {
                 "localLookup",
                 "java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;",
                 Some("java/lang/invoke/MethodHandles$Lookup#lookupClass()Ljava/lang/Class;"),
-            ),
-            (
-                "localDate",
-                "java/time/LocalDate#now()Ljava/time/LocalDate;",
-                Some("java/time/LocalDate#now()Ljava/time/LocalDate;"),
             ),
             (
                 "commonPool",
@@ -4293,13 +4488,6 @@ mod tests {
             (
                 "reflectedProcess",
                 "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-                Some(
-                    "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-                ),
-            ),
-            (
-                "reflectedTime",
-                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
                 Some(
                     "java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
                 ),
@@ -4363,7 +4551,7 @@ mod tests {
         // use refusal is not logged a second time. `http` used to refuse at
         // `BodyHandlers#discarding`'s return; its placeholder now reaches `send`
         // and HotSpot refuses `send`'s answer, the interpreter's own call.
-        // `reflectedTime` and `reflectFiles` still stop one call before the
+        // `reflectFiles` still stops one call before the
         // interpreter: H2's guard refuses the placeholder at the probe's
         // `String.valueOf` call site, where the interpreter counts `String#valueOf`
         // and refuses its answer. (Before the guard covered `String.valueOf`, the
@@ -4374,10 +4562,6 @@ mod tests {
             ("stackTraces", "java/util/Map#size()I"),
             ("poolQueue", "ifnonnull"),
             ("reflectedProcess", "ifnonnull"),
-            (
-                "reflectedTime",
-                "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
-            ),
             (
                 "reflectFiles",
                 "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
@@ -4478,7 +4662,7 @@ mod tests {
             ("fileWriter", "z"),
             ("directoryList", "false"),
             ("reflectedProcess", "true"),
-            ("reflectedTime", "null"),
+            ("reflectMillis", "null"),
             ("reflectionOnMod", "t"),
             ("reflectFiles", "null"),
             ("reflectThread", "continued"),
@@ -4562,6 +4746,42 @@ mod tests {
                     ))
                 );
                 assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                continue;
+            }
+            if matches!(method, "time" | "localDate") {
+                let owner = if method == "time" {
+                    "java/time/Instant"
+                } else {
+                    "java/time/LocalDate"
+                };
+                assert!(
+                    matches!(reference, Err(NativeError::UnknownValueUsed { ref call })
+                    if call.owner == owner && call.name == "now")
+                );
+                assert_eq!(interpreter_counts, [(format!("{owner}#now()L{owner};"), 1)]);
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                let value = actual.unwrap().unwrap();
+                if method == "time" {
+                    assert!(value.ends_with("|true|false"), "{value}");
+                } else {
+                    assert_eq!(value, "false");
+                }
+                continue;
+            }
+            if method == "reflectMillis" {
+                // The interpreter still counts Method.invoke and refuses the
+                // use of its result. HotSpot equality to the VM clock is checked
+                // independently above, including the repeated call.
+                assert!(
+                    matches!(reference, Err(NativeError::UnknownValueUsed { ref call })
+                    if call.owner == "java/lang/String" && call.name == "valueOf")
+                );
+                assert_eq!(sorted(&interpreter_counts), sorted(&[
+                    ("java/lang/reflect/Method#invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;".into(), 1),
+                    ("java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(), 1)
+                ]));
+                assert!(hotspot_counts.is_empty() && refusals.is_empty());
+                assert!(actual.unwrap().unwrap().parse::<i64>().is_ok());
                 continue;
             }
             if method == "propertySetter" {

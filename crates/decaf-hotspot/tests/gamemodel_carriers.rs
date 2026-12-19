@@ -6775,6 +6775,343 @@ public class CompoundMappings {{
     }
 }
 
+/// The pinned Fabric attachment builder stores the exact DFU reference. Both
+/// producing calls still count and no data conversion or callback may run.
+#[test]
+fn pinned_fabric_attachment_keeps_counted_mapping_and_registration_identity() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "attachment-mapping";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/AttachmentMapping.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.JavaOps;
+import java.lang.ref.WeakReference;
+import java.util.List;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.Identifier;
+
+public class AttachmentMapping {{
+    private static WeakReference<Object> live, replaced, displaced;
+    private static WeakReference<AttachmentType<Integer>> registered;
+    private static WeakReference<Identifier> originalKey;
+    private static volatile byte[][] pressure;
+
+    private static Codec<Integer> mapped(Object capture) {{
+        return CompoundTag.CODEC.xmap(
+                tag -> {{ throw new AssertionError(capture); }},
+                value -> {{ throw new AssertionError(capture); }});
+    }}
+    private static void register() {{
+        var builder = AttachmentRegistry.<Integer>builder();
+        var empty = builder.buildAndRegister(Identifier.fromNamespaceAndPath("probe", "empty"));
+        if (empty.isPersistent() || empty.persistenceCodec() != null)
+            throw new AssertionError("unexpected persistence");
+        Object token = new Object();
+        live = new WeakReference<>(token);
+        var codec = mapped(token);
+        if (builder.persistent(codec) != builder) throw new AssertionError("different builder");
+        try {{
+            builder.persistent(null);
+            throw new AssertionError("null codec accepted");
+        }} catch (NullPointerException expected) {{
+            if (!"codec cannot be null".equals(expected.getMessage())) throw expected;
+        }}
+        try {{
+            builder.buildAndRegister(null);
+            throw new AssertionError("null identifier accepted");
+        }} catch (NullPointerException expected) {{
+            if (!"identifier cannot be null".equals(expected.getMessage())) throw expected;
+        }}
+        Identifier first = Identifier.fromNamespaceAndPath("probe", "first");
+        var saved = builder.buildAndRegister(first);
+        registered = new WeakReference<>(saved);
+        Object orphan = new Object();
+        replaced = new WeakReference<>(orphan);
+        // Same producing method and key. This second capture must not become
+        // reachable through the already registered snapshot.
+        builder.persistent(mapped(orphan));
+        Identifier next = Identifier.fromNamespaceAndPath("probe", "next");
+        var plain = builder.persistent(Codec.INT).buildAndRegister(next);
+        if (saved == plain || saved.identifier() != first || !saved.isPersistent()
+                || plain.identifier() != next || plain.persistenceCodec() != Codec.INT)
+            throw new AssertionError("wrong snapshot");
+        if (!saved.persistenceCodec().fieldOf("nbt").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("nbt")))
+            throw new AssertionError("field wrapper");
+        Identifier original = Identifier.fromNamespaceAndPath("probe", "reused");
+        originalKey = new WeakReference<>(original);
+        Object old = new Object();
+        displaced = new WeakReference<>(old);
+        builder.persistent(mapped(old)).buildAndRegister(original);
+        Identifier replacement = Identifier.fromNamespaceAndPath("probe", "reused");
+        var last = builder.persistent(Codec.INT).buildAndRegister(replacement);
+        if (last.identifier() != replacement) throw new AssertionError("duplicate registration id");
+    }}
+    private static void verifyRetention() {{
+        register();
+        for (int pass = 0; pass < 3 && (!replaced.refersTo(null) || !displaced.refersTo(null)); pass++) {{
+            pressure = new byte[384][];
+            try {{
+                for (int i = 0; i < pressure.length && (!replaced.refersTo(null) || !displaced.refersTo(null)); i++)
+                    pressure[i] = new byte[256 * 1024];
+            }} catch (OutOfMemoryError heapFull) {{
+                // The bounded heap reached a full collection.
+            }} finally {{
+                pressure = null;
+            }}
+        }}
+        if (!replaced.refersTo(null) || !displaced.refersTo(null) || live.refersTo(null)
+                || registered.refersTo(null) || originalKey.refersTo(null))
+            throw new AssertionError("wrong registration lifetime");
+    }}
+    public void onInitialize() {{
+        Identifier id = Identifier.fromNamespaceAndPath("probe", "observation");
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            facts,
+            &run_cp,
+            "-Xmx96m -Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let report = launch("attachment_retained", "verifyRetention();", &facts);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let source = "net/minecraft/nbt/CompoundTag#CODEC";
+    let mapping = "com/mojang/serialization/Codec#xmap(";
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 3, "{report}");
+    assert!(
+        counts.iter().any(|(key, n)| key
+            == "org/slf4j/Logger#warn(Ljava/lang/String;Ljava/lang/Object;)V"
+            && *n == 1),
+        "{report}"
+    );
+    for producer in [source, mapping] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(producer) && *n == 3),
+            "{report}"
+        );
+    }
+    let rows = report["registrations"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{report}");
+    for (row, key) in rows.iter().zip([
+        "probe:empty",
+        "probe:first",
+        "probe:next",
+        "probe:reused",
+        "probe:reused",
+    ]) {
+        assert!(
+            row["registry"] == "fabric:attachment_type"
+                && row["id"] == key
+                && row["typed"] == true
+                && row["type"] == "custom:attachment",
+            "{report}"
+        );
+    }
+
+    // Discard a counted setter's fluent result, then reuse the same
+    // builder. Neither the previous snapshot nor a later reset may leak
+    // through the build whose setter we couldn't verify.
+    let overwritten = launch(
+        "attachment_overwritten",
+        r#"
+        var b = AttachmentRegistry.<Integer>builder();
+        var saved = b.persistent(Codec.INT).buildAndRegister(id);
+        AttachmentRegistry.Builder raw = b;
+        raw.persistent(CompoundTag.CODEC);
+        var uncertain = b.buildAndRegister(Identifier.fromNamespaceAndPath("probe", "uncertain"));
+        var restored = b.persistent(Codec.INT).buildAndRegister(Identifier.fromNamespaceAndPath("probe", "restored"));
+        if (saved.persistenceCodec() != Codec.INT || restored.persistenceCodec() != Codec.INT)
+            throw new AssertionError("invalidation escaped its setter");
+        uncertain.isPersistent();
+        "#,
+        &facts,
+    );
+    let failed = overwritten["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{overwritten}");
+    assert!(
+        failed[0]
+            .as_str()
+            .unwrap()
+            .contains("AttachmentRegistry$Builder#buildAndRegister("),
+        "{overwritten}"
+    );
+    assert_eq!(
+        overwritten["registrations"].as_array().unwrap().len(),
+        2,
+        "{overwritten}"
+    );
+    let counts = hotspot_counts(&overwritten);
+    for member in [
+        source,
+        "AttachmentRegistry$Builder#persistent(",
+        "AttachmentRegistry$Builder#buildAndRegister(",
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == 1),
+            "{overwritten}"
+        );
+    }
+
+    let initializer = launch(
+        "attachment_initializer",
+        r#"
+        java.util.function.Supplier<Integer> first = () -> { throw new AssertionError("early call"); };
+        int[] calls = {0};
+        java.util.function.Supplier<Integer> second = () -> ++calls[0];
+        var b = AttachmentRegistry.<Integer>builder();
+        var empty = b.buildAndRegister(Identifier.fromNamespaceAndPath("probe", "no_initializer"));
+        if (b.initializer(first) != b) throw new AssertionError("builder identity");
+        try {
+            b.initializer(null);
+            throw new AssertionError("null accepted");
+        } catch (NullPointerException expected) {
+            if (!"initializer cannot be null".equals(expected.getMessage())) throw expected;
+        }
+        var saved = b.buildAndRegister(id);
+        var changed = b.initializer(second).persistent(Codec.INT)
+                .buildAndRegister(Identifier.fromNamespaceAndPath("probe", "second"));
+        if (empty.initializer() != null || saved.initializer() != first || changed.initializer() != second
+                || changed.persistenceCodec() != Codec.INT || calls[0] != 0 || changed.initializer().get() != 1)
+            throw new AssertionError("initializer snapshot");
+        "#,
+        &facts,
+    );
+    assert_eq!(
+        initializer["failed"],
+        serde_json::json!([]),
+        "{initializer}"
+    );
+    assert_eq!(
+        initializer["registrations"].as_array().unwrap().len(),
+        3,
+        "{initializer}"
+    );
+    assert!(hotspot_counts(&initializer).is_empty(), "{initializer}");
+
+    let changed = s.dir.join(tag).join("different-facts.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, body, failure, producer, n, rows, path) in [
+        (
+            "attachment_mapping_name",
+            "AttachmentRegistry.<Integer>builder().persistent(mapped(id)).buildAndRegister(id).persistenceCodec().toString();",
+            mapping,
+            mapping,
+            2,
+            1,
+            &facts,
+        ),
+        (
+            "attachment_mapping_data",
+            "AttachmentRegistry.<Integer>builder().persistent(CompoundTag.CODEC.flatXmap(tag -> DataResult.success(1), value -> {throw new AssertionError();})).buildAndRegister(id).persistenceCodec().encodeStart(JavaOps.INSTANCE, 1);",
+            "Codec#flatXmap(",
+            "Codec#flatXmap(",
+            2,
+            1,
+            &facts,
+        ),
+        (
+            "attachment_unmapped_source",
+            "AttachmentRegistry.<CompoundTag>builder().persistent(CompoundTag.CODEC).buildAndRegister(id);",
+            "AttachmentRegistry$Builder#persistent(",
+            source,
+            2,
+            0,
+            &facts,
+        ),
+        (
+            "attachment_unrelated",
+            "AttachmentRegistry.<java.util.UUID>builder().persistent(UUIDUtil.CODEC).buildAndRegister(id);",
+            "AttachmentRegistry$Builder#persistent(",
+            "UUIDUtil#CODEC",
+            2,
+            0,
+            &facts,
+        ),
+        (
+            "attachment_surface",
+            "AttachmentRegistry.<Integer>builder().persistent(mapped(id)).buildAndRegister(id);",
+            source,
+            source,
+            1,
+            0,
+            &changed,
+        ),
+    ] {
+        let report = launch(name, body, path);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(failure)
+                && failed[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            report["registrations"].as_array().unwrap().len(),
+            rows,
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), n, "{name}: {report}");
+        for member in [failure, producer] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, count)| k.contains(member) && *count == 1),
+                "{name}: {report}"
+            );
+        }
+        if rows == 1 {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, count)| k.contains(source) && *count == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// A sealed Holder may be retained in a mod record, with no claim about
 /// which implementation, registry key or value the counted field holds.
 #[test]

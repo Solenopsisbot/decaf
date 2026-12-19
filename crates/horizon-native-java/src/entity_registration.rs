@@ -31,6 +31,7 @@ struct Builder {
 }
 #[derive(Debug, Clone)]
 struct Entity {
+    origin: u64,
     category: String,
     width: f64,
     height: f64,
@@ -62,6 +63,19 @@ pub(crate) struct State {
     /// by `<class>.<NAME>`: one object for the run, numbered on first read. Collection roots
     /// ([`Self::root_texts`]): a static final field is never unreachable.
     constants: BTreeMap<String, Value>,
+}
+
+impl crate::StdHost {
+    /// True only for a live EntityType.Builder.build allocation in this
+    /// model. Copying the class and number never recovers its origin.
+    pub fn is_built_entity_type(&self, handle: &crate::HostRef) -> bool {
+        handle.kind() == crate::HostKind::JarObject
+            && self
+                .entity_registration
+                .entities
+                .get(handle.key())
+                .is_some_and(|entity| entity.origin == handle.origin())
+    }
 }
 
 impl State {
@@ -393,6 +407,9 @@ pub(crate) fn instance_call(
                 Ok(v) => v,
                 Err(error) => return Some(Err(error)),
             };
+            let Value::Host(handle) = &v else {
+                return None;
+            };
             let mut b = state.builders.remove(&k)?;
             let ek = key(&v).unwrap();
             b.width = b.width.max(0.0);
@@ -400,6 +417,7 @@ pub(crate) fn instance_call(
             state.entities.insert(
                 ek,
                 Entity {
+                    origin: handle.origin(),
                     category: b.category,
                     width: b.width,
                     height: b.height,
@@ -677,6 +695,24 @@ mod tests {
             "{method:?}"
         );
         assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    #[test]
+    fn vanilla_entity_type_builder_origin_is_live_and_scoped() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        let Value::Host(entity) = build(&mut host, &mut next, &b, "demo:custom") else {
+            panic!("missing entity")
+        };
+        assert!(host.is_built_entity_type(&entity));
+        assert!(!entity.is_vanilla_entity_type());
+        let fake = crate::HostRef::new(entity.kind(), entity.key());
+        assert!(!host.is_built_entity_type(&fake));
+        assert!(!StdHost::new().is_built_entity_type(&entity));
+        host.entity_registration.retain_keys(|_| false);
+        assert!(!host.is_built_entity_type(&entity));
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     #[test]

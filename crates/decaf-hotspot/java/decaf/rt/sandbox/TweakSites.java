@@ -478,6 +478,10 @@ public final class TweakSites {
                     String closed = closedClass(element(d.typeSymbol().returnType()));
                     if (closed != null) yield new Plan(Kind.REFUSE, closed);
                 }
+                // A bound Class::getEnumConstants captures the Class, not
+                // the constants. Check that exact Class when Supplier.get runs.
+                // No other handle or bootstrap argument is exempted.
+                if (!table.enums().isEmpty() && enumSupplier(d)) yield guardEnumQuery(false);
                 for (ConstantDesc arg : d.bootstrapArgs()) {
                     Plan p = constant(caller, arg);
                     if (p != null) yield new Plan(Kind.REFUSE, p.key);
@@ -486,6 +490,25 @@ public final class TweakSites {
             }
             default -> null;
         };
+    }
+
+    private static boolean enumSupplier(InvokeDynamicInstruction d) {
+        var bsm = d.bootstrapMethod();
+        var args = d.bootstrapArgs();
+        return bsm.kind() == DirectMethodHandleDesc.Kind.STATIC
+                && bsm.owner().descriptorString().equals("Ljava/lang/invoke/LambdaMetafactory;")
+                && bsm.methodName().equals("metafactory")
+                && bsm.lookupDescriptor().equals("(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;"
+                        + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;"
+                        + "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+                && d.name().equalsString("get")
+                && d.type().equalsString("(Ljava/lang/Class;)Ljava/util/function/Supplier;")
+                && args.size() == 3 && args.get(0).equals(MethodTypeDesc.of(CD_Object))
+                && args.get(1) instanceof DirectMethodHandleDesc h
+                && h.kind() == DirectMethodHandleDesc.Kind.VIRTUAL && h.owner().equals(CD_Class)
+                && h.methodName().equals("getEnumConstants") && h.lookupDescriptor().equals("()[Ljava/lang/Object;")
+                && args.get(2) instanceof MethodTypeDesc result && result.parameterCount() == 0
+                && result.returnType().isArray();
     }
 
     private static Plan refuse(String key) { return key == null ? null : new Plan(Kind.REFUSE, key); }

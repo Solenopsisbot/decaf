@@ -228,11 +228,12 @@ final class Policy {
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "getenv", "getProperty", "getProperties", "setProperty", "clearProperty",
-                        "setProperties", "currentTimeMillis", "nanoTime", "lineSeparator" -> Action.MODEL;
+                        "setProperties", "lineSeparator" -> Action.MODEL;
                 case "load", "loadLibrary", "setIn", "setOut", "setErr", "setSecurityManager",
                         "console", "in", "out", "err" -> Action.REFUSE;
                 case "exit", "gc", "runFinalization" -> Action.COUNT;
-                case "arraycopy", "identityHashCode" -> Action.PASS;
+                // Mod code shares this JVM's wall clock and monotonic origin.
+                case "currentTimeMillis", "nanoTime", "arraycopy", "identityHashCode" -> Action.PASS;
                 // realpack-r5: the JDK's own answer, run in the mod's frame (the caller's module
                 // picks the logger). No `System.LoggerFinder` provider is on the game's class
                 // path, so it is the default finder's `java.util.logging` logger, whose output
@@ -333,7 +334,7 @@ final class Policy {
                 case "<init>" -> Action.INIT;
                 case "execute", "submit", "getThreadFactory", "setThreadFactory", "shutdown", "isShutdown", "isTerminated",
                         "awaitTermination", "getCorePoolSize" -> Action.GUARD;
-                case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
+                case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.GUARD;
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.GUARD : Action.PASS;
@@ -552,7 +553,12 @@ final class Policy {
                             ? Action.GUARD
                             : name.startsWith("add") || name.equals("getResourceAsStream")
                             ? Action.REFUSE : Action.PASS;
-            case "java/lang/ModuleLayer$Controller", "java/lang/invoke/LambdaMetafactory",
+            case "java/lang/invoke/LambdaMetafactory" ->
+                    name.equals("metafactory") && type.equals("(Ljava/lang/invoke/MethodHandles$Lookup;"
+                            + "Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;"
+                            + "Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+                            ? Action.GUARD : Action.REFUSE;
+            case "java/lang/ModuleLayer$Controller",
                     "java/lang/invoke/MethodHandleProxies", "java/lang/invoke/ConstantBootstraps",
                     "java/lang/constant/DynamicConstantDesc", "java/lang/constant/DirectMethodHandleDesc",
                     "java/lang/constant/MethodHandleDesc" -> Action.REFUSE;
@@ -649,6 +655,22 @@ final class Policy {
         };
     }
 
+    // HotSpot runs in the game's JVM. Keep the original call, including
+    // dynamic dispatch into a user-supplied Clock and Java's null checks.
+    private static boolean liveClock(String owner, String name, String type) {
+        return switch (owner) {
+            case "java/time/ZoneId" -> name.equals("systemDefault") && type.equals("()Ljava/time/ZoneId;");
+            case "java/time/Clock" -> (name.equals("systemUTC") || name.equals("systemDefaultZone"))
+                    && type.equals("()Ljava/time/Clock;");
+            case "java/time/Instant" -> name.equals("now") && type.equals("()Ljava/time/Instant;");
+            case "java/time/LocalDateTime", "java/time/LocalDate", "java/time/LocalTime",
+                    "java/time/ZonedDateTime", "java/time/OffsetDateTime" -> name.equals("now")
+                    && (type.equals("()L" + owner + ";") || type.equals("(Ljava/time/ZoneId;)L" + owner + ";")
+                            || type.equals("(Ljava/time/Clock;)L" + owner + ";"));
+            default -> false;
+        };
+    }
+
     private static Action other(String owner, String name, String type) {
         if (name.startsWith("defineClass") && owner.endsWith("ClassLoader")) return Action.REFUSE;
         if (refusedPackage(owner)) return Action.REFUSE;
@@ -678,6 +700,7 @@ final class Policy {
                 owner.startsWith("java/lang/Thread$Builder")) {
             return name.equals("<init>") ? Action.REFUSE : Action.COUNT;
         }
+        if (owner.startsWith("java/time/") && liveClock(owner, name, type)) return Action.PASS;
         if (owner.startsWith("java/time/") && (name.equals("now") ||
                 owner.equals("java/time/Clock") && (name.startsWith("system") ||
                         name.startsWith("tick") && !name.equals("tick")) ||
