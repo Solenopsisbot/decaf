@@ -449,6 +449,9 @@ impl StdHost {
             }
             invocation.args.iter().for_each(|arg| value(arg, out));
         }
+        for location in self.registered_locations.values() {
+            value(location, out);
+        }
         for entry in &self.registrations {
             value(&entry.value, out);
         }
@@ -1180,6 +1183,13 @@ fn heap_bytes(heap: &JavaHeap, host: &StdHost) -> usize {
         }))
         .chain(std::iter::once(host.guava_tables.estimated_bytes()))
         // Builder rows (review14 R15-1), at what they take (review15 F2).
+        .chain(
+            host.registered_locations
+                .iter()
+                .map(|((registry, id), location)| {
+                    registry.len() + id.len() + value_bytes(location)
+                }),
+        )
         .chain(std::iter::once(host.fabric_rules.estimated_bytes()))
         .chain(std::iter::once(builder_rows_bytes(host)))
         .sum()
@@ -3623,6 +3633,7 @@ mod tests {
             "menu_states",
             "posted_events",
             "registrations",
+            "registered_locations",
             "placement_contexts",
             "placement_arrays",
             "content_builders",

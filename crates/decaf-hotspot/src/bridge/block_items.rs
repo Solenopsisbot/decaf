@@ -130,6 +130,34 @@ impl State {
         Ok(obj)
     }
 
+    /// Promote the existing weak key only after a registration. A fresh
+    /// Identifier with the same spelling cannot replace the first location.
+    pub(super) fn retain_registered_key(
+        &mut self,
+        env: &mut JNIEnv,
+        key: &Value,
+    ) -> Result<(), Fail> {
+        let Some(id) = self.handles.id(key) else {
+            return Ok(());
+        };
+        let Some((location, _)) = self.block_items.locations.get(&id) else {
+            return Ok(());
+        };
+        if self
+            .backend
+            .host()
+            .retain_block_item_location(key, location)
+        {
+            let obj = self.object_for(env, id)?;
+            if obj.is_null() {
+                return Err(Fail::Refuse("collected registered key".into()));
+            }
+            self.pin_for_session(env, id, &obj)?;
+            env.delete_local_ref(obj)?;
+        }
+        Ok(())
+    }
+
     /// Run only after ordinary dispatch, including its counting, placeholder
     /// and lifecycle checks. Restore an original location only when it agrees
     /// with the host's answer. Other registries keep their existing behavior.

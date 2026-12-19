@@ -4777,6 +4777,7 @@ pub struct StdHost {
     io_file_bytes: cow_io::IoFileBytes,
     io_dirs: cow_io::IoDirs,
     registrations: Vec<RegistryEntry>,
+    registered_locations: BTreeMap<(String, String), Value>,
     fabric_rules: fabric_game_rules::State,
     /// Registry keys (`registry/id`) whose declaration was inferred from the
     /// builder calls a registration's value carries. An explicit adapter may
@@ -5365,6 +5366,7 @@ impl StdHost {
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
             registrations: Vec::new(),
+            registered_locations: BTreeMap::new(),
             fabric_rules: fabric_game_rules::State::default(),
             inferred_declarations: BTreeSet::new(),
             content_builders: Default::default(),

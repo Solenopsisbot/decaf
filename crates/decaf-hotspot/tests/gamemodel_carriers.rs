@@ -7862,6 +7862,13 @@ public class BlockItemKeys {{
         var item = new Item(new Item.Properties().setId(pair.item()));
         check(Registry.register(BuiltInRegistries.BLOCK, pair.block(), block) == block, "registered block");
         check(Registry.register(BuiltInRegistries.ITEM, pair.item(), item) == item, "registered item");
+        var b1 = BuiltInRegistries.BLOCK.getKey(block);
+        var b2 = BuiltInRegistries.BLOCK.getKey(block);
+        var i1 = BuiltInRegistries.ITEM.getKey(item);
+        var i2 = BuiltInRegistries.ITEM.getKey(item);
+        if (b1 != first || b1 != b2 || i1 != location || i1 != i2)
+            throw new AssertionError("reverse identity blockKey=" + (b1 == first) +
+              " blockRepeat=" + (b1 == b2) + " itemKey=" + (i1 == location) + " itemRepeat=" + (i1 == i2));
         "#,
         &facts,
     );

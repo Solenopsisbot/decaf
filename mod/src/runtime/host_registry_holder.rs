@@ -615,6 +615,29 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
     Some(id)
 }
 
+impl StdHost {
+    /// MappedRegistry retains the interned key. Only its live Java carrier can
+    /// prove which of several equal Identifier allocations won the first intern.
+    pub fn retain_block_item_location(&mut self, key: &Value, location: &Value) -> bool {
+        let Some((registry, id)) = host_ids::resource_key_parts(key) else {
+            return false;
+        };
+        if !matches!(registry.as_str(), "minecraft:block" | "minecraft:item")
+            || host_ids::identifier_key(location) != Some(&id)
+            || !self
+                .registrations
+                .last()
+                .is_some_and(|entry| entry.registry == registry && entry.id == id)
+        {
+            return false;
+        }
+        self.registered_locations
+            .entry((registry, id))
+            .or_insert_with(|| location.clone());
+        true
+    }
+}
+
 fn registry_call(
     host: &mut StdHost,
     r: &MethodRef,
@@ -743,6 +766,13 @@ fn registry_call(
             let Holding::Entry(entry) = host.registration_holding(registry, value) else {
                 return Some(host.unknown_host_call(r));
             };
+            if matches!(registry, "minecraft:block" | "minecraft:item") {
+                let location = host
+                    .registered_locations
+                    .get(&(entry.registry.clone(), entry.id.clone()))
+                    .cloned();
+                return Some(location.map_or_else(|| host.unknown_host_call(r), Ok));
+            }
             if registry == "minecraft:game_rule"
                 && let Some(identifier) = host.fabric_rules.identifier(value)
             {
@@ -1175,6 +1205,22 @@ mod tests {
             owner: "net/minecraft/core/Registry".into(),
             name: name.into(),
             descriptor: descriptor.into(),
+        }
+    }
+
+    #[test]
+    fn text_alone_cannot_prove_a_registered_block_or_item_location() {
+        for registry in ["minecraft:block", "minecraft:item"] {
+            let mut host = StdHost::with_counted_history();
+            let value = host_ids::identifier("demo", "value");
+            host.record_observed_registry(registry, "demo:entry".into(), value.clone());
+            let get = method(
+                "getKey",
+                "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;",
+            );
+            let receiver = crate::runtime::host_registry::registry(registry);
+            let _ = host.invoke_instance(&get, &receiver, &[value]);
+            assert_eq!(host.unknown_host_call_count(), 1);
         }
     }
 

@@ -5845,6 +5845,18 @@ impl State {
             &arrays,
             literal_rule,
         )?;
+        if matches!(route.member.name.as_str(), "register" | "registerForHolder")
+            && matches!(
+                route.member.owner.as_str(),
+                "net/minecraft/core/Registry"
+                    | "net/minecraft/core/MappedRegistry"
+                    | "net/minecraft/core/DefaultedMappedRegistry"
+            )
+            && placeholder_call(&answer).is_none()
+            && let Some(key) = args.get(usize::from(receiver.is_none()))
+        {
+            self.retain_registered_key(env, key)?;
+        }
         if route.member.name == "buildAndRegister"
             && let [arg] = args.as_slice()
         {
