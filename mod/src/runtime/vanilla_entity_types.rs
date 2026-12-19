@@ -235,8 +235,13 @@ mod tests {
         let mut unique = std::collections::HashSet::new();
         for &id in ENTITY_TYPES {
             let name = id.strip_prefix("minecraft:").unwrap().to_ascii_uppercase();
-            let Value::Host(field) = host.get_static(&member(OWNER, &name, DESC)).unwrap() else {
-                panic!("missing {name}");
+            let result = host.get_static(&member(OWNER, &name, DESC));
+            assert!(
+                matches!(&result, Ok(Value::Host(field)) if field.key() == format!("game/entity_type/{id}")),
+                "wrong field for {name}: {result:?}"
+            );
+            let Ok(Value::Host(field)) = result else {
+                unreachable!()
             };
             assert!(field.is_vanilla_entity_type() && field.canonical());
             assert_eq!(field.class(), None);
