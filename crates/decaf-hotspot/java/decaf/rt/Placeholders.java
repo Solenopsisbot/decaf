@@ -470,6 +470,8 @@ public final class Placeholders {
             @SuppressWarnings("unused") Object bounds = array[index];
             throw used(value, "aastore " + internal(array.getClass().getComponentType()));
         }
+        if (array != null && index >= 0 && index < array.length)
+            GameMixins.check(array.getClass().componentType(), value);
         array[index] = value;
     }
 
@@ -484,6 +486,7 @@ public final class Placeholders {
                 && length <= from.length - srcPos && length <= to.length - destPos) {
             for (int i = srcPos; i < srcPos + length; i++) {
                 if (isPlaceholder(from[i])) throw used(from[i], "java/lang/System#arraycopy");
+                GameMixins.check(to.getClass().componentType(), from[i]);
             }
         }
         System.arraycopy(src, srcPos, dest, destPos, length);
@@ -550,7 +553,7 @@ public final class Placeholders {
         if (type.parameterCount() < 2 || type.parameterType(0).isPrimitive()) {
             return base;
         }
-        MethodHandle target = base.getTarget();
+        MethodHandle target = GameMixins.typeSwitch(base.getTarget(), labels);
         MethodHandle test = MethodHandles.dropArguments(
                 IS_UNKNOWN_CARRIER.asType(MethodType.methodType(boolean.class, type.parameterType(0))),
                 1, type.parameterType(1));

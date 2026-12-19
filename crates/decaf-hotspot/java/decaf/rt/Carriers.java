@@ -858,7 +858,14 @@ public final class Carriers {
 
     /** Called by rewritten {@code instanceof} when {@code operand instanceof UnknownClassCarrier}. */
     public static boolean unknownInstanceOf(Object operand, String targetInternal) {
+        GameMixins.checkName(operand.getClass(), targetInternal);
         return Bridge.carrierInstanceOf(operand, targetInternal);
+    }
+
+    public static Object checkInstanceOf(Object operand, String targetInternal) {
+        if (Placeholders.isPlaceholder(operand)) throw Placeholders.used(operand, "instanceof " + targetInternal);
+        GameMixins.receiver(operand, targetInternal);
+        return operand;
     }
 
     /** Called by rewritten {@code checkcast}: guards both placeholders and unknown-class carriers. */
@@ -866,6 +873,7 @@ public final class Carriers {
         if (Placeholders.isPlaceholder(operand)) {
             throw Placeholders.used(operand, "checkcast " + targetInternal);
         }
+        GameMixins.receiver(operand, targetInternal);
         if (operand instanceof UnknownClassCarrier) {
             Bridge.carrierCheckCast(operand, targetInternal);
         }
@@ -889,6 +897,7 @@ public final class Carriers {
             throw Placeholders.used(operand, "java/lang/Class#isInstance(Ljava/lang/Object;)Z");
         }
         if (operand == null || target.isPrimitive()) return false;
+        GameMixins.check(target, operand);
         if (operand instanceof UnknownClassCarrier) {
             return Bridge.carrierInstanceOf(operand, internal(target));
         }
@@ -906,6 +915,7 @@ public final class Carriers {
         if (target.isPrimitive()) {
             return target.cast(operand);
         }
+        GameMixins.check(target, operand);
         if (operand instanceof UnknownClassCarrier) {
             Bridge.carrierCheckCast(operand, internal(target));
         }

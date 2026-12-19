@@ -398,6 +398,7 @@ public final class Tweaks {
         if (target == null || value == null || value instanceof UnknownClassCarrier || Placeholders.isPlaceholder(value)) return;
         Class<?> source = fromClass ? (Class<?>) value : value.getClass();
         if (target.isAssignableFrom(source)) return;
+        decaf.rt.GameMixins.observe("isAssignableFrom", target, source);
         while (target.isArray() && source.isArray()) {
             target = target.componentType();
             source = source.componentType();
@@ -416,7 +417,10 @@ public final class Tweaks {
             if (!source.isArray()) return;
             source = source.componentType();
         }
-        if (!source.isArray() && !source.isPrimitive()) checkInjection(source, iface, targets);
+        if (!source.isArray() && !source.isPrimitive()) {
+            decaf.rt.GameMixins.checkName(source, iface);
+            checkInjection(source, iface, targets);
+        }
     }
 
     /** A subclass may already implement the interface even if a base lacks it. */
