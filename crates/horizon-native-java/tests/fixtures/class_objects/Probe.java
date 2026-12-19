@@ -35,6 +35,10 @@ public class Probe {
   }
 
   /** One class, one object, whichever producer made it. */
+  public static boolean identityHash() throws Exception {
+    return Foo.class.hashCode() == Class.forName("demo.Probe$Foo").hashCode();
+  }
+
   public static String identity() throws Exception {
     Class<?> literal = Foo.class;
     Class<?> fromObject = new Foo().getClass();
@@ -51,7 +55,6 @@ public class Probe {
         new ArrayList<String>().getClass() == ArrayList.class,
         (Object) Foo.class != (Object) Bar.class,
         !Foo.class.equals(Bar.class),
-        Foo.class.hashCode() == byName.hashCode(),
         new Bar().getClass().getSuperclass() == Foo.class);
   }
 

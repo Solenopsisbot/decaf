@@ -72,9 +72,6 @@ const COUNTED: &[(&str, &[&str])] = &[
 const DEPARTURES: &[(&str, &str)] = &[
     // `String.contentEquals` is not modelled: counted.
     ("cmpEqualsText", "false,false,false,false"),
-    // A comparator's `hashCode` is its identity hash: counted, so two
-    // answer alike.
-    ("cmpHashCodeText", "true,false,false"),
     // The counted sort left the list uncertain, so the size read after it is
     // the counted placeholder, not Java's `5`.
     ("cmpModifiesList", "ConcurrentModificationException:null,0"),
@@ -122,9 +119,10 @@ fn every_rc261_case() {
             &[],
             &mut host,
         );
-        let shown = if matches!(method, "cmpMax" | "cmpConcatLeak") {
+        let shown = if matches!(method, "cmpMax" | "cmpConcatLeak" | "cmpHashCodeText") {
             assert!(
                 matches!(result, Err(NativeError::UnknownValueUsed { ref call }) if (method == "cmpMax" && call.owner == "java/util/Collections" && call.name == "max")
+                || (method == "cmpHashCodeText" && call.owner == "java/lang/Object" && call.name == "hashCode")
                 || (method == "cmpConcatLeak" && call.name == "toString")),
                 "{result:?}"
             );

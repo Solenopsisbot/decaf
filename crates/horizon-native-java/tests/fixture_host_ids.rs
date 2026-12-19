@@ -614,7 +614,23 @@ fn identity_hashes_and_a_key_sort_are_counted() {
             "java/lang/Comparable#<instanceof>(Ljava/lang/Object;)Z",
         ),
     ] {
-        let (_, unknown) = run(&fixture, method);
+        let unknown = if matches!(method, "keyHash" | "tagHash") {
+            let mut host = fixture.jar.seed_host(StdHost::new());
+            let result = fixture.jar.invoke_method(
+                "demo/Probe",
+                method,
+                "()Ljava/lang/String;",
+                None,
+                &mut host,
+            );
+            assert!(
+                matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call }) if call.name == "hashCode"),
+                "{method}: {result:?}"
+            );
+            host.unknown_host_calls()
+        } else {
+            run(&fixture, method).1
+        };
         assert!(
             unknown.iter().any(|(counted, _)| counted == call),
             "{method}: {unknown:?}"

@@ -97,6 +97,9 @@ fn counted_writes_invalidate_warmed_backing_rows() {
             "{name}"
         );
         let refusal = match name {
+            "countedTouchNested_G" | "localTouchNested_G" => {
+                Some(("java/lang/Object", "hashCode", "()I", 1))
+            }
             "subListAdd_G"
             | "syncWriteThrough_G"
             | "syncWriteThroughNoWarm_G"

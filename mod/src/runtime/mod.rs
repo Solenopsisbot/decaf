@@ -5562,6 +5562,20 @@ impl StdHost {
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        // Both the bytecode object-method hook and direct host dispatch
+        // (including a plain new Object()) can reach the counted fallback.
+        // Neither may turn an unknown identity hash or OS flag into zero.
+        if matches!(
+            (r.owner.as_str(), r.name.as_str()),
+            ("java/lang/System", "identityHashCode")
+                | ("java/lang/Object", "hashCode")
+                | (
+                    "io/netty/util/internal/PlatformDependent",
+                    "isLinux" | "isOsx" | "isWindows"
+                )
+        ) {
+            return self.missing_launch_value(r);
+        }
         self.record_counted_host_call(r);
         if self.strict_unknown_host_calls {
             Err(NativeError::UnknownHostCall(r.clone()))
@@ -9588,19 +9602,6 @@ impl Host for StdHost {
             && !self.sandbox_paths
             && !matches!(result_descriptor(&r.descriptor), "V")
         {
-            return self.missing_launch_value(r);
-        }
-        // The bytecode identity-hash path in object_methods.rs reaches
-        // this hook before static host dispatch. Keep its int opaque too.
-        if matches!(
-            (r.owner.as_str(), r.name.as_str()),
-            ("java/lang/System", "identityHashCode")
-                | ("java/lang/Object", "hashCode")
-                | (
-                    "io/netty/util/internal/PlatformDependent",
-                    "isLinux" | "isOsx" | "isWindows"
-                )
-        ) {
             return self.missing_launch_value(r);
         }
         self.unknown_host_call(r)

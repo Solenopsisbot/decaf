@@ -101,14 +101,19 @@ fn run(method: &str) -> (String, Vec<(String, usize)>) {
 
 #[test]
 fn every_producer_answers_one_object_per_class() {
-    // `Foo.class.hashCode() == byName.hashCode()`: `Class`'s identity hash,
-    // which no run can reproduce, is counted (both calls).
+    assert_eq!(run("identity"), ("11111111111".to_owned(), Vec::new()));
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture
+        .jar
+        .invoke_method("demo/Probe", "identityHash", "()Z", None, &mut host);
+    assert!(
+        matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call }) if call.name == "hashCode"),
+        "{result:?}"
+    );
     assert_eq!(
-        run("identity"),
-        (
-            "111111111111".to_owned(),
-            vec![("java/lang/Object#hashCode()I".to_owned(), 2)]
-        )
+        host.unknown_host_calls(),
+        vec![("java/lang/Object#hashCode()I".to_owned(), 2)]
     );
 }
 

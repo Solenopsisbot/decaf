@@ -102,7 +102,14 @@ fn what_the_model_does_not_cover_is_counted() {
     ];
     for (name, expected) in cases {
         let (answer, counted) = run(name);
-        assert!(answer.is_ok(), "{name}: {answer:?}");
+        if name.ends_with("_hash_code") {
+            assert!(
+                matches!(&answer, Err(error) if error.starts_with("UnknownValueUsed") && error.contains("hashCode")),
+                "{name}: {answer:?}"
+            );
+        } else {
+            assert!(answer.is_ok(), "{name}: {answer:?}");
+        }
         assert!(
             counted.iter().any(|call| call == expected),
             "{name} counted {counted:?}"

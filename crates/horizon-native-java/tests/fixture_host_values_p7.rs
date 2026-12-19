@@ -328,10 +328,20 @@ fn a_callback_info_answers_as_the_one_mixin_builds() {
     );
     assert_eq!(strict.unknown, []);
     assert_eq!(strict.result, Value::Int(6));
-    let hash = inject(&fixture, "hash", "()V");
-    assert_eq!(hash.marks, ["true"]);
+    let mut host = StdHost::new();
+    let target = MethodRef {
+        owner: "demo/Target".into(),
+        name: "hash".into(),
+        descriptor: "()V".into(),
+    };
+    let result = fixture
+        .jar
+        .execute_discovered_mixins(&target, None, &[], &mut host);
+    assert!(
+        matches!(result, Err(horizon_native_java::NativeError::UnknownValueUsed { ref call }) if call.name == "hashCode")
+    );
     assert_eq!(
-        hash.unknown,
+        host.unknown_host_calls(),
         [("java/lang/Object#hashCode()I".to_owned(), 2)]
     );
 }

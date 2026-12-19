@@ -234,7 +234,7 @@ public class Probe {
         + list.contains(foo);
   }
 
-  /** The class's own methods, through the interpreter; `Object`'s identity hash is counted. */
+  /** The class's own methods, through the interpreter. */
   public static String ownMethods() {
     Bar a = new Bar(2);
     Bar b = new Bar(2);
@@ -254,8 +254,12 @@ public class Probe {
         + "," + joined(listed)
         + "," + a.compareTo(c)
         + "," + ("" + foo)
-        + "," + String.valueOf(a)
-        + "," + (foo.hashCode() == foo.hashCode());
+        + "," + String.valueOf(a);
+  }
+
+  public static boolean identityHash() {
+    Foo foo = new Foo(9);
+    return foo.hashCode() == foo.hashCode();
   }
 
   /** The elements' own `toString`, run by the jar (a host collection's text cannot run it). */

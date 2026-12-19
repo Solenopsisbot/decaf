@@ -147,7 +147,15 @@ fn an_object_runs_its_own_methods_and_counts_the_identity_hash() {
     let mut host = fixture.jar.seed_host(StdHost::new());
     assert_eq!(
         fixture.text_on(&mut host, "ownMethods"),
-        "true,false,true,62,3038,true,Bar5 Bar3 Bar2 ,Bar5 Bar3 Bar2 ,1,Foo(9),Bar2,true"
+        "true,false,true,62,3038,true,Bar5 Bar3 Bar2 ,Bar5 Bar3 Bar2 ,1,Foo(9),Bar2"
+    );
+    assert_eq!(host.unknown_host_call_count(), 0);
+    let result = fixture
+        .jar
+        .invoke_method("demo/Probe", "identityHash", "()Z", None, &mut host);
+    assert!(
+        matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call }) if call.name == "hashCode"),
+        "{result:?}"
     );
     // `foo.hashCode()` twice: `Object`'s identity hash, which no run can
     // reproduce.
