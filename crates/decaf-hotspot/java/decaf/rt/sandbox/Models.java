@@ -200,6 +200,13 @@ final class Models {
                 || owner.equals(Policy.MIXIN_SERVICE))) {
             return mixinFindClass(loader, owner, desc, args);
         }
+        if (owner.equals("java/lang/Class") && name.equals("getProtectionDomain")) {
+            Class<?> type = (Class<?>) args[0];
+            if (type.getClassLoader() instanceof ModClassLoader mod && mod.fabricSources() != null)
+                return mod.fabricSources().domain(type);
+            // Preserve the existing count on foreign classes and other loaders.
+            return Boundary.counted(owner, name, desc, java.security.ProtectionDomain.class);
+        }
         // Realpack-r20 (Policy.serviceClassExact): a resource read through the Mixin service's
         // class would be Decaf's runtime's; Knot's class reads the loader jar's. Counted.
         if (owner.equals("java/lang/Class") && Boundary.isMixinServiceClass(args[0])) {
@@ -531,6 +538,23 @@ final class Models {
 
     private static Object resource(String name, Object[] args) {
         String path = (String) args[args.length - 1];
+        if (name.equals("getResource")) {
+            Class<?> type = args[0] instanceof Class<?> c ? c : null;
+            Object receiver = type == null ? args[0] : type.getClassLoader();
+            if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
+                // Class.resolveName strips one leading slash or prefixes the package.
+                // A ClassLoader request already names an absolute resource.
+                if (type != null) {
+                    if (path.startsWith("/")) path = path.substring(1);
+                    else if (!type.getPackageName().isEmpty())
+                        path = type.getPackageName().replace('.', '/') + "/" + path;
+                }
+                URL found = mod.fabricSources().resource(mod, path);
+                if (found != null) return found;
+                if (type != null && path.equals(type.getName().replace('.', '/') + ".class"))
+                    throw Bridge.refuse("no exact Fabric class resource for " + type.getName());
+            }
+        }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});

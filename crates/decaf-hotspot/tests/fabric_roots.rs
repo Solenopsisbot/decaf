@@ -17,7 +17,7 @@
 //!    folders) and throws if any holds a host path (the test's work folder, the temp folder,
 //!    Decaf's private archive copies). The launch must be `ran-clean` with nothing counted.
 //! 3. `probe.Counted` takes what stays counted: the file system's `provider`, `getFileStore`
-//!    over a jar path, `Class#getProtectionDomain` (its `CodeSource` location is a host path),
+//!    over a jar path, `Class#getProtectionDomain` on a parent shim,
 //!    the origin's `getPaths`, a built-in's `findPath`, a `null` name, a `Files` call that
 //!    leaves the archive (a copy to a default file-system path), a default path's
 //!    `getFileSystem` and `Files.probeContentType` (the host's type detectors). The launch must
@@ -233,6 +233,103 @@ fn probe_assets() -> Vec<(&'static str, Vec<u8>)> {
         ("assets/roots/textures/x.png", b"PNG".to_vec()),
         ("assets/roots/Beta.txt", b"B".to_vec()),
     ]
+}
+
+#[test]
+fn source_urls_match_knot_for_root_and_extracted_jar() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let loader = inputs.loader.to_str().unwrap();
+    let classes = root.join("classes");
+    let oracle = root.join("oracle");
+    let fixture = Path::new(ROOTS);
+    javac(&[], &[fixture.join("SourceRoutes.java")], &classes);
+    javac(
+        &["-cp", loader],
+        &[
+            fixture.join("RootsOracle.java"),
+            fixture.join("RootLines.java"),
+        ],
+        &oracle,
+    );
+    let bytes = |entry: &str| fs::read(classes.join(entry)).unwrap();
+    let nested = jar(&[
+        ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
+        ("probe/Nested.class", bytes("probe/Nested.class")),
+    ]);
+    let mut entries = vec![
+        ("fabric.mod.json", PROBE_JSON.as_bytes().to_vec()),
+        ("META-INF/jars/rootslib.jar", nested),
+        (
+            "probe/SourceRoutes.class",
+            bytes("probe/SourceRoutes.class"),
+        ),
+        ("probe/Sibling.class", bytes("probe/Sibling.class")),
+    ];
+    let staging = root.join("staging");
+    fs::create_dir(&staging).unwrap();
+    let probe = staging.join(PROBE_FILE);
+    fs::write(&probe, jar(&entries)).unwrap();
+    let asm = asm_jars(&inputs.cp).join(":");
+    let out = Command::new("java")
+        .args([
+            "-cp",
+            &format!("{}:{loader}:{asm}", oracle.display()),
+            "RootsOracle",
+        ])
+        .arg(root)
+        .args([
+            "roots_probe",
+            PROBE_FILE,
+            "roots_lib",
+            "META-INF/jars/rootslib.jar",
+            "probe.SourceRoutes",
+        ])
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let output = String::from_utf8(out.stdout).unwrap();
+    let expected = output
+        .lines()
+        .find_map(|s| s.strip_prefix("KNOT "))
+        .unwrap();
+    eprintln!("KNOT {expected}");
+    assert!(expected.contains("file:/horizon/game/mods/roots%20probe%20caf%C3%A9%20100%25.jar"));
+    assert!(expected.contains("jar:file:/horizon/game/.fabric/processedMods/roots_lib-"));
+    let main = root.join("Probe.java");
+    fs::write(
+        &main,
+        format!(
+            r#"package probe;
+public class Probe implements net.fabricmc.api.ModInitializer {{
+    public void onInitialize() {{
+        try {{
+            String actual = SourceRoutes.render();
+            if (!actual.equals({expected:?})) throw new AssertionError(actual);
+        }} catch (Throwable e) {{ throw new AssertionError(e); }}
+    }}
+}}"#
+        ),
+    )
+    .unwrap();
+    javac(
+        &["-cp", &format!("{loader}:{}", classes.display())],
+        &[main],
+        &classes,
+    );
+    entries.push(("probe/Probe.class", bytes("probe/Probe.class")));
+    fs::write(&probe, jar(&entries)).unwrap();
+    let report = launch(&inputs, "main", &[probe]);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 }
 
 #[test]
@@ -784,13 +881,13 @@ public class Counted implements DedicatedServerModInitializer {
         Path root = container.getRootPath();
         Path json = root.resolve("fabric.mod.json");
         // Each would hand out a host object or path: the provider (its file systems are keyed
-        // by host paths), the file stores (host volumes), the code source location, the
+        // by host paths), the file stores (host volumes), a parent shim code source, the
         // origin's and the container's code source paths; `close` would end the root.
         keep(() -> root.getFileSystem().provider());
         keep(() -> root.getFileSystem().getFileStores());
         keep(() -> { root.getFileSystem().close(); return null; });
         keep(() -> Files.getFileStore(json));
-        keep(() -> Counted.class.getProtectionDomain());
+        keep(() -> net.fabricmc.api.ModInitializer.class.getProtectionDomain());
         keep(() -> container.getOrigin().getPaths());
         keep(() -> ((net.fabricmc.loader.impl.ModContainerImpl) container).getCodeSourcePaths());
         keep(() -> loader.getModContainer("minecraft").get().findPath("x"));

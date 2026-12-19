@@ -469,10 +469,7 @@ final class Policy {
                     name.equals("resolveConstantDesc") ? Action.GUARD : other(owner, name, type);
             case "java/lang/Class" -> switch (name) {
                 case "getResource", "getResourceAsStream" -> Action.MODEL;
-                // realpack-r8: the domain's code source is the jar Decaf's class loader read
-                // (a host URL), and its `toString` prints it with no call of the mod's to count
-                // (concatenation, a logger). Fabric's would name the presented install's jar.
-                case "getProtectionDomain" -> Action.COUNT;
+                case "getProtectionDomain" -> Action.MODEL;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
                 default -> serviceClassExact(name) && !hiddenClassShape(name) ? Action.PASS : Action.GUARD;
@@ -600,6 +597,8 @@ final class Policy {
                     ? Action.COUNT : Action.PASS;
             case "java/util/SplittableRandom" -> name.equals("<init>") && !type.equals("(J)V")
                     ? Action.REFUSE : Action.PASS;
+            case "java/security/ProtectionDomain" -> name.equals("getCodeSource") ? Action.PASS : other(owner, name, type);
+            case "java/security/CodeSource" -> name.equals("getLocation") ? Action.PASS : other(owner, name, type);
             case "java/security/MessageDigest" -> Action.PASS;
             case "java/security/AccessController" -> name.startsWith("doPrivileged") ? Action.PASS : Action.COUNT;
             case "java/util/logging/FileHandler", "java/util/logging/SocketHandler" -> Action.REFUSE;

@@ -232,8 +232,9 @@ Jar-in-Jar mod's too, and the archive is a one-file read-only `JarFiles` path th
 call. It never reaches the model or its epoch. Since realpack-r9 that is an allow-list of exact `Files` members whose
 answers depend on no host clock, time zone or locale (content reads, existence and type tests, `size`, name listings, and
 the changes, which throw); every other `Files` member naming a jar path is counted, times and attributes included.
-`Files.getFileStore`, the file system's `provider`, `getFileStores`, `close` and `Class#getProtectionDomain` stay counted:
-each would reach a host path. The presented install's own files (`/horizon/game/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
+`Files.getFileStore`, the file system's `provider`, `getFileStores`, and `close` stay counted because each would reach a host path.
+Selected Fabric mod classes expose their presented archive URLs through the protection domain and
+resource lookups. Unmapped domains remain counted or refused. The presented install's own files (`/horizon/game/mods/<file>.jar`, `/horizon/game/.fabric/**`) are
 marked unknown in the default model, so calls on them are counted. See
 [fabric.md](fabric.md), "Mod roots".
 

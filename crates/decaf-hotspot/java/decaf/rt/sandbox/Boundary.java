@@ -1468,6 +1468,26 @@ public final class Boundary {
                     Object target = args.length > 1 ? args[1] : null;
                     var decision = reflectionRule(member).decision(target);
                     if (decision.denied) throw Bridge.refuse(memberKey(decision.member));
+                    if (name.equals("invoke") && decision.action == Action.MODEL
+                            && decision.member instanceof Method method && sourceLookup(method.getDeclaringClass(),
+                                    method.getName(), descriptor(method))) {
+                        // Snapshot the array once. Only valid public calls can be
+                        // answered here. Let Method.invoke diagnose invalid shapes.
+                        Object[] supplied = args[2] == null ? new Object[0] : ((Object[]) args[2]).clone();
+                        if (!method.getDeclaringClass().isInstance(target)
+                                || supplied.length != method.getParameterCount()
+                                || (supplied.length == 1 && supplied[0] != null && !(supplied[0] instanceof String))) {
+                            args[2] = supplied;
+                            return (Object) originalArray.invokeExact(args);
+                        }
+                        try {
+                            return Models.invoke(lookup.lookupClass().getClassLoader(),
+                                    internal(method.getDeclaringClass()), method.getName(), descriptor(method),
+                                    supplied.length == 0 ? new Object[]{target} : new Object[]{target, supplied[0]});
+                        } catch (Throwable failure) {
+                            throw new java.lang.reflect.InvocationTargetException(failure);
+                        }
+                    }
                     if (decision.action == Action.MODEL && member instanceof Field field
                             && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
                         // The raw setter never runs. Validate the live copy even on a cached site.
@@ -1596,7 +1616,8 @@ public final class Boundary {
                         }
                     } else if (memberAction(target) != Action.PASS || shim(target.getDeclaringClass())) {
                         if (name.equals("unreflect") && target instanceof Method method
-                                && conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method))) {
+                                && (sourceLookup(method.getDeclaringClass(), method.getName(), descriptor(method))
+                                    || conditionalLibraryMethod(method.getDeclaringClass(), method.getName(), descriptor(method)))) {
                             return guardedHandle(lk, args, method.getDeclaringClass(), method.getName(),
                                     descriptor(method), Modifier.isStatic(method.getModifiers()), memberAction(method));
                         }
@@ -1614,6 +1635,15 @@ public final class Boundary {
                     String type = "";
                     for (Object arg : args) {
                         if (arg instanceof MethodType mt) type = mt.toMethodDescriptorString();
+                    }
+                    // bind takes a receiver, even when that receiver is itself a Class.
+                    if (name.equals("bind") && !mixinLookup && args[1] instanceof Class<?>
+                            && sourceLookup(Class.class, member, type)) {
+                        MethodHandle bound = (MethodHandle) (Object) originalArray.invokeExact(args);
+                        MethodHandle virtual = MethodHandles.dropArguments(bound, 0, Class.class);
+                        Site site = new Site(lk, "java/lang/Class", member, type, Action.MODEL, 0,
+                                virtual, virtual.type(), bound.type());
+                        return site.callSite.dynamicInvoker().bindTo(args[1]);
                     }
                     // H6 review round 2: a handle to `getClass` would see a stand-in stream's
                     // own class. Counted, like the reflective call.
@@ -1641,7 +1671,8 @@ public final class Boundary {
                         }
                     } else if (action(target, member, type) != Action.PASS || shim(target)) {
                         if ((name.equals("findVirtual") || name.equals("findStatic"))
-                                && conditionalLibraryMethod(target, member, type)) {
+                                && (name.equals("findVirtual") && sourceLookup(target, member, type)
+                                    || conditionalLibraryMethod(target, member, type))) {
                             return guardedHandle(lk, args, target, member, type, name.equals("findStatic"), action(target, member, type));
                         }
                         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused,
@@ -2093,6 +2124,13 @@ public final class Boundary {
             }
         }
 
+        private static boolean sourceLookup(Class<?> type, String member, String desc) {
+            return type == Class.class && member.equals("getProtectionDomain")
+                    && desc.equals("()Ljava/security/ProtectionDomain;")
+                    || (type == Class.class || type == ClassLoader.class) && member.equals("getResource")
+                    && desc.equals("(Ljava/lang/String;)Ljava/net/URL;");
+        }
+
         private boolean conditionalLibraryMethod(Class<?> target, String member, String desc) {
             String owner = internal(target);
             // The abstract factory has no INLINE row. Its receiver still selects a mod
@@ -2334,6 +2372,10 @@ public final class Boundary {
             }
 
             MemberDecision decision(Object receiver) {
+                // The public ClassLoader method on the private Fabric implementation
+                // must use the same presented URL as the direct site.
+                if (owner == ClassLoader.class && direct.member.getName().equals("getResource")
+                        && receiver instanceof ModClassLoader mod && mod.fabricSources() != null) return direct;
                 if (direct.denied || !virtual || receiver == null ||
                         receiver.getClass() == owner || !owner.isInstance(receiver)) return direct;
                 return receivers.get(receiver.getClass());
