@@ -6852,10 +6852,10 @@ public class UuidLists {{
     }
 }
 
-/// An immediately consumed validated JSON branch retains both mappings
-/// with no user function call. All other validation still refuses.
+/// Match 26.3 ExtraCodecs.converter(JsonOps.INSTANCE), including both
+/// Dynamic conversions, validation timing, and the original name callback.
 #[test]
-fn counted_validated_json_either_is_registration_only() {
+fn pinned_json_converter_runs_the_original_dfu_pipeline() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
         eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
@@ -6863,7 +6863,7 @@ fn counted_validated_json_either_is_registration_only() {
     };
     let dir = PathBuf::from(dir).canonicalize().unwrap();
     let s = surface();
-    let tag = "counted-json-registration";
+    let tag = "pinned-json-converter";
     let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
         return;
     };
@@ -6928,77 +6928,45 @@ public class JsonFields {{
             &jar,
         )
     };
-    for (name, body, passes) in [
-        (
-            "json_field",
-            r#"if (!validated(JsonFields::dispatch).fieldOf("key").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("key"))) throw new AssertionError();"#,
-            true,
-        ),
-        (
-            "json_name",
-            "validated(JsonFields::dispatch).toString();",
-            false,
-        ),
-        (
-            "json_identity",
-            "validated(JsonFields::dispatch).getClass();",
-            false,
-        ),
-        (
-            "json_list",
-            "validated(JsonFields::dispatch).listOf();",
-            false,
-        ),
-        (
-            "json_data",
-            r#"validated(JsonFields::dispatch).fieldOf("key").codec().parse(JavaOps.INSTANCE, Map.of("key", "value"));"#,
-            false,
-        ),
-    ] {
-        let report = launch(name, body, &facts);
-        let failed = report["failed"].as_array().unwrap();
-        if passes {
-            assert!(failed.is_empty(), "{name}: {report}");
-        } else {
-            assert_eq!(failed.len(), 1, "{name}: {report}");
-            assert!(
-                failed[0].as_str().unwrap().contains(
-                    "unknown value from counted host call com/mojang/serialization/Codec#xmap"
-                ),
-                "{name}: {report}"
-            );
+    let run = launch(
+        "json_codec",
+        r#"
+        Codec<JsonElement> actual = ExtraCodecs.JSON;
+        Codec<JsonElement> reference = Codec.PASSTHROUGH.xmap(
+            v -> v.convert(JsonOps.INSTANCE).getValue(), v -> new Dynamic<>(JsonOps.INSTANCE, v));
+        if (actual != ExtraCodecs.JSON || actual.getClass() != reference.getClass()
+                || !actual.toString().equals(reference.toString()))
+            throw new AssertionError("static JSON codec");
+        var input = Map.of("key", List.of(2, 3));
+        var json = actual.parse(JavaOps.INSTANCE, input).getOrThrow();
+        if (!json.equals(reference.parse(JavaOps.INSTANCE, input).getOrThrow())
+                || actual.parse(JsonOps.INSTANCE, json).getOrThrow() != json
+                || !actual.encodeStart(JavaOps.INSTANCE, json).equals(reference.encodeStart(JavaOps.INSTANCE, json)))
+            throw new AssertionError("DFU JSON conversion");
+        int[] calls = {0};
+        var checked = actual.validate(element -> { calls[0]++; return DataResult.success(element); });
+        if (!validated(JsonFields::dispatch).fieldOf("key").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("key"))
+                || !escaped(JsonFields::dispatch).toString().contains(actual.toString()) || calls[0] != 0)
+            throw new AssertionError("eager validation");
+        if (checked.parse(JsonOps.INSTANCE, json).getOrThrow() != json || calls[0] != 1)
+            throw new AssertionError("deferred validation");
+        try {
+            validated(JsonFields::custom);
+            throw new AssertionError("missed custom name");
+        } catch (AssertionError expected) {
+            if (!"custom name".equals(expected.getMessage())) throw expected;
         }
-        let counts = hotspot_counts(&report);
-        assert_eq!(counts.len(), 3, "{name}: {report}");
-        for member in ["ExtraCodecs#JSON", "Codec#validate", "Codec#xmap"] {
-            assert!(
-                counts
-                    .iter()
-                    .any(|(key, n)| key.contains(member) && *n == 1),
-                "{name}: {report}"
-            );
-        }
-    }
-    for (name, body, meta) in [
-        ("json_plain", "validated(() -> Codec.STRING);", &facts),
-        ("json_custom", "validated(JsonFields::custom);", &facts),
-        ("json_escape", "escaped(JsonFields::dispatch);", &facts),
-        ("json_changed", "validated(JsonFields::dispatch);", &changed),
-    ] {
-        let report = launch(name, body, meta);
-        let failed = report["failed"].as_array().unwrap();
-        assert_eq!(failed.len(), 1, "{name}: {report}");
-        assert!(
-            failed[0].as_str().unwrap().contains(
-                "unknown value from counted host call net/minecraft/util/ExtraCodecs#JSON"
-            ),
-            "{name}: {report}"
-        );
-        let counts = hotspot_counts(&report);
-        assert_eq!(counts.len(), 1, "{name}: {report}");
-        assert!(counts[0].0.contains("ExtraCodecs#JSON"), "{name}: {report}");
-        assert_eq!(counts[0].1, 1, "{name}: {report}");
-    }
+    "#,
+        &facts,
+    );
+    assert_eq!(run["failed"], serde_json::json!([]), "{run}");
+    assert!(hotspot_counts(&run).is_empty(), "{run}");
+    let report = launch("json_changed", "validated(JsonFields::dispatch);", &changed);
+    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 1, "{report}");
+    assert!(counts[0].0.contains("ExtraCodecs#JSON"), "{report}");
+    assert_eq!(counts[0].1, 1, "{report}");
 }
 
 /// A static read still counts on every access. Three DFU defaults may wrap
@@ -7159,11 +7127,10 @@ public class CodecFields {{
     );
     assert_eq!(fields["failed"], serde_json::json!([]), "{fields}");
     let counts = hotspot_counts(&fields);
-    assert_eq!(counts.len(), 7, "{fields}");
+    assert_eq!(counts.len(), 6, "{fields}");
     for (member, expected) in [
         ("LootItemCondition#CODEC", 1),
         ("SoundEvent#DIRECT_CODEC", 5),
-        ("ExtraCodecs#JSON", 1),
         ("FloatProviders#CODEC", 1),
         ("ItemStack#OPTIONAL_CODEC", 2),
         ("PlacementModifier#CODEC", 1),
@@ -7243,12 +7210,6 @@ public class CodecFields {{
             "dfu_sound_data",
             r#"net.minecraft.sounds.SoundEvent.DIRECT_CODEC.fieldOf("event").codec().parse(JavaOps.INSTANCE, Map.of("event", "bad"));"#,
             "SoundEvent#DIRECT_CODEC",
-            &facts,
-        ),
-        (
-            "dfu_json_callback",
-            r#"net.minecraft.util.ExtraCodecs.JSON.validate(element -> { throw new AssertionError(); });"#,
-            "ExtraCodecs#JSON",
             &facts,
         ),
         (

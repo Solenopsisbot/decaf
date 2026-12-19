@@ -392,6 +392,10 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
         && matches!(
             (m.owner.as_str(), m.name.as_str(), m.descriptor.as_str()),
             (
+                "net/minecraft/util/ExtraCodecs",
+                "JSON",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
                 "net/minecraft/world/item/crafting/Recipe$CommonInfo",
                 "MAP_CODEC",
                 "Lcom/mojang/serialization/MapCodec;",

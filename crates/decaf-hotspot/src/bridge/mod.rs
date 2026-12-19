@@ -4391,7 +4391,8 @@ impl State {
     ) -> Result<bool, Fail> {
         // Fabric fdcd7c055 declares Direction.CODEC as EnumCodec<Direction>
         // and has no subclass of EnumCodec. Keep other surfaces counted.
-        if owner == "net/minecraft/core/Direction"
+        if (owner == "net/minecraft/core/Direction"
+            || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
         {
             return Ok(false);
@@ -5593,13 +5594,10 @@ impl State {
         // ItemStack.<clinit> stores the Codec.xmap result at bci 139.
         // The pinned Fabric server completed the five sound field
         // registrations in WoverCodecs$SoundTypeData (bridge.md).
-        // The same launch dereferences ExtraCodecs.JSON when the
-        // default Shogi scope initializes ConstantEffect.
         let registration = matches!(
             (field.owner, field.name),
             ("net/minecraft/core/component/DataComponentPatch", "CODEC")
                 | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
-                | ("net/minecraft/util/ExtraCodecs", "JSON")
                 | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
                 | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
                 | (
@@ -5732,14 +5730,6 @@ impl State {
                 JValue::Bool(placement.into()),
             ],
         )?;
-        if field.owner == "net/minecraft/util/ExtraCodecs" && field.name == "JSON" {
-            env.call_static_method(
-                "decaf/rt/DfuCodecs",
-                "markJsonCodec",
-                "(Ljava/lang/Object;)V",
-                &[JValue::Object(obj)],
-            )?;
-        }
         Ok(())
     }
 

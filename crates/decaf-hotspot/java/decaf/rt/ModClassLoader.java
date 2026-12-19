@@ -792,7 +792,6 @@ public class ModClassLoader extends URLClassLoader {
                         boolean wrapCallback = pluginCallback(mm);
                         var pair = pairRegistration(cm, mm);
                         int tagMapping = tagMappingSite(cls, mm);
-                        var json = jsonRegistration(cls, mm);
                         boolean callerScan = InitializerCaller.matches(cm, mm, e ->
                                 needsCustomRewrite(e) || tweakPlan(cls, e) != null
                                 || e instanceof InvokeInstruction i && fullFields != null
@@ -818,16 +817,6 @@ public class ModClassLoader extends URLClassLoader {
                                         }
                                         if (callerScan && siteOffset == 3 && coe instanceof InvokeInstruction) {
                                             InitializerCaller.guard(cob);
-                                        }
-                                        if (json != null && coe instanceof InvokeInstruction call) {
-                                            if (siteOffset == json.validate()) {
-                                                emitJsonValidation(cob, call);
-                                                return;
-                                            }
-                                            if (siteOffset == json.mapping()) {
-                                                emitCodecMapping(cob, call, null, "jsonMapping");
-                                                return;
-                                            }
                                         }
                                         if (siteOffset == tagMapping && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, null, "tagMapping");
@@ -1680,73 +1669,6 @@ public class ModClassLoader extends URLClassLoader {
         } catch (IllegalAccessException unsupported) {
             return null;
         }
-    }
-
-    private record JsonSite(int validate, int mapping) {}
-
-    // A static helper returns a mapped Either of a getter result and
-    // validated JSON. The intermediate validation cannot escape or be used
-    // in any other expression. All lambda creation and field routing stay.
-    private JsonSite jsonRegistration(String caller, MethodModel method) {
-        if (fullFields == null || method.flags().flagsMask() != (ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC)
-                || !(method.code().orElse(null) instanceof CodeAttribute body)
-                || body.codeLength() != 38 || !hasFabricLoader() || !straightLine(body)) return null;
-        var ins = new ArrayList<Instruction>();
-        for (var e : body) if (e instanceof Instruction i) ins.add(i);
-        if (ins.size() != 10 || ins.get(0).opcode() != Opcode.ALOAD_0
-                || !(ins.get(1) instanceof InvokeInstruction getter) || getter.opcode() != Opcode.INVOKEINTERFACE
-                || !getter.isInterface() || !getter.type().equalsString("()" + TAG_CODEC)
-                || !method.methodType().equalsString("(L" + getter.owner().asInternalName() + ";)" + TAG_CODEC)
-                || !(ins.get(2) instanceof FieldInstruction field) || field.opcode() != Opcode.GETSTATIC
-                || !field.owner().asInternalName().equals("net/minecraft/util/ExtraCodecs")
-                || !field.name().equalsString("JSON") || !field.type().equalsString(TAG_CODEC)
-                || !isShim(field.owner().asInternalName()) || !rewritesField(field)
-                || needsCustomRewrite(field) || sandbox.fastNeeds(field) || tweakPlan(caller, field) != null
-                || !codecCall(ins.get(4), Opcode.INVOKEINTERFACE, true, DFU_CODEC, "validate",
-                        "(Ljava/util/function/Function;)" + TAG_CODEC)
-                || !codecCall(ins.get(5), Opcode.INVOKESTATIC, true, DFU_CODEC, "either",
-                        "(" + TAG_CODEC + TAG_CODEC + ")" + TAG_CODEC)
-                || !codecCall(ins.get(8), Opcode.INVOKEINTERFACE, true, DFU_CODEC, "xmap", Placeholders.MAP_SIG)
-                || ins.get(9).opcode() != Opcode.ARETURN) return null;
-        for (int n : new int[] {4, 5, 8}) {
-            var call = (InvokeInstruction) ins.get(n);
-            if (needsCustomRewrite(call) || sandbox.needsInvoke(call) || sandbox.fastNeeds(call)
-                    || fullFields.routedOwner(call) != null || definesItself(call.owner().asInternalName())
-                    || tweakPlan(caller, call) != null) return null;
-        }
-        String either = "Lcom/mojang/datafixers/util/Either;";
-        String self = "L" + caller + ";";
-        for (int n : new int[] {3, 6, 7}) {
-            if (!(ins.get(n) instanceof InvokeDynamicInstruction fn) || !isLambda(fn)
-                    || !fn.bootstrapMethod().methodName().equals("metafactory")
-                    || !fn.name().equalsString("apply")
-                    || !fn.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")
-                    || fn.bootstrapArgs().size() != 3
-                    || !(fn.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)
-                    || target.kind() != DirectMethodHandleDesc.Kind.STATIC
-                    || !target.owner().descriptorString().equals(n == 7 ? either : self)) return null;
-            String signature = target.lookupDescriptor();
-            if (n == 3 && !signature.equals("(Lcom/google/gson/JsonElement;)Lcom/mojang/serialization/DataResult;")
-                    || n == 6 && !signature.startsWith("(" + either + ")L")
-                    || n == 7 && !(target.methodName().equals("left")
-                            && signature.equals("(Ljava/lang/Object;)" + either))) return null;
-        }
-        // All instructions above have a fixed width in this exact shape.
-        return new JsonSite(14, 32);
-    }
-
-    private static void emitJsonValidation(CodeBuilder code, InvokeInstruction call) {
-        int checker = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
-        int leaf = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
-        var ordinary = code.newLabel();
-        var end = code.newLabel();
-        // Retain the getter result for the original Codec.either instruction.
-        code.astore(checker).astore(leaf).dup().aload(leaf).aload(checker)
-                .invokestatic(ClassDesc.of("decaf.rt.Placeholders"), "jsonValidation",
-                        MethodTypeDesc.of(CD_Object, CD_Object, CD_Object, CD_Object))
-                .dup().ifnull(ordinary).checkcast(call.owner().asSymbol()).goto_(end)
-                .labelBinding(ordinary).pop().aload(leaf).aload(checker).with(call);
-        code.labelBinding(end);
     }
 
     private static boolean codecCall(Instruction ins, Opcode op, boolean iface,

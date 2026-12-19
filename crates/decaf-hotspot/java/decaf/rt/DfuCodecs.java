@@ -587,26 +587,6 @@ public final class DfuCodecs {
         }
     }
 
-    // A JNI marker on a field identity already admitted in this session.
-    private static void markJsonCodec(Object receiver) {
-        SessionSlot slot = activeSession;
-        if (slot == null || slot.loader() != Driver.loader) return;
-        var state = slot.state();
-        synchronized (state.countedCodecFields) {
-            if (state.countedCodecFields.containsKey(receiver)) state.jsonCodec = receiver;
-        }
-    }
-
-    static boolean admittedJsonCodec(Object receiver) {
-        SessionSlot slot = activeSession;
-        if (slot == null || slot.loader() != Driver.loader || receiver == null) return false;
-        var state = slot.state();
-        synchronized (state.countedCodecFields) {
-            if (state.jsonCodec != receiver) return false;
-        }
-        return liveCodecField(receiver) != null;
-    }
-
     private static CodecField liveCodecField(Object receiver) {
         SessionSlot slot = activeSession;
         if (slot == null || slot.loader() != Driver.loader) return null;
@@ -665,6 +645,14 @@ public final class DfuCodecs {
             dataResultCls.getMethod("success", Object.class);
             dataResultCls.getMethod("error", Supplier.class);
             if ("net/minecraft/util/ExtraCodecs".equals(owner)) {
+                if ("JSON".equals(name)) {
+                    return Driver.loader != null && Driver.classFor(EXTRA_CODECS) != null
+                            && pinnedRegistrationDefaults(codecCls) && pinnedMappingDefaults()
+                            && Carriers.pinnedClass(Class.forName("com.mojang.serialization.JsonOps", false, parent),
+                                    "ce4d7acda943591fad22e0e0617acca5e455a038d6e7447aef33c124fa779de7")
+                            && Carriers.pinnedClass(Class.forName("com.mojang.serialization.Dynamic", false, parent),
+                                    "6992b9e61346c376d0bbb65ba6dffb8b2ce2e18fb70e8ee40001178e75df1c7e");
+                }
                 if (!"NON_NEGATIVE_INT".equals(name) && !"POSITIVE_INT".equals(name)) {
                     return false;
                 }
@@ -1034,6 +1022,7 @@ public final class DfuCodecs {
             Class<?> dataResultCls = Class.forName("com.mojang.serialization.DataResult", true, parent);
             if ("net/minecraft/util/ExtraCodecs".equals(owner)) {
                 return switch (name) {
+                    case "JSON" -> jsonConverter(codecCls, parent);
                     case "NON_NEGATIVE_INT" -> getOrBuildNonNegativeIntCodec(codecCls, dataResultCls);
                     case "POSITIVE_INT" -> intRangeWithMessage(
                             codecCls, dataResultCls, 1, Integer.MAX_VALUE, getOrBuildPositiveIntMsgFn());
@@ -4425,6 +4414,39 @@ public final class DfuCodecs {
                         codecCls, dataResultCls, 0, Integer.MAX_VALUE, getOrBuildNonNegativeIntMsgFn());
             }
             return st.nonNegativeIntCodec;
+        }
+    }
+
+    // 26.3 ExtraCodecs.<clinit> 0..6 calls converter(JsonOps.INSTANCE).
+    // Both original lambdas capture exactly one DynamicOps. Delegate the
+    // entire conversion to DFU, including validation and custom ops.
+    private static Object jsonConverter(Class<?> codec, ClassLoader parent) throws Throwable {
+        SessionState state = session();
+        synchronized (state) {
+            if (state.jsonCodec != null) return state.jsonCodec;
+            Object json = Class.forName("com.mojang.serialization.JsonOps", true, parent)
+                    .getField("INSTANCE").get(null);
+            Class<?> ops = Class.forName("com.mojang.serialization.DynamicOps", true, parent);
+            ClassDesc dynamic = ClassDesc.of("com.mojang.serialization.Dynamic");
+            ClassDesc object = ConstantDescs.CD_Object;
+            MethodTypeDesc fn = MethodTypeDesc.of(object, object);
+            MethodHandle decode = defineExactLambda(EXTRA_CODECS, FN_DESC, "apply", fn,
+                    new ClassDesc[] {OPS_DESC}, new Class<?>[] {ops}, (self, mb) -> {
+                        mb.aload(1).checkcast(dynamic);
+                        mb.aload(0).getfield(self, "arg$1", OPS_DESC);
+                        mb.invokevirtual(dynamic, "convert", MethodTypeDesc.of(dynamic, OPS_DESC));
+                        mb.invokevirtual(dynamic, "getValue", MethodTypeDesc.of(object)).areturn();
+                    }, true);
+            MethodHandle encode = defineExactLambda(EXTRA_CODECS, FN_DESC, "apply", fn,
+                    new ClassDesc[] {OPS_DESC}, new Class<?>[] {ops}, (self, mb) -> {
+                        mb.new_(dynamic).dup();
+                        mb.aload(0).getfield(self, "arg$1", OPS_DESC).aload(1);
+                        mb.invokespecial(dynamic, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, OPS_DESC, object));
+                        mb.areturn();
+                    }, true);
+            state.jsonCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+                    codec.getField("PASSTHROUGH").get(null), decode.invoke(json), encode.invoke(json));
+            return state.jsonCodec;
         }
     }
 
