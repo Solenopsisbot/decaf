@@ -1020,6 +1020,7 @@ fn simple_registry_gate() {
 import net.minecraft.core.Registry;
 import net.minecraft.resources.ResourceKey;
 public class BuiltInRegistries {
+    public static final Registry<? extends Registry<?>> REGISTRY = null;
     public interface RegistryBootstrap<T> { Object run(Registry<T> registry); }
     public static native <T> Registry<T> registerSimple(ResourceKey<? extends Registry<T>> key, RegistryBootstrap<T> bootstrap);
 }"#,
@@ -1031,6 +1032,7 @@ public class BuiltInRegistries {
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.*;
+import net.fabricmc.fabric.api.event.registry.RegistryEntryAddedCallback;
 public class Reg {
     static ResourceKey<Registry<Object>> key(String id) {
         return ResourceKey.createRegistryKey(Identifier.fromNamespaceAndPath("regprobe", id));
@@ -1042,7 +1044,21 @@ public class Reg {
             throw new AssertionError("registry changed key identity");
     }
     public static void probe() { BuiltInRegistries.registerSimple(key("extra"), Reg::bootstrap); }
- }"#,
+    public static void hooks() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(key("types"), Reg::bootstrap);
+        RegistryEntryAddedCallback.event(reg).register((raw, id, value) -> { throw new AssertionError(); });
+        Registry.register(reg, Identifier.fromNamespaceAndPath("regprobe", "value"), new Reg());
+        RegistryEntryAddedCallback.event(BuiltInRegistries.REGISTRY).register((raw, id, value) -> { throw new AssertionError(); });
+        probe();
+    }
+    public static void refusal() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(key("types"), Reg::bootstrap);
+        var id = Identifier.fromNamespaceAndPath("regprobe", "absent");
+        if (reg.containsKey(id)) throw new AssertionError("fresh registry");
+        try { FileToIdConverter.json(null); } catch (Throwable expected) { }
+        reg.containsKey(id);
+    }
+}"#,
     );
     let classes = work.join("classes");
     javac(&format!("{}:{}", api.display(), i.cp), &[probe], &classes);
@@ -1054,18 +1070,21 @@ public class Reg {
         "accessWidener v2 official\naccessible class net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap\naccessible method {}\n",
         REGISTER.replace('#', " ").replace('(', " (")
     );
-    fs::write(
-        &jar,
-        zip(vec![
-            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
-            ("probe.accesswidener".into(), widener.into_bytes()),
-            (
-                "fx/Reg.class".into(),
-                fs::read(classes.join("fx/Reg.class")).unwrap(),
-            ),
-        ]),
-    )
-    .unwrap();
+    let write_probe = |meta: &Value| {
+        fs::write(
+            &jar,
+            zip(vec![
+                ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+                ("probe.accesswidener".into(), widener.as_bytes().to_vec()),
+                (
+                    "fx/Reg.class".into(),
+                    fs::read(classes.join("fx/Reg.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+    };
+    write_probe(&meta);
     let main = launch(&i, work, "main", &i.api, &jar, "main");
     assert_eq!(main.counted(REGISTER), 0);
     let server = launch(&i, work, "server", &i.api, &jar, "fabric");
@@ -1099,4 +1118,32 @@ public class Reg {
     fs::write(&unpinned, zip(files)).unwrap();
     let other = launch_report(&i, work, "unpinned", &unpinned, &jar, "main");
     assert_eq!(other.counted(REGISTER), 1, "unpinned registry sync");
+
+    let mut other_probe = meta;
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::hooks"]});
+    write_probe(&other_probe);
+    let hooks = launch(&i, work, "hooks", &i.api, &jar, "main");
+    assert_eq!(hooks.counted(REGISTER), 1, "root listener");
+    assert_eq!(hooks.counted("net/minecraft/core/Registry#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;"),1,"target listener");
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::refusal"]});
+    write_probe(&other_probe);
+    let refused = launch_report(&i, work, "refused", &i.api, &jar, "main");
+    assert_eq!(refused.counted(REGISTER), 0);
+    assert!(
+        refused.report["bridge_refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.to_string().contains("missing file converter prefix")),
+        "{}",
+        refused.report
+    );
+    assert_eq!(
+        refused.counted(
+            "net/minecraft/core/MappedRegistry#containsKey(Lnet/minecraft/resources/Identifier;)Z"
+        ),
+        1,
+        "{}",
+        refused.report
+    );
 }
