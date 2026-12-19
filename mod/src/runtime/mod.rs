@@ -72050,6 +72050,8 @@ mandatory = true
 mod ma3_tests;
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
+#[path = "block_color_collections_26_3.tsv.rs"]
+mod vendored_block_color_collections_26_3_tsv;
 #[path = "bootstrap_clinit_order_26_3.txt.rs"]
 mod vendored_bootstrap_clinit_order_26_3_txt;
 #[path = "bootstrap_clinit_order_26_3_client.txt.rs"]

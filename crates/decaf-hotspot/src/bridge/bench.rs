@@ -2455,6 +2455,125 @@ mod tests {
         std::fs::remove_dir_all(out).unwrap();
     }
 
+    /// w1220-p1: a `Blocks` ColorCollection static is one pinned JVM record of the registry's
+    /// own blocks in record order. `pick` and `asList` answer as 26.3's bodies do (javap):
+    /// `pick(dye)` is the dye's component, `asList()` a fresh Guava list in record order.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_color_collection_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("block_color_collection_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let blocks = "net/minecraft/world/level/block/Blocks";
+            let colors = "net/minecraft/world/level/block/ColorCollection";
+            let dye = "net/minecraft/world/item/DyeColor";
+            let mut read = |field: &str| {
+                env.call_static_method(blocks, format!("$decaf$get${field}"), format!("()L{colors};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+            };
+            let wool = read("WOOL")?;
+            let again = read("WOOL")?;
+            let glass = read("STAINED_GLASS")?;
+            assert!(!is_placeholder(env, &wool) && !is_placeholder(env, &glass));
+            assert!(env.is_same_object(&wool, &again).unwrap());
+            assert!(!env.is_same_object(&wool, &glass).unwrap());
+            let registry = env
+                .call_static_method(
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "$decaf$get$BLOCK",
+                    "()Lnet/minecraft/core/DefaultedRegistry;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let accessors = [
+                ("white", "WHITE", "white"),
+                ("orange", "ORANGE", "orange"),
+                ("lightBlue", "LIGHT_BLUE", "light_blue"),
+                ("red", "RED", "red"),
+                ("black", "BLACK", "black"),
+            ];
+            let list = env
+                .call_method(&wool, "asList", "()Ljava/util/List;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let list2 = env
+                .call_method(&wool, "asList", "()Ljava/util/List;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!env.is_same_object(&list, &list2).unwrap(), "asList is fresh per call");
+            assert_eq!(env.call_method(&list, "size", "()I", &[]).unwrap().i().unwrap(), 16);
+            let guava = env.find_class("com/google/common/collect/RegularImmutableList").unwrap();
+            let class = env.get_object_class(&list).unwrap();
+            assert!(env.is_same_object(&class, &guava).unwrap());
+            let mut seen: Vec<JObject> = Vec::new();
+            for (accessor, constant, color) in accessors {
+                let value = env
+                    .call_method(&wool, accessor, "()Ljava/lang/Object;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(!value.is_null() && !is_placeholder(env, &value));
+                let id = with(|state| state.backend.host().invoke(
+                    &route("net/minecraft/resources/Identifier","fromNamespaceAndPath","(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",RouteKind::Static).member,
+                    &[Value::Ref(Some("minecraft".into())),Value::Ref(Some(format!("{color}_wool")))]
+                ).unwrap());
+                let id = super::super::java_for_or_why(env, id, "Lnet/minecraft/resources/Identifier;")?;
+                let registered = env
+                    .call_method(
+                        &registry,
+                        "getValue",
+                        "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                        &[JValue::Object(&id)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&value, &registered).unwrap(), "{color}");
+                let constant = env
+                    .get_static_field(dye, constant, format!("L{dye};"))
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let picked = env
+                    .call_method(&wool, "pick", format!("(L{dye};)Ljava/lang/Object;"), &[JValue::Object(&constant)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&picked, &value).unwrap(), "pick {color}");
+                let ordinal = env.call_method(&constant, "ordinal", "()I", &[]).unwrap().i().unwrap();
+                let listed = env
+                    .call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(ordinal)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&listed, &value).unwrap(), "asList {color}");
+                assert!(seen.iter().all(|other| !env.is_same_object(&value, other).unwrap()));
+                seen.push(value);
+            }
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            // A null dye is a NullPointerException in Java: refused, never guessed.
+            assert!(
+                env.call_method(&wool, "pick", format!("(L{dye};)Ljava/lang/Object;"), &[JValue::Object(&JObject::null())])
+                    .is_err()
+            );
+            let error = crate::java_error(env);
+            assert!(error.contains("null pick dye"), "{error}");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn wood_record_initializer_identity() {

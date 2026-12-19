@@ -17,9 +17,15 @@ const CREATE: &str = "(Ljava/lang/Object;)Lnet/minecraft/world/level/block/Color
 const PREFIX: &str = "(Lnet/minecraft/world/level/block/ColorCollection;)Lnet/minecraft/world/level/block/ColorCollection;";
 const MAP: &str =
     "(Ljava/util/function/Function;)Lnet/minecraft/world/level/block/ColorCollection;";
+const PICK: &str = "(Lnet/minecraft/world/item/DyeColor;)Ljava/lang/Object;";
+const DYE: &str = "net/minecraft/world/item/DyeColor";
 
 pub(crate) enum Call<'l> {
-    Dyed(Value, Vec<Value>),
+    /// A static root record (`Items.DYED_BUNDLE`, `Blocks.WOOL`): its value, its 16 host
+    /// components in record order and the descriptor each component crosses as.
+    Dyed(Value, Vec<Value>, &'static str),
+    /// `asList()` of a verified record: its 16 components in record order.
+    AsList(Vec<JObject<'l>>),
     Repeat(JObject<'l>),
     Prefix(Vec<JObject<'l>>),
     Map(Vec<JObject<'l>>, JObject<'l>),
@@ -29,11 +35,11 @@ pub(crate) enum Call<'l> {
 impl<'l> Call<'l> {
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         let values = match self {
-            Self::Dyed(value, items) => {
+            Self::Dyed(value, items, component) => {
                 let mut components = Vec::with_capacity(16);
                 for item in items {
                     components.push(retrying(env, |state, env| {
-                        state.encode_value(env, item.clone(), "Lnet/minecraft/world/item/Item;")
+                        state.encode_value(env, item.clone(), component)
                     })?);
                 }
                 let args: Vec<_> = components.iter().map(JValue::Object).collect();
@@ -52,6 +58,40 @@ impl<'l> Call<'l> {
                     state.pin_for_session(env, id, &record)?;
                     Ok(env.new_local_ref(&record)?)
                 });
+            }
+            Self::AsList(values) => {
+                // 26.3 `asList()` (javap): `ImmutableList.builderWithExpectedSize(16)`, then
+                // `this.forEach(builder::add)`, which adds the 16 fields in record order, then
+                // `build()`. The same Guava calls on the same library give the same fresh list.
+                // Never hold the bridge across them.
+                let builder = env
+                    .call_static_method(
+                        "com/google/common/collect/ImmutableList",
+                        "builderWithExpectedSize",
+                        "(I)Lcom/google/common/collect/ImmutableList$Builder;",
+                        &[JValue::Int(16)],
+                    )?
+                    .l()?;
+                for value in values {
+                    let same = env
+                        .call_method(
+                            &builder,
+                            "add",
+                            "(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList$Builder;",
+                            &[JValue::Object(&value)],
+                        )?
+                        .l()?;
+                    env.delete_local_ref(same)?;
+                    env.delete_local_ref(value)?;
+                }
+                return Ok(env
+                    .call_method(
+                        &builder,
+                        "build",
+                        "()Lcom/google/common/collect/ImmutableList;",
+                        &[],
+                    )?
+                    .l()?);
             }
             Self::Repeat(value) => {
                 let args = [JValue::Object(&value); 16];
@@ -112,6 +152,16 @@ impl<'l> Call<'l> {
     }
 }
 
+/// The keys of the static ColorCollection roots: the two `Items` fields Fabric transfer uses,
+/// and every captured `Blocks` ColorCollection field (w1220-p1). Only these may be pinned as
+/// static records; a record from a constructor, `create`, `map` or `prefixWithColor` never is.
+pub(super) fn static_root_key(key: &str) -> bool {
+    matches!(key, "Items.DYED_BUNDLE" | "Items.DYED_SHULKER_BOX")
+        || key
+            .strip_prefix("Blocks.")
+            .is_some_and(|name| StdHost::block_color_ids(name).is_some())
+}
+
 impl State {
     // A marker is not proof of a record. Require the exact linked object in
     // this installation, including its slot generation. These values may be
@@ -128,9 +178,7 @@ impl State {
         let Value::Host(h) = value else {
             return None;
         };
-        if h.kind() != HostKind::ColorCollection
-            || !matches!(h.key(), "Items.DYED_BUNDLE" | "Items.DYED_SHULKER_BOX")
-        {
+        if h.kind() != HostKind::ColorCollection || !static_root_key(h.key()) {
             return None;
         }
         let id = self.handles.id(value)?;
@@ -156,6 +204,32 @@ impl State {
         }
         let value = self.decode_value(env, item, OBJECT)?;
         Door::Host.refuse_placeholder_arguments(&[value])
+    }
+
+    /// The record component `pick(dye)` reads. 26.3 `pick` (javap) switches on
+    /// `ColorCollection$1.$SwitchMap$...DyeColor[dye.ordinal()]` with one case per constant,
+    /// and the capture checked `pick(DyeColor.values()[i])` is component i, which is the
+    /// `DYE_COMPONENTS` order. Only the pinned `DyeColor` class's own constants qualify: a
+    /// null dye (an NPE in Java) or any other object refuses.
+    fn picked_component(&mut self, env: &mut JNIEnv, dye: &JObject) -> Result<&'static str, Fail> {
+        if dye.is_null() {
+            return Err(Fail::Refuse("null pick dye".into()));
+        }
+        // An enum is subclassed only by its own constant bodies, so any instance of the
+        // pinned shim enum is one of its constants.
+        if !self.is_instance_of(env, dye, DYE)? {
+            return Err(Fail::Refuse("pick dye of another class".into()));
+        }
+        // `Enum.name()` is final: the constant's own name, no mod code runs.
+        let name = env
+            .call_method(dye, "name", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let name: String = env.get_string(<&JString>::from(&name))?.into();
+        StdHost::DYE_COMPONENTS
+            .iter()
+            .find(|&&(constant, _, _)| constant == name)
+            .map(|&(_, _, field)| field)
+            .ok_or_else(|| Fail::Refuse("unknown pick dye".into()))
     }
 
     fn color_components<'l>(
@@ -280,6 +354,23 @@ impl State {
                 {
                     transfer::arguments(env, args, 0)?;
                     let value = env.get_field(recv, name, OBJECT)?.l()?;
+                    self.color_component(env, &value)?;
+                    self.backend.host_calls += 1;
+                    return Ok(Some(Produced::GlobalObject(value)));
+                }
+                if (name, desc) == ("asList", "()Ljava/util/List;") {
+                    transfer::arguments(env, args, 0)?;
+                    let values = self.color_components(env, recv)?;
+                    self.backend.host_calls += 1;
+                    return Ok(Some(Produced::Transfer(transfer::Call::Colors(
+                        Call::AsList(values),
+                    ))));
+                }
+                if (name, desc) == ("pick", PICK) {
+                    let args = transfer::arguments(env, args, 1)?;
+                    let dye = env.get_object_array_element(args, 0)?;
+                    let field = self.picked_component(env, &dye)?;
+                    let value = env.get_field(recv, field, OBJECT)?.l()?;
                     self.color_component(env, &value)?;
                     self.backend.host_calls += 1;
                     return Ok(Some(Produced::GlobalObject(value)));
