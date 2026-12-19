@@ -324,6 +324,13 @@ macro_rules! lane {
                 {
                     return Ok(result);
                 }
+                if s.enum_factory(id, &route, &answer) {
+                    let &[raw] = args.as_slice() else {
+                        return Err(Fail::Refuse("missing enum supplier".into()));
+                    };
+                    let supplier = object_for_id(env, raw)?;
+                    return Ok(Produced::FromEnum(answer, Arc::clone(&route.result), supplier));
+                }
                 // The receiver arrives as its handle ID (0 for a static field).
                 Ok(super::produced(&route, id, Some(recv), answer))
             })

@@ -4981,6 +4981,25 @@ impl State {
         }
     }
 
+    // Require the original fact route on either transport. A Java-created
+    // codec, a named call or an unrelated result cannot confer permission.
+    fn enum_factory(&self, id: i32, route: &Route, value: &Value) -> bool {
+        route.kind == RouteKind::Static
+            && route.member.name == "fromEnum"
+            && route.member.owner == STRING_REPRESENTABLE
+            && route.member.descriptor == FROM_ENUM
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && self.facts.try_member(id as usize).is_some_and(|m| {
+                !m.field
+                    && m.is_static
+                    && m.owner == STRING_REPRESENTABLE
+                    && m.name == "fromEnum"
+                    && m.desc == FROM_ENUM
+            })
+            && matches!(value, Value::Host(h) if h.kind() == HostKind::JarObject && h.class() == Some(FRESH_ENUM_CODEC))
+    }
+
     /// Only a real read of a pinned field can retain its counted placeholder
     /// or admit a specific deferred DFU operation. Check the original route
     /// after encoding, with the Java identity in this session.
@@ -5811,6 +5830,7 @@ impl State {
         if let Some(captures) = &captures {
             captures.receiver(env, recv)?;
         }
+        let boxed = args;
         let mut args = match args {
             Some(args) => self.args(env, args, &route.params, captures.as_ref())?,
             None => Vec::new(),
@@ -5924,6 +5944,15 @@ impl State {
             )?
         {
             return Ok(result);
+        }
+        if self.enum_factory(id, &route, &answer) {
+            let operands = boxed.ok_or_else(|| Fail::Refuse("missing enum supplier".into()))?;
+            let supplier = env.get_object_array_element(operands, 0)?;
+            return Ok(Produced::FromEnum(
+                answer,
+                Arc::clone(&route.result),
+                supplier,
+            ));
         }
         Ok(produced(&route, id, stored, answer))
     }
@@ -6887,6 +6916,8 @@ pub(crate) enum Produced<'l> {
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
+    /// A fresh EnumCodec. Verify the factory and linked object after encoding.
+    FromEnum(Value, Arc<str>, JObject<'l>),
     /// This one MapCodec field needs a normally constructed placeholder.
     CountedSettingsField(Value, Arc<str>, i32),
     /// Still a #705 placeholder, eligible only as an unevaluated DFU capture.
@@ -6958,6 +6989,11 @@ fn intern_string<'l>(env: &mut JNIEnv<'l>, text: &str) -> Result<JObject<'l>, Fa
     env.delete_local_ref(fresh)?;
     Ok(interned)
 }
+
+const STRING_REPRESENTABLE: &str = "net/minecraft/util/StringRepresentable";
+const FRESH_ENUM_CODEC: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
+const FROM_ENUM: &str =
+    "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;";
 
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
@@ -7705,6 +7741,44 @@ fn native_object<'l>(
     let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
+            Ok(Produced::FromEnum(value, ty, supplier)) => {
+                if !env
+                    .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")
+                    .and_then(|v| v.z())
+                    .unwrap_or(false)
+                {
+                    native_failure(env, Fail::Refuse("unguarded enum factory".into()), site);
+                    return std::ptr::null_mut();
+                }
+                // Initializing a shim can retry encoding. Invoke the supplier only
+                // once, outside both the retry loop and the session lock.
+                let object = retrying(env, |state, env| {
+                    let object = state.encode_value(env, value.clone(), &ty)?;
+                    let Some(id) = state.handles.id(&value) else {
+                        return Err(Fail::Refuse("unlinked enum codec".into()));
+                    };
+                    let bound = state.object_for(env, id)?;
+                    if state.handles.java_origin(id) || !env.is_same_object(&bound, &object)? {
+                        return Err(Fail::Refuse("invalid enum codec origin".into()));
+                    }
+                    Ok(object)
+                });
+                return match object.and_then(|object| {
+                    env.call_static_method(
+                        "decaf/rt/Carriers",
+                        "initializeEnum",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                        &[JValue::Object(&object), JValue::Object(&supplier)],
+                    )?;
+                    Ok(object)
+                }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),

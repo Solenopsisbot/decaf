@@ -61,7 +61,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *       never inheriting {@code Object}'s versions.</li>
  *   <li>Implements every unimplemented abstract method (including {@code Comparable#compareTo})
  *       and, for library/JDK interfaces, every non-static overridable method via
- *       {@link Bridge#callNamed}.</li>
+ *       {@link Bridge#callNamed}. A verified fromEnum factory result can use three
+ *       inherited Codec field methods for registration.</li>
  *   <li>Implements {@link UnknownClassCarrier} so rewritten mod bytecode routes direct
  *       {@code instanceof}, {@code checkcast}, {@code getClass}, {@code Class#isInstance},
  *       {@code Class#cast}, and pattern switches to Rust instead of answering from the synthetic
@@ -1068,6 +1069,14 @@ public final class Carriers {
             }
 
             Set<String> emitted = new HashSet<>();
+            if (verifiedEnumCodec(spec)) {
+                ClassDesc carrier = ClassDesc.of(name);
+                ClassDesc parent = ClassDesc.of(spec.superclass.getName());
+                cb.withField(ENUM_SOURCE, CD_Object, java.lang.classfile.ClassFile.ACC_PRIVATE | ACC_SYNTHETIC);
+                emitEnumField(cb, carrier, parent, emitted, "fieldOf", ENUM_FIELD);
+                emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_FIELD);
+                emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_OPTIONAL);
+            }
             // 1. Always route Object's toString, equals, hashCode to the host model unless final.
             if (!finals.contains(TO_STRING)) {
                 emitted.add(TO_STRING);
@@ -1145,6 +1154,125 @@ public final class Carriers {
             if (il != null && il != base && il != platform) return il;
         }
         return base;
+    }
+
+    private static final String ENUM_SOURCE = "decaf$fromEnum";
+    private static final String ENUM_CODEC = "net/minecraft/util/StringRepresentable$EnumCodec";
+    private static final String ENUM_FIELD =
+            "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;";
+    private static final String ENUM_OPTIONAL =
+            "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
+
+    private record EnumSource(ClassLoader loader, Enum<?>[] values) {}
+
+    // The pinned 26.3 fromEnumWithMapping calls get once before it builds
+    // the resolver. Up to 16 entries the resolver captures the array and
+    // does not call getSerializedName until a lookup. Keep that same array.
+    private static void initializeEnum(Object receiver, Object supplier) throws ReflectiveOperationException {
+        Class<?> carrier = receiver.getClass();
+        Spec spec = NAME_OWNERS.get(carrier.getName());
+        if (Driver.loader == null
+                || spec == null || CACHE.get(spec) != carrier || spec.epoch != factsEpoch()
+                || !verifiedEnumCodec(spec) || !(supplier instanceof java.util.function.Supplier<?> get)
+                || Placeholders.isPlaceholder(supplier)) {
+            throw new Refused("unverified enum codec factory");
+        }
+        Object result = get.get();
+        Class<?> type = load("net/minecraft/util/StringRepresentable");
+        if (!(result instanceof Enum<?>[] values) || !type.arrayType().isInstance(values)
+                || values.length > 16) {
+            throw new Refused("unsupported StringRepresentable enum lookup");
+        }
+        var source = carrier.getDeclaredField(ENUM_SOURCE);
+        source.setAccessible(true);
+        source.set(receiver, new EnumSource(Driver.loader, values));
+    }
+
+    /** The generated field overrides run only on a live factory result.
+     * Other receivers take the original callNamed path with its thread gate. */
+    public static boolean enumField(Object receiver, Object source, String name) {
+        if (!Bridge.isDispatchThread() || decaf.rt.sandbox.ModThreads.inTaskWindow()
+                || !(source instanceof EnumSource origin)
+                || Driver.loader == null || origin.loader() != Driver.loader || name == null
+                || !(receiver instanceof UnknownClassCarrier)) return false;
+        Class<?> carrier = receiver.getClass();
+        Spec spec = NAME_OWNERS.get(carrier.getName());
+        return spec != null && CACHE.get(spec) == carrier && spec.epoch == factsEpoch();
+    }
+
+    public static boolean enumOptional(Object receiver, Object source, String name, Object fallback) {
+        return enumField(receiver, source, name) && fallback instanceof Enum<?> value
+                && !Placeholders.isPlaceholder(value)
+                && value.getDeclaringClass().getClassLoader() == Driver.loader
+                && load("net/minecraft/util/StringRepresentable").isInstance(value);
+    }
+
+    // Check the precise descriptor, excluding the two fieldOf bridges
+    // returning MapEncoder or MapDecoder.
+    private static boolean enumDefault(Class<?> type, Class<?> codec, String name, String sig) {
+        for (Method method : type.getMethods()) {
+            if (method.getName().equals(name) && descriptor(method).equals(sig)) {
+                return method.isDefault() && !method.isBridge() && method.getDeclaringClass() == codec;
+            }
+        }
+        return false;
+    }
+
+    // The direct superclass resolves these signatures to Codec's defaults.
+    private static boolean verifiedEnumCodec(Spec spec) {
+        Class<?> type = spec.superclass;
+        if (!spec.unknownClass || !spec.interfaces.isEmpty() || !internal(type).equals(ENUM_CODEC)) {
+            return false;
+        }
+        try {
+            Class<?> codec = load("com/mojang/serialization/Codec");
+            Class<?> parent = load("net/minecraft/util/StringRepresentable$StringRepresentableCodec");
+            if (type != load(ENUM_CODEC) || codec == null || parent == null
+                    || type.getSuperclass() != parent || parent.getSuperclass() != Object.class
+                    || type.getInterfaces().length != 0 || !Arrays.equals(parent.getInterfaces(), new Class<?>[]{codec})
+                    || !isShim(type) || !isShim(parent) || !isShim(load("net/minecraft/util/StringRepresentable"))
+                    || !pinnedClass(load("net/minecraft/util/StringRepresentable"),
+                            "c931e696889f6f6fe58900790c7a25b4359596160cfaed036617ed63e855541d")
+                    || !pinnedClass(type, "82cea69cb89b41c18bb7655b58ce01828363283febaef41266b62bd00622d444")
+                    || !pinnedClass(parent, "3bd6efd5e024b616c53ed33944d3d701664583825d091787a9a6145004e6b0af")
+                    || !DfuCodecs.pinnedRegistrationDefaults(codec) || !DfuCodecs.pinnedMappingDefaults()) {
+                return false;
+            }
+            return enumDefault(type, codec, "fieldOf", ENUM_FIELD)
+                    && enumDefault(type, codec, "optionalFieldOf", ENUM_FIELD)
+                    && enumDefault(type, codec, "optionalFieldOf", ENUM_OPTIONAL);
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    private static void emitEnumField(ClassBuilder cb, ClassDesc carrier, ClassDesc parent,
+            Set<String> emitted, String method, String sig) {
+        emitted.add(method + sig);
+        MethodTypeDesc mt = MethodTypeDesc.ofDescriptor(sig);
+        boolean hasDefault = mt.parameterCount() == 2;
+        ClassDesc guard = ClassDesc.of("decaf.rt.Carriers");
+        cb.withMethodBody(method, mt, ACC_PUBLIC, code -> {
+            var ordinary = code.newLabel();
+            code.aload(0).aload(0).getfield(carrier, ENUM_SOURCE, CD_Object).aload(1);
+            if (hasDefault) {
+                code.aload(2).invokestatic(guard, "enumOptional",
+                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_String, CD_Object));
+            } else {
+                code.invokestatic(guard, "enumField",
+                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object, CD_String));
+            }
+            code.ifeq(ordinary);
+            code.aload(0).aload(1);
+            if (hasDefault) code.aload(2);
+            code.invokespecial(parent, method, mt).areturn();
+            code.labelBinding(ordinary);
+            code.ldc("com/mojang/serialization/Codec").ldc(method).ldc(sig)
+                    .aload(0).invokestatic(BRIDGE, "arg", ARG);
+            boxArgs(code, mt, 1);
+            code.invokestatic(BRIDGE, "callNamed", CALL_NAMED);
+            unbox(code, mt.returnType());
+        });
     }
 
     private static void emitInterfaceMethods(ClassBuilder cb, Class<?> iface, boolean includeDefaults,
@@ -1256,6 +1384,7 @@ public final class Carriers {
         protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             return switch (name) {
                 case "decaf.rt.Bridge" -> Bridge.class;
+                case "decaf.rt.Carriers" -> Carriers.class;
                 case "decaf.rt.HostCarrier" -> HostCarrier.class;
                 case "decaf.rt.UnknownClassCarrier" -> UnknownClassCarrier.class;
                 case "decaf.rt.Refused" -> Refused.class;

@@ -13349,3 +13349,149 @@ fn codecs_r5_overridden_method_reference_observations() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+#[test]
+fn fresh_enum_codec_optional_requires_a_verified_receiver() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "from-enum-optionals";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/EnumFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.StringRepresentable;
+@SuppressWarnings({{"rawtypes", "unchecked"}})
+public class EnumFields {{
+    static int names, effects;
+    static Mode[] effectful() {{ effects++; return Mode.values(); }}
+    public enum Mode implements StringRepresentable {{
+        AUTO, MANUAL;
+        @Override public String getSerializedName() {{ names++; return name(); }}
+    }}
+    private record Entry(Mode mode) {{}}
+    private static Codec<Mode> mode() {{ return StringRepresentable.fromEnum(Mode::values); }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let report = launch(
+        "enum_optional",
+        r#"int[] calls = new int[1];
+          StringRepresentable.fromEnum(() -> { calls[0]++; return Mode.values(); }).fieldOf("captured");
+          StringRepresentable.fromEnum(EnumFields::effectful).fieldOf("first");
+          StringRepresentable.fromEnum(EnumFields::effectful).fieldOf("second");
+          RuntimeException expected = new RuntimeException();
+          try {
+              StringRepresentable.<Mode>fromEnum(() -> { throw expected; });
+              throw new AssertionError("supplier skipped");
+          } catch (RuntimeException actual) {
+              if (actual != expected) throw new AssertionError("supplier exception changed");
+          }
+          if (calls[0] != 1 || effects != 2 || names != 0) throw new AssertionError("supplier timing");
+          Codec<Mode> codec = mode();
+          if (codec == mode()) throw new AssertionError("shared factory result");
+          MapCodec<Mode> required = codec.fieldOf("must");
+          MapCodec<java.util.Optional<Mode>> absent = codec.optionalFieldOf("maybe");
+          // DFU can expose the same key from both its encoder and decoder.
+          // Compare complete key streams with the same pinned parent defaults.
+          if (!required.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.fieldOf("must").keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong required field");
+          if (!absent.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.optionalFieldOf("maybe").keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong absent field");
+          if (!absent.codec().parse(JavaOps.INSTANCE, java.util.Map.of()).getOrThrow().isEmpty())
+              throw new AssertionError("absent optional field");
+          MapCodec<Mode> field = codec.optionalFieldOf("mode", Mode.AUTO);
+          if (!field.keys(JavaOps.INSTANCE).toList().equals(
+                  Codec.INT.optionalFieldOf("mode", 1).keys(JavaOps.INSTANCE).toList()))
+              throw new AssertionError("wrong optional field");
+          MapCodec<Entry> map = RecordCodecBuilder.mapCodec(i ->
+              i.group(field.forGetter(Entry::mode)).apply(i, Entry::new));
+          if (!map.keys(JavaOps.INSTANCE).toList().contains("mode"))
+              throw new AssertionError("missing registration");"#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert!(hotspot_counts(&report).is_empty(), "{report}");
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    for (name, body, member, surface) in [
+        (
+            "enum_optional_wrong_default",
+            r#"((Codec) mode()).optionalFieldOf("mode", "auto");"#,
+            optional,
+            &facts,
+        ),
+        (
+            "enum_optional_other",
+            r#"mode().lenientOptionalFieldOf("mode");"#,
+            "com/mojang/serialization/Codec#lenientOptionalFieldOf(",
+            &facts,
+        ),
+        (
+            "enum_required_unpinned",
+            r#"mode().fieldOf("mode");"#,
+            "com/mojang/serialization/Codec#fieldOf(",
+            &changed,
+        ),
+        (
+            "enum_optional_simple_unpinned",
+            r#"mode().optionalFieldOf("mode");"#,
+            optional,
+            &changed,
+        ),
+        (
+            "enum_optional_unpinned",
+            r#"mode().optionalFieldOf("mode", Mode.AUTO);"#,
+            optional,
+            &changed,
+        ),
+        (
+            "enum_optional_data",
+            r#"mode().optionalFieldOf("mode", Mode.AUTO).codec().parse(
+            JavaOps.INSTANCE, java.util.Map.of("mode", "auto"));"#,
+            "StringRepresentable$StringRepresentableCodec#decode(",
+            &facts,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        let counts = hotspot_counts(&report);
+        assert_eq!(failed.len(), 1, "{name} {report}");
+        assert_eq!(counts.len(), 1, "{name} {report}");
+        assert!(
+            counts.iter().any(|(k, v)| k.contains(member) && *v == 1),
+            "{name} {report}"
+        );
+    }
+}
