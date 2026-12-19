@@ -40,9 +40,10 @@
 //! **`java` and `minecraft`** are the loader's `BuiltinModMetadata` (see
 //! `builtin_metadata`).
 //!
-//! **Version:** `getVersion()` is a `SemanticVersion` object for the texts
-//! `fabric_version.rs` has an oracle row for, and counted for every other text (the loader
-//! answers those with a `StringVersion`, which is not modelled).
+//! **Version:** `getVersion()` is a `SemanticVersion` object for every ASCII text
+//! `fabric_version.rs` `parse` accepts (the texts the loader's parser turns into a
+//! `SemanticVersion`), and counted for every other text (the loader answers those with a
+//! `StringVersion`, which is not modelled).
 //!
 //! **Counted, not answered:** iterating a custom object or array
 //! (`serde_json` here keeps object keys sorted, not in file order),
@@ -828,7 +829,9 @@ impl StdHost {
     /// `java.specification.version`; its name is `java.vm.name`, which
     /// depends on the JDK's vendor, so it is counted. `minecraft`'s name is
     /// `Minecraft` and its version the game version a caller seeded (counted
-    /// without one).
+    /// without one, and when it is not a release id or is `2.0`: the loader
+    /// normalizes the game's own version id before parsing it, see
+    /// [`crate::runtime::fabric_version::game_version_value`]).
     fn builtin_metadata(
         &mut self,
         r: &MethodRef,
@@ -849,7 +852,7 @@ impl StdHost {
                 } else {
                     self.game_version
                         .as_deref()
-                        .and_then(crate::runtime::fabric_version::version_value)
+                        .and_then(crate::runtime::fabric_version::game_version_value)
                 }
             }
             ("getName", "()Ljava/lang/String;") if id == "minecraft" => Some(text("Minecraft")),
