@@ -247,6 +247,38 @@ public final class Probe {
         return "continued";
     }
 
+    public static String directMillis() throws Throwable {
+        return "" + System.currentTimeMillis();
+    }
+
+    public static String reflectMillis() throws Throwable {
+        return "" + System.class.getMethod("currentTimeMillis").invoke(null);
+    }
+
+    public static String handleMillis() throws Throwable {
+        return "" + (long) MethodHandles.lookup().findStatic(System.class, "currentTimeMillis", MethodType.methodType(long.class)).invokeExact();
+    }
+
+    public static String referenceMillis() throws Throwable {
+        return "" + ((java.util.function.LongSupplier) System::currentTimeMillis).getAsLong();
+    }
+
+    public static String directNanos() throws Throwable {
+        return "" + System.nanoTime();
+    }
+
+    public static String reflectNanos() throws Throwable {
+        return "" + System.class.getMethod("nanoTime").invoke(null);
+    }
+
+    public static String handleNanos() throws Throwable {
+        return "" + (long) MethodHandles.lookup().findStatic(System.class, "nanoTime", MethodType.methodType(long.class)).invokeExact();
+    }
+
+    public static String referenceNanos() throws Throwable {
+        return "" + ((java.util.function.LongSupplier) System::nanoTime).getAsLong();
+    }
+
     public static String time() {
         long before = System.nanoTime();
         long millis = System.currentTimeMillis();
@@ -597,10 +629,6 @@ public final class Probe {
 
     public static String reflectedProcess() throws Exception {
         return "" + (ProcessBuilder.class.getMethod("start").invoke(new ProcessBuilder()) == null);
-    }
-
-    public static String reflectedTime() throws Exception {
-        return "" + System.class.getMethod("currentTimeMillis").invoke(null);
     }
 
     public static String reflectionOnMod() throws Exception {

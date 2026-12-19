@@ -1,7 +1,7 @@
 package decaf.rt;
 
 import static java.lang.constant.ConstantDescs.CD_boolean;
-import static java.lang.constant.ConstantDescs.CD_long;
+import static java.lang.constant.ConstantDescs.CD_String;
 import static java.lang.constant.ConstantDescs.CD_void;
 
 import decaf.rt.sandbox.ClassInputs;
@@ -118,11 +118,11 @@ public final class CacheProbe {
         Path mod = root.resolve("clock.jar");
         Path facts = root.resolve("clock-facts");
         var classFile = ClassFile.of();
-        var longResult = MethodTypeDesc.of(CD_long);
+        var stringResult = MethodTypeDesc.of(CD_String);
         byte[] caller = classFile.build(ClassDesc.of("cacheprobe.Clock"), cb -> cb
-                .withMethodBody("call", longResult, ClassFile.ACC_STATIC,
-                        code -> code.invokestatic(ClassDesc.of("java.lang.System"), "currentTimeMillis",
-                                longResult).lreturn()));
+                .withMethodBody("call", stringResult, ClassFile.ACC_STATIC,
+                        code -> code.invokestatic(ClassDesc.of("java.lang.System"), "lineSeparator",
+                                stringResult).areturn()));
         if (!Files.exists(mod)) makeJar(mod, "cacheprobe/Clock.class", caller);
         if (!Files.exists(facts)) Files.createFile(facts);
         byte[] result = transform(mod, facts, caller, Integer.parseInt(args[1]));

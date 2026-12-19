@@ -228,11 +228,12 @@ final class Policy {
         return switch (owner) {
             case "java/lang/System" -> switch (name) {
                 case "getenv", "getProperty", "getProperties", "setProperty", "clearProperty",
-                        "setProperties", "currentTimeMillis", "nanoTime", "lineSeparator" -> Action.MODEL;
+                        "setProperties", "lineSeparator" -> Action.MODEL;
                 case "load", "loadLibrary", "setIn", "setOut", "setErr", "setSecurityManager",
                         "console", "in", "out", "err" -> Action.REFUSE;
                 case "exit", "gc", "runFinalization" -> Action.COUNT;
-                case "arraycopy", "identityHashCode" -> Action.PASS;
+                // Mod code shares this JVM's wall clock and monotonic origin.
+                case "currentTimeMillis", "nanoTime", "arraycopy", "identityHashCode" -> Action.PASS;
                 // realpack-r5: the JDK's own answer, run in the mod's frame (the caller's module
                 // picks the logger). No `System.LoggerFinder` provider is on the game's class
                 // path, so it is the default finder's `java.util.logging` logger, whose output
