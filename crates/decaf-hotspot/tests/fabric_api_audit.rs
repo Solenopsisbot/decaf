@@ -1003,3 +1003,100 @@ fn block_entity_builder_snapshots_and_lookup_registration() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn simple_registry_gate() {
+    const REGISTER: &str = "net/minecraft/core/registries/BuiltInRegistries#registerSimple(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap;)Lnet/minecraft/core/Registry;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let work = w.path();
+    // Compile against the widened ABI used by mods. Neither this class nor
+    // its SAM is packaged or placed on the launch class path.
+    let api = work.join("widened");
+    let source = write(
+        &work.join("api/net/minecraft/core/registries/BuiltInRegistries.java"),
+        r#"package net.minecraft.core.registries;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.ResourceKey;
+public class BuiltInRegistries {
+    public interface RegistryBootstrap<T> { Object run(Registry<T> registry); }
+    public static native <T> Registry<T> registerSimple(ResourceKey<? extends Registry<T>> key, RegistryBootstrap<T> bootstrap);
+}"#,
+    );
+    javac(&i.cp, &[source], &api);
+    let probe = write(
+        &work.join("src/fx/Reg.java"),
+        r#"package fx;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.*;
+public class Reg {
+    static ResourceKey<Registry<Object>> key(String id) {
+        return ResourceKey.createRegistryKey(Identifier.fromNamespaceAndPath("regprobe", id));
+    }
+    static Object bootstrap(Registry<Object> r) { throw new AssertionError("eager bootstrap"); }
+    public static void mainProbe() {
+        var k = key("types");
+        if (BuiltInRegistries.registerSimple(k, Reg::bootstrap).key() != k)
+            throw new AssertionError("registry changed key identity");
+    }
+    public static void probe() { BuiltInRegistries.registerSimple(key("extra"), Reg::bootstrap); }
+ }"#,
+    );
+    let classes = work.join("classes");
+    javac(&format!("{}:{}", api.display(), i.cp), &[probe], &classes);
+    let meta = json!({"schemaVersion":1,"id":"regprobe","version":"1","depends":{"fabric-api":"*"},
+        "accessWidener":"probe.accesswidener",
+        "entrypoints":{"main":["fx.Reg::mainProbe"],"server":["fx.Reg::probe"],"preLaunch":["fx.Reg::probe"]}});
+    let jar = work.join("fixture.jar");
+    let widener = format!(
+        "accessWidener v2 official\naccessible class net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap\naccessible method {}\n",
+        REGISTER.replace('#', " ").replace('(', " (")
+    );
+    fs::write(
+        &jar,
+        zip(vec![
+            ("fabric.mod.json".into(), meta.to_string().into_bytes()),
+            ("probe.accesswidener".into(), widener.into_bytes()),
+            (
+                "fx/Reg.class".into(),
+                fs::read(classes.join("fx/Reg.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let main = launch(&i, work, "main", &i.api, &jar, "main");
+    assert_eq!(main.counted(REGISTER), 0);
+    let server = launch(&i, work, "server", &i.api, &jar, "fabric");
+    assert_eq!(server.counted(REGISTER), 1);
+    let early = launch(&i, work, "early", &i.api, &jar, "preLaunch");
+    assert_eq!(early.counted(REGISTER), 1);
+
+    let mut archive = ZipArchive::new(fs::File::open(&i.api).unwrap()).unwrap();
+    let mut files = Vec::new();
+    let mut changed = false;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).unwrap();
+        if entry.is_dir() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("META-INF/jars/fabric-registry-sync-v0-") && name.ends_with(".jar") {
+            // Add one byte to the EOCD comment, leaving all entries intact.
+            assert!(bytes.ends_with(&[0, 0]));
+            let n = bytes.len();
+            bytes[n - 2] = 1;
+            bytes.push(b'x');
+            changed = true;
+        }
+        files.push((name, bytes));
+    }
+    assert!(changed);
+    let unpinned = work.join("repacked.jar");
+    fs::write(&unpinned, zip(files)).unwrap();
+    let other = launch_report(&i, work, "unpinned", &unpinned, &jar, "main");
+    assert_eq!(other.counted(REGISTER), 1, "unpinned registry sync");
+}
