@@ -56,6 +56,42 @@ public final class FactoryBlock extends Block {
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     public static final IntegerProperty PHASE = IntegerProperty.create("phase", 0, 2);
 
+    public static class Parent extends Block {
+        public static final BooleanProperty LIGHT = ACTIVE;
+        public static final IntegerProperty LEVEL = PHASE;
+
+        public Parent(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(LIGHT);
+        }
+    }
+
+    public static final class Child extends Parent implements net.minecraft.world.level.block.EntityBlock {
+        public Child(BlockBehaviour.Properties properties) {
+            super(properties);
+            BlockState first = getStateDefinition().any();
+            if (first == first.setValue(LIGHT, false) || first == first.setValue(LEVEL, 2)) {
+                throw new AssertionError("parent and child declarations");
+            }
+        }
+
+        @Override
+        public net.minecraft.world.level.block.entity.BlockEntity newBlockEntity(
+                net.minecraft.core.BlockPos pos, BlockState state) {
+            return null;
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            super.createBlockStateDefinition(builder);
+            builder.add(LEVEL);
+        }
+    }
+
     public static void badConstants() {
         EnumProperty.create("duplicate", Mode.class, Mode.ON, Mode.ON);
     }

@@ -126,7 +126,14 @@ fn small_int(code: &mut &[u8]) -> Option<usize> {
 
 /// Exact javac varargs form of builder.add(P0, ..., Pn). Reject calls
 /// through helpers, missing/duplicate array slots, branches and handlers.
-fn declaration_fields<'a>(class: &'a ClassFile, method: &Method) -> Option<Vec<&'a MethodRef>> {
+fn declaration_fields(
+    host: &StdHost,
+    classes: &[&ClassFile],
+    depth: usize,
+    method: &Method,
+) -> Option<Vec<PropertySource>> {
+    let class = *classes.get(depth)?;
+    let mut fields = Vec::new();
     if !matches!(method.access, 0x01 | 0x04 | 0x11 | 0x14)
         || !class
             .exception_handlers("createBlockStateDefinition", OVERRIDE)
@@ -145,7 +152,21 @@ fn declaration_fields<'a>(class: &'a ClassFile, method: &Method) -> Option<Vec<&
         if call.owner != class.super_name
             || call.name != "createBlockStateDefinition"
             || call.descriptor != OVERRIDE
-            || !vanilla_block_state_definers::is_block_class(&call.owner)
+        {
+            return None;
+        }
+        if let Some(parent) = classes.get(depth + 1) {
+            // Resolve the invokespecial against the immediate superclass.
+            // Recheck its entire body and resolve its own field owners.
+            if parent.name != call.owner {
+                return None;
+            }
+            let inherited = parent
+                .methods
+                .iter()
+                .find(|m| m.name == call.name && m.descriptor == OVERRIDE)?;
+            fields = declaration_fields(host, classes, depth + 1, inherited)?;
+        } else if !vanilla_block_state_definers::is_block_class(&call.owner)
             || vanilla_block_state_definers::adds_properties(&call.owner)
         {
             return None;
@@ -158,13 +179,14 @@ fn declaration_fields<'a>(class: &'a ClassFile, method: &Method) -> Option<Vec<&
     {
         return None;
     }
-    let mut fields = Vec::with_capacity(size);
+    fields.reserve(size);
     for slot in 0..size {
         code = code.strip_prefix(&[0x59])?;
         if small_int(&mut code)? != slot {
             return None;
         }
-        fields.push(class.field_ref_cached(index(&mut code, 0xb2)?).ok()?);
+        let field = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
+        fields.push(property_source(host, classes, class, field)?);
         code = code.strip_prefix(&[0x53])?;
     }
     let add = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
@@ -229,7 +251,15 @@ fn property_source(
                 },
             });
         }
-        if !current.meta.interfaces.is_empty() {
+        // 26.3 EntityBlock has three methods and neither fields nor
+        // superinterfaces, so it cannot shadow a superclass property.
+        const ENTITY_BLOCK: &str = "net/minecraft/world/level/block/EntityBlock";
+        if current.meta.interfaces.iter().any(|name| {
+            name != ENTITY_BLOCK
+                || host.is_neoforge_game_classes()
+                || host.linked_classes.contains_key(ENTITY_BLOCK)
+                || !host.pack_mixin_configs(ENTITY_BLOCK).is_empty()
+        }) {
             return None;
         }
     }
@@ -315,16 +345,13 @@ impl HostContext<'_, '_> {
                     .iter()
                     .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
             {
-                selected = Some((file, method));
+                selected = Some((classes.len(), method));
             }
             classes.push(file);
             class = &file.super_name;
         }
-        let (class, method) = selected?;
-        let fields = declaration_fields(class, method)?
-            .into_iter()
-            .map(|field| property_source(self.runtime.host, &classes, class, field))
-            .collect::<Option<Vec<_>>>()?;
+        let (depth, method) = selected?;
+        let fields = declaration_fields(self.runtime.host, &classes, depth, method)?;
         Some(BlockDeclaration {
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
@@ -662,6 +689,13 @@ mod tests {
                 &member(&class.name, "FACING", &format!("L{PROPERTY};"))
             )
             .is_none()
+        );
+        class
+            .meta
+            .interfaces
+            .push("net/minecraft/world/level/block/EntityBlock".into());
+        assert!(
+            matches!(lookup(&host,&class,&inherited), Some(PropertySource::Captured(value)) if value==property("HORIZONTAL_FACING"))
         );
         class.meta.interfaces.push("sample/Interface".into());
         assert!(lookup(&host, &class, &inherited).is_none());

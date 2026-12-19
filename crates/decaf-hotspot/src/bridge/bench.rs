@@ -960,7 +960,7 @@ mod tests {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let mut host = StdHost::with_counted_history();
             let sample = "fixture/blocks/FactoryBlock";
-            let classes = ["", "$Mode", "$Axis", "$Impure"].map(|suffix| {
+            let classes = ["", "$Mode", "$Axis", "$Impure", "$Parent", "$Child"].map(|suffix| {
                 horizon_native_java::ClassFile::parse(
                     &std::fs::read(out.join(format!("{sample}{suffix}.class"))).unwrap(),
                 )
@@ -1004,6 +1004,12 @@ mod tests {
             });
             env.new_object(sample, format!("(L{props};)V"), &[JValue::Object(&builder)])
                 .map_err(|_| crate::java_error(env))?;
+            env.new_object(
+                format!("{sample}$Child"),
+                format!("(L{props};)V"),
+                &[JValue::Object(&builder)],
+            )
+            .map_err(|_| crate::java_error(env))?;
             for (name, class) in [
                 ("ACTIVE", super::super::BOOLEAN_PROPERTY),
                 ("PHASE", super::super::INTEGER_PROPERTY),
