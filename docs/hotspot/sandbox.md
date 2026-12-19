@@ -316,6 +316,21 @@ marked unknown in the default model, so calls on them are counted. See
    Leaving a path known requires proof that every possible effect is disjoint
    from the observation. If the proof is missing, use the ordinary root mark.
 
+   **Counted game methods.** The optional [server analysis](fabric.md#game-method-file-effects)
+   admits only exact owner, name and descriptor triples with a closed bytecode
+   proof. It applies to an ordinary game bridge call on the dispatch context.
+   A game method can call a mod method that Decaf rewrites. The rewrite accounts
+   for I/O when the callback actually runs. Counting the outer call can skip
+   that callback entirely. An open receiver or listener edge therefore ends
+   the traversal with an unknown effect. Always keep the root mark in that case.
+
+   An eligible direct host or model invocation must record exactly one new
+   count for that same member. A different or additional count cannot borrow
+   the proof. In the model session the scope ends on return, error or unwind.
+   Workers and inline tasks keep E4. No proof changes the return value, count,
+   object taint, placeholder, prior path marks or refusal on use. Static field
+   reads and synthetic load counts have no method proof.
+
    **Parent libraries and file effects.** The loader rewrites calls from mod
    classes. It does not rewrite the internals of a parent library. A permitted
    library body uses host JDK I/O. A counted call skips the body. Neither case

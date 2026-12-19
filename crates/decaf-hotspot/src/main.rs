@@ -22,6 +22,7 @@ mod archive;
 pub mod embed;
 mod fabric_config;
 mod file_digest;
+mod game_file_effects;
 pub mod native;
 #[doc(hidden)]
 pub mod threads_test_support;
@@ -129,6 +130,17 @@ fn parse_args() -> Args {
                         Some("--fabric-load-late expects comma-separated mod ids".into())
                 }
             },
+            "--fabric-game-file-effects" => {
+                let path = it.next_if(|v| !v.starts_with("--"));
+                if a.fabric_config.game_effects.is_some() || path.is_none() {
+                    a.config_error = Some("--fabric-game-file-effects expects one file".into());
+                } else {
+                    match game_file_effects::Proofs::read(path.as_deref().unwrap_or_default()) {
+                        Ok(proofs) => a.fabric_config.game_effects = Some(proofs),
+                        Err(error) => a.config_error = Some(error),
+                    }
+                }
+            }
             "--fabric-tmpdir" => {
                 if a.fabric_config.declared_tmpdir || it.next().as_deref() != Some("/tmp") {
                     a.config_error = Some("--fabric-tmpdir expects /tmp exactly once".into());
@@ -174,6 +186,14 @@ fn parse_args() -> Args {
     // from selection. Stage probes and embedders have no such argv contract.
     a.fabric_config.use_server_arguments =
         matches!(a.cmd.as_str(), "run" | "ticks") && a.kind == "fabric" && !a.facts_json;
+    if a.fabric_config.game_effects.is_some()
+        && (a.cmd != "run"
+            || !a.fabric_config.use_server_arguments
+            || std::env::var_os("DECAF_RESOLVE_ONLY").is_some())
+    {
+        a.config_error =
+            Some("--fabric-game-file-effects requires run --kind fabric with a real JVM".into());
+    }
     if a.fabric_config.declared_tmpdir
         && (!cfg!(target_os = "linux")
             || a.cmd != "run"

@@ -144,6 +144,48 @@ Without this option the old cache context and file effects apply. The
 option does not apply to clients, stage probes, `ticks`, resolution-only
 runs, `--facts-json` or embedded launches.
 
+## Game method file effects
+
+The optional analysis uses the local 26.3 server bundle or its inner server
+jar. It reads bytecode without loading game classes. Keep the output alongside
+the matching Fabric facts. The command below also writes an optional list of
+blockers for review.
+
+```bash
+python3 tools/game_file_effects.py --server "$SERVER" \
+  --out "$SHIMS/game-effects.tsv" --explain "$SHIMS/game-effects-review.tsv"
+env -u TMPDIR unshare -rn "$BIN" run --kind fabric --fabric-tmpdir /tmp \
+  --fabric-game-file-effects "$SHIMS/game-effects.tsv" \
+  --facts "$SHIMS/facts.txt" --cp "$CP" --report-file configured.json "${JARS[@]}"
+```
+
+The analysis starts cold. For each method it follows direct game calls,
+class initialization on active use, superclass and interface initialization,
+and virtual targets in the jar. A non-final overridable receiver also admits
+an unknown mod subclass. The analysis propagates every unknown effect to
+all callers, including callers in recursive cycles. The only external method
+accepted is the empty Java constructor of `Object`. External libraries, file
+APIs, reflection, native and abstract methods, unresolved inherited methods,
+dynamic constants, method handles and all `invokedynamic` sites block a
+proof. The latter includes lambdas and string concatenation. The output
+contains positive proofs with the classes they depend on. Absence means
+the call may touch files.
+
+The standalone server checks the entire artifact against the reviewed digest
+and requires the pinned `fdcd7c055` Fabric facts. Both the inner game jar digest
+and the artifact digest enter the rewrite key. A stale artifact refuses the
+option. No artifact or game code is distributed with Decaf. Omit the option
+to keep the earlier cache key and epoch rules.
+
+`fabric_game_file_effects` lists the two hashes and classifies the counted
+Minecraft methods against vanilla bytecode. `game_file_proofs_active` reports
+how many proofs survived launch checks. Activation requires the verified
+server surface and excludes closures touched by a class tweaker. A live
+Mixin processor can select more configs after opening. Its initial list
+cannot certify unmodified game code for the rest of dispatch, so this version
+activates no proofs on that launch. The [counting rule](sandbox.md) keeps
+unknown calls and their original file effects in this case.
+
 ## Running the settled 198 with explicit settings
 
 The configured server launch accepts all 198 pinned input jars. Fabric selects

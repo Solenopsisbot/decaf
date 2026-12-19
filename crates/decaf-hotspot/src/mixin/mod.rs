@@ -322,7 +322,7 @@ pub fn summary(env: &mut JNIEnv) -> Result<Option<Value>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, String> {
+pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, String> {
     let array = env
         .call_static_method(
             "decaf/rt/fabric/Entrypoints",

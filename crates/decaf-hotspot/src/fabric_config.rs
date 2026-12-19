@@ -10,6 +10,7 @@ pub(crate) struct FabricConfig {
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
     pub declared_tmpdir: bool,
+    pub game_effects: Option<crate::game_file_effects::Proofs>,
 }
 
 impl FabricConfig {
@@ -38,6 +39,7 @@ impl FabricConfig {
             && self.load_late.is_none()
             && !self.use_server_arguments
             && !self.declared_tmpdir
+            && self.game_effects.is_none()
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -57,6 +59,9 @@ impl FabricConfig {
     }
 
     pub fn annotate(&self, report: &mut Value) {
+        if let Some(proofs) = &self.game_effects {
+            report["fabric_game_file_effects"] = proofs.report(report);
+        }
         if self.declared_tmpdir {
             report["fabric_tmpdir"] = Self::tmpdir_inputs();
         }
@@ -82,6 +87,11 @@ impl FabricConfig {
             };
             let manifest = if self.declared_tmpdir {
                 json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest})
+            } else {
+                manifest
+            };
+            let manifest = if self.game_effects.is_some() {
+                json!({"game_file_effects": crate::game_file_effects::identity(), "config": manifest})
             } else {
                 manifest
             };

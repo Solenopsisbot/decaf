@@ -144,6 +144,7 @@ final class FabricClassLoader extends ModClassLoader {
     private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
+    final Tweaks.Table gameFileTweaks;
     final boolean emptyServerArguments;
     private final long optionsSession;
     // Zero means the module set was not selected. A negative value refuses
@@ -231,6 +232,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (localOptions ? "\nlocal-server-options" : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
+        gameFileTweaks = table;
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
