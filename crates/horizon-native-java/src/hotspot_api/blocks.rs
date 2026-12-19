@@ -46,6 +46,12 @@ pub(crate) struct JvmBlockOwner {
     known_initial: bool,
 }
 
+impl JvmBlockOwner {
+    pub(crate) fn default_known(&self) -> bool {
+        !self.register_hook || self.known_initial
+    }
+}
+
 pub struct BlockDeclaration {
     owner: HostRef,
     vanilla_base: String,
@@ -642,9 +648,8 @@ impl StdHost {
             // A selected injection can replace the state after the store.
             // Only an independently proved initial value survives, and
             // only until the first intercepted explicit write.
-            if actual.register_hook
-                && (r.name == "registerDefaultState"
-                    || (r.name == "defaultBlockState" && !actual.known_initial))
+            if (r.name == "registerDefaultState" && actual.register_hook)
+                || (r.name == "defaultBlockState" && !actual.default_known())
             {
                 return Ok(None);
             }
@@ -1260,6 +1265,42 @@ mod tests {
                     .unwrap(),
                 default
             );
+        }
+    }
+
+    #[test]
+    fn verified_block_fence_declaration_respects_the_default_hook() {
+        let owner = "sample/Fence#01";
+        for hooked in [false, true] {
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, &[]);
+            declaration.vanilla_base = FENCE.into();
+            declaration.fields = inherited_fence(&host).unwrap();
+            declaration.register_hook = hooked;
+            assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            host.block_property_builders
+                .entry(owner.into())
+                .or_default();
+            let Some(RegistryDeclaration::Block { properties, .. }) =
+                host.inferred_declaration("minecraft:block", &block)
+            else {
+                panic!("missing fence declaration")
+            };
+            for field in FENCE_FIELDS {
+                let name = field.to_ascii_lowercase();
+                assert_eq!(
+                    properties[&format!("state_property:{name}")],
+                    "boolean|true,false"
+                );
+                assert_eq!(
+                    properties
+                        .get(&format!("default_state:{name}"))
+                        .map(String::as_str),
+                    (!hooked).then_some("false"),
+                    "hooked={hooked}, {name}"
+                );
+            }
         }
     }
 
