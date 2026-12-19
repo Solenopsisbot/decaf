@@ -2,8 +2,10 @@ package decaf.rt.mixin.impl;
 
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.Instruction;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.constantpool.StringEntry;
 import java.lang.classfile.instruction.ConstantInstruction;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.util.Set;
 
@@ -14,6 +16,34 @@ import java.util.Set;
  */
 final class PluginIsolation {
     private PluginIsolation() {}
+
+    // A dropped shouldApplyMixin can change the decision, but cannot change plugin
+    // state if all it does is return a constant or read its own boolean field.
+    static boolean readOnlyVeto(String name) {
+        try {
+            var type = ClassFile.of().parse(Service.classBytes(name));
+            for (var method : type.methods()) {
+                if (!method.methodName().equalsString("shouldApplyMixin")
+                        || !method.methodType().equalsString("(Ljava/lang/String;Ljava/lang/String;)Z")) continue;
+                if (method.flags().has(java.lang.reflect.AccessFlag.SYNCHRONIZED)) return false;
+                var code = method.code().orElseThrow().elementStream().filter(Instruction.class::isInstance)
+                        .map(Instruction.class::cast).toList();
+                if (code.size() == 2 && code.getLast().opcode() == Opcode.IRETURN)
+                    return code.getFirst().opcode() == Opcode.ICONST_0 || code.getFirst().opcode() == Opcode.ICONST_1;
+                return code.size() == 3 && code.getFirst().opcode() == Opcode.ALOAD_0
+                        && code.getLast().opcode() == Opcode.IRETURN
+                        && code.get(1) instanceof FieldInstruction f && f.opcode() == Opcode.GETFIELD
+                        && f.owner().equals(type.thisClass()) && f.type().equalsString("Z")
+                        && type.fields().stream().anyMatch(field -> field.fieldName().equals(f.name())
+                                && field.fieldType().equals(f.type())
+                                && field.flags().has(java.lang.reflect.AccessFlag.PRIVATE)
+                                && !field.flags().has(java.lang.reflect.AccessFlag.STATIC));
+            }
+        } catch (Exception | LinkageError ignored) {
+            // No proof.
+        }
+        return false;
+    }
 
     static boolean independent(String name, Set<String> phases) {
         try {

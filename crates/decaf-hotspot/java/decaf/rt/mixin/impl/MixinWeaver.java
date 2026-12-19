@@ -635,14 +635,15 @@ public final class MixinWeaver implements Weaving {
 
     /**
      * H7 adversarial round 2 ({@link Weaving#pluginExact}). A config's plugin got exactly
-     * Fabric's calls when none of the config's own applying mixins was left to H5a, and its
+     * Fabric's state when no veto was omitted or omitted vetoes provably leave state
+     * unchanged, and its
      * {@code acceptTargets} either does nothing or saw every target (no config anywhere left
      * one out). Plugin state is attributed by jar: a class is exact when every plugin in its
      * jar is. A class in a jar with no plugin was set by another jar's plugin, so it is exact
      * only when every plugin is. A plugin that sets state in another plugin's jar is the
      * residual (docs). {@link Configs#excluded} is fixed once the rows are read.
      *
-     * <p>A class with no static state is exact whatever its plugin saw: there is nothing a
+     * <p>A class with no mutable static state or initializer is exact: there is nothing a
      * plugin call could have set (architectury's own {@code ArchitecturyMixinPlugin}, whose
      * jar leaves mixins to H5a).
      */
@@ -660,7 +661,8 @@ public final class MixinWeaver implements Weaving {
         for (Configs.Selected config : configs.selected) {
             String plugin = plugin(config.document());
             if (plugin == null) continue;
-            boolean exact = config.excluded() == 0 && (configs.excluded == 0 || ignoresTargets(plugin));
+            boolean exact = (config.excluded() == 0 || stateless(plugin) && PluginIsolation.readOnlyVeto(plugin))
+                    && (configs.excluded == 0 || ignoresTargets(plugin));
             result.merge(jar(plugin.replace('.', '/') + ".class"), exact, Boolean::logicalAnd);
         }
         return result;
@@ -685,17 +687,19 @@ public final class MixinWeaver implements Weaving {
     }
 
     /**
-     * Whether class {@code name} (binary name) has no static state: no static field and no
-     * static initializer. Its load then means only that the class exists, which is the same
-     * in the JVM as under Fabric. Unreadable classes are assumed to have state.
+     * No static initializer and only class-file constants. The VM initializes a final
+     * ConstantValue from the same bytes on both loaders (JVMS 5.5). A plugin cannot
+     * write it. Unreadable classes are assumed to have state.
      */
     private static boolean stateless(String name) {
         // Decaf's own names are refused (and logged) by classBytes; none is plugin state.
         if (name.startsWith("decaf.") || name.startsWith("decaf/")) return false;
         try {
             var model = CLASS_FILE.parse(Service.classBytes(name));
-            return model.fields().stream().noneMatch(f -> f.flags().has(java.lang.reflect.AccessFlag.STATIC))
-                    && model.methods().stream().noneMatch(m -> m.methodName().equalsString("<clinit>"));
+            return model.methods().stream().noneMatch(m -> m.methodName().equalsString("<clinit>"))
+                    && model.fields().stream().filter(f -> f.flags().has(java.lang.reflect.AccessFlag.STATIC))
+                    .allMatch(f -> f.flags().has(java.lang.reflect.AccessFlag.FINAL)
+                            && f.findAttribute(java.lang.classfile.Attributes.constantValue()).isPresent());
         } catch (Exception | LinkageError e) {
             return false;
         }

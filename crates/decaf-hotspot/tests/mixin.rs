@@ -3064,6 +3064,37 @@ fn scoped_selection_counts_follow_shared_state() {
     assert!(observed(&report).contains("42424242424242"), "{report}");
 }
 
+/// Like Crawl, onLoad initializes a helper and copies a flag. Skipping the game
+/// veto cannot change the helper if the veto only reads the plugin's private flag.
+#[test]
+fn scoped_selection_read_only_veto_preserves_plugin_state() {
+    let work = work("selection-flag");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let plug = plugin("flag = State.enabled;", "return flag;").replace(
+        "public void onLoad",
+        "private boolean flag; public void onLoad",
+    );
+    rt.compile(&[
+        ("demo/Plug.java", &plug),
+        ("demo/State.java", "package demo; public class State { public static boolean enabled = true; }"),
+        ("demo/Main.java", "package demo; public class Main { public static void run() { if (!State.enabled) throw new AssertionError(); } }"),
+        ("demo/mixin/Game.java", r#"package demo.mixin; @org.spongepowered.asm.mixin.Mixin(targets="net.minecraft.server.MinecraftServer") public class Game {}"#),
+    ]);
+    let jar = rt.jar(
+        "flag.jar",
+        json!({"schemaVersion":1,"id":"flag","version":"1","mixins":["flag.json"],"entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Plug", "demo/State", "demo/Main", "demo/mixin/Game"],
+        vec![("flag.json",br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["Game"]}"#.to_vec())],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(report["failed"], json!([]), "{report}");
+    assert_eq!(report["mixin"]["left_to_h5a"], 1, "{report}");
+    assert!(!counted(&report, "demo/State"), "{report}");
+    assert_eq!(report["mixin"]["selection_counted"], false, "{report}");
+}
+
 /// An exception dropped by Sponge leaves no reliable callback boundary. Reconcile
 /// the entire delta to the global bucket, including counts from earlier phases.
 #[test]
@@ -7519,12 +7550,19 @@ public class GameMixin {}"#
     };
     // `otherdemo`'s own plugin is offered no mixin at all on HotSpot. With no static state
     // its load is exact anyway (architectury's plugin); with a field it may set, it counts.
-    for (accept, exact, other_state) in [
-        ("", true, ""),
+    for (accept, exact, other_state, other_exact) in [
+        ("", true, "", true),
+        (
+            "",
+            true,
+            r#"private static final String NAME = "client.Mixin";"#,
+            true,
+        ),
         (
             "State.TARGETS = others.size();",
             false,
             "public static int SEEN; static { SEEN = 1; }",
+            false,
         ),
     ] {
         let owned = sources(accept, other_state);
@@ -7573,7 +7611,7 @@ public class GameMixin {}"#
         assert_eq!(!counted(&report, "demo/State"), exact, "{accept}: {report}");
         assert_eq!(
             !counted(&report, "other/OtherPlugin"),
-            other_state.is_empty(),
+            other_exact,
             "{other_state}: {report}"
         );
     }
