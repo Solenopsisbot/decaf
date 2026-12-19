@@ -151,7 +151,11 @@ impl Read {
             Self::Copper { blocks, session } => (blocks, session),
         };
         let mut groups = Vec::new();
-        for group in blocks.chunks_exact(4) {
+        let (stages, tail) = blocks.as_chunks::<4>();
+        if stages.len() != 2 || !tail.is_empty() {
+            return Err(Fail::Refuse("incomplete copper collection".into()));
+        }
+        for group in stages {
             let mut components = Vec::new();
             for block in group {
                 let Value::Host(h) = block else {
