@@ -1221,8 +1221,16 @@ mod tests {
                 "package net.minecraft.core.registries; import net.minecraft.core.Registry; import net.minecraft.core.component.DataComponentType; public final class BuiltInRegistries { public static final Registry<DataComponentType<?>> DATA_COMPONENT_TYPE = null; }",
             ),
             (
+                "net/minecraft/network/codec/StreamCodec.java",
+                "package net.minecraft.network.codec; public interface StreamCodec {}",
+            ),
+            (
+                "net/minecraft/network/codec/ByteBufCodecs.java",
+                "package net.minecraft.network.codec; public interface ByteBufCodecs { StreamCodec VAR_INT = null; }",
+            ),
+            (
                 "net/minecraft/core/component/DataComponentType.java",
-                "package net.minecraft.core.component; import com.mojang.serialization.Codec; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> persistent(Codec<T> codec) { return this; } public DataComponentType<T> build() { return null; } } }",
+                "package net.minecraft.core.component; import com.mojang.serialization.Codec; public interface DataComponentType<T> { static <T> Builder<T> builder() { return null; } class Builder<T> { public Builder<T> networkSynchronized(net.minecraft.network.codec.StreamCodec c) { return this; } public Builder<T> persistent(Codec<T> codec) { return this; } public DataComponentType<T> build() { return null; } } }",
             ),
             (
                 "demo/Main.java",
@@ -1236,6 +1244,7 @@ public final class Main {
   static void type(String namespace, String path, boolean persistent) {
     DataComponentType.Builder<Integer> builder = DataComponentType.<Integer>builder();
     if (persistent) builder = builder.persistent(Codec.INT);
+    else builder = builder.networkSynchronized(net.minecraft.network.codec.ByteBufCodecs.VAR_INT);
     Registry.register(BuiltInRegistries.DATA_COMPONENT_TYPE,
         Identifier.fromNamespaceAndPath(namespace, path), builder.build());
   }
