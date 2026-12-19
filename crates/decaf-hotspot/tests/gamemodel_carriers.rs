@@ -14584,6 +14584,31 @@ fn fresh_enum_codec_optional_requires_a_verified_receiver() {
     };
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
     cp.push(dir.join("shims.jar"));
+    let helper = s.dir.join(tag).join("helper");
+    let src = write_file(
+        &helper.join("fixture/EnumTransport.java"),
+        r#"package fixture;
+import decaf.rt.Bridge;
+public final class EnumTransport {
+    public static Object create(boolean boxed, java.util.function.Supplier<?> supplier) {
+        int id = Bridge.declaredRoute("net/minecraft/util/StringRepresentable", "fromEnum",
+                "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;");
+        if (boxed) return Bridge.call(id, null, new Object[]{supplier});
+        try {
+            return Bridge.object1(id, 0, Bridge.linkHandle(supplier));
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(supplier);
+        }
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(s.dir.join("runtime"))
+        .arg("-d")
+        .arg(&helper)
+        .arg(src));
+    cp.push(helper);
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
     run_cp.extend(cp.iter().cloned());
     let facts = dir.join("facts.txt");
@@ -14603,7 +14628,12 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
 import net.minecraft.util.StringRepresentable;
 @SuppressWarnings({{"rawtypes", "unchecked"}})
 public class EnumFields {{
-    static int names, effects;
+    static int names, effects, initialized;
+    public enum Other implements StringRepresentable {{
+        FIRST;
+        static {{ initialized++; }}
+        @Override public String getSerializedName() {{ names++; return name(); }}
+    }}
     static Mode[] effectful() {{ effects++; return Mode.values(); }}
     public enum Mode implements StringRepresentable {{
         AUTO, MANUAL;
@@ -14637,6 +14667,21 @@ public class EnumFields {{
               if (actual != expected) throw new AssertionError("supplier exception changed");
           }
           if (calls[0] != 1 || effects != 2 || names != 0) throw new AssertionError("supplier timing");
+          if (initialized != 0) throw new AssertionError("eager initialization");
+          StringRepresentable.fromEnum(Other::values);
+          if (initialized != 1) throw new AssertionError("missed enum initialization");
+          for (boolean boxed : new boolean[]{true, false}) {
+              Codec<?> result = (Codec<?>) fixture.EnumTransport.create(boxed,
+                      () -> { calls[0]++; return Mode.values(); });
+              result.fieldOf("either");
+              try {
+                  fixture.EnumTransport.create(boxed, () -> { throw expected; });
+                  throw new AssertionError("transport skipped supplier");
+              } catch (RuntimeException actual) {
+                  if (actual != expected) throw new AssertionError("transport changed supplier exception");
+              }
+          }
+          if (calls[0] != 3 || names != 0) throw new AssertionError("transport supplier timing");
           Codec<Mode> codec = mode();
           if (codec == mode()) throw new AssertionError("shared factory result");
           MapCodec<Mode> required = codec.fieldOf("must");

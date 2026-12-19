@@ -6242,6 +6242,16 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        if route.member.owner == STRING_REPRESENTABLE
+            && route.member.name == "fromEnum"
+            && (!recv.is_null()
+                || args
+                    .filter(|array| !array.is_null())
+                    .map_or(Ok(0), |array| env.get_array_length(array))?
+                    != 1)
+        {
+            return Err(Fail::Refuse("invalid enum factory invocation".into()));
+        }
         if route.member.owner == FILE_TO_ID {
             self.check_converter_route(id)?;
             let n = args
