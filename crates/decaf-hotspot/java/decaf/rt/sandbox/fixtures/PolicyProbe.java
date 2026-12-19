@@ -30,16 +30,6 @@ public final class PolicyProbe {
         }
     }
 
-    // The Stage 2 factories require a mod origin. These probes specifically
-    // exercise the inline fallback in a private JVM with no dispatch origin.
-    private static String previousHooks;
-    public static void inlinePools(boolean enable) {
-        String key = "decaf.threads.test.hooks";
-        if (enable) previousHooks = System.setProperty(key, "1");
-        else if (previousHooks == null) System.clearProperty(key);
-        else System.setProperty(key, previousHooks);
-    }
-
     private static void fabricLoadLate() {
         String key = "fabric.debug.loadLate";
         String ambient = System.getProperty(key);
