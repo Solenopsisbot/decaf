@@ -1150,7 +1150,8 @@ fn resolve(
     steps.mark("nested");
     // Loader 0.20.1 applies fabric.debug.loadLate after resolution and before freeze.
     // A nested provider moves independently of its origin. Keep each URL, owner set
-    // and container together. Even without a move, Knot gets the resolver's ID order.
+    // and container together. Even without a property, finishModLoading adds paths
+    // in ModResolver's id order, interleaving roots and nested providers.
     let late = config
         .load_late
         .as_deref()
@@ -1633,6 +1634,7 @@ pub fn invoke<'l>(
 ) -> Result<jni::objects::JValueOwned<'l>, String> {
     let method = match (entry.method.as_deref(), kind) {
         (Some(method), _) => method,
+        (None, "preLaunch") => "onPreLaunch",
         (None, "main") => "onInitialize",
         (None, "client") => "onInitializeClient",
         (None, "server") => "onInitializeServer",

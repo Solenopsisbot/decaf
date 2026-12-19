@@ -2706,6 +2706,42 @@ public class ApiMixin {
     assert_eq!(observed(&report), "count=5", "{report}");
 }
 
+/// Friends&Foes uses Fabric's bundled MixinExtras 0.5.5. Only the exact
+/// bootstrap method can enter through the parent class loader.
+#[test]
+fn pre_launch_invokes_only_the_builtin_mixinextras_init() {
+    let work = work("pre-launch-mx");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let api = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[api], &rt.classes);
+    let root = rt.jar(
+        "early.jar",
+        json!({"schemaVersion":1,"id":"early","version":"1","mixins":["early.mixins.json"],
+               "entrypoints":{"preLaunch":["com.llamalad7.mixinextras.MixinExtrasBootstrap::init",
+               "com.llamalad7.mixinextras.MixinExtrasBootstrap::getVersion"]}}),
+        &[],
+        vec![(
+            "early.mixins.json",
+            br#"{"package":"early.mixin","mixins":[]}"#.to_vec(),
+        )],
+    );
+    let report = rt.launch(&[&root], "preLaunch", true, "");
+    let failures = report["failed"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{report}");
+    assert!(
+        failures[0]
+            .as_str()
+            .unwrap()
+            .contains("::getVersion: entrypoint class outside the selected mod set"),
+        "{report}"
+    );
+}
+
 /// A mod nests a newer MixinExtras. Fabric resolves `mixinextras` like any mod id, so the
 /// newest copy would run; the host runs only 0.5.5 (Fabric Loader 0.20.1's), so the launch is refused.
 #[test]

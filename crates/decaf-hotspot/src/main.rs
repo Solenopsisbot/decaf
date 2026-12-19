@@ -184,10 +184,12 @@ fn parse_args() -> Args {
     }
     // The full standalone Fabric dedicated-server command uses the game provider
     // from selection. Stage probes and embedders have no such argv contract.
-    a.fabric_config.use_server_arguments =
-        matches!(a.cmd.as_str(), "run" | "ticks") && a.kind == "fabric" && !a.facts_json;
+    a.fabric_config.use_server_arguments = matches!(a.cmd.as_str(), "run" | "ticks")
+        && matches!(a.kind.as_str(), "fabric" | "preLaunch,main,server")
+        && !a.facts_json;
     if a.fabric_config.game_effects.is_some()
         && (a.cmd != "run"
+            || a.kind != "fabric"
             || !a.fabric_config.use_server_arguments
             || std::env::var_os("DECAF_RESOLVE_ONLY").is_some())
     {
@@ -197,6 +199,7 @@ fn parse_args() -> Args {
     if a.fabric_config.declared_tmpdir
         && (!cfg!(target_os = "linux")
             || a.cmd != "run"
+            || a.kind != "fabric"
             || !a.fabric_config.use_server_arguments
             || std::env::var_os("DECAF_RESOLVE_ONLY").is_some()
             || std::env::var_os("TMPDIR").is_some())

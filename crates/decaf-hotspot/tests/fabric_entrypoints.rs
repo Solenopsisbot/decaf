@@ -88,6 +88,10 @@ fn runtime(work: &Work) -> Runtime {
         .collect();
     for (name, text) in [
         (
+            "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint",
+            "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+        ),
+        (
             "net/fabricmc/api/DedicatedServerModInitializer",
             "package net.fabricmc.api; public interface DedicatedServerModInitializer { void onInitializeServer(); }",
         ),
@@ -181,6 +185,306 @@ fn phase<'a>(report: &'a Value, stage: &str) -> &'a Value {
         .iter()
         .find(|p| p["stage"] == stage)
         .unwrap_or_else(|| panic!("no {stage} phase: {report}"))
+}
+
+/// Knot.init gives each declaration to PreLaunchEntrypoint::onPreLaunch before
+/// the game hooks. NewEntry caches per declaration and requested interface.
+#[test]
+fn pre_launch_uses_typed_slots_in_declaration_order() {
+    let work = work("pre-launch");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Early.java"),
+        r#"import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+import net.fabricmc.loader.api.FabricLoader;
+public class Early implements PreLaunchEntrypoint {
+    static int constructed, called;
+    final int ordinal = constructed++;
+    static java.util.List<PreLaunchEntrypoint> query() {
+        return FabricLoader.getInstance().getEntrypoints("preLaunch", PreLaunchEntrypoint.class);
+    }
+    public void onPreLaunch() {
+        if (ordinal != called++ || query().get(ordinal) != this) throw new AssertionError();
+        if (query().get(2) != query().get(2)) throw new AssertionError("proxy identity");
+    }
+    public static void boot() { if (++called != 3) throw new AssertionError(); }
+    public static final PreLaunchEntrypoint FIELD = () -> {
+        if (++called != 4 || query().get(3) != Early.FIELD) throw new AssertionError();
+    };
+    public static class Member {
+        static int created;
+        public Member() { created++; }
+        public int run() {
+            if (++called != 5 || created != 1) throw new AssertionError("bound receiver");
+            return 10;
+        }
+    }
+    public static void main() {
+        if (called != 5 || constructed != 2 || Member.created != 2) throw new AssertionError("wrong order");
+    }
+    public static class Recursive implements PreLaunchEntrypoint {
+        static PreLaunchEntrypoint first;
+        static int created;
+        public Recursive() {
+            if (++created == 1) first = FabricLoader.getInstance()
+                .getEntrypoints("preLaunch", PreLaunchEntrypoint.class).getFirst();
+        }
+        public void onPreLaunch() {
+            if (created != 2 || first != this) throw new AssertionError("putIfAbsent");
+        }
+    }
+    public static class Bad {
+        public static void onPreLaunch() { throw new AssertionError("not an initializer"); }
+    }
+    public static class Later implements PreLaunchEntrypoint {
+        public void onPreLaunch() {}
+        public static void main() {}
+        public static void server() { throw new AssertionError("server failed"); }
+    }
+    public static class Caught implements PreLaunchEntrypoint {
+        public void onPreLaunch() {
+            try { System.loadLibrary("decaf-fixture-absent"); } catch (Throwable ignored) {}
+        }
+    }
+}"#,
+    );
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let file = |name: &'static str| (name, class(&rt.fixture, name));
+    // Run each jar in a fresh JVM with Loader's own API instead of the fixture shadows.
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let classes = work.0.join("oracle");
+    javac(
+        &["-cp", &resolver],
+        &[PathBuf::from("tests/oracle/PreLaunchOracle.java")],
+        &classes,
+    );
+    let oracle = |jar: &Path, expected: &str| {
+        let output = Command::new("java")
+            .current_dir(&work.0)
+            .args([
+                "-cp",
+                &format!("{}:{resolver}", classes.display()),
+                "PreLaunchOracle",
+            ])
+            .arg(jar)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprintln!("{}: {stdout}", jar.display());
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == expected),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let root = work.0.join("early.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"early","version":"1",
+                   "entrypoints":{"preLaunch":["Early","Early","Early::boot","Early::FIELD",
+                   "Early$Member::run","Early$Member::<init>"],"main":["Early::main"]}}),
+            vec![file("Early.class"), file("Early$Member.class")],
+        ),
+    )
+    .unwrap();
+    oracle(&root, "oracle returned 7");
+    let report = launch(&rt, &[&root], "preLaunch,main,server", false);
+    assert_eq!(report["after_failed_prelaunch"], false);
+    assert!(
+        report["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| { row["after_failed_prelaunch"] == false && row["returned"] == true })
+    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(
+        report["entrypoint_stages"],
+        json!([
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "main"
+        ])
+    );
+    let recursive = work.0.join("recursive.jar");
+    fs::write(
+        &recursive,
+        jar(
+            json!({"schemaVersion":1,"id":"recursive","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Recursive"]}}),
+            vec![file("Early$Recursive.class")],
+        ),
+    )
+    .unwrap();
+    oracle(&recursive, "oracle returned 1");
+    let report = launch(&rt, &[&recursive], "preLaunch", false);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    let mixed = work.0.join("mixed.jar");
+    fs::write(
+        &mixed,
+        jar(
+            json!({"schemaVersion":1,"id":"mixed","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Bad","Early$Later"],
+                   "main":["Early$Later::main"],"server":["Early$Later::server"]}}),
+            vec![file("Early$Bad.class"), file("Early$Later.class")],
+        ),
+    )
+    .unwrap();
+    oracle(&mixed, "oracle cast failure 1");
+    for census in [false, true] {
+        let report = launch(&rt, &[&mixed], "preLaunch,main,server", census);
+        assert_eq!(report["after_failed_prelaunch"], true, "{report}");
+        assert_eq!(
+            report["entrypoint_results"],
+            json!([
+                {"stage":"preLaunch","class":"Early$Bad","returned":false,"after_failed_prelaunch":false},
+                {"stage":"preLaunch","class":"Early$Later","returned":true,"after_failed_prelaunch":false},
+                {"stage":"main","class":"Early$Later","returned":true,"after_failed_prelaunch":true},
+                {"stage":"server","class":"Early$Later","returned":false,"after_failed_prelaunch":true}
+            ])
+        );
+    }
+    let bad = work.0.join("bad.jar");
+    fs::write(
+        &bad,
+        jar(
+            json!({"schemaVersion":1,"id":"bad","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Bad","Early$Caught"]}}),
+            vec![file("Early$Bad.class"), file("Early$Caught.class")],
+        ),
+    )
+    .unwrap();
+    let report = launch(&rt, &[&bad], "preLaunch", false);
+    let failures = report["failed"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{report}");
+    assert!(failures[0].as_str().unwrap().contains("cannot be cast to"));
+    assert!(failures[1].as_str().unwrap().contains("loadLibrary"));
+}
+
+/// NewEntry.getOrCreate synchronizes on the individual entry. Two constructors
+/// for distinct entries can rendezvous, even when the class is the same.
+#[test]
+fn pre_launch_queries_lock_each_declaration_independently() {
+    let work = work("pre-launch-lock");
+    let rt = runtime(&work);
+    let probe = write(
+        &work.0.join("LockProbe.java"),
+        r#"import decaf.rt.fabric.Entrypoints;
+import java.util.concurrent.*;
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+public class LockProbe {
+    private static final CyclicBarrier barrier = new CyclicBarrier(2);
+    public static void meet() throws Exception { barrier.await(5, TimeUnit.SECONDS); }
+    private static Object query(String key) {
+        try {
+            return Entrypoints.getEntrypoints(FabricLoader.getInstance(), key, PreLaunchEntrypoint.class).getFirst();
+        } catch (Throwable t) { throw new AssertionError(t); }
+    }
+    public static void main(String[] args) throws Exception {
+        String[] none = {};
+        String[] rows = {"preLaunch", "Rendezvous", "", "default", "test", "Rendezvous",
+                         "other", "Rendezvous", "", "default", "test", "Rendezvous"};
+        Entrypoints.open(new String[]{args[0]}, args[1], none, none, none, none, none, "SERVER", none, rows);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> query("preLaunch"));
+            var b = pool.submit(() -> query("other"));
+            if (a.get() == b.get() || a.get() != query("preLaunch") || b.get() != query("other"))
+                throw new AssertionError("slot identities");
+        }
+    }
+}"#,
+    );
+    let entry = write(
+        &work.0.join("Rendezvous.java"),
+        r#"public class Rendezvous implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public Rendezvous() throws Exception { LockProbe.meet(); }
+    public void onPreLaunch() {}
+}"#,
+    );
+    let flags = ["-cp", rt.classes.to_str().unwrap()];
+    javac(&flags, &[probe], &rt.classes);
+    javac(&flags, &[entry], &rt.fixture);
+    let root = work.0.join("lock.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"test","version":"1"}),
+            vec![("Rendezvous.class", class(&rt.fixture, "Rendezvous.class"))],
+        ),
+    )
+    .unwrap();
+    let output = Command::new("java")
+        .arg("-cp")
+        .arg(&rt.classes)
+        .env("DECAF_SPIKE_FACTS", "1")
+        .arg("LockProbe")
+        .arg(root)
+        .arg(&rt.facts)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Loader 0.20.1 finishModLoading adds aardvark before zulu even when the former
+/// is nested. Both paths supply Winner, so the class actually defined is observable.
+#[test]
+fn fabric_class_path_interleaves_nested_providers_even_without_load_late() {
+    let work = work("nested-class-path");
+    let rt = runtime(&work);
+    let winner = |value: &str| {
+        let source = write(
+            &work.0.join("Winner.java"),
+            &format!(
+                r#"public class Winner {{
+                    public static void check() {{ throw new AssertionError("OBSERVED {value}"); }}
+                }}"#
+            ),
+        );
+        javac(&[], &[source], &rt.fixture);
+        ("Winner.class", class(&rt.fixture, "Winner.class"))
+    };
+    let child = jar(
+        json!({"schemaVersion":1,"id":"aardvark","version":"1"}),
+        vec![winner("nested")],
+    );
+    let root = work.0.join("zulu.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"zulu","version":"1","jars":[{"file":"child.jar"}],
+                   "entrypoints":{"check":["Winner::check"]}}),
+            vec![winner("root"), ("child.jar", child)],
+        ),
+    )
+    .unwrap();
+    for (args, expected) in [
+        (&[][..], "nested"),
+        (&["--fabric-load-late", "absent"], "nested"),
+        (&["--fabric-load-late", "aardvark"], "root"),
+    ] {
+        let report = launch_with_args(&rt, &[&root], "check", false, args);
+        assert!(
+            report["failed"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("OBSERVED {expected}")),
+            "{report}"
+        );
+    }
 }
 
 /// The stage and the loader query must agree, including the nested provider. A repeated

@@ -302,6 +302,9 @@ pub(crate) fn run<'vm>(
             .map(|p| std::mem::take(&mut p.bootstrap_failures))
             .unwrap_or_default();
         let booted = failures.is_empty();
+        // Record outcomes by slot, including adapter and preflight failures.
+        // Repeated declarations can have the same stage and class.
+        let mut returned = vec![false; if booted { entrypoints.len() } else { 0 }];
         for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
             if let Some(reason) = fabric
                 .as_ref()
@@ -323,7 +326,10 @@ pub(crate) fn run<'vm>(
                 fabric.as_ref().unwrap().slots[index],
             );
             match outcome.and_then(|v| v.l().map_err(|e| e.to_string())) {
-                Ok(o) if o.is_null() => ran += 1,
+                Ok(o) if o.is_null() => {
+                    returned[index] = true;
+                    ran += 1;
+                }
                 Ok(o) => {
                     let text: String = env
                         .get_string((&o).into())
@@ -356,12 +362,34 @@ pub(crate) fn run<'vm>(
         let post_entry_ms = ms(t_ep_end);
         let entry_ms = ms(t);
         let rss_after_entry = rss();
+        // FabricLoaderImpl gathers all preLaunch failures before Knot.init
+        // aborts. Only subsequent stages are hypothetical, even if a later
+        // declaration in the same early stage succeeds.
+        let mut failed_prelaunch = false;
+        let mut after_failed_prelaunch = false;
+        let mut results = Vec::with_capacity(returned.len());
+        for ((stage, entry), returned) in entrypoints.iter().zip(returned) {
+            if stage == "preLaunch" {
+                failed_prelaunch |= !returned;
+            } else {
+                after_failed_prelaunch |= failed_prelaunch;
+            }
+            results.push(json!({
+                "stage": stage, "class": entry.class, "returned": returned,
+                "after_failed_prelaunch": after_failed_prelaunch,
+            }));
+        }
+        let add_results = |report: &mut serde_json::Value| {
+            report["after_failed_prelaunch"] = after_failed_prelaunch.into();
+            report["entrypoint_results"] = results.into();
+        };
         if args.facts_json {
             let mut report = bridge::try_with(|s| {
                 bridge::seal_report(s, &mut failures);
                 crate::parity::facts_json(s, &jar, server, ran, &failures, bootstrap, t_all)
             })
             .map_err(|fail| format!("report session: {fail:?}"))?;
+            add_results(&mut report);
             report["nested_entrypoints"] =
                 json!(fabric.as_ref().is_some_and(|p| p.nested_entrypoints));
             if fabric.is_none() {
@@ -456,6 +484,7 @@ pub(crate) fn run<'vm>(
                 },
             })
         }).map_err(|fail| format!("report session: {fail:?}"))?;
+        add_results(&mut report);
         if let Some(plan) = &fabric {
             if plan.empty_server_arguments {
                 report["fabric_argument_source"] = json!("resolver");
