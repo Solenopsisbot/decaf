@@ -2665,6 +2665,87 @@ public class Main {
     }
 }
 
+/// ClientGameTestMixinConfigPlugin tests presence, while Formations
+/// reads the development property with an explicit default. Only the
+/// selected production profile specifies that these keys are absent.
+#[test]
+fn production_client_properties_during_selection() {
+    let work = work("production-client");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    static boolean selected;
+    public static void run() {
+        if (!selected) throw new AssertionError("plugin did not run");
+    }
+    public static void other() { System.getProperty("fabric.gameJarPath.client"); }
+    public static void write() { System.setProperty("fabric.development", "true"); }
+}"#,
+        ),
+        (
+            "demo/Plug.java",
+            &plugin(
+                r#"Main.selected = System.getProperty("fabric.client.gametest") == null
+                && "false".equals(System.getProperty("fabric.development", "false"));"#,
+                "return true;",
+            ),
+        ),
+    ]);
+    let jar = rt.jar(
+        "client.jar",
+        json!({"schemaVersion":1,"id":"clientprobe","version":"1","environment":"client",
+            "entrypoints":{"main":["demo.Main::run"],"client":["demo.Main::other","demo.Main::write"]},
+            "mixins":[{"environment":"client","config":"probe.json"},{"environment":"server","config":"absent.json"}]}),
+        &["demo/Main", "demo/Plug"],
+        vec![("probe.json", br#"{"required":true,"package":"probe.mixin","plugin":"demo.Plug","mixins":[]}"#.to_vec())],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for enabled in [false, true, false] {
+        let flags: &[&str] = if enabled {
+            &["--fabric-production-client"]
+        } else {
+            &[]
+        };
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, flags);
+        assert_eq!(r["booted"], enabled, "{r}");
+        if enabled {
+            assert_eq!(
+                r["fabric_client_unset"],
+                json!(["fabric.development", "fabric.client.gametest"])
+            );
+            assert_eq!(r["entrypoint_stages"], json!(["main", "client", "client"]));
+            assert_eq!(
+                r["mixin"]["config_order"],
+                json!(["clientprobe", "mixinextras"])
+            );
+            assert_eq!(r["failed"].as_array().unwrap().len(), 2, "{r}");
+            assert!(
+                r["failed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.as_str().unwrap().starts_with("client ")),
+                "{r}"
+            );
+            assert_eq!(r["unknown_host_call_count"], 2, "{r}");
+        } else {
+            assert!(
+                r["fabric_boot"]["selection_failure"]
+                    .to_string()
+                    .contains("getProperty"),
+                "{r}"
+            );
+        }
+    }
+}
+
 /// Only the mixin jar changes between launches that share one rewrite cache: each launch
 /// must run its own weave.
 #[test]

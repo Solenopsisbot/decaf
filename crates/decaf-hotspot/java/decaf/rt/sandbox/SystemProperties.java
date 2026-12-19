@@ -67,7 +67,7 @@ public final class SystemProperties {
      * calls-r4 re-read (stock-launch condition 4, "apply it per side"): whether this launch is
      * the one the (b1)/(b2) tables describe, a stock Fabric 0.20.1 <em>dedicated server</em>.
      * {@code Entrypoints.open} sets it from the launch's side and the NeoForge launcher clears it
-     * ({@link #useLaunchModel}). Off, every (b1)/(b2) key is (b3) counted: a client launch's
+     * ({@link #useLaunchModel}). Off, unspecified (b1)/(b2) keys count: a client launch's
      * launcher passes its own {@code -D}s (the vanilla launcher's Fabric profile sets
      * {@code FabricMcEmu}, and its working directory is the launcher's choice), and a NeoForge
      * launch runs FML's launcher, not Fabric's. {@link #reset()} restores the default, the
@@ -83,6 +83,13 @@ public final class SystemProperties {
      * (docs/hotspot/sandbox.md, "System properties").
      */
     private static volatile boolean neoforgeLaunch;
+    private static volatile boolean productionClient;
+
+    // Explicit CLI input, independent of the embedded JVM's properties.
+    // No other launcher-specific client property is implied.
+    private static boolean clientUnset(String key) {
+        return productionClient && ("fabric.development".equals(key) || "fabric.client.gametest".equals(key));
+    }
 
     /**
      * (a) JVM- and machine-intrinsic keys. Mods run inside Decaf's embedded HotSpot JVM on this
@@ -306,12 +313,13 @@ public final class SystemProperties {
 
     /**
      * Select the launch the (b1)/(b2) tables apply to: {@code "fabric-server"} (the default) or
-     * anything else ({@code "fabric-client"}, {@code "neoforge"}), which counts every (b1)/(b2)
-     * key. Called once per launch, after {@link #reset()}.
+     * another side, which counts unspecified keys. The production client specifies only
+     * the two keys in clientUnset. Called once per launch, after {@link #reset()}.
      */
     public static void useLaunchModel(String model) {
         stockFabricServer = "fabric-server".equals(model);
         neoforgeLaunch = "neoforge".equals(model);
+        productionClient = "fabric-production-client".equals(model);
         setFabricLoadLate(null);
         checkHostCharset(java.nio.charset.Charset.defaultCharset());
     }
@@ -365,8 +373,8 @@ public final class SystemProperties {
                 if (key.startsWith(prefix)) return true;
             }
         }
-        // Off the dedicated-server model, the (b2) keys have no verified value: counted.
-        return !stockFabricServer && stockUnsetShape(key);
+        // Other sides count (b2) unless the launch specifies the key.
+        return !stockFabricServer && !clientUnset(key) && stockUnsetShape(key);
     }
 
     /** (b2) True iff {@code key} is verified unset ({@code null}) on a stock Fabric 0.20.1 server launch. */
@@ -377,7 +385,7 @@ public final class SystemProperties {
         }
         // Library static caches are unset on every side (LIBRARY_CACHED_UNSET).
         if (LIBRARY_CACHED_UNSET.contains(key)) return true;
-        return stockFabricServer && stockUnsetShape(key);
+        return clientUnset(key) || stockFabricServer && stockUnsetShape(key);
     }
 
     /** Whether {@code key} is on the (b2) lists, regardless of the launch model. */
@@ -559,6 +567,7 @@ public final class SystemProperties {
     public static void reset() {
         stockFabricServer = true;
         neoforgeLaunch = false;
+        productionClient = false;
         launchFixed = STOCK_FIXED;
         List<State> active;
         synchronized (STATES) {

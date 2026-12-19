@@ -181,8 +181,7 @@ remain uncertain after Netty platform detection during JVM setup.
 
 An earlier separate `--kind preLaunch,main,server` probe recorded eight additional failures.
 Seven class declarations lack an invocation mapping, and the loader supplies
-MixinExtras outside the selected mod set. The client probe still refused
-during Mixin selection.
+MixinExtras outside the selected mod set. That client probe refused during Mixin selection.
 
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks
@@ -191,6 +190,38 @@ counted calls. Later ticks had none. Each run retained 6,515 host values
 after collection, up from 5,721. Tick medians ranged from 230 to 237 µs.
 These timings cover synthetic listener dispatch and collection only. They
 cannot establish live game MSPT.
+
+### Offline client recipe
+
+Use the same verified 198 jars, facts and base classpath. Append the Java
+libraries `org.lwjgl:lwjgl:3.4.3` and `org.lwjgl:lwjgl-sdl:3.4.3` to `CP`.
+FancyMenu requires the actual `org.lwjgl.sdl.SDLMouse` class during Mixin
+preparation. No native binaries or game jar are needed.
+
+```bash
+set -e
+args_file=$(mktemp)
+trap 'rm -f "$args_file"' EXIT
+python3 crates/decaf-hotspot/scripts/realpack.py fabric-198-args \
+  --client --dir "$JARS_DIR" > "$args_file"
+mapfile -d '' -t pack < "$args_file"
+unshare -rn "$BIN" run --kind fabric-client --cp "$CP" --facts "$FACTS" \
+  --report-file client.json "${pack[@]}"
+```
+
+The client keeps both virtual files and appends `c2me-client-uncapvd` to
+`fabric.debug.loadLate`. This moves its heap-dependent initializer after
+Kiwi's listing. The heap query stays counted. The helper also supplies
+`--fabric-production-client`, an explicit statement that neither
+`fabric.development` nor `fabric.client.gametest` was set. Omit this option
+if the launch does not satisfy that condition. Unspecified clients retain
+counted reads. The option participates in the rewrite cache key.
+
+Loader 0.20.1 selects all 198 roots on this side. Its `Hooks.startClient`
+requests `main` followed by `client`. A declaration in the plan alone
+does not establish dispatch. Check `fabric_boot.selection_failure`, `booted`,
+`failed` and `unknown_host_calls` together. Fabric API entries served by
+parent shims can complete a slot by counting the omitted body.
 
 ## Loader contract
 

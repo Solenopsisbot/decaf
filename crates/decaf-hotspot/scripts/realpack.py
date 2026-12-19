@@ -16,8 +16,8 @@ Modes:
       its sha512 and size. Reproducible: the manifest pins version ids and hashes. A file that is
       already present with the right hash is not downloaded again.
 
-  realpack.py fabric-198-args --dir DIR
-      Verify the settled server inputs offline. Emit NUL-separated arguments for
+  realpack.py fabric-198-args --dir DIR [--client]
+      Verify the settled pack inputs offline. Emit NUL-separated arguments for
       Decaf's configured Fabric run or ticks command, in the recorded root order.
 
 Nothing here talks to any Minecraft service; mod jars are never committed (the manifest is).
@@ -187,6 +187,11 @@ def fabric_198_args(args):
         "--fabric-config", "vmp.properties=use_async_logging=false\n",
         "--fabric-config", "c2me.toml=version = 3\n[vanillaWorldGenOptimizations.nativeAcceleration]\nenabled = false\n",
     ]
+    if args.client:
+        # This nested client module initializes its heap-dependent view-distance
+        # defaults twice. Keep Kiwi's directory listing ahead of that query.
+        argv[1] += ",c2me-client-uncapvd"
+        argv.append("--fabric-production-client")
     directory = Path(args.dir).absolute()
     for slug in slugs:
         mod = mods[slug]
@@ -211,6 +216,7 @@ def main():
     f.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     a = sub.add_parser("fabric-198-args")
     a.add_argument("--dir", required=True)
+    a.add_argument("--client", action="store_true", help="use the production fabric-client recipe")
     args = p.parse_args()
     {"resolve": resolve, "fetch": fetch, "fabric-198-args": fabric_198_args}[args.mode](args)
 
