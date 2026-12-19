@@ -33,6 +33,8 @@ use crate::facts::Facts;
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use file_to_id::FILE_TO_ID;
+
+const DATA_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
 use handles::Handles;
 use horizon_native_java::brigadier::PROVIDER_CHECK;
 use horizon_native_java::hotspot_api::{self, Failure, HostSession, Routes as ModelRoutes};
@@ -3963,6 +3965,11 @@ impl State {
         if cls == FILE_TO_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct FileToIdConverter construction".into()));
         }
+        if cls == DATA_PATCH && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct DataComponentPatch construction".into(),
+            ));
+        }
         if cls == BLOCK_ITEM_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct BlockItemId construction".into()));
         }
@@ -4245,6 +4252,16 @@ impl State {
         if exact == FEATURE_FLAG_SET
             && (handle.kind() != HostKind::FeatureFlagSet
                 || !matches!(handle.key(), "vanilla:1" | "empty:0")
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
+        // DataComponentPatch.<clinit> bci 0..10 constructs the EMPTY singleton
+        // around Reference2ObjectMaps.emptyMap(). Only that key can be pinned.
+        if exact == DATA_PATCH
+            && (handle.kind() != HostKind::DataComponentPatch
+                || handle.key() != "empty"
                 || !self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts))
         {
@@ -5280,6 +5297,18 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if carrier == DATA_PATCH
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isEmptyPatchShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited component patch shim".into()));
+            }
             if carrier == FILE_TO_ID
                 && !env
                     .call_static_method(
@@ -5581,6 +5610,12 @@ impl State {
             (field.owner, field.name),
             ("net/minecraft/advancements/triggers/Criterion", "CODEC")
                 | ("net/minecraft/world/item/Item", "CODEC")
+                // 26.3: fromEnum (two placements), RecordCodecBuilder.create
+                // (exclusion zone) and the processor holder codec at bci 85.
+                | ("net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$ExclusionZone", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType", "CODEC")
+                | ("net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType", "LIST_CODEC")
                 | (
                     "net/minecraft/world/level/levelgen/Heightmap$Types",
                     "CODEC"
@@ -7280,6 +7315,7 @@ impl Backend {
                 | HostKind::ColorCollection
                 | HostKind::GameRuleCategory
                 | HostKind::FileToIdConverter
+                | HostKind::DataComponentPatch
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
                 || transfer::static_root(h)
@@ -9217,6 +9253,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::BlockItemId
             | HostKind::FabricVersion
             | HostKind::FileToIdConverter
+            | HostKind::DataComponentPatch
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
             | HostKind::BlockStateProperty
@@ -9358,6 +9395,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: DATA_PATCH,
+        pin: PinPolicy::Always("DataComponentPatch.EMPTY only"),
+        why: "Fabric fdcd7c055 final Object subclass, no interfaces, routed Object methods verified by Carriers.isEmptyPatchShim",
     },
     ExactShimEntry {
         class: FILE_TO_ID,

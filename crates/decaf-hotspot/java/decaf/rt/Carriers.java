@@ -499,6 +499,17 @@ public final class Carriers {
         }
     }
 
+    static boolean isEmptyPatchShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/core/component/DataComponentPatch";
+            return cls == load(owner) && cls.getSuperclass() == Object.class
+                    && cls.getInterfaces().length == 0 && isSafeFinalShim(owner)
+                    && pinnedClass(cls, "2888b8f4473bf6de63d59d8381531568f86beb9a20df12c1f764497b479225ff");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     /** Only the pinned Fabric json(String) factory can initialize these final fields. */
     static boolean isJsonConverterShim(Class<?> cls) {
         try {

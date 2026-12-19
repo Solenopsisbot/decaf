@@ -652,10 +652,17 @@ public final class Placeholders {
         }
     }
 
-    /** The derived mapping and verified BlockState.CODEC can use this
-     * overload. DFU captures the default and defers the name in MapCodec.xmap. */
+    /** DFU captures the default and defers the name in MapCodec.xmap.
+     * As with BlockState, neither the enum codecs nor the patch codec
+     * overrides Codec.optionalFieldOf(String, Object) in the pinned surface. */
     public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
-        if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)) throw used(self, site);
+        if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)
+                && !(DfuCodecs.admittedCodecField(self, false) && switch (callOf(self)) {
+                    case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod#CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType#CODECLcom/mojang/serialization/Codec;" -> true;
+                    default -> false;
+                })) throw used(self, site);
         if (isPlaceholder(fallback)) throw used(fallback, site);
     }
 

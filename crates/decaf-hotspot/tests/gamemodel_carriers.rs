@@ -15732,3 +15732,134 @@ public class SpawnWeights {{
         );
     }
 }
+
+#[test]
+fn empty_component_patch_and_spreading_placement_keep_lazy_defaults() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "patch-spreading";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/CodecFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.world.level.levelgen.structure.placement.AbstractSpreadingStructurePlacement.*;
+import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadType;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureProcessorType;
+import java.util.List;
+import java.util.Map;
+public class CodecFields {{
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let patch = launch(
+        "empty_patch",
+        r#"
+        DataComponentPatch empty = DataComponentPatch.EMPTY;
+        if (empty == null || empty != DataComponentPatch.EMPTY
+                || empty.getClass() != DataComponentPatch.class || !empty.isEmpty()
+                || empty.size() != 0 || !"{}".equals(empty.toString()))
+            throw new AssertionError("wrong empty patch");
+        var field = ((Codec)DataComponentPatch.CODEC).optionalFieldOf("components", empty);
+        if (field.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != empty)
+            throw new AssertionError("changed default");
+        "#,
+        &facts,
+    );
+    assert_eq!(patch["failed"], serde_json::json!([]), "{patch}");
+    let counts = hotspot_counts(&patch);
+    assert_eq!(counts.len(), 1, "{patch}");
+    assert!(counts[0].0.contains("DataComponentPatch#CODEC"), "{patch}");
+    let placement = launch(
+        "spreading_defaults",
+        r#"
+        for (Object[] row : new Object[][] {
+            {FrequencyReductionMethod.CODEC, FrequencyReductionMethod.DEFAULT},
+            {RandomSpreadType.CODEC, RandomSpreadType.LINEAR}
+        }) {
+            MapCodec m = ((Codec)row[0]).optionalFieldOf("key", row[1]);
+            if (!m.keys(JavaOps.INSTANCE).toList().equals(Codec.INT.optionalFieldOf("key", 4).keys(JavaOps.INSTANCE).toList())
+                    || m.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != row[1])
+                throw new AssertionError("wrong enum default");
+        }
+        for (Codec codec : new Codec[]{ExclusionZone.CODEC, StructureProcessorType.LIST_CODEC}) {
+            var m = codec.optionalFieldOf("key");
+            if (!m.keys(JavaOps.INSTANCE).toList().equals(List.of("key"))
+                    || !java.util.Optional.empty().equals(m.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow()))
+                throw new AssertionError("wrong missing field");
+        }
+        "#,
+        &facts,
+    );
+    assert_eq!(placement["failed"], serde_json::json!([]), "{placement}");
+    let counts = hotspot_counts(&placement);
+    assert_eq!(counts.len(), 4, "{placement}");
+    for key in [
+        "FrequencyReductionMethod#CODEC",
+        "RandomSpreadType#CODEC",
+        "ExclusionZone#CODEC",
+        "StructureProcessorType#LIST_CODEC",
+    ] {
+        assert!(
+            counts.iter().any(|(name, n)| name.contains(key) && *n == 1),
+            "{placement}"
+        );
+    }
+    let present = launch(
+        "patch_present",
+        r#"((Codec)DataComponentPatch.CODEC).optionalFieldOf("p", DataComponentPatch.EMPTY)
+            .codec().parse(JavaOps.INSTANCE, Map.of("p", 1));"#,
+        &facts,
+    );
+    assert_eq!(present["failed"].as_array().unwrap().len(), 1, "{present}");
+    assert!(
+        present["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("DataComponentPatch#CODEC"),
+        "{present}"
+    );
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, body) in [
+        ("patch_unverified", "DataComponentPatch.EMPTY.isEmpty();"),
+        (
+            "placement_unverified",
+            "StructureProcessorType.LIST_CODEC.optionalFieldOf(\"key\");",
+        ),
+    ] {
+        let report = launch(name, body, &changed);
+        assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+        assert!(!hotspot_counts(&report).is_empty(), "{report}");
+    }
+}
