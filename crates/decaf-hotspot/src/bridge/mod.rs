@@ -3891,7 +3891,8 @@ impl State {
         }
     }
 
-    /// Creative tabs and stained blocks receive real enum singletons.
+    /// Preserve JVM identity for tab and block constructors and verified
+    /// state properties. dispatch_checked restricts other live dye uses.
     /// The interpreter has no verified enum universe for these classes. Keep only
     /// the incoming Java identity, with no invented ordinal, text or reverse lookup.
     fn live_constructor_constant(
@@ -6540,6 +6541,32 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        // The verified property graph and ColorCollection consume
+        // their JVM operands before generic model dispatch. Never let
+        // another model treat a live dye as an arbitrary jar object.
+        let live_dye = |v: &Value| {
+            matches!(v, Value::Host(h) if java_allocated(v)
+            && h.class()==Some("net/minecraft/world/item/DyeColor"))
+        };
+        if receiver.into_iter().chain(args).any(live_dye)
+            && !(route.is_constructor
+                && matches!(
+                    r.owner.as_str(),
+                    "net/minecraft/world/level/block/StainedGlassBlock"
+                        | "net/minecraft/world/level/block/StainedGlassPaneBlock"
+                        | "net/minecraft/world/level/block/ShulkerBoxBlock"
+                        | "net/minecraft/world/level/block/BedBlock"
+                )
+                && r.descriptor
+                    == "(Lnet/minecraft/world/item/DyeColor;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
+                && matches!(args,[color,_] if live_dye(color)))
+        {
+            self.host_calls += 1;
+            self.model_context()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         if let [(0, descriptor, elements)] = arrays
             && descriptor == "[F"
             && route.kind == RouteKind::Virtual

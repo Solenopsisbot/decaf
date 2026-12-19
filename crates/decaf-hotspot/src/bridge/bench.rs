@@ -2896,6 +2896,26 @@ mod tests {
                     assert!(env.is_same_object(&builder, &answer).unwrap());
                     assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 3);
                 }
+                // Identity alone cannot implement the delayed
+                // dye.getMapColor() function on an unregistered builder.
+                let dye = "net/minecraft/world/item/DyeColor";
+                let red = env
+                    .get_static_field(dye, "RED", format!("L{dye};"))
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let result = env.call_method(
+                    &builder,
+                    "mapColor",
+                    format!("(L{dye};)L{props};"),
+                    &[JValue::Object(&red)],
+                );
+                assert!(result.is_err(), "live dye reached a generic setter");
+                let error = crate::java_error(env);
+                assert!(
+                    error.contains("#mapColor(Lnet/minecraft/world/item/DyeColor;"),
+                    "{error}"
+                );
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 4);
                 Ok(())
             })
             .unwrap();
