@@ -1131,9 +1131,12 @@ fn threads_stage0_concurrency_hardening() {
             let ledger = s.ledger.lock().unwrap();
             assert_eq!(ledger.reentrant_refusals, before + 2);
             let events = &ledger.off_thread_refusals;
-            assert_eq!(events.len(), 3);
+            // Include the caught placeholder as a stage failure, keeping
+            // the two ordinary host refusals asserted above unchanged.
+            assert_eq!(events.len(), 4);
             for (ev, (owner, stage, reason)) in events.iter().zip([
                 ("task", "load", "nested ordinary"),
+                ("task", "load", "nested placeholder"),
                 ("task", "load", "reentrant bridge call"),
                 ("worker", "init", "worker only"),
             ]) {

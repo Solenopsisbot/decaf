@@ -1,0 +1,375 @@
+//! Real rewritten sites (no Stage 1 hooks). Poisoning is last in this private VM.
+use decaf_hotspot::threads_test_support as rt;
+use decaf_hotspot::vm::{Vm, VmConfig};
+use jni::objects::JValue;
+use std::{fs, process::Command, time::Duration};
+
+const DRIVER: &str = r#"package decaf.rt.sandbox;
+import decaf.rt.Driver;
+public class Production {
+    public static void target() {}
+    static void links() {
+        try {
+            // The first native on this raw thread must reject as a bound
+            // mod worker, even before any admitted file or counter calls.
+            try { decaf.rt.Bridge.nop(); throw new AssertionError("nop ran"); }
+            catch (decaf.rt.Refused e) {
+                if (!"bridge call from mod thread".equals(e.getMessage())) throw e;
+            }
+            var lookup = java.lang.invoke.MethodHandles.lookup();
+            var type = java.lang.invoke.MethodType.methodType(void.class);
+            decaf.rt.SymbolicCall.bootstrap(lookup, "target", type,
+                    lookup.findStatic(Production.class, "target", type), "fixture/Inherited");
+            // The bootstrap may install the fallback. The failed native link
+            // still belongs to this thread's refusal window.
+            if (Boundary.refusalCount() != 2 || decaf.rt.mixin.Counted.total() != 0)
+                throw new AssertionError("wrong worker window");
+        } catch (Throwable error) { throw new AssertionError(error); }
+    }
+    public static void run(String jar, String facts, int mode) throws Throwable {
+        Driver.open(new String[]{jar}, facts);
+        ModThreads.pushDispatchOrigin("fixture", "main");
+        try {
+            Object file = JarRoots.answer("getPath", "fixture", jar, "/mods/fixture.jar", "worker.txt");
+            Class.forName("mod.Real", true, Driver.loader).getMethod("run", int.class, java.nio.file.Path.class, Runnable.class)
+                    .invoke(null, mode, file, (Runnable) Production::links);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        } finally { ModThreads.popDispatchOrigin(); }
+    }
+}"#;
+
+const MOD: &str = r#"package mod;
+import java.io.File;
+import java.nio.file.*;
+import java.util.concurrent.*;
+
+public class Real {
+    static final Path FILE = Path.of("config/race");
+    static volatile String result;
+    static Path archive;
+    static void check(boolean value) { if (!value) throw new AssertionError(); }
+    static class Reader extends Thread {
+        final int mode;
+        final CountDownLatch go;
+        Reader(int mode, CountDownLatch go) { super("reader"); this.mode = mode; this.go = go; }
+        public void run() {
+            try {
+                go.await();
+                check(Thread.currentThread() == this && getPriority() == 4 && !isDaemon());
+                if (mode == 0) {
+                    check("A".equals(Files.readString(archive)));
+                }
+                if (mode == 3) {
+                    Files.writeString(FILE, "worker");
+                    try { Files.newInputStream(FILE).read(); } catch (Throwable expected) { return; }
+                    throw new AssertionError("placeholder escaped");
+                }
+                else result = Files.readString(FILE);
+            } catch (Throwable t) { result = t.toString(); }
+        }
+    }
+
+    static void files(int mode) throws Exception {
+        Files.createDirectories(Path.of("config"));
+        Files.writeString(FILE, "old");
+        CountDownLatch go = new CountDownLatch(1);
+        Reader reader = new Reader(mode, go);
+        reader.setPriority(4);
+        reader.start();
+        if (mode == 2) Files.writeString(FILE, "new");
+        go.countDown();
+        if (mode == 1) {
+            while (reader.isAlive()) Thread.onSpinWait();
+            Files.writeString(FILE, "new");
+        }
+        reader.join();
+        if (mode == 0) Files.writeString(FILE, "new");
+        if (mode == 3) check(result == null);
+        else if (!(mode == 2 ? "new" : "old").equals(result)) throw new AssertionError(result);
+        if (mode == 0) {
+            check(new File("missing").listFiles(f -> true) == null);
+            check("new".equals(Files.readString(FILE)));
+        } else Files.exists(FILE);
+    }
+
+    static class Both implements Runnable, Callable<Integer> {
+        boolean ran;
+        public void run() { ran = true; }
+        public Integer call() { return 7; }
+    }
+    static void futures() throws Exception {
+        try { Thread.sleep(-1); throw new AssertionError(); } catch (IllegalArgumentException ok) {}
+        try { new Object().wait(); throw new AssertionError(); } catch (IllegalMonitorStateException ok) {}
+        var timer = new ScheduledThreadPoolExecutor(1);
+        var replacement = Executors.defaultThreadFactory();
+        timer.setThreadFactory(replacement);
+        check(timer.getThreadFactory() == replacement);
+        timer.setRemoveOnCancelPolicy(true);
+        check(timer.getRemoveOnCancelPolicy());
+        check(timer.schedule(() -> 42, 0, TimeUnit.SECONDS).get() == 42);
+        timer.shutdown();
+        var local = new ThreadLocal<String>();
+        local.set("dispatch");
+        var main = Thread.currentThread();
+        var loader = main.getContextClassLoader();
+        var pool = Executors.newSingleThreadExecutor();
+        var ran = new java.util.concurrent.atomic.AtomicBoolean();
+        CompletableFuture.runAsync(() -> {
+            check(main != Thread.currentThread() && local.get() == null);
+            check(Thread.currentThread().getContextClassLoader() == loader);
+            check(!Thread.currentThread().isDaemon());
+            ran.set(true);
+        }, pool).get();
+        check(ran.get());
+        Both both = new Both();
+        check(pool.submit((Runnable) both).get() == null && both.ran);
+        check(pool.submit((Callable<Integer>) both).get() == 7);
+        Future<Integer> submitted = pool.submit(() -> 42);
+        check(submitted.get() == 42 && submitted.resultNow() == 42);
+        for (int i = 0; i < 200; i++) {
+            var f = CompletableFuture.supplyAsync(() -> Thread.currentThread() instanceof ForkJoinWorkerThread);
+            check(f.join() && f.state() == Future.State.SUCCESS && f.resultNow());
+        }
+        var other = CompletableFuture.runAsync(() -> check(Thread.currentThread() != main));
+        var f = CompletableFuture.supplyAsync(() -> 17, pool);
+        CompletableFuture.allOf(other, f).join();
+        check(f.getNow(-1) == 17 && other.isDone());
+        var polled = CompletableFuture.supplyAsync(() -> 22, pool);
+        polled.state();
+        polled.state();
+        check(polled.get(10, TimeUnit.SECONDS) == 22);
+        check(polled.isDone());
+        check(polled.join() == 22 && polled.resultNow() == 22);
+        try { ("" + java.util.List.of(polled)).length(); throw new AssertionError(); }
+        catch (Error refused) { if (refused instanceof AssertionError) throw refused; }
+        check(new File("missing").listFiles(f1 -> true) == null);
+        pool.shutdown();
+    }
+
+    static final CountDownLatch ready = new CountDownLatch(4);
+    static class Worker extends Thread {
+        final boolean monitor;
+        Worker(boolean monitor) { this.monitor = monitor; }
+        public void run() {
+            Thread.onSpinWait();
+            ready.countDown();
+            if (!monitor) new Semaphore(0).acquireUninterruptibly();
+            else synchronized (this) {
+                try { wait(); } catch (InterruptedException e) { throw new AssertionError(); }
+            }
+        }
+    }
+    static void opening() throws Exception {
+        for (int i = 0; i < 3; i++) new Worker(i == 2).start();
+        ThreadFactory factory = r -> {
+            var t = new Thread(r, "ticker");
+            t.setPriority(5);
+            t.setDaemon(true);
+            return t;
+        };
+        var pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), factory);
+        check(pool.getThreadFactory() == factory);
+        pool.execute(() -> {
+            check(Thread.currentThread().isDaemon());
+            ready.countDown();
+            try { for (;;) Thread.sleep(1000); } catch (InterruptedException e) { throw new AssertionError(); }
+        });
+        ready.await();
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        var ticks = new CountDownLatch(2);
+        var repeating = timer.scheduleWithFixedDelay(ticks::countDown, 0, 1, TimeUnit.MILLISECONDS);
+        ticks.await();
+        check(repeating.cancel(false));
+        timer.shutdown();
+        check(timer.awaitTermination(10, TimeUnit.SECONDS));
+        check(new File("missing").listFiles(f -> true) == null);
+    }
+    public static void run(int mode, Path jarEntry, Runnable links) throws Exception {
+        archive = jarEntry;
+        if (mode < 4) files(mode);
+        else if (mode == 4) futures();
+        else if (mode == 6) {
+            Thread t = new Thread(() -> {
+                links.run();
+                result = "rejected";
+            });
+            t.start();
+            t.join();
+            check("rejected".equals(result));
+        } else if (mode == 7) {
+            Thread t = new Thread(() -> Thread.activeCount());
+            t.start();
+            t.join();
+            Files.exists(FILE);
+        } else opening();
+    }
+}"#;
+
+#[test]
+fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let classes = rt::compile_runtime_with_probe(root, "decaf/rt/sandbox/Production.java", DRIVER);
+    fs::write(root.join("Real.java"), MOD).unwrap();
+    fs::write(root.join("facts"), "").unwrap();
+    for (exe, args) in [
+        (
+            "javac",
+            &["--release", "25", "-d", "mod-classes", "Real.java"][..],
+        ),
+        ("jar", &["cf", "mod.jar", "-C", "mod-classes", "."][..]),
+    ] {
+        if exe == "jar" {
+            fs::write(root.join("mod-classes/worker.txt"), "A").unwrap();
+        }
+        assert!(
+            Command::new(exe)
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut config = VmConfig::from_env(classes.to_str().unwrap()).unwrap();
+    config.options.extend([
+        "--enable-native-access=ALL-UNNAMED".into(),
+        "-Ddecaf.spike.facts=1".into(),
+    ]);
+    let vm = Vm::create(&config).unwrap();
+    {
+        let mut thread = vm.attach().unwrap();
+        // SAFETY: scoped to this attachment.
+        let mut env = unsafe { thread.raw_env() };
+        rt::scope(&mut env, |env| {
+            rt::register_sandbox(env)?;
+            rt::register_mixin(env)?;
+            let jar = env
+                .new_string(root.join("mod.jar").to_str().unwrap())
+                .unwrap();
+            let facts = env
+                .new_string(root.join("facts").to_str().unwrap())
+                .unwrap();
+            for mode in [0, 1, 2, 3, 4, 6, 7, 5] {
+                let inst = rt::try_install_empty()?;
+                let sid = rt::active_session_id();
+                env.call_static_method(
+                    "decaf/rt/sandbox/Production",
+                    "run",
+                    "(Ljava/lang/String;Ljava/lang/String;I)V",
+                    &[
+                        JValue::Object(&jar),
+                        JValue::Object(&facts),
+                        JValue::Int(mode),
+                    ],
+                )
+                .map_err(|_| {
+                    let error = rt::java_error(env);
+                    let rows = rt::off_thread_counts_for(sid);
+                    let detail =
+                        rt::close_empty_session().map(|(_, _, _, host)| host.unknown_host_calls());
+                    format!("mode {mode}: {error}, {rows:?}, {detail:?}")
+                })?;
+                let poison = rt::finish_window(env)?;
+                let rows = rt::off_thread_counts_for(sid);
+                let (count, refused, outside, host) = rt::close_empty_session()?;
+                let keys = host.unknown_host_calls();
+                assert_eq!(
+                    (refused, outside),
+                    (usize::from(mode == 4), if mode == 6 { 2 } else { 0 }),
+                    "mode {mode}: {keys:?}"
+                );
+                assert_eq!(poison.is_some(), mode == 5, "mode {mode}: {poison:?}");
+                match mode {
+                    0 => assert_eq!(count, 0, "{keys:?}"),
+                    1..=3 => {
+                        let expected = if mode == 3 {
+                            "worker file mutation"
+                        } else {
+                            "concurrent file access"
+                        };
+                        if mode == 3 {
+                            let events = rt::off_thread_refusals_for(sid);
+                            assert!(
+                                events.iter().any(|e| e.mod_ids == ["fixture"]
+                                    && e.stage == "main"
+                                    && e.reason.contains("Files#newInputStream")),
+                                "{events:?}"
+                            );
+                        }
+                        assert_eq!(
+                            count,
+                            if mode == 3 { 3 } else { 2 },
+                            "mode {mode}: {keys:?}"
+                        );
+                        assert!(
+                            keys.iter().any(|(k, _)| k.contains("Files#exists")),
+                            "{keys:?}"
+                        );
+                        assert!(
+                            rows.iter().any(|(mods, k, n)| mods == &["fixture"]
+                                && k.contains(expected)
+                                && *n == 1),
+                            "{rows:?}"
+                        );
+                    }
+                    4 => {
+                        assert_eq!(count, 4, "{keys:?}");
+                        for key in ["#state(", "#isDone(", "#get(J", "concurrency toString"] {
+                            assert!(
+                                keys.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                                "{keys:?}"
+                            );
+                        }
+                    }
+                    6 => {
+                        let events = rt::bridge_events_for(sid);
+                        assert_eq!(count, 0);
+                        assert_eq!(events.len(), 2, "{events:?}");
+                        assert!(events.iter().all(|e| e.mod_ids == ["fixture"]
+                            && e.stage == "main"
+                            && e.reason == "bridge call from mod thread"));
+                    }
+                    7 => {
+                        assert_eq!(count, 2, "{keys:?}");
+                        assert!(rows.iter().any(|(m, k, n)| m == &["fixture"]
+                            && k.contains("#activeCount")
+                            && *n == 1));
+                        assert!(
+                            keys.iter().any(|(k, _)| k.contains("Files#exists")),
+                            "{keys:?}"
+                        );
+                    }
+                    _ => {
+                        assert_eq!(count, 8, "{keys:?}");
+                        assert!(
+                            rows.iter().any(
+                                |(_, k, n)| k.contains("scheduled delayed/periodic") && *n == 1
+                            ),
+                            "{rows:?}"
+                        );
+                        assert!(
+                            rows.iter().all(|(mods, k, _)| mods == &["fixture"]
+                                && (k.contains("mod thread")
+                                    || k.contains("scheduled delayed/periodic"))),
+                            "{rows:?}"
+                        );
+                        assert!(
+                            rows.iter()
+                                .any(|(_, k, n)| k.contains("outlived") && *n == 4),
+                            "{rows:?}"
+                        );
+                    }
+                }
+                rt::teardown_threads(env, sid, true)?;
+                drop(inst);
+            }
+            assert!(rt::try_install_empty().is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+    // SAFETY: no attachments remain. Only daemon workers survive.
+    unsafe { vm.destroy_bounded(Duration::from_secs(5)) }.unwrap();
+}

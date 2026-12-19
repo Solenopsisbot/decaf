@@ -588,7 +588,8 @@ public final class Rewrite {
     private static boolean checkedStringResult(InvokeInstruction i) {
         var name = i.name();
         var type = i.type();
-        if (name.equalsString("toString") && type.equalsString("()Ljava/lang/String;")
+        if ((name.equalsString("toString") || name.equalsString("getMessage")
+                || name.equalsString("getLocalizedMessage")) && type.equalsString("()Ljava/lang/String;")
                 && i.opcode() != Opcode.INVOKESTATIC) {
             return true;
         }
@@ -988,7 +989,9 @@ public final class Rewrite {
             if (gson) code.invokestatic(BOUNDARY, "madeGson", MethodTypeDesc.of(CD_void, CD_Object));
             return;
         }
-        if (site.owner.equals("java/lang/Thread")) {
+        boolean pool = site.owner.equals("java/util/concurrent/ThreadPoolExecutor")
+                || site.owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor");
+        if (pool || site.owner.equals("java/lang/Thread")) {
             // Stage 1 (B2'a, B4, M13', m1, m8): construct as written, then record logical
             // daemon inheritance, explicit-name bit, and ThreadTag via ModThreads.
             int[] slots = new int[ctor.parameterCount()];
@@ -1002,6 +1005,10 @@ public final class Rewrite {
                 code.loadLocal(TypeKind.from(ctor.parameterType(p)), slots[p]);
             }
             code.invokespecial(type, "<init>", ctor);
+            if (pool) {
+                code.invokestatic(MOD_THREADS, "onPoolConstruct", MethodTypeDesc.of(CD_void, ClassDesc.of("java.util.concurrent.ThreadPoolExecutor")));
+                return;
+            }
             code.ldc(originCls == null ? "" : originCls);
             boolean named = ctor.descriptorString().contains("Ljava/lang/String;");
             code.invokestatic(MOD_THREADS, named ? "onConstructNamed" : "onConstruct", ON_CONSTRUCT);

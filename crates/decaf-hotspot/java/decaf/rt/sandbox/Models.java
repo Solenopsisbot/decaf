@@ -19,8 +19,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /** Translate the JDK carriers of model values. */
 final class Models {
@@ -194,18 +192,7 @@ final class Models {
             return system(loader, owner, name, desc, args);
         }
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
-        if (owner.equals("java/util/concurrent/Executors")) return InlineExecutor.factory(name, desc, args);
-        if (owner.equals("java/util/concurrent/CountDownLatch")) {
-            long count = ((CountDownLatch) args[0]).getCount();
-            if (args.length == 1) {
-                if (count != 0) Boundary.count(owner, name, desc);
-                return null;
-            }
-            long nanos = ((TimeUnit) args[2]).toNanos((long) args[1]);
-            if (count == 0) return true;
-            if (nanos > 0) Boundary.count(owner, name, desc);
-            return false;
-        }
+        if (owner.equals("java/util/concurrent/Executors")) return ModThreads.executor(name, desc, args);
         if (owner.equals("java/net/http/HttpClient")) return OfflineHttpClient.builder();
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});

@@ -717,13 +717,13 @@ fn worker_evidence_and_late_attribution() {
     );
     assert!(threads.contains("WorkerExitProbe.beforeBind();"));
     let threads = threads.replacen(
-        "return (String) Boundary.counted(owner, name, desc, String.class);",
-        "WorkerExitProbe.beforeCount();\n        return (String) Boundary.counted(owner, name, desc, String.class);",
+        "return (String) Boundary.countedFileInert(owner, name, desc, String.class);",
+        "WorkerExitProbe.beforeCount();\n        return (String) Boundary.countedFileInert(owner, name, desc, String.class);",
         1,
     );
     let threads = threads.replacen(
-        "Boundary.countNative(owner, name, desc, Boundary.OTHER);",
-        "WorkerExitProbe.beforeCount();\n        Boundary.countNative(owner, name, desc, Boundary.OTHER);",
+        "Boundary.countFileInert(owner, name, desc);",
+        "WorkerExitProbe.beforeCount();\n        Boundary.countFileInert(owner, name, desc);",
         1,
     );
     let threads = threads.replacen(

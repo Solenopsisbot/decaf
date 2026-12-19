@@ -81,6 +81,15 @@ pub fn off_thread_counts_for(session_id: u64) -> Vec<(Vec<String>, String, usize
     })
 }
 
+pub fn bridge_events_for(session_id: u64) -> Vec<AttributedEvent> {
+    bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
+        l.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .off_thread_bridge_refusals
+            .clone()
+    })
+}
+
 pub fn off_thread_refusals_for(session_id: u64) -> Vec<AttributedEvent> {
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()

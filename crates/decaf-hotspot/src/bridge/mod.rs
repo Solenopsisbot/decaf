@@ -24,6 +24,7 @@ mod routes;
 mod server_views;
 mod stream_captures;
 mod transfer;
+mod worker_files;
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -108,6 +109,7 @@ impl From<jni::errors::Error> for Fail {
 
 pub struct State {
     pub backend: Backend,
+    file_order: worker_files::FileOrder,
     facts: Arc<Facts>,
     routes: Routes,
     handles: Handles,
@@ -1545,7 +1547,8 @@ pub const COLLECTION_POINT_FAILED: &str =
 /// [`SessionLedger`] (Stage 1, B1''', B2, B3, B8), never dropping post-close refusals and
 /// never leaking into another session.
 pub fn log_refusal(text: String) {
-    log_diagnostic(text, ALREADY_COUNTED.replace(false));
+    let recorded = ALREADY_COUNTED.replace(false);
+    log_diagnostic(text, recorded, !recorded);
 }
 
 struct Refusal {
@@ -1562,7 +1565,9 @@ impl Refusal {
     }
 }
 
-fn log_diagnostic(text: String, counted: bool) {
+// A placeholder use was counted at creation, but its refusal still has to
+// fail the worker's stage. Native context rejections already published theirs.
+fn log_diagnostic(text: String, counted: bool, attribute: bool) {
     let call = STATE_CALL.get();
     let origin = off_dispatch_origin();
     let tag = origin.as_ref().map(|o| o.0);
@@ -1578,7 +1583,10 @@ fn log_diagnostic(text: String, counted: bool) {
             .entry(exec_ctx)
             .or_default()
             .push(text.clone());
-        if !counted && let Some((_, mod_ids, stage, thread_name)) = &origin {
+        if attribute
+            && (active || !counted)
+            && let Some((_, mod_ids, stage, thread_name)) = &origin
+        {
             let event = AttributedEvent {
                 mod_ids: mod_ids.clone(),
                 stage: stage.clone(),
@@ -1665,7 +1673,7 @@ impl Drop for StateCall<'_> {
 /// use, `decaf.rt.Refused.alreadyCounted`): stage guards see it, the verdict does not
 /// count it twice. H2 + Stage 1 B8.
 pub fn log_raised(text: String) {
-    log_diagnostic(text, true);
+    log_diagnostic(text, true, true);
 }
 
 pub fn is_quiesced() -> bool {
@@ -2164,6 +2172,7 @@ impl State {
             facts,
             routes,
             handles: Handles::default(),
+            file_order: Default::default(),
             // Array keys do not name jar objects or raise the object allocation floor.
             next_java_array: (usize::MAX / 2) + 1,
             enum_values: HashMap::new(),
@@ -7702,7 +7711,7 @@ fn native_object<'l>(
     call: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<Produced<'l>, Fail>,
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
+    let out = worker_boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
@@ -7935,7 +7944,7 @@ fn native_call<'l, T: Copy>(
     body: impl Fn(&mut State, &mut JNIEnv<'l>) -> Result<T, Fail>,
 ) -> T {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = decaf_hotspot::native::boundary(env, fallback, |env| match retrying(env, body) {
+    let out = worker_boundary(env, fallback, |env| match retrying(env, body) {
         Ok(answer) => answer,
         Err(fail) => {
             native_failure(env, fail, site);
@@ -10123,7 +10132,7 @@ extern "system" fn count_and_refuse<'l>(
     desc: JString<'l>,
     site: JString<'l>,
 ) -> jobject {
-    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let text = retrying(env, |s, env| {
             let owner: String = env.get_string(&owner)?.into();
             let name: String = env.get_string(&name)?.into();
@@ -10283,7 +10292,7 @@ extern "system" fn refuse_constructor(
     id: jint,
     parent: JString,
 ) -> jobject {
-    decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         // The count is taken under the borrow. The exception is built after it,
         // since its constructor logs the refusal through a native.
         let text = retrying(env, |s, env| {
@@ -10346,7 +10355,7 @@ extern "system" fn declared_route(
 }
 
 fn crossing<'l, T: Copy>(env: &mut JNIEnv<'l>, fallback: T, run: impl FnOnce() -> T) -> T {
-    decaf_hotspot::native::boundary(env, fallback, |env| {
+    worker_boundary(env, fallback, |env| {
         if let Err(fail) = check_thread().and_then(|()| check_active()) {
             reject(env, fail);
             return fallback;
@@ -10365,7 +10374,7 @@ extern "system" fn hot(mut env: JNIEnv, _c: JClass, x: jlong) -> jlong {
 }
 
 extern "system" fn check_admitted(mut env: JNIEnv, _class: JClass) {
-    decaf_hotspot::native::boundary(&mut env, (), |env| {
+    worker_boundary(&mut env, (), |env| {
         if let Err(fail) = check_thread().and_then(|()| check_active()) {
             reject(env, fail);
         }
