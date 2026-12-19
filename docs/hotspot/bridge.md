@@ -354,7 +354,13 @@ verified state definition. The model checks a single side-effect-free
 checks that every static field resolves to a live, captured property.
 An explicit superclass call is accepted only when the 26.3 capture proves
 that the direct vanilla superclass inherits Block's empty implementation.
-The existing constructor route still runs and retains its original counts.
+The bridge checks selected mixins on the constructor owner, JVM bases,
+state definition, builder and state classes before publishing a graph.
+A hook on construction or a modeled state operation, or an unresolved
+selector, counts the constructor and prevents publication. A hook on
+`registerDefaultState` alone counts the implicit and explicit writes and
+prevents default reads. The definition and `any()` remain independent of
+those writes. Otherwise the constructor retains its existing counts.
 Unsupported overrides or properties, duplicate names and unknown sources
 stay counted. The normal bound is 128 combinations. A verified declaration
 with the full pinned DyeColor domain can reach 512 combinations, covering

@@ -117,17 +117,21 @@ impl BlockHooks {
 }
 
 impl HostContext<'_, '_> {
-    /// The bridge supplies the actual JVM superclass chain starting at
-    /// the constructor owner. Never infer intermediate bases from a name.
+    /// A direct vanilla allocation has no superclass entry for the owner
+    /// itself. Always include it alongside the actual JVM superclass chain.
     pub fn block_hooks(
         &mut self,
         ctor: &MethodRef,
         bases: &[String],
     ) -> Result<BlockHooks, NativeError> {
         let mut hooks = BlockHooks::default();
-        for target in bases
-            .iter()
-            .map(String::as_str)
+        for target in std::iter::once(ctor.owner.as_str())
+            .chain(
+                bases
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|&b| b != ctor.owner),
+            )
             .chain([BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE])
         {
             for name in self.runtime.mixins_targeting(target) {

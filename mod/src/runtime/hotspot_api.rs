@@ -4700,7 +4700,7 @@ mod tests {
                 bases.insert(0, target.clone());
             }
             let ctor = block_member(&bases[0], "<init>", &format!("({BLOCK_PROPERTIES_DESC})V"));
-            let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
+            let hooks = ctx.block_hooks(&ctor, &bases[1..]).unwrap();
             assert_eq!(
                 hooks.register,
                 selector == "registerDefaultState",
