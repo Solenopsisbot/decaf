@@ -593,9 +593,8 @@ mod tests {
             assert_eq!(unknown_value_call(&food), Some(source.clone()));
             let result = host
                 .capture_food_call(&store, &item, std::slice::from_ref(&food))
-                .unwrap()
-                .unwrap();
-            assert_eq!(result, item);
+                .and_then(Result::ok);
+            assert_eq!(result.as_ref(), Some(&item));
             let row = &host.item_property_builders[marker];
             assert_eq!(
                 row.get(SETTING),

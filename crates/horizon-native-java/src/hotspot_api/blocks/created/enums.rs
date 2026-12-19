@@ -393,6 +393,7 @@ mod tests {
         };
         let first = constant("NORTH");
         let other = constant("EAST");
+        assert!(plan.accepts_length(2));
         let property = plan.finish(19, &[first.clone(), other.clone()]).unwrap();
         let Value::Host(handle) = property else {
             panic!()
@@ -438,6 +439,7 @@ mod tests {
                     .is_none()
             );
         }
+        assert!(plan.accepts_length(entries.len()));
         let property = plan.finish(7, &entries).unwrap();
         let mut host = StdHost::new();
         let owner = HostRef::new(HostKind::JarObject, "sample/Block#05");

@@ -1198,7 +1198,12 @@ mod tests {
                 "defaultBlockState",
                 "()Lnet/minecraft/world/level/block/state/BlockState;",
             );
-            let default = host.jvm_block_call(&default, &block, &[]).unwrap().unwrap();
+            let default = host.jvm_block_call(&default, &block, &[]).unwrap();
+            assert!(
+                default.is_some(),
+                "verified constructor did not publish its default"
+            );
+            let default = default.unwrap();
             let Value::Host(h) = &default else { panic!() };
             let (_, def, states) = host.jvm_block_graph(h).unwrap();
             assert_eq!(states.len(), count);
@@ -1217,7 +1222,9 @@ mod tests {
         let mut host = StdHost::new();
         let mut declaration = plan(owner, &[]);
         declaration.vanilla_base = FENCE.into();
-        declaration.fields = inherited_fence(&host).unwrap();
+        let inherited = inherited_fence(&host);
+        assert_eq!(inherited.as_ref().map(Vec::len), Some(5));
+        declaration.fields = inherited.unwrap();
         assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
         let block = Value::Host(host.jvm_block_owners[owner].block.clone());
         let default = member(
@@ -1225,7 +1232,12 @@ mod tests {
             "defaultBlockState",
             "()Lnet/minecraft/world/level/block/state/BlockState;",
         );
-        let default = host.jvm_block_call(&default, &block, &[]).unwrap().unwrap();
+        let default = host.jvm_block_call(&default, &block, &[]).unwrap();
+        assert!(
+            default.is_some(),
+            "verified constructor did not publish its default"
+        );
+        let default = default.unwrap();
         let Value::Host(h) = &default else { panic!() };
         let (_, def, states) = host.jvm_block_graph(h).unwrap();
         assert_eq!(states.len(), 32);

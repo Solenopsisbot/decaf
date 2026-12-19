@@ -870,8 +870,9 @@ mod tests {
         ] {
             assert_eq!(
                 host.invoke_instance(&builder_method(name, "F"), &b, &[Value::Float(y)])
-                    .unwrap(),
-                b
+                    .ok()
+                    .as_ref(),
+                Some(&b)
             );
         }
         let e = build(&mut host, &mut next, &b, "demo:offsets");

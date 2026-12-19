@@ -1131,7 +1131,12 @@ mod output_tests {
             )
             .is_none()
         );
-        let builder = static_call(&mut state, &call, &args).unwrap().unwrap();
+        let builder = static_call(&mut state, &call, &args);
+        assert!(
+            matches!(builder, Some(Ok(_))),
+            "expected live tab placement: {builder:?}"
+        );
+        let builder = builder.unwrap().unwrap();
         assert_ne!(
             builder,
             static_call(&mut state, &call, &args).unwrap().unwrap()

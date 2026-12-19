@@ -157,12 +157,13 @@ mod tests {
             name: "ARMORER".into(),
             descriptor: KEY.into(),
         };
-        let key = host.get_static(&field).unwrap();
+        let key = host.get_static(&field).ok();
         let created = crate::host_ids::resource_key_named(
             "minecraft:point_of_interest_type",
             "minecraft:armorer",
         );
-        assert_eq!(key, created);
+        assert_eq!(key.as_ref(), Some(&created));
+        let key = key.unwrap();
         assert!(is_static_resource_key(POI_REGISTRY, ARMORER, false));
         let lookup = MethodRef {
             owner: "net/minecraft/core/MappedRegistry".into(),
