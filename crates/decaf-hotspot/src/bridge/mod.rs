@@ -15,6 +15,7 @@
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
 pub(crate) mod bench;
+mod block_enums;
 mod block_items;
 mod block_states;
 mod chat_values;
@@ -5777,6 +5778,9 @@ impl State {
             if arity != route.params.len() || (route.kind == RouteKind::Static && !recv.is_null()) {
                 return Err(Fail::Refuse("invalid food declaration operands".into()));
             }
+        }
+        if let Some(answer) = self.block_enum_answer(env, &route, recv, args)? {
+            return Ok(Produced::GlobalObject(answer));
         }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {

@@ -2116,6 +2116,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_variant_and_equipment_slot_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("block_variant_and_equipment_slot_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let variant = "net/minecraft/data/BlockFamily$Variant";
+            for (field, text) in [
+                ("SIGN", "sign"),
+                ("WALL_SIGN", "wall_sign"),
+                ("HANGING_SIGN", "hanging_sign"),
+                ("WALL_HANGING_SIGN", "wall_hanging_sign"),
+                ("CUSTOM_FENCE", "fence"),
+                ("FENCE", "fence"),
+                ("CUSTOM_FENCE_GATE", "fence_gate"),
+                ("STRIPPED_LOG", "stripped_log"),
+            ] {
+                let raw = env
+                    .get_static_field(variant, field, format!("L{variant};"))
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let expected = super::super::intern_string(env, text).unwrap();
+                for _ in 0..2 {
+                    let actual = env
+                        .call_method(&raw, "getRecipeGroup", "()Ljava/lang/String;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&actual, &expected).unwrap(), "{field}");
+                }
+            }
+            let slot = "net/minecraft/world/entity/EquipmentSlot";
+            let group = "net/minecraft/world/entity/EquipmentSlotGroup";
+            for field in [
+                "HEAD", "CHEST", "LEGS", "FEET", "BODY", "MAINHAND", "OFFHAND", "SADDLE",
+            ] {
+                let raw = env
+                    .get_static_field(slot, field, format!("L{slot};"))
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let expected = env
+                    .get_static_field(group, field, format!("L{group};"))
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let actual = env
+                    .call_static_method(
+                        group,
+                        "bySlot",
+                        format!("(L{slot};)L{group};"),
+                        &[JValue::Object(&raw)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&actual, &expected).unwrap(), "{field}");
+            }
+            assert_eq!(
+                with(|state| state.backend.host().unknown_host_call_count()),
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: the session has closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn only_captured_map_color_keys_are_canonical_and_pinned() {
         let mut state = State::new(StdHost::with_counted_history(), Facts::default());
         for key in ["ICE", "WATER", "ice", "WOOD", "COLOR_GRAY", "UNKNOWN", ""] {
