@@ -1,0 +1,358 @@
+//! Validate EnumProperty factories. For mod classes only concrete linked
+//! Java enums with a plain values() clone and a pure serialization method
+//! qualify. HotSpot reads the actual ordered values outside the bridge lock.
+use super::*;
+
+const DIRECTION: &str = "net/minecraft/core/Direction";
+const HALF: &str = "net/minecraft/world/level/block/state/properties/DoubleBlockHalf";
+
+enum Source {
+    Linked(Arc<JarBytes>),
+    Captured(&'static str),
+}
+
+const REPRESENTABLE: &str = "net/minecraft/util/StringRepresentable";
+const STRING: &str = "Ljava/lang/String;";
+const ARRAY_FACTORY: &str = "(Ljava/lang/String;Ljava/lang/Class;[Ljava/lang/Enum;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+const FACTORY: &str = "(Ljava/lang/String;Ljava/lang/Class;)Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+
+/// The plan carries no guessed enum constants. The bridge supplies actual
+/// objects, names and order from the same session when completing it.
+pub struct EnumPlan {
+    session: u64,
+    name: String,
+    class: String,
+    source: Source,
+    size: usize,
+}
+
+fn simple_body<'a>(class: &'a ClassFile, name: &str, desc: &str, access: u16) -> Option<&'a [u8]> {
+    let method = class
+        .methods
+        .iter()
+        .find(|m| m.name == name && m.descriptor == desc)?;
+    if method.access != access || !class.exception_handlers(name, desc).ok()?.is_empty() {
+        return None;
+    }
+    method.code.as_deref()
+}
+
+fn plain_values(class: &ClassFile) -> Option<()> {
+    let array = format!("[L{};", class.name);
+    let mut code = simple_body(class, "values", &format!("(){array}"), 0x09)?;
+    let field = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
+    let clone = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
+    let target = class_name(&class.pool, index(&mut code, 0xc0)?).ok()?;
+    (code == [0xb0]
+        && field.owner == class.name
+        && field.descriptor == array
+        && class
+            .fields
+            .iter()
+            .any(|f| f.name == field.name && f.descriptor == array && f.access == 0x101a)
+        && clone.owner == array
+        && clone.name == "clone"
+        && clone.descriptor == "()Ljava/lang/Object;"
+        && target == array)
+        .then_some(())
+}
+
+fn pure_name(class: &ClassFile) -> Option<()> {
+    let body = simple_body(class, "getSerializedName", "()Ljava/lang/String;", 1)?;
+    let mut code = body.strip_prefix(&[0x2a])?;
+    if code.first() == Some(&0xb4) {
+        let field = class.field_ref_cached(index(&mut code, 0xb4)?).ok()?;
+        return (code == [0xb0]
+            && field.owner == class.name
+            && field.descriptor == STRING
+            && class
+                .fields
+                .iter()
+                .any(|f| f.name == field.name && f.descriptor == STRING && f.access == 0x12))
+        .then_some(());
+    }
+    let name = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
+    let root = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
+    let lower = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
+    (code == [0xb0]
+        && name.owner == class.name
+        && name.name == "name"
+        && name.descriptor == "()Ljava/lang/String;"
+        && root.owner == "java/util/Locale"
+        && root.name == "ROOT"
+        && root.descriptor == "Ljava/util/Locale;"
+        && lower.owner == "java/lang/String"
+        && lower.name == "toLowerCase"
+        && lower.descriptor == "(Ljava/util/Locale;)Ljava/lang/String;")
+        .then_some(())
+}
+
+impl HostContext<'_, '_> {
+    pub fn enum_property_plan(
+        &self,
+        session: u64,
+        member: &MethodRef,
+        args: &[Value],
+    ) -> Option<EnumPlan> {
+        let [Value::Ref(Some(name)), Value::Host(literal), tail @ ..] = args else {
+            return None;
+        };
+        match (member.descriptor.as_str(), tail) {
+            (FACTORY, []) => {}
+            (ARRAY_FACTORY, [Value::Host(array)])
+                if array.kind() == HostKind::Array
+                    && array.key().split_once('#')?.0 == format!("[L{};", literal.key()) => {}
+            _ => return None,
+        }
+        if member.owner != ENUM
+            || member.name != "create"
+            || !valid_name(name)
+            || literal.kind() != HostKind::Class
+        {
+            return None;
+        }
+        let owner = literal.key();
+        if self.runtime.has_mixin_for_target(owner)
+            || self.runtime.has_mixin_for_target(REPRESENTABLE)
+            || !self.runtime.host.pack_mixin_configs(owner).is_empty()
+            || !self
+                .runtime
+                .host
+                .pack_mixin_configs(REPRESENTABLE)
+                .is_empty()
+        {
+            return None;
+        }
+        if let Some(field) = match (owner, member.descriptor.as_str()) {
+            (DIRECTION, ARRAY_FACTORY) => Some("FACING"),
+            (HALF, FACTORY) => Some("DOUBLE_BLOCK_HALF"),
+            _ => None,
+        } {
+            if self.runtime.linked.get(owner).is_some()
+                || vanilla_block_state_properties::enum_property_class(field)? != owner
+            {
+                return None;
+            }
+            return Some(EnumPlan {
+                session,
+                name: name.clone(),
+                class: owner.to_owned(),
+                source: Source::Captured(field),
+                size: game_enum_constants(owner)?.len(),
+            });
+        }
+        if owner.starts_with("net/minecraft/") || owner.starts_with("java/") {
+            return None;
+        }
+        let class = self.runtime.linked.get(owner)?;
+        if !class.meta.reparsable
+            || class.name != owner
+            || class.super_name != "java/lang/Enum"
+            || class.meta.access_flags != Some(0x4031)
+            || class.meta.interfaces != [REPRESENTABLE]
+        {
+            return None;
+        }
+        let desc = format!("L{owner};");
+        let size = class
+            .fields
+            .iter()
+            .filter(|f| f.access == 0x4019 && f.descriptor == desc)
+            .count();
+        if !(2..=32).contains(&size) {
+            return None;
+        }
+        plain_values(class)?;
+        pure_name(class)?;
+        Some(EnumPlan {
+            session,
+            name: name.clone(),
+            class: owner.to_owned(),
+            source: Source::Linked(Arc::clone(&class.raw)),
+            size,
+        })
+    }
+}
+
+impl EnumPlan {
+    /// The JVM loader must have defined this enum from the very
+    /// class file whose serialization and values methods were checked.
+    pub fn source(&self) -> Option<&[u8]> {
+        match &self.source {
+            Source::Linked(bytes) => Some(bytes.bytes()),
+            Source::Captured(_) => None,
+        }
+    }
+
+    pub fn captured(&self) -> bool {
+        matches!(self.source, Source::Captured(_))
+    }
+
+    pub fn accepts_length(&self, len: usize) -> bool {
+        len == self.size
+            || (matches!(self.source, Source::Captured("FACING")) && (2..self.size).contains(&len))
+    }
+
+    /// No declaration-order guess from the property table. The array gives
+    /// the requested order, the enum metadata proves membership, and the
+    /// independent serialization capture supplies each property's spelling.
+    fn captured_values(&self, field: &'static str, constants: &[(Value, String)]) -> Option<Value> {
+        let mut suffix = game_enum_constants(&self.class)?.iter();
+        let mut values = Vec::with_capacity(constants.len());
+        for (value, name) in constants {
+            let Value::Ref(Some(marker)) = value else {
+                return None;
+            };
+            if *marker != format!("enum/{}/{}", self.class, name)
+                || !suffix.any(|candidate| *candidate == name.as_str())
+            {
+                return None;
+            }
+            values.push(vanilla_block_state_properties::enum_serialized_name(
+                field, marker,
+            )?);
+        }
+        Some(Value::Host(HostRef::new_property(Created {
+            session: self.session,
+            name: self.name.clone(),
+            kind: "enum",
+            values,
+            constants: Vec::new(),
+            captured: Some(field),
+        })))
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The JVM constants stay reachable from the defining enum. Store only
+    /// the bridge allocation origins, never a spelling of their names.
+    pub fn finish(&self, session: u64, constants: &[(Value, String)]) -> Option<Value> {
+        if session != self.session || !self.accepts_length(constants.len()) {
+            return None;
+        }
+        if let Source::Captured(field) = self.source {
+            return self.captured_values(field, constants);
+        }
+        let mut origins = Vec::with_capacity(self.size);
+        let mut names = Vec::with_capacity(self.size);
+        for (value, serialized) in constants {
+            let Value::Host(h) = value else { return None };
+            let (owner, serial) = jar_object::parse_key(h.key())?;
+            if h.kind() != HostKind::JarObject
+                || owner != self.class
+                || serial.len() < 2
+                || !serial.starts_with('0')
+                || origins.contains(&h.origin())
+                || !valid_name(serialized)
+                || names.contains(serialized)
+            {
+                return None;
+            }
+            origins.push(h.origin());
+            names.push(serialized.clone());
+        }
+        Some(Value::Host(HostRef::new_property(Created {
+            session,
+            name: self.name.clone(),
+            kind: "enum",
+            values: names,
+            constants: origins,
+            captured: None,
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_block_direction_arrays_keep_membership_and_order() {
+        let plan = EnumPlan {
+            session: 19,
+            name: "orientation".into(),
+            class: DIRECTION.into(),
+            source: Source::Captured("FACING"),
+            size: 6,
+        };
+        let constant = |name: &str| {
+            (
+                Value::Ref(Some(format!("enum/{DIRECTION}/{name}"))),
+                name.to_owned(),
+            )
+        };
+        let first = constant("NORTH");
+        let other = constant("EAST");
+        let property = plan.finish(19, &[first.clone(), other.clone()]).unwrap();
+        let Value::Host(handle) = property else {
+            panic!()
+        };
+        assert_eq!(handle.created_property().unwrap().values, ["north", "east"]);
+        assert!(plan.finish(19, &[first.clone(), first.clone()]).is_none());
+        assert!(plan.finish(19, &[other.clone(), first.clone()]).is_none());
+        assert!(
+            plan.finish(19, &[first.clone(), constant("UNKNOWN")])
+                .is_none()
+        );
+        assert!(
+            plan.finish(19, &[first.clone(), (other.0, "SOUTH".into())])
+                .is_none()
+        );
+        assert!(plan.finish(19, &[first]).is_none());
+    }
+
+    #[test]
+    fn verified_block_enum_requires_the_original_constant_objects() {
+        let plan = EnumPlan {
+            session: 7,
+            name: "mode".into(),
+            class: "sample/Mode".into(),
+            source: Source::Linked(Arc::new(JarBytes::plain(Vec::new()))),
+            size: 2,
+        };
+        let object = |key: &str| Value::Host(HostRef::new(HostKind::JarObject, key));
+        let first = object("sample/Mode#01");
+        let second = object("sample/Mode#02");
+        let entries = [(first.clone(), "off".into()), (second.clone(), "on".into())];
+        assert!(plan.finish(8, &entries).is_none());
+        assert!(plan.finish(7, &entries[..1]).is_none());
+        for invalid in [
+            (first.clone(), "other"),
+            (second.clone(), "off"),
+            (second.clone(), "Not valid"),
+            (object("sample/Mode#3"), "other"),
+            (object("sample/Other#04"), "other"),
+        ] {
+            assert!(
+                plan.finish(7, &[entries[0].clone(), (invalid.0, invalid.1.into())])
+                    .is_none()
+            );
+        }
+        let property = plan.finish(7, &entries).unwrap();
+        let mut host = StdHost::new();
+        let owner = HostRef::new(HostKind::JarObject, "sample/Block#05");
+        let key = owner.key().to_owned();
+        let declaration = BlockDeclaration {
+            owner,
+            vanilla_base: BLOCK_CLASS.into(),
+            fields: vec![PropertySource::Captured(property.clone())],
+        };
+        assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));
+        let first_state = host.jvm_state(&key, BTreeMap::new());
+        let call = MethodRef {
+            owner: STATE.into(),
+            name: "setValue".into(),
+            descriptor: SET.into(),
+        };
+        let set = |host: &mut StdHost, arg: Value| {
+            host.jvm_block_call(&call, &first_state, &[property.clone(), arg])
+                .unwrap()
+        };
+        assert_eq!(set(&mut host, first), Some(first_state.clone()));
+        assert_ne!(set(&mut host, second).unwrap(), first_state);
+        assert!(set(&mut host, object("sample/Mode#02")).is_none());
+        assert!(set(&mut host, Value::Ref(Some("on".into()))).is_none());
+    }
+}

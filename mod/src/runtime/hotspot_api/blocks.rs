@@ -6,7 +6,7 @@
 use super::*;
 
 pub(crate) mod created;
-pub use created::factory;
+pub use created::{EnumPlan, factory};
 
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
 pub const STATE: &str = "net/minecraft/world/level/block/state/BlockState";

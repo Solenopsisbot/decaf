@@ -150,6 +150,15 @@ public class ModClassLoader extends URLClassLoader {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final String WOVEN = "woven";
 
+    // Separate from the AsyncFiles watch list. A generated or Mixin-altered
+    // class can never prove the original enum methods inspected by the host.
+    private final java.util.concurrent.ConcurrentHashMap<Class<?>, String> enumSources =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    final boolean hasEnumSource(Class<?> type, String digest) {
+        return digest != null && digest.equals(enumSources.get(type));
+    }
+
     public volatile int cacheHits;
     public volatile int transformed;
     public volatile long transformNanos;
@@ -480,6 +489,7 @@ public class ModClassLoader extends URLClassLoader {
         } finally {
             Scale.end(Scale.WEAVE);
         }
+        boolean unchanged = woven == bytes;
         if (decaf.rt.sandbox.AsyncFiles.watched(name)) {
             sourceDigests.put(name, woven != bytes ? WOVEN : decaf.rt.sandbox.AsyncFiles.digest(bytes));
         }
@@ -513,6 +523,9 @@ public class ModClassLoader extends URLClassLoader {
         recordTransformNanos(System.nanoTime() - t0);
         refuseUntweakedDefinition(bytes);
         Class<?> defined = timedDefine(name, bytes, bytes != woven);
+        if (unchanged && defined.isEnum()) {
+            enumSources.put(defined, decaf.rt.sandbox.AsyncFiles.digest(woven));
+        }
         // Stage 1 (M13'): define-time class -> root mod owner mapping without CodeSource.
         ModThreads.recordClassOwner(defined, url.toString());
         if (merged != null && !merged.isEmpty()) ModThreads.recordMergedOwners(defined, merged);

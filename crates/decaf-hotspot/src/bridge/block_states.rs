@@ -4,6 +4,8 @@
 
 use super::*;
 use hotspot_api::blocks::{DEFINITION, PropertySource, STATE};
+mod enum_property;
+pub(crate) use enum_property::EnumProperty;
 
 const BLOCK: &str = "net/minecraft/world/level/block/Block";
 const DEF_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
@@ -232,7 +234,10 @@ impl State {
         {
             return Ok(None);
         }
-        if typed && matches!(args, [_, Value::Ref(Some(_))]) {
+        if typed
+            && (matches!(args, [_, Value::Ref(Some(_))])
+                || matches!(args,[_,Value::Host(h)] if h.kind()==HostKind::JarObject))
+        {
             let Some(raw) = raw else { return Ok(None) };
             let operand = env.get_object_array_element(raw, 1)?;
             if operand.is_null() || !self.is_instance_of(env, &operand, "java/lang/Enum")? {

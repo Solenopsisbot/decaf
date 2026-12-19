@@ -2,6 +2,11 @@
 //! not authorize reusing a vanilla static, or looking up a state by name.
 use super::*;
 
+mod enums;
+pub use enums::EnumPlan;
+
+const ENUM: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
+
 const BOOL: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const INT: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
 
@@ -10,6 +15,11 @@ pub(crate) struct Created {
     pub(super) kind: &'static str,
     pub(super) values: Vec<String>,
     pub(crate) session: u64,
+    // For mod enum domains only. One origin per serialized name in the
+    // same order, without retaining Java objects or mutable class data.
+    constants: Vec<u64>,
+    // Existing JDK 25 serialization map for verified game constants.
+    captured: Option<&'static str>,
 }
 
 impl Created {
@@ -22,8 +32,17 @@ pub(crate) fn class(key: &str) -> Option<&'static str> {
     match key.split_once(':')?.0 {
         "boolean" => Some(BOOL),
         "integer" => Some(INT),
+        "enum" => Some(ENUM),
         _ => None,
     }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b == b'_' || b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
 /// Only names accepted by the state builder, and value sequences in
@@ -58,12 +77,7 @@ pub fn factory(session: u64, member: &MethodRef, args: &[Value]) -> Option<Value
         }
         _ => return None,
     };
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b == b'_' || b.is_ascii_digit() || b.is_ascii_lowercase())
-    {
+    if !valid_name(name) {
         return None;
     }
     Some(Value::Host(HostRef::new_property(Created {
@@ -71,6 +85,8 @@ pub fn factory(session: u64, member: &MethodRef, args: &[Value]) -> Option<Value
         name: name.clone(),
         kind,
         values,
+        constants: Vec::new(),
+        captured: None,
     })))
 }
 
@@ -121,6 +137,16 @@ impl StdHost {
         let serialized = match (created.kind, arg) {
             ("boolean", Value::Boxed(Boxed::Boolean(v))) => v.to_string(),
             ("integer", Value::Boxed(Boxed::Integer(v))) => v.to_string(),
+            ("enum", Value::Ref(Some(marker))) => {
+                vanilla_block_state_properties::enum_serialized_name(created.captured?, marker)?
+            }
+            ("enum", Value::Host(constant)) if constant.kind() == HostKind::JarObject => {
+                let index = created
+                    .constants
+                    .iter()
+                    .position(|origin| *origin == constant.origin())?;
+                created.values.get(index)?.clone()
+            }
             _ => return None,
         };
         if !info.values.contains(&serialized) {

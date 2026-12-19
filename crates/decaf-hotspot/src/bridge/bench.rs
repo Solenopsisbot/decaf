@@ -960,11 +960,13 @@ mod tests {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let mut host = StdHost::with_counted_history();
             let sample = "fixture/blocks/FactoryBlock";
-            let class = horizon_native_java::ClassFile::parse(
-                &std::fs::read(out.join(format!("{sample}.class"))).unwrap(),
-            )
-            .unwrap();
-            host.link_classes("fixture", [class]).unwrap();
+            let classes = ["", "$Mode", "$Axis", "$Impure"].map(|suffix| {
+                horizon_native_java::ClassFile::parse(
+                    &std::fs::read(out.join(format!("{sample}{suffix}.class"))).unwrap(),
+                )
+                .unwrap()
+            });
+            host.link_classes("fixture", classes).unwrap();
             let _session = install(State::try_new(host, facts)?);
             let props = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
             let builder = env
@@ -1005,6 +1007,11 @@ mod tests {
             for (name, class) in [
                 ("ACTIVE", super::super::BOOLEAN_PROPERTY),
                 ("PHASE", super::super::INTEGER_PROPERTY),
+                ("MODE", super::super::ENUM_PROPERTY),
+                ("AXIS", super::super::ENUM_PROPERTY),
+                ("ALT", super::super::ENUM_PROPERTY),
+                ("ORIENTATION", super::super::ENUM_PROPERTY),
+                ("HALF", super::super::ENUM_PROPERTY),
             ] {
                 let ty = format!("L{class};");
                 let obj = env
@@ -1075,6 +1082,51 @@ mod tests {
             assert_eq!(
                 with(|state| state.backend.host().unknown_host_call_count()),
                 1
+            );
+            // The getter writes a field. Decline before running it, retaining
+            // the original unsupported-factory count.
+            let mode = env.find_class(format!("{sample}$Mode")).unwrap();
+            let wrong = env.new_string("0".repeat(64)).unwrap();
+            assert!(
+                !env.call_static_method(
+                    "decaf/rt/Carriers",
+                    "isPropertyEnum",
+                    "(Ljava/lang/Class;Ljava/lang/String;)Z",
+                    &[JValue::Object(&mode), JValue::Object(&wrong)]
+                )
+                .unwrap()
+                .z()
+                .unwrap()
+            );
+            let impure = env.find_class(format!("{sample}$Impure")).unwrap();
+            let class = super::super::ENUM_PROPERTY;
+            let _ = env.call_static_method(
+                class,
+                "create",
+                format!("(Ljava/lang/String;Ljava/lang/Class;)L{class};"),
+                &[JValue::Object(&name), JValue::Object(&impure)],
+            );
+            if env.exception_check().unwrap() {
+                env.exception_clear().unwrap()
+            }
+            assert_eq!(
+                with(|state| state.backend.host().unknown_host_call_count()),
+                2
+            );
+            let _ = env.call_static_method(sample, "badConstants", "()V", &[]);
+            if env.exception_check().unwrap() {
+                env.exception_clear().unwrap()
+            }
+            assert_eq!(
+                with(|state| state.backend.host().unknown_host_call_count()),
+                3
+            );
+            assert_eq!(
+                env.get_static_field(sample, "observations", "I")
+                    .unwrap()
+                    .i()
+                    .unwrap(),
+                0
             );
             Ok(())
         })

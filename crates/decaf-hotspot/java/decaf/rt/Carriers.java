@@ -289,6 +289,35 @@ public final class Carriers {
         }
     }
 
+    // Match the class the host inspected to the defining loader and
+    // resource. A plain classpath launch has no mod loader.
+    static boolean isPropertyEnum(Class<?> type, String digest) {
+        try {
+            // No linked class is involved for these two pinned shim enums.
+            if (digest == null) {
+                return type != null && type.isEnum() && isShim(type)
+                        && ((type == load("net/minecraft/core/Direction")
+                                && pinnedClass(type, "8c5821794385bc43d82cb5408f8cb3377860dda72460d991871d9be12c17e5c2"))
+                            || (type == load("net/minecraft/world/level/block/state/properties/DoubleBlockHalf")
+                                && pinnedClass(type, "ee308e92ce662daa89dafd67646cd1ba7ca51e7ffd2ae301859d22054e4c8568")));
+            }
+            ModClassLoader mods = Driver.loader;
+            if (type == null || (mods == null
+                    ? !pinnedClass(type, digest)
+                    : type.getClassLoader() != mods || !mods.hasEnumSource(type, digest))) {
+                return false;
+            }
+            Class<?> iface = load("net/minecraft/util/StringRepresentable");
+            return type.isEnum() && Modifier.isFinal(type.getModifiers())
+                    && type.getSuperclass() == Enum.class
+                    && Arrays.equals(type.getInterfaces(), new Class<?>[]{iface})
+                    && isShim(iface)
+                    && pinnedClass(iface, "c931e696889f6f6fe58900790c7a25b4359596160cfaed036617ed63e855541d");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // A constructor may reference a captured BlockStateProperties field
     // before a getter ever needs its Java object. Apply the same digest
     // and inheritance checks here, without triggering class initialization.

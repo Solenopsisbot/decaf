@@ -5923,6 +5923,9 @@ impl State {
         if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
+        if let Some(read) = self.enum_property(env, &route, recv, raw_arguments, &args)? {
+            return Ok(Produced::EnumProperty(read));
+        }
         if let Some(answer) = self.created_property(env, &route, recv, raw_arguments, &args)? {
             return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
@@ -7059,6 +7062,8 @@ pub(crate) enum Produced<'l> {
     /// A dynamic block/item key and its caller's location, kept on the first intern.
     BlockItemKey(Value, Value),
     Imc(ImcRead<'l>),
+    /// Read a verified enum with the session released.
+    EnumProperty(block_states::EnumProperty<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -7924,6 +7929,13 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::EnumProperty(read)) => match read.run(env) {
+                Ok((answer, ty)) => (answer, ty, false),
+                Err(fail) => {
+                    native_failure(env, fail, site);
+                    return std::ptr::null_mut();
+                }
+            },
             // The predicate is mod code and may call into the bridge, so the
             // read finishes here with the state released.
             Ok(Produced::Imc(read)) => {
