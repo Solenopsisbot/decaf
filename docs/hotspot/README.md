@@ -10,6 +10,39 @@ every design choice.
 The honesty rule is the same as Decaf's: every answer a mod gets is exactly what the real game, loader or JDK gives,
 or the call is **COUNTED** as unknown. A silent wrong answer is the worst bug.
 
+## Declared launch
+
+For Fabric, judge every answer against **Fabric Loader 0.20.1 and Minecraft 26.3 running under the same
+conditions as Decaf’s embedded JVM**. The reference uses the machine and settings of this run. For example,
+if Decaf runs with `-Xmx512m`, C2ME may choose fewer workers. That is the correct result when Fabric would
+make the same choice with that heap.
+
+Record every launch input in both the run report and the cache key.
+
+- The exact JDK 25 build and JVM flags, including `-Xmx` and `-XX:ActiveProcessorCount` when set. Record
+  the effective maximum heap in bytes and the processor count visible to the JVM, including ergonomic choices.
+- The launch system properties and environment as Decaf clears or pins them. Preserve the distinction
+  between an absent variable or property and one set to the empty string.
+- The working directory and its layout, and the temporary directory the JVM actually uses (`java.io.tmpdir`).
+
+**Assert each input or refuse.** Before dispatch, including Mixin selection, check each declaration against
+the running JVM and its environment. A missing, unverifiable or mismatched input requires refusing any
+operation that depends on it. An unknown answer stays counted. Check the same inputs before cache reuse.
+A change to any of them invalidates the cached result, even if the mod jars and config files are unchanged.
+
+A JVM self-query is exact when the real JVM answers it and the answer depends only on verified launch inputs.
+Use `Runtime.maxMemory()` directly, since the effective limit can differ from the requested heap size.
+`Runtime.availableProcessors()` qualifies when the count is pinned or recorded and verified.
+`Runtime.totalMemory()` and `Runtime.freeMemory()` stay counted because allocation and GC change them during a run.
+
+The same rule applies to an unrewritten parent library running in that JVM. Its inputs must match and its
+effects, including class initialization, must be bounded and tracked. For example, Netty’s
+`PlatformDependent` can run for real when the temporary directory is verified and its temporary-file
+effects are confined to that directory and tracked there. A probe with unaccounted effects stays counted.
+
+This is the reference policy. The [sandbox inventory](sandbox.md#runtime-memory-and-background-threads-c2me-fabric)
+describes the current implementation while launch checks are being added.
+
 ## Where this starts (measured, see `docs/spikes/decaf-on-hotspot.md`)
 
 | | Decaf interpreter | Spike | Target |
