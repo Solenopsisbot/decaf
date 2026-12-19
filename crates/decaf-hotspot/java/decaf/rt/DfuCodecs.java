@@ -314,6 +314,7 @@ public final class DfuCodecs {
         // Actual #705 placeholder objects only. Never compare their keys, classes or equals.
         final IdentityHashMap<Object, CodecField> countedCodecFields = new IdentityHashMap<>();
         Object tagCodec;
+        Object jsonCodec;
         long tagEpoch;
         Object identifierCodec;
         Object vec3iCodec;
@@ -543,6 +544,26 @@ public final class DfuCodecs {
         } catch (Exception | LinkageError unavailable) {
             return false;
         }
+    }
+
+    // A JNI marker on a field identity already admitted in this session.
+    private static void markJsonCodec(Object receiver) {
+        SessionSlot slot = activeSession;
+        if (slot == null || slot.loader() != Driver.loader) return;
+        var state = slot.state();
+        synchronized (state.countedCodecFields) {
+            if (state.countedCodecFields.containsKey(receiver)) state.jsonCodec = receiver;
+        }
+    }
+
+    static boolean admittedJsonCodec(Object receiver) {
+        SessionSlot slot = activeSession;
+        if (slot == null || slot.loader() != Driver.loader || receiver == null) return false;
+        var state = slot.state();
+        synchronized (state.countedCodecFields) {
+            if (state.jsonCodec != receiver) return false;
+        }
+        return liveCodecField(receiver) != null;
     }
 
     private static CodecField liveCodecField(Object receiver) {

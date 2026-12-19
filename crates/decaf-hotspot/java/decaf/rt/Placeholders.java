@@ -555,7 +555,8 @@ public final class Placeholders {
 
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
-                && !mappedListField(self, data, site) && !mappedEitherField(self, data, site)) {
+                && !mappedJsonField(self, data, site) && !mappedListField(self, data, site)
+                && !mappedEitherField(self, data, site)) {
             throw used(self, site);
         }
     }
@@ -835,6 +836,141 @@ public final class Placeholders {
                         + "Lcom/mojang/serialization/MapCodec;")
                 && (DfuCodecs.admittedAuthlib(m.source()) || DfuCodecs.admittedBlockState(m.source())
                         || DfuCodecs.admittedPlacement(m.source()));
+    }
+
+    private record JsonValidation(Object result, Object source, Object first, Object encoder, Object decoder) {}
+    private record JsonMapping(Object result, Object source, Object encoder, Object decoder) {}
+
+    private record JsonPlan(Class<?> wrapper, Class<?> dispatch, Class<?> named,
+            MethodHandle unpack, Field key, Field supplier, Field[] functions,
+            MethodHandle flatComap, MethodHandle flatMap) {
+        static final JsonPlan PLAN = plan();
+
+        private static Field readField(Class<?> type, String name) throws ReflectiveOperationException {
+            Field field = type.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        }
+
+        private static JsonPlan plan() {
+            if (EitherPlan.PLAN == null) return null;
+            try {
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                String pkg = "com.mojang.serialization.";
+                Class<?> codec = ListPlan.PLAN.codec();
+                Class<?> carrier = ListPlan.PLAN.data().getDeclaringClass();
+                Class<?> wrapper = Class.forName(pkg + "MapCodec$MapCodecCodec", false, parent);
+                Class<?> dispatch = Class.forName(pkg + "codecs.KeyDispatchCodec", false, parent);
+                Class<?> named = Class.forName(pkg + "Codec$2", false, parent);
+                if (!Carriers.pinnedClass(wrapper, "3f318987c98601f968c275a694dcb642312a5ba36a412fa840ea022fc8b35bab")
+                        || !Carriers.pinnedClass(dispatch, "779935a5d60bc1f8cbd8cb24fb57c214cc5a19f6594a88ae65fd9daefe7b198d")
+                        || !Carriers.pinnedClass(Class.forName("com.mojang.datafixers.util.Either", false, parent),
+                                "97829e60b4dd70ed044ee487ef6bb46d0c8bd43ed21cdfac635d3dd97a9f5519")) return null;
+                var lookup = MethodHandles.privateLookupIn(carrier, MethodHandles.lookup());
+                Class<?> fn = java.util.function.Function.class;
+                return new JsonPlan(wrapper, dispatch, named,
+                        MethodHandles.publicLookup().findVirtual(wrapper, "codec",
+                                MethodType.methodType(Class.forName(pkg + "MapCodec", false, parent))),
+                        readField(dispatch, "keyCodec"),
+                        readField(Class.forName(pkg + "MapCodec$2", false, parent), "val$name"),
+                        new Field[] {readField(dispatch, "type"), readField(dispatch, "decoder")},
+                        lookup.findSpecial(codec, "flatComap", MethodType.methodType(
+                                Class.forName(pkg + "Encoder", false, parent), fn), carrier),
+                        lookup.findSpecial(codec, "flatMap", MethodType.methodType(
+                                Class.forName(pkg + "Decoder", false, parent), fn), carrier));
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+
+        // An exact dispatch wrapper over Codec$2.fieldOf("type"). Only the
+        // pinned Codec.fieldOf supplier captures a Codec and String like this.
+        // Never inspect a mod's fields or call a mod's name supplier.
+        boolean namedDispatch(Object first) throws Throwable {
+            if (first == null || first.getClass() != wrapper) return false;
+            Object map = unpack.invoke(first);
+            if (map == null || map.getClass() != dispatch) return false;
+            Object field = key.get(map);
+            if (field == null || field.getClass() != supplier.getDeclaringClass()) return false;
+            Object name = supplier.get(field);
+            if (name == null) return false;
+            Class<?> type = name.getClass();
+            Class<?> codec = ListPlan.PLAN.codec();
+            if (!type.isHidden() || type.getNestHost() != codec) return false;
+            boolean text = false;
+            boolean source = false;
+            for (Field f : type.getDeclaredFields()) {
+                if (!f.trySetAccessible()) return false;
+                if (f.getType() == String.class && !text) text = "type".equals(f.get(name));
+                else if (f.getType() == codec && !source) {
+                    Object capture = f.get(name);
+                    source = capture != null && capture.getClass() == named;
+                } else return false;
+            }
+            if (!text || !source) return false;
+            // KeyDispatchCodec.toString formats the key, type and decoder.
+            // Both printed functions must come from Function.andThen.
+            for (Field f : functions) {
+                Object fn = f.get(map);
+                if (fn == null) return false;
+                Class<?> impl = fn.getClass();
+                if (!impl.isHidden() || impl.getNestHost() != java.util.function.Function.class
+                        || impl.getMethod("toString").getDeclaringClass() != Object.class
+                        || impl.getMethod("hashCode").getDeclaringClass() != Object.class) return false;
+            }
+            return true;
+        }
+    }
+
+    /** The loader has proved that the only consumer is the original Codec.either. */
+    public static Object jsonValidation(Object first, Object leaf, Object checker) throws Throwable {
+        if (!DfuCodecs.admittedJsonCodec(leaf) || !(checker instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(checker)) return null;
+        JsonPlan p = JsonPlan.PLAN;
+        try {
+            if (p == null || !p.namedDispatch(first)) return null;
+        } catch (ReflectiveOperationException | SecurityException | LinkageError unavailable) {
+            return null;
+        }
+        Object encoder = p.flatComap().invoke(leaf, checker);
+        Object decoder = p.flatMap().invoke(leaf, checker);
+        String owner = "com/mojang/serialization/Codec";
+        String sig = "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "validate", sig);
+        Object result = forCall(ListPlan.PLAN.codec(), owner, "validate", sig);
+        ListPlan.PLAN.data().set(result, new JsonValidation(result, leaf, first, encoder, decoder));
+        return result;
+    }
+
+    /** Preserve the first name operation. The second component's name is unknown. */
+    public static Object jsonMapping(Object either, Object to, Object from) throws Throwable {
+        EitherPlan p = EitherPlan.PLAN;
+        if (p == null || either == null || either.getClass() != p.type()
+                || !(to instanceof java.util.function.Function<?, ?>)
+                || !(from instanceof java.util.function.Function<?, ?>)
+                || isPlaceholder(to) || isPlaceholder(from)) return null;
+        Object first = p.first().invoke(either);
+        Object second = p.second().invoke(either);
+        ListPlan list = ListPlan.PLAN;
+        if (second == null || second.getClass() != list.data().getDeclaringClass()
+                || !(list.data().get(second) instanceof JsonValidation validation)
+                || validation.result() != second || validation.first() != first
+                || !DfuCodecs.admittedJsonCodec(validation.source())) return null;
+        Object encoder = p.comap().invoke(either, from);
+        Object decoder = p.map().invoke(either, to);
+        first.toString();
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "xmap", MAP_SIG);
+        Object result = forCall(list.codec(), owner, "xmap", MAP_SIG);
+        list.data().set(result, new JsonMapping(result, validation.source(), encoder, decoder));
+        return result;
+    }
+
+    private static boolean mappedJsonField(Object self, Object data, String site) {
+        return data instanceof JsonMapping m && m.result() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && DfuCodecs.admittedJsonCodec(m.source());
     }
 
     /** Only called by the exact ExtraCodecs.nonEmptyList shim with its own checker. */

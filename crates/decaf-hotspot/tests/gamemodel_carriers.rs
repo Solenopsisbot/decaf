@@ -6852,6 +6852,155 @@ public class UuidLists {{
     }
 }
 
+/// An immediately consumed validated JSON branch retains both mappings
+/// with no user function call. All other validation still refuses.
+#[test]
+fn counted_validated_json_either_is_registration_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-json-registration";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let launch = |name, body: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/JsonFields.java",
+            &format!(
+                r#"package probe;
+import com.google.gson.JsonElement;
+import com.mojang.datafixers.util.Either;
+import com.mojang.serialization.*;
+import net.minecraft.util.ExtraCodecs;
+import java.util.List;
+import java.util.Map;
+public class JsonFields {{
+    interface Source {{ Codec<String> codec(); }}
+    private static Codec<String> dispatch() {{
+        return Codec.STRING.<String>xmap(v -> v, v -> v)
+            .<String>dispatch(v -> {{ throw new AssertionError(); }}, k -> {{ throw new AssertionError(); }});
+    }}
+    private static Codec<String> custom() {{
+        MapCodec<String> field = Codec.STRING.fieldOf("type");
+        return MapCodec.of(field, field, () -> {{ throw new AssertionError("custom name"); }})
+            .<String>dispatch(v -> v, k -> field);
+    }}
+    private static DataResult<JsonElement> check(JsonElement value) {{ throw new AssertionError("validate"); }}
+    private static String choose(Either<String, JsonElement> value) {{ throw new AssertionError("map"); }}
+    public static Codec<String> validated(Source source) {{
+        return Codec.either(source.codec(), ExtraCodecs.JSON.validate(JsonFields::check))
+                .xmap(JsonFields::choose, Either::left);
+    }}
+    public static Codec<String> escaped(Source source) {{
+        Codec<JsonElement> middle = ExtraCodecs.JSON.validate(JsonFields::check);
+        return Codec.either(source.codec(), middle).xmap(JsonFields::choose, Either::left);
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    for (name, body, passes) in [
+        (
+            "json_field",
+            r#"if (!validated(JsonFields::dispatch).fieldOf("key").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("key"))) throw new AssertionError();"#,
+            true,
+        ),
+        (
+            "json_name",
+            "validated(JsonFields::dispatch).toString();",
+            false,
+        ),
+        (
+            "json_identity",
+            "validated(JsonFields::dispatch).getClass();",
+            false,
+        ),
+        (
+            "json_list",
+            "validated(JsonFields::dispatch).listOf();",
+            false,
+        ),
+        (
+            "json_data",
+            r#"validated(JsonFields::dispatch).fieldOf("key").codec().parse(JavaOps.INSTANCE, Map.of("key", "value"));"#,
+            false,
+        ),
+    ] {
+        let report = launch(name, body, &facts);
+        let failed = report["failed"].as_array().unwrap();
+        if passes {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            assert!(
+                failed[0].as_str().unwrap().contains(
+                    "unknown value from counted host call com/mojang/serialization/Codec#xmap"
+                ),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 3, "{name}: {report}");
+        for member in ["ExtraCodecs#JSON", "Codec#validate", "Codec#xmap"] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+    for (name, body, meta) in [
+        ("json_plain", "validated(() -> Codec.STRING);", &facts),
+        ("json_custom", "validated(JsonFields::custom);", &facts),
+        ("json_escape", "escaped(JsonFields::dispatch);", &facts),
+        ("json_changed", "validated(JsonFields::dispatch);", &changed),
+    ] {
+        let report = launch(name, body, meta);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(
+            failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call net/minecraft/util/ExtraCodecs#JSON"
+            ),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 1, "{name}: {report}");
+        assert!(counts[0].0.contains("ExtraCodecs#JSON"), "{name}: {report}");
+        assert_eq!(counts[0].1, 1, "{name}: {report}");
+    }
+}
+
 /// A static read still counts on every access. Three DFU defaults may wrap
 /// that exact reference, while observations, conversions and shim arguments
 /// keep the original #705 refusal. This test needs the full pinned surface.

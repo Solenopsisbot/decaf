@@ -5678,6 +5678,14 @@ impl State {
                 JValue::Bool(placement.into()),
             ],
         )?;
+        if field.owner == "net/minecraft/util/ExtraCodecs" && field.name == "JSON" {
+            env.call_static_method(
+                "decaf/rt/DfuCodecs",
+                "markJsonCodec",
+                "(Ljava/lang/Object;)V",
+                &[JValue::Object(obj)],
+            )?;
+        }
         Ok(())
     }
 
