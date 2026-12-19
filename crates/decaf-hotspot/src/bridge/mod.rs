@@ -7112,7 +7112,18 @@ impl State {
             && placeholder_call(&answer).is_none()
             && let Some(key) = args.get(usize::from(receiver.is_none()))
         {
-            self.retain_registered_key(env, key)?;
+            if self.facts.pinned_fabric_surface()
+                && self.routes.uses_facts(&self.facts)
+                && route.returns_registered_object(&answer, &args)
+                && let Some(interned) = hotspot_api::block_item_registration_key(&args[0], key)
+            {
+                // Hold the local until promotion, including on the first intern.
+                let local = self.encode_block_item_key(env, &interned, key)?;
+                self.retain_registered_key(env, &interned)?;
+                env.delete_local_ref(local)?;
+            } else {
+                self.retain_registered_key(env, key)?;
+            }
         }
         if route.member.name == "buildAndRegister"
             && let [arg] = args.as_slice()
