@@ -7930,7 +7930,7 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::EnumProperty(read)) => match read.run(env) {
-                Ok((answer, ty)) => (answer, ty, false),
+                Ok((answer, ty)) => (answer, ty, false, None),
                 Err(fail) => {
                     native_failure(env, fail, site);
                     return std::ptr::null_mut();
