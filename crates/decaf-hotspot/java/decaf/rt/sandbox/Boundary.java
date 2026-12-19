@@ -1401,7 +1401,9 @@ public final class Boundary {
             if (receiver instanceof AccessibleObject && receiver instanceof Member member) {
                 if (name.equals("setAccessible") || name.equals("trySetAccessible")) {
                     if (name.equals("trySetAccessible") || Boolean.TRUE.equals(args[1])) {
-                        if (!realMixinAccessibleMember(member)) requireLocal(member.getDeclaringClass());
+                        if (!realMixinAccessibleMember(member) && !publicKeyConstructor(member)) {
+                            requireLocal(member.getDeclaringClass());
+                        }
                     }
                 } else if (args.length > 1 && FileStreams.standIn(args[1])) {
                     // H6 review round 2: reflection on a stand-in stream would see the
@@ -2212,9 +2214,28 @@ public final class Boundary {
             }
         }
 
+        // IMBlocker's 26.3 fallback after the old KEYSYM field fails to link.
+        // This public constructor runs the exact same shim body, including
+        // Bridge.call, as invokespecial. No field or non-public access.
+        private boolean publicKeyConstructor(Member member) {
+            if (!(member instanceof Constructor<?> ctor) || !Modifier.isPublic(ctor.getModifiers())) return false;
+            Class<?> type = ctor.getDeclaringClass();
+            if (type.getClassLoader() != Boundary.class.getClassLoader() || !Modifier.isPublic(type.getModifiers())
+                    || !type.getName().equals("net.minecraft.client.KeyMapping") || !shim(type)
+                    || !descriptor(ctor).equals("(Ljava/lang/String;ILnet/minecraft/client/KeyMapping$Category;)V")) {
+                return false;
+            }
+            try {
+                return type.getDeclaredConstructor(decaf.rt.Marker.class).isSynthetic();
+            } catch (NoSuchMethodException missing) {
+                return false;
+            }
+        }
+
         private MemberDecision memberDecision(Member member) {
             Class<?> owner = member.getDeclaringClass();
             boolean shim = shim(owner);
+            if (shim && publicKeyConstructor(member)) return new MemberDecision(member, Action.PASS, false);
             // A shim's constant field is the JVM's own answer: HotSpot reads it from the
             // class's ConstantValue, exactly as the real class would. Any other member of a
             // shim is answered by the host, which reflection would bypass.

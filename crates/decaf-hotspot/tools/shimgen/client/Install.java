@@ -15,6 +15,7 @@ import java.util.jar.*;
  * here are release shims and newly compiled templates. No game classpath.
  */
 public final class Install {
+    private static final String MAPPING = "net/minecraft/client/KeyMapping";
     private static final String CATEGORY = "net/minecraft/client/KeyMapping$Category";
     private static final String INPUT = "com/mojang/blaze3d/platform/InputConstants";
 
@@ -30,7 +31,7 @@ public final class Install {
                 Files.copy(helper, out);
                 out.closeEntry();
             }
-            for (String owner : List.of(CATEGORY, INPUT, INPUT + "$Type", INPUT + "$Key")) {
+            for (String owner : List.of(MAPPING, CATEGORY, INPUT, INPUT + "$Type", INPUT + "$Key")) {
                 var entry = new JarEntry(owner + ".class");
                 entry.setTime(0);
                 try (var in = shims.getInputStream(shims.getJarEntry(entry.getName()))) {
@@ -49,6 +50,16 @@ public final class Install {
     private static void check(CodeBuilder b, int slot, String site) {
         b.aload(slot).ldc(site).invokestatic(ClassDesc.of("decaf.rt.Placeholders"), "check",
                 MethodTypeDesc.of(CD_void, CD_Object, CD_String));
+    }
+
+    private static void checkReceiver(CodeBuilder b, String owner, String name) {
+        check(b, 0, owner + "#" + name);
+        if (owner.equals(MAPPING)) {
+            b.aload(0).getfield(ClassDesc.ofInternalName(MAPPING), "defaultKey",
+                    ClassDesc.ofInternalName(INPUT + "$Key"))
+                    .invokestatic(ClassDesc.of("decaf.rt.fabric.ClientKeyAccessor"), "requireInitialized",
+                            MethodTypeDesc.of(CD_void, CD_Object));
+        }
     }
 
     // Keep the boxed shim's constructor route so host-side KeyMapping
@@ -72,16 +83,48 @@ public final class Install {
         };
     }
 
+    // All three public overloads reach the same vanilla constructor.
+    // Keep the release's host registration and never initialize marker shells.
+    private static Consumer<CodeBuilder> mappingConstructor(MethodModel m, ClassDesc self) {
+        var type = ClassDesc.ofInternalName(INPUT + "$Type");
+        var key = ClassDesc.ofInternalName(INPUT + "$Key");
+        boolean typed = m.methodTypeSymbol().parameterType(1).equals(type);
+        return b -> b.transform(m.code().orElseThrow(), (CodeTransform) (c, e) -> {
+            c.with(e);
+            if (e instanceof java.lang.classfile.instruction.InvokeInstruction call
+                    && call.opcode() == Opcode.INVOKESPECIAL && call.name().equalsString("<init>")
+                    && call.type().equalsString("(Ldecaf/rt/Marker;)V")) {
+                c.aload(0).aload(1).putfield(self, "name", CD_String);
+                c.aload(0).aload(0);
+                if (typed) c.aload(2).iload(3);
+                else c.getstatic(type, "KEYBOARD", type).iload(2);
+                c.invokevirtual(type, "getOrCreate", MethodTypeDesc.of(key, CD_int))
+                        .putfield(self, "key", key);
+                c.aload(0).getfield(self, "key", key).putfield(self, "defaultKey", key);
+                c.aload(0).aload(typed ? 4 : 3).putfield(self, "category", ClassDesc.ofInternalName(CATEGORY));
+                c.aload(0);
+                if (m.methodTypeSymbol().parameterCount() == 5) c.iload(5);
+                else c.iconst_0();
+                c.putfield(self, "order", CD_int);
+                // The boxed host tracks registrations, but cannot reproduce
+                // the live ALL and MAP tables or injected constructor state.
+                c.ldc(MAPPING).ldc("<mappingTables>").ldc("()V")
+                        .invokestatic(ClassDesc.of("decaf.rt.sandbox.Boundary"), "countTrusted",
+                                MethodTypeDesc.of(CD_void, CD_String, CD_String, CD_String));
+            }
+        });
+    }
+
     private static byte[] install(String owner, ClassModel shim, ClassModel template) {
         var self = shim.thisClass().asSymbol();
         var bodies = new HashMap<String, Consumer<CodeBuilder>>();
         for (var method : template.methods()) {
             String name = method.methodName().stringValue();
             boolean constructor = name.equals("<init>");
-            if (constructor && owner.equals(INPUT)) continue;
+            if (constructor && (owner.equals(INPUT) || owner.equals(MAPPING))) continue;
             bodies.put(name + method.methodType().stringValue(), b -> {
                 // Preserve refusal on use, including javac's synthesized record methods.
-                if (!constructor && !method.flags().has(STATIC)) check(b, 0, owner + "#" + name);
+                if (!constructor && !method.flags().has(STATIC)) checkReceiver(b, owner, name);
                 if (name.equals("equals")) check(b, 1, owner + "#equals");
                 b.transform(method.code().orElseThrow(), CodeTransform.ACCEPT_ALL);
             });
@@ -99,7 +142,7 @@ public final class Install {
             bodies.put(key, b -> {
                 if (stat) b.getstatic(self, name, type);
                 else {
-                    check(b, 0, owner + "#" + name);
+                    checkReceiver(b, owner, name);
                     b.aload(0).getfield(self, name, type);
                 }
                 b.return_(TypeKind.from(type));
@@ -109,6 +152,19 @@ public final class Install {
             if (element instanceof MethodModel m) {
                 String name = m.methodName().stringValue();
                 var body = bodies.remove(name + m.methodType().stringValue());
+                if (owner.equals(MAPPING) && name.equals("<init>")
+                        && m.flags().has(java.lang.reflect.AccessFlag.PUBLIC)) {
+                    body = mappingConstructor(m, self);
+                }
+                if (owner.equals(MAPPING) && name.equals(ShimGen.PUT + "key")) {
+                    // A protected putfield is non-virtual, unlike setKey.
+                    var key = ClassDesc.ofInternalName(INPUT + "$Key");
+                    body = b -> {
+                        checkReceiver(b, MAPPING, "key");
+                        check(b, 1, MAPPING + "#key");
+                        b.aload(0).aload(1).putfield(self, "key", key).return_();
+                    };
+                }
                 if (body != null) {
                     var replacement = owner.equals(CATEGORY) && name.equals("<init>")
                             ? categoryConstructor(m, body, self) : body;

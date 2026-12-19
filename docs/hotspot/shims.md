@@ -60,6 +60,20 @@ Omit the option for vanilla insertion order. Other module builds or packs that
 modify these methods need their own audit. Display text and the client singleton
 remain counted. This overlay does not initialize Minecraft or a window.
 
+The overlay replaces five shim classes. In addition to the category and input
+registries, it initializes all three public `KeyMapping` constructor overloads.
+The default and current keys initially refer to the same canonical key. Rebinding
+changes the current reference. The CLI counts the unavailable live mapping
+tables and injected constructor state. The public three-argument constructor
+also works through IMBlocker's reflective fallback. This permission requires a
+parent-loaded shim with the synthetic marker constructor.
+
+For Kuma API 26.3.0.4 the loader checks the client config, plugin, mixins and
+binding class before lowering the adjacent accessor cast and call to a read
+of the current key. It refuses a query that needs the separate injected
+`KumaKeyMapping` interface. A missing mixin field cannot establish that a
+mapping is unmanaged or that its modifiers have a particular identity.
+
 For the configured Fabric test, set `DECAF_INPUT_TABLE` and `DECAF_INPUT_OVERLAY`
 to the absolute paths of the JSON and overlay, respectively. Run the ignored
 `local_input_registry` test in `fabric_api_audit` with its normal Fabric

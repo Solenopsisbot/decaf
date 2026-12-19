@@ -1273,6 +1273,9 @@ fn check_input_registry(overlay: &str, fabric: bool) {
 import java.util.List;
 import net.minecraft.client.KeyMapping.Category;
 public class Order {
+    public static Object current(Object value) throws Exception {
+        return decaf.rt.fabric.ClientKeyAccessor.currentKey(value);
+    }
     public static List<?> categories() throws Exception {
         var field = Category.class.getDeclaredField("SORT_ORDER");
         field.setAccessible(true);
@@ -1290,6 +1293,7 @@ import com.mojang.blaze3d.platform.InputConstants.Type;
 import java.util.*;
 import net.minecraft.client.KeyMapping.Category;
 import net.minecraft.resources.Identifier;
+import net.minecraft.client.KeyMapping;
 public class Inputs {
     static void check(boolean value) { if (!value) throw new AssertionError(); }
 
@@ -1373,6 +1377,35 @@ public class Inputs {
         catch (IllegalArgumentException ex) { check(ex.getMessage().equals(@UNKNOWN@ + "bogus")); }
     }
 
+    public static void mappings() throws Exception {
+        Key a = Type.KEYBOARD.getOrCreate(30), b = Type.MOUSE.getOrCreate(2);
+        String name = new String("test.a");
+        var first = new KeyMapping(name, 30, Category.INVENTORY);
+        check(first.getName() == name && first.getCategory() == Category.INVENTORY);
+        check(!first.isUnbound());
+        var second = new KeyMapping("test.b", Type.MOUSE, 2, Category.INVENTORY);
+        var third = new KeyMapping("test.c", Type.MOUSE, 2, Category.INVENTORY, 5);
+        check(first.getDefaultKey() == a && observer.Order.current(first) == a);
+        check(second.getDefaultKey() == b && observer.Order.current(second) == b);
+        check(third.getDefaultKey() == b && observer.Order.current(third) == b);
+        check(first.saveString() == a.getName());
+        first.setKey(b);
+        check(first.getDefaultKey() == a && observer.Order.current(first) == b);
+        check(first.saveString() == b.getName() && observer.Order.current(second) == b);
+        third.setKey(InputConstants.UNKNOWN);
+        check(third.isUnbound() && third.getDefaultKey() == b);
+        var ctor = KeyMapping.class.getDeclaredConstructor(String.class, int.class, Category.class);
+        ctor.setAccessible(true);
+        check(ctor.isAccessible());
+        var reflected = ctor.newInstance("test.d", 30, Category.INVENTORY);
+        check(observer.Order.current(reflected) == a && reflected.getDefaultKey() == a);
+    }
+
+    public static void otherConstructor() throws Exception {
+        KeyMapping.class.getDeclaredConstructor(String.class, Type.class, int.class, Category.class)
+                .setAccessible(true);
+    }
+
     public static void display() { InputConstants.UNKNOWN.getDisplayName(); }
     public static void mouse() { Type.MOUSE.getOrCreate(1).getDisplayName(); }
     public static void label() { Category.INVENTORY.label(); }
@@ -1391,11 +1424,17 @@ public class Inputs {
         "localkeys",
         None,
         Some(("fx/Inputs.java", &source)),
-        json!({"main":["fx.Inputs::categories","fx.Inputs::keys","fx.Inputs::display",
+        json!({"main":["fx.Inputs::categories","fx.Inputs::keys","fx.Inputs::mappings",
+                       "fx.Inputs::otherConstructor","fx.Inputs::display",
                        "fx.Inputs::mouse","fx.Inputs::label","fx.Inputs::client"]}),
     );
     let r = client_report(&i, w.path(), &[&jar]);
-    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
+    assert_eq!(r["failed"].as_array().unwrap().len(), 5, "{}", r["failed"]);
+    assert!(
+        r["failed"]
+            .to_string()
+            .contains("java/lang/reflect/Constructor#setAccessible(Z)V")
+    );
     for row in r["unknown_host_calls"].as_array().unwrap() {
         let key = row[0].as_str().unwrap();
         if key.starts_with("com/mojang/blaze3d/platform/InputConstants")
@@ -1408,6 +1447,11 @@ public class Inputs {
         }
     }
     for (expected, count) in [
+        ("net/minecraft/client/KeyMapping#<mappingTables>()V", 4),
+        (
+            "net/minecraft/client/KeyMapping#setKey(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V",
+            2,
+        ),
         (
             "com/mojang/blaze3d/platform/InputConstants$Key#getDisplayName()Lnet/minecraft/network/chat/Component;",
             2,
@@ -1430,6 +1474,63 @@ public class Inputs {
             r["unknown_host_calls"]
         );
     }
+}
+
+/// Exercise the shipped cast/invoke pair. The next call reads a separate
+/// mixin field. It must refuse rather than return a fresh KeyModifiers.none().
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
+fn client_kuma_reads_current_key_before_counting_injected_modifiers() {
+    let mut i = inputs();
+    let overlay = std::env::var("DECAF_INPUT_OVERLAY").unwrap();
+    let release = i.facts.with_file_name("shims.jar").display().to_string();
+    i.cp = i.cp.replacen(&release, &format!("{overlay}:{release}"), 1);
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let w = tempfile::tempdir().unwrap();
+    let mut archive =
+        ZipArchive::new(fs::File::open(dir.join("balm-fabric-26.3-26.3.0.4.jar")).unwrap())
+            .unwrap();
+    let mut kuma = Vec::new();
+    archive
+        .by_name("META-INF/jars/kuma-api-fabric-26.3.0.4.jar")
+        .unwrap()
+        .read_to_end(&mut kuma)
+        .unwrap();
+    let api = w.path().join("kuma.jar");
+    fs::write(&api, kuma).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", api.display()));
+    let probe = r#"package fx;
+import net.blay09.mods.kuma.api.InputBinding;
+import net.minecraft.client.KeyMapping;
+import com.mojang.blaze3d.platform.InputConstants.Type;
+public class Binding {
+    public static void read() {
+        var mapping = new KeyMapping("test.kuma", 30, KeyMapping.Category.INVENTORY);
+        mapping.setKey(Type.MOUSE.getOrCreate(2));
+        InputBinding.of(mapping);
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "bindingtest",
+        None,
+        Some(("fx/Binding.java", probe)),
+        json!({"main":["fx.Binding::read"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&api, &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    assert!(
+        r["failed"].as_array().unwrap().iter().any(|line| {
+            let msg = line.as_str().unwrap();
+            msg.starts_with("main fx.Binding: net.blay09.mods.kuma.api.KumaKeyMapping:")
+                && msg.contains("KeyMapping#<injectedInterface>")
+        }),
+        "{}",
+        r["failed"]
+    );
 }
 
 /// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION

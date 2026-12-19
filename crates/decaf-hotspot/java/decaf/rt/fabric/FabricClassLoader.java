@@ -159,6 +159,7 @@ final class FabricClassLoader extends ModClassLoader {
             "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
     private final boolean indigo;
     private final boolean lattice;
+    private boolean kuma;
     private final boolean clientMods;
     private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
 
@@ -252,7 +253,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
-                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v1" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
@@ -281,6 +282,13 @@ final class FabricClassLoader extends ModClassLoader {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
             @Override public boolean shimAccessor(String mod, String path, String name) {
+                if (clientMods && mod.equals("kuma_api") && path.equals("kuma_api.mixins.json")
+                        && name.equals(ClientKeyAccessor.ACCESSOR.replace('/', '.'))
+                        && isShim(ClientKeyAccessor.MAPPING) && owner(name) == Weaving.MOD
+                        && owner(ClientKeyAccessor.MAPPING.replace('/', '.')) == Weaving.PARENT) {
+                    kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
+                    return kuma;
+                }
                 ClientMapAccessor getter = clientMods ? ClientMapAccessor.named(name) : null;
                 if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
                         || !isShim(getter.target()) || owner(name) != Weaving.MOD
@@ -334,6 +342,10 @@ final class FabricClassLoader extends ModClassLoader {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
         byte[] result = weaving == null ? bytes : weaving.weave(name, bytes);
+        if (kuma && name.equals(ClientKeyAccessor.BINDING.replace('/', '.'))
+                && !ClientKeyAccessor.BINDING_DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.countAndRefuse(ClientKeyAccessor.BINDING, "<load>", "()V", "unverified Kuma binding");
+        }
         if (lattice && LatticeVersion.PLUGIN.equals(name)
                 && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
             throw decaf.rt.Bridge.refuse(name + ": selected Lattice plugin changed");
@@ -527,6 +539,7 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
+        if (kuma && ClientKeyAccessor.relevant(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
                 || clientModList(call) || launchArgumentsQuery(call)
@@ -539,6 +552,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
+        if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
