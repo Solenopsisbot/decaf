@@ -865,6 +865,7 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/registration/TypedRegistration.java"));
             } else if test == "verified_custom_property_factory_graph" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/FactoryBlock.java"));
+                javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
             }
@@ -960,6 +961,8 @@ mod tests {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let mut host = StdHost::with_counted_history();
             let sample = "fixture/blocks/FactoryBlock";
+            env.call_static_method("decaf/rt/IntegerBoundsProbe", "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
             let classes = ["", "$Mode", "$Axis", "$Impure", "$Parent", "$Child"].map(|suffix| {
                 horizon_native_java::ClassFile::parse(
                     &std::fs::read(out.join(format!("{sample}{suffix}.class"))).unwrap(),

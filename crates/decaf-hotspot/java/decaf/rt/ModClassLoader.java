@@ -155,6 +155,8 @@ public class ModClassLoader extends URLClassLoader {
     private final java.util.concurrent.ConcurrentHashMap<Class<?>, String> enumSources =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    final IntegerBounds integerBounds = new IntegerBounds();
+
     final boolean hasEnumSource(Class<?> type, String digest) {
         return digest != null && digest.equals(enumSources.get(type));
     }
@@ -523,6 +525,7 @@ public class ModClassLoader extends URLClassLoader {
         recordTransformNanos(System.nanoTime() - t0);
         refuseUntweakedDefinition(bytes);
         Class<?> defined = timedDefine(name, bytes, bytes != woven);
+        integerBounds.record(defined, bytes);
         if (unchanged && defined.isEnum()) {
             enumSources.put(defined, decaf.rt.sandbox.AsyncFiles.digest(woven));
         }

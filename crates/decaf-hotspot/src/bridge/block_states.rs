@@ -88,6 +88,14 @@ impl State {
         };
         if route.member.owner == INTEGER_PROPERTY
             && !self.backend.host().can_capture_property_bounds()
+            && !env
+                .call_static_method(
+                    "decaf/rt/IntegerBounds",
+                    "verified",
+                    "([Ljava/lang/Object;)Z",
+                    &[JValue::Object(raw)],
+                )?
+                .z()?
         {
             return Ok(None);
         }
