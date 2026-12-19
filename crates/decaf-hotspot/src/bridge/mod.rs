@@ -751,6 +751,7 @@ static SESSION_POISONED: AtomicBool = AtomicBool::new(false);
 const COMPRESSED_CODEC: &str = "net/minecraft/util/ExtraCodecs$2";
 const UTIL: &str = "net/minecraft/util/Util";
 const INDEX_LOOKUP_DESCRIPTOR: &str = "(Ljava/util/List;)Ljava/util/function/ToIntFunction;";
+const STRUCTURE_SET_ELEMENT: &str = "net/minecraft/world/level/levelgen/structure/StructureSet#DIRECT_CODECLcom/mojang/serialization/Codec;";
 const INDEX_LOOKUP_MEMBER: &str =
     "net/minecraft/util/Util#createIndexLookup(Ljava/util/List;)Ljava/util/function/ToIntFunction;";
 const MAKE_SUPPLIER: &str = "(Ljava/util/function/Supplier;)Ljava/lang/Object;";
@@ -4655,6 +4656,26 @@ impl State {
         obj: &JObject,
     ) -> Result<(), Fail> {
         let checked = self.refuse_if_placeholder_jobject(env, obj);
+        if matches!(
+            call,
+            DfuCodecCall::HolderSet {
+                mode: routes::HolderSetMode::RegistryWithCodec
+            }
+        ) && index == 1
+            && matches!(&checked, Err(Fail::Placeholder(name)) if name == STRUCTURE_SET_ELEMENT)
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+            && env
+                .call_static_method(
+                    "decaf/rt/Placeholders",
+                    "structureSetElement",
+                    "(Ljava/lang/Object;)Z",
+                    &[JValue::Object(obj)],
+                )?
+                .z()?
+        {
+            return Ok(());
+        }
         if call == DfuCodecCall::IdResolverCodecInt
             && index == 0
             && matches!(&checked, Err(Fail::Placeholder(name)) if name == INDEX_LOOKUP_MEMBER)
@@ -4706,6 +4727,13 @@ impl State {
             match code {
                 b'L' | b'[' => {
                     if let Some(member) = self.handles.get(raw).and_then(placeholder_call)
+                        && !(matches!(
+                            call,
+                            DfuCodecCall::HolderSet {
+                                mode: routes::HolderSetMode::RegistryWithCodec
+                            }
+                        ) && index == 1
+                            && member == STRUCTURE_SET_ELEMENT)
                         && !(call == DfuCodecCall::IdResolverCodecInt
                             && index == 0
                             && self.handles.can_defer_lookup(raw))
@@ -5681,7 +5709,8 @@ impl State {
                 | ("net/minecraft/core/component/DataComponentMap", "CODEC")
                 | ("net/minecraft/world/level/saveddata/maps/MapDecorationType", "CODEC")
                 // ExtraCodecs.<clinit> bci 289..315 stores a DFU Codec$2.
-                | ("net/minecraft/util/ExtraCodecs", "STRING_RGB_COLOR")
+                | ("net/minecraft/util/ExtraCodecs", "STRING_RGB_COLOR" | "VECTOR3F")
+                | ("net/minecraft/world/level/levelgen/structure/StructureSet", "DIRECT_CODEC")
                 // LootTable.<clinit> 6..12 uses ResourceKey.codec(LOOT_TABLE).
                 | ("net/minecraft/world/level/storage/loot/LootTable", "KEY_CODEC")
                 | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")

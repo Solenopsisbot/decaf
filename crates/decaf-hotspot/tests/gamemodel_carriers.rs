@@ -16104,3 +16104,82 @@ public class CodecFields {{
         );
     }
 }
+
+#[test]
+fn vector3f_alternative_keeps_the_original_dfu_name() {
+    registration_probe("vector-codec", |launch, facts| {
+        let result = launch(
+            "vector_name",
+            r#"
+            java.util.function.Function unused = value -> { throw new AssertionError("eager mapping"); };
+            Codec expected = Codec.FLOAT.listOf().comapFlatMap(unused, unused);
+            Codec actual = net.minecraft.util.ExtraCodecs.VECTOR3F;
+            if (!Codec.withAlternative(Codec.INT, expected, unused).toString()
+                    .equals(Codec.withAlternative(Codec.INT, actual, unused).toString()))
+                throw new AssertionError("vector alternative");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(
+            hotspot_counts(&result)
+                .iter()
+                .any(|(k, n)| k.contains("ExtraCodecs#VECTOR3F") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn nested_structure_set_names_and_holder_set_capture() {
+    registration_probe("structure-set", |launch, facts| {
+        let result = launch(
+            "structure_set",
+            r#"
+            Codec<Object> s = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_TYPE.byNameCodec()
+                    .dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+            Codec<Object> file = Codec.of(s, s, "RegistryFileCodec[" + net.minecraft.core.registries.Registries.STRUCTURE + " " + s + "]");
+            Codec<Object> p = net.minecraft.core.registries.BuiltInRegistries.STRUCTURE_PLACEMENT.byNameCodec()
+                    .dispatch(x -> { throw new AssertionError(); }, x -> { throw new AssertionError(); });
+            Codec<Object> entry = RecordCodecBuilder.create(i -> i.group(
+                    file.fieldOf("structure").forGetter((Object o) -> o),
+                    net.minecraft.util.ExtraCodecs.POSITIVE_INT.fieldOf("weight").forGetter((Object o) -> 1)
+            ).apply(i, (left, right) -> { throw new AssertionError(); }));
+            Codec<Object> set = RecordCodecBuilder.create(i -> i.group(
+                    entry.listOf().fieldOf("structures").forGetter((Object o) -> List.of(o)),
+                    p.fieldOf("placement").forGetter((Object o) -> o)
+            ).apply(i, (left, right) -> { throw new AssertionError(); }));
+            var direct = net.minecraft.world.level.levelgen.structure.StructureSet.DIRECT_CODEC;
+            String outer = "net.minecraft.world.level.levelgen.structure.StructureSet";
+            String inner = outer + "$StructureSelectionEntry";
+            String actual = direct.fieldOf("x").toString();
+            String id = "0x[0-9a-f]+@[0-9a-f]+";
+            String expected = set.fieldOf("x").toString();
+            if (!actual.equals(direct.fieldOf("x").toString()) || !actual.contains(inner + "$$Lambda")
+                    || !actual.contains(outer + "$$Lambda")
+                    || !actual.replace(inner,"probe.CodecFields").replace(outer,"probe.CodecFields")
+                            .replaceAll(id, "id").equals(expected.replaceAll(id, "id")))
+                throw new AssertionError(actual + " != " + expected);
+            var key = net.minecraft.core.registries.Registries.STRUCTURE_SET;
+            var first = net.minecraft.core.registries.codec.RegistryCodecs.holderSet(key, direct);
+            if (first == null || first == net.minecraft.core.registries.codec.RegistryCodecs.holderSet(key, direct))
+                throw new AssertionError("holder set identity");
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("StructureSet#DIRECT_CODEC") && *n == 1),
+            "{result}"
+        );
+        assert!(
+            !counts
+                .iter()
+                .any(|(k, _)| k.contains("RegistryCodecs#holderSet")),
+            "{result}"
+        );
+    });
+}

@@ -641,11 +641,21 @@ public final class Placeholders {
         return identity.toString();
     }
 
+    private static final String SET_FIELD =
+            "net/minecraft/world/level/levelgen/structure/StructureSet#DIRECT_CODECLcom/mojang/serialization/Codec;";
+
+    static boolean structureSetElement(Object self) {
+        return SET_FIELD.equals(callOf(self)) && DfuCodecs.admittedCodecField(self, false);
+    }
+
     public static String codecText(Object self, String site) {
         if (Bridge.isDispatchThread() && !decaf.rt.sandbox.ModThreads.inTaskWindow()
                 && DfuCodecs.admittedCodecField(self, false)) {
             try {
                 String name = switch (callOf(self)) {
+                    case SET_FIELD -> DfuCodecs.structureSetText();
+                    case "net/minecraft/util/ExtraCodecs#VECTOR3FLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.vectorText();
                     case RGB_FIELD,
                          "net/minecraft/world/level/storage/loot/predicates/LootItemCondition#DIRECT_CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType#LIST_CODECLcom/mojang/serialization/Codec;",
