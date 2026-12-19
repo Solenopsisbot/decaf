@@ -51,7 +51,9 @@ classfiles to the Mixin bytecode service and admits their declarations to select
 The service returns a clone from memory. No target is written, placed on a loader search
 path, or passed to a class definer. The probe records candidates and the actual prepared
 targets, including plugin vetoes. It uses the normal thread-local selection counter
-comparison. A counted selection makes every selected target uncertain. Do not use this
+comparison. Inspect `mixin.selection.configs` for every contributor, including vetoed
+declarations, and check the global bucket. A count in an independent plugin can leave
+the family clear. Any unresolved companion still stops the experiment. Do not use this
 runtime to launch a game or interpret an early stop as an entrypoint performance result.
 
 Check a pair from this 198-root pack with the following command. It rejects a control

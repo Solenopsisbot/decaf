@@ -281,18 +281,44 @@ counter around selection and around every weave:
 - a refusal during selection fails selection, as above;
 - a refusal during one class's weave refuses and counts that class.
 
-**Counted calls inside the weave.** A plugin can also decide from a counted call's neutral placeholder without any
-refusal: a `shouldApplyMixin` that returns `Integer.getInteger(…) != null`. Only `Integer#getInteger` would be
-counted, while the weave it decided is the real uncertainty. `MixinWeaver.countedHere` sums every count made on this
-thread: the bridge's counted calls (`decaf.rt.mixin.Counted.total`), the counted class loads that still run
-(`Weaving.Owners.countedLoads`) and the weaver's own load counts. It reads that sum around selection and around each
-weave:
-- if selection grew it (`selection_counted` in the report), every class a mixin may target becomes uncertain: the
-  listed mixins' targets and the selected ones, since a placeholder may have rejected a target
-  (`plugin_decision_from_a_counted_call_counts_the_targets`, and `a_counted_load_during_selection_counts_the_targets`
-  for a counted load in `onLoad`);
-- if one class's weave grew it (a `preApply`/`postApply` or a class initializer it ran), that class becomes
-  uncertain.
+**Counted calls inside selection and weaving.** A plugin can branch on a counted primitive
+without tripping the reference-placeholder refusal. For example, a plugin that compares
+`new Date().getTime()` with zero can veto a target. Record the decision as uncertain even
+if the class ultimately loads unwoven. The counters on the selection thread cover native
+calls (`Counted.total`), counted class loads (`Owners.countedLoads`) and Mixin's own load counts.
+
+`selection_counted` still reports any increase. `mixin.selection.configs` attributes each increase
+to the config and callback that ran. Before initialization, `SelectionHooks` checks the hashes of
+Sponge's `PluginHandle` and `MixinProcessor`. It brackets construction (including plugin class
+initialization), `onLoad`, `getRefMapperConfig`, `shouldApplyMixin`, `getMixins`, and the processor's
+direct `acceptTargets` call. Nested calls charge the innermost frame once. An unknown owner or
+unrecognized Sponge build leaves counts in `selection.global`. A broken callback stack, for
+example after a swallowed exception, sends the entire delta there. Any global count covers
+all candidates. Failed selection certifies no config.
+
+A count covers the owning config and every config using that plugin, including earlier
+targets in those configs. An unrelated config without a plugin has no programmable decision.
+For other plugins the order of actual callbacks matters. After the first count, an unproven
+callback can read shared statics, system properties, files, Fabric state or other configs'
+target sets. This includes indirect readers and readers in different jars. Filtered vetoes
+have no observed time and receive the same check. Later apply hooks can consult the same
+state without a fresh count, so they also need an isolation proof. `PluginIsolation` accepts only a closed
+subset of classfile operations on constants and immutable input names. Inherited code,
+mutable inputs, helper calls and unknown bytecode retain uncertainty. The reason
+`shared state` means isolation was unproven. It does not assert a particular value changed.
+
+Both listed targets (including vetoes) and prepared targets of an uncertain config count
+on every load. If multiple configs touch one target, one uncertain contributor suffices.
+A counted `preApply`, `postApply` or initializer during a later weave still counts that class
+independently. Late configurations retain their separate re-selection guard.
+
+The `exact_configs`, `exact_mixins` and `exact_providers` fields measure freedom from
+selection counts. Each unique side-applicable declaration, including a filtered declaration
+or a discovered addition, requires all its configs to pass. A provider requires every config
+with that mod ID to pass. Providers include nested mods and configs with no applicable
+declarations. These counts confer no permission to weave a game target and do not verify
+a filtered callback's result. See `scoped_selection_counts_follow_shared_state` and
+`scoped_selection_unbalanced_callback_keeps_global_fallback`.
 
 **Uncertain classes** count on every load: `FabricClassLoader.loadClass` calls `Weaving.loaded(name)` after every
 load it answers, parent-first ones included. A class that was already loaded when it became uncertain counts once
@@ -331,19 +357,19 @@ asks the plugin, and those classes first initialize from the entrypoint instead.
 So a plugin-state load is uncounted only while `Weaving.pluginExact(name)` holds for the loaded class
 (adversarial round 2; `plugin_state_is_exact_per_plugin`). Plugin state is attributed by jar, because a plugin
 sets state in its own mod. A config's plugin got exactly Fabric's calls when:
-- none of that config's own applying mixins was left to H5a, so `shouldApplyMixin` saw them all; and
+- `shouldApplyMixin` saw every applicable mixin, or a stateless plugin's omitted veto only
+  returns a boolean constant or reads its own private boolean field (Crawl's flag), and
 - no config anywhere left a mixin out (`left_to_h5a` is 0), or the plugin's `acceptTargets` body is a bare
   `return`, so the targets it missed changed nothing.
 
 A plugin jar is exact when every config whose plugin it holds is. A class in a jar with no plugin is exact only
-when every plugin jar is, since another mod's plugin may have set it. A class with no static field and no static
-initializer is always exact: no plugin call could have set anything in it (architectury's own
-`ArchitecturyMixinPlugin`, in a jar that leaves mixins to H5a). Otherwise the load counts, with or without Mixin. The first rule, global, counted every plugin-state load in a mod set with any left-out mixin (nearly every
+when every plugin jar is, since another mod's plugin may have set it. A class without a
+static initializer is stateless if it has no static fields or all of them are final with a
+classfile `ConstantValue` (NoChatReports' plugin). Otherwise the load counts, with or without Mixin. The first rule, global, counted every plugin-state load in a mod set with any left-out mixin (nearly every
 one), which turned architectury's MATCH into UNVERIFIED and CustomPlayerModels' clean run hollow.
 
 A plugin-state class the JVM loads during selection counts too. Like any counted load there, it also counts the
-kept targets (`a_counted_load_during_selection_counts_the_targets`): a plugin whose state is uncertain makes
-uncertain choices.
+affected plugin's targets (`a_counted_load_during_selection_counts_the_targets`).
 
 H5a's mixin-package model is also left to Mixin when Mixin runs. As on Knot, Mixin lets through the loads it makes
 while selecting, such as Collective's plugin, which lives inside its own mixin package. It refuses a later direct
@@ -835,13 +861,30 @@ On all six original-input runs the same 14 declarations yielded 12 prepared mixi
 
 C2ME dropped both compound allocation mixins. Lithium's redirect survived selection.
 Neither outcome establishes exact weaving. During selection the normal MixinWeaver
-comparison saw 14 native counts and 13 counted class loads in both arms. The existing
-rule marks every candidate uncertain. In particular PacketFixer's platform service and
+comparison at `ef4819850` saw 14 native counts and 13 counted class loads in both arms.
+The rule at that revision marked every candidate uncertain. In particular PacketFixer's platform service and
 main class were counted. Its plugin reads platform state, although its Krypton veto
 only concerns `VarIntMixin`. The counts do not show that any one plugin returned a
 different boolean. They prevent proving the combined selection and its side effects.
 The probe deliberately refuses **both** arms at that point. Zero providers were certified.
 There was no target execution, original-object handoff, Fabric parity test or live test.
+
+**Attribution follow-up.** Repeating the probe with scoped selection recorded 14 native
+counts and 11 counted class loads in each arm. No count fell outside a plugin. Six of the
+14 declarations have clear selection (Cardinal Components, Fabric serialization and
+Naturalist). Three belong to plugins with direct counts (C2ME base and PacketFixer).
+Five more lack an isolation proof (C2ME allocations and Lithium, including both vetoes).
+The tag family still stops before definition. The timing table below describes the earlier
+experiment.
+
+On the full 198-root server launch, 261 of 349 configs, 1,317 of 2,570 declarations and
+174 of 240 declaring mod IDs were clear of selection counts. Ten configs had direct counts,
+two reused a counted plugin and 76 lacked isolation. Cold and warm both kept the same
+129 returns, 100 failures, 766 registrations and 34 bridge refusals as `ec4492dc8`.
+Unknown calls fell from 1,204 to 1,198. Three excluded load counts were the two
+NoChatReports constant holders and Crawl's helper. The other three were GlitchCore's
+PacketHandler and Environment and ShatterLib's ConfigManager, all targeted by configs
+without plugins.
 
 The release CLI ran locally on x86-64 with Temurin 25.0.5+8 and the lowmem profile.
 Probe rows are medians of three pairs with the same 198 inputs. Repeat means reuse of
