@@ -15258,6 +15258,12 @@ public class EnumFields {{
               throw new AssertionError("inherited enum Object methods");
           if (!codec.optionalFieldOf("where", Mode.AUTO).toString().contains(first))
               throw new AssertionError("optional field lost its original enum codec");
+          Codec<Entry> dispatch = codec.dispatch("type", e -> { throw new AssertionError("type applied"); },
+                  k -> { throw new AssertionError("codec applied"); });
+          if (!dispatch.toString().contains("Field[type: " + first + "]")
+                  || !dispatch.fieldOf("to").keys(JavaOps.INSTANCE).distinct().toList()
+                          .equals(java.util.List.of("to")))
+              throw new AssertionError("wrong enum dispatch");
           MapCodec<Mode> required = codec.fieldOf("must");
           MapCodec<java.util.Optional<Mode>> absent = codec.optionalFieldOf("maybe");
           // DFU can expose the same key from both its encoder and decoder.

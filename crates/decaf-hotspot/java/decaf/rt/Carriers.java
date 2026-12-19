@@ -1163,6 +1163,7 @@ public final class Carriers {
                 emitEnumField(cb, carrier, parent, emitted, "fieldOf", ENUM_FIELD);
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_FIELD);
                 emitEnumField(cb, carrier, parent, emitted, "optionalFieldOf", ENUM_OPTIONAL);
+                emitEnumField(cb, carrier, parent, emitted, "dispatch", ENUM_DISPATCH);
             }
             // 1. Route Object methods to the host unless the exact inherited
             // method and a live factory origin have both been established.
@@ -1262,6 +1263,8 @@ public final class Carriers {
     private static final String ENUM_CODEC = "net/minecraft/util/StringRepresentable$EnumCodec";
     private static final String ENUM_FIELD =
             "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;";
+    private static final String ENUM_DISPATCH =
+            "(Ljava/lang/String;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;";
     private static final String ENUM_OPTIONAL =
             "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
 
@@ -1359,7 +1362,8 @@ public final class Carriers {
             }
             return enumDefault(type, codec, "fieldOf", ENUM_FIELD)
                     && enumDefault(type, codec, "optionalFieldOf", ENUM_FIELD)
-                    && enumDefault(type, codec, "optionalFieldOf", ENUM_OPTIONAL);
+                    && enumDefault(type, codec, "optionalFieldOf", ENUM_OPTIONAL)
+                    && enumDefault(type, codec, "dispatch", ENUM_DISPATCH);
         } catch (Exception | LinkageError unavailable) {
             return false;
         }
@@ -1383,7 +1387,10 @@ public final class Carriers {
             }
             code.ifeq(ordinary);
             code.aload(0).aload(1);
+            // Named dispatch starts with fieldOf and passes both original
+            // functions to MapCodec.dispatch. Let DFU call andThen itself.
             if (hasDefault) code.aload(2);
+            if (sig.equals(ENUM_DISPATCH)) code.aload(2).aload(3);
             code.invokespecial(parent, method, mt).areturn();
             code.labelBinding(ordinary);
             code.ldc("com/mojang/serialization/Codec").ldc(method).ldc(sig)
