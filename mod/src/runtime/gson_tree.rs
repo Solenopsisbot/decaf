@@ -154,6 +154,20 @@ pub(crate) fn is_tree(value: &Value) -> bool {
     value_kind(value).is_some()
 }
 
+/// Whether `value` is a `JsonObject`, `JsonArray`, `JsonPrimitive` or `JsonNull`
+/// this model built: the four classes `Gson.toJson(JsonElement)` can be handed.
+pub(crate) fn is_json_element(value: &Value) -> bool {
+    matches!(
+        value_kind(value),
+        Some(Kind::Object | Kind::Array | Kind::Primitive | Kind::Null)
+    )
+}
+
+/// Whether `value` is the `JsonNull` this model built.
+pub(crate) fn is_json_null(value: &Value) -> bool {
+    value_kind(value) == Some(Kind::Null)
+}
+
 fn kind_of(marker: &str) -> Option<Kind> {
     let class = crate::runtime::jar_object::key_class(marker)?;
     Some(match class {
@@ -1959,7 +1973,9 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// `Gson.toJson` text for a tree element: `None` when `value` is not one,
-    /// `Some(None)` when the text cannot be known exactly.
+    /// `Some(None)` when the text cannot be known exactly (a number whose text depends on
+    /// a strictness this model does not throw for) or, for a `JsonNull` inside a document, when
+    /// the enclosing writer has to decide (`gson_tree::is_json_null` tells them apart).
     pub(crate) fn gson_tree_json(
         &mut self,
         value: &Value,

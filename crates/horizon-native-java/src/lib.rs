@@ -37197,7 +37197,26 @@ impl<H: Host> Runtime<'_, H> {
                 // custom naming/exclusion strategy, an adapter, a date format,
                 // ...): every write and read is a counted unknown instead of
                 // text that ignores it.
+                //
+                // `toJson(JsonElement, ..)` is the exception: Gson writes a tree
+                // with `JsonElement`'s own adapter (`Streams.write`), never through
+                // the adapter list, the naming and exclusion strategies, `@Expose`,
+                // the date format, the version or the number strategies, so none of
+                // those options can change its text (the oracle of
+                // `fixture_gson_tojson_element`, one row per option). What does
+                // apply is the writer's formatting, and the `Gson`'s `htmlSafe`,
+                // `serializeNulls` and strictness: the `String` and `Appendable`
+                // forms write with a fresh writer built from `style`, and the
+                // `JsonWriter` form sets them on the given writer for the call
+                // (its arm below). A value that is not a modelled tree (a null is
+                // `null`) stays counted.
+                let writes_tree = r.name == "toJson"
+                    && r.descriptor.starts_with("(Lcom/google/gson/JsonElement;")
+                    && args.first().is_some_and(|tree| {
+                        *tree == Value::Ref(None) || gson_tree::is_json_element(tree)
+                    });
                 if style.is_counted()
+                    && !writes_tree
                     && matches!(r.name.as_str(), "toJson" | "toJsonTree" | "fromJson")
                 {
                     return self
@@ -37300,11 +37319,24 @@ impl<H: Host> Runtime<'_, H> {
                                 .invoke_instance(r, receiver.unwrap_or(&Value::Ref(None)), args)
                                 .map(Some);
                         };
-                        let mut style = state.tree_style();
+                        // Gson sets its own `htmlSafe`, `serializeNulls` and strictness
+                        // on the writer for the whole call and restores the writer's
+                        // afterwards: the strictness is the `Gson`'s when the builder set
+                        // one, else the writer's with `LEGACY_STRICT` read as `LENIENT`.
+                        // A strictness the model does not know stays counted.
                         let gson_style = self.gson_style_of(receiver);
+                        let Some(strictness) = gson_style.call_strictness(state.strictness_kind())
+                        else {
+                            return self
+                                .host
+                                .invoke_instance(r, receiver.unwrap_or(&Value::Ref(None)), args)
+                                .map(Some);
+                        };
+                        let mut style = state.tree_style();
                         let gson_tree_style = gson_style.tree_style();
                         style.html_safe = gson_tree_style.html_safe;
                         style.serialize_nulls = gson_tree_style.serialize_nulls;
+                        style.lenient = strictness == gson_writer::Strictness::Lenient;
                         let tree = self.gson_tree_json(value, &style, state.base_depth())?;
                         let Some(tree) = tree else {
                             return self
@@ -37312,16 +37344,31 @@ impl<H: Host> Runtime<'_, H> {
                                 .invoke_instance(r, receiver.unwrap_or(&Value::Ref(None)), args)
                                 .map(Some);
                         };
+                        // `None` is a `JsonNull` the enclosing writer decides on, or a tree
+                        // whose text cannot be known exactly (a non-finite number under a
+                        // call that is not `LENIENT`): only the first is answered.
+                        if tree.is_none() && !gson_tree::is_json_null(value) {
+                            return self
+                                .host
+                                .invoke_instance(r, receiver.unwrap_or(&Value::Ref(None)), args)
+                                .map(Some);
+                        }
                         let target = state.target;
                         let fragment = {
                             let writer = self.gson_writers.get_mut(&writer).expect("writer exists");
-                            match tree {
-                                Some(text) => writer.raw_tree(text)?,
-                                None => {
-                                    writer.skip_null_member();
-                                    String::new()
-                                }
-                            }
+                            let own = writer.replace_call_options(gson_writer::CallOptions {
+                                html_safe: style.html_safe,
+                                serialize_nulls: style.serialize_nulls,
+                                strictness,
+                            });
+                            let written = match tree {
+                                Some(text) => writer.raw_tree(text),
+                                // A `JsonNull` the tree text leaves to the writer: an
+                                // array element, or a member skipped with its name.
+                                None => writer.tree_null(style.serialize_nulls),
+                            };
+                            writer.replace_call_options(own);
+                            written?
                         };
                         if !fragment.is_empty() {
                             self.gson_write_target(&target, &fragment)?;

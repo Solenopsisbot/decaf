@@ -239,6 +239,11 @@ pub(super) struct GsonStyle {
     /// STRICT rejects non-finite numeric values while still accepting the
     /// regular JSON number grammar.
     strict: bool,
+    /// The strictness the builder set (`setLenient`, `setStrictness`), kept apart from
+    /// `strict` because `Gson.toJson(JsonElement, JsonWriter)` tells "never set" from every
+    /// explicit value: unset keeps the writer's own, and a `LEGACY_STRICT` writer becomes
+    /// `LENIENT`.
+    set_strictness: SetStrictness,
     /// An option that changes the output is set but cannot be applied here, so
     /// the writer must not produce text.
     counted: bool,
@@ -256,8 +261,44 @@ impl Default for GsonStyle {
             special_floats: false,
             long_strings: false,
             strict: false,
+            set_strictness: SetStrictness::Unset,
             counted: false,
         }
+    }
+}
+
+/// What the builder said about the strictness of the `Gson` it creates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetStrictness {
+    /// `setLenient` and `setStrictness` were never called.
+    Unset,
+    Lenient,
+    LegacyStrict,
+    Strict,
+    /// `setStrictness` was given a constant this model does not know.
+    Unknown,
+}
+
+impl SetStrictness {
+    fn index(self) -> u8 {
+        match self {
+            Self::Unset => 0,
+            Self::Lenient => 1,
+            Self::LegacyStrict => 2,
+            Self::Strict => 3,
+            Self::Unknown => 4,
+        }
+    }
+
+    fn from_index(index: u8) -> Option<Self> {
+        Some(match index {
+            0 => Self::Unset,
+            1 => Self::Lenient,
+            2 => Self::LegacyStrict,
+            3 => Self::Strict,
+            4 => Self::Unknown,
+            _ => return None,
+        })
     }
 }
 
@@ -267,7 +308,7 @@ impl GsonStyle {
     fn key(&self) -> String {
         format!(
             "newline={};indent={};space={};html={};nulls={};\
-             naming={};mods={};nonexec={};special={};longs={};strict={};counted={}",
+             naming={};mods={};nonexec={};special={};longs={};strict={};wstrict={};counted={}",
             hex(&self.formatting.newline),
             hex(&self.formatting.indent),
             u8::from(self.formatting.space_after_separators),
@@ -279,6 +320,7 @@ impl GsonStyle {
             u8::from(self.special_floats),
             u8::from(self.long_strings),
             u8::from(self.strict),
+            self.set_strictness.index(),
             u8::from(self.counted),
         )
     }
@@ -304,6 +346,7 @@ impl GsonStyle {
                 "special" => style.special_floats = flag(value)?,
                 "longs" => style.long_strings = flag(value)?,
                 "strict" => style.strict = flag(value)?,
+                "wstrict" => style.set_strictness = SetStrictness::from_index(value.parse().ok()?)?,
                 "counted" => style.counted = flag(value)?,
                 _ => return None,
             }
@@ -321,6 +364,28 @@ impl GsonStyle {
             html_safe: self.html_safe,
             serialize_nulls: self.serialize_nulls,
             lenient: false,
+        }
+    }
+
+    /// The strictness `Gson.toJson(JsonElement, JsonWriter)` leaves a writer with for the call,
+    /// given the strictness the writer had: this `Gson`'s own when the builder set one, else
+    /// the writer's, with `LEGACY_STRICT` turned into `LENIENT` for backward compatibility
+    /// (`GsonStyle` rows `jsonWriterStrictness*` of `fixture_gson_tojson_element`). `None`
+    /// when the builder was given a strictness this model does not know.
+    pub(super) fn call_strictness(
+        &self,
+        writer: super::gson_writer::Strictness,
+    ) -> Option<super::gson_writer::Strictness> {
+        use super::gson_writer::Strictness;
+        match self.set_strictness {
+            SetStrictness::Unset => Some(match writer {
+                Strictness::LegacyStrict => Strictness::Lenient,
+                other => other,
+            }),
+            SetStrictness::Lenient => Some(Strictness::Lenient),
+            SetStrictness::LegacyStrict => Some(Strictness::LegacyStrict),
+            SetStrictness::Strict => Some(Strictness::Strict),
+            SetStrictness::Unknown => None,
         }
     }
 
@@ -682,6 +747,7 @@ impl<H: Host> Runtime<'_, H> {
             ("setLenient", "()Lcom/google/gson/GsonBuilder;") => {
                 let mut style = self.gson_style(&marker);
                 style.strict = false;
+                style.set_strictness = SetStrictness::Lenient;
                 self.set_gson_style(&marker, style);
                 answer()
             }
@@ -706,6 +772,18 @@ impl<H: Host> Runtime<'_, H> {
                             .or_else(|| Some(!constant.contains("LENIENT")))
                     })
                     .unwrap_or(true);
+                style.set_strictness =
+                    match args.first().and_then(expect_ref).and_then(|constant| {
+                        self.enum_constants
+                            .get(constant)
+                            .map(|(name, _)| name.as_str())
+                            .or_else(|| constant.strip_prefix("enum/com/google/gson/Strictness/"))
+                    }) {
+                        Some("LENIENT") => SetStrictness::Lenient,
+                        Some("LEGACY_STRICT") => SetStrictness::LegacyStrict,
+                        Some("STRICT") => SetStrictness::Strict,
+                        _ => SetStrictness::Unknown,
+                    };
                 self.set_gson_style(&marker, style);
                 answer()
             }
