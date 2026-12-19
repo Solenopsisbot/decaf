@@ -361,6 +361,12 @@ pub(crate) fn file_inert_tier(r: &MethodRef) -> Option<OperandTier> {
     if r.owner == owner && r.name == name && r.descriptor == descriptor {
         return Some(OperandTier::Pure);
     }
+    // H. JDK 25 Runtime is final. maxMemory() is a no-argument native heap
+    // capacity query. No callback, file access or request for collection. The
+    // launch-dependent long stays counted (HotSpot's model passes JdkData).
+    if r.owner == "java/lang/Runtime" && r.name == "maxMemory" && r.descriptor == "()J" {
+        return Some(OperandTier::JdkData);
+    }
     // G. Thread-protocol & thread-identity keys (`docs/hotspot/threads.md`, M19):
     // reading thread identity/toString, polling a future, timed waits, and window-end
     // lifecycle keys neither mutate nor depend on VFS state, so counting them must not
@@ -1088,6 +1094,21 @@ mod tests {
                 counted_call_sets_epoch(&member(owner, name, desc), OperandTier::Pure),
                 "{owner}#{name}"
             );
+        }
+    }
+
+    #[test]
+    fn heap_limit_query_is_inert_by_exact_member() {
+        let limit = member("java/lang/Runtime", "maxMemory", "()J");
+        assert!(!counted_call_sets_epoch(&limit, OperandTier::JdkData));
+        assert!(counted_call_sets_epoch(&limit, OperandTier::Other));
+        for call in [
+            member("demo/Runtime", "maxMemory", "()J"),
+            member("java/lang/Runtime", "maxMemory", "(I)J"),
+            member("java/lang/Runtime", "gc", "()V"),
+            member("java/util/Queue", "poll", "()Ljava/lang/Object;"),
+        ] {
+            assert!(counted_call_sets_epoch(&call, OperandTier::Pure));
         }
     }
 

@@ -798,6 +798,9 @@ fn fabric_config_reaches_the_jvm_before_plugin_selection() {
     };
     let on_load = r#"try {
         java.nio.file.Path p = java.nio.file.Path.of("config", "options.properties");
+        if (java.nio.file.Files.exists(java.nio.file.Path.of("config", "host-only"))) {
+            throw new AssertionError("virtual miss read through to host");
+        }
         Main.CONFIG = java.nio.file.Files.readString(p);
         java.nio.file.Files.writeString(p, "modified");
     } catch (java.io.IOException e) { throw new AssertionError(e); }"#;
@@ -829,6 +832,7 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
     fs::create_dir_all(cwd.join("config")).unwrap();
     let real_file = cwd.join("config/options.properties");
     fs::write(&real_file, "host").unwrap();
+    fs::create_dir(cwd.join("config/host-only")).unwrap();
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
     let cached = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
@@ -1962,6 +1966,7 @@ fn fabric_boot_separates_the_file_epoch_caught_refusal_and_selection_error() {
             try { int depth = Thread.currentThread().getStackTrace().length; }
             catch (Throwable ignored) {}
             Runtime.getRuntime().maxMemory();
+            System.gc();
             throw new AssertionError("last error");
         "#,
                 "return true;",
@@ -1987,7 +1992,7 @@ fn fabric_boot_separates_the_file_epoch_caught_refusal_and_selection_error() {
     );
     assert_eq!(boot["after_open"]["root_unknown"], true, "{report}");
     assert_eq!(
-        boot["after_open"]["cause"]["member"], "java/lang/Runtime#maxMemory()J",
+        boot["after_open"]["cause"]["member"], "java/lang/System#gc()V",
         "{report}"
     );
     assert!(

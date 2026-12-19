@@ -4816,8 +4816,13 @@ import java.lang.management.ManagementFactory;
 public class MemProbe {
     public static long kept;
 
-    public static void maxMemoryCounted() {
+    public static void maxMemoryCounted() throws java.io.IOException {
+        var file = java.nio.file.Path.of("config/heap-limit.txt");
+        java.nio.file.Files.writeString(file, "before");
         kept = Runtime.getRuntime().maxMemory();
+        if (!"before".equals(java.nio.file.Files.readString(file))) {
+            throw new AssertionError("heap query changed config");
+        }
     }
 
     public static void freeAndTotalCounted() {
@@ -4859,11 +4864,10 @@ public class MemProbe {
     );
     let report = launch(&rt, &[&max_jar], "main", true);
     assert_eq!(report["verdict"], "hollow", "maxMemory: {report}");
-    assert!(
-        report["counted_calls"]
-            .get("java/lang/Runtime#maxMemory()J")
-            .is_some(),
-        "expected maxMemory() counted (B1): {report}"
+    assert_eq!(
+        report["counted_calls"],
+        json!({"java/lang/Runtime#maxMemory()J": 1}),
+        "only the launch-dependent heap limit should count: {report}"
     );
 
     let counted_jar = mod_jar(

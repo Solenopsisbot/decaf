@@ -294,6 +294,12 @@ marked unknown in the default model, so calls on them are counted. See
      `io_epoch::thread_protocol_file_inert` (M19). Supervision can also count an
      observation of work that ran. Skipping `Thread.start` or an executor submission
      can omit the body's file effects, so neither qualifies on that basis.
+   - H. `java/lang/Runtime#maxMemory()J`, up to JDK data. JDK 25's
+     `java.lang.Runtime` is final. This native instance method queries the VM's
+     heap limit without operands, an overridable receiver, a callback or a
+     collection request. HotSpot's `model` native records the count at JDK data.
+     The limit depends on the launch and stays counted. This rule leaves any
+     earlier marks in place and gives no exemption to `System.gc()`.
 
    **When can a count affect fewer paths?** At the operation itself, establish the
    actual implementation and bound the union of possible writes on every reachable
@@ -309,6 +315,21 @@ marked unknown in the default model, so calls on them are counted. See
    A listing must consider affected descendants. Preserve all earlier marks.
    Leaving a path known requires proof that every possible effect is disjoint
    from the observation. If the proof is missing, use the ordinary root mark.
+
+   **Parent libraries and file effects.** The loader rewrites calls from mod
+   classes. It does not rewrite the internals of a parent library. A permitted
+   library body uses host JDK I/O. A counted call skips the body. Neither case
+   provides a second route into the virtual game tree. Fabric seeds the tree
+   from explicit config bytes and snapshots it across plugin selection.
+   `Runtime::file_kind` checks virtual directories, files and seeded resources.
+   There is no fallback to the process working directory on a miss.
+
+   Host isolation alone cannot justify a file-inert count. The epoch covers
+   effects missing from the simulation. For example, a skipped library call
+   creating a relative directory in the stock launch could change a later
+   `Files.exists` result there, even though the simulation never wrote to the
+   host or the virtual tree. Apply the disjointness proof above to the
+   operation on the stock launch.
 
    A jar class under a JDK name is never on the list. `createSymbolicLink` and `createLink` are
    never answered, so they always set the epoch. With `DECAF_EPOCH_TRACE=<file>` set, the first
@@ -1792,15 +1813,24 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   no Netty property override, a default JDK path alone does not establish that
   this fallback is unreachable. `NativeLibraryLoader` separately checks
   `io.netty.native.workdir` and defaults to `PlatformDependent.tmpdir()`.
-  The platform probe stays counted and sets the epoch. Guarded reads through
-  `SystemPropertyUtil` still use the launch property model.
+  The getter body reads a cached flag. The first active use also needs a
+  proof for initialization in the stock defining loader. Decaf's empty
+  default environment for rewritten `System.getenv` calls does not constrain
+  an unrewritten parent. Guarded reads through `SystemPropertyUtil` still
+  use the launch property model. The platform probes stay counted and set
+  the epoch.
 * **Thread starts.** Stage 1 construction tags and dispatch origins agree on
   `c2me` and `c2me-notickvd` in the plugin's `onLoad`. The observed starts
   are one FlowSched `WorkerThread`, one `UrgentWorkerThread` and C2ME's
   `SingleThreadExecutor`. The ordinary worker runs the mod's priority prologue
   before waiting. Both FlowSched workers can dispatch `Task.run`. The scheduler
   obtains a queue via Netty's `newMpscQueue()`, then polls it and invokes
-  `Runnable.run`. An empty queue at construction puts no bound on later submissions.
+  `Runnable.run`. The factory can itself be the first active use of
+  `PlatformDependent`. Its nested `Mpsc` helper also initializes and logs
+  before choosing a JCTools implementation. The counted factory returns a
+  placeholder. Its first `Queue.poll` refuses on use without a second count
+  or epoch mark. This worker failure is attributed to both owners. An
+  interface-wide exemption would also include user-defined queues.
 * **Executor submission.** During Distant Horizons plugin initialization,
   `DhLogger` submits its repeating ticker to a `ThreadPoolExecutor`. Its custom
   thread factory and task run mod code.
