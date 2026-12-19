@@ -2812,6 +2812,19 @@ mod tests {
             assert_eq!(host.unknown_host_call_count(), before + 4);
         }
         check(host, [3, 3, 3]);
+        let dyed = host
+            .invoke(&block_properties_method("of", ""), &[])
+            .unwrap();
+        let dye = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            "net/minecraft/world/item/DyeColor#01",
+        ));
+        let method = block_properties_method("mapColor", "Lnet/minecraft/world/item/DyeColor;");
+        assert_eq!(host.invoke_instance(&method, &dyed, &[dye]).unwrap(), dyed);
+        let block = build(host, &dyed, "dyed", 9);
+        check(host, [3, 3, 3]);
+        assert!(register(host, "dyed", &block));
+        check(host, [4, 3, 3]);
         // An unknown setter sets facet::ALL, never an omission bit.
         let unrelated = host
             .invoke(&block_properties_method("of", ""), &[])

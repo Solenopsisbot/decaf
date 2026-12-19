@@ -1471,6 +1471,43 @@ mod tests {
                     .unwrap(),
                 0
             );
+            // StateHolder.valueIndex compares property identity. Missing
+            // trySetValue returns this. Missing setValue remains counted.
+            let absent = env
+                .call_static_method(
+                    format!("{package}/BlockStateProperties"),
+                    "$decaf$get$POWERED",
+                    format!("()L{package}/BooleanProperty;"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            for (p, want) in [(&loaded[1], true), (&absent, false)] {
+                assert_eq!(
+                    env.call_method(
+                        &first,
+                        "hasProperty",
+                        format!("(L{package}/Property;)Z"),
+                        &[JValue::Object(p)]
+                    )
+                    .and_then(|v| v.z())
+                    .map_err(|_| crate::java_error(env))?,
+                    want
+                );
+            }
+            let operands = [JValue::Object(&absent), JValue::Object(&off)];
+            let same = env
+                .call_method(&first, "trySetValue", &set, &operands)
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&first, &same).unwrap());
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 5);
+            assert!(
+                env.call_method(&first, "setValue", &set, &operands)
+                    .is_err()
+            );
+            env.exception_clear().unwrap();
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 6);
             Ok(())
         })
         .unwrap();

@@ -48,7 +48,20 @@ pub(crate) fn captured_setting(setter: &MethodRef, args: &[Value]) -> Option<u32
     let [Value::Host(handle)] = args else {
         return None;
     };
-    if setter.owner != crate::BLOCK_PROPERTIES_CLASS || !handle.canonical() {
+    if setter.owner != crate::BLOCK_PROPERTIES_CLASS {
+        return None;
+    }
+    // Properties.mapColor(DyeColor) captures the live constant in a
+    // Function (javap 0..11). Inference cannot retain that function.
+    if setter.name == "mapColor"
+        && setter.descriptor
+            == "(Lnet/minecraft/world/item/DyeColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"
+        && handle.kind() == HostKind::JarObject
+        && handle.class() == Some("net/minecraft/world/item/DyeColor")
+    {
+        return Some(crate::builder_settings::uncarried::OPAQUE_MAP_COLOR);
+    }
+    if !handle.canonical() {
         return None;
     }
     match (

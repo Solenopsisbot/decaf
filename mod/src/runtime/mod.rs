@@ -35221,7 +35221,7 @@ impl<H: Host> Runtime<'_, H> {
     /// setters compares the argument, calls it, or reads through it. Their only
     /// result is the original builder. Keep the counted source opaque, including
     /// on a subsequent read, and change only the affected setting. In particular
-    /// the DyeColor overload, which must read its operand, cannot take this path.
+    /// the DyeColor overload has no approved opaque field source here.
     #[inline(never)]
     fn store_opaque_block_property(
         &mut self,
