@@ -293,11 +293,13 @@ public final class Carriers {
     // resource. A plain classpath launch has no mod loader.
     static boolean isPropertyEnum(Class<?> type, String digest) {
         try {
-            // No linked class is involved for these two pinned shim enums.
+            // No linked class is involved for these pinned shim enums.
             if (digest == null) {
                 return type != null && type.isEnum() && isShim(type)
                         && ((type == load("net/minecraft/core/Direction")
                                 && pinnedClass(type, "8c5821794385bc43d82cb5408f8cb3377860dda72460d991871d9be12c17e5c2"))
+                            || (type == load("net/minecraft/world/item/DyeColor")
+                                && pinnedClass(type, "79b9e6caf9372054e1322874d84a58b535c262163fbf3e28e9ada52ed36f9f36"))
                             || (type == load("net/minecraft/world/level/block/state/properties/DoubleBlockHalf")
                                 && pinnedClass(type, "ee308e92ce662daa89dafd67646cd1ba7ca51e7ffd2ae301859d22054e4c8568")));
             }

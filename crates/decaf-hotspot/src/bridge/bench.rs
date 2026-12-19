@@ -964,7 +964,7 @@ mod tests {
             env.call_static_method("decaf/rt/IntegerBoundsProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env))?;
             let classes = [
-                "", "$Mode", "$Axis", "$Impure", "$Parent", "$Leaf", "$Child",
+                "", "$Mode", "$Axis", "$Impure", "$Parent", "$Leaf", "$Child", "$Dyed",
             ]
             .map(|suffix| {
                 horizon_native_java::ClassFile::parse(
@@ -1010,6 +1010,12 @@ mod tests {
             });
             env.new_object(sample, format!("(L{props};)V"), &[JValue::Object(&builder)])
                 .map_err(|_| crate::java_error(env))?;
+            env.new_object(
+                format!("{sample}$Dyed"),
+                format!("(L{props};)V"),
+                &[JValue::Object(&builder)],
+            )
+            .map_err(|_| crate::java_error(env))?;
             env.new_object(
                 format!("{sample}$Child"),
                 format!("(L{props};)V"),

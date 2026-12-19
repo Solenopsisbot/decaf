@@ -15,7 +15,8 @@ pub(crate) struct Created {
     pub(super) kind: &'static str,
     pub(super) values: Vec<String>,
     pub(crate) session: u64,
-    // For mod enum domains only. One origin per serialized name in the
+    pub(super) dye: bool,
+    // For live mod and DyeColor enum domains. One origin per serialized name in the
     // same order, without retaining Java objects or mutable class data.
     constants: Vec<u64>,
     // Existing JDK 25 serialization map for verified game constants.
@@ -79,6 +80,7 @@ pub fn factory(session: u64, member: &MethodRef, args: &[Value]) -> Option<Value
         values,
         constants: Vec::new(),
         captured: None,
+        dye: false,
     })))
 }
 

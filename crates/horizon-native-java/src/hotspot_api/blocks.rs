@@ -23,6 +23,9 @@ const SET: &str = "(Lnet/minecraft/world/level/block/state/properties/Property;L
 const ENTITY_BASE: &str = "net/minecraft/world/level/block/BaseEntityBlock";
 const GET_DEFINITION: &str = "()Lnet/minecraft/world/level/block/state/StateDefinition;";
 const MAX_STATES: usize = 128;
+// Only full, side-effect-free declarations containing a verified live
+// DyeColor domain may use 16 colors x at most 32 other combinations.
+const MAX_DYED_STATES: usize = 512;
 
 /// Each reference names the actual field to read, including the declared
 /// type. A mod field is read at its declaring depth in the receiver's own
@@ -68,6 +71,7 @@ impl BlockDeclaration {
         }
         let mut rows = BTreeMap::new();
         let mut size = 1usize;
+        let mut dyed = false;
         for (source, value) in self.fields.iter().zip(properties) {
             let Value::Host(property) = value else {
                 return false;
@@ -87,13 +91,17 @@ impl BlockDeclaration {
             let Some((name, info)) = created::property_row(property) else {
                 return false;
             };
+            dyed |= property.created_property().is_some_and(|c| c.dye);
             size = size.saturating_mul(info.values.len());
             if info.values.len() < 2
-                || size > MAX_STATES
+                || size > MAX_DYED_STATES
                 || rows.insert(name.to_owned(), info).is_some()
             {
                 return false;
             }
+        }
+        if size > MAX_STATES && !dyed {
+            return false;
         }
         // TurtleEggBlock.<init> applies HATCH=0 and EGGS=1 to any().
         // Both are the first values. Preserve any subclass properties.
@@ -552,7 +560,7 @@ impl StdHost {
     pub fn jvm_block_graph(&mut self, handle: &HostRef) -> Option<(Value, Value, Vec<Value>)> {
         let block = self.jvm_block_owner(handle)?;
         let owner = handle.block_owner()?;
-        let (_, values) = self.enumerate_block_state_combinations(owner, MAX_STATES)?;
+        let (_, values) = self.enumerate_block_state_combinations(owner, MAX_DYED_STATES)?;
         let states = values
             .into_iter()
             .map(|row| self.jvm_state(owner, row))

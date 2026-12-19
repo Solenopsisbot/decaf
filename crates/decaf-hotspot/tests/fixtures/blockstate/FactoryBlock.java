@@ -1,6 +1,7 @@
 package fixture.blocks;
 
 import java.util.Locale;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.core.Direction;
 import net.minecraft.util.StringRepresentable;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
@@ -55,6 +56,26 @@ public final class FactoryBlock extends Block {
             EnumProperty.create("half", DoubleBlockHalf.class);
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     public static final IntegerProperty PHASE = IntegerProperty.create("phase", 0, 2);
+
+    public static final class Dyed extends Block {
+        private static final EnumProperty<DyeColor> COLOR = EnumProperty.create("color", DyeColor.class);
+        private static final IntegerProperty ROTATION = IntegerProperty.create("rotation", 0, 15);
+        private static final BooleanProperty OPEN = BooleanProperty.create("open");
+
+        public Dyed(BlockBehaviour.Properties properties) {
+            super(properties);
+            BlockState first = getStateDefinition().any();
+            if (first != first.setValue(COLOR, DyeColor.WHITE)) throw new AssertionError("first dye");
+            BlockState last = first.setValue(COLOR, DyeColor.BLACK).setValue(ROTATION, 15).setValue(OPEN, false);
+            if (last == first || last != first.setValue(OPEN, false).setValue(ROTATION, 15).setValue(COLOR, DyeColor.BLACK))
+                throw new AssertionError("dyed state identity");
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(ROTATION, OPEN, COLOR);
+        }
+    }
 
     public static class Parent extends Block {
         public static final BooleanProperty LIGHT = ACTIVE;

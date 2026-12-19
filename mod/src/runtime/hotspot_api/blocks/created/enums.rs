@@ -6,7 +6,30 @@ use super::*;
 const DIRECTION: &str = "net/minecraft/core/Direction";
 const HALF: &str = "net/minecraft/world/level/block/state/properties/DoubleBlockHalf";
 
+// DyeColor.values() and getSerializedName() captured on the 26.3 server
+// under JDK 25. Verify the whole live shim universe before admitting a row.
+const DYE: &str = "net/minecraft/world/item/DyeColor";
+const DYES: [(&str, &str); 16] = [
+    ("WHITE", "white"),
+    ("ORANGE", "orange"),
+    ("MAGENTA", "magenta"),
+    ("LIGHT_BLUE", "light_blue"),
+    ("YELLOW", "yellow"),
+    ("LIME", "lime"),
+    ("PINK", "pink"),
+    ("GRAY", "gray"),
+    ("LIGHT_GRAY", "light_gray"),
+    ("CYAN", "cyan"),
+    ("PURPLE", "purple"),
+    ("BLUE", "blue"),
+    ("BROWN", "brown"),
+    ("GREEN", "green"),
+    ("RED", "red"),
+    ("BLACK", "black"),
+];
+
 enum Source {
+    Dye,
     Linked(Arc<JarBytes>),
     Captured(&'static str),
 }
@@ -141,6 +164,16 @@ impl HostContext<'_, '_> {
                 size: game_enum_constants(owner)?.len(),
             });
         }
+        if owner == DYE && member.descriptor == FACTORY && self.runtime.linked.get(owner).is_none()
+        {
+            return Some(EnumPlan {
+                session,
+                name: name.clone(),
+                class: owner.to_owned(),
+                source: Source::Dye,
+                size: DYES.len(),
+            });
+        }
         if owner.starts_with("net/minecraft/") || owner.starts_with("java/") {
             return None;
         }
@@ -180,7 +213,7 @@ impl EnumPlan {
     pub fn source(&self) -> Option<&[u8]> {
         match &self.source {
             Source::Linked(bytes) => Some(bytes.bytes()),
-            Source::Captured(_) => None,
+            Source::Dye | Source::Captured(_) => None,
         }
     }
 
@@ -189,7 +222,7 @@ impl EnumPlan {
     }
 
     pub fn captured(&self) -> bool {
-        matches!(self.source, Source::Captured(_))
+        matches!(self.source, Source::Dye | Source::Captured(_))
     }
 
     pub fn accepts_length(&self, len: usize) -> bool {
@@ -223,6 +256,7 @@ impl EnumPlan {
             values,
             constants: Vec::new(),
             captured: Some(field),
+            dye: false,
         })))
     }
 
@@ -241,7 +275,18 @@ impl EnumPlan {
         }
         let mut origins = Vec::with_capacity(self.size);
         let mut names = Vec::with_capacity(self.size);
-        for (value, serialized) in constants {
+        for (value, label) in constants {
+            let spelling;
+            let serialized = if matches!(self.source, Source::Dye) {
+                let (name, text) = DYES.get(names.len())?;
+                if label != name {
+                    return None;
+                }
+                spelling = (*text).to_owned();
+                &spelling
+            } else {
+                label
+            };
             let Value::Host(h) = value else { return None };
             let (owner, serial) = jar_object::parse_key(h.key())?;
             if h.kind() != HostKind::JarObject
@@ -264,6 +309,7 @@ impl EnumPlan {
             values: names,
             constants: origins,
             captured: None,
+            dye: matches!(self.source, Source::Dye),
         })))
     }
 }
@@ -271,6 +317,63 @@ impl EnumPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_block_dye_domain_and_graph_bounds() {
+        let plan = EnumPlan {
+            session: 1,
+            name: "color".into(),
+            class: DYE.into(),
+            source: Source::Dye,
+            size: 16,
+        };
+        let mut constants: Vec<_> = DYES
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| {
+                (
+                    Value::Host(HostRef::new(HostKind::JarObject, format!("{DYE}#0{i}"))),
+                    (*label).to_owned(),
+                )
+            })
+            .collect();
+        let color = plan.finish(1, &constants).unwrap();
+        assert!(plan.finish(1, &constants[..15]).is_none());
+        constants.swap(2, 3);
+        assert!(plan.finish(1, &constants).is_none());
+        for (extra, size) in [
+            (vec![], 256),
+            (vec!["LIT"], 512),
+            (vec!["LIT", "OPEN"], 1024),
+        ] {
+            let mut fields = vec![color.clone()];
+            fields.extend(
+                extra
+                    .into_iter()
+                    .chain(["ROTATION_16"])
+                    .map(|field| Value::Host(HostRef::new(HostKind::BlockStateProperty, field))),
+            );
+            let mut host = StdHost::new();
+            let owner = HostRef::new(HostKind::JarObject, "sample/Dyed#02");
+            let declaration = BlockDeclaration {
+                owner: owner.clone(),
+                vanilla_base: BLOCK_CLASS.into(),
+                inherits_getter: false,
+                fields: fields
+                    .iter()
+                    .cloned()
+                    .map(PropertySource::Captured)
+                    .collect(),
+            };
+            assert_eq!(declaration.finish(&mut host, &fields), size <= 512);
+            if size <= 512 {
+                let Value::Host(first) = host.jvm_state(owner.key(), BTreeMap::new()) else {
+                    panic!()
+                };
+                assert_eq!(host.jvm_block_graph(&first).unwrap().2.len(), size);
+            }
+        }
+    }
 
     #[test]
     fn verified_block_direction_arrays_keep_membership_and_order() {
