@@ -4433,13 +4433,14 @@ public class ComponentProbe {
     assert_eq!(counted(&report).get(FIELD), Some(&1), "{report}");
 }
 
-/// Inline tasks must count before entering library code that uses caller thread locals.
-/// Use permitted inputs so a property or stream refusal cannot mask a missing task guard.
+/// A Fabric entrypoint creates a supervised executor with a real worker. Unlike
+/// a simulated inline task it can read permitted properties and consume a shared
+/// jar stream. Future.get publishes the result and the stream position to the caller.
 #[test]
-fn inline_library_guards_count_before_reading_properties_or_jar_streams() {
+fn supervised_library_reads_use_the_worker_and_preserve_property_guards() {
     let Some(inputs) = inputs() else { return };
-    let work = work("inline-library");
-    let src = work.0.join("InlineProbe.java");
+    let work = work("worker-library");
+    let src = work.0.join("WorkerProbe.java");
     fs::write(
         &src,
         r#"package probe;
@@ -4453,7 +4454,7 @@ import java.util.function.Function;
 import org.apache.commons.io.IOUtils;
 import org.apache.logging.log4j.util.PropertiesUtil;
 
-public final class InlineProbe {
+public final class WorkerProbe {
     static final String KEY = "mymod.charset";
     static final String TEXT = "caf\u00e9 \u2603\n";
 
@@ -4463,13 +4464,17 @@ public final class InlineProbe {
     }
 
     static InputStream open() {
-        return InlineProbe.class.getClassLoader().getResourceAsStream("assets/probe/hello.txt");
+        return WorkerProbe.class.getClassLoader().getResourceAsStream("assets/probe/hello.txt");
     }
 
-    static void task(Callable<?> call) throws Exception {
+    static Object task(Callable<?> call) throws Exception {
         var pool = Executors.newSingleThreadExecutor();
         try {
-            pool.submit(call).get();
+            var caller = Thread.currentThread();
+            return pool.submit(() -> {
+                if (Thread.currentThread() == caller) throw new AssertionError("inline execution");
+                return call.call();
+            }).get();
         } finally {
             pool.shutdown();
         }
@@ -4494,35 +4499,34 @@ public final class InlineProbe {
     }
     public static void charset() throws Exception {
         var p = properties();
-        task(() -> p.getCharsetProperty(KEY));
+        if (task(() -> p.getCharsetProperty(KEY)) != StandardCharsets.UTF_8)
+            throw new AssertionError("worker charset");
     }
     public static void fallback() throws Exception {
         var p = properties();
-        task(() -> p.getCharsetProperty(KEY, StandardCharsets.US_ASCII));
+        if (task(() -> p.getCharsetProperty(KEY, StandardCharsets.US_ASCII)) != StandardCharsets.UTF_8)
+            throw new AssertionError("worker charset");
     }
     public static void reference() throws Exception {
         var p = properties();
         Function<String, Charset> read = p::getCharsetProperty;
-        task(() -> read.apply(KEY));
+        if (task(() -> read.apply(KEY)) != StandardCharsets.UTF_8)
+            throw new AssertionError("worker charset");
     }
     public static void string() throws Exception {
         var p = properties();
-        task(() -> p.getStringProperty(KEY));
+        if (!"UTF-8".equals(task(() -> p.getStringProperty(KEY)))) throw new AssertionError("worker string");
     }
 
     static void decode(int form) throws Exception {
         try (var in = open()) {
             if (in == null) throw new AssertionError("missing jar resource");
-            try {
-                task(() -> switch (form) {
-                    case 0 -> IOUtils.toString(in);
-                    case 1 -> IOUtils.toString(in, StandardCharsets.UTF_8);
-                    default -> IOUtils.toString(in, "UTF-8");
-                });
-            } finally {
-                // String cannot carry a placeholder. Check position even on exceptional completion.
-                if (in.read() != 'c') throw new AssertionError("task consumed the stream");
-            }
+            Object decoded = task(() -> switch (form) {
+                case 0 -> IOUtils.toString(in);
+                case 1 -> IOUtils.toString(in, StandardCharsets.UTF_8);
+                default -> IOUtils.toString(in, "UTF-8");
+            });
+            if (!TEXT.equals(decoded) || in.read() != -1) throw new AssertionError("worker decode");
         }
     }
     public static void defaultDecode() throws Exception { decode(0); }
@@ -4534,17 +4538,17 @@ public final class InlineProbe {
     .unwrap();
     let classes = work.0.join("classes");
     javac(&["-cp", &inputs.cp], &[src], &classes);
-    let probe = fs::read(classes.join("probe/InlineProbe.class")).unwrap();
+    let probe = fs::read(classes.join("probe/WorkerProbe.class")).unwrap();
     let run = |entry: &str| {
         let path = work.0.join(format!("{entry}.jar"));
         let meta = format!(
-            r#"{{"schemaVersion":1,"id":"inlineprobe","version":"1.0.0","entrypoints":{{"main":["probe.InlineProbe::{entry}"]}}}}"#
+            r#"{{"schemaVersion":1,"id":"workerprobe","version":"1.0.0","entrypoints":{{"main":["probe.WorkerProbe::{entry}"]}}}}"#
         );
         fs::write(
             &path,
             jar(&[
                 ("fabric.mod.json", meta.into_bytes()),
-                ("probe/InlineProbe.class", probe.clone()),
+                ("probe/WorkerProbe.class", probe.clone()),
                 ("assets/probe/hello.txt", "café ☃\n".as_bytes().to_vec()),
             ]),
         )
@@ -4556,51 +4560,31 @@ public final class InlineProbe {
     assert_eq!(dispatch["verdict"], "ran-clean", "{dispatch}");
     assert!(counted(&dispatch).is_empty(), "{dispatch}");
 
-    // Collect all mismatches so a single run identifies every affected descriptor.
-    let charset = "org/apache/logging/log4j/util/PropertiesUtil#getCharsetProperty(Ljava/lang/String;)Ljava/nio/charset/Charset;";
-    let mut failures = Vec::new();
-    for (entry, member) in [
-        ("protectedKey", charset),
-        ("charset", charset),
-        (
-            "fallback",
-            "org/apache/logging/log4j/util/PropertiesUtil#getCharsetProperty(Ljava/lang/String;Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;",
-        ),
-        ("reference", charset),
-        (
-            "string",
-            "org/apache/logging/log4j/util/PropertiesUtil#getStringProperty(Ljava/lang/String;)Ljava/lang/String;",
-        ),
-        (
-            "defaultDecode",
-            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;)Ljava/lang/String;",
-        ),
-        (
-            "charsetDecode",
-            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/nio/charset/Charset;)Ljava/lang/String;",
-        ),
-        (
-            "namedDecode",
-            "org/apache/commons/io/IOUtils#toString(Ljava/io/InputStream;Ljava/lang/String;)Ljava/lang/String;",
-        ),
+    for entry in [
+        "charset",
+        "fallback",
+        "reference",
+        "string",
+        "defaultDecode",
+        "charsetDecode",
+        "namedDecode",
     ] {
         let report = run(entry);
-        let counts = counted(&report);
-        eprintln!("{entry}: {} {counts:?}", report["verdict"]);
-        if report["verdict"] != "refused"
-            || report["unknown_host_call_count"] != 1
-            || counts != BTreeMap::from([(member.to_owned(), 1)])
-            || !report["failed"][0]
-                .as_str()
-                .is_some_and(|reason| reason.contains(member))
-        {
-            failures.push(format!(
-                "{entry}: expected {member} once, got {} {counts:?} {}",
-                report["verdict"], report["failed"]
-            ));
-        }
+        assert_eq!(report["verdict"], "ran-clean", "{entry}: {report}");
+        assert!(counted(&report).is_empty(), "{entry}: {report}");
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let report = run("protectedKey");
+    let charset = "org/apache/logging/log4j/util/PropertiesUtil#getCharsetProperty(Ljava/lang/String;)Ljava/nio/charset/Charset;";
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(report["unknown_host_call_count"], 1, "{report}");
+    assert_eq!(counted(&report), BTreeMap::from([(charset.to_owned(), 1)]));
+    assert!(
+        report["failed"][0]
+            .as_str()
+            .is_some_and(|reason| reason.contains(charset)),
+        "{report}"
+    );
 }
 
 /// calls-r4 (carpet): `org.apache.commons.io.IOUtils#toString(InputStream[, Charset|String])`
