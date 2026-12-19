@@ -116,10 +116,22 @@ pub struct Plan {
     // Three selected source positions. The files are hashed at open, before
     // this launch can use the implementations in place of the parent shims.
     transfer_modules: Option<[usize; 3]>,
+    // An optional extension. The three storage modules also work without it.
+    object_builder_module: Option<usize>,
     /// Path to the loader's private, hash-verified registry sync copy.
     /// Check the active config against the final (possibly reordered) paths.
     registry_sync: Option<String>,
     _archives: std::sync::Arc<Archives>,
+}
+
+const OBJECT_BUILDER: &str = "fabric-object-builder-api-v1";
+
+fn object_builder_module<'a>(providers: impl Iterator<Item = Option<&'a str>>) -> Option<usize> {
+    let mut positions = providers
+        .enumerate()
+        .filter_map(|(i, id)| (id == Some(OBJECT_BUILDER)).then_some(i));
+    let first = positions.next()?;
+    positions.next().is_none().then_some(first)
 }
 
 const TRANSFER_MODULES: [&str; 3] = [
@@ -147,18 +159,20 @@ fn transfer_modules<'a>(providers: impl Iterator<Item = Option<&'a str>>) -> Opt
 // ordinary mod selection, weaving and rewriting. Verify all modules again
 // after prepare. The loader also verifies the actual class path winners.
 fn pinned_transfer_modules(paths: &[String], modules: [usize; 3]) -> bool {
-    let pins = &crate::fabric_api_audit::audit().modules;
     TRANSFER_MODULES
         .into_iter()
         .zip(modules)
-        .all(|(id, index)| {
-            let (Some(path), Some((_, expected))) = (paths.get(index), pins.get(id)) else {
-                return false;
-            };
-            fs::File::open(path)
-                .and_then(crate::file_digest::hash)
-                .is_ok_and(|sha| Some(sha) == parse_transfer_digest(expected))
-        })
+        .all(|(id, index)| pinned_api_module(paths, id, index))
+}
+
+fn pinned_api_module(paths: &[String], id: &str, index: usize) -> bool {
+    let pins = &crate::fabric_api_audit::audit().modules;
+    let (Some(path), Some((_, expected))) = (paths.get(index), pins.get(id)) else {
+        return false;
+    };
+    fs::File::open(path)
+        .and_then(crate::file_digest::hash)
+        .is_ok_and(|sha| Some(sha) == parse_transfer_digest(expected))
 }
 
 fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
@@ -209,6 +223,7 @@ impl Plan {
             game_logging_ms: self.game_logging_ms,
             audit: self.audit.clone(),
             transfer_modules: self.transfer_modules,
+            object_builder_module: self.object_builder_module,
             registry_sync: self.registry_sync.clone(),
             _archives: self._archives,
         }
@@ -333,7 +348,16 @@ impl Plan {
                     args.push(JValue::Bool(u8::from(pinned_server)));
                     args.push(JValue::Bool(u8::from(self.empty_server_arguments)));
                     args.push(JValue::Bool(u8::from(transfer)));
-                    "Ljava/lang/String;Ljava/lang/String;ZZZ"
+                    if transfer
+                        && self
+                            .object_builder_module
+                            .is_some_and(|i| pinned_api_module(&self.paths, OBJECT_BUILDER, i))
+                    {
+                        args.push(JValue::Bool(1));
+                        "Ljava/lang/String;Ljava/lang/String;ZZZZ"
+                    } else {
+                        "Ljava/lang/String;Ljava/lang/String;ZZZ"
+                    }
                 } else {
                     "Ljava/lang/String;Ljava/lang/String;"
                 }
@@ -1558,6 +1582,8 @@ fn resolve(
     // lazyparse: the root jar outlives resolve (the bridge keeps it). A class of it that
     // resolve parsed again goes back to its summary and bytes, like the linked classes.
     let transfer_modules = transfer_modules(providers.iter().map(|p| p.fabric_id.as_deref()));
+    let object_builder_module =
+        object_builder_module(providers.iter().map(|p| p.fabric_id.as_deref()));
     let mut root = providers.swap_remove(0);
     root.make_classes_dormant();
     steps.mark("dormant");
@@ -1589,6 +1615,7 @@ fn resolve(
             game_logging_ms: 0.0,
             audit,
             transfer_modules,
+            object_builder_module,
             registry_sync,
             _archives: archives,
         },
@@ -3850,6 +3877,29 @@ mod tests {
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn block_entity_builder_needs_one_additional_pinned_module() {
+        assert_eq!(
+            object_builder_module(TRANSFER_MODULES.into_iter().map(Some)),
+            None
+        );
+        assert_eq!(
+            object_builder_module([None, Some(OBJECT_BUILDER)].into_iter()),
+            Some(1)
+        );
+        assert_eq!(
+            object_builder_module([Some(OBJECT_BUILDER); 2].into_iter()),
+            None
+        );
+        assert!(!pinned_api_module(&[], OBJECT_BUILDER, 0));
+        let wrong = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(!pinned_api_module(&[wrong.to_owned()], OBJECT_BUILDER, 0));
+        assert!(
+            parse_transfer_digest(&crate::fabric_api_audit::audit().modules[OBJECT_BUILDER].1)
+                .is_some()
+        );
+    }
 
     #[test]
     fn transfer_requires_unambiguous_selected_modules_and_matching_bytes() {

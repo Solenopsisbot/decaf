@@ -950,3 +950,56 @@ fn transfer_initialization() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
+fn block_entity_builder_snapshots_and_lookup_registration() {
+    let inputs = inputs();
+    let work = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        "blockfixture",
+        None,
+        Some((
+            "fx/BlockEntityBuilderProbe.java",
+            include_str!("fixtures/BlockEntityBuilderProbe.java"),
+        )),
+        json!({"main":["fx.BlockEntityBuilderProbe", "fx.Main"]}),
+    );
+    let result = launch(
+        &inputs,
+        work.path(),
+        "blockentity",
+        &inputs.api,
+        &jar,
+        "fabric",
+    );
+    result.assert_all_counted("blockentity");
+    assert_eq!(result.counted(PROBE), 1);
+    assert_eq!(
+        result.counted("net/minecraft/world/level/block/entity/BlockEntityType#<init>(Lnet/minecraft/world/level/block/entity/BlockEntityType$BlockEntitySupplier;Ljava/util/Set;)V"),
+        3,
+        "all three superclass constructors must retain their accounting"
+    );
+    assert!(
+        result.report["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["registry"] == "minecraft:block_entity_type" && row["id"] == "blockfixture:type"
+            })
+    );
+    for row in result.report["unknown_host_calls"].as_array().unwrap() {
+        let member = row[0].as_str().unwrap();
+        assert!(
+            !member.starts_with("net/fabricmc/fabric/api/object/builder/v1/block/entity/")
+                && !member.starts_with("net/fabricmc/fabric/api/lookup/v1/block/")
+                && !member.starts_with(
+                    "net/fabricmc/fabric/impl/object/builder/ExtendedBlockEntityType#"
+                ),
+            "unexpected fallback {row}"
+        );
+    }
+}

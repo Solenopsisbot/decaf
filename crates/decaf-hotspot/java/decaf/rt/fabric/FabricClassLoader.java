@@ -149,6 +149,8 @@ final class FabricClassLoader extends ModClassLoader {
     // Zero means the module set was not selected. A negative value refuses
     // a selected but shadowed set. Neither can enable a launch-local factory.
     final long transferEpoch;
+    private final boolean blockEntities;
+    final boolean verifiedBlockEntities;
 
     // fdcd7c055 combines both 26.3 distributions. The dedicated server has no client
     // application class (see docs/hotspot/shims.md). Scope the negative lookup to
@@ -211,13 +213,20 @@ final class FabricClassLoader extends ModClassLoader {
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
             boolean pinnedServer, boolean emptyServerArguments, boolean transfer) throws IOException {
         this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
-                configKey, pinnedServer, emptyServerArguments, transfer, Tweaks.read(jars, facts));
+                configKey, pinnedServer, emptyServerArguments, transfer, false);
+    }
+
+    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+            String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
+            boolean pinnedServer, boolean emptyServerArguments, boolean transfer, boolean blockEntities) throws IOException {
+        this(jars, facts, refused, counted, weaveRefused, weaveCounted, pluginCounted, side, mixinRows,
+                configKey, pinnedServer, emptyServerArguments, transfer, blockEntities, Tweaks.read(jars, facts));
     }
 
     private FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side,
             String[] mixinRows, String configKey, boolean pinnedServer, boolean emptyServerArguments,
-            boolean transfer, Tweaks.Table table) throws IOException {
+            boolean transfer, boolean blockEntities, Tweaks.Table table) throws IOException {
         // The five guards can change independently of class resources and the tweak table.
         // A newly guarded package needs the original load and its normal guard accounting.
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
@@ -230,6 +239,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
+                        + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
@@ -238,6 +248,8 @@ final class FabricClassLoader extends ModClassLoader {
         optionsSession = this.emptyServerArguments && localOptions ? decaf.rt.Bridge.serverOptionSession() : 0;
         transferEpoch = !transfer ? 0
                 : TransferApi.verify(this) && decaf.rt.Bridge.apiEpoch() > 0 ? decaf.rt.Bridge.apiEpoch() : -1;
+        this.blockEntities = transfer && blockEntities;
+        verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -282,10 +294,11 @@ final class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected byte[] weave(String name, byte[] bytes) {
-        if (transferClass(name) && !TransferApi.matches(name, bytes)) {
+        if (transferClass(name) && !TransferApi.matches(name, bytes) && !BlockEntityBuilders.matches(name, bytes)) {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
-        return weaving == null ? bytes : weaving.weave(name, bytes);
+        byte[] woven = weaving == null ? bytes : weaving.weave(name, bytes);
+        return verifiedBlockEntities ? BlockEntityBuilders.adapt(name, woven) : woven;
     }
 
     @Override
@@ -511,7 +524,8 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private boolean transferClass(String name) {
-        return transferEpoch != 0 && TransferApi.contains(name);
+        return transferEpoch != 0 && (TransferApi.contains(name)
+                || blockEntities && BlockEntityBuilders.contains(name));
     }
 
     @Override
@@ -581,6 +595,9 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     private Class<?> select(String name, boolean resolve) throws ClassNotFoundException {
+        if (blockEntities && !verifiedBlockEntities && BlockEntityBuilders.contains(name)) {
+            throw decaf.rt.Bridge.refuse(name + ": unverified Fabric block entity implementation set");
+        }
         if (transferEpoch < 0 && transferClass(name)) {
             throw decaf.rt.Bridge.refuse(name + ": unverified Fabric transfer implementation set");
         }
