@@ -115,6 +115,7 @@ pub struct HostRef {
 enum Payload {
     Callback(crate::callback_marker::Row),
     ServerScope(u64),
+    VanillaEntityType,
     // A typed producer, never a parse of a key. A style holds the actual
     // TextColor it stores. This chain has at most one edge.
     TextColor,
@@ -3625,6 +3626,24 @@ impl HostRef {
         }
     }
 
+    /// Only a captured registry entry supplies this evidence. A key
+    /// decoded from text cannot stand for the game-owned object.
+    pub(crate) fn vanilla_entity_type(id: &str) -> Option<Self> {
+        if !crate::vanilla_entity_types::ENTITY_TYPES.contains(&id) {
+            return None;
+        }
+        let mut handle = Self::new(
+            HostKind::GameRegistryObject,
+            format!("game/entity_type/{id}"),
+        );
+        handle.payload = Some(Arc::new(Payload::VanillaEntityType));
+        Some(handle)
+    }
+
+    pub fn is_vanilla_entity_type(&self) -> bool {
+        matches!(self.payload.as_deref(), Some(Payload::VanillaEntityType))
+    }
+
     /// A named constant or a newly constructed RGB colour. Never promote
     /// decoded markers or reconstructed component JSON to either producer.
     pub(crate) fn text_colour(value: crate::client_values::Colour) -> Option<Self> {
@@ -3748,6 +3767,9 @@ impl HostRef {
 
     /// Known Java supertypes when the model leaves the runtime class opaque.
     pub fn declared_types(&self) -> &'static [&'static str] {
+        if self.is_vanilla_entity_type() {
+            return &["net/minecraft/world/entity/EntityType"];
+        }
         match self.kind.info().class {
             ClassRule::Unknown { declared } | ClassRule::MaybeFromKey { declared, .. } => {
                 declared(&self.key)
@@ -3758,6 +3780,9 @@ impl HostRef {
 
     /// Whether two handles equal to this one are the same object.
     pub fn canonical(&self) -> bool {
+        if self.kind == HostKind::GameRegistryObject && self.key.starts_with("game/entity_type/") {
+            return self.is_vanilla_entity_type();
+        }
         (self.kind.info().canonical)(&self.key)
     }
 
@@ -3782,6 +3807,11 @@ impl HostRef {
         }
         if self != other {
             return Some(false);
+        }
+        // Structural equality of a decoded marker and a produced entity
+        // type gives no evidence of JVM reference equality.
+        if self.is_vanilla_entity_type() != other.is_vanilla_entity_type() {
+            return None;
         }
         match (self.server_scope(), other.server_scope()) {
             (Some(a), Some(b)) => return Some(a == b),

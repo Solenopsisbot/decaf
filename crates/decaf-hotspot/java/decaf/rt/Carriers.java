@@ -359,6 +359,35 @@ public final class Carriers {
         return new ComponentLinks(siblings, arguments);
     }
 
+    // Fabric fdcd7c055. EntityType remains the superclass of a guarded
+    // UnknownClassCarrier. Both interfaces are shims, with only the
+    // FeatureElement.isEnabled default. Object equality and hashing are
+    // inherited in the game and re-routed by generate() on the carrier.
+    static boolean isVanillaEntityTypeSurface() {
+        try {
+            String owner = "net/minecraft/world/entity/EntityType";
+            Class<?> type = load(owner);
+            Class<?> fields = load("net/minecraft/world/entity/EntityTypes");
+            Class<?> test = load("net/minecraft/world/level/entity/EntityTypeTest");
+            Class<?> feature = load("net/minecraft/world/flag/FeatureElement");
+            return isShim(type) && isShim(fields) && isShim(test) && isShim(feature)
+                    && carrierable(type) && type.getSuperclass() == Object.class
+                    && Arrays.equals(type.getInterfaces(), new Class<?>[]{test, feature})
+                    && test.getInterfaces().length == 0 && feature.getInterfaces().length == 0
+                    && type.getMethod("equals", Object.class).getDeclaringClass() == Object.class
+                    && type.getMethod("hashCode").getDeclaringClass() == Object.class
+                    && shimDeclaresMethod(owner, "toString", "()Ljava/lang/String;")
+                    && shimDeclaresMethod(internal(feature), "isEnabled",
+                            "(Lnet/minecraft/world/flag/FeatureFlagSet;)Z")
+                    && pinnedClass(type, "1732c819fb7c835e87ea3f82e98eee65341f3a652ca4e55a988df989287ea543")
+                    && pinnedClass(fields, "ab0368ea6ccb580ee06a9cb8830b31361fbbcbad09ec04ae5cdbdbc8076db763")
+                    && pinnedClass(test, "2cbaf8f0c42918931a041916cfa8375adb173766cd547b4724430ff3a766117b")
+                    && pinnedClass(feature, "bc58105190856a2ee756cdb2b797a5793c16688b31b7b06509ea8ba94dbdae46");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Fabric fdcd7c055. Object.toString calls this class's routed hashCode.
     // The two static sets are admitted separately from generic final shims.
     static boolean isFeatureFlagSetShim(Class<?> cls) {

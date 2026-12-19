@@ -597,6 +597,9 @@ fn identity_instance_of(
     hierarchy: &dyn crate::runtime::host_ref::ClassHierarchy,
 ) -> Option<bool> {
     if handle.key().starts_with("game/entity_type/") {
+        if !handle.is_vanilla_entity_type() {
+            return None;
+        }
         if wanted == "java/lang/Object" || wanted == "net/minecraft/world/entity/EntityType" {
             return Some(true);
         }

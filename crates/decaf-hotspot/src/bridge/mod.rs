@@ -2996,6 +2996,9 @@ impl State {
             return handle.kind() == HostKind::GameRuleCategory
                 && self.exact_shim_class(handle).is_some();
         }
+        if is_entity_type_handle(handle) {
+            return self.verified_entity_type(handle);
+        }
         if is_chat_handle(handle) {
             return self.exact_shim_class(handle).is_some()
                 && self.backend.host().is_strongly_reachable_handle(handle);
@@ -3943,6 +3946,12 @@ impl State {
 
     // ---- Value → Java ----------------------------------------------------------------------
 
+    // A registry lookup and a static read produce the same canonical
+    // entity type. Neither a marker nor a replacement table proves it.
+    fn verified_entity_type(&self, handle: &HostRef) -> bool {
+        handle.is_vanilla_entity_type() && self.pinned_fabric_surface()
+    }
+
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
@@ -4384,9 +4393,10 @@ impl State {
         answer: Value,
     ) -> Result<Value, Fail> {
         if let Value::Host(handle) = &answer
-            && (requires_exact_shim(handle.kind()) || is_chat_handle(handle))
-            && !self.is_bound_color_record(&answer)
-            && self.exact_shim_class(handle).is_none()
+            && ((is_entity_type_handle(handle) && !self.verified_entity_type(handle))
+                || ((requires_exact_shim(handle.kind()) || is_chat_handle(handle))
+                    && !self.is_bound_color_record(&answer)
+                    && self.exact_shim_class(handle).is_none()))
             && !(matches!(handle.kind(), HostKind::DfuCodec | HostKind::OpaqueCodec)
                 && self.is_exact_dfu_codec(env, handle)?)
         {
@@ -4570,10 +4580,39 @@ impl State {
         {
             return Err(Fail::Refuse("unverified BlockItemId".into()));
         }
+        let entity_type = matches!(&value, Value::Host(h) if is_entity_type_handle(h));
+        // A modeled builder result may cross after erasure to Object.
+        // Verify its origin before looking up the key of a live object.
+        if (ty == "Lnet/minecraft/world/entity/EntityType;"
+            || matches!(&value, Value::Host(h) if h.kind() == HostKind::JarObject
+                && h.class() == Some("net/minecraft/world/entity/EntityType")))
+            && !entity_type
+            && !java_allocated(&value)
+            && !matches!(&value, Value::Host(h) if self.backend.host().is_built_entity_type(h))
+        {
+            return Err(Fail::Refuse("entity type without a producer".into()));
+        }
+        if entity_type
+            && (!matches!(&value, Value::Host(h) if self.verified_entity_type(h))
+                || !matches!(
+                    ty,
+                    "Lnet/minecraft/world/entity/EntityType;"
+                        | "Lnet/minecraft/world/level/entity/EntityTypeTest;"
+                        | "Lnet/minecraft/world/flag/FeatureElement;"
+                        | "Ljava/lang/Object;"
+                ))
+        {
+            return Err(Fail::Refuse("unverified entity type".into()));
+        }
         let chat = self.require_chat_value(env, &value, ty)?;
         if let Some(id) = self.handles.id(&value) {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() {
+                if entity_type
+                    && !matches!(self.handles.get(id), Some(Value::Host(old)) if old.is_vanilla_entity_type())
+                {
+                    return Err(Fail::Refuse("unverified existing entity type".into()));
+                }
                 if let Some(class) = chat
                     && (!matches!(self.handles.get(id), Some(Value::Host(old))
                         if old.chat_value_class() == Some(class))
@@ -4765,6 +4804,20 @@ impl State {
                 if self.facts.class(extra).is_some_and(|s| !s.needs_adapter) {
                     self.require_initialized(extra)?;
                 }
+            }
+            // The capture identifies registry objects, not their exact classes.
+            // Keep every class observation on the guarded carrier path.
+            if entity_type
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isVanillaEntityTypeSurface",
+                        "()Z",
+                        &[],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited entity type surface".into()));
             }
             let obj = self.make_dynamic_carrier(env, declared, extra_types, unknown_class)?;
             if obj.is_null() {
@@ -6468,8 +6521,8 @@ impl Backend {
                 r.descriptor.as_str(),
                 "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
             );
-        // A counted property or component observation must not leak a
-        // neutral primitive (e.g. hashCode or equals) on either transport.
+        // Never expose a counted primitive as a real property, component
+        // or entity setting on either transport.
         let guarded_receiver = matches!(receiver, Some(Value::Host(h))
             if matches!(h.kind(), HostKind::BlockStateProperty
                 | HostKind::CauldronLevels
@@ -6477,6 +6530,8 @@ impl Backend {
                 | HostKind::GameRuleCategory
                 | HostKind::FabricBooleanRuleBuilder
                 | HostKind::Component)
+                || h.is_vanilla_entity_type()
+                || self.host().is_built_entity_type(h)
                 || transfer::static_root(h)
                 || self.host().verified_rule_handle(h));
         let before = (route.reference_result()
@@ -8314,6 +8369,10 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
             || kind == HostKind::FabricExactProvides))
 }
 
+fn is_entity_type_handle(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::GameRegistryObject && handle.key().starts_with("game/entity_type/")
+}
+
 /// Verified Minecraft 26.3 `GameRegistryObject` families whose real classes (and every MC 26.3
 /// subclass/superclass verified from `facts.txt`) inherit `java.lang.Object#hashCode()` and
 /// `Object#equals(Object)` verbatim without overriding either:
@@ -8331,13 +8390,15 @@ fn is_identity_hashed_registry_object(handle: &HostRef) -> bool {
     if handle.kind() != HostKind::GameRegistryObject || !handle.canonical() {
         return false;
     }
+    if handle.is_vanilla_entity_type() {
+        return true;
+    }
     let key = handle.key();
     [
         "game/block/",
         "client/block/",
         "game/item/",
         "client/item/",
-        "game/entity_type/",
         "client/block-entity-type/",
         "client/mob-effect/",
         "client/attribute/",

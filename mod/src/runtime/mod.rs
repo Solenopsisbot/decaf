@@ -8836,6 +8836,11 @@ impl StdHost {
         if self.rule_registration_conflict(registry, &id, &value) {
             return None;
         }
+        if registry == vanilla_entity_types::REGISTRY
+            && vanilla_entity_types::registration_conflict(&id, &value)
+        {
+            return None;
+        }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
         // first act is `Objects.requireNonNull(value)` (26.3): a `null` value throws there and
         // registers nothing. The call stays counted, and nothing is recorded (r21 re-review
@@ -11973,6 +11978,9 @@ impl Host for StdHost {
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
         {
             return Ok(game_object::server_value("block-pos/0,0,0".into()));
+        }
+        if let Some(value) = vanilla_entity_types::static_field(r) {
+            return Ok(value);
         }
         if let Some(value) = block_entity_types::static_field(r) {
             return Ok(value);

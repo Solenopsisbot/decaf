@@ -843,6 +843,7 @@ mod tests {
             "chat_value_identity" => {
                 sources.push(crate_dir.join("tests/fixtures/chat/ChatValues.java"))
             }
+            "vanilla_entity_type_identity" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
@@ -1729,6 +1730,272 @@ mod tests {
         }
         attachment.detach().unwrap();
         // SAFETY: all three sessions have closed and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn vanilla_entity_type_requires_verified_facts() {
+        let mut facts = Facts::default();
+        facts.insert_class("net/minecraft/world/entity/EntityType", Shim::default());
+        facts.set_full_surface_digest(
+            "c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd",
+        );
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        let field = route(
+            "net/minecraft/world/entity/EntityTypes",
+            "FROG",
+            "Lnet/minecraft/world/entity/EntityType;",
+            RouteKind::StaticField,
+        );
+        let value = state.backend.host().get_static(&field.member).unwrap();
+        let Value::Host(handle) = &value else {
+            panic!("missing entity type")
+        };
+        assert!(handle.is_vanilla_entity_type());
+        assert!(state.exact_shim_class(handle).is_none());
+        assert!(!state.verified_entity_type(handle));
+        assert!(!state.should_session_pin(&value));
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn vanilla_entity_type_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("vanilla_entity_type_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references stay within this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        let mut previous = Vec::<jni::objects::GlobalRef>::new();
+        for _ in 0..2 {
+            super::super::scope(&mut env, |env| {
+                let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+                let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+                let types = "net/minecraft/world/entity/EntityTypes";
+                let desc = "Lnet/minecraft/world/entity/EntityType;";
+                // The first crossing is erased to Object by Optional.get().
+                let registry = env
+                    .call_static_method(
+                        "net/minecraft/core/registries/BuiltInRegistries",
+                        "$decaf$get$ENTITY_TYPE",
+                        "()Lnet/minecraft/core/DefaultedRegistry;",
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let name = env.new_string("minecraft:frog").unwrap();
+                let id = env
+                    .call_static_method(
+                        "net/minecraft/resources/Identifier",
+                        "parse",
+                        "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                        &[JValue::Object(&name)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let optional = env
+                    .call_method(
+                        &registry,
+                        "getOptional",
+                        "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+                        &[JValue::Object(&id)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let erased = env
+                    .call_method(&optional, "get", "()Ljava/lang/Object;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let mut read = |field: &str| {
+                    env.call_static_method(
+                        types,
+                        format!("$decaf$get${field}"),
+                        format!("(){desc}"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+                };
+                let frog = read("FROG")?;
+                let tadpole = read("TADPOLE")?;
+                let again = read("FROG")?;
+                assert!(env.is_same_object(&frog, &erased).unwrap());
+                assert!(env.is_same_object(&frog, &again).unwrap());
+                assert!(!env.is_same_object(&frog, &tadpole).unwrap());
+                // The model allocator also produces non-vanilla EntityTypes.
+                // These use canonical decimal object numbers, distinct from
+                // Java-origin handles, and must retain their builder state.
+                let category = env.get_static_field(
+                    "net/minecraft/world/entity/MobCategory", "MISC",
+                    "Lnet/minecraft/world/entity/MobCategory;",
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let builder = env.call_static_method(
+                    "net/minecraft/world/entity/EntityType$Builder",
+                    "createNothing",
+                    "(Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;",
+                    &[JValue::Object(&category)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let registry_key = env.call_static_method(
+                    "net/minecraft/core/registries/Registries", "$decaf$get$ENTITY_TYPE",
+                    "()Lnet/minecraft/resources/ResourceKey;", &[],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let path = env.new_string("example:sample").unwrap();
+                let custom_id = env.call_static_method(
+                    "net/minecraft/resources/Identifier", "parse",
+                    "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                    &[JValue::Object(&path)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let custom_key = env.call_static_method(
+                    "net/minecraft/resources/ResourceKey", "create",
+                    "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;",
+                    &[JValue::Object(&registry_key), JValue::Object(&custom_id)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                let built = env.call_method(
+                    &builder, "build",
+                    "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;",
+                    &[JValue::Object(&custom_key)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                assert!(!env.is_same_object(&built, &frog).unwrap());
+                assert!(env.is_instance_of(&built, "decaf/rt/UnknownClassCarrier").unwrap());
+                with(|s| {
+                    let value = s.decode_value(env, &built, desc).unwrap();
+                    let Value::Host(h) = &value else {panic!("missing built entity type")};
+                    assert!(s.backend.host().is_built_entity_type(h));
+                    assert!(!h.is_vanilla_entity_type());
+                    let forged = Value::Host(HostRef::new(h.kind(), h.key()));
+                    for target in [desc, "Ljava/lang/Object;"] {
+                        assert!(matches!(s.encode_value(env, forged.clone(), target), Err(Fail::Refuse(_))));
+                        let same = s.encode_value(env, value.clone(), target).unwrap();
+                        assert!(env.is_same_object(&built, same).unwrap());
+                    }
+                });
+                let set = env
+                    .call_static_method(
+                        "java/util/Set",
+                        "of",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;",
+                        &[JValue::Object(&tadpole), JValue::Object(&again)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert_eq!(
+                    env.call_method(&set, "size", "()I", &[])
+                        .unwrap()
+                        .i()
+                        .unwrap(),
+                    2
+                );
+                let mut held = Vec::new();
+                for object in [&frog, &tadpole] {
+                    assert!(
+                        env.is_instance_of(object, "net/minecraft/world/entity/EntityType")
+                            .unwrap()
+                    );
+                    assert!(
+                        env.is_instance_of(object, "decaf/rt/UnknownClassCarrier")
+                            .unwrap()
+                    );
+                    let hash = env
+                        .call_method(object, "hashCode", "()I", &[])
+                        .and_then(|v| v.i())
+                        .map_err(|_| crate::java_error(env))?;
+                    let identity = env
+                        .call_static_method(
+                            "java/lang/System",
+                            "identityHashCode",
+                            "(Ljava/lang/Object;)I",
+                            &[JValue::Object(object)],
+                        )
+                        .unwrap()
+                        .i()
+                        .unwrap();
+                    assert_eq!(hash, identity);
+                    with(|s| {
+                        let value = s.decode_value(env, object, desc).unwrap();
+                        let id = s.handles.id(&value).unwrap();
+                        assert!(s.session_pins.contains_key(&id));
+                        let Value::Host(h) = value else {
+                            panic!("missing entity type")
+                        };
+                        assert!(s.verified_entity_type(&h));
+                        let forged = Value::Host(HostRef::new(h.kind(), h.key()));
+                        assert!(!s.should_session_pin(&forged));
+                        assert!(matches!(s.encode_value(env, forged.clone(), "Ljava/lang/Object;"), Err(Fail::Refuse(_))));
+                        for invalid in [forged, Value::Ref(Some(h.key().to_owned()))] {
+                            assert!(matches!(
+                                s.encode_value(env, invalid, desc),
+                                Err(Fail::Refuse(_))
+                            ));
+                        }
+                    });
+                    for old in &previous {
+                        assert!(!env.is_same_object(object, old).unwrap());
+                        with(|s| {
+                            assert!(matches!(
+                                s.decode_value(env, old.as_obj(), desc),
+                                Err(Fail::Refuse(_))
+                            ))
+                        });
+                    }
+                    held.push(env.new_global_ref(object).unwrap());
+                }
+                previous = held;
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+                // The captured vanilla ids contain no entity settings. A built
+                // entity has settings, but the model exposes them only once
+                // registered. Check both primitive shapes on both transports.
+                let mut counted = 0;
+                for object in [&frog, &built] {
+                    for (method, signature) in [("canSummon", "()Z"), ("clientTrackingRange", "()I")] {
+                        assert!(env.call_method(object, method, signature, &[]).is_err());
+                        let error = crate::java_error(env);
+                        assert!(error.contains("counted opaque result"), "{error}");
+                        counted += 1;
+                        with(|s| {
+                            assert_eq!(s.backend.host().unknown_host_call_count(), counted);
+                            let route = s.routes.declared("net/minecraft/world/entity/EntityType", method, signature).unwrap();
+                            let value = s.decode_value(env, object, desc).unwrap();
+                            let recv = s.handles.id(&value).unwrap();
+                            assert!(matches!(lanes::invoke(s, None, route, recv, []), Err(Fail::Counted)));
+                            counted += 1;
+                            assert_eq!(s.backend.host().unknown_host_call_count(), counted);
+                        });
+                    }
+                }
+                let registered = env.call_static_method(
+                    "net/minecraft/core/Registry", "register",
+                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(&registry), JValue::Object(&custom_id), JValue::Object(&built)],
+                ).and_then(|v| v.l()).map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&registered, &built).unwrap());
+                assert!(env.call_method(&registered, "canSummon", "()Z", &[])
+                    .and_then(|v| v.z()).map_err(|_| crate::java_error(env))?);
+                assert_eq!(env.call_method(&registered, "clientTrackingRange", "()I", &[])
+                    .and_then(|v| v.i()).map_err(|_| crate::java_error(env))?, 5);
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), counted);
+                assert!(
+                    env.call_static_method(
+                        "decaf/rt/Carriers",
+                        "checkGetClass",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&frog)]
+                    )
+                    .is_err()
+                );
+                let error = crate::java_error(env);
+                assert!(error.contains("java/lang/Object#getClass"), "{error}");
+                assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), counted + 1);
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: both sessions have closed and the owner detached.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }
