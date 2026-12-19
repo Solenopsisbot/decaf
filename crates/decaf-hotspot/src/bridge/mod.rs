@@ -3992,6 +3992,11 @@ impl State {
             }
         };
         let obj = known_obj.unwrap_or_else(|| fetched.as_ref().expect("fetched handle object"));
+        // A final weighted list has no generated class name. Refuse a stale,
+        // unlinked marked list before it can be assigned an ordinary Java value.
+        if cls == WEIGHTED_LIST {
+            self.refuse_if_placeholder_jobject(env, obj)?;
+        }
         let value = if cls == "java/lang/String" {
             Value::Ref(Some(string_value(env, <&JString>::from(obj))?))
         } else if cls.starts_with(PLACEHOLDER_PACKAGE) {
@@ -4273,6 +4278,90 @@ impl State {
             .class(exact)
             .filter(|s| !s.needs_adapter)
             .map(|_| exact)
+    }
+
+    /// The three operations remain unknown. A builder receives no entries:
+    /// add, addAll, and every other operation still refuse. The only codec
+    /// source eligible here is the actual pinned SpawnerData map codec.
+    fn counted_weighted<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        id: i32,
+        route: &Route,
+        recv: &JObject,
+        argument: Option<JObject<'l>>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.facts.try_member(id as usize).is_some_and(|m| {
+                !m.field
+                    && m.owner == r.owner
+                    && m.name == r.name
+                    && m.desc == r.descriptor
+                    && m.is_static == (route.kind == RouteKind::Static)
+            })
+            || !env
+                .get_static_field("decaf/rt/sandbox/Rewrite", "GUARDED", "Z")?
+                .z()?
+        {
+            return Ok(None);
+        }
+        let epoch = FACTS_EPOCH.load(Ordering::Acquire);
+        let source = match (route.kind, r.name.as_str(), argument) {
+            (RouteKind::Static, "builder", None) if recv.is_null() => JObject::null(),
+            (RouteKind::Static, "codec", Some(arg)) if recv.is_null() => {
+                let Some(map) = self.dfu_static_codecs.get(&(
+                    "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".into(),
+                    "CODEC".into(),
+                )) else {
+                    return Ok(None);
+                };
+                if !env.is_same_object(&arg, map.as_obj())? {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Virtual, "build", None) if !recv.is_null() => {
+                let Answer::Long(handle) =
+                    self.upcall(env, Upcall::Describe, &[JValue::Object(recv).as_jni()])?
+                else {
+                    return Err(Fail::Jni);
+                };
+                if handle <= 0
+                    || self.handles.java_origin(handle)
+                    || self
+                        .handles
+                        .get(handle)
+                        .and_then(placeholder_call)
+                        .as_deref()
+                        != Some(WEIGHTED_BUILDER_CALL)
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "weightedBuilder",
+                            "(Ljava/lang/Object;J)Z",
+                            &[JValue::Object(recv), JValue::Long(epoch as i64)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                JObject::null()
+            }
+            _ => return Err(Fail::Refuse("invalid weighted list operands".into())),
+        };
+        self.backend.host_calls += 1;
+        self.backend
+            .session()
+            .enter()
+            .record_unknown_host_call(r)
+            .map_err(native_fail)?;
+        Ok(Some(Produced::CountedWeighted(
+            placeholder_value(r),
+            source,
+            epoch,
+        )))
     }
 
     /// Whether `decaf.rt.DfuCodecs.isAvailable(owner, name)` reports the exact DFU/shim codec
@@ -5543,9 +5632,13 @@ impl State {
         let Some(declared) = ty.strip_prefix('L').and_then(|t| t.strip_suffix(';')) else {
             return Err(Fail::Placeholder(call));
         };
-        // The same producer's placeholder while it is live and of this type: a static field
-        // read twice is one object, and a read in a loop allocates nothing new.
-        if let Some(id) = self.handles.id(&value) {
+        // A weighted registration's permission belongs to one placeholder
+        // only. Never return it as the result of another invocation.
+        if !matches!(
+            call.as_str(),
+            WEIGHTED_CODEC_CALL | WEIGHTED_BUILD_CALL | WEIGHTED_BUILDER_CALL
+        ) && let Some(id) = self.handles.id(&value)
+        {
             let obj = self.object_for(env, id)?;
             if !obj.is_null() && self.is_instance_of(env, &obj, declared)? {
                 // Pooled #705 identities may only lose eligibility on reuse.
@@ -6167,6 +6260,23 @@ impl State {
         }
         if let Some(answer) = self.transfer_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
+        }
+        if weighted_method(&route) {
+            let args = args.filter(|a| !a.is_null());
+            let n = match args {
+                Some(args) => env.get_array_length(args)? as usize,
+                None => 0,
+            };
+            if n != route.params.len() {
+                return Err(Fail::Refuse("invalid weighted list arity".into()));
+            }
+            let arg = match args {
+                Some(args) if n == 1 => Some(env.get_object_array_element(args, 0)?),
+                _ => None,
+            };
+            if let Some(result) = self.counted_weighted(env, id, &route, recv, arg)? {
+                return Ok(result);
+            }
         }
         if route.dfu_static_codec {
             let key = (route.member.owner.clone(), route.member.name.clone());
@@ -7454,6 +7564,8 @@ pub(crate) enum Produced<'l> {
     FromEnum(Value, Arc<str>, JObject<'l>),
     /// This one MapCodec field needs a normally constructed placeholder.
     CountedSettingsField(Value, Arc<str>, i32),
+    /// Three counted registrations need fresh, independently verified results.
+    CountedWeighted(Value, JObject<'l>, u64),
     /// Still a #705 placeholder, eligible only as an unevaluated DFU capture.
     CountedEnumLookup(Value, u64),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
@@ -8217,6 +8329,78 @@ impl<'l> ImcRead<'l> {
     }
 }
 
+const WEIGHTED_LIST: &str = "net/minecraft/util/random/WeightedList";
+const WEIGHTED_BUILDER: &str = "net/minecraft/util/random/WeightedList$Builder";
+const WEIGHTED_BUILDER_CALL: &str = "net/minecraft/util/random/WeightedList#builder()Lnet/minecraft/util/random/WeightedList$Builder;";
+const WEIGHTED_BUILD_CALL: &str = "net/minecraft/util/random/WeightedList$Builder#build()Lnet/minecraft/util/random/WeightedList;";
+const WEIGHTED_CODEC_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+
+/// Each counted result gets its own placeholder. Sharing the codec result
+/// with an arbitrary MapCodec argument could let that argument through.
+fn weighted_method(route: &Route) -> bool {
+    matches!(
+        (
+            route.member.owner.as_str(),
+            route.member.name.as_str(),
+            route.member.descriptor.as_str()
+        ),
+        (
+            WEIGHTED_LIST,
+            "codec",
+            "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
+        ) | (
+            WEIGHTED_LIST,
+            "builder",
+            "()Lnet/minecraft/util/random/WeightedList$Builder;"
+        ) | (
+            WEIGHTED_BUILDER,
+            "build",
+            "()Lnet/minecraft/util/random/WeightedList;"
+        )
+    )
+}
+
+/// Generate the ordinary #705 result outside the state borrow. A final
+/// WeightedList is marked by identity and bound to its original UnknownValue.
+fn weighted_placeholder<'l>(
+    env: &mut JNIEnv<'l>,
+    answer: Value,
+    source: JObject<'l>,
+    epoch: u64,
+) -> Result<JObject<'l>, Fail> {
+    let Value::Host(handle) = &answer else {
+        return Err(Fail::Jni);
+    };
+    let call = placeholder_member(handle.key());
+    let key = env.new_string(handle.key())?;
+    let member = env.new_string(&call)?;
+    let object = env
+        .call_static_method(
+            "decaf/rt/Placeholders",
+            "makeWeighted",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;J)Ljava/lang/Object;",
+            &[
+                JValue::Object(&key),
+                JValue::Object(&member),
+                JValue::Object(&source),
+                JValue::Long(epoch as i64),
+            ],
+        )?
+        .l()?;
+    if object.is_null() {
+        return Err(Fail::Placeholder(call));
+    }
+    with_active_state(|state| {
+        if FACTS_EPOCH.load(Ordering::Acquire) != epoch {
+            return Err(Fail::Placeholder(call));
+        }
+        let answer = state.checked_output(answer)?;
+        state.adopt(env, &object, answer)?;
+        Ok(())
+    })?;
+    Ok(object)
+}
+
 const SETTINGS_OWNER: &str =
     "net/minecraft/world/level/levelgen/structure/Structure$StructureSettings";
 
@@ -8328,6 +8512,15 @@ fn native_object<'l>(
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),
+            Ok(Produced::CountedWeighted(answer, source, epoch)) => {
+                return match weighted_placeholder(env, answer, source, epoch) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::CountedSettingsField(answer, ty, id)) => {
                 if let Err(fail) = prepare_settings_placeholder(env, id, &answer) {
                     native_failure(env, fail, encoding_site);

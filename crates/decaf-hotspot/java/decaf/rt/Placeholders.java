@@ -162,7 +162,7 @@ public final class Placeholders {
     }
 
     /**
-     * Only the pinned static StructureSettings.CODEC route calls this, after counting,
+     * The pinned StructureSettings field and weighted optional route use this after counting,
      * outside the bridge lock. Ordinary MapCodec answers still refuse at return.
      * This placeholder runs the parent constructor, so CompressorHolder initializes
      * its private cache. The sole non-Object final method, MapCodec.forGetter,
@@ -326,7 +326,7 @@ public final class Placeholders {
     /** {@link #make}: {@code placeholder} is a final shim class allocated as itself. */
     private static void mark(Object placeholder, String call) {
         synchronized (MARKS) {
-            for (Object gone; (gone = UNMARKED.poll()) != null; ) MARKS.remove(gone);
+            drainMarks();
             MARKS.put(new Mark(placeholder, UNMARKED), call);
             Class<?> type = placeholder.getClass();
             if (MARKED_CLASSES.contains(type)) return;
@@ -336,6 +336,13 @@ public final class Placeholders {
             for (Class<?> c : MARKED_CLASSES) test = MethodHandles.guardWithTest(IS_INSTANCE.bindTo(c), yes, test);
             OF_MARKED_CLASS.setTarget(test);
             MutableCallSite.syncAll(new MutableCallSite[] {OF_MARKED_CLASS});
+        }
+    }
+
+    private static void drainMarks() {
+        for (Object gone; (gone = UNMARKED.poll()) != null; ) {
+            MARKS.remove(gone);
+            WEIGHTED_SCOPES.remove(gone);
         }
     }
 
@@ -356,6 +363,116 @@ public final class Placeholders {
         // The class test first, inline: the table lookup is the slow path, for objects of a
         // marked class only.
         return object != null && ofMarkedClass(object) && markedCall(object) != null;
+    }
+
+    private static final String WEIGHTED = "net/minecraft/util/random/WeightedList";
+    private static final String WEIGHT_BUILDER = WEIGHTED + "$Builder";
+    private static final String WEIGHT_BUILD = "()L" + WEIGHTED + ";";
+    private static final String WEIGHT_CODEC = WEIGHTED
+            + "#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+    private static final String WEIGHT_OPTIONAL =
+            "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
+
+    // These weak identity keys do not run a placeholder's equals/hashCode.
+    // A live carrier remains eligible only in its original loader and epoch.
+    private record WeightScope(long epoch, WeakReference<ClassLoader> loader) {
+        boolean active(long live) {
+            return epoch == live && Driver.loader != null && loader.get() == Driver.loader;
+        }
+    }
+    private static final HashMap<Mark, WeightScope> WEIGHTED_SCOPES = new HashMap<>();
+    private record WeightedSource(Object codec, Object map, WeightScope scope) {}
+    private record WeightedField(Object codec, String name, Object fallback) {}
+
+    private static boolean weightedScope(Object object, long epoch) {
+        if (object == null) return false;
+        synchronized (MARKS) {
+            WeightScope scope = WEIGHTED_SCOPES.get(new Mark(object, null));
+            return scope != null && scope.active(epoch);
+        }
+    }
+
+    /** JNI rechecks the builder, including for a call that skipped a Java override. */
+    private static boolean weightedBuilder(Object builder, long epoch) {
+        return builder instanceof Placeholder && weightedScope(builder, epoch);
+    }
+
+    /** Called by the generated override before it uses the original shim stub. */
+    public static void checkWeightedBuilder(Object builder, String site) {
+        if (!weightedBuilder(builder, Carriers.factsEpoch())) throw used(builder, site);
+    }
+
+    private static void captures(Object result, Object fields) throws ReflectiveOperationException {
+        Field data = result.getClass().getDeclaredField(MAPPING);
+        data.setAccessible(true);
+        data.set(result, fields);
+    }
+
+    /** Called only by JNI after verifying the producer and counting the call.
+     * No use of a generated codec with an arbitrary MapCodec argument is admitted. */
+    private static Object makeWeighted(String key, String call, Object source, long epoch) {
+        if (Driver.loader == null || epoch != Carriers.factsEpoch()) return null;
+        try {
+            Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
+            Class<?> list = Driver.classFor(WEIGHTED);
+            if (!Carriers.pinnedClass(builder,
+                            "0e6df64f37aa875954e696595ce483568093e903e67f161403afe58635785ecb")
+                    || !Carriers.pinnedClass(list,
+                            "b9ff8f0a3c15079c0dde8268de8676a19c533b80beba7e74180b315e1f827159")
+                    || builder.getSuperclass() != Object.class || list.getSuperclass() != Object.class
+                    || !Modifier.isFinal(list.getModifiers()) || Modifier.isFinal(builder.getModifiers())
+                    || builder.getInterfaces().length != 0 || list.getInterfaces().length != 0
+                    || list.getMethod("equals", Object.class).getDeclaringClass() != list
+                    || list.getMethod("hashCode").getDeclaringClass() != list
+                    || builder.getDeclaredMethod("build").getReturnType() != list) return null;
+            var scope = new WeightScope(epoch, new WeakReference<>(Driver.loader));
+            if (call.equals(WEIGHT_CODEC) && source != null) {
+                Class<?> codec = Class.forName("com.mojang.serialization.Codec", false,
+                        Placeholders.class.getClassLoader());
+                Object result = make(codec, key, call, false);
+                if (result != null) captures(result, new WeightedSource(result, source, scope));
+                return result;
+            }
+            if (source != null) return null;
+            Class<?> type;
+            if (call.equals(WEIGHTED + "#builder()L" + WEIGHT_BUILDER + ";")) type = builder;
+            else if (call.equals(WEIGHT_BUILDER + "#build" + WEIGHT_BUILD)) type = list;
+            else return null;
+            Object result = make(type, key, call, true);
+            if (result != null) {
+                synchronized (MARKS) {
+                    drainMarks();
+                    WEIGHTED_SCOPES.put(new Mark(result, UNMARKED), scope);
+                }
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** A weighted fallback is unknown, so never run DFU's optional constructor
+     * with that value. Count the field operation separately and admit only
+     * MapCodec.forGetter. A null result preserves the existing parent default. */
+    public static Object weightedOptional(Object self, Object data, String name,
+            Object fallback, String site) {
+        if (!(data instanceof WeightedSource source)) return null;
+        long epoch = Carriers.factsEpoch();
+        if (self != source.codec() || !source.scope().active(epoch) || name == null
+                || !weightedScope(fallback, epoch)
+                || !(WEIGHT_BUILDER + "#build" + WEIGHT_BUILD).equals(markedCall(fallback))) {
+            throw used(self, site);
+        }
+        String owner = "com/mojang/serialization/Codec";
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "optionalFieldOf", WEIGHT_OPTIONAL);
+        Object field = makeStructureSettings(key(owner, "optionalFieldOf", WEIGHT_OPTIONAL), site);
+        if (field == null) throw used(self, site);
+        try {
+            captures(field, new WeightedField(self, name, fallback));
+            return field;
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            throw used(self, site);
+        }
     }
 
     // ---- using one ------------------------------------------------------------------------
@@ -813,6 +930,9 @@ public final class Placeholders {
      * placeholder Java made ({@link #forCall}), or null for any other object.
      */
     static String key(Object object) {
+        if (object != null && (WEIGHT_BUILDER + "#build" + WEIGHT_BUILD).equals(markedCall(object))) {
+            return key(WEIGHT_BUILDER, "build", WEIGHT_BUILD);
+        }
         Field[] fields = object instanceof Placeholder ? FIELDS.get(object.getClass()) : null;
         if (fields == null) return null;
         try {
@@ -1010,6 +1130,13 @@ public final class Placeholders {
         if (method.equals("optionalFieldOf") && descriptor.equals(
                 "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;")) {
             cb.withMethodBody(method, signature, flags, code -> {
+                var ordinary = code.newLabel();
+                code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object)
+                        .aload(1).aload(2).ldc(site).invokestatic(SELF, "weightedOptional",
+                                MethodTypeDesc.of(CD_Object, CD_Object, CD_Object, CD_String, CD_Object, CD_String));
+                code.astore(3).aload(3).ifnull(ordinary);
+                code.aload(3).checkcast(signature.returnType()).areturn();
+                code.labelBinding(ordinary);
                 code.aload(0).aload(0).getfield(carrier, MAPPING, CD_Object).aload(2).ldc(site)
                         .invokestatic(SELF, "checkMappedOptional", guard);
                 code.aload(0).aload(1).aload(2).invokespecial(declared, method, signature, true).areturn();
@@ -1062,6 +1189,15 @@ public final class Placeholders {
             for (Method method : methods.values()) {
                 String descriptor = descriptor(method);
                 String site = internal(method.getDeclaringClass()) + "#" + method.getName() + descriptor;
+                if (shim && internal(type).equals(WEIGHT_BUILDER) && method.getDeclaringClass() == type
+                        && method.getName().equals("build") && descriptor.equals(WEIGHT_BUILD)) {
+                    var signature = MethodTypeDesc.ofDescriptor(descriptor);
+                    cb.withMethodBody("build", signature, ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC, code ->
+                            code.aload(0).ldc(site).invokestatic(SELF, "checkWeightedBuilder",
+                                    MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void, CD_Object, CD_String))
+                                    .aload(0).invokespecial(declared, "build", signature).areturn());
+                    continue;
+                }
                 if (codec && DfuCodecs.registrationDefault(type, method, descriptor)) {
                     // The only admitted arguments are zero arguments or a single
                     // String. Invoke the exact parent default on the same object.

@@ -241,6 +241,28 @@ macro_rules! lane {
                             builder, consumer,
                         )));
                     }
+                    if super::weighted_method(&route) {
+                        if args.len() != route.params.len() || (route.kind == RouteKind::Static && recv != 0) {
+                            return Err(Fail::Refuse("invalid weighted list operands".into()));
+                        }
+                        let receiver = if recv == 0 {
+                            jni::objects::JObject::null()
+                        } else {
+                            handle(&s.handles, recv)?;
+                            object_for_id(env, recv)?
+                        };
+                        let operand = match args.as_slice() {
+                            [input] if *input != 0 => {
+                                handle(&s.handles, *input)?;
+                                Some(object_for_id(env, *input)?)
+                            }
+                            [_] => Some(jni::objects::JObject::null()),
+                            _ => None,
+                        };
+                        if let Some(result) = s.counted_weighted(env, id, &route, &receiver, operand)? {
+                            return Ok(result);
+                        }
+                    }
                     if route.dfu_static_codec {
                         if recv != 0 {
                             return Err(Fail::Refuse("static field route has a receiver".into()));

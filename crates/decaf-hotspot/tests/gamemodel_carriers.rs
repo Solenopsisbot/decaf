@@ -14629,3 +14629,168 @@ public class Converter {{
         );
     }
 }
+#[test]
+fn counted_weighted_spawns_only_permit_a_record_getter() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-weighted-spawns";
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/SpawnWeights.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.level.biome.MobSpawnSettings.SpawnerData;
+public class SpawnWeights {{
+    private record Entry(WeightedList<SpawnerData> list) {{}}
+    private static MapCodec<WeightedList<SpawnerData>> spawns() {{
+        return WeightedList.codec(SpawnerData.CODEC).optionalFieldOf("spawns",
+                WeightedList.<SpawnerData>builder().build());
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let factory = "WeightedList#codec(";
+    let builder = "WeightedList#builder(";
+    let build = "WeightedList$Builder#build(";
+    let optional = "com/mojang/serialization/Codec#optionalFieldOf(";
+    let all = [factory, builder, build, optional];
+    for (name, body, failure, expected, surface) in [
+        (
+            "weighted_spawns",
+            r#"var field = spawns();
+               MapCodec<Entry> map = RecordCodecBuilder.mapCodec(i ->
+                   i.group(field.forGetter(Entry::list)).apply(i, Entry::new));
+               if (map == null) throw new AssertionError("missing DFU record");"#,
+            None,
+            all.as_slice(),
+            &facts,
+        ),
+        (
+            "weighted_keys",
+            "spawns().keys(JavaOps.INSTANCE);",
+            Some(optional),
+            all.as_slice(),
+            &facts,
+        ),
+        (
+            "weighted_read",
+            "WeightedList.builder().build().isEmpty();",
+            Some(build),
+            &all[1..3],
+            &facts,
+        ),
+        (
+            "weighted_string",
+            "WeightedList.builder().build().toString();",
+            Some(build),
+            &all[1..3],
+            &facts,
+        ),
+        (
+            "weighted_add",
+            "WeightedList.<Integer>builder().add(42);",
+            Some(builder),
+            &all[1..2],
+            &facts,
+        ),
+        (
+            "weighted_other",
+            r#"WeightedList.codec(Codec.INT.fieldOf("tag")).optionalFieldOf("data", WeightedList.<Integer>builder().build());"#,
+            Some(factory),
+            &all[..3],
+            &facts,
+        ),
+        (
+            "weighted_direct",
+            r#"WeightedList.codec(SpawnerData.CODEC).fieldOf("spawns");"#,
+            Some(factory),
+            &all[..1],
+            &facts,
+        ),
+        (
+            "weighted_unpinned",
+            "WeightedList.builder().build();",
+            Some(builder),
+            &all[1..2],
+            &changed,
+        ),
+    ] {
+        let report = launch(name, body, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(
+            failed.len(),
+            usize::from(failure.is_some()),
+            "{name}: {report}"
+        );
+        if let Some(member) = failure {
+            let msg = failed[0].as_str().unwrap();
+            assert!(
+                msg.contains("unknown value from counted host call") && msg.contains(member),
+                "{name}: {report}"
+            );
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), expected.len(), "{name}: {report}");
+        for member in expected {
+            assert!(
+                counts.iter().any(|(k, v)| k.contains(*member) && *v == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+    // Both calls have the same #705 key. The registration permission is
+    // attached to the first placeholder only.
+    let report = launch(
+        "weighted_shared_key",
+        r#"var original = WeightedList.codec(SpawnerData.CODEC);
+           var fallback = WeightedList.<SpawnerData>builder().build();
+           original.optionalFieldOf("first", fallback);
+           WeightedList.codec(Codec.INT.fieldOf("other")).optionalFieldOf("second", WeightedList.<Integer>builder().build());"#,
+        &facts,
+    );
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert!(failed[0].as_str().unwrap().contains(factory), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 4, "{report}");
+    for (member, count) in [(factory, 2), (builder, 2), (build, 2), (optional, 1)] {
+        assert!(
+            counts
+                .iter()
+                .any(|(k, v)| k.contains(member) && *v == count),
+            "{report}"
+        );
+    }
+}
