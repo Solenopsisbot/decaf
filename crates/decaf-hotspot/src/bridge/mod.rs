@@ -6494,6 +6494,17 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        if let [(0, descriptor, elements)] = arrays
+            && descriptor == "[F"
+            && route.kind == RouteKind::Virtual
+            && args.len() == 1
+            && self.facts.pinned_fabric_surface()
+            && let Some(recv) = receiver
+            && let Some(value) = self.host().capture_passenger_offsets(r, recv, elements)
+        {
+            self.host_calls += 1;
+            return Ok(value);
+        }
         // Registration input capture is available only on the original pinned
         // declarations. A placeholder receiver has already failed above.
         if route.food_declaration && self.facts.pinned_fabric_surface() && arrays.is_empty() {

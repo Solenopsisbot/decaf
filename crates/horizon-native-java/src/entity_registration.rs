@@ -54,7 +54,38 @@ struct Entity {
 #[derive(Debug, Default, Clone)]
 struct Offsets {
     vehicle: Vec<f64>,
+    passenger: Vec<f64>,
     name_tag: Vec<f64>,
+}
+
+impl crate::StdHost {
+    /// 26.3 EntityType.Builder.passengerAttachments(float...) visits
+    /// every array element in order, attaching (+0, y, +0) and returning
+    /// this. Only the bridge's current array snapshot is admissible.
+    pub fn capture_passenger_offsets(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        elements: &[Value],
+    ) -> Option<Value> {
+        if r.owner != BUILDER
+            || r.name != "passengerAttachments"
+            || r.descriptor != "([F)Lnet/minecraft/world/entity/EntityType$Builder;"
+            || class(receiver)? != BUILDER
+        {
+            return None;
+        }
+        let row = self.entity_registration.builders.get_mut(&key(receiver)?)?;
+        let offsets = elements
+            .iter()
+            .map(|v| match v {
+                Value::Float(y) => Some(f64::from(*y as f32)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        row.offsets.passenger.extend(offsets);
+        Some(receiver.clone())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -778,6 +809,48 @@ mod tests {
             &[],
         );
         counted(&mut host, &get, &entity, &[Value::Int(0)]);
+    }
+
+    #[test]
+    fn passenger_offsets_copy_the_float_array_in_order() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let b = builder(&mut host, &mut next);
+        let method = builder_method("passengerAttachments", "[F");
+        let mut input = [Value::Float(-0.0), Value::Float(0.5)];
+        assert!(
+            host.capture_passenger_offsets(&method, &b, &[Value::Float(2.0), Value::Int(1)])
+                .is_none()
+        );
+        assert!(
+            host.capture_passenger_offsets(
+                &builder_method("passengerAttachments", "[D"),
+                &b,
+                &input
+            )
+            .is_none()
+        );
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &input),
+            Some(b.clone())
+        );
+        input[0] = Value::Float(-0.25);
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &input),
+            Some(b.clone())
+        );
+        assert_eq!(
+            host.capture_passenger_offsets(&method, &b, &[]),
+            Some(b.clone())
+        );
+        let e = build(&mut host, &mut next, &b, "demo:passengers");
+        let row = &host.entity_registration.entities[&key(&e).unwrap()];
+        assert_eq!(row._offsets.passenger, [0.0, 0.5, -0.25, 0.5]);
+        assert!(row._offsets.passenger[0].is_sign_negative());
+        assert!(
+            host.capture_passenger_offsets(&method, &b, &input)
+                .is_none()
+        );
     }
 
     #[test]
