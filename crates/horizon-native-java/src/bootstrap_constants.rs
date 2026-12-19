@@ -150,8 +150,9 @@ pub(crate) fn opaque_block_setting(setter: &MethodRef, field: &MethodRef) -> Opt
             "net/minecraft/world/level/block/SoundType",
             "AZALEA_LEAVES" | "BAMBOO" | "BAMBOO_WOOD" | "CALCITE" | "CHAIN" | "CHERRY_LEAVES"
             | "CHERRY_WOOD" | "CORAL_BLOCK" | "DECORATED_POT" | "DEEPSLATE" | "GLASS" | "GRASS"
-            | "HONEY_BLOCK" | "LANTERN" | "METAL" | "NETHER_WOOD" | "POPLAR_LEAVES" | "ROOTED_DIRT"
-            | "SCAFFOLDING" | "STONE" | "WET_GRASS" | "WOOD" | "WOOL",
+            | "HONEY_BLOCK" | "LANTERN" | "METAL" | "MUD_BRICKS" | "NETHER_BRICKS" | "NETHER_WOOD"
+            | "POPLAR_LEAVES" | "ROOTED_DIRT" | "SAND" | "SCAFFOLDING" | "STONE" | "WET_GRASS"
+            | "WOOD" | "WOOL",
             "Lnet/minecraft/world/level/block/SoundType;",
         ) => Some(uncarried::OPAQUE_SOUND_TYPE),
         (

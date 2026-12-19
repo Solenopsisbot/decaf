@@ -2685,6 +2685,17 @@ mod tests {
         let mut expected = 0;
         let sound = "net/minecraft/world/level/block/SoundType";
         for (owner, name, method, kind) in [
+            // An unordered declaration can visit any of these counted
+            // fields first. Each is an opaque store, never a sound answer.
+            (sound, "SAND", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (
+                sound,
+                "NETHER_BRICKS",
+                "sound",
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
+            (sound, "MUD_BRICKS", "sound", uncarried::OPAQUE_SOUND_TYPE),
+            (sound, "DEEPSLATE", "sound", uncarried::OPAQUE_SOUND_TYPE),
             (sound, "WET_GRASS", "sound", uncarried::OPAQUE_SOUND_TYPE),
             (sound, "CORAL_BLOCK", "sound", uncarried::OPAQUE_SOUND_TYPE),
             (sound, "ROOTED_DIRT", "sound", uncarried::OPAQUE_SOUND_TYPE),
@@ -2742,7 +2753,7 @@ mod tests {
             ));
             assert_eq!(ctx.host().unknown_host_call_count(), before);
         }
-        assert_eq!(ctx.host().unknown_host_call_count(), 8);
+        assert_eq!(ctx.host().unknown_host_call_count(), 12);
         assert_eq!(
             ctx.host().block_properties(marker).unwrap()["destroyTime"],
             "2"
@@ -2774,7 +2785,7 @@ mod tests {
             .call_member(Access::GetField, field.clone(), Some(&builder), &[])
             .unwrap();
         assert_eq!(unknown_value_call(&answer), Some(field));
-        assert_eq!(ctx.host().unknown_host_call_count(), 9);
+        assert_eq!(ctx.host().unknown_host_call_count(), 13);
     }
 
     fn block_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
