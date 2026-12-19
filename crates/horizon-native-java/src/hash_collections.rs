@@ -416,6 +416,30 @@ impl<H: Host> Runtime<'_, H> {
         Ok(())
     }
 
+    /// `HashMap.removeNode(hash(key), key)`'s search: the bin is walked in order and
+    /// `key.equals(k)` runs for every earlier node of equal hash, so a jar key's `equals` is
+    /// called as the JDK calls it (`table_lookup`). `Ok(None)` when running those `equals`
+    /// counted a call: the walk's answer is then not Java's.
+    pub(crate) fn remove_node_walk(
+        &mut self,
+        table: &HashTable,
+        key: &Value,
+    ) -> Result<Option<String>, NativeError> {
+        let item = collection_item_marker(key);
+        let Some(stored) = table.stored_hash(&item) else {
+            return Ok(Some(item));
+        };
+        let counted = self.host.counted_unknown_calls();
+        let walked = self.table_lookup(table, key, Some(hash_table::spread(stored)))?;
+        if self.host.counted_unknown_calls() > counted {
+            return Ok(None);
+        }
+        Ok(Some(match walked {
+            Lookup::Found(node) => collection_item_marker(&node),
+            _ => item,
+        }))
+    }
+
     /// `HashMap.getNode`'s search for `key`, whose `hashCode()` is `hash`,
     /// calling `key.equals(k)` for each same-hash node of its bin in order.
     pub(crate) fn table_lookup(
@@ -1764,7 +1788,7 @@ impl<H: Host> Runtime<'_, H> {
         {
             return self.count_and_taint_collection(r, receiver);
         }
-        self.hash_remove_if(receiver, marker, kind, predicate)
+        self.hash_remove_if(receiver, marker, kind, predicate, r)
     }
 
     #[inline(never)]
@@ -1810,6 +1834,7 @@ impl<H: Host> Runtime<'_, H> {
         marker: &str,
         kind: TableKind,
         predicate: &Value,
+        counted: &MethodRef,
     ) -> Result<Value, NativeError> {
         if *predicate == Value::Ref(None) {
             return Err(NativeError::UncaughtException {
@@ -1818,15 +1843,11 @@ impl<H: Host> Runtime<'_, H> {
                 frame: None,
             });
         }
+        // Only the set kinds get here: a map's views go through `remove_if_on_map_source`.
         let elements = self.collection_elements(receiver)?;
         let mut expected = self.mod_stamp(marker);
         let mut signature = self.key_signature(receiver, kind)?;
         let mut removed = false;
-        let counted = MethodRef {
-            owner: "java/util/Collection".into(),
-            name: "removeIf".into(),
-            descriptor: "(Ljava/util/function/Predicate;)Z".into(),
-        };
         for (index, element) in elements.iter().enumerate() {
             // `each.next()` (after the first) checks `modCount`.
             if index > 0 {
@@ -1834,7 +1855,7 @@ impl<H: Host> Runtime<'_, H> {
                     ModVerdict::Same => {}
                     ModVerdict::Changed => return Err(concurrent_modification()),
                     ModVerdict::Unknown => {
-                        return self.count_and_taint_collection(&counted, receiver);
+                        return self.count_and_taint_collection(counted, receiver);
                     }
                 }
             }
@@ -1849,7 +1870,7 @@ impl<H: Host> Runtime<'_, H> {
                     matches!(answer, Value::Int(flag) if flag != 0)
                 }
                 crate::map_compute::CallbackOutcome::Counted => {
-                    return self.count_and_taint_collection(&counted, receiver);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
             };
             if !holds {
@@ -1861,31 +1882,31 @@ impl<H: Host> Runtime<'_, H> {
                 ModVerdict::Same => {}
                 ModVerdict::Changed => return Err(concurrent_modification()),
                 ModVerdict::Unknown => {
-                    return self.count_and_taint_collection(&counted, receiver);
+                    return self.count_and_taint_collection(counted, receiver);
                 }
             }
+            // The walk runs on a copy, so an `equals` that reads the set sees its table.
+            let table = self.take_table(marker, kind);
+            let walk_table = table.clone();
+            self.host.store_hash_table(marker, table);
+            let node = match self.remove_node_walk(&walk_table, element)? {
+                Some(node) => node,
+                None => return self.count_and_taint_collection(counted, receiver),
+            };
+            // `removeNode` unlinks from the table as the walk left it: a change an
+            // `equals` made during the walk is not modelled, so it is counted.
+            if self.hash_verdict(receiver, marker, kind, (expected, &signature))?
+                != ModVerdict::Same
+            {
+                return self.count_and_taint_collection(counted, receiver);
+            }
             let mut table = self.take_table(marker, kind);
-            let item = collection_item_marker(element);
-            let walked = match table.stored_hash(&item) {
-                Some(stored) => {
-                    self.table_lookup(&table, element, Some(hash_table::spread(stored)))
-                }
-                None => Ok(Lookup::Found(element.clone())),
-            };
-            let node = match walked {
-                Ok(Lookup::Found(node)) => collection_item_marker(&node),
-                Ok(_) => item.clone(),
-                Err(error) => {
-                    self.host.store_hash_table(marker, table);
-                    return Err(error);
-                }
-            };
             table.remove(&node);
             self.host.store_hash_table(marker, table);
             let kept: Vec<Value> = self
                 .collection_elements(receiver)?
                 .into_iter()
-                .filter(|value| collection_item_marker(value) != node)
+                .filter(|item| collection_item_marker(item) != node)
                 .collect();
             self.host.replace_mutable_collection(receiver, kept);
             // `removeNode` bumps `modCount`; the iterator takes it.
