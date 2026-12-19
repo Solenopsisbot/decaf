@@ -655,7 +655,9 @@ public final class Placeholders {
                          "net/minecraft/core/particles/ParticleTypes#CODECLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.registryFieldText(callOf(self).split("#", 2)[0]);
                     case "net/minecraft/world/level/Level#RESOURCE_KEY_CODECLcom/mojang/serialization/Codec;" ->
-                        DfuCodecs.levelKeyText();
+                        DfuCodecs.resourceKeyText(false);
+                    case "net/minecraft/world/level/storage/loot/LootTable#KEY_CODECLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.resourceKeyText(true);
                     // RegistryCodecs.holder(SOUND_EVENT, DIRECT_CODEC)
                     // returns RegistryFileCodec. Its 26.3 concat recipe is
                     // RegistryFileCodec[key elementCodec], with a fresh String.

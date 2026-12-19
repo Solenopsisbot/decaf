@@ -320,6 +320,7 @@ public final class DfuCodecs {
         Object soundNameCodec;
         Object itemNameCodec;
         Object levelNameCodec;
+        Object lootTableNameCodec;
         Object patchNameCodec;
         Supplier<String> notTag;
         Object blockStateNameCodec;
@@ -4477,23 +4478,27 @@ public final class DfuCodecs {
         }
     }
 
-    // Level.<clinit> 0..6 uses ResourceKey.codec(DIMENSION). Its xmap
+    // Level.<clinit> 0..6 and LootTable.<clinit> 6..12 use ResourceKey.codec. Its xmap
     // snapshots only Identifier.CODEC's text. Keep both callbacks private.
-    static String levelKeyText() throws Throwable {
+    static String resourceKeyText(boolean loot) throws Throwable {
         SessionState state = session();
-        if (state.levelNameCodec == null) {
+        Object name = loot ? state.lootTableNameCodec : state.levelNameCodec;
+        if (name == null) {
             ClassLoader parent = DfuCodecs.class.getClassLoader();
             Class<?> codec = Class.forName("com.mojang.serialization.Codec", false, parent);
             Class<?> result = Class.forName("com.mojang.serialization.DataResult", false, parent);
             Object identifier = getOrBuildIdentifierCodec(codec, result);
             Function<Object, Object> unused = raw -> {
-                throw Bridge.countAndRefuse("net/minecraft/world/level/Level", "RESOURCE_KEY_CODEC",
+                throw Bridge.countAndRefuse(loot ? "net/minecraft/world/level/storage/loot/LootTable"
+                        : "net/minecraft/world/level/Level", loot ? "KEY_CODEC" : "RESOURCE_KEY_CODEC",
                         "Lcom/mojang/serialization/Codec;", "codec name conversion");
             };
-            state.levelNameCodec = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
+            name = invokeUnwrapped(codec.getMethod("xmap", Function.class, Function.class),
                     identifier, unused, unused);
+            if (loot) state.lootTableNameCodec = name;
+            else state.levelNameCodec = name;
         }
-        return state.levelNameCodec.toString();
+        return name.toString();
     }
 
     // ItemStackTemplate and direct field reads must print the very same

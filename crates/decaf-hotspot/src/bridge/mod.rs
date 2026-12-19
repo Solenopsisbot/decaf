@@ -5680,6 +5680,8 @@ impl State {
                 | ("net/minecraft/world/level/saveddata/maps/MapDecorationType", "CODEC")
                 // ExtraCodecs.<clinit> bci 289..315 stores a DFU Codec$2.
                 | ("net/minecraft/util/ExtraCodecs", "STRING_RGB_COLOR")
+                // LootTable.<clinit> 6..12 uses ResourceKey.codec(LOOT_TABLE).
+                | ("net/minecraft/world/level/storage/loot/LootTable", "KEY_CODEC")
                 | ("net/minecraft/sounds/SoundEvent", "DIRECT_CODEC")
                 | ("net/minecraft/util/valueproviders/FloatProviders", "CODEC")
                 | ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")

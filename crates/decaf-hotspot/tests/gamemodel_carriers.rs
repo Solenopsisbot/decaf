@@ -15711,6 +15711,32 @@ fn rgb_color_alternative_formats_both_operands_with_dfu() {
 }
 
 #[test]
+fn loot_table_key_uses_resource_key_registration_defaults() {
+    registration_probe("loot-key", |launch, facts| {
+        let result = launch(
+            "loot_key",
+            r#"
+            var key = net.minecraft.world.level.storage.loot.LootTable.KEY_CODEC;
+            var optional = key.optionalFieldOf("table");
+            if (optional.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow().isPresent()
+                    || !"Field[table: String[comapFlatMapped][xmapped]]".equals(key.fieldOf("table").toString()))
+                throw new AssertionError("loot table key");
+            "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 1, "{result}");
+        assert!(
+            counts
+                .iter()
+                .any(|(k, n)| k.contains("LootTable#KEY_CODEC") && *n == 1),
+            "{result}"
+        );
+    });
+}
+
+#[test]
 fn loot_condition_list_defers_its_element() {
     registration_probe("condition-list", |launch, facts| {
         let result = launch(
