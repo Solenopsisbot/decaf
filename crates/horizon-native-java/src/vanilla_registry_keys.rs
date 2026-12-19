@@ -60,7 +60,7 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
                 || (neoforge && crate::neoforge_registries::is_known_key(location))
         }
         POI_REGISTRY => location == ARMORER,
-        "minecraft:sound_event" => crate::sound_event::is_equipment_sound(location),
+        "minecraft:sound_event" => crate::sound_event::is_vanilla_sound(location),
         "minecraft:enchantment" => crate::vanilla_registry_captures::ENCHANTMENTS
             .lines()
             .any(|l| l.rsplit_once('|').is_some_and(|(_, loc)| loc == location)),

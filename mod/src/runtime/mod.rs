@@ -12150,7 +12150,7 @@ impl Host for StdHost {
         }
         // `SoundEvents.<NAME>`, the variable-range vanilla events (`sound_event.rs`).
         if !self.is_neoforge_game_classes()
-            && let Some(value) = sound_event::equipment_holder(r)
+            && let Some(value) = sound_event::static_holder(r)
         {
             return Ok(value);
         }
@@ -71934,3 +71934,5 @@ mod vendored_vanilla_host_methods_tsv;
 mod vendored_vanilla_item_ids_java25_txt;
 #[path = "vanilla_sound_events_26_3.tsv.rs"]
 mod vendored_vanilla_sound_events_26_3_tsv;
+#[path = "vanilla_sound_holders_26_3.tsv.rs"]
+mod vendored_vanilla_sound_holders_26_3_tsv;

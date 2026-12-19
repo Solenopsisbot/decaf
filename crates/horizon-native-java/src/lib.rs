@@ -12147,7 +12147,7 @@ impl Host for StdHost {
         }
         // `SoundEvents.<NAME>`, the variable-range vanilla events (`sound_event.rs`).
         if !self.is_neoforge_game_classes()
-            && let Some(value) = sound_event::equipment_holder(r)
+            && let Some(value) = sound_event::static_holder(r)
         {
             return Ok(value);
         }

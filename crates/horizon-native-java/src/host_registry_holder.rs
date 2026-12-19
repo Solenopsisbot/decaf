@@ -633,6 +633,15 @@ fn registry_call(
             let Some(id) = args.first().and_then(|value| id_argument(registry, value)) else {
                 return Some(host.unknown_host_call(r));
             };
+            if registry == crate::sound_event::REGISTRY
+                && !host.is_neoforge_game_classes()
+                && crate::sound_event::is_vanilla_sound(&id)
+                && host.observed_registry_entry(registry, &id).is_none()
+            {
+                return Some(Ok(crate::host_optional::optional_wrap(
+                    crate::sound_event::reference(&id),
+                )));
+            }
             Some(match registry_entry(host, registry, &id) {
                 Entry::Present(value) => Ok(crate::host_optional::optional_wrap(entry_holder(
                     registry, &id, value, false,
@@ -661,6 +670,13 @@ fn registry_call(
             let Some(value) = args.first() else {
                 return Some(host.unknown_host_call(r));
             };
+            if registry == crate::sound_event::REGISTRY
+                && !host.is_neoforge_game_classes()
+                && let Some(id) = crate::sound_event::direct_id(value)
+                && host.observed_registry_entry(registry, id).is_none()
+            {
+                return Some(Ok(crate::sound_event::reference(id)));
+            }
             if let Some(id) = vanilla_value_id(registry, value) {
                 return Some(Ok(vanilla(registry, id, value.clone())));
             }
@@ -917,7 +933,7 @@ fn direct_holder_call(
 /// `game_owned` built-in registry/attribute entry or a `bound` entry registered in a static
 /// built-in registry). Standalone and intrusive unbound holders are not pinned.
 pub(crate) fn is_strongly_reachable(handle: &HostRef) -> bool {
-    handle.is_equipment_sound_holder()
+    handle.is_vanilla_sound_holder()
         || parts(&Value::Host(handle.clone())).is_some_and(|p| p.game_owned || p.bound)
 }
 
@@ -1101,7 +1117,7 @@ pub(crate) fn instance_call(
         return registry_call(host, r, receiver, args);
     }
     if let Value::Host(h) = receiver
-        && h.is_equipment_sound_holder()
+        && h.is_vanilla_sound_holder()
         && matches!(r.owner.as_str(), HOLDER | OWNER)
         && args.is_empty()
         && r.name == "key"

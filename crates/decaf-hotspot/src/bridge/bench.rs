@@ -2064,12 +2064,54 @@ mod tests {
         super::super::scope(&mut env, |env| {
             let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
             let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
-            let mut prior = Vec::new();
+            let registry = env
+                .call_static_method(
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "$decaf$get$SOUND_EVENT",
+                    "()Lnet/minecraft/core/Registry;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let event = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$SHEARS_SNIP",
+                    "()Lnet/minecraft/sounds/SoundEvent;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let mut wrap = || {
+                env.call_method(
+                    &registry,
+                    "wrapAsHolder",
+                    "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+                    &[JValue::Object(&event)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            };
+            let first = wrap()?;
+            let second = wrap()?;
+            assert!(env.is_same_object(&first, &second).unwrap());
+            assert!(!is_placeholder(env, &first));
+            let mut prior = vec![first];
             for (owner, name, ty) in [
                 (
                     "net/minecraft/world/item/equipment/EquipmentAssets",
                     "ROOT_ID",
                     "net/minecraft/resources/ResourceKey",
+                ),
+                (
+                    "net/minecraft/sounds/SoundEvents",
+                    "ARMOR_EQUIP_GENERIC",
+                    "net/minecraft/core/Holder",
+                ),
+                (
+                    "net/minecraft/sounds/SoundEvents",
+                    "AMBIENT_CAVE",
+                    "net/minecraft/core/Holder$Reference",
                 ),
                 (
                     "net/minecraft/sounds/SoundEvents",
@@ -2106,18 +2148,32 @@ mod tests {
                         .iter()
                         .all(|last: &JObject| !env.is_same_object(&obj, last).unwrap())
                 );
-                if ty.ends_with("/Holder") {
+                if ty.contains("/Holder") {
                     let key = env
                         .call_method(&obj, "key", "()Lnet/minecraft/resources/ResourceKey;", &[])
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(!is_placeholder(env, &key));
+                    let lookup = env
+                        .call_method(
+                            &registry,
+                            "get",
+                            "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+                            &[JValue::Object(&key)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    let held = env
+                        .call_method(&lookup, "get", "()Ljava/lang/Object;", &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&obj, &held).unwrap());
                     assert!(env.call_method(&obj, "isBound", "()Z", &[]).is_err());
                     env.exception_clear().unwrap();
                 }
                 prior.push(obj);
             }
-            with(|s| assert_eq!(s.unknown_count(), 3));
+            with(|s| assert_eq!(s.unknown_count(), 5));
             Ok(())
         })
         .unwrap();
