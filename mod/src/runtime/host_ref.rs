@@ -3520,7 +3520,9 @@ const KINDS: &[KindInfo] = &[
     KindInfo {
         kind: HostKind::JvmBlockState,
         tag: "jvmblockstate",
-        class: ClassRule::Fixed(crate::runtime::hotspot_api::blocks::STATE),
+        // The interpreter also represents block states with content markers.
+        // A Fixed row would reject those casts as non-handle values.
+        class: ClassRule::FromKey(|_| crate::runtime::hotspot_api::blocks::STATE),
         canonical: always_canonical,
         methods: &JVM_BLOCK_METHODS,
     },
@@ -4083,6 +4085,14 @@ mod tests {
             held.iter()
                 .all(|value| !matches!(value, Value::Host(h) if h.kind() == HostKind::Callback))
         }));
+    }
+
+    #[test]
+    fn jvm_states_do_not_claim_all_block_state_casts() {
+        let class = crate::runtime::hotspot_api::blocks::STATE;
+        let state = HostRef::new(HostKind::JvmBlockState, "");
+        assert_eq!(state.class(), Some(class));
+        assert_eq!(HostKind::of_class(class), None);
     }
 
     /// A kind whose runtime class is unknown is never found through a type it
