@@ -355,8 +355,14 @@ checks that every static field resolves to a live, captured property.
 An explicit superclass call is accepted only when the 26.3 capture proves
 that the direct vanilla superclass inherits Block's empty implementation.
 The existing constructor route still runs and retains its original counts.
-Unsupported overrides or properties, duplicate names, unknown sources
-and more than 128 combinations keep the original counted boundary.
+Unsupported overrides or properties, duplicate names and unknown sources
+stay counted. The normal bound is 128 combinations. A verified declaration
+with the full pinned DyeColor domain can reach 512 combinations, covering
+16 colors and at most 32 other combinations. The product is bounded before
+allocation. Each non-result local reference is released inside the JNI loop.
+The live constants must match the complete 26.3 order and captured labels.
+BaseEntityBlock inherits the getter for this definition. Its route requires
+a linked hierarchy without a getter override.
 
 A verified definition and its states are exact shims. The Java block holds
 its definition, which holds all canonical states. Reverse owner fields keep
@@ -405,9 +411,34 @@ generated JVM initializer. The host counts its conversion to a model
 argument and makes no assumption about the enum's ordinal.
 
 The captured MapColor fields ICE, WATER, WOOD and COLOR_GRAY and
-SoundType fields STONE and WOOD keep distinct Java identities throughout
-the bridge session. The latter four still charge for missing settings in
-inferred declarations. Other unaudited field reads remain counted.
+the SoundType fields referenced by the captured block sets and woods keep
+distinct Java identities throughout the bridge session. Inferred declarations
+continue to count omitted sound and color settings. Other unaudited field
+reads remain counted.
+
+### Sound references and JVM-owned records on Fabric
+
+The 26.3 bootstrap capture checks the 1,682 direct SoundEvents fields and
+215 holder fields against the sound registry by identity. The static holder,
+registry lookup and wrapAsHolder routes share the same reference for a
+captured key. An equal fresh sound has no such identity. The reference
+carries its key, while binding and value observations remain counted.
+
+The static record graph uses the actual edges captured after running the
+game's initializers. The pinned canonical shim constructors restore every
+component of the 18 BlockSetType and 13 WoodType records, including shared
+sound objects, sensitivity constants and interned names. The two ByState
+records in Blocks.COPPER_CHEST retain the eight registered blocks in their
+original order. Only these keys qualify for the two concrete copper chest
+classes. The bridge checks all 16 class and interface digests before exact
+allocation. These identities give no permission to infer block settings.
+
+ArmorMaterial stores the mod's original map, tag, holder and asset references.
+Equippable builders retain the generic equipment sound and registered shear
+sound from the ordinary JVM routes. Each build creates a record with the
+current references. A counted builder mutation invalidates the snapshot.
+Eligibility belongs to the live handle generation. No builder or freshly
+constructed equipment record needs a session pin.
 
 ### Static block properties on Fabric
 
