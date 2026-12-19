@@ -159,6 +159,84 @@ public final class Probe {
                 ? "null" : "scheduled";
     }
 
+    private static int runs;
+
+    private static void discardRun(Runnable task, java.util.concurrent.Executor executor) {
+        CompletableFuture.runAsync(task, executor);
+    }
+
+    public static String discardedRun() {
+        runs = 0;
+        var pool = Executors.newSingleThreadExecutor(command -> {
+            runs += 100;
+            throw new AssertionError("factory called");
+        });
+        discardRun(() -> runs++, pool);
+        CompletableFuture.runAsync(() -> runs++, Executors.newFixedThreadPool(1));
+        Runnable after = () -> runs += 10;
+        after.run();
+        return runs == 10 ? "discarded" : "unexpected";
+    }
+
+    public static String keptRun() {
+        var future = CompletableFuture.runAsync(() -> runs++, Executors.newSingleThreadExecutor());
+        return future == null ? "null" : "unexpected";
+    }
+
+    public static String customRun() {
+        discardRun(() -> runs++, command -> { throw new AssertionError("executor called"); });
+        return "unexpected";
+    }
+
+    public static String closedRun() {
+        var pool = Executors.newSingleThreadExecutor();
+        pool.shutdown();
+        discardRun(() -> runs++, pool);
+        return "unexpected";
+    }
+
+    public static String nullRun() {
+        discardRun(null, Executors.newSingleThreadExecutor());
+        return "unexpected";
+    }
+
+    public static String nullExecutorRun() {
+        discardRun(() -> runs++, null);
+        return "unexpected";
+    }
+
+    public static String scheduledRun() {
+        discardRun(() -> runs++, Executors.newSingleThreadScheduledExecutor());
+        return "unexpected";
+    }
+
+    public static String constructedRun() {
+        var pool = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 1, TimeUnit.SECONDS, new java.util.concurrent.LinkedBlockingQueue<>());
+        discardRun(() -> runs++, pool);
+        return "unexpected";
+    }
+
+    // Set by the trusted PolicyProbe. A cast in mod code would refuse the
+    // placeholder before it reached the site under test.
+    public static Runnable unknownTask;
+    public static java.util.concurrent.Executor unknownExecutor;
+
+    public static String unknownTaskRun() {
+        discardRun(unknownTask, Executors.newSingleThreadExecutor());
+        return "unexpected";
+    }
+
+    public static String unknownExecutorRun() {
+        discardRun(() -> runs++, unknownExecutor);
+        return "unexpected";
+    }
+
+    public static String otherRun() {
+        CompletableFuture.runAsync(() -> runs++);
+        return "unexpected";
+    }
+
     public static String timer() {
         java.util.Timer timer = new java.util.Timer();
         return timer == null ? "null" : "continued";

@@ -798,7 +798,7 @@ public class ModClassLoader extends URLClassLoader {
                                 if (wrapCallback) {
                                     wrapPluginCallback(mb, code, mName, source, offset, sandboxPass);
                                 } else {
-                                    var transform = loaderQueries(cm, code, cls, offset, (cob, coe) -> {
+                                    var transform = adjacentCalls(cm, code, cls, offset, (cob, coe) -> {
                                         int siteOffset = offset[0];
                                         if (coe instanceof Instruction ins) {
                                             offset[0] = advanceOffset(siteOffset, ins);
@@ -949,11 +949,11 @@ public class ModClassLoader extends URLClassLoader {
      * the API only when the very next element consumes the singleton in an environment
      * query. Even a label between the two could introduce a different receiver.
      */
-    private CodeTransform loaderQueries(ClassModel cm, CodeModel body, String caller, int[] offset, CodeTransform next) {
+    private CodeTransform adjacentCalls(ClassModel cm, CodeModel body, String caller, int[] offset, CodeTransform next) {
         // invokestatic with an InterfaceMethodref requires class file version 52.
-        if (fullFields == null || !hasFabricLoader() || cm.majorVersion() < ClassFile.JAVA_8_VERSION) return next;
+        boolean loaderQueries = fullFields != null && hasFabricLoader() && cm.majorVersion() >= ClassFile.JAVA_8_VERSION;
         return new CodeTransform() {
-            FieldInstruction pending;
+            Instruction pending;
             InvokeInstruction version;
             int integers;
             boolean bool;
@@ -982,9 +982,16 @@ public class ModClassLoader extends URLClassLoader {
                     next.accept(code, producer);
                 }
                 if (pending != null) {
-                    var field = pending;
+                    var first = pending;
                     pending = null;
-                    if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
+                    // Only a directly adjacent POP is safe. A label could admit another value.
+                    if (first instanceof InvokeInstruction run && element instanceof Instruction pop
+                            && pop.opcode() == Opcode.POP && sandbox.discardRun(code, run)) {
+                        offset[0] += run.sizeInBytes() + pop.sizeInBytes();
+                        return;
+                    }
+                    if (first instanceof FieldInstruction field && element instanceof InvokeInstruction call
+                            && call.opcode() == Opcode.INVOKEVIRTUAL
                             && !call.isInterface() && call.owner().asInternalName().equals(LOADER_IMPL)
                             && (call.name().equalsString("isDevelopmentEnvironment") && call.type().equalsString("()Z")
                                 || call.name().equalsString("getEnvironmentType")
@@ -997,9 +1004,9 @@ public class ModClassLoader extends URLClassLoader {
                         offset[0] += field.sizeInBytes() + call.sizeInBytes();
                         return;
                     }
-                    next.accept(code, field);
+                    next.accept(code, first);
                 }
-                if (element instanceof InvokeInstruction call && literalRuleSite(caller, call, integers, bool)
+                if (loaderQueries && element instanceof InvokeInstruction call && literalRuleSite(caller, call, integers, bool)
                         && uninterrupted()) {
                     code.invokedynamic(DynamicCallSiteDesc.of(RULE_LITERAL_SITE, call.name().stringValue(), call.typeSymbol()));
                     offset[0] += call.sizeInBytes();
@@ -1007,7 +1014,7 @@ public class ModClassLoader extends URLClassLoader {
                     bool = false;
                     return;
                 }
-                if (element instanceof java.lang.classfile.instruction.ConstantInstruction c
+                if (loaderQueries && element instanceof java.lang.classfile.instruction.ConstantInstruction c
                         && c.constantValue() instanceof Integer n && !needsCustomRewrite(element)) {
                     if (integers == 0) metadata = false;
                     integers++;
@@ -1018,14 +1025,18 @@ public class ModClassLoader extends URLClassLoader {
                     integers = 0;
                     bool = false;
                 }
-                if (element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
+                if (element instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
+                        && i.name().equalsString("runAsync") && !needsCustomRewrite(i)
+                        && tweakPlan(caller, i) == null) {
+                    pending = i;
+                } else if (loaderQueries && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEINTERFACE
                         && call.isInterface() && call.name().equalsString("packVersion")
                         && call.owner().asInternalName().equals(WORLD_VERSION)
                         && call.type().equalsString(PACK_VERSION_DESC)
                         && isShim(WORLD_VERSION) && isShim(PACK_TYPE) && isShim(PACK_FORMAT)
                         && !sandbox.needs(call) && !needsCustomRewrite(call) && tweakPlan(caller, call) == null) {
                     version = call;
-                } else if (element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
+                } else if (loaderQueries && element instanceof FieldInstruction f && f.opcode() == Opcode.GETSTATIC
                         && f.name().equalsString("INSTANCE") && f.owner().asInternalName().equals(LOADER_IMPL)
                         && f.type().equalsString("L" + LOADER_IMPL + ";")
                         && isShim(LOADER_IMPL) && isShim(LOADER_API) && rewritesField(f)

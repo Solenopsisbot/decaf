@@ -3842,6 +3842,74 @@ mod tests {
             assert!(refusals.is_empty(), "{method}: {refusals:?}");
             eprintln!("H6REVIEW {grade} {method}");
         }
+        // A discarded runAsync result needs no Java carrier. The callback stays
+        // blocked and every invocation still charges the original key, the calling
+        // context and the file epoch. Reuse discardRun with different operands to
+        // catch guards accidentally decided at linkage time.
+        const EXPLICIT_RUN: &str = "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;";
+        const DEFAULT_RUN: &str = "java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;";
+        env.call_static_method(
+            "decaf/rt/sandbox/PolicyProbe",
+            "discardedOperands",
+            "(Ljava/lang/Class;)V",
+            &[JValue::Object(class.as_ref())],
+        )
+        .map_err(|_| crate::java_error(&mut env))
+        .unwrap();
+        for (method, key, count) in [
+            ("discardedRun", EXPLICIT_RUN, 2),
+            ("keptRun", EXPLICIT_RUN, 1),
+            ("customRun", EXPLICIT_RUN, 1),
+            ("closedRun", EXPLICIT_RUN, 1),
+            ("nullRun", EXPLICIT_RUN, 1),
+            ("nullExecutorRun", EXPLICIT_RUN, 1),
+            ("scheduledRun", EXPLICIT_RUN, 1),
+            ("constructedRun", EXPLICIT_RUN, 1),
+            ("unknownTaskRun", EXPLICIT_RUN, 1),
+            ("unknownExecutorRun", EXPLICIT_RUN, 1),
+            ("otherRun", DEFAULT_RUN, 1),
+        ] {
+            let (before, refused) = bridge::with(|s| {
+                s.model_context().reset_file_marks_for_test();
+                (s.host().unknown_host_calls(), s.refusals.len())
+            });
+            let context = bridge::try_with_thread_counted().unwrap();
+            let actual = hotspot(&mut env, &class, method);
+            assert_eq!(
+                bridge::try_with_thread_counted().unwrap() - context,
+                count as u64,
+                "{method}"
+            );
+            bridge::with(|s| {
+                assert_eq!(
+                    delta(&before, s.host().unknown_host_calls()),
+                    [(key.to_owned(), count)],
+                    "{method}"
+                );
+                let model = s.model_context();
+                let (unknown, cause) = model.file_epoch();
+                let (member, tier) = cause.expect("discarded callback may write files");
+                assert!(unknown);
+                assert_eq!(*tier, OperandTier::Other);
+                assert_eq!(
+                    format!("{}#{}{}", member.owner, member.name, member.descriptor),
+                    key
+                );
+                if method == "discardedRun" {
+                    assert_eq!(actual, Ok(Some("discarded".into())));
+                    assert!(s.refusals[refused..].is_empty());
+                } else {
+                    let message =
+                        format!("{key}: unknown value from counted host call {key} was used");
+                    assert_eq!(
+                        actual,
+                        Err(format!("decaf.rt.Refused: {message}")),
+                        "{method}"
+                    );
+                    assert_eq!(s.refusals[refused..], [message], "{method}");
+                }
+            });
+        }
         // Probes whose interpreter answer became a refusal with #705, and the
         // counted call each refusal names. See the comment in the loop below.
         // Each probe the interpreter refuses since #705, the call it refuses, and

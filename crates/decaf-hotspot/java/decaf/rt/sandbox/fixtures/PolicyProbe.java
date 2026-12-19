@@ -17,6 +17,16 @@ public final class PolicyProbe {
         fabricLoadLate();
     }
 
+    public static void discardedOperands(Class<?> probe) throws ReflectiveOperationException {
+        for (String name : new String[] {"unknownTask", "unknownExecutor"}) {
+            var field = probe.getField(name);
+            Object value = decaf.rt.Placeholders.forCall(field.getType(), "sandboxprobe/Fixture", name,
+                    "()" + field.getType().descriptorString());
+            if (!decaf.rt.Placeholders.isPlaceholder(value)) throw new AssertionError(name);
+            field.set(null, value);
+        }
+    }
+
     private static void fabricLoadLate() {
         String key = "fabric.debug.loadLate";
         String ambient = System.getProperty(key);

@@ -398,6 +398,27 @@ public final class Rewrite {
         }
     }
 
+    static boolean explicitRun(String owner, String name, String desc) {
+        return owner.equals("java/util/concurrent/CompletableFuture") && name.equals("runAsync")
+                && desc.equals("(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;");
+    }
+
+    /**
+     * An immediate POP consumes this counted reference without observing it. Link the
+     * original member through the normal COUNT site, changing only the caller's stack
+     * effect to void. Boundary checks the operands on every execution of the site.
+     */
+    public boolean discardRun(CodeBuilder code, InvokeInstruction call) {
+        if (call.opcode() != Opcode.INVOKESTATIC || call.isInterface()
+                || !explicitRun(call.owner().asInternalName(), call.name().stringValue(), call.type().stringValue())) {
+            return false;
+        }
+        Site site = site(call);
+        if (site.action != Action.COUNT) return false;
+        link(code, site, call.typeSymbol().changeReturnType(CD_void));
+        return true;
+    }
+
     public boolean rewrite(CodeBuilder code, CodeElement element) {
         // H2: refuse a counted call's placeholder before mod code observes it without a call.
         boolean guarded = placeholderUse(element);

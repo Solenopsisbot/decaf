@@ -1368,7 +1368,18 @@ public final class Boundary {
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
-                    yield counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                    // Rewrite.discardRun consumes the POP. Keep the declared result (and
+                    // its refusal) unless this is the exact open model pool and a real
+                    // task. Neither the executor nor the task is invoked by this count.
+                    Class<?> answer = result;
+                    if (result == void.class && memberType.returnType() != void.class
+                            && !(isStatic && Rewrite.explicitRun(owner, name, desc) && args.length == 2
+                                && args[0] instanceof Runnable && !decaf.rt.Placeholders.isPlaceholder(args[0])
+                                && args[1] != null && args[1].getClass() == InlineExecutor.class
+                                && !((InlineExecutor) args[1]).isShutdown())) {
+                        answer = memberType.returnType();
+                    }
+                    yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
                 }
                 case REFUSE -> throw Bridge.refuse(owner + "#" + name + desc);
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted;
