@@ -3963,7 +3963,14 @@ impl State {
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
-        let exact = handle.class()?;
+        let exact = handle.copper_chest_class().or_else(|| handle.class())?;
+        if matches!(exact, COPPER_CHEST | WEATHERING_CHEST)
+            && (handle.copper_chest_class() != Some(exact)
+                || !self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts))
+        {
+            return None;
+        }
         if matches!(
             exact,
             hotspot_api::blocks::STATE | hotspot_api::blocks::DEFINITION
@@ -4770,13 +4777,7 @@ impl State {
                 // `UnknownClassCarrier` — never bare `alloc_object`.
                 needs_dynamic_carrier = true;
                 unknown_class = true;
-                if let Some(exact) = handle.class().or_else(|| {
-                    if self.facts.pinned_fabric_surface() && self.routes.uses_facts(&self.facts) {
-                        handle.copper_chest_class()
-                    } else {
-                        None
-                    }
-                }) {
+                if let Some(exact) = handle.class() {
                     // Pass `exact` as an extra candidate so `Carriers.make` subclasses `exact`
                     // when `exact` is carrierable (e.g. `Holder$Reference`, `FMLCommonSetupEvent`),
                     // and falls back to `declared` when `exact` is package-private (e.g.
@@ -4905,6 +4906,19 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
+            if matches!(carrier, COPPER_CHEST | WEATHERING_CHEST)
+                && (!matches!(&value,Value::Host(h) if h.copper_chest_class()==Some(carrier))
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Carriers",
+                            "isCopperChest",
+                            "(Ljava/lang/Class;)Z",
+                            &[JValue::Object(class.jclass.as_obj())],
+                        )?
+                        .z()?)
+            {
+                return Err(Fail::Refuse("unverified copper chest".into()));
+            }
             if matches!(carrier, GAME_RULE_CATEGORY | FABRIC_BOOLEAN_BUILDER)
                 && !env
                     .call_static_method(
@@ -8592,6 +8606,8 @@ const FABRIC_BOOLEAN_BUILDER: &str =
 const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
 const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+const COPPER_CHEST: &str = "net/minecraft/world/level/block/CopperChestBlock";
+const WEATHERING_CHEST: &str = "net/minecraft/world/level/block/WeatheringCopperChestBlock";
 const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
 const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
@@ -8603,6 +8619,18 @@ const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 /// Every entry carries an explicit [`PinPolicy`] stating where its real-game counterpart is
 /// strongly reachable (or why it is weak/unpinned in the real game).
 pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
+    ExactShimEntry {
+        class: COPPER_CHEST,
+        pin: PinPolicy::Always("four registered waxed copper chests owned by Blocks.COPPER_CHEST"),
+        why: "Fabric fdcd7c055, registry capture only. Inherits Object identity and routed Block.toString. All ancestors and interfaces byte-pinned in Carriers.isCopperChest.",
+    },
+    ExactShimEntry {
+        class: WEATHERING_CHEST,
+        pin: PinPolicy::Always(
+            "four registered weathering copper chests owned by Blocks.COPPER_CHEST",
+        ),
+        why: "Fabric fdcd7c055, registry capture only. Same inherited identity as CopperChestBlock. Both additional WeatheringCopper interfaces are pinned shims.",
+    },
     ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,
         pin: PinPolicy::WhenHostStronglyReachable("a builder has no static or registered root"),

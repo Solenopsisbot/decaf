@@ -2305,6 +2305,15 @@ mod tests {
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(!value.is_null() && !is_placeholder(env, &value));
+                    let expected_class = env
+                        .find_class(if prefix.is_empty() {
+                            "net/minecraft/world/level/block/WeatheringCopperChestBlock"
+                        } else {
+                            "net/minecraft/world/level/block/CopperChestBlock"
+                        })
+                        .unwrap();
+                    let actual_class = env.get_object_class(&value).unwrap();
+                    assert!(env.is_same_object(&actual_class, &expected_class).unwrap());
                     let path = env
                         .new_string(format!("{prefix}{step}copper_chest"))
                         .unwrap();

@@ -304,6 +304,51 @@ public final class Carriers {
         }
     }
 
+    // Every superclass and transitive interface is a 26.3 Fabric shim.
+    // Pin the complete inheritance closure without resolving unrelated
+    // signatures whose dependencies are absent from the server classpath.
+    private static boolean copperChain(Class<?> cls) throws Exception {
+        if (cls == null || cls == Object.class) return true;
+        String digest = switch (internal(cls)) {
+            case "net/minecraft/world/level/block/WeatheringCopperChestBlock" -> "95c5c86441bc29509c2e2e7b50e1eed4fedaa04e70725bb9516df8fc22615482";
+            case "net/minecraft/world/level/block/WeatheringCopper" -> "ca57bfa4e6e9b30ad1c183a33b62fa061d5f72b5cb55f886f826fa11deb5c7a9";
+            case "net/minecraft/world/level/block/ChangeOverTimeBlock" -> "4214e7f80604d79d2af49651bdb7cfef6abddac14b8c2b46ea8a819b0a15aca1";
+            case "net/minecraft/world/level/block/CopperChestBlock" -> "b3a77da642491bee249a9afa859467b005e56abf78afb8e8aa152df768a20d81";
+            case "net/minecraft/world/level/block/ChestBlock" -> "863cf5b61c674a70d73ee5e2c1596c40bfcf00f076137b40c4504c29fbd5d213";
+            case "net/minecraft/world/level/block/SimpleWaterloggedBlock" -> "7d66f668fd624b61d5508c708b3006ae9675fa6fa46e84995e316510e145d830";
+            case "net/minecraft/world/level/block/LiquidBlockContainer" -> "8ac4ae5a5fb4a132c06e7bf96ed2d81fb1ad59a6b015b183393f163a0f936e55";
+            case "net/minecraft/world/level/block/BucketPickup" -> "374290669aee840546989d9641ada0c9de22dc341521d035ef82875d4c0dd0b4";
+            case "net/minecraft/world/level/block/AbstractChestBlock" -> "30154a3f325e41a1abb365ddeb87fc9a9c0cb902d538c8ac20fd9236e32364d7";
+            case "net/minecraft/world/level/block/BaseEntityBlock" -> "7b71dd69b513fb26a219d5530a8ad26a91f8e28a54a9dff629897b23da5b1692";
+            case "net/minecraft/world/level/block/EntityBlock" -> "e97c49417ad79a765fd91d0a688a49d95e2c9d9f75f172802b7d20ab2cf5a146";
+            case "net/minecraft/world/level/block/Block" -> "4f2faa33b2d62239e5615d6b7aee9afa2ca80dcb4722e99c7ad2978319e6beee";
+            case "net/fabricmc/fabric/api/block/v1/FabricBlock" -> "35e3ec97f26b8f3037028893b48b46e9b2ec46a181cfde155f7d50717259821a";
+            case "net/minecraft/world/level/ItemLike" -> "80c49023381e7d1f1f1a6f577495f563a5eef4ac51d4516d7c894f925223fa9e";
+            case "net/minecraft/world/level/block/state/BlockBehaviour" -> "5ac752fe8d2ce01d67d37ed3d1ebac341597e422a5f7e7889557897504b21ef2";
+            case "net/minecraft/world/flag/FeatureElement" -> "bc58105190856a2ee756cdb2b797a5793c16688b31b7b06509ea8ba94dbdae46";
+            default -> null;
+        };
+        if (digest == null || !isShim(cls) || !pinnedClass(cls, digest)
+                || !copperChain(cls.getSuperclass())) return false;
+        for (var iface : cls.getInterfaces()) {
+            if (!copperChain(iface)) return false;
+        }
+        return true;
+    }
+
+    static boolean isCopperChest(Class<?> cls) {
+        try {
+            return (cls == load("net/minecraft/world/level/block/WeatheringCopperChestBlock")
+                    || cls == load("net/minecraft/world/level/block/CopperChestBlock"))
+                    && copperChain(cls)
+                    && shimChainDeclares(cls, "toString", "()Ljava/lang/String;")
+                    && !shimChainDeclares(cls, "hashCode", "()I")
+                    && !shimChainDeclares(cls, "equals", "(Ljava/lang/Object;)Z");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     static boolean isCopperSurface() {
         try {
             var blocks = load("net/minecraft/world/level/block/Blocks");
