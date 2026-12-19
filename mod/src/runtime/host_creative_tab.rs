@@ -90,6 +90,10 @@ pub(crate) struct ItemStackData {
 /// every argument a setter stored.
 #[derive(Debug, Default, Clone)]
 struct Builder {
+    // Vanilla builder(Row,int) stores both arguments and starts with
+    // Component.empty(). The Fabric no-title validation does not apply.
+    placement: Option<(Value, i32)>,
+    unsupported_type: bool,
     titled: bool,
     title: Option<Value>,
     aligned_right: bool,
@@ -99,6 +103,7 @@ struct Builder {
 /// One built `CreativeModeTab`.
 #[derive(Debug, Default, Clone)]
 struct Tab {
+    placement: Option<(Value, i32)>,
     title: Option<Value>,
     aligned_right: bool,
 }
@@ -128,6 +133,16 @@ impl State {
         self.builders
             .values()
             .flat_map(|builder| builder.held.iter())
+            .chain(
+                self.builders
+                    .values()
+                    .filter_map(|builder| builder.placement.as_ref().map(|p| &p.0)),
+            )
+            .chain(
+                self.tabs
+                    .values()
+                    .filter_map(|tab| tab.placement.as_ref().map(|p| &p.0)),
+            )
             .chain(self.tabs.values().filter_map(|tab| tab.title.as_ref()))
             .chain(self.outputs.values().flat_map(|output| {
                 output
@@ -942,16 +957,44 @@ pub(crate) fn static_call(
     r: &MethodRef,
     args: &[Value],
 ) -> Option<Result<Value, NativeError>> {
-    if r.owner == FABRIC
-        && r.name == "builder"
-        && r.descriptor == "()Lnet/minecraft/world/item/CreativeModeTab$Builder;"
-    {
+    let placement = match (
+        r.owner.as_str(),
+        r.name.as_str(),
+        r.descriptor.as_str(),
+        args,
+    ) {
+        (FABRIC, "builder", "()Lnet/minecraft/world/item/CreativeModeTab$Builder;", []) => {
+            Some(None)
+        }
+        (
+            TAB,
+            "builder",
+            "(Lnet/minecraft/world/item/CreativeModeTab$Row;I)Lnet/minecraft/world/item/CreativeModeTab$Builder;",
+            [row @ Value::Host(h), Value::Int(column)],
+        ) if h.kind() == HostKind::JarObject
+            && crate::runtime::jar_object::parse_key(h.key()).is_some_and(|(class, n)| {
+                class == "net/minecraft/world/item/CreativeModeTab$Row"
+                    && n.starts_with('0')
+                    && n.len() > 1
+            }) =>
+        {
+            Some(Some((row.clone(), *column)))
+        }
+        _ => None,
+    };
+    if let Some(placement) = placement {
         state.next += 1;
         // `/`, not `#`: a handle of its own kind, numbered by this model; `<text>#<digits>`
         // spells a jar object's allocation key, whose number the collector reads as the heap's
         // (#669 review).
         let k = format!("b/{}", state.next);
-        state.builders.insert(k.clone(), Builder::default());
+        state.builders.insert(
+            k.clone(),
+            Builder {
+                placement,
+                ..Builder::default()
+            },
+        );
         return Some(Ok(Value::Host(HostRef::new(
             HostKind::CreativeModeTabBuilder,
             k,
@@ -978,6 +1021,11 @@ pub(crate) fn instance_call(
             }
             if r.name == "build" && r.descriptor == "()Lnet/minecraft/world/item/CreativeModeTab;" {
                 let builder = state.builders.get(h.key())?;
+                if builder.placement.is_some() && (!builder.titled || builder.unsupported_type) {
+                    // Preserve the omission: neither the fresh default
+                    // component nor special-tab validation is modelled.
+                    return None;
+                }
                 if !builder.titled {
                     return Some(Err(NativeError::UncaughtException {
                         class: "java/lang/IllegalStateException".into(),
@@ -986,6 +1034,7 @@ pub(crate) fn instance_call(
                     }));
                 }
                 let tab = Tab {
+                    placement: builder.placement.clone(),
                     title: builder.title.clone(),
                     aligned_right: builder.aligned_right,
                 };
@@ -994,6 +1043,10 @@ pub(crate) fn instance_call(
                 let k = format!("t/{}", state.next);
                 state.tabs.insert(k.clone(), tab);
                 return Some(Ok(Value::Host(HostRef::new(HostKind::CreativeModeTab, k))));
+            }
+            if r.name == "type" {
+                state.builders.get_mut(h.key())?.unsupported_type = true;
+                return None;
             }
             let parameters = r.descriptor.strip_suffix(RETURNS_BUILDER)?;
             let stores = setter(&r.name, parameters)?;
@@ -1053,6 +1106,77 @@ pub(crate) fn instance_call(
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn vanilla_tab_builder_keeps_live_position_and_lazy_inputs() {
+        let mut state = State::default();
+        let method = |owner: &str, name: &str, desc: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: desc.into(),
+        };
+        let call = method(
+            TAB,
+            "builder",
+            "(Lnet/minecraft/world/item/CreativeModeTab$Row;I)Lnet/minecraft/world/item/CreativeModeTab$Builder;",
+        );
+        let key = "net/minecraft/world/item/CreativeModeTab$Row#01";
+        let row = crate::runtime::jar_object::handle(key.into());
+        let args = [row.clone(), Value::Int(-1)];
+        assert!(
+            static_call(
+                &mut state,
+                &call,
+                &[Value::Ref(Some(key.into())), Value::Int(-1)]
+            )
+            .is_none()
+        );
+        let builder = static_call(&mut state, &call, &args).unwrap().unwrap();
+        assert_ne!(
+            builder,
+            static_call(&mut state, &call, &args).unwrap().unwrap()
+        );
+        let build = method(BUILDER, "build", &format!("()L{TAB};"));
+        assert!(instance_call(&mut state, &build, &builder, &[]).is_none());
+        for (name, ty, arg) in [
+            (
+                "title",
+                "net/minecraft/network/chat/Component",
+                crate::runtime::jar_object::handle("sample/Text#02".into()),
+            ),
+            (
+                "icon",
+                "java/util/function/Supplier",
+                crate::runtime::jar_object::handle("sample/Icon#03".into()),
+            ),
+            (
+                "displayItems",
+                "net/minecraft/world/item/CreativeModeTab$DisplayItemsGenerator",
+                crate::runtime::jar_object::handle("sample/Generator#04".into()),
+            ),
+        ] {
+            let set = method(BUILDER, name, &format!("(L{ty};{RETURNS_BUILDER}"));
+            assert_eq!(
+                instance_call(&mut state, &set, &builder, std::slice::from_ref(&arg))
+                    .unwrap()
+                    .unwrap(),
+                builder
+            );
+            assert!(state.values().any(|v| v == &arg));
+        }
+        let tab = instance_call(&mut state, &build, &builder, &[])
+            .unwrap()
+            .unwrap();
+        let Value::Host(h) = &tab else { panic!() };
+        assert_eq!(state.tabs[h.key()].placement, Some((row, -1)));
+        assert_eq!(tab_aligned_right(&state, &tab), Some(false));
+        assert_ne!(
+            instance_call(&mut state, &build, &builder, &[])
+                .unwrap()
+                .unwrap(),
+            tab
+        );
+    }
 
     #[test]
     fn output_records_visibility_lists_and_roots_values() {
