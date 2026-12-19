@@ -7306,6 +7306,41 @@ public class CodecFields {{
             );
         }
     }
+    let chunk = launch(
+        "dfu_chunk_fields",
+        r#"
+        var fields = Map.of(
+                "biome_source", net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("biome_source"),
+                "settings", net.minecraft.world.level.levelgen.NoiseGeneratorSettings.CODEC.fieldOf("settings"),
+                "height", net.minecraft.world.level.levelgen.Heightmap.Types.CODEC.fieldOf("height"),
+                "decorators", net.minecraft.world.level.levelgen.feature.treedecorators.TreeDecorator.CODEC.listOf().fieldOf("decorators"),
+                "item", net.minecraft.world.item.Item.CODEC.fieldOf("item"));
+        fields.forEach((name, field) -> {
+            if (!field.keys(JavaOps.INSTANCE).toList().equals(
+                    Codec.INT.fieldOf(name).keys(JavaOps.INSTANCE).toList()))
+                throw new AssertionError("wrong DFU field keys");
+            field.forGetter(v -> { throw new AssertionError("eager field"); });
+        });
+        "#,
+        &facts,
+    );
+    assert_eq!(chunk["failed"], serde_json::json!([]), "{chunk}");
+    let counts = hotspot_counts(&chunk);
+    assert_eq!(counts.len(), 5, "{chunk}");
+    for member in [
+        "BiomeSource#CODEC",
+        "NoiseGeneratorSettings#CODEC",
+        "Heightmap$Types#CODEC",
+        "TreeDecorator#CODEC",
+        "Item#CODEC",
+    ] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(member) && *n == 1),
+            "{chunk}"
+        );
+    }
     let defaulted = launch(
         "dfu_state_defaulted",
         r#"
@@ -7439,6 +7474,24 @@ public class CodecFields {{
             "net.minecraft.world.level.levelgen.placement.PlacedFeature.CODEC.listOf().listOf().parse(JavaOps.INSTANCE, List.of(List.of(1)));",
             "PlacedFeature#CODEC",
             &facts,
+        ),
+        (
+            "dfu_biome_data",
+            r#"net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("s").codec().parse(JavaOps.INSTANCE, Map.of("s", 1));"#,
+            "BiomeSource#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_settings_name",
+            r#"net.minecraft.world.level.levelgen.NoiseGeneratorSettings.CODEC.fieldOf("settings").toString();"#,
+            "NoiseGeneratorSettings#CODEC",
+            &facts,
+        ),
+        (
+            "dfu_biome_unpinned",
+            r#"net.minecraft.world.level.biome.BiomeSource.CODEC.fieldOf("biome_source");"#,
+            "BiomeSource#CODEC",
+            &changed,
         ),
         (
             "dfu_dimension_name",

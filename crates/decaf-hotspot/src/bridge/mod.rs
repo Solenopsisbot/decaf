@@ -5580,6 +5580,20 @@ impl State {
         let generation = matches!(
             (field.owner, field.name),
             ("net/minecraft/advancements/triggers/Criterion", "CODEC")
+                | ("net/minecraft/world/item/Item", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/Heightmap$Types",
+                    "CODEC"
+                )
+                | (
+                    "net/minecraft/world/level/levelgen/feature/treedecorators/TreeDecorator",
+                    "CODEC"
+                )
+                | ("net/minecraft/world/level/biome/BiomeSource", "CODEC")
+                | (
+                    "net/minecraft/world/level/levelgen/NoiseGeneratorSettings",
+                    "CODEC"
+                )
                 | (
                     "net/minecraft/world/level/biome/Climate$ParameterPoint",
                     "CODEC"

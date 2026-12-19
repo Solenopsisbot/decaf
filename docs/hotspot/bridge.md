@@ -176,6 +176,10 @@ The pinned `BlockState.CODEC` also admits `optionalFieldOf(String, default)`. Pa
 
 The same lazy defaults apply to `UUIDUtil.STRING_CODEC`, a distinct `Codec$2` in the saved 26.3 oracle.
 
+Pinned Fabric registration also admits three counted leaves identified from the 26.3 static initializers. `Heightmap.Types.CODEC` comes from `StringRepresentable.fromEnum`, `TreeDecorator.CODEC` from registry dispatch and `Item.CODEC` from validating a holder codec. The field reads still count. Only the same lazy parent defaults can wrap them.
+
+Wover's generator initializer also establishes two required codec reads in the recorded server launch. The client and server paths rejoin before `ChunkGeneratorManagerImpl.initialize()` loads `WoverChunkGenerator`. Its record builder invokes `BiomeSource.CODEC.fieldOf("biome_source")` and `NoiseGeneratorSettings.CODEC.fieldOf("settings")` in sequence without a conditional or an exception handler. Both reads remain counted. The pinned DFU defaults can register fields without calling the getter, formatting the receiver or decoding the value.
+
 Wover's feature initializer in the recorded Fabric launch also establishes non-null registration for four fields. Its placement modifiers initialize `NotInStructure`, which calls `BoundingBox.CODEC.listOf()`. Its feature manager initializes `SequenceFeature`, `PillarFeature` and `TemplateFeature`. Their record builders call `PlacedFeature.CODEC.listOf()`, `BlockStateProvider.DIRECT_CODEC.fieldOf("state")` and `Rotation.CODEC.optionalFieldOf("rotation")`, respectively. The same three lazy defaults keep all four reads counted.
 
 The three lazy defaults also wrap counted reads of `Criterion.CODEC`, `Climate.ParameterPoint.CODEC`, `BlockStateProvider.CODEC`, `Level.RESOURCE_KEY_CODEC` and `Vec3.CODEC`. Their pinned declarations are public static final. Registration code calls `fieldOf` or `listOf` directly on them, which supports an inference that the fields are non-null. Their concrete types, names and conversions remain unknown. Each read still counts, and an operation that needs the leaf still refuses.
