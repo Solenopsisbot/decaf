@@ -313,7 +313,8 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/ThreadPoolExecutor" -> switch (name) {
-                case "<init>", "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.PASS;
+                case "<init>" -> Action.PASS;
+                case "allowCoreThreadTimeOut", "allowsCoreThreadTimeOut" -> Action.GUARD;
                 default -> Action.COUNT;
             };
             case "java/util/concurrent/CountDownLatch" -> name.equals("await") ? Action.MODEL : Action.PASS;

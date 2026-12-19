@@ -1361,12 +1361,13 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             }
+            // Includes both counted pool members and guarded timeout flags.
+            if (!isStatic && args[0] instanceof ThreadPoolExecutor pool && InlineExecutor.droppedView(pool)) {
+                count(owner, name, desc);
+                throw Bridge.refuse(owner + "#" + name + desc);
+            }
             return switch (plan) {
                 case COUNT -> {
-                    if (!isStatic && args[0] instanceof ThreadPoolExecutor pool && InlineExecutor.droppedView(pool)) {
-                        count(owner, name, desc);
-                        throw Bridge.refuse(owner + "#" + name + desc);
-                    }
                     if (!isStatic && args[0] instanceof SystemProperties.OverlayProperties table
                             && name.equals("loadFromXML") && desc.equals("(Ljava/io/InputStream;)V")) {
                         table.skippedMutation();
@@ -1883,6 +1884,10 @@ public final class Boundary {
                 if (rawStream != null && !Models.isJarResourceStream(rawStream)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+            } else if (owner.equals("java/util/concurrent/ThreadPoolExecutor")
+                    && (name.equals("allowCoreThreadTimeOut") || name.equals("allowsCoreThreadTimeOut"))) {
+                // Preserve the JDK flag on unmarked pools.
+                return (Object) originalArray.invokeExact(args);
             } else if (owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor")) {
                 // Policy flag getters/setters only on the exact JDK class; mod subclasses stay counted.
                 if (receiver.getClass() != java.util.concurrent.ScheduledThreadPoolExecutor.class) {

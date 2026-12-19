@@ -3958,7 +3958,7 @@ mod tests {
                 )
             });
             if actual != Err(format!("decaf.rt.Refused: {key}"))
-                || refused != [key.clone()]
+                || refused.as_slice() != std::slice::from_ref(&key)
                 || sorted(&calls) != sorted(&[(EXPLICIT_RUN.into(), 1), (key, 1)])
             {
                 observed.push(format!("{method} {actual:?} {calls:?} {refused:?}"));
@@ -3985,10 +3985,14 @@ mod tests {
             hotspot(&mut env, &class, "viewAfterDrop"),
             Err(format!("decaf.rt.Refused: {view}"))
         );
-        assert!(
-            bridge::with(|s| delta(&before, s.host().unknown_host_calls()))
-                .contains(&(view.to_owned(), 1))
-        );
+        let calls = bridge::with(|s| delta(&before, s.host().unknown_host_calls()));
+        for member in [
+            view,
+            "java/util/concurrent/ThreadPoolExecutor#allowCoreThreadTimeOut(Z)V",
+            "java/util/concurrent/ThreadPoolExecutor#allowsCoreThreadTimeOut()Z",
+        ] {
+            assert!(calls.contains(&(member.to_owned(), 1)), "{calls:?}");
+        }
         for (method, key, count) in [
             ("discardedRun", EXPLICIT_RUN, 2),
             ("keptRun", EXPLICIT_RUN, 1),

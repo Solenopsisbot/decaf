@@ -236,6 +236,8 @@ public final class Probe {
         var pool = Executors.newFixedThreadPool(1);
         var view = (java.util.concurrent.ThreadPoolExecutor) pool;
         discardRun(() -> runs++, pool);
+        try { view.allowCoreThreadTimeOut(false); return "setter answered"; } catch (Error e) {}
+        try { return "timeout=" + view.allowsCoreThreadTimeOut(); } catch (Error e) {}
         return "terminated=" + view.isTerminated();
     }
 
