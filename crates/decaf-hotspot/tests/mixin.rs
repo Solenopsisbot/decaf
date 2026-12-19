@@ -9524,7 +9524,7 @@ fn filtered_game_interfaces_refuse_observations() {
     rt.compile_with(&[
         ("demo/IMobCategory.java", "package demo; public interface IMobCategory { static IMobCategory of(Object value) { return (IMobCategory)value; } }"),
         ("demo/Parent.java","package demo; public interface Parent {}"),
-        ("demo/MinecraftServerExt.java","package demo; public interface MinecraftServerExt extends Parent {}"),
+        ("demo/MinecraftServerExt.java","package demo; public interface MinecraftServerExt extends Parent { default int bar() { return 42; } }"),
         ("demo/ServerLevelExt.java","package demo; public interface ServerLevelExt {}"),
         ("patch/Level.java","package patch; @org.spongepowered.asm.mixin.Mixin(net.minecraft.ServerLevel.class) public class Level implements demo.ServerLevelExt {}"),
         ("demo/Soft.java","package demo; public interface Soft {}"),
@@ -9596,6 +9596,14 @@ public class Check {
     public static void dynamicArray() { java.lang.reflect.Array.newInstance(ext, 1); }
     public static void dimensions() { java.lang.reflect.Array.newInstance(ext, 1, 2); }
     public static void dynamicCopy() { java.util.Arrays.copyOf(new Object[]{server}, 1, ext.arrayType().asSubclass(Object[].class)); }
+    public static void erasedReference() {
+        java.util.function.Function<MinecraftServerExt, Integer> ref = MinecraftServerExt::bar;
+        ((java.util.function.Function)ref).apply(server);
+    }
+    public static void erasedLambda() {
+        java.util.function.Function<MinecraftServerExt, Integer> ref = x -> x.bar();
+        ((java.util.function.Function)ref).apply(server);
+    }
     public static void caught() { try { ext.cast(server); } catch (Throwable swallowed) {} }
     public static void exact() {
         if (ext.isInstance(null) || ext.cast(null) != null || ext.isInstance("text")
@@ -9643,6 +9651,8 @@ public class Check {
         "dynamicArray",
         "dimensions",
         "dynamicCopy",
+        "erasedReference",
+        "erasedLambda",
         "caught",
     ];
     let entries: Vec<_> = checks

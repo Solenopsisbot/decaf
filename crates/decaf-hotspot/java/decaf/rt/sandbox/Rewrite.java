@@ -423,11 +423,46 @@ public final class Rewrite {
         return decaf.rt.GameMixins.added(iface) ? iface : null;
     }
 
+    // Check before invokedynamic on each evaluation. Throwing from the bootstrap
+    // itself would cache a linkage failure and lose attribution on later visits.
+    private static String filteredType(ClassDesc type) {
+        while (type.isArray()) type = type.componentType();
+        if (type.isPrimitive()) return null;
+        String name = type.descriptorString();
+        String iface = name.substring(1, name.length() - 1);
+        return decaf.rt.GameMixins.added(iface) ? iface : null;
+    }
+
+    private static String filteredSignature(MethodTypeDesc signature) {
+        for (ClassDesc parameter : signature.parameterList()) {
+            String iface = filteredType(parameter);
+            if (iface != null) return iface;
+        }
+        return filteredType(signature.returnType());
+    }
+
+    private static String filteredLambda(InvokeDynamicInstruction site) {
+        if (!isLambda(site.bootstrapMethod())) return null;
+        String iface = filteredSignature(site.typeSymbol());
+        if (iface != null) return iface;
+        for (ConstantDesc argument : site.bootstrapArgs()) {
+            iface = switch (argument) {
+                case MethodTypeDesc type -> filteredSignature(type);
+                case DirectMethodHandleDesc target -> filteredSignature(target.invocationType());
+                case ClassDesc marker -> filteredType(marker);
+                default -> null;
+            };
+            if (iface != null) return iface;
+        }
+        return null;
+    }
+
     public boolean rewrite(CodeBuilder code, CodeElement element) {
-        String component = filteredArray(element);
-        if (component != null) {
-            code.ldc(component).ldc("array").invokestatic(ClassDesc.of("decaf.rt.GameMixins"),
-                    "requireWoven", MethodTypeDesc.of(CD_void, CD_String, CD_String));
+        String filtered = element instanceof InvokeDynamicInstruction site ? filteredLambda(site) : filteredArray(element);
+        if (filtered != null) {
+            code.ldc(filtered).ldc(element instanceof InvokeDynamicInstruction ? "lambda" : "array")
+                    .invokestatic(ClassDesc.of("decaf.rt.GameMixins"),
+                            "requireWoven", MethodTypeDesc.of(CD_void, CD_String, CD_String));
         }
         // A caller compiled against an injected interface can use invokeinterface
         // without any preceding checkcast. Keep its actual verifier stack intact.
