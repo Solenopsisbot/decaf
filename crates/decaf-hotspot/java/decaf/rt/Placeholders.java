@@ -1305,7 +1305,7 @@ public final class Placeholders {
             }
             cb.withField(KEY, CD_String, ACC_PRIVATE | ACC_SYNTHETIC);
             cb.withField(CALL, CD_String, ACC_PRIVATE | ACC_SYNTHETIC);
-            if (codec) cb.withField(MAPPING, CD_Object, ACC_PRIVATE | ACC_SYNTHETIC);
+            if (codec || getter != null) cb.withField(MAPPING, CD_Object, ACC_PRIVATE | ACC_SYNTHETIC);
             for (Method method : methods.values()) {
                 String descriptor = descriptor(method);
                 String site = internal(method.getDeclaringClass()) + "#" + method.getName() + descriptor;
