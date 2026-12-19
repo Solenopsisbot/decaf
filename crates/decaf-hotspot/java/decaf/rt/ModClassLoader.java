@@ -974,6 +974,17 @@ public class ModClassLoader extends URLClassLoader {
         if (fullFields == null || !hasFabricLoader() || cm.majorVersion() < ClassFile.JAVA_8_VERSION) return next;
         return new CodeTransform() {
             FieldInstruction pending;
+            // javac can start a fluent call's line after its last argument.
+            // Preserve that metadata in the ordinary branch. A jump or a
+            // handler anywhere in the method still breaks the proof.
+            List<CodeElement> between;
+            private void emitField(CodeBuilder code, FieldInstruction field) {
+                next.accept(code, field);
+                if (between != null) {
+                    for (var element : between) next.accept(code, element);
+                    between = null;
+                }
+            }
             InvokeInstruction version;
             int integers;
             boolean bool;
@@ -1002,6 +1013,16 @@ public class ModClassLoader extends URLClassLoader {
                     next.accept(code, producer);
                 }
                 if (pending != null) {
+                    if (!pending.owner().asInternalName().equals(LOADER_IMPL)
+                            && (element instanceof java.lang.classfile.instruction.LabelTarget
+                                || element instanceof java.lang.classfile.instruction.LineNumber)) {
+                        if (linear == null) linear = straightLine(body);
+                        if (linear) {
+                            if (between == null) between = new ArrayList<>();
+                            between.add(element);
+                            return;
+                        }
+                    }
                     var field = pending;
                     pending = null;
                     boolean network = field.name().equalsString("STREAM_CODEC");
@@ -1020,7 +1041,7 @@ public class ModClassLoader extends URLClassLoader {
                                 .invokestatic(ClassDesc.of("decaf.rt.Bridge"), "tryComponentCodec",
                                         MethodTypeDesc.of(CD_boolean, CD_Object, CD_Class, CD_boolean))
                                 .ifne(done);
-                        next.accept(code, field);
+                        emitField(code, field);
                         next.accept(code, call);
                         code.labelBinding(done);
                         return;
@@ -1039,7 +1060,7 @@ public class ModClassLoader extends URLClassLoader {
                         offset[0] += field.sizeInBytes() + call.sizeInBytes();
                         return;
                     }
-                    next.accept(code, field);
+                    emitField(code, field);
                 }
                 if (element instanceof InvokeInstruction call && literalRuleSite(caller, call, integers, bool)
                         && uninterrupted()) {
@@ -1089,7 +1110,7 @@ public class ModClassLoader extends URLClassLoader {
 
             @Override
             public void atEnd(CodeBuilder code) {
-                if (pending != null) next.accept(code, pending);
+                if (pending != null) emitField(code, pending);
                 if (version != null) next.accept(code, version);
             }
         };
