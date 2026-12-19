@@ -3945,6 +3945,14 @@ mod tests {
         )
         .map_err(|_| crate::java_error(&mut env))
         .unwrap();
+        env.call_static_method(
+            "decaf/rt/sandbox/PolicyProbe",
+            "inlinePools",
+            "(Z)V",
+            &[JValue::Bool(true.into())],
+        )
+        .map_err(|_| crate::java_error(&mut env))
+        .unwrap();
         // A real single worker completes the first task before the next
         // submitted read (seen=1) and before termination (await=true ran=true).
         // Exercise both before asserting so a revert reports both stale answers.
@@ -4082,6 +4090,14 @@ mod tests {
                 }
             });
         }
+        env.call_static_method(
+            "decaf/rt/sandbox/PolicyProbe",
+            "inlinePools",
+            "(Z)V",
+            &[JValue::Bool(false.into())],
+        )
+        .map_err(|_| crate::java_error(&mut env))
+        .unwrap();
         // Probes whose interpreter answer became a refusal with #705, and the
         // counted call each refusal names. See the comment in the loop below.
         // Each probe the interpreter refuses since #705, the call it refuses, and
