@@ -502,7 +502,10 @@ fn id_argument<'v>(registry: &str, value: &'v Value) -> Option<std::borrow::Cow<
 /// Whether `id` is a vanilla block or item. `vanilla_value` answers `Some` for
 /// exactly these, so a caller that needs only that answer asks here and builds
 /// no handle (`containsKey` on the hot path).
-fn vanilla_block_or_item(registry: &str, id: &str) -> bool {
+pub(crate) fn vanilla_block_or_item(registry: &str, id: &str) -> bool {
+    if !id.starts_with("minecraft:") {
+        return false;
+    }
     match registry {
         "minecraft:block" => crate::vanilla_blocks::is_vanilla_id(id),
         "minecraft:item" => crate::vanilla_items::is_vanilla_item_id(id),
@@ -616,6 +619,33 @@ fn vanilla_value_id<'a>(registry: &str, value: &'a Value) -> Option<&'a str> {
 }
 
 impl StdHost {
+    /// 26.3 BlockItemIds.<clinit> uses create(String) for all 752 shared
+    /// names in the captured block and item tables except wheat. That factory
+    /// passes one Identifier to both keys. WHEAT_CROP pairs wheat with
+    /// wheat_seeds, and ItemIds.WHEAT constructs a separate key.
+    fn vanilla_location(&mut self, registry: &str, id: &str) -> Value {
+        let owner = if registry == "minecraft:item"
+            && id != "minecraft:wheat"
+            && crate::vanilla_blocks::is_vanilla_id(id)
+        {
+            "minecraft:block"
+        } else {
+            registry
+        };
+        self.registered_locations
+            .entry((owner.to_owned(), id.to_owned()))
+            .or_insert_with(|| host_ids::identifier_of_text(id))
+            .clone()
+    }
+
+    pub(crate) fn registered_key_location(&mut self, key: &Value) -> Option<Value> {
+        let (registry, id) = host_ids::resource_key_parts(key)?;
+        if vanilla_block_or_item(&registry, &id) {
+            return Some(self.vanilla_location(&registry, &id));
+        }
+        self.registered_locations.get(&(registry, id)).cloned()
+    }
+
     /// MappedRegistry retains the interned key. Only its live Java carrier can
     /// prove which of several equal Identifier allocations won the first intern.
     pub fn retain_block_item_location(&mut self, key: &Value, location: &Value) -> bool {
@@ -755,6 +785,9 @@ fn registry_call(
                 return Some(host.unknown_host_call(r));
             };
             if let Some(id) = vanilla_value_id(registry, value) {
+                if matches!(registry, "minecraft:block" | "minecraft:item") {
+                    return Some(Ok(host.vanilla_location(registry, id)));
+                }
                 return Some(Ok(host_ids::identifier_of_text(id)));
             }
             if registry == "minecraft:block_entity_type"
@@ -1206,6 +1239,48 @@ mod tests {
             name: name.into(),
             descriptor: descriptor.into(),
         }
+    }
+
+    #[test]
+    fn vanilla_reverse_identifiers_belong_to_the_bootstrap_keys() {
+        let mut host = StdHost::with_counted_history();
+        let get = method(
+            "getKey",
+            "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;",
+        );
+        let mut location = |registry: &str, id: &str| {
+            let key = host_ids::resource_key_named(registry, id);
+            let value = vanilla_value(registry, id).unwrap();
+            let location = host
+                .invoke_instance(&get, &crate::host_registry::registry(registry), &[value])
+                .unwrap();
+            let Value::Host(h) = location else { panic!() };
+            let Value::Host(original) = host
+                .invoke_instance(
+                    &MethodRef {
+                        owner: "net/minecraft/resources/ResourceKey".into(),
+                        name: "identifier".into(),
+                        descriptor: "()Lnet/minecraft/resources/Identifier;".into(),
+                    },
+                    &key,
+                    &[],
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(h.origin(), original.origin());
+            assert!(host.is_strongly_reachable_handle(&h));
+            h.origin()
+        };
+        let stone = location("minecraft:block", "minecraft:stone");
+        assert_eq!(stone, location("minecraft:block", "minecraft:stone"));
+        assert_eq!(stone, location("minecraft:item", "minecraft:stone"));
+        assert_ne!(
+            location("minecraft:block", "minecraft:wheat"),
+            location("minecraft:item", "minecraft:wheat")
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
     }
 
     #[test]

@@ -1060,6 +1060,7 @@ impl crate::StdHost {
             ))
             .is_some_and(|(registry, location)| {
                 crate::vanilla_registry_keys::is_static_resource_key(&registry, &location, neoforge)
+                    || crate::host_registry_holder::vanilla_block_or_item(&registry, &location)
                     // MappedRegistry retains the key as well as its Identifier.
                     || (!neoforge && self.fabric_rules.holds_key(&registry, &location))
             }),
@@ -1088,7 +1089,12 @@ impl crate::StdHost {
             HostKind::FabricStaticIdentifier => !neoforge,
             // The registration retains this Identifier instance, never another
             // fresh object with the same text.
-            HostKind::Identifier => !neoforge && self.fabric_rules.holds_identifier(handle),
+            HostKind::Identifier => {
+                (!neoforge && self.fabric_rules.holds_identifier(handle))
+                    || self.registered_locations.values().any(
+                        |value| matches!(value, Value::Host(id) if id.origin() == handle.origin()),
+                    )
+            }
             HostKind::GameRuleCategory => self.verified_rule_handle(handle),
             // GameRuleEventsImpl.VALUE_UPDATES retains the event for the session.
             HostKind::FabricEvent => !neoforge && crate::host_events::is_rule_event(handle),

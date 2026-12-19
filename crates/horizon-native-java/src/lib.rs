@@ -18262,6 +18262,7 @@ impl Host for StdHost {
                     ) => self
                         .fabric_rules
                         .key_identifier(receiver)
+                        .or_else(|| self.registered_key_location(receiver))
                         .or_else(|| host_ids::key_location(receiver)),
                     // `ResourceKey.registry()`: the registry's id.
                     (
