@@ -241,6 +241,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_current_exec_context_id as *mut c_void,
             },
             NativeMethod {
+                name: "fileEdgeNative".into(),
+                sig: "(JZ)V".into(),
+                fn_ptr: mt_file_edge as *mut c_void,
+            },
+            NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
                 sig: "(J)Z".into(),
                 fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
@@ -530,6 +535,26 @@ extern "system" fn mt_wait_in_flight_worker_natives<'l>(
     })
 }
 
+extern "system" fn mt_file_edge<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    context: i64,
+    observed: u8,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let key = if context < 0 {
+            bridge::ExecContextId::Task((context & i64::MAX) as u64)
+        } else {
+            bridge::ExecContextId::Thread(context as u64)
+        };
+        if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0)) {
+            if !matches!(fail, bridge::Fail::Inactive) {
+                bridge::reject(env, fail);
+            }
+        }
+    });
+}
+
 extern "system" fn mt_modelled_processors<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) -> i32 {
     native::boundary(&mut env, 1, |_| {
         std::thread::available_parallelism().map_or(1, |n| n.get() as i32)
@@ -630,6 +655,19 @@ extern "system" fn log_raised(mut env: JNIEnv<'_>, _: JClass<'_>, what: JString<
 fn with_model<R>(env: &mut JNIEnv<'_>, f: impl FnOnce(&mut bridge::State) -> R) -> Option<R> {
     match bridge::try_with_model(f) {
         Ok(value) => Some(value),
+        Err(fail) => {
+            bridge::reject(env, fail);
+            None
+        }
+    }
+}
+
+fn with_worker_model<R>(
+    env: &mut JNIEnv<'_>,
+    f: impl FnOnce(&mut bridge::State) -> R,
+) -> Option<R> {
+    match bridge::try_with_context_model(f) {
+        Ok(answer) => Some(answer),
         Err(fail) => {
             bridge::reject(env, fail);
             None
@@ -874,7 +912,7 @@ extern "system" fn model<'l>(
     args: JObjectArray<'l>,
 ) -> jobject {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let out = bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let mut values = Vec::new();
@@ -898,8 +936,15 @@ extern "system" fn model<'l>(
                 FILE_CALLS.fetch_add(1, Ordering::SeqCst);
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
-            let Some(answer) = with_model(env, |s| {
+            let Some(answer) = with_worker_model(env, |s| {
                 let counted_before = s.host().unknown_host_call_count();
+                let access = (files && !pure_path_call(&call)).then(|| {
+                    let ctx = s.model_context();
+                    let paths = path_operands(&call, &values)
+                        .filter_map(|p| ctx.stream_file(Some(&Value::Ref(Some(p.into())))))
+                        .collect();
+                    (paths, !ctx.read_only_file_call(&call))
+                });
                 let answer = model_answer(s, &call, files, values);
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
@@ -909,12 +954,16 @@ extern "system" fn model<'l>(
                     // Fileio round 11: a listing's filter is the mod's object, which the
                     // interpreter classifies `Other` (its counted listing sets the epoch); the
                     // bridge sends only that there is one, so it gives the tier here.
+                    bridge::attribute_member(s, &call);
                     let tier = if listing_call(&call) && filtered {
                         OperandTier::Other
                     } else {
                         OperandTier::JdkData
                     };
                     s.model_context().note_counted_call(&call, tier);
+                }
+                if let Some((paths, write)) = access {
+                    s.file_access(paths, write);
                 }
                 answer
             }) else {
@@ -1067,7 +1116,7 @@ extern "system" fn io<'l>(
 ) -> jobject {
     FILE_CALLS.fetch_add(1, Ordering::SeqCst);
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
-    let out = native::boundary(&mut env, std::ptr::null_mut(), |env| {
+    let out = bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
         let result = (|| -> jni::errors::Result<JObject<'l>> {
             let call = member(env, owner, name, desc)?;
             let receiver: Option<String> = if receiver.is_null() {
@@ -1095,7 +1144,7 @@ extern "system" fn io<'l>(
                 }
             };
             // A poisoned session refuses (lazyjars): the streams answer from its model.
-            let Some(outcome) = with_model(env, |s| {
+            let Some(outcome) = with_worker_model(env, |s| {
                 // `<session>|<marker>`: a marker from another session names nothing here.
                 let session = s.stream_session;
                 let ours = |text: &str| {
@@ -1130,22 +1179,52 @@ extern "system" fn io<'l>(
                         }
                     },
                 };
-                stream_call(s, access, &call, receiver, &forgotten, &operands).map(
-                    |(answer, copies)| {
-                        let answer = match answer {
-                            // A stream marker goes back to Java with this session's number.
-                            IoAnswer::Text(marker)
-                                if access == IO_CONSTRUCTOR
-                                    || (access == IO_STATIC
-                                        && call.descriptor.ends_with("Stream;")) =>
-                            {
-                                IoAnswer::Text(format!("{session}|{marker}"))
+                let path = match &receiver {
+                    Some(Value::Host(h)) => s.model_context().stream_file_of(h.key()),
+                    None if matches!(access, IO_CONSTRUCTOR | IO_STATIC) => {
+                        match operands.first() {
+                            Some(Operand::Value(value)) => {
+                                s.model_context().stream_file(Some(value))
                             }
-                            other => other,
-                        };
-                        (answer, copies)
-                    },
-                )
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let before = s.host().unknown_host_call_count();
+                let result = stream_call(s, access, &call, receiver, &forgotten, &operands);
+                if s.host().unknown_host_call_count() > before {
+                    bridge::attribute_member(s, &call);
+                }
+                if let Some(path) = path {
+                    let writes = matches!(access, IO_POISON | IO_SCOPED)
+                        || matches!(
+                            call.name.as_str(),
+                            "write"
+                                | "append"
+                                | "flush"
+                                | "truncate"
+                                | "newOutputStream"
+                                | "newBufferedWriter"
+                        )
+                        || (access == IO_CONSTRUCTOR
+                            && (call.owner.contains("Output") || call.owner.contains("Writer")));
+                    s.file_access(vec![path], writes);
+                }
+                result.map(|(answer, copies)| {
+                    let answer = match answer {
+                        // A stream marker goes back to Java with this session's number.
+                        IoAnswer::Text(marker)
+                            if access == IO_CONSTRUCTOR
+                                || (access == IO_STATIC
+                                    && call.descriptor.ends_with("Stream;")) =>
+                        {
+                            IoAnswer::Text(format!("{session}|{marker}"))
+                        }
+                        other => other,
+                    };
+                    (answer, copies)
+                })
             }) else {
                 return Ok(JObject::null());
             };

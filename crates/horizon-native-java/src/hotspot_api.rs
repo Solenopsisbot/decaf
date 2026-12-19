@@ -839,6 +839,11 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// Use the interpreter's read classification for cross-thread file ordering.
+    pub fn read_only_file_call(&self, call: &MethodRef) -> bool {
+        crate::io_epoch::read_only_file_member(&call.owner, &call.name)
+    }
+
     /// Whether a stream other than `except` is open over `path`: Java gives each its own
     /// position and buffer, which one shared model sink cannot follow.
     fn stream_open_on(&self, path: &str, except: Option<&str>) -> bool {

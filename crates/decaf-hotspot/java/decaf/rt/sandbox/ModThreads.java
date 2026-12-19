@@ -107,6 +107,7 @@ public final class ModThreads {
     private static native boolean waitInFlightWorkerNatives(long timeoutMs);
 
     private static native int modelledProcessorsNative();
+    private static native void fileEdgeNative(long context, boolean observed);
 
     // ---- Constants & budgets ----------------------------------------------------------------
 
@@ -1712,6 +1713,7 @@ public final class ModThreads {
                     tag.exit = WorkerExit.snapshot(tag);
                 };
                 Thread t = actual.newThread(guarded);
+                fileEdgeNative(threadKey, false);
                 if (t == null) {
                     HARD_WORKER_COUNT.decrementAndGet();
                     return null;
@@ -1894,6 +1896,7 @@ public final class ModThreads {
         long taskId = NEXT_TASK_ID.getAndIncrement();
         TrackedTask task = new TrackedTask(currentSessionId, taskId, origin, upstreams, observesUpstreams);
         inheritObservations(taskContextId(taskId));
+        fileEdgeNative(taskContextId(taskId), false);
         synchronized (STATE_LOCK) {
             checkAccepting();
             task.started.set(hasBody);
@@ -2081,6 +2084,7 @@ public final class ModThreads {
                     merged.merge(next.sessionId, out);
                     observed.addAll(out.observedFutures);
                 }
+                fileEdgeNative(next.rawThread == null ? taskContextId(next.taskId) : next.rawThreadKey, true);
                 next.completedObserved.set(true);
             }
             if (external || !next.observesUpstreams) continue;
@@ -2481,6 +2485,7 @@ public final class ModThreads {
             TrackedTask task = newTrackedTask(tag.origin, List.of(), false, false);
             task.rawThread = t;
             task.rawThreadKey = tag.threadKey;
+            fileEdgeNative(tag.threadKey, false);
             Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
             if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(tag.threadKey, inherited);
             t.setUncaughtExceptionHandler(makeWorkerUeh());
@@ -2580,6 +2585,7 @@ public final class ModThreads {
         ThreadTag tag = new ThreadTag(sid, threadKey, origin);
         TrackedTask task = newTrackedTask(origin, List.of(), false, true);
         task.rawThreadKey = threadKey;
+        fileEdgeNative(threadKey, false);
         Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
         if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(threadKey, inherited);
 

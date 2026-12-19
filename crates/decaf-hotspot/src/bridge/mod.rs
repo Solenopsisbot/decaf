@@ -24,6 +24,7 @@ mod routes;
 mod server_views;
 mod stream_captures;
 mod transfer;
+mod worker_files;
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -108,6 +109,7 @@ impl From<jni::errors::Error> for Fail {
 
 pub struct State {
     pub backend: Backend,
+    file_order: worker_files::FileOrder,
     facts: Arc<Facts>,
     routes: Routes,
     handles: Handles,
@@ -2164,6 +2166,7 @@ impl State {
             facts,
             routes,
             handles: Handles::default(),
+            file_order: Default::default(),
             // Array keys do not name jar objects or raise the object allocation floor.
             next_java_array: (usize::MAX / 2) + 1,
             enum_values: HashMap::new(),
