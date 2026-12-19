@@ -210,8 +210,20 @@ public class Order {
     public static class Z implements DedicatedServerModInitializer {
         public void onInitializeServer() { add(this, "z"); }
     }
-    public static void normal() { if (!order.equals("abz")) throw new AssertionError(order); }
-    public static void check() {
+    static void resource(String path, char expected) throws Exception {
+        try (var in = Order.class.getResourceAsStream(path)) {
+            int first = in.read();
+            if (first != expected) throw new AssertionError(path + " first " + first);
+        }
+    }
+    public static void normal() throws Exception {
+        if (!order.equals("abz")) throw new AssertionError(order);
+        resource("/shared.txt", 'a');
+        resource("/nested.txt", 'b');
+    }
+    public static void check() throws Exception {
+        resource("/shared.txt", 'z');
+        resource("/nested.txt", order.indexOf('b') < order.indexOf('z') ? 'b' : 'z');
         throw new AssertionError("OBSERVED " + order + "/" + System.getProperty("fabric.debug.loadLate") + "/");
     }
 }"#,
@@ -225,7 +237,7 @@ public class Order {
     let beta = jar(
         json!({"schemaVersion":1,"id":"beta","version":"1","provides":["alias"],
                "entrypoints":{"server":["Order$B"]}}),
-        vec![file("Order$B.class")],
+        vec![file("Order$B.class"), ("nested.txt", b"beta".to_vec())],
     );
     let zeta = work.0.join("zeta.jar");
     let root = jar(
@@ -236,6 +248,8 @@ public class Order {
             file("Order.class"),
             file("Order$Z.class"),
             ("beta.jar", beta),
+            ("shared.txt", b"zeta".to_vec()),
+            ("nested.txt", b"zeta".to_vec()),
         ],
     );
     fs::write(&zeta, root).unwrap();
@@ -245,13 +259,23 @@ public class Order {
         jar(
             json!({"schemaVersion":1,"id":"alpha","version":"1","depends":{"zeta":"*"},
                "entrypoints":{"server":["Order$A"]}}),
-            vec![file("Order$A.class")],
+            vec![file("Order$A.class"), ("shared.txt", b"alpha".to_vec())],
         ),
     )
     .unwrap();
     let jars: &[&Path] = &[&zeta, &alpha];
     let normal = launch(&rt, jars, "server,normal", false);
     assert_eq!(normal["verdict"], "ran-clean", "{normal}");
+    for value in ["", "missing", "alias", "zeta"] {
+        let report = launch_with_args(
+            &rt,
+            jars,
+            "server,normal",
+            false,
+            &["--fabric-load-late", value],
+        );
+        assert_eq!(report["verdict"], "ran-clean", "{value:?}: {report}");
+    }
     for (value, expected) in [
         ("alpha", "bza"),
         ("alpha,beta", "zab"),

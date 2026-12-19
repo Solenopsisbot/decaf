@@ -1157,7 +1157,7 @@ fn resolve(
     steps.mark("nested");
     // Loader 0.20.1 applies fabric.debug.loadLate after resolution and before freeze.
     // A nested provider moves independently of its origin. Keep each URL, owner set
-    // and container together. The default launch retains its original class path.
+    // and container together. Even without a move, Knot gets the resolver's ID order.
     let late = config
         .load_late
         .as_deref()
@@ -1165,18 +1165,11 @@ fn resolve(
     let mut nested: Vec<bool> = (0..providers.len())
         .map(|i| i >= root_paths.len())
         .collect();
-    let moved = late.as_ref().filter(|rank| {
-        providers.iter().any(|jar| {
-            jar.fabric_id
-                .as_deref()
-                .is_some_and(|id| rank.contains_key(id))
-        })
-    });
-    if let Some(rank) = moved {
+    {
         let mut order: Vec<usize> = (0..providers.len()).collect();
         order.sort_by_key(|&i| {
             let id = providers[i].fabric_id.as_deref().unwrap_or_default();
-            (rank.get(id).copied(), id)
+            (late.as_ref().and_then(|rank| rank.get(id).copied()), id)
         });
         let mut destination = vec![0; order.len()];
         for (i, old) in order.into_iter().enumerate() {
@@ -1198,7 +1191,7 @@ fn resolve(
     }
     config.configure_plugins(providers.iter_mut());
     let primary = &providers[0];
-    let mut nodes = providers
+    let nodes = providers
         .iter()
         .enumerate()
         .map(|(url, jar)| {
@@ -1207,12 +1200,6 @@ fn resolve(
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // ModResolver sorts selected providers by id; entrypoints run in this order (below). The
-    // dependency plan uses it as its tie break. A universal archive contributes only its
-    // Fabric identity.
-    if moved.is_none() {
-        nodes.sort_by(|(_, a), (_, b)| a.fabric_id.cmp(&b.fabric_id));
-    }
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
