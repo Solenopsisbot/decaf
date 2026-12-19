@@ -5467,24 +5467,35 @@ public class {name}Nf {{
 
     for stage in ["main", "neoforge"] {
         // Only the pinned Fabric surface can authenticate the exact EMPTY singleton.
-        // A generated lookalike must count the read and refuse at the constructor.
+        // The synthetic field stays counted. The Fabric host refuses its use,
+        // while the NeoForge constructor fallback also counts the discarded call.
         let unpinned = run_case(
             "R13Unpinned",
             stage,
             "new ItemStackTemplate(Items.STONE.builtInRegistryHolder(), 2, DataComponentPatch.EMPTY);",
         );
         let empty = "net/minecraft/core/component/DataComponentPatch#EMPTYLnet/minecraft/core/component/DataComponentPatch;";
-        assert_eq!(
-            hotspot_counts(&unpinned),
-            [(empty.to_owned(), 1)],
-            "{unpinned}"
-        );
-        assert!(
-            unpinned["failed"][0].as_str().is_some_and(|failure| {
-                failure.contains("ItemStackTemplate#<init>") && failure.contains(empty)
-            }),
-            "{unpinned}"
-        );
+        let ctor = "net/minecraft/world/item/ItemStackTemplate#<init>(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentPatch;)V";
+        if stage == "main" {
+            assert_eq!(
+                hotspot_counts(&unpinned),
+                [(empty.to_owned(), 1)],
+                "{unpinned}"
+            );
+            assert!(
+                unpinned["failed"][0]
+                    .as_str()
+                    .is_some_and(|failure| failure.contains(ctor) && failure.contains(empty)),
+                "{unpinned}"
+            );
+        } else {
+            assert_eq!(
+                hotspot_counts(&unpinned),
+                [(empty.to_owned(), 1), (ctor.to_owned(), 1)],
+                "{unpinned}"
+            );
+            assert_eq!(unpinned["verdict"], "ran-hollow", "{unpinned}");
+        }
 
         let hs = run_case("R13Main", stage, main_body);
         assert_eq!(
