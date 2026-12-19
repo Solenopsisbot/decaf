@@ -319,6 +319,9 @@ public final class DfuCodecs {
         Object identifierCodec;
         Object vec3iCodec;
         Object nonNegativeIntCodec;
+        Object floatCodec;
+        Object floatDefault;
+        long floatEpoch;
         Object intProvidersCodec;
         Object blockPredicateCodec;
         Object singlePoolElementTemplateCodec;
@@ -440,6 +443,36 @@ public final class DfuCodecs {
             state.tagCodec = receiver;
             state.tagEpoch = epoch;
         }
+    }
+
+    // The two producers remain opaque. Their identities are useful only
+    // together at a verified literal registration. No keys authorize use.
+    private static void observeFloatFactory(Object value, long epoch, boolean codec) {
+        if (Driver.loader == null || value == null) return;
+        var s = session();
+        synchronized (s.countedCodecFields) {
+            if (codec) {
+                s.floatCodec = value;
+                s.floatEpoch = epoch;
+                s.floatDefault = null;
+            } else if (s.floatCodec != null && s.floatEpoch == epoch) {
+                s.floatDefault = value;
+            }
+        }
+    }
+
+    static boolean consumeFloatPair(Object codec, Object fallback) {
+        SessionSlot slot = activeSession;
+        if (slot == null || slot.loader() != Driver.loader || codec == null || fallback == null) return false;
+        var s = slot.state();
+        long epoch;
+        synchronized (s.countedCodecFields) {
+            if (s.floatCodec != codec || s.floatDefault != fallback) return false;
+            epoch = s.floatEpoch;
+            s.floatCodec = null;
+            s.floatDefault = null;
+        }
+        return epoch == Carriers.factsEpoch();
     }
 
     static boolean admittedTagCodec(Object receiver) {

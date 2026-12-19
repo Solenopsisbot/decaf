@@ -786,6 +786,8 @@ public class ModClassLoader extends URLClassLoader {
                         String mName = mm.methodName().stringValue();
                         String source = cls + "#" + mName;
                         String merged = mixinMergedOwner(mm);
+                        var floats = merged != null || localImplementation(cls) || !libraries.isEmpty()
+                                ? Set.<Integer>of() : floatFields(cls, mm);
                         Rewrite.setMethodOriginClass(merged != null ? merged : cls);
                         boolean wrapCallback = pluginCallback(mm);
                         var pair = pairRegistration(cm, mm);
@@ -829,6 +831,11 @@ public class ModClassLoader extends URLClassLoader {
                                         }
                                         if (siteOffset == tagMapping && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, null, "tagMapping");
+                                            return;
+                                        }
+                                        if (coe instanceof InvokeInstruction call && !floats.isEmpty()
+                                                && floats.contains(siteOffset)) {
+                                            emitFloatOptional(cob, call);
                                             return;
                                         }
                                         if (pair != null && siteOffset == pair.mapping
@@ -1492,6 +1499,82 @@ public class ModClassLoader extends URLClassLoader {
                     || !fn.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")) return -1;
         }
         return code.codeLength() - map.sizeInBytes() - put.sizeInBytes() - 1;
+    }
+
+    private static final String FLOAT_PROVIDERS = "net/minecraft/util/valueproviders/FloatProviders";
+    private static final String CONSTANT_FLOAT = "net/minecraft/util/valueproviders/ConstantFloat";
+
+    private static boolean floatLiteral(Instruction ins, float expected) {
+        return ins instanceof java.lang.classfile.instruction.ConstantInstruction c
+                && Float.valueOf(expected).equals(c.constantValue());
+    }
+
+    // Only these literal tuples have a non-null receiver witness on the
+    // pinned surface. A computed float could itself be a counted result.
+    private Set<Integer> floatFields(String caller, MethodModel method) {
+        if (fullFields == null || !hasFabricLoader()
+                || !method.methodType().equalsString("(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)"
+                        + "Lcom/mojang/datafixers/kinds/App;")
+                || method.flags().flagsMask() != (ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC)
+                || !(method.code().orElse(null) instanceof CodeAttribute code) || !straightLine(code)
+                || !isShim(FLOAT_PROVIDERS) || !isShim(CONSTANT_FLOAT)
+                || definesItself(DFU_CODEC) || definesItself(DFU_MAP_CODEC)) return Set.of();
+        var ins = new ArrayList<Instruction>();
+        var sites = new HashSet<Integer>();
+        int offset = 0;
+        for (var element : code) {
+            if (!(element instanceof Instruction i)) continue;
+            int bci = offset;
+            offset = advanceOffset(offset, i);
+            ins.add(i);
+            int n = ins.size() - 9;
+            if (n < 0 || !codecCall(i, Opcode.INVOKEVIRTUAL, false, DFU_MAP_CODEC, "forGetter",
+                    "(Ljava/util/function/Function;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;")) continue;
+            var tail = ins.subList(n, n + 9);
+            if (!floatLiteral(tail.get(0), 0f)
+                    || !(floatLiteral(tail.get(1), 2f)
+                            && (floatLiteral(tail.get(4), 1f) || floatLiteral(tail.get(4), 0.05f))
+                            || floatLiteral(tail.get(1), 30f) && floatLiteral(tail.get(4), 1f))
+                    || !codecCall(tail.get(2), Opcode.INVOKESTATIC, false, FLOAT_PROVIDERS, "codec", "(FF)" + TAG_CODEC)
+                    || !(tail.get(3) instanceof java.lang.classfile.instruction.ConstantInstruction name)
+                    || !(name.constantValue() instanceof String)
+                    || !codecCall(tail.get(5), Opcode.INVOKESTATIC, false, CONSTANT_FLOAT, "of", "(F)L" + CONSTANT_FLOAT + ";")
+                    || !codecCall(tail.get(6), Opcode.INVOKEINTERFACE, true, DFU_CODEC, "optionalFieldOf",
+                            Placeholders.OPTIONAL_DEFAULT)
+                    || !(tail.get(7) instanceof InvokeDynamicInstruction getter) || !isLambda(getter)
+                    || !getter.bootstrapMethod().methodName().equals("metafactory")
+                    || !getter.name().equalsString("apply")
+                    || !getter.typeSymbol().descriptorString().equals("()Ljava/util/function/Function;")
+                    || getter.bootstrapArgs().size() != 3
+                    || !(getter.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)
+                    || target.kind() != DirectMethodHandleDesc.Kind.STATIC
+                    || !target.owner().descriptorString().equals("L" + caller + ";")
+                    || !target.lookupDescriptor().equals("(L" + caller + ";)Lnet/minecraft/util/valueproviders/FloatProvider;"))
+                continue;
+            for (var op : tail) {
+                if (needsCustomRewrite(op) || tweakPlan(caller, op) != null) return Set.of();
+                if (op instanceof InvokeInstruction call && (sandbox.needsInvoke(call) || sandbox.fastNeeds(call)
+                        || fullFields.routedOwner(call) != null)) {
+                    return Set.of();
+                }
+            }
+            sites.add(bci - getter.sizeInBytes() - tail.get(6).sizeInBytes());
+        }
+        return sites;
+    }
+
+    private static void emitFloatOptional(CodeBuilder code, InvokeInstruction call) {
+        int fallback = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int name = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        int receiver = code.allocateLocal(java.lang.classfile.TypeKind.REFERENCE);
+        var ordinary = code.newLabel();
+        var end = code.newLabel();
+        code.astore(fallback).astore(name).astore(receiver).aload(receiver).aload(name).aload(fallback)
+                .invokestatic(ClassDesc.of("decaf.rt.Placeholders"), "floatOptional",
+                        MethodTypeDesc.of(CD_Object, CD_Object, CD_String, CD_Object))
+                .dup().ifnull(ordinary).checkcast(call.typeSymbol().returnType()).goto_(end)
+                .labelBinding(ordinary).pop().aload(receiver).aload(name).aload(fallback).with(call);
+        code.labelBinding(end);
     }
 
     private static final String DFU_CODEC = "com/mojang/serialization/Codec";

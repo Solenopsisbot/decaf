@@ -6621,7 +6621,7 @@ impl State {
                 supplier,
             ));
         }
-        Ok(produced(&route, id, stored, answer))
+        Ok(produced(self, &route, id, stored, answer))
     }
 
     /// `InterModComms.getMessages(key[, predicate])`. The queue is the host's
@@ -7658,6 +7658,8 @@ pub(crate) enum Produced<'l> {
     /// A counted static read. Encode the ordinary #705 placeholder before
     /// checking its route for a long-lived Holder or an admitted Codec.
     CountedStaticField(Value, Arc<str>, i32),
+    /// A separately counted codec factory or its separately counted default.
+    CountedFloatFactory(Value, Arc<str>, bool),
     /// A fresh EnumCodec. Verify the factory and linked object after encoding.
     FromEnum(Value, Arc<str>, JObject<'l>),
     /// This one MapCodec field needs a normally constructed placeholder.
@@ -7744,7 +7746,50 @@ const FROM_ENUM: &str =
 /// A route's answer, ready to encode. `receiver` is the handle the call read (0 for a static
 /// field) when the route answers a stored field's `String` and the receiver has a handle; that
 /// answer is then encoded once per receiver, so repeated reads are one Java object.
-fn produced<'l>(route: &Route, id: i32, receiver: Option<i64>, answer: Value) -> Produced<'l> {
+fn produced<'l>(
+    state: &State,
+    route: &Route,
+    id: i32,
+    receiver: Option<i64>,
+    answer: Value,
+) -> Produced<'l> {
+    // One immediately adjacent record registration may retain these two
+    // unknown results. Keep the underlying producers separately counted.
+    if route.kind == RouteKind::Static
+        && matches!(
+            route.member.owner.as_str(),
+            "net/minecraft/util/valueproviders/FloatProviders"
+                | "net/minecraft/util/valueproviders/ConstantFloat"
+        )
+        && matches!(&answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
+            && h.key() == placeholder_key(&route.member))
+        && state.pinned_fabric_surface()
+        && let Some(method) = state.facts.try_member(id as usize)
+        && method.owner == route.member.owner
+        && method.name == route.member.name
+        && method.desc == route.member.descriptor
+        && !method.field
+        && method.is_static
+        && matches!(
+            (method.owner, method.name, method.desc),
+            (
+                "net/minecraft/util/valueproviders/FloatProviders",
+                "codec",
+                "(FF)Lcom/mojang/serialization/Codec;"
+            ) | (
+                "net/minecraft/util/valueproviders/ConstantFloat",
+                "of",
+                "(F)Lnet/minecraft/util/valueproviders/ConstantFloat;"
+            )
+        )
+    {
+        return Produced::CountedFloatFactory(
+            answer,
+            Arc::clone(&route.result),
+            method.name == "codec",
+        );
+    }
+
     if route.kind == RouteKind::StaticField
         && matches!(
             route.member.descriptor.as_str(),
@@ -8570,6 +8615,7 @@ fn native_object<'l>(
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = decaf_hotspot::native::boundary(env, std::ptr::null_mut(), |env| {
         let mut stream = None;
+        let mut float_factory = None;
         let (answer, ty, pin, counted_static_field) = match retrying(env, call) {
             Ok(Produced::FromEnum(value, ty, supplier)) => {
                 if !env
@@ -8612,6 +8658,10 @@ fn native_object<'l>(
             Ok(Produced::Value(answer, ty)) => (answer, ty, false, None),
             Ok(Produced::LoaderDirectory(answer, ty)) => (answer, ty, true, None),
             Ok(Produced::CountedStaticField(answer, ty, id)) => (answer, ty, false, Some(id)),
+            Ok(Produced::CountedFloatFactory(answer, ty, codec)) => {
+                float_factory = Some(codec);
+                (answer, ty, false, None)
+            }
             Ok(Produced::CountedWeighted(answer, source, epoch)) => {
                 return match weighted_placeholder(env, answer, source, epoch) {
                     Ok(object) => object.into_raw(),
@@ -8847,6 +8897,29 @@ fn native_object<'l>(
         };
         match retrying(env, |state, env| {
             let object = state.encode_value(env, answer.clone(), &ty)?;
+            if let Some(codec) = float_factory
+                && state.pinned_fabric_surface()
+                && let Some(id) = state.handles.id(&answer)
+                && !state.handles.java_origin(id)
+                && !object.is_null()
+            {
+                let bound = state.object_for(env, id)?;
+                let same = env.is_same_object(&bound, &object)?;
+                env.delete_local_ref(bound)?;
+                if same {
+                    env.call_static_method(
+                        "decaf/rt/DfuCodecs",
+                        "observeFloatFactory",
+                        "(Ljava/lang/Object;JZ)V",
+                        &[
+                            JValue::Object(&object),
+                            JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
+                            JValue::Bool(codec.into()),
+                        ],
+                    )?;
+                }
+            }
+
             if let Some(route) = counted_static_field {
                 state.admit_counted_static_field(env, route, &answer, &object)?;
             }

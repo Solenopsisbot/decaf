@@ -288,6 +288,63 @@ public final class Placeholders {
         }
     }
 
+    static final String OPTIONAL_DEFAULT =
+            "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
+
+    // The actual DFU default creates OptionalFieldCodec and captures the
+    // fallback in MapCodec.xmap. Retain this privately. Even decoding the
+    // empty record through it could otherwise expose the counted fallback.
+    private record FloatOptional(MethodHandle capture, Field data) {
+        static final FloatOptional PLAN = plan();
+
+        private static FloatOptional plan() {
+            var list = ListPlan.PLAN;
+            var ctor = CountedMapCodecPlan.CTOR;
+            if (list == null || ctor == null) return null;
+            try {
+                String pkg = "com.mojang.serialization.";
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                if (!Carriers.pinnedClass(Class.forName(pkg + "MapEncoder$1", false, parent),
+                            "d203c994bb7e9a620b6c99a3f688b3640ef9be28ab199bbf0b66d71f8dd798a9")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapEncoder$2", false, parent),
+                            "ae08cacd050c6eb0c2182341cacc8f2e0276c47444129541d41e3eabf1ef4cef")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapDecoder$4", false, parent),
+                            "d4b3f48fa6ae7a1bb64ae1acf75a9cedc76abec730d0275dcfe446da5dbf7b48")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapDecoder$3", false, parent),
+                            "478171a217506e1a6af19104c94cc852dbda52af28b2321f7877c7c3ca07d169")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapEncoder$Implementation", false, parent),
+                            "d4cb4920cbaf6983c15f956e688aaa0e0506d8665335f46c22b4ffcd18f4b10d")
+                        || !Carriers.pinnedClass(Class.forName(pkg + "MapDecoder$Implementation", false, parent),
+                            "3690b55df11443d981e0a5598e3cd680a95d428c086a4c3dbbf56fb4f95c9173")) return null;
+                Class<?> carrier = list.data().getDeclaringClass();
+                MethodHandle capture = MethodHandles.privateLookupIn(carrier, MethodHandles.lookup())
+                        .findSpecial(list.codec(), "optionalFieldOf",
+                                MethodType.fromMethodDescriptorString(OPTIONAL_DEFAULT, parent), carrier);
+                Field data = ctor.getDeclaringClass().getDeclaredField(MAPPING);
+                data.setAccessible(true);
+                return new FloatOptional(capture, data);
+            } catch (Exception | LinkageError unavailable) {
+                return null;
+            }
+        }
+    }
+
+    /** Injected at an audited record builder registration, just before forGetter. */
+    public static Object floatOptional(Object leaf, String name, Object fallback) throws Throwable {
+        if (!(leaf instanceof Placeholder) || !isPlaceholder(fallback)
+                || !DfuCodecs.consumeFloatPair(leaf, fallback)) return null;
+        var p = FloatOptional.PLAN;
+        if (p == null || leaf.getClass() != ListPlan.PLAN.data().getDeclaringClass()) return null;
+        Object captured = p.capture().invoke(leaf, name, fallback);
+        String owner = "com/mojang/serialization/Codec";
+        String call = owner + "#optionalFieldOf" + OPTIONAL_DEFAULT;
+        decaf.rt.sandbox.Boundary.countTrusted(owner, "optionalFieldOf", OPTIONAL_DEFAULT);
+        Object result = makeCountedMapCodec(key(owner, "optionalFieldOf", OPTIONAL_DEFAULT), call);
+        if (result == null) throw Refused.alreadyCounted(usedText(call, call));
+        p.data().set(result, captured);
+        return result;
+    }
+
     private static Object make(Class<?> declared, String key, String call, boolean shim) {
         try {
             Plan plan = (shim ? SHIM_PLANS : PLANS).get(declared);

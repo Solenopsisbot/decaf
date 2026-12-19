@@ -7917,8 +7917,149 @@ public class LootFields {{
     }
 }
 
+/// Both unknown inputs and the default-valued registration count separately.
+/// Even an absent input would read a counted fallback, so it must refuse.
+#[test]
+fn counted_float_defaults_are_getter_registrations_only() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-float-defaults";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    fs::create_dir_all(s.dir.join(tag)).unwrap();
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    let launch = |name, (max, fallback): (&str, &str), use_site: &str, surface: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/FloatFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.*;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.util.valueproviders.*;
+public class FloatFields {{
+    public FloatFields() {{}}
+    private FloatFields(FloatProvider a, FloatProvider b, FloatProvider c) {{ throw new AssertionError("eager constructor"); }}
+    private static FloatProvider getter(FloatFields v) {{ throw new AssertionError("eager getter"); }}
+    private static float limit() {{ return 2f; }}
+    private static MapCodec<FloatFields> fields() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, {max})).optionalFieldOf("a", ConstantFloat.of({fallback})).forGetter(FloatFields::getter),
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, 2f)).optionalFieldOf("b", ConstantFloat.of(0.05f)).forGetter(FloatFields::getter),
+            ((Codec<FloatProvider>) FloatProviders.codec(0f, 30f)).optionalFieldOf("c", ConstantFloat.of(1f)).forGetter(FloatFields::getter)
+        ).apply(i, FloatFields::new));
+    }}
+    public void onInitialize() {{
+        {use_site}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(
+            s,
+            "main",
+            surface,
+            &run_cp,
+            "-Ddecaf.rewrite.cache=off",
+            &jar,
+        )
+    };
+    let args = ("2f", "1f");
+    for (name, code, passes) in [
+        (
+            "float_register",
+            r#"if (fields() == null) throw new AssertionError();"#,
+            true,
+        ),
+        (
+            "float_keys",
+            "fields().keys(JavaOps.INSTANCE).toList();",
+            false,
+        ),
+        (
+            "float_missing",
+            "fields().codec().parse(JavaOps.INSTANCE, java.util.Map.of());",
+            false,
+        ),
+        (
+            "float_present",
+            r#"fields().codec().parse(JavaOps.INSTANCE, java.util.Map.of("a", 1f));"#,
+            false,
+        ),
+    ] {
+        let report = launch(name, args, code, &facts);
+        let failed = report["failed"].as_array().unwrap();
+        if passes {
+            assert!(failed.is_empty(), "{name}: {report}");
+        } else {
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            assert!(failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call com/mojang/serialization/Codec#optionalFieldOf"), "{name}: {report}");
+        }
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 3, "{name}: {report}");
+        for member in [
+            "FloatProviders#codec(FF)",
+            "ConstantFloat#of(F)",
+            "Codec#optionalFieldOf",
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 3),
+                "{name}: {report}"
+            );
+        }
+    }
+    for (name, args, code, surface) in [
+        ("float_surface", args, "fields();", &changed),
+        ("float_computed", ("limit()", "1f"), "fields();", &facts),
+        ("float_range", ("3f", "1f"), "fields();", &facts),
+        ("float_other_default", ("2f", "0f"), "fields();", &facts),
+        (
+            "float_escape",
+            args,
+            r#"var field = FloatProviders.codec(0f, 2f).optionalFieldOf("x", ConstantFloat.of(1f));"#,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, args, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        assert!(failed[0].as_str().unwrap().contains(
+                "unknown value from counted host call net/minecraft/util/valueproviders/FloatProviders#codec(FF)"), "{name}: {report}");
+        let counts = hotspot_counts(&report);
+        assert_eq!(counts.len(), 2, "{name}: {report}");
+        for member in ["FloatProviders#codec(FF)", "ConstantFloat#of(F)"] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(key, n)| key.contains(member) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
-/// just captures the getter. No other producer receives this placeholder.
+/// just captures the getter. Other MapCodec fields still refuse on read.
 #[test]
 fn counted_structure_settings_map_codec_registers_only_its_final_getter() {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {

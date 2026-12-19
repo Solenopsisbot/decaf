@@ -394,7 +394,7 @@ macro_rules! lane {
                     }
                 }
                 // The receiver arrives as its handle ID (0 for a static field).
-                Ok(super::produced(&route, id, Some(recv), answer))
+                Ok(super::produced(s, &route, id, Some(recv), answer))
             })
         }
     }
