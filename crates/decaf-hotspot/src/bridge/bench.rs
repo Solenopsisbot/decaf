@@ -2351,18 +2351,11 @@ mod tests {
                         .unwrap();
                     let actual_class = env.get_object_class(&value).unwrap();
                     assert!(env.is_same_object(&actual_class, &expected_class).unwrap());
-                    let path = env
-                        .new_string(format!("{prefix}{step}copper_chest"))
-                        .unwrap();
-                    let id = env
-                        .call_static_method(
-                            "net/minecraft/resources/Identifier",
-                            "withDefaultNamespace",
-                            "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
-                            &[JValue::Object(&path)],
-                        )
-                        .and_then(|v| v.l())
-                        .map_err(|_| crate::java_error(env))?;
+                    let id = with(|state| state.backend.host().invoke(
+                        &route("net/minecraft/resources/Identifier","fromNamespaceAndPath","(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",RouteKind::Static).member,
+                        &[Value::Ref(Some("minecraft".into())),Value::Ref(Some(format!("{prefix}{step}copper_chest")))]
+                    ).unwrap());
+                    let id=super::super::java_for_or_why(env,id,"Lnet/minecraft/resources/Identifier;")?;
                     let registered = env
                         .call_method(
                             &registry,
