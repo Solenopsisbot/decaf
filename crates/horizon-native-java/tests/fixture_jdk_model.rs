@@ -689,9 +689,11 @@ fn interface_method_references_dispatch_on_the_provider() {
 
 #[test]
 fn a_stream_iterator_walks_its_elements() {
+    // `List.of(..).stream().map(..).iterator()` is pulled one element at a
+    // time (`stream_iterator.rs`); Java's answer, nothing counted.
     let fixture = Fixture::build("stream-iterator");
     let mut host = fixture.jar.seed_host(StdHost::new());
-    let error = fixture
+    let text = fixture
         .jar
         .invoke_method(
             "demo/Probe",
@@ -700,12 +702,9 @@ fn a_stream_iterator_walks_its_elements() {
             None,
             &mut host,
         )
-        .unwrap_err();
-    assert!(
-        matches!(error, horizon_native_java::NativeError::UnknownValueUsed { ref call } if call.name == "iterator"),
-        "{error:?}"
-    );
-    assert!(host.unknown_host_call_count() > 0);
+        .unwrap();
+    assert_eq!(text, horizon_native_java::Value::Ref(Some("xxyy".into())));
+    assert_eq!(host.unknown_host_call_count(), 0);
 }
 
 #[test]

@@ -80,7 +80,11 @@ const CASES: &[(&str, &str, Outcome)] = &[
             "OptionalLong[-9223372036854775808]OptionalLong[9223372036854775807]OptionalLong[0]OptionalInt[-2147483648]OptionalInt[0]OptionalInt[-1]|-2147483648,-2147483648,0,0,-2147483648,0|falsefalsefalse|4|falsefalsefalsetrue|-9223372036854775808-2147483648",
         ),
     ),
-    ("Rv", "a2Streams", Counted),
+    (
+        "Rv",
+        "a2Streams",
+        Exact("OptionalDouble[1.5]true|OptionalInt[9]true|Optional[7]true7|1"),
+    ),
     (
         "Rv",
         "a3Map",
