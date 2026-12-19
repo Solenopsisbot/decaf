@@ -815,6 +815,62 @@ Sunrise `814d486` exposes no verified path for these shared objects and calls. T
 The CLI prerequisite failed, so neither a Fabric parity run nor a live run was attempted.
 The observation refusal remains in force.
 
+### Original value bodies on the 198-root pack
+
+**Stop at Mixin selection.** The [local selection probe](../../crates/decaf-hotspot/tools/tag_selection/README.md)
+supplied 81,066 bytes from eight classes in the installed 26.3 server jar to Sponge Mixin.
+It changed no runtime loader or production policy. The original jar never entered the class
+path. A separate JVM class-load trace showed no tag or value target definition.
+
+On all six original-input runs the same 14 declarations yielded 12 prepared mixins.
+
+| Target | Prepared declarations |
+|---|---|
+| `TagValueInput` | Cardinal Components and Naturalist accessors, Fabric serialization |
+| `TagValueOutput`, `ValueInput`, `ValueOutput` | Fabric serialization on each |
+| `CompoundTag` | Lithium allocation, C2ME base access |
+| `CompoundTag$1` | Lithium allocation |
+| `ListTag` | C2ME base access and allocation |
+| `NbtAccounter` | PacketFixer |
+
+C2ME dropped both compound allocation mixins. Lithium's redirect survived selection.
+Neither outcome establishes exact weaving. During selection the normal MixinWeaver
+comparison saw 14 native counts and 13 counted class loads in both arms. The existing
+rule marks every candidate uncertain. In particular PacketFixer's platform service and
+main class were counted. Its plugin reads platform state, although its Krypton veto
+only concerns `VarIntMixin`. The counts do not show that any one plugin returned a
+different boolean. They prevent proving the combined selection and its side effects.
+The probe deliberately refuses **both** arms at that point. Zero providers were certified.
+There was no target execution, original-object handoff, Fabric parity test or live test.
+
+The release CLI ran locally on x86-64 with Temurin 25.0.5+8 and the lowmem profile.
+Probe rows are medians of three pairs with the same 198 inputs. Repeat means reuse of
+the cold cache directory. Neither probe reached entrypoint rewrites, so both saw zero
+rewrite hits. RSS, used metaspace and used heap are in MiB. CPU is process user plus
+system time in seconds. End RSS measures the report endpoint after cache release.
+The probe endpoint is earlier than the full CLI endpoint.
+
+| Run | Cache | Peak RSS | End RSS | Metaspace | Heap | CPU | Host calls | Unknown |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Full CLI, shims | Cold | 618.7 | 570.9 | 73.24 | 190.2 | 30.49 | 83,522 | 1,204 |
+| Full CLI, shims | Warm | 603.3 | 523.9 | 73.25 | 143.4 | 25.35 | 83,522 | 1,204 |
+| Selection control | Cold | 614.2 | 377.7 | 20.94 | 64.4 | 18.53 | 64,969 | 227 |
+| Selection with originals | Cold | 621.2 | 392.4 | 20.94 | 66.3 | 18.25 | 64,977 | 227 |
+| Selection control | Repeat | 597.3 | 371.5 | 20.94 | 69.5 | 18.32 | 64,969 | 227 |
+| Selection with originals | Repeat | 607.5 | 365.1 | 20.94 | 67.0 | 18.10 | 64,977 | 227 |
+
+The full shim pair reproduced 129 returns, 100 failures and 766 registrations, with
+0 and 3,947 rewrite hits. No full-launch return or cost delta is available for original
+bodies. A single pack size cannot measure the marginal 2 MiB/mod goal. Selection-only
+RSS variation says little about the retained cost of executing woven classes.
+
+For the baseline alone, Collective failed before registering its listener. A separate
+benchmark resolved its static `onWorldTick(ServerLevel)` against the declared parameter
+instead of the generated carrier subclass. The direct method took 27.57 and 27.85 µs
+warm, with roughly two counted calls per tick. Answered `getGameTime` through the adapter
+took 1,493 and 1,542 ns. Even the cached native declared route took 309 and 318 ns.
+Both routes exceeded the 200 ns target. These are CLI microbenchmarks without a live world.
+
 ### Game target categories
 
 Game classes are never woven in phase 1, because a game class's body is a native into Decaf's host. The game itself
