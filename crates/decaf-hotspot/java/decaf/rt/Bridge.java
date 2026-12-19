@@ -116,7 +116,7 @@ public final class Bridge {
      * Initialize its declaring class before reading it, with the bridge lock released.
      * For a null, placeholder, mod subclass or unrelated loader keep the original pair.
      */
-    public static boolean tryComponentCodec(Object builder, Class<?> owner) {
+    public static boolean tryComponentCodec(Object builder, Class<?> owner, boolean network) {
         if (!(builder instanceof UnknownClassCarrier) || owner == null) return false;
         int source = Carriers.componentCodecSource(builder.getClass().getSuperclass(), owner);
         if (source < 0) return false;
@@ -125,7 +125,7 @@ public final class Bridge {
         } catch (IllegalAccessException unavailable) {
             return false;
         }
-        return setComponentCodec(builder, source);
+        return setComponentCodec(builder, source == 1 && !network ? 3 : source);
     }
 
     private static native boolean setComponentCodec(Object builder, int source);

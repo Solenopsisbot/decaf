@@ -965,7 +965,7 @@ public class ModClassLoader extends URLClassLoader {
      * carrier implements the API but cannot inhabit that final implementation class. Use
      * the API only when the very next element consumes the singleton in an environment
      * query. Likewise the host can store UUIDUtil.CODEC, CompoundTag.CODEC and
-     * CustomData.STREAM_CODEC directly on its own component builder, with no
+     * both CustomData codecs directly on its own component builder, with no
      * intermediate Java object.
      * Even a label between instructions could introduce a different operand.
      */
@@ -1004,8 +1004,8 @@ public class ModClassLoader extends URLClassLoader {
                 if (pending != null) {
                     var field = pending;
                     pending = null;
-                    boolean network = field.owner().asInternalName().equals(CUSTOM_DATA);
-                    if ((network || field.owner().asInternalName().equals(UUID_UTIL)
+                    boolean network = field.name().equalsString("STREAM_CODEC");
+                    if ((field.owner().asInternalName().equals(CUSTOM_DATA) || field.owner().asInternalName().equals(UUID_UTIL)
                             || field.owner().asInternalName().equals(COMPOUND_TAG))
                             && element instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKEVIRTUAL
                             && !call.isInterface() && call.owner().asInternalName().equals(DATA_BUILDER)
@@ -1016,9 +1016,9 @@ public class ModClassLoader extends URLClassLoader {
                         // eligible so an override, unpinned surface or null receiver keeps its
                         // own field and method dispatch. It advances the original offsets once.
                         var done = code.newLabel();
-                        code.dup().ldc(field.owner().asSymbol())
+                        code.dup().ldc(field.owner().asSymbol()).ldc(network ? 1 : 0)
                                 .invokestatic(ClassDesc.of("decaf.rt.Bridge"), "tryComponentCodec",
-                                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Class))
+                                        MethodTypeDesc.of(CD_boolean, CD_Object, CD_Class, CD_boolean))
                                 .ifne(done);
                         next.accept(code, field);
                         next.accept(code, call);
@@ -1073,7 +1073,8 @@ public class ModClassLoader extends URLClassLoader {
                                 && isShim(LOADER_IMPL) && isShim(LOADER_API))
                             || (f.name().equalsString("CODEC")
                                 && (f.owner().asInternalName().equals(UUID_UTIL)
-                                    || f.owner().asInternalName().equals(COMPOUND_TAG))
+                                    || f.owner().asInternalName().equals(COMPOUND_TAG)
+                                    || f.owner().asInternalName().equals(CUSTOM_DATA))
                                 && f.type().equalsString("Lcom/mojang/serialization/Codec;")
                                 && isShim(f.owner().asInternalName()) && isShim(DATA_BUILDER) && !needsCustomRewrite(f))
                             || (f.name().equalsString("STREAM_CODEC") && f.owner().asInternalName().equals(CUSTOM_DATA)

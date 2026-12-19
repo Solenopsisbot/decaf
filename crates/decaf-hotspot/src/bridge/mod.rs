@@ -10797,8 +10797,8 @@ extern "system" fn refuse_constructor(
 const COMPONENT_BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
 const COMPONENT_TYPE: &str = "net/minecraft/core/component/DataComponentType";
 
-/// These fields are canonical constants in the game models. Only UUIDUtil.CODEC has
-/// an oracle-verified JVM class. CompoundTag.CODEC is the attachment codec root.
+/// These fields are canonical constants in the game models. UUIDUtil.CODEC and
+/// CustomData.CODEC have verified JVM classes. CompoundTag.CODEC is the attachment codec root.
 /// Dispatch both real members. The intermediate Value stays in the interpreter, exactly as
 /// it would between two interpreted instructions. An actual Codec result still goes through
 /// the regular exact-shim gate, including when the mod reads it back from a built type.
@@ -10812,12 +10812,13 @@ extern "system" fn set_component_codec(
     const UUID: jint = 0;
     const CUSTOM_DATA_STREAM: jint = 1;
     const COMPOUND_TAG: jint = 2;
+    const CUSTOM_DATA: jint = 3;
     let (owner, name, descriptor, method, setter_desc) = match source {
-        UUID | COMPOUND_TAG => (
-            if source == UUID {
-                "net/minecraft/core/UUIDUtil"
-            } else {
-                "net/minecraft/nbt/CompoundTag"
+        UUID | COMPOUND_TAG | CUSTOM_DATA => (
+            match source {
+                UUID => "net/minecraft/core/UUIDUtil",
+                CUSTOM_DATA => "net/minecraft/world/item/component/CustomData",
+                _ => "net/minecraft/nbt/CompoundTag",
             },
             "CODEC",
             "Lcom/mojang/serialization/Codec;",
@@ -10882,7 +10883,7 @@ extern "system" fn set_component_codec(
                     if h.canonical() && s.backend.host().is_strongly_reachable_handle(h) =>
                 {
                     match source {
-                        UUID => {
+                        UUID | CUSTOM_DATA => {
                             h.kind() == HostKind::OpaqueCodec
                                 && h.class() == Some("com/mojang/serialization/Codec$2")
                         }

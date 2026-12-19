@@ -3840,7 +3840,7 @@ public class ComponentProbe {
         b.networkSynchronized(net.minecraft.world.item.component.CustomData.STREAM_CODEC)
                 .build().streamCodec().toString();
     }
-    public static void unknownBuilder() {
+    public static void customBuilder() {
         Builder b = DataComponentType.builder();
         b.persistent(net.minecraft.world.item.component.CustomData.CODEC)
                 .networkSynchronized(net.minecraft.world.item.component.CustomData.STREAM_CODEC).build();
@@ -3989,7 +3989,7 @@ public class ComponentProbe {
             "stream":["probe.ComponentProbe::stream"],
             "stored_stream":["probe.ComponentProbe::storedStream"],
             "read_stream":["probe.ComponentProbe::readStream"],
-            "unknown_builder":["probe.ComponentProbe::unknownBuilder"],
+            "custom_builder":["probe.ComponentProbe::customBuilder"],
             "overwritten_persistent":["probe.ComponentProbe::overwrittenPersistent"],
             "overwritten_network":["probe.ComponentProbe::overwrittenNetwork"],
             "compound":["probe.ComponentProbe::compound"],
@@ -4060,10 +4060,9 @@ public class ComponentProbe {
         "net/minecraft/world/item/component/CustomData#CODECLcom/mojang/serialization/Codec;";
     const WIRE: &str = "net/minecraft/world/item/component/CustomData#STREAM_CODECLnet/minecraft/network/codec/StreamCodec;";
     const STREAM_GETTER: &str = "net/minecraft/core/component/DataComponentType#streamCodec()Lnet/minecraft/network/codec/StreamCodec;";
-    let report = launch(&inputs, "unknown_builder", &jars);
-    assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
-    assert_eq!(counted(&report).get(CUSTOM), Some(&1), "{report}");
-    assert_eq!(counted(&report).get(WIRE), Some(&1), "{report}");
+    let report = launch(&inputs, "custom_builder", &jars);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
 
     let report = launch(&inputs, "compound", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");

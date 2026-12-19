@@ -127,6 +127,14 @@ const VANILLA_DFU_CODEC_FIELDS: &[(&str, &str, &str, bool)] = &[
         "com/mojang/serialization/Codec$RecursiveCodec",
         false,
     ),
+    // CustomData.<clinit> bci 42..47 stores the fresh result of Codec.xmap.
+    // DFU 10.0.21 Codec.of(Encoder, Decoder, String) constructs Codec$2.
+    (
+        "net/minecraft/world/item/component/CustomData",
+        "CODEC",
+        "com/mojang/serialization/Codec$2",
+        false,
+    ),
     // Value-equals (`eqDecl == com.mojang.serialization.MapCodec$MapCodecCodec`):
     // `equals` against any other non-null object stays counted.
     (
