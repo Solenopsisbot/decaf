@@ -2898,10 +2898,8 @@ public class FileMixin {{
 /// A plugin's `shouldApplyMixin` decides from a counted call: which mixins apply is unknown,
 /// so every class a kept mixin targets counts on every load.
 ///
-/// The decision reads the clock: `new Date()` is counted and `getTime()` answers the counted
-/// neutral 0, a primitive the plugin can compare. (It used to compare `Integer.getInteger`'s
-/// counted `null`; since #705 a counted reference result is a placeholder that is refused where
-/// it crosses to Java, which `plugin_decision_from_a_placeholder_refuses_the_selection` checks.)
+/// Use a counted primitive for the decision. Date() now reads the live JVM
+/// clock. A counted reference would instead refuse at the point of use.
 #[test]
 fn plugin_decision_from_a_counted_call_counts_the_targets() {
     let work = work("placeholder");
@@ -2913,7 +2911,7 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
         ("demo/Observe.java", OBSERVE),
         (
             "demo/Plug.java",
-            &plugin("", r#"return new java.util.Date().getTime() != 0;"#),
+            &plugin("", r#"return Math.random() != 0;"#),
         ),
         ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
     ]);
@@ -2932,7 +2930,7 @@ fn plugin_decision_from_a_counted_call_counts_the_targets() {
     assert!(
         report["unknown_host_calls"]
             .to_string()
-            .contains("java/util/Date#<init>()V"),
+            .contains("java/lang/Math#random()D"),
         "{report}"
     );
     assert!(counted(&report, "demo/Target"), "{report}");
@@ -7936,7 +7934,7 @@ public class Ext implements IExtension {
             if (node.name.equals("mn/Middle")) {
                 // No read of Edit's State in this weave. Mutate a retained alias.
                 // Even a retained node left untouched may have been changed by this callback.
-                if (!observer && new java.util.Date().getTime() == 0 && !mode.equals("untouched"))
+                if (!observer && Math.random() == 0 && !mode.equals("untouched"))
                     changeOperand(published, "change", 40, 50);
                 return;
             }
@@ -7978,7 +7976,7 @@ public class Ext implements IExtension {
                 if (mode.equals("stale") || mode.equals("outside") || mode.equals("failure"))
                     unused = edit.getClassNode(0);
                 if (mode.equals("failure")) throw new IllegalStateException("forced failure");
-                if (mode.equals("counted")) new java.util.Date().getTime();
+                if (mode.equals("counted")) Math.random();
                 if (mode.equals("twoCopies")) {
                     ClassNode first = edit.getClassNode(0);
                     field.set(current, first);
@@ -8027,7 +8025,7 @@ public class Ext implements IExtension {
             if (!operation.equals("failure") && !operation.equals("after")) throw failure;
         }
         if (operation.equals("outside") || operation.equals("failure")) field.set(state, unused);
-        if (operation.equals("ordinary")) new java.util.Date().getTime();
+        if (operation.equals("ordinary")) Math.random();
         if ((operation.equals("alias") || operation.equals("original") || operation.equals("untouched"))
                 && Middle.plain() != 72) throw new AssertionError("live middle target");
         if (Second.plain() != 72 || reads != 2) throw new AssertionError("live second target");
@@ -8095,7 +8093,7 @@ public class Ext implements IExtension {
     assert_eq!(report["unknown_host_call_count"], 1, "{report}");
     assert_eq!(
         report["unknown_host_calls"],
-        json!([["java/util/Date#<init>()V", 1]]),
+        json!([["java/lang/Math#random()D", 1]]),
         "{report}"
     );
     for (method, changed) in [
@@ -8112,7 +8110,7 @@ public class Ext implements IExtension {
         assert_eq!(
             report["unknown_host_calls"],
             json!([
-                ["java/util/Date#<init>()V", 1],
+                ["java/lang/Math#random()D", 1],
                 [format!("mn/{changed}#<load>()V"), 1],
                 ["mn/Second#<load>()V", 1]
             ]),

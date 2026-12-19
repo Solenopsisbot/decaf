@@ -1057,12 +1057,11 @@ public final class Rewrite {
                     MethodTypeDesc.of(CD_void, ClassDesc.of("java.util.logging.Handler")));
             return;
         }
-        boolean random = site.owner.equals("java/util/Random");
-        if (random) code.dup();
+        if (!site.owner.equals("java/util/Random")) throw new AssertionError(site.key());
+        code.dup();
         code.lconst_0();
         code.invokespecial(type, "<init>", MethodTypeDesc.of(CD_void, CD_long));
-        if (random) code.invokestatic(BOUNDARY, "unseeded", MethodTypeDesc.of(CD_void, type));
-        else code.invokestatic(BOUNDARY, "unseededDate", MethodTypeDesc.of(CD_void));
+        code.invokestatic(BOUNDARY, "unseeded", MethodTypeDesc.of(CD_void, type));
     }
 
     private static void refuse(CodeBuilder code, String key) {

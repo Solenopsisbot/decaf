@@ -31,6 +31,7 @@ the original Java implementation for these reads, with no bridge count or inject
 
 - `System.currentTimeMillis()` reads epoch milliseconds. `System.nanoTime()` keeps the
   running VM's arbitrary origin so durations can span mod and library calls.
+- `new java.util.Date()` records the same clock as `System.currentTimeMillis()`.
 - `Instant.now()`, `Clock.systemUTC()` and `Clock.systemDefaultZone()` use the JDK clock.
 - `TimeZone.getDefault()` and `ZoneId.systemDefault()` see the VM's current default.
 - `LocalDateTime`, `LocalDate`, `LocalTime`, `ZonedDateTime` and `OffsetDateTime` use Java's
@@ -57,8 +58,8 @@ buffers with `ByteOrder`, `DataInput` and `DataOutput`, the methods of `java.io`
 methods still count. `Throwable.printStackTrace()` writes to the console sink. `Properties`
 passes except `loadFromXML` and (fileio round 11b) `store` and `save`: JDK 25's `store` writes
 `#` and `new Date().toString()`, the host's clock in the host's time zone, unless
-`java.properties.date` is set. `Date#toString`, `Instant.now` and `ZoneId.systemDefault` are
-counted, and the interpreter counts `store`, so HotSpot counts it too. Setting
+`java.properties.date` is set. `Date#toString` and the interpreter's `store`
+remain counted, so HotSpot counts `store` too. Setting
 `java.properties.date` would make the bytes fixed but not a real launch's (which carries the
 launch's time), so it would trade one wrong answer for another. `storeToXML` writes no date and
 stays the JDK's own. The gates below take precedence over package defaults.

@@ -540,7 +540,7 @@ final class Policy {
                 default -> Action.COUNT;
             };
             case "java/util/Date" -> switch (name) {
-                case "<init>" -> type.equals("()V") ? Action.INIT : type.equals("(J)V") ? Action.PASS : Action.REFUSE;
+                case "<init>" -> (type.equals("()V") || type.equals("(J)V")) ? Action.PASS : Action.REFUSE;
                 case "getTime", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes",
                         "getSeconds", "getTimezoneOffset" -> Action.PASS;
                 default -> Action.COUNT;
@@ -565,8 +565,8 @@ final class Policy {
                     ? Action.COUNT : Action.PASS;
             // Fileio round 11b: `store` (and the deprecated `save`, which calls it) writes
             // `#` + `new Date().toString()`, the host's clock in the host's time zone, unless
-            // `java.properties.date` is set. `Date#toString`, `Instant.now` and
-            // `ZoneId.systemDefault` are counted, so this is too, as the interpreter counts it.
+            // `java.properties.date` is set. `Date#toString` and the interpreter's
+            // `store` remain counted even though Date() now reads the JVM clock.
             // `storeToXML` writes no date and stays the JDK's own.
             case "java/util/Properties" -> switch (name) {
                 case "loadFromXML", "store", "save" -> Action.COUNT;

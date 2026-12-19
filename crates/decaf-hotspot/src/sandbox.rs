@@ -2268,7 +2268,11 @@ mod tests {
         };
         let mut failures = Vec::new();
         for route in ["direct", "reflect", "handle", "reference"] {
-            for (suffix, name) in [("Millis", "currentTimeMillis"), ("Nanos", "nanoTime")] {
+            for (suffix, name) in [
+                ("Millis", "currentTimeMillis"),
+                ("Nanos", "nanoTime"),
+                ("Date", "currentTimeMillis"),
+            ] {
                 let method = format!("{route}{suffix}");
                 for _ in 0..2 {
                     let (before, n) =
@@ -3656,6 +3660,10 @@ mod tests {
             assert!(!stderr.contains("h6-jul-capture"), "{stderr}");
             if std::env::var_os("DECAF_H6_REVIEW").is_some() {
                 eprint!("{stderr}");
+            } else {
+                for line in stderr.lines().filter(|line| line.starts_with("CLOCK ")) {
+                    eprintln!("{line}");
+                }
             }
             return;
         }
@@ -4294,7 +4302,7 @@ mod tests {
             ("fileSize", "0"),
             ("threadName", "b"),
             ("threadInterrupted", "false"),
-            ("date", "0"),
+            ("directDate", "0"),
             ("calendar", "true"),
             ("unseeded", "0"),
             ("charset", "UTF-8"),
@@ -4499,11 +4507,12 @@ mod tests {
                 );
                 continue;
             }
-            if method == "date" {
-                assert_eq!(actual, Ok(Some("0".into())));
-                assert_eq!(hotspot_counts, [("java/util/Date#<init>()V".into(), 1)]);
+            if method == "directDate" {
+                // system_clocks brackets the HotSpot date against the same VM.
+                assert!(actual.unwrap().unwrap().parse::<i64>().is_ok());
+                assert!(hotspot_counts.is_empty());
                 assert!(matches!(reference, Ok(Value::Ref(Some(value))) if value == "0"));
-                // Review round 9 (B1): the interpreter counts the unmodelled `Date()` too.
+                // The interpreter still counts construction and the getter.
                 assert_eq!(
                     interpreter_counts,
                     [

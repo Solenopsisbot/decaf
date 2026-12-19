@@ -711,7 +711,17 @@ public final class Probe {
         return "" + Thread.interrupted();
     }
 
-    public static String date() { return "" + new java.util.Date().getTime(); }
+    public static String directDate() { return "" + new java.util.Date().getTime(); }
+    public static String reflectDate() throws Exception {
+        return "" + java.util.Date.class.getConstructor().newInstance().getTime();
+    }
+    public static String handleDate() throws Throwable {
+        var ctor = MethodHandles.lookup().findConstructor(java.util.Date.class, MethodType.methodType(void.class));
+        return "" + ((java.util.Date) ctor.invokeExact()).getTime();
+    }
+    public static String referenceDate() {
+        return "" + ((java.util.function.Supplier<java.util.Date>) java.util.Date::new).get().getTime();
+    }
     public static String locale() { return "" + (java.util.Locale.getDefault() == null); }
     public static String zone() { return "" + (java.util.TimeZone.getDefault() == null); }
     public static String calendar() { return "" + (java.util.Calendar.getInstance() == null); }

@@ -497,10 +497,6 @@ public final class Boundary {
         Models.unseeded(random);
     }
 
-    public static void unseededDate() {
-        count("java/util/Date", "<init>", "()V");
-    }
-
     static native Object model(String owner, String name, String desc, String[] args);
 
     /**
