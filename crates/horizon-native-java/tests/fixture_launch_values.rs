@@ -83,6 +83,7 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
         };
     let system = "java/lang/System";
     let key = "(Ljava/lang/String;)Ljava/lang/String;";
+    check(system, "lineSeparator", "()Ljava/lang/String;", None, &[]);
     check(system, "currentTimeMillis", "()J", None, &[]);
     check(system, "getenv", key, None, &[string("PATH")]);
     check(system, "getenv", key, None, &[Value::Ref(None)]);
@@ -91,6 +92,8 @@ fn missing_launch_values_are_counted_and_strictly_refused() {
         "java.version",
         "java.vm.name",
         "os.name",
+        "line.separator",
+        "path.separator",
         "user.home",
         "user.dir",
         "unknown",
@@ -314,6 +317,7 @@ fn launch_values_refuse_on_observation_and_allow_discard() {
             r#"package demo;
 public class Probe {
     static long clock() { long t = System.currentTimeMillis(); return t + 1; }
+    static int objectHash() { return new Object().hashCode() + 1; }
     static int hash() { return System.identityHashCode(new Object()) + 1; }
     static long id() { return new Thread().threadId() + 1; }
     static boolean env() { return System.getenv("PATH") == null; }
@@ -333,6 +337,7 @@ public class Probe {
     let mut failures = vec![];
     for (name, desc, producer) in [
         ("clock", "()J", "currentTimeMillis"),
+        ("objectHash", "()I", "hashCode"),
         ("hash", "()I", "identityHashCode"),
         ("id", "()J", "threadId"),
         ("env", "()Z", "getenv"),
@@ -376,6 +381,8 @@ public class Probe {
 fn stock_properties_and_partial_seeds_answer_only_known_keys() {
     let mut host = StdHost::new()
         .with_property("known", "true")
+        .with_property("line.separator", "X")
+        .with_property("path.separator", ";")
         .with_environment_variable("KEY", "value")
         .with_strict_unknown_host_calls();
     let get = method(
@@ -383,7 +390,19 @@ fn stock_properties_and_partial_seeds_answer_only_known_keys() {
         "getProperty",
         "(Ljava/lang/String;)Ljava/lang/String;",
     );
-    for (key, value) in [("java.specification.version", "25"), ("known", "true")] {
+    assert_eq!(
+        host.invoke(
+            &method("java/lang/System", "lineSeparator", "()Ljava/lang/String;"),
+            &[]
+        )
+        .unwrap(),
+        string("X")
+    );
+    for (key, value) in [
+        ("java.specification.version", "25"),
+        ("path.separator", ";"),
+        ("known", "true"),
+    ] {
         assert_eq!(host.invoke(&get, &[string(key)]).unwrap(), string(value));
     }
     assert_eq!(

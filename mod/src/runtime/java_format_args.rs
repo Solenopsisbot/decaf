@@ -48,6 +48,7 @@ impl<H: Host> Runtime<'_, H> {
         if locale.is_none() && default_locale_sensitive(format, args.as_deref()) {
             return Ok(None);
         }
+        let line_separator = self.host.initial_line_separator().map(str::to_owned);
         let values = args;
         let mut resolve = |index: usize, conversion: char| {
             let Some(values) = values.as_deref() else {
@@ -61,7 +62,12 @@ impl<H: Host> Runtime<'_, H> {
             }
             self.format_arg(value).map(Some)
         };
-        java_format::format_with(format, values.is_some(), &mut resolve)
+        java_format::format_with(
+            format,
+            values.is_some(),
+            line_separator.as_deref(),
+            &mut resolve,
+        )
     }
 
     /// One element of the `Object[]`, classed as `Object.getClass` would

@@ -3666,6 +3666,11 @@ pub trait Host {
         Vec::new()
     }
 
+    /// The startup value, independent of subsequent Properties writes.
+    fn initial_line_separator(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether this invocation explicitly models the virtual sandbox layout.
     fn sandbox_paths(&self) -> bool {
         false
@@ -4987,9 +4992,7 @@ impl StdHost {
             // vendor, OS name, home and working directory are launch inputs.
             properties: BTreeMap::from([
                 ("java.specification.version".into(), "25".into()),
-                ("line.separator".into(), "\n".into()),
                 ("file.separator".into(), "/".into()),
-                ("path.separator".into(), ":".into()),
             ]),
             properties_complete: false,
             environment_complete: false,
@@ -9579,7 +9582,15 @@ impl Host for StdHost {
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         // The bytecode identity-hash path in object_methods.rs reaches
         // this hook before static host dispatch. Keep its int opaque too.
-        if r.owner == "java/lang/System" && r.name == "identityHashCode" {
+        if matches!(
+            (r.owner.as_str(), r.name.as_str()),
+            ("java/lang/System", "identityHashCode")
+                | ("java/lang/Object", "hashCode")
+                | (
+                    "io/netty/util/internal/PlatformDependent",
+                    "isLinux" | "isOsx" | "isWindows"
+                )
+        ) {
             return self.missing_launch_value(r);
         }
         self.unknown_host_call(r)
@@ -10583,6 +10594,10 @@ impl Host for StdHost {
         self.merged_service_providers(service)
     }
 
+    fn initial_line_separator(&self) -> Option<&str> {
+        self.properties.get("line.separator").map(String::as_str)
+    }
+
     fn sandbox_paths(&self) -> bool {
         self.sandbox_paths
     }
@@ -10989,6 +11004,23 @@ impl Host for StdHost {
         }
         if let Some(value) = client_reload::static_field(&r.owner, &r.name, &r.descriptor) {
             return Ok(value);
+        }
+        if r.owner == "java/io/File"
+            && matches!(r.name.as_str(), "pathSeparator" | "pathSeparatorChar")
+        {
+            let Some(first) = self
+                .properties
+                .get("path.separator")
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.len_utf16() == 1)
+            else {
+                return self.missing_launch_value(r);
+            };
+            return Ok(if r.name == "pathSeparator" {
+                Value::Ref(Some(first.to_string()))
+            } else {
+                Value::Int(first as i32)
+            });
         }
         if let Some(value) = jdk_model::static_field(&r.owner, &r.name) {
             return Ok(value);
@@ -12806,7 +12838,10 @@ impl Host for StdHost {
                 ))
             }
             ("java/lang/System", "lineSeparator", "()Ljava/lang/String;") => {
-                Ok(Value::Ref(Some("\n".into())))
+                match self.initial_line_separator() {
+                    Some(value) => Ok(Value::Ref(Some(value.to_owned()))),
+                    None => self.missing_launch_value(r),
+                }
             }
             (
                 "java/lang/ClassLoader",

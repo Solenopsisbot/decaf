@@ -119,7 +119,7 @@ fn format_answers_boxed_arguments_and_rounding_like_the_jdk() {
 #[test]
 fn printf_writes_the_text_and_returns_its_stream() {
     let jar = jar("printf");
-    let mut host = StdHost::new();
+    let mut host = StdHost::new().with_property("line.separator", "\n");
     // javac pops the `PrintStream` `printf` returns; the method only reaches
     // its `return` if the call pushed one.
     assert_eq!(call(&jar, &mut host, "printed"), text("done"));

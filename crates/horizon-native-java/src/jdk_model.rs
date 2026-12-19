@@ -146,16 +146,10 @@ pub(crate) fn static_field(owner: &str, name: &str) -> Option<Value> {
             .iter()
             .find(|(field, _)| *field == name)
             .map(|(_, canonical)| charset_value(canonical)),
-        // The host reports `os.name=Linux` and models a JVM on that platform,
-        // so `java.io.File`'s platform constants are that platform's: `/`, `:`
-        // and their chars. They are read as `File.separator`/`separatorChar`
-        // and, at high frequency, by path normalisers that translate a
-        // separator char.
+        // Unix file separators. Path-list separators depend on launch properties.
         "java/io/File" => match name {
             "separator" => Some(Value::Ref(Some("/".into()))),
-            "pathSeparator" => Some(Value::Ref(Some(":".into()))),
             "separatorChar" => Some(Value::Int('/' as i32)),
-            "pathSeparatorChar" => Some(Value::Int(':' as i32)),
             _ => None,
         },
         // A `WatchEvent.Kind` is only ever a token handed back to `register`

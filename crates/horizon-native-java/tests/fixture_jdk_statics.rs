@@ -155,7 +155,11 @@ impl Fixture {
     /// boundary unmodelled: a neutral answer here is the failure the test
     /// exists to catch, even when the returned text looks right.
     fn text(&self, method: &str) -> String {
-        let mut host = self.jar.seed_host(StdHost::new());
+        let mut host = self.jar.seed_host(
+            StdHost::new()
+                .with_property("path.separator", ":")
+                .with_sandbox_paths(),
+        );
         let text = match self
             .jar
             .invoke_method_with_args(

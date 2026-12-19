@@ -171,7 +171,7 @@ fn identity_hashes_are_counted() {
     );
     assert!(
         matches!(&result, Err(horizon_native_java::NativeError::UnknownValueUsed { call })
-            if call.name == "identityHashCode"),
+            if call.name == "hashCode"),
         "{result:?}"
     );
     let mut counted = host.unknown_host_calls();

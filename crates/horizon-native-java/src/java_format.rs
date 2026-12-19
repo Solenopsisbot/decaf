@@ -63,7 +63,7 @@ pub(crate) enum Arg {
 /// argument were `null`.
 #[cfg(test)]
 pub(crate) fn format(format: &str, args: Option<&[Arg]>) -> Option<String> {
-    format_with(format, args.is_some(), &mut |index, _| {
+    format_with(format, args.is_some(), Some("\n"), &mut |index, _| {
         Ok::<_, ()>(args.and_then(|values| values.get(index).cloned()))
     })
     .ok()
@@ -73,6 +73,7 @@ pub(crate) fn format(format: &str, args: Option<&[Arg]>) -> Option<String> {
 pub(crate) fn format_with<E>(
     format: &str,
     has_args: bool,
+    line_separator: Option<&str>,
     resolve: &mut dyn FnMut(usize, char) -> Result<Option<Arg>, E>,
 ) -> Result<Option<String>, E> {
     enum Part<'a> {
@@ -97,10 +98,12 @@ pub(crate) fn format_with<E>(
     for part in parts {
         match part {
             Part::Text(text) => output.push_str(text),
-            Part::Spec(spec) if matches!(spec.conversion, '%' | 'n') => match spec.print_text() {
-                Some(text) => output.push_str(&text),
-                None => return Ok(None),
-            },
+            Part::Spec(spec) if matches!(spec.conversion, '%' | 'n') => {
+                match spec.print_text(line_separator) {
+                    Some(text) => output.push_str(&text),
+                    None => return Ok(None),
+                }
+            }
             Part::Spec(spec) => {
                 let index = match spec.index {
                     Index::Ordinary => {
@@ -326,11 +329,10 @@ impl Spec {
     }
 
     /// `%%` and `%n`, which take no argument.
-    fn print_text(&self) -> Option<String> {
+    fn print_text(&self, line_separator: Option<&str>) -> Option<String> {
         match self.conversion {
             '%' => Some(self.justify("%".to_owned())),
-            // `System.lineSeparator()`, which the host answers `\n`.
-            _ => Some("\n".to_owned()),
+            _ => line_separator.map(str::to_owned),
         }
     }
 

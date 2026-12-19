@@ -6,8 +6,7 @@
 //! reaches the host. Expected values are the platform's documented answers:
 //! `ResourceLoader.get` is `IMPL_MAP.computeIfAbsent(type, ...)` on the real
 //! loader (so one instance per pack type, never null), a concurrent map is a
-//! mutable map, and the host reports `os.name=Linux`, so Netty's `isLinux` is
-//! true and the other two false.
+//! mutable map, and Netty's predicates require the real launch OS.
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -204,7 +203,27 @@ fn a_guava_concurrent_map_is_a_mutable_map() {
 }
 
 #[test]
-fn netty_reads_the_linux_platform_the_host_reports() {
+fn netty_counts_all_three_platform_probes() {
     let fixture = Fixture::build("netty");
-    assert_eq!(fixture.text("nettyOs"), "false|false|true");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let result = fixture.jar.invoke_method(
+        "demo/PlatformProbe",
+        "nettyOs",
+        "()Ljava/lang/String;",
+        None,
+        &mut host,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(horizon_native_java::NativeError::UnknownValueUsed { .. })
+        ),
+        "{result:?}"
+    );
+    for name in ["isLinux", "isWindows", "isOsx"] {
+        assert!(host.unknown_host_calls().contains(&(
+            format!("io/netty/util/internal/PlatformDependent#{name}()Z"),
+            1
+        )));
+    }
 }
