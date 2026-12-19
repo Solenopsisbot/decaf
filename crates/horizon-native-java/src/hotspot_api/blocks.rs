@@ -858,7 +858,7 @@ mod tests {
         for invalid in ["", "A", "a-b", "a:b", "1/2", "ſ"] {
             assert!(boolean(invalid).is_none());
         }
-        for (min, max) in [(-1, 0), (0, 0), (2, 1), (0, i32::MAX), (3, 11)] {
+        for (min, max) in [(-1, 0), (0, 0), (2, 1), (0, i32::MAX), (3, 26)] {
             assert!(integer(min, max).is_none());
         }
         assert!(
@@ -873,6 +873,16 @@ mod tests {
         assert!(make("OtherProperty", "", "x", &[]).is_none());
         assert!(integer(0, 6).is_some());
         assert!(integer(1, 3).is_some());
+        for (min, max, values) in [
+            (2, 4, &["2", "3", "4"][..]),
+            (0, 1, &["0", "1"][..]),
+            (3, 11, &["3", "4", "5", "6", "7", "8", "9", "10", "11"][..]),
+        ] {
+            let Value::Host(property) = integer(min, max).unwrap() else {
+                panic!()
+            };
+            assert_eq!(property.created_property().unwrap().values, values);
+        }
         let a = boolean("lit").unwrap();
         let b = boolean("lit").unwrap();
         assert_ne!(a, b);

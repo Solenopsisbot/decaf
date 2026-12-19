@@ -45,9 +45,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b == b'_' || b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
-/// Only names accepted by the state builder, and value sequences in
-/// the independent 26.3 capture. This uses the domain, never the
-/// reference identity of the captured field.
+/// Only names accepted by the state builder. 26.3 IntegerProperty
+/// checks nonnegative min and strictly greater max (7..44), then
+/// retains IntStream.range(min, max+1) in order (55..66). Keep the
+/// bounded small-integer limit even for non-vanilla domains.
 pub fn factory(session: u64, member: &MethodRef, args: &[Value]) -> Option<Value> {
     if member.name != "create" {
         return None;
@@ -64,15 +65,6 @@ pub fn factory(session: u64, member: &MethodRef, args: &[Value]) -> Option<Value
             [Value::Ref(Some(name)), Value::Int(min), Value::Int(max)],
         ) if *min >= 0 && min < max && *max <= 25 => {
             let values = (*min..=*max).map(|i| i.to_string()).collect::<Vec<_>>();
-            let expected = format!("[{}]", values.join(", "));
-            if !vanilla_block_state_properties::TABLE.lines().any(|line| {
-                let mut parts = line.split('|').skip(2);
-                parts.next() == Some("integer")
-                    && parts.next() == Some(expected.as_str())
-                    && parts.next() == Some(INT)
-            }) {
-                return None;
-            }
             (name, "integer", values)
         }
         _ => return None,

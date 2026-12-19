@@ -46,7 +46,10 @@ fn handlers_only(class: &ClassFile, target: &str) -> bool {
             if (s.starts_with("Lorg/spongepowered/asm/mixin/")
                 || s.starts_with("Lcom/llamalad7/mixinextras/"))
                 && !matches!(s.as_str(),crate::runtime::MIXIN_ANNOTATION_DESCRIPTOR | INJECT | REDIRECT
-                    | "Lorg/spongepowered/asm/mixin/injection/At;"))
+                    | "Lorg/spongepowered/asm/mixin/injection/At;"
+                    // Debug descriptors on the boolean-returning gameplay handlers.
+                    | "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;"
+                    | "Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable<Ljava/lang/Boolean;>;"))
     }) {
         return false;
     }
