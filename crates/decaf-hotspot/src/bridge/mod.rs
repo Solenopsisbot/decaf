@@ -3752,6 +3752,11 @@ impl State {
                 "direct PermissionProviderCheck construction".into(),
             ));
         }
+        if cls == CONSUMABLE_BUILDER && allow_unlinked_exact_shim {
+            return Err(Fail::Refuse(
+                "direct Consumable.Builder construction".into(),
+            ));
+        }
         if !allow_unlinked_exact_shim && is_verified_exact_shim(&cls) {
             return Err(Fail::Refuse(format!(
                 "stale cross-session exact shim {cls}"
@@ -4002,6 +4007,13 @@ impl State {
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
                 || self.backend.host().registration_level(handle).is_none())
+        {
+            return None;
+        }
+        if exact == CONSUMABLE_BUILDER
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !self.backend.host().owns_consumable_builder(handle))
         {
             return None;
         }
@@ -4531,6 +4543,12 @@ impl State {
         // Check before reuse as well as allocation, including direct host
         // crossings outside a producing route.
         if let Value::Host(handle) = &value
+            && handle.class() == Some(CONSUMABLE_BUILDER)
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified consumable builder".into()));
+        }
+        if let Value::Host(handle) = &value
             && handle.kind() == HostKind::MapColor
             && !handle.canonical()
         {
@@ -4882,6 +4900,18 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited command requirement shim".into()));
+            }
+            if carrier == CONSUMABLE_BUILDER
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isConsumableBuilderShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited consumable builder shim".into()));
             }
             let obj = env.alloc_object(<&JClass>::from(class.jclass.as_obj()))?;
             (obj, class.class == declared)
@@ -5699,6 +5729,15 @@ impl State {
                 return Err(Fail::Refuse(message.into()));
             }
         }
+        if route.food_declaration {
+            let arity = match args {
+                Some(a) if !a.is_null() => env.get_array_length(a)? as usize,
+                _ => 0,
+            };
+            if arity != route.params.len() || (route.kind == RouteKind::Static && !recv.is_null()) {
+                return Err(Fail::Refuse("invalid food declaration operands".into()));
+            }
+        }
         let receiver = match route.kind {
             RouteKind::Virtual | RouteKind::InstanceField => {
                 if recv.is_null() {
@@ -6393,6 +6432,38 @@ impl Backend {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
         let r = &route.member;
+        // Registration input capture is available only on the original pinned
+        // declarations. A placeholder receiver has already failed above.
+        if route.food_declaration && self.facts.pinned_fabric_surface() && arrays.is_empty() {
+            if route.kind == RouteKind::Static
+                && receiver.is_none()
+                && args.is_empty()
+                && let Some(builder) = self
+                    .session()
+                    .enter()
+                    .capture_default_food(r)
+                    .map_err(native_fail)?
+            {
+                self.host_calls += 1;
+                return Ok(builder);
+            }
+            if route.kind == RouteKind::Virtual
+                && let Some(recv) = receiver
+                && (java_allocated(recv)
+                    || matches!(recv, Value::Host(h) if self.host().owns_consumable_builder(h)))
+            {
+                let before = self.host().unknown_host_call_count();
+                if let Some(answer) = self.host().capture_food_call(r, recv, args) {
+                    self.host_calls += 1;
+                    if self.host().unknown_host_call_count() != before {
+                        self.session()
+                            .enter()
+                            .note_counted_call(r, horizon_native_java::OperandTier::Other);
+                    }
+                    return answer.map_err(native_fail);
+                }
+            }
+        }
         // Only construction is audited. Never answer a guessed string or let a
         // neutral DataResult escape through DFU's inherited default methods.
         if r.owner == COMPRESSED_CODEC
@@ -6517,6 +6588,9 @@ impl Backend {
         // something sets the io epoch, as every counted call does unless it is file-inert.
         // HotSpot's operands, so the tier is `Other`.
         if matches!(door, Door::Host) && self.host().unknown_host_call_count() != counted_before {
+            for value in receiver.into_iter().chain(args) {
+                self.host().invalidate_food_operand(value);
+            }
             self.session()
                 .enter()
                 .note_counted_call(r, horizon_native_java::OperandTier::Other);
@@ -8366,6 +8440,7 @@ const ENUM_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/En
 const BOOLEAN_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
 const COLOR_COLLECTION: &str = "net/minecraft/world/level/block/ColorCollection";
+const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
 const FEATURE_FLAG_SET: &str = "net/minecraft/world/flag/FeatureFlagSet";
 
 /// Audited exact shims that inherit at least one Object method. Most inherit
@@ -8386,6 +8461,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "only the static VANILLA_SET (also DEFAULT_FLAGS) and EMPTY handles cross",
         ),
         why: "Fabric fdcd7c055 only, final with Object superclass and no interfaces. Pinned equals/hashCode bridge stubs and inherited Object.toString verified by Carriers.isFeatureFlagSetShim",
+    },
+    ExactShimEntry {
+        class: CONSUMABLE_BUILDER,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "factory allocations, no static or registry owner",
+        ),
+        why: "Fabric fdcd7c055 only. Direct Object superclass, no interfaces, inherited identity methods and routed public methods checked by Carriers.isConsumableBuilderShim",
     },
     // The running server (`State::set_server_class`), H10 in-game round 2.
     ExactShimEntry {

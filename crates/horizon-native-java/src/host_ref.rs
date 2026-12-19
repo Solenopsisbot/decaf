@@ -115,6 +115,7 @@ pub struct HostRef {
 enum Payload {
     Callback(crate::callback_marker::Row),
     ServerScope(u64),
+    FoodBuild(crate::food_builder::Snapshot),
     // A typed producer, never a parse of a key. A style holds the actual
     // TextColor it stores. This chain has at most one edge.
     TextColor,
@@ -3602,6 +3603,28 @@ impl HostRef {
             Some(Payload::Callback(row)) => Some(row),
             _ => None,
         }
+    }
+
+    pub(crate) fn with_food_snapshot(mut self, snapshot: crate::food_builder::Snapshot) -> Self {
+        debug_assert_eq!(self.kind, HostKind::UnknownValue);
+        self.payload = Some(Arc::new(Payload::FoodBuild(snapshot)));
+        self
+    }
+
+    pub(crate) fn food_snapshot(&self) -> Option<&crate::food_builder::Snapshot> {
+        match self.payload.as_deref() {
+            Some(Payload::FoodBuild(snapshot)) if self.kind == HostKind::UnknownValue => {
+                Some(snapshot)
+            }
+            _ => None,
+        }
+    }
+
+    /// The bridge must keep independent builds distinct even when the
+    /// refusing placeholder key names the same producing method.
+    #[doc(hidden)]
+    pub fn has_food_snapshot(&self) -> bool {
+        self.food_snapshot().is_some()
     }
 
     pub(crate) fn weak_key(&self) -> std::sync::Weak<String> {

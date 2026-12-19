@@ -753,6 +753,7 @@ impl StdHost {
             .chain(self.block_items.keys())
             .chain(self.item_lores.keys())
             .chain(self.item_required_features.keys())
+            .chain(self.food_inputs.keys())
             .chain(self.item_property_builders.keys())
             .chain(self.fabric_rules.builders.keys())
             .chain(self.block_property_builders.keys())
@@ -794,6 +795,7 @@ impl StdHost {
         self.random_sources.retain(|key, _| keep(key));
         self.throwable_causes.retain(|key, _| keep(key));
         self.throwable_suppressed.retain(|key, _| keep(key));
+        self.food_inputs.retain(&keep);
         self.item_property_builders.retain(|key, _| keep(key));
         self.fabric_rules.builders.retain(|key, _| keep(key));
         self.block_property_builders.retain(|key, _| keep(key));
@@ -920,7 +922,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 25] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 26] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -950,6 +952,7 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
         // Builder rows (review14 R15-1): released with their object, so they count toward the
         // collection trigger like any other per-object table.
         ("game_rule_builders", host.fabric_rules.builders.len()),
+        ("food_inputs", host.food_inputs.len()),
         ("item_property_builders", host.item_property_builders.len()),
         (
             "block_property_builders",
@@ -1188,6 +1191,7 @@ fn heap_bytes(heap: &JavaHeap, host: &StdHost) -> usize {
         .chain(std::iter::once(host.guava_tables.estimated_bytes()))
         // Builder rows (review14 R15-1), at what they take (review15 F2).
         .chain(std::iter::once(host.fabric_rules.estimated_bytes()))
+        .chain(std::iter::once(host.food_inputs.heap_bytes()))
         .chain(std::iter::once(builder_rows_bytes(host)))
         .sum()
 }
@@ -3633,6 +3637,7 @@ mod tests {
             "placement_contexts",
             "placement_arrays",
             "content_builders",
+            "food_inputs",
             "item_property_builders",
             "fabric_rules",
             "block_property_builders",

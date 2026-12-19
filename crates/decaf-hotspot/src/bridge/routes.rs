@@ -38,6 +38,8 @@ pub(super) struct Route {
     pub(super) result_code: u8,
     pub(super) param_codes: Vec<u8>,
     pub(super) direct: Direct,
+    /// Only a declaration from the pinned facts, never an alias or a custom table.
+    pub(super) food_declaration: bool,
     pub(super) shape_union: bool,
     pub(super) config_model: bool,
     pub(super) neoforge_listener: bool,
@@ -687,6 +689,7 @@ impl Route {
         let (params, result) = shape(spec.kind, desc)?;
         Ok(Self {
             direct: Direct::new(spec.kind, &spec.member),
+            food_declaration: false,
             shape_union: spec.kind == RouteKind::Static
                 && spec.member.owner == "net/minecraft/world/phys/shapes/Shapes"
                 && spec.member.name == "or"
@@ -1094,7 +1097,16 @@ impl Routes {
                             descriptor: m.desc.into(),
                         },
                     };
-                    Route::new(spec).ok().map(Arc::new)
+                    let mut route = Route::new(spec).ok()?;
+                    route.food_declaration = matches!((route.kind, m.owner, m.name),
+                        (RouteKind::Virtual, "net/minecraft/world/food/FoodProperties$Builder"
+                           | "net/minecraft/world/item/component/Consumable$Builder", _)
+                        | (RouteKind::Virtual, "net/minecraft/world/item/Item$Properties", "food")
+                        | (RouteKind::Virtual, "net/minecraft/world/effect/MobEffectInstance"
+                           | "net/minecraft/world/item/consume_effects/ApplyStatusEffectsConsumeEffect", "<init>")
+                        | (RouteKind::Static, "net/minecraft/world/item/component/Consumables", "defaultFood")
+                    ) && self.facts.pinned_fabric_surface();
+                    Some(Arc::new(route))
                 })
                 .as_ref();
         }

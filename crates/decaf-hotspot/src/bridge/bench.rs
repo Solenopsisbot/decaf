@@ -1880,6 +1880,198 @@ mod tests {
     }
 
     #[test]
+    fn food_builders_are_not_enabled_by_custom_routes_or_rebuilt_keys() {
+        let class = super::super::CONSUMABLE_BUILDER;
+        let mut facts = Facts::default();
+        facts.insert_class(class, Shim::default());
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        let forged = HostRef::new(HostKind::JarObject, format!("{class}#1"));
+        assert!(state.exact_shim_class(&forged).is_none());
+        let table = super::super::routes::Routes::from_table([route(
+            "net/minecraft/world/item/component/Consumables",
+            "defaultFood",
+            "()Lnet/minecraft/world/item/component/Consumable$Builder;",
+            RouteKind::Static,
+        )])
+        .unwrap();
+        assert!(!table.get(0).unwrap().food_declaration);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn food_registration_captures_only_and_refuses_record_observation() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "food_registration_captures_only_and_refuses_record_observation",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: each JNI object remains within the current attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let food_cls = "net/minecraft/world/food/FoodProperties";
+            let food_builder = format!("{food_cls}$Builder");
+            let item_cls = "net/minecraft/world/item/Item$Properties";
+            let consumer_cls = "net/minecraft/world/item/component/Consumable";
+            let factory_cls = "net/minecraft/world/item/component/Consumables";
+            let builder_cls = super::super::CONSUMABLE_BUILDER;
+            let item = env
+                .new_object(item_cls, "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let builder = env
+                .new_object(&food_builder, "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let mut products = Vec::new();
+            for n in [3, 8] {
+                let setter = env
+                    .call_method(
+                        &builder,
+                        "nutrition",
+                        format!("(I)L{food_builder};"),
+                        &[JValue::Int(n)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&builder, &setter).unwrap());
+                let setter = env
+                    .call_method(
+                        &setter,
+                        "saturationModifier",
+                        format!("(F)L{food_builder};"),
+                        &[JValue::Float(0.3)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&builder, &setter).unwrap());
+                let product = env
+                    .call_method(&builder, "build", format!("()L{food_cls};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(is_placeholder(env, &product));
+                products.push(product);
+            }
+            assert!(!env.is_same_object(&products[0], &products[1]).unwrap());
+            let result = env
+                .call_method(
+                    &item,
+                    "food",
+                    format!("(L{food_cls};)L{item_cls};"),
+                    &[JValue::Object(&products[0])],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&item, &result).unwrap());
+            let mut consumers = Vec::new();
+            for _ in 0..2 {
+                let consumer = env
+                    .call_static_method(
+                        factory_cls,
+                        "defaultFood",
+                        format!("()L{builder_cls};"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(!is_placeholder(env, &consumer));
+                let cls = env.get_object_class(&consumer).unwrap();
+                let expected = env.find_class(builder_cls).unwrap();
+                assert!(env.is_same_object(&cls, &expected).unwrap());
+                with(|s| {
+                    let value = s
+                        .decode_value(env, &consumer, &format!("L{builder_cls};"))
+                        .ok()
+                        .unwrap();
+                    let Value::Host(h) = &value else { panic!() };
+                    assert!(s.backend.host().owns_consumable_builder(h));
+                    let rebuilt = Value::Host(HostRef::new(HostKind::JarObject, h.key()));
+                    assert!(matches!(
+                        s.encode_value(env, rebuilt, &format!("L{builder_cls};")),
+                        Err(Fail::Refuse(_))
+                    ));
+                    assert!(!s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
+                });
+                consumers.push(consumer);
+            }
+            assert!(!env.is_same_object(&consumers[0], &consumers[1]).unwrap());
+            let holder = env
+                .call_static_method(
+                    "net/minecraft/world/effect/MobEffects",
+                    "$decaf$get$POISON",
+                    "()Lnet/minecraft/core/Holder;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let instance = env
+                .new_object(
+                    "net/minecraft/world/effect/MobEffectInstance",
+                    "(Lnet/minecraft/core/Holder;II)V",
+                    &[JValue::Object(&holder), JValue::Int(100), JValue::Int(0)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let effect = env
+                .new_object(
+                    "net/minecraft/world/item/consume_effects/ApplyStatusEffectsConsumeEffect",
+                    "(Lnet/minecraft/world/effect/MobEffectInstance;F)V",
+                    &[JValue::Object(&instance), JValue::Float(1.0)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let setter = env
+                .call_method(
+                    &consumers[0],
+                    "onConsume",
+                    format!(
+                        "(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)L{builder_cls};"
+                    ),
+                    &[JValue::Object(&effect)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&setter, &consumers[0]).unwrap());
+            let consumer = env
+                .call_method(&setter, "build", format!("()L{consumer_cls};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &consumer));
+            let result = env
+                .call_method(
+                    &item,
+                    "food",
+                    format!("(L{food_cls};L{consumer_cls};)L{item_cls};"),
+                    &[JValue::Object(&products[1]), JValue::Object(&consumer)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&item, &result).unwrap());
+            let before = with(|s| s.unknown_count());
+            assert!(
+                env.call_method(&products[0], "nutrition", "()I", &[])
+                    .is_err()
+            );
+            let error = crate::java_error(env);
+            assert!(error.contains("FoodProperties$Builder#build"), "{error}");
+            assert!(
+                env.call_method(&consumer, "consumeSeconds", "()F", &[])
+                    .is_err()
+            );
+            let error = crate::java_error(env);
+            assert!(error.contains("Consumable$Builder#build"), "{error}");
+            assert_eq!(with(|s| s.unknown_count()), before);
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: the session has ended and its owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
     fn feature_flag_set_needs_the_verified_fabric_table() {
         let mut facts = Facts::default();
         facts.insert_class(super::super::FEATURE_FLAG_SET, Shim::default());

@@ -208,6 +208,45 @@ public final class Carriers {
         }
     }
 
+    // Only the mutable builder made by the parent-loaded 26.3 factory.
+    // The record returned by build stays a refusing placeholder.
+    static boolean isConsumableBuilderShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/item/component/Consumable$Builder";
+            Class<?> factory = load("net/minecraft/world/item/component/Consumables");
+            if (cls == null || cls != load(owner) || !isShim(cls) || factory == null || !isShim(factory)
+                    || cls.getSuperclass() != Object.class || cls.getInterfaces().length != 0
+                    || cls.getMethod("toString").getDeclaringClass() != Object.class
+                    || cls.getMethod("equals", Object.class).getDeclaringClass() != Object.class
+                    || cls.getMethod("hashCode").getDeclaringClass() != Object.class
+                    || !pinnedClass(cls, "f2070c838a3f01277840d2bace7f2b22385ec5a29c2d24d06695434e32294a00")
+                    || !pinnedClass(factory, "10825354505f4b07306f3383d1e0287a28d88644ffe0a58221a5e02c90ec4ecf")) {
+                return false;
+            }
+            String self = cls.descriptorString();
+            Method create = factory.getDeclaredMethod("defaultFood");
+            if (!Modifier.isStatic(create.getModifiers()) || create.getReturnType() != cls) return false;
+            Set<String> routed = new HashSet<>(Set.of(
+                    "consumeSeconds(F)" + self,
+                    "animation(Lnet/minecraft/world/item/ItemUseAnimation;)" + self,
+                    "sound(Lnet/minecraft/core/Holder;)" + self,
+                    "soundAfterConsume(Lnet/minecraft/core/Holder;)" + self,
+                    "hasConsumeParticles(Z)" + self,
+                    "onConsume(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)" + self,
+                    "build()Lnet/minecraft/world/item/component/Consumable;"));
+            for (Method method : cls.getMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.getDeclaringClass() == Object.class) continue;
+                String desc = descriptor(method);
+                if (method.getDeclaringClass() != cls || method.isDefault()
+                        || !routed.remove(method.getName() + desc)
+                        || !shimDeclaresMethod(owner, method.getName(), desc)) return false;
+            }
+            return routed.isEmpty();
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // The Fabric fdcd7c055 concrete class, its routed superclass and the
     // static field getters are all part of this identity contract.
     static boolean isBlockStatePropertyShim(Class<?> cls) {

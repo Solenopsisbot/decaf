@@ -1672,6 +1672,18 @@ impl HostContext<'_, '_> {
         })
     }
 
+    /// Only the pinned static declaration calls this. Number the fresh builder
+    /// on the same heap as every Java allocation. We retain the factory input,
+    /// not default field values. The actual build remains counted.
+    #[doc(hidden)]
+    pub fn capture_default_food(&mut self, r: &MethodRef) -> Result<Option<Value>, NativeError> {
+        if !self.runtime.host.accepts_default_food(r) {
+            return Ok(None);
+        }
+        let builder = self.allocate(food_builder::CONSUMABLE_BUILDER)?;
+        Ok(self.runtime.host.open_default_food(r, builder))
+    }
+
     /// Run `body`, which may run the model (class initialisers, interpreted members), unless
     /// the session is poisoned ([`HostSession`]'s `poisoned`), and poison it if a panic
     /// unwinds out of `body`. The panic itself carries on to the caller, which decides how

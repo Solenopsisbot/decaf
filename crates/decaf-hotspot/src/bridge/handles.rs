@@ -48,7 +48,8 @@ impl<'a> View<'a> {
             && (matches!(
                 handle.kind(),
                 HostKind::Identifier | HostKind::BlockItemId | HostKind::Optional | HostKind::Path
-            ) || handle.chat_value_class().is_some())
+            ) || handle.chat_value_class().is_some()
+                || handle.has_food_snapshot())
         {
             Self::Origin(handle.kind(), handle.origin())
         } else {

@@ -167,6 +167,7 @@ mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
+mod food_builder;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
@@ -4834,6 +4835,8 @@ pub struct StdHost {
     /// copy (`ofFullCopy` / `ofLegacyCopy`) records the fields it copied as unknown
     /// (`builder_settings::facet`), until a setter writes them.
     block_property_builders: BTreeMap<String, BuilderRow>,
+    /// Primitive writes to Java-side food builders. No computed food values.
+    food_inputs: food_builder::State,
     /// Whether a counted call has answered a numeric primitive (`int`, `long`, `float`,
     /// `double`, `short`, `byte`, `char`) in this session (review17 F2). The answer is the
     /// host's neutral `0`, and a primitive carries no mark of where it came from, so from then
@@ -5376,6 +5379,7 @@ impl StdHost {
             declared_registrations: BTreeSet::new(),
             item_property_builders: BTreeMap::new(),
             block_property_builders: BTreeMap::new(),
+            food_inputs: Default::default(),
             counted_numeric_answered: false,
             clean_primitive_args: None,
             counted_sites: std::collections::HashSet::new(),
@@ -9469,6 +9473,7 @@ impl StdHost {
         let Some(marker) = expect_ref(value) else {
             return;
         };
+        self.food_inputs.forget(marker);
         if !self.constructed_items.contains(marker)
             && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
         {
@@ -9484,6 +9489,7 @@ impl StdHost {
     /// A counted call's reachable set could not be bounded (the walk saturated): every tracked
     /// property builder may have been changed, so every builder's record becomes unknown.
     pub(crate) fn counted_call_reached_everything(&mut self) {
+        self.food_inputs.clear();
         self.fabric_rules.builders.clear();
         let builders = self
             .item_property_builders
