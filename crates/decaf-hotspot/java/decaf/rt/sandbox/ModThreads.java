@@ -864,6 +864,13 @@ public final class ModThreads {
         return combineOrigin(ctorMods);
     }
 
+    // Capture the original callback before Executors.callable or a window wrapper
+    // hides its class. Hidden lambda classes have no class-file resource.
+    private static Origin taskOrigin(Origin submitter, Object callback) {
+        Class<?> type = callback.getClass();
+        return submitter.union(type.isHidden() ? decaf.rt.Lambdas.ownerModsOf(type) : ownerModsOf(type));
+    }
+
     private static Origin combineOrigin(Set<String> known) {
         Origin base = currentDispatchOrigin();
         Set<String> ctorMods = known.isEmpty() ? stackOwners() : known;
@@ -2209,7 +2216,7 @@ public final class ModThreads {
             if (task.rawThread != null || task.rejected || !task.started.get()
                     || task.completedObserved.get()) continue;
             if (task.pool != null) unjoined.add(task.pool);
-            // The submitter owns this missing join, even if another mod created the pool.
+            // Charge the task owners for this missing join, independently of who created the pool.
             recordAttributedCountNative(sid, task.origin.modIdsArray(), "hotspot",
                     "mod thread not joined", "()V", true);
             appendReason(poisonReasons, "task not joined (" + task.origin.modIds() + ")");
@@ -2637,7 +2644,15 @@ public final class ModThreads {
         synchronized (STATE_LOCK) { st = TIMERS.get(timer); }
         if (st == null) throw new Refused("unregistered Timer");
         if (name.equals("cancel") || name.equals("purge")) return (Object) original.invokeExact(args);
-        if (!st.tag.origin.equals(resolveOrigin(null))) throw new Refused("cross-origin Timer submission");
+        Origin submitter = resolveOrigin(null);
+        // The real TimerTask must keep its JDK cancellation and clock state.
+        // The Timer worker has a single immutable tag, so it cannot switch owners per tick.
+        Origin origin = args[1] == null ? submitter : taskOrigin(submitter, args[1]);
+        if (!st.tag.origin.equals(submitter) || !st.tag.origin.equals(origin)) {
+            recordAttributedCountNative(st.tag.sessionId, origin.modIdsArray(), "hotspot",
+                    "cross-origin Timer submission", "()V", true);
+            throw new Refused("cross-origin Timer submission");
+        }
         synchronized (STATE_LOCK) {
             checkAccepting();
             admissions++;
@@ -2737,7 +2752,7 @@ public final class ModThreads {
         java.util.Objects.requireNonNull(unit);
         SupervisedPool sp;
         synchronized (STATE_LOCK) { sp = POOL_RECORDS.get(pool); }
-        TrackedTask task = beginSubmission(resolveOrigin(null), sp);
+        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), args[1]), sp);
         task.fireAndForget = delayed || periodic;
         try {
             ScheduledFuture<?> future;
@@ -2786,7 +2801,7 @@ public final class ModThreads {
         java.util.Objects.requireNonNull(args[1]);
         Callable<?> body = desc.startsWith("(Ljava/util/concurrent/Callable;")
                 ? (Callable<?>) args[1] : Executors.callable((Runnable) args[1], args.length == 3 ? args[2] : null);
-        return submitTask(pool, body, null);
+        return submitTask(pool, body, taskOrigin(resolveOrigin(null), args[1]));
     }
 
     static void execute(Executor pool, Runnable command) {
@@ -2795,7 +2810,7 @@ public final class ModThreads {
         if (sp == null) throw new Refused("unregistered executor");
         if (command == null) throw new NullPointerException();
         sp.submission("execute");
-        TrackedTask task = beginSubmission(resolveOrigin(null), sp);
+        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), command), sp);
         task.fireAndForget = true;
         try {
             pool.execute(() -> runInTaskWindow(task, command));
@@ -2864,7 +2879,7 @@ public final class ModThreads {
         if (other != null)
             parents.add(new Upstream((CompletableFuture<?>) args[1], other));
         for (Upstream parent : parents) countUnobservedFutureAccess(parent.task, owner, name, desc);
-        TrackedTask task = newTrackedTask(resolveOrigin(null), parents, true, true);
+        TrackedTask task = newTrackedTask(taskOrigin(resolveOrigin(null), fn), parents, true, true);
         try {
             args[last] = switch (name) {
                 case "thenRun", "runAfterBoth" -> (Runnable) () -> runInTaskWindow(task, (Runnable) fn);
@@ -3040,11 +3055,10 @@ public final class ModThreads {
     public static <T> Future<T> submitForTest(
             ExecutorService pool, Callable<T> callable, String constructingClass) {
         requireTestHooks();
-        return submitTask(pool, callable, constructingClass);
+        return submitTask(pool, callable, resolveOrigin(constructingClass));
     }
 
-    private static <T> Future<T> submitTask(ExecutorService pool, Callable<T> callable, String constructingClass) {
-        Origin origin = resolveOrigin(constructingClass);
+    private static <T> Future<T> submitTask(ExecutorService pool, Callable<T> callable, Origin origin) {
         SupervisedPool sp;
         synchronized (STATE_LOCK) {
             sp = POOL_RECORDS.get(pool);
@@ -3087,7 +3101,7 @@ public final class ModThreads {
             sp = POOL_RECORDS.get(actual);
         }
         if (sp != null) sp.submission(runnable == null ? "supplyAsync" : "runAsync");
-        TrackedTask task = beginSubmission(origin, sp);
+        TrackedTask task = beginSubmission(taskOrigin(origin, runnable != null ? runnable : supplier), sp);
         try {
             if (runnable != null) {
                 @SuppressWarnings("unchecked")

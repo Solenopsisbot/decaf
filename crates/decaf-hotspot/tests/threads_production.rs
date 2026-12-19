@@ -585,7 +585,13 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                     }
                     9 => assert_eq!(count, 0, "{keys:?}"),
                     8 => {
-                        assert_eq!(count, 3, "{keys:?}");
+                        assert_eq!(count, 4, "{keys:?}");
+                        assert!(
+                            rows.iter().any(|(m, k, n)| m == &["other"]
+                                && k == "hotspot#cross-origin Timer submission()V"
+                                && *n == 1),
+                            "{rows:?}"
+                        );
                         assert!(
                             rows.iter().any(|(m, k, n)| m == &["fixture"]
                                 && k == "java/lang/Thread#threadId()J"

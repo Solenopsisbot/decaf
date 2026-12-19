@@ -13,6 +13,7 @@ import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 
 /**
@@ -38,6 +39,7 @@ public final class Lambdas {
      * actually crosses into the host via {@link #keyOf}.
      */
     private static final class Site {
+        final Set<String> ownerMods;
         final String source;
         final int site;
         final String ifaceName;
@@ -49,8 +51,9 @@ public final class Lambdas {
         private volatile String tail;
         private volatile String fixedKey;
 
-        Site(String source, int site, String ifaceName, String targetOwnerOrOverride,
+        Site(Set<String> ownerMods, String source, int site, String ifaceName, String targetOwnerOrOverride,
                 String targetName, String targetDesc, boolean fresh, boolean ordinalAdapter) {
+            this.ownerMods = ownerMods;
             this.source = source;
             this.site = site;
             this.ifaceName = ifaceName;
@@ -255,6 +258,14 @@ public final class Lambdas {
         }
     }
 
+    /** The creating lookup class owns a method reference, even if its target is in another jar. */
+    public static Set<String> ownerModsOf(Class<?> lambda) {
+        synchronized (SITES) {
+            Site site = SITES.get(lambda);
+            return site == null ? Set.of() : site.ownerMods;
+        }
+    }
+
     private static void remember(Class<?> cls, Site site) {
         synchronized (SITES) {
             SITES.putIfAbsent(cls, site);
@@ -289,13 +300,15 @@ public final class Lambdas {
                 : LambdaMetafactory.metafactory(caller, name, factoryType, (MethodType) original[0],
                         (MethodHandle) original[1], (MethodType) original[2]);
         boolean fresh = factoryType.parameterCount() > 0;
+        // Keep only immutable IDs. A strong reference to the lookup class would pin the loader.
+        Set<String> owners = decaf.rt.sandbox.ModThreads.ownerModsOf(caller.lookupClass());
         Site site;
         if (!originalTarget.isEmpty()) {
-            site = new Site(source, siteIndex, factoryType.returnType().getName(),
+            site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
                     originalTarget, null, null, fresh, false);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
-            site = new Site(source, siteIndex, factoryType.returnType().getName(),
+            site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
                     info.getDeclaringClass().getName(), info.getName(),
                     info.getMethodType().toMethodDescriptorString(), fresh,
                     "metaOrdinal".equals(args[n - 1]) && info.getDeclaringClass() == caller.lookupClass()
