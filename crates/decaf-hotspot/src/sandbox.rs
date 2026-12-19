@@ -241,6 +241,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_current_exec_context_id as *mut c_void,
             },
             NativeMethod {
+                name: "timerThreadNative".into(),
+                sig: "(Ljava/util/Timer;)Ljava/lang/Thread;".into(),
+                fn_ptr: mt_timer_thread as *mut c_void,
+            },
+            NativeMethod {
                 name: "fileEdgeNative".into(),
                 sig: "(JZ)V".into(),
                 fn_ptr: mt_file_edge as *mut c_void,
@@ -532,6 +537,21 @@ extern "system" fn mt_wait_in_flight_worker_natives<'l>(
     native::boundary(&mut env, 0, |_| {
         let timeout = std::time::Duration::from_millis(timeout_ms.max(0) as u64);
         u8::from(crate::vm::wait_in_flight_worker_natives(timeout, 1).is_ok())
+    })
+}
+
+// JDK 25 Timer.<init>(String, boolean) stores and starts this final
+// TimerThread before returning. No STATE borrow and no reflective access
+// granted to mod code. A layout mismatch must prevent publication.
+extern "system" fn mt_timer_thread<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    timer: JObject<'l>,
+) -> jobject {
+    native::boundary(&mut env, std::ptr::null_mut(), |env| {
+        env.get_field(&timer, "thread", "Ljava/util/TimerThread;")
+            .and_then(|value| value.l())
+            .map_or(std::ptr::null_mut(), JObject::into_raw)
     })
 }
 
@@ -3877,6 +3897,7 @@ mod tests {
                 "reentrantLock" | "semaphore" | "printStackTrace" | "identityHash" => Some("true"),
                 "threadInterruptedFlag" => Some("false"),
                 "inheritedStatic" => Some("slept"),
+                "timerTaskSub" => Some("false"),
                 "messageDigest" => Some("20"),
                 "rwLock" => Some("ok"),
                 "bitSet" | "atomicUpdate" => Some("2"),

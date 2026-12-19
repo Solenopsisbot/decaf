@@ -1389,6 +1389,8 @@ public final class Boundary {
 
         private Object guarded(Object[] args) throws Throwable {
             Object receiver = isStatic ? null : args[0];
+            if (owner.equals("java/util/Timer") && receiver instanceof java.util.Timer timer)
+                return ModThreads.timerCall(timer, name, originalArray, args);
             if (owner.equals("java/lang/Thread") && receiver instanceof Thread t) {
                 if (name.equals("start")) return ModThreads.start(t, originalArray, args);
                 if (name.equals("join")) {

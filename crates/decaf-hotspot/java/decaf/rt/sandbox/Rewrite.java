@@ -989,6 +989,19 @@ public final class Rewrite {
             if (gson) code.invokestatic(BOUNDARY, "madeGson", MethodTypeDesc.of(CD_void, CD_Object));
             return;
         }
+        if (site.owner.equals("java/util/Timer")) {
+            // A Timer starts its worker inside <init>. Check the daemon
+            // argument before the JDK sees it, including constructor refs.
+            int daemon = code.allocateLocal(TypeKind.INT);
+            int name = code.allocateLocal(TypeKind.REFERENCE);
+            code.istore(daemon).astore(name);
+            if (site.owner.equals(SUPERCLASS.get())) code.iconst_0();
+            else code.iload(daemon);
+            code.invokestatic(MOD_THREADS, "beforeTimer", MethodTypeDesc.of(CD_void, CD_boolean));
+            code.dup().aload(name).iload(daemon).invokespecial(type, "<init>", ctor);
+            code.invokestatic(MOD_THREADS, "registerTimer", MethodTypeDesc.of(CD_void, type));
+            return;
+        }
         boolean pool = site.owner.equals("java/util/concurrent/ThreadPoolExecutor")
                 || site.owner.equals("java/util/concurrent/ScheduledThreadPoolExecutor");
         if (pool || site.owner.equals("java/lang/Thread")) {

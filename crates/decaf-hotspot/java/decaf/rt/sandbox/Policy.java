@@ -287,7 +287,18 @@ final class Policy {
                 case "walk", "forEach", "getCallerClass" -> Action.GUARD;
                 default -> Action.PASS;
             };
-            case "java/lang/ThreadGroup", "java/util/Timer" -> Action.REFUSE;
+            case "java/lang/ThreadGroup" -> Action.REFUSE;
+            case "java/util/Timer" -> switch (name) {
+                case "<init>" -> type.equals("(Ljava/lang/String;Z)V") ? Action.INIT : Action.REFUSE;
+                case "schedule", "scheduleAtFixedRate" -> type.equals("(Ljava/util/TimerTask;JJ)V")
+                        ? Action.GUARD : Action.REFUSE;
+                case "cancel", "purge" -> Action.GUARD;
+                default -> Action.REFUSE;
+            };
+            case "java/util/TimerTask" -> switch (name) {
+                case "cancel", "scheduledExecutionTime" -> Action.PASS;
+                default -> other(owner, name, type);
+            };
             case "java/util/concurrent/RecursiveTask", "java/util/concurrent/RecursiveAction" ->
                     name.equals("<init>") ? Action.PASS : Action.COUNT;
             case "java/util/concurrent/TimeUnit" -> switch (name) {

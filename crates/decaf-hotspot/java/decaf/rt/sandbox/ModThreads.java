@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.TreeSet;
+import java.util.Timer;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.BlockingQueue;
@@ -107,6 +108,7 @@ public final class ModThreads {
     private static native boolean waitInFlightWorkerNatives(long timeoutMs);
 
     private static native int modelledProcessorsNative();
+    private static native Thread timerThreadNative(Timer timer);
     private static native void fileEdgeNative(long context, boolean observed);
 
     // ---- Constants & budgets ----------------------------------------------------------------
@@ -200,6 +202,7 @@ public final class ModThreads {
     // ---- Active-session tracked threads, tasks, pools, and futures (guarded by STATE_LOCK) --
 
     private static final List<SupervisedThread> SESSION_THREADS = new ArrayList<>();
+    private static final Map<Timer, SupervisedThread> TIMERS = new java.util.IdentityHashMap<>();
     private static final List<SupervisedPool> SESSION_POOLS = new ArrayList<>();
     private static final List<TrackedTask> SESSION_TASKS = new ArrayList<>();
     private static final List<TrackedScheduledTask> SESSION_SCHEDULED_TASKS = new ArrayList<>();
@@ -603,6 +606,7 @@ public final class ModThreads {
             LOGICAL_DAEMON.put(cur, Boolean.FALSE);
 
             SESSION_THREADS.clear();
+            TIMERS.clear();
             SESSION_POOLS.clear();
             SESSION_TASKS.clear();
             SESSION_SCHEDULED_TASKS.clear();
@@ -2407,8 +2411,10 @@ public final class ModThreads {
 
     public static void teardown(long sessionId, boolean singleLaunch) throws InterruptedException {
         List<SupervisedPool> pools;
+        List<Timer> timers;
         long deadline;
         synchronized (STATE_LOCK) {
+            timers = List.copyOf(TIMERS.keySet());
             pools = List.copyOf(SESSION_POOLS);
             deadline = closeDeadline;
             if (pools.isEmpty() && SESSION_TASKS.isEmpty() && SESSION_THREADS.isEmpty()) {
@@ -2422,6 +2428,9 @@ public final class ModThreads {
                 .flatMap(p -> workers(p).stream()).mapToLong(w -> w.tag.threadKey).toArray() : null;
         setTeardownInProgressNative(sessionId, true, targets);
         try {
+            // The real Timer owns a private queue. cancel() prevents later
+            // ticks, without interrupting an already running mod callback.
+            for (Timer timer : timers) timer.cancel();
             boolean clean = stopPools(pools, singleLaunch, deadline);
             long left = TimeUnit.NANOSECONDS.toMillis(Math.max(0, deadline - System.nanoTime()));
             if (!waitInFlightWorkerNatives(Math.min(DEFAULT_NATIVE_DRAIN_MS, left)) || !clean) {
@@ -2447,6 +2456,7 @@ public final class ModThreads {
         launchCommonPool = null;
         SESSION_POOLS.clear();
         SESSION_THREADS.clear();
+        TIMERS.clear();
         SESSION_TASKS.clear();
         SESSION_SCHEDULED_TASKS.clear();
         POOL_RECORDS.clear();
@@ -2479,6 +2489,17 @@ public final class ModThreads {
         throw new Refused("thread outside mod session");
     }
 
+    private static TrackedTask prepareRawWorker(Thread t, ThreadTag tag) {
+        TrackedTask task = newTrackedTask(tag.origin, List.of(), false, false);
+        task.rawThread = t;
+        task.rawThreadKey = tag.threadKey;
+        fileEdgeNative(tag.threadKey, false);
+        Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
+        if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(tag.threadKey, inherited);
+        t.setUncaughtExceptionHandler(makeWorkerUeh());
+        return task;
+    }
+
     // Keep invokespecial for an override calling super.start(). Publish the
     // tag before the JVM can enter a subclass run() without our Runnable.
     static Object start(Thread t, java.lang.invoke.MethodHandle original, Object[] args) throws Throwable {
@@ -2494,13 +2515,7 @@ public final class ModThreads {
             requireOrigin(tag.origin);
             reserveModThreads(1, "Thread#start");
             reserveHardSafetyFuse();
-            TrackedTask task = newTrackedTask(tag.origin, List.of(), false, false);
-            task.rawThread = t;
-            task.rawThreadKey = tag.threadKey;
-            fileEdgeNative(tag.threadKey, false);
-            Set<Long> inherited = CONTEXT_OBSERVED_FUTURES.remove(taskContextId(task.taskId));
-            if (inherited != null) CONTEXT_OBSERVED_FUTURES.put(tag.threadKey, inherited);
-            t.setUncaughtExceptionHandler(makeWorkerUeh());
+            TrackedTask task = prepareRawWorker(t, tag);
             t.setDaemon(true);
             SupervisedThread st = new SupervisedThread(t, tag, task);
             synchronized (STATE_LOCK) {
@@ -2528,6 +2543,66 @@ public final class ModThreads {
         SupervisedThread st;
         synchronized (STATE_LOCK) { st = THREAD_RECORDS.get(t); }
         if (st != null && !t.isAlive() && t.getThreadGroup() == null) observeTaskUntimed(st.task);
+    }
+
+    public static void beforeTimer(boolean daemon) {
+        if (!daemon) throw new Refused("unsupported non-daemon or subclass Timer");
+        requireOrigin(resolveOrigin(null));
+        synchronized (STATE_LOCK) { checkAccepting(); }
+        reserveModThreads(1, "Timer");
+        reserveHardSafetyFuse();
+    }
+
+    // JDK 25 starts exactly one private thread in Timer(String, boolean).
+    // The object is still on the constructor's operand stack, with an empty
+    // queue. Bind that worker before any call can enqueue a mod TimerTask.
+    // Keeping the actual TimerTask preserves its cancellation state, monitor,
+    // scheduledExecutionTime and the JDK's fixed-delay clock semantics.
+    public static void registerTimer(Timer timer) {
+        try {
+            Thread worker;
+            try { worker = timerThreadNative(timer); }
+            catch (NoSuchFieldError incompatibleJdk) { throw new Refused("unverified Timer layout"); }
+            if (worker == null || !worker.isDaemon()) throw new Refused("unverified Timer worker");
+            Origin origin = requireOrigin(resolveOrigin(null));
+            ThreadTag tag = new ThreadTag(currentSessionId, NEXT_THREAD_KEY.getAndIncrement(), origin);
+            tag.rawStarted = true;
+            TrackedTask task = prepareRawWorker(worker, tag);
+            SupervisedThread st = new SupervisedThread(worker, tag, task);
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                LOGICAL_DAEMON.put(worker, Boolean.TRUE);
+                EXPLICIT_NAME.put(worker, Boolean.TRUE);
+                THREAD_TAGS.put(worker, tag);
+                THREAD_RECORDS.put(worker, st);
+                SESSION_THREADS.add(st);
+                TIMERS.put(timer, st);
+            }
+        } catch (RuntimeException | Error failure) {
+            timer.cancel();
+            throw failure;
+        }
+    }
+
+    static Object timerCall(Timer timer, String name, java.lang.invoke.MethodHandle original, Object[] args)
+            throws Throwable {
+        SupervisedThread st;
+        synchronized (STATE_LOCK) { st = TIMERS.get(timer); }
+        if (st == null) throw new Refused("unregistered Timer");
+        if (name.equals("cancel") || name.equals("purge")) return (Object) original.invokeExact(args);
+        if (!st.tag.origin.equals(resolveOrigin(null))) throw new Refused("cross-origin Timer submission");
+        synchronized (STATE_LOCK) {
+            checkAccepting();
+            admissions++;
+        }
+        try {
+            Object result = (Object) original.invokeExact(args);
+            recordAttributedCountNative(st.tag.sessionId, st.tag.origin.modIdsArray(), "hotspot",
+                    "scheduled delayed/periodic task", "()V", true);
+            return result;
+        } finally {
+            synchronized (STATE_LOCK) { admissions--; }
+        }
     }
 
     public static void onPoolConstruct(ThreadPoolExecutor pool) {
