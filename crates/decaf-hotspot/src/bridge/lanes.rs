@@ -330,7 +330,13 @@ macro_rules! lane {
                         s.require_initialized("net/minecraft/core/Holder$Reference")?;
                     }
                     let arrays = s.lane_arrays(env, &route, args)?;
-                    let answer = if route.simple_registry_factory() && recv == 0
+                    let answer = if route.member.owner == super::COMPONENT_BUILDER && route.member.name == "persistent"
+                        && recv != 0 && let &[id] = args.as_slice()
+                        && let builder = value(&s.handles, b'L', recv)?
+                        && let Some(codec) = s.captured_component_codec(env, &route, &builder, &value(&s.handles, b'L', id)?)?
+                    {
+                        s.backend.dispatch(&route, Some(&builder), &[codec], &arrays)?
+                    } else if route.simple_registry_factory() && recv == 0
                         && let &[key, loader] = args.as_slice()
                         && let Some(value) = s.register_simple(env, &[
                             value(&s.handles, b'L', key)?, value(&s.handles, b'L', loader)?

@@ -19,6 +19,7 @@ mod block_entities;
 mod block_items;
 mod chat_values;
 mod colors;
+mod component_fields;
 mod file_to_id;
 mod handles;
 mod lanes;
@@ -6776,6 +6777,11 @@ impl State {
                 Arc::clone(&route.result),
                 supplier,
             ));
+        }
+        if let (Some(builder), [input]) = (receiver.as_ref(), args.as_mut_slice())
+            && let Some(codec) = self.captured_component_codec(env, &route, builder, input)?
+        {
+            *input = codec;
         }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = if route.simple_registry_factory()

@@ -4186,7 +4186,9 @@ public class ComponentProbe {
     public static void stored() {
         Builder b = DataComponentType.builder();
         Codec codec = UUIDUtil.CODEC;
-        b.persistent(codec).build();
+        java.util.function.Function<Builder, Builder> captured = builder -> builder.persistent(codec);
+        if (captured.apply(b) != b || b.build().isTransient())
+            throw new AssertionError("captured UUID codec");
     }
     public static void joined() {
         Builder b = DataComponentType.builder();
@@ -4366,8 +4368,13 @@ public class ComponentProbe {
             "{case}: {report}"
         );
     }
+    for case in ["stored", "joined"] {
+        let report = launch(&inputs, case, &jars);
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        assert_eq!(counted(&report).get(FIELD), Some(&1), "{report}");
+        assert_eq!(counted(&report).len(), 1, "{report}");
+    }
     for (case, member) in [
-        ("stored", FIELD),
         ("stored_block_state", BLOCK_STATE),
         ("read_block_state", GETTER),
         ("stored_compound", COMPOUND),
@@ -4375,7 +4382,6 @@ public class ComponentProbe {
         ("raw_field", FIELD),
         ("stored_stream", WIRE),
         ("read_stream", STREAM_GETTER),
-        ("joined", FIELD),
         ("null_receiver", FIELD),
         (
             "sibling",
