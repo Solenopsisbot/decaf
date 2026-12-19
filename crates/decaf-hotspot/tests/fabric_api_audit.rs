@@ -1045,6 +1045,15 @@ public class Reg {
             throw new AssertionError("registry changed key identity");
     }
     public static void probe() { BuiltInRegistries.registerSimple(key("extra"), Reg::bootstrap); }
+    public static void locations() {
+        Registry<Object> reg = BuiltInRegistries.registerSimple(KEY, Reg::bootstrap);
+        var entry = new Reg();
+        var id = Identifier.fromNamespaceAndPath("regprobe", "value");
+        var holder = Registry.registerForHolder(reg, id, entry);
+        if (holder.value() != entry) throw new AssertionError("holder lost its value");
+        try { holder.key().identifier(); } catch (Throwable refused) { }
+        reg.getResourceKey(entry);
+    }
     public static void hooks() {
         Registry<Object> reg = BuiltInRegistries.registerSimple(key("types"), Reg::bootstrap);
         RegistryEntryAddedCallback.event(reg).register((raw, id, value) -> { throw new AssertionError(); });
@@ -1128,6 +1137,23 @@ public class Reg {
     let hooks = launch(&i, work, "hooks", &i.api, &jar, "main");
     assert_eq!(hooks.counted(REGISTER), 1, "root listener");
     assert_eq!(hooks.counted("net/minecraft/core/Registry#register(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;"),1,"target listener");
+    other_probe["entrypoints"] = json!({"main":["fx.Reg::locations"]});
+    write_probe(&other_probe);
+    let locations = launch_report(&i, work, "locations", &i.api, &jar, "main");
+    assert_eq!(locations.counted(REGISTER), 0);
+    // Both source paths reach the same retained Identifier on the JVM.
+    // Returning a freshly reconstructed Identifier would lose that identity.
+    for member in [
+        "net/minecraft/resources/ResourceKey#identifier()Lnet/minecraft/resources/Identifier;",
+        "net/minecraft/core/MappedRegistry#getResourceKey(Ljava/lang/Object;)Ljava/util/Optional;",
+    ] {
+        assert_eq!(
+            locations.counted(member),
+            1,
+            "{member}: {}",
+            locations.report
+        );
+    }
     other_probe["entrypoints"] = json!({"main":["fx.Reg::refusal"]});
     write_probe(&other_probe);
     let refused = launch_report(&i, work, "refused", &i.api, &jar, "main");

@@ -39,6 +39,18 @@ impl StdHost {
             .find(|row| host_registry::registry_id(&row.registry) == Some(id))
     }
 
+    /// A holder's key and Registry.key() also expose the location, even
+    /// when Registry.getResourceKey is refused. The key is interned, but
+    /// its Identifier is not. The text in the registration row cannot
+    /// establish which allocation the first intern retained.
+    pub(crate) fn simple_registry_key(&self, key: &Value) -> bool {
+        !self.simple_registries.is_empty()
+            && host_ids::resource_key_parts(key).is_some_and(|(registry, location)| {
+                self.simple_registry(&registry).is_some()
+                    || (registry == "minecraft:root" && self.simple_registry(&location).is_some())
+            })
+    }
+
     /// MappedRegistryMixin.init installs the alias check on a new empty
     /// alias map. It runs before mod listeners. Once the event escapes or
     /// aliases might exist, neither that check nor listener effects are
@@ -611,6 +623,56 @@ mod tests {
             Err(NativeError::UnknownHostCall(_))
         ));
         assert_eq!(host.unknown_host_call_count(), 6);
+    }
+
+    #[test]
+    fn simple_registry_key_identifiers_require_the_original_allocation() {
+        let mut host = StdHost::new()
+            .with_real_fabric_selection()
+            .with_strict_unknown_host_calls();
+        let key = host_ids::registry_key_of("demo:types");
+        let registry = host
+            .register_simple_registry(&key, &crate::runtime::callback_marker::test_token("bootstrap"))
+            .unwrap();
+        let entry = Value::Host(HostRef::new(HostKind::JarObject, "demo/Codec#01"));
+        let register = MethodRef {
+            owner: "net/minecraft/core/Registry".into(),
+            name: "registerForHolder".into(),
+            descriptor: "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;".into(),
+        };
+        let holder = host
+            .invoke(
+                &register,
+                &[registry, host_ids::identifier_of_text("demo:one"), entry],
+            )
+            .unwrap();
+        let read = MethodRef {
+            owner: "net/minecraft/core/Holder$Reference".into(),
+            name: "key".into(),
+            descriptor: "()Lnet/minecraft/resources/ResourceKey;".into(),
+        };
+        let entry_key = host.invoke_instance(&read, &holder, &[]).unwrap();
+        assert_eq!(
+            entry_key,
+            host_ids::resource_key_named("demo:types", "demo:one")
+        );
+        assert_eq!(host.unknown_host_call_count(), 0);
+        for (receiver, name) in [
+            (&key, "identifier"),
+            (&entry_key, "identifier"),
+            (&entry_key, "registry"),
+        ] {
+            let observation = MethodRef {
+                owner: "net/minecraft/resources/ResourceKey".into(),
+                name: name.into(),
+                descriptor: "()Lnet/minecraft/resources/Identifier;".into(),
+            };
+            assert!(matches!(
+                host.invoke_instance(&observation, receiver, &[]),
+                Err(NativeError::UnknownHostCall(_))
+            ));
+        }
+        assert_eq!(host.unknown_host_call_count(), 3);
     }
 
     #[test]

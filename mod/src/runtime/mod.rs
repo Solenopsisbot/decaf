@@ -18306,6 +18306,13 @@ impl Host for StdHost {
                 descriptor,
             ) if host_ids::is_resource_key(receiver) || host_ids::is_tag_key(receiver) => {
                 let tag = owner == "net/minecraft/tags/TagKey";
+                if !tag
+                    && descriptor == "()Lnet/minecraft/resources/Identifier;"
+                    && matches!(name, "identifier" | "registry")
+                    && self.simple_registry_key(receiver)
+                {
+                    return self.unknown_host_call(r);
+                }
                 let answer = match (name, descriptor) {
                     (
                         "identifier" | "location",
