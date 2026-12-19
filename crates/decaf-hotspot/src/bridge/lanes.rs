@@ -352,6 +352,12 @@ macro_rules! lane {
                     }
                     return Ok(Produced::StreamCodec(answer, Arc::clone(&route.result), captures));
                 }
+                if route.member.name == "uniformFields" && recv == 0
+                    && let [instance] = args.as_slice()
+                    && let Some(result) = s.counted_uniform_fields(env, &route, *instance, &answer)?
+                {
+                    return Ok(result);
+                }
                 if route.member.name == "createIndexLookup" && recv == 0
                     && let [list] = args.as_slice()
                     && s.deferred_lookup_source(env, id, &route, &answer, *list)?

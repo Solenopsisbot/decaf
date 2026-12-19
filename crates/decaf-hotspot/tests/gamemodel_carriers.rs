@@ -7381,6 +7381,208 @@ public class CodecFields {{
     }
 }
 
+/// The inherited helper builds a fresh product for registration. Its original
+/// counted operation remains the sole charge when DFU later observes a field.
+#[test]
+fn counted_uniform_loot_fields_register_fresh_builders_and_refuse_data() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-uniform-fields";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+
+    // A test-only parent helper drives both transports including malformed
+    // boxed inputs. The mod itself also exercises the inherited shim call.
+    let helper = s.dir.join(tag).join("helper");
+    let src = write_file(
+        &helper.join("fixture/LootTransport.java"),
+        r#"package fixture;
+import decaf.rt.Bridge;
+public final class LootTransport {
+    private static int route(String owner) {
+        String prefix = "net/minecraft/world/level/storage/loot/entries/";
+        int declaration = Bridge.declaredRoute(prefix + "UniformContainerBase", "uniformFields",
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;");
+        return Bridge.alias(declaration, prefix + owner);
+    }
+    public static Object boxed(String owner, Object... args) {
+        return Bridge.call(route(owner), null, args);
+    }
+    public static Object lane(String owner, Object arg) {
+        try {
+            return Bridge.object1(route(owner), 0, Bridge.linkHandle(arg));
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(arg);
+        }
+    }
+}"#,
+    );
+    run(Command::new("javac")
+        .args(["--release", "25", "-cp"])
+        .arg(s.dir.join("runtime"))
+        .arg("-d")
+        .arg(&helper)
+        .arg(src));
+    cp.push(helper);
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/LootFields.java",
+            &format!(
+                r#"package probe;
+import com.mojang.datafixers.Products.P4;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import com.mojang.serialization.codecs.RecordCodecBuilder.Instance;
+import com.mojang.serialization.codecs.RecordCodecBuilder.Mu;
+import java.util.Optional;
+import fixture.LootTransport;
+import net.minecraft.world.level.storage.loot.entries.SingleEntryContainerBase;
+@SuppressWarnings({{"rawtypes", "unchecked"}})
+public class LootFields {{
+    private static final String SINGLE = "SingleEntryContainerBase";
+    private static final String BASE = "UniformContainerBase";
+    private record Entry(String item, int weight, int quality, Optional<?> condition, Optional<?> modifier) {{}}
+    private abstract static class Access extends SingleEntryContainerBase {{
+        Access() {{ super(1, 0, Optional.empty(), Optional.empty()); }}
+        static P4<Mu<Entry>, Integer, Integer, Optional<?>, Optional<?>> fields(Instance<Entry> instance) {{
+            return (P4) uniformFields(instance);
+        }}
+    }}
+    private static MapCodec<Entry> saved;
+    private static MapCodec<Entry> registration() {{
+        return RecordCodecBuilder.mapCodec(i -> i.group(Codec.STRING.fieldOf("item").forGetter(Entry::item))
+                .and(Access.fields(i)).apply(i, Entry::new));
+    }}
+    public void onInitialize() {{
+        Instance<Entry> i = RecordCodecBuilder.instance();
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let report = launch(
+        "uniform_registration",
+        r#"
+        var first = Access.fields(i);
+        var second = Access.fields(i);
+        if (first == second || first.equals(second) || first.getClass() != P4.class)
+            throw new AssertionError("shared or foreign product");
+        java.util.Set<Object> fields = java.util.Set.of(first.t1(), first.t2(), first.t3(), first.t4(),
+                second.t1(), second.t2(), second.t3(), second.t4());
+        for (Object field : fields) if (field.getClass() != RecordCodecBuilder.class)
+            throw new AssertionError("foreign builder");
+        var boxed = LootTransport.boxed(BASE, i);
+        var lane = LootTransport.lane(BASE, i);
+        if (boxed == lane || boxed.getClass() != P4.class || lane.getClass() != P4.class)
+            throw new AssertionError("ABI");
+        saved = registration();
+        if (!saved.getClass().getName().equals("com.mojang.serialization.codecs.RecordCodecBuilder$2"))
+            throw new AssertionError("parent record");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let calls = hotspot_counts(&report);
+    assert_eq!(calls.len(), 2, "{report}");
+    let inherited = "SingleEntryContainerBase#uniformFields";
+    for (member, n) in [(inherited, 3), ("UniformContainerBase#uniformFields", 2)] {
+        assert!(
+            calls
+                .iter()
+                .any(|(key, count)| key.contains(member) && *count == n),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        ("uniform_unpinned", "Access.fields(i);", inherited, &changed),
+        ("uniform_null", "Access.fields(null);", inherited, &facts),
+        (
+            "uniform_wrong_type",
+            "LootTransport.boxed(SINGLE, new Object());",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_extra",
+            "LootTransport.boxed(SINGLE, i, i);",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_lane_wrong",
+            "LootTransport.lane(SINGLE, new Object());",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_sibling",
+            "LootTransport.boxed(\"LootPoolEntryContainer\", i);",
+            "LootPoolEntryContainer#uniformFields",
+            &facts,
+        ),
+        (
+            "uniform_keys",
+            "saved = registration(); saved.keys(JavaOps.INSTANCE).toList();",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_name",
+            "registration().toString();",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_parse",
+            "registration().codec().parse(JavaOps.INSTANCE, java.util.Map.of(\"item\", \"stone\"));",
+            inherited,
+            &facts,
+        ),
+        (
+            "uniform_encode",
+            "registration().codec().encodeStart(JavaOps.INSTANCE, new Entry(\"stone\", 1, 0, Optional.empty(), Optional.empty()));",
+            inherited,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let reason = failed[0].as_str().unwrap();
+        assert!(
+            reason.contains(member) && reason.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let calls = hotspot_counts(&report);
+        assert_eq!(calls.len(), 1, "{name}: {report}");
+        assert!(calls[0].0.contains(member), "{name}: {report}");
+        assert_eq!(calls[0].1, 1, "{name}: {report}");
+    }
+}
+
 /// StructureSettings.CODEC is a stateful MapCodec. Its sole final method
 /// just captures the getter. No other producer receives this placeholder.
 #[test]

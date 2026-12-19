@@ -64,7 +64,7 @@ import java.util.Set;
  *       refuses at return, as before.
  * </ul>
  *
- * <p>The special counted {@code StructureSettings.CODEC} plan calls the real parent
+ * <p>The counted {@code StructureSettings.CODEC} and {@code uniformFields} plans call the real parent
  * {@code MapCodec} constructor and inherits the verified final {@code forGetter}.
  * Otherwise an object is allocated without a constructor ({@code Unsafe.allocateInstance}), so no
  * shim constructor route runs and nothing is counted again. A JDK or library class that is
@@ -162,16 +162,16 @@ public final class Placeholders {
     }
 
     /**
-     * The pinned StructureSettings field and weighted optional route use this after counting,
+     * Structure settings, weighted defaults and uniform loot fields use this after counting,
      * outside the bridge lock. Ordinary MapCodec answers still refuse at return.
      * This placeholder runs the parent constructor, so CompressorHolder initializes
      * its private cache. The sole non-Object final method, MapCodec.forGetter,
      * simply calls RecordCodecBuilder.of(getter, this). DFU captures the references
      * without touching the getter, keys, codec name, cache or data.
      */
-    private static Object makeStructureSettings(String key, String call) {
+    private static Object makeCountedMapCodec(String key, String call) {
         try {
-            Constructor<?> ctor = StructureSettingsPlan.CTOR;
+            Constructor<?> ctor = CountedMapCodecPlan.CTOR;
             if (ctor == null) return null;
             Object placeholder = ctor.newInstance();
             Field[] fields = FIELDS.get(ctor.getDeclaringClass());
@@ -183,8 +183,8 @@ public final class Placeholders {
         }
     }
 
-    /** The class is reusable. Only Rust holds a per-session reference to the object. */
-    private static final class StructureSettingsPlan {
+    /** Cache the audited class only. No object or session is retained here. */
+    private static final class CountedMapCodecPlan {
         static final Constructor<?> CTOR = constructor();
 
         private static Constructor<?> constructor() {
@@ -216,6 +216,73 @@ public final class Placeholders {
                 ctor.setAccessible(true);
                 return ctor;
             } catch (Throwable unavailable) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * The pinned loot helper takes a final RecordCodecBuilder.Instance and produces
+     * a P4 of builders. Registration can compose those builders. No evidence for
+     * the exact keys, defaults or codecs is needed or assumed. All four leaves
+     * and their getters refuse against the original, already-counted call.
+     */
+    private static Object makeUniformFields(Object instance, String key, String call) {
+        try {
+            UniformPlan plan = UniformPlan.PINNED;
+            if (plan == null || Driver.loader == null || instance == null
+                    || instance.getClass() != plan.instance() || isPlaceholder(instance)) return null;
+            Object[] fields = new Object[4];
+            for (int index = 0; index < fields.length; index++) {
+                Object leaf = makeCountedMapCodec(key, call);
+                if (leaf == null) return null;
+                java.util.function.Function<Object, Object> getter = ignored -> {
+                    throw used(leaf, "com/mojang/serialization/MapEncoder#encode");
+                };
+                fields[index] = plan.forGetter().invoke(leaf, getter);
+            }
+            return plan.group().invoke(instance, fields);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    private record UniformPlan(Class<?> instance, Method forGetter, Method group) {
+        static final UniformPlan PINNED = load();
+
+        private static UniformPlan load() {
+            try {
+                ClassLoader parent = Placeholders.class.getClassLoader();
+                String loot = "net.minecraft.world.level.storage.loot.entries.";
+                Class<?> single = Class.forName(loot + "SingleEntryContainerBase", false, parent);
+                Class<?> uniform = Class.forName(loot + "UniformContainerBase", false, parent);
+                String dfu = "com.mojang.datafixers.";
+                Class<?> app = Class.forName(dfu + "kinds.App", false, parent);
+                Class<?> product = Class.forName(dfu + "Products$P4", false, parent);
+                Class<?> instance = Class.forName(
+                        "com.mojang.serialization.codecs.RecordCodecBuilder$Instance", false, parent);
+                if (single.getSuperclass() != uniform
+                        || !Carriers.pinnedClass(single,
+                                "5e75370829aa6e531a5cc28b0ab9b25c30306652f5701598e7a2c5d1a3f94721")
+                        || !Carriers.pinnedClass(uniform,
+                                "dffa68cb092be0f2d94e4f7d1d9ded5a96c88ea46e8150bc2d222835b6c272ec")
+                        || !Carriers.pinnedClass(instance,
+                                "694823519364866636d3bc6f1a34fe900433eebb7f0e173a16588abdcdf390a0")
+                        || !Carriers.pinnedClass(app,
+                                "fc1b6a551065db7c0938651a1984e12dd21271ffb845eea50931fa218cb13ce1")
+                        || !Carriers.pinnedClass(product,
+                                "fe87f19c271d0428198f2e20731198b23e64e173ea91ac352d02b2cd7f78d641")
+                        || !Carriers.pinnedClass(Class.forName(dfu + "kinds.Applicative", false, parent),
+                                "cddba0e48f3ff7d5d9e64b3fa104a73a4fff0e680196a45a10c63d1317733355")
+                        || CountedMapCodecPlan.CTOR == null) return null;
+                Method group = instance.getMethod("group", app, app, app, app);
+                if (group.getReturnType() != product || !group.isDefault()
+                        || !Carriers.pinnedClass(group.getDeclaringClass(),
+                                "2d68881a3811d52b610925b013c1261fac7614b08f4843f444a4f19431910b64")) return null;
+                Method getter = Class.forName("com.mojang.serialization.MapCodec", false, parent)
+                        .getDeclaredMethod("forGetter", java.util.function.Function.class);
+                return new UniformPlan(instance, getter, group);
+            } catch (Exception | LinkageError unavailable) {
                 return null;
             }
         }
@@ -465,7 +532,7 @@ public final class Placeholders {
         }
         String owner = "com/mojang/serialization/Codec";
         decaf.rt.sandbox.Boundary.countTrusted(owner, "optionalFieldOf", WEIGHT_OPTIONAL);
-        Object field = makeStructureSettings(key(owner, "optionalFieldOf", WEIGHT_OPTIONAL), site);
+        Object field = makeCountedMapCodec(key(owner, "optionalFieldOf", WEIGHT_OPTIONAL), site);
         if (field == null) throw used(self, site);
         try {
             captures(field, new WeightedField(self, name, fallback));

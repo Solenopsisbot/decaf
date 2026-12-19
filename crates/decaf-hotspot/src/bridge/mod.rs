@@ -4474,6 +4474,62 @@ impl State {
         Err(Fail::Placeholder(placeholder_member(&key)))
     }
 
+    /// The normal dispatch already charged this call. Only the actual DFU
+    /// instance can produce the fresh group. Keep a JNI local until construction
+    /// finishes outside the state borrow, never a pin on the unknown result.
+    fn counted_uniform_fields<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        input: i64,
+        answer: &Value,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        const DECLARING: &str =
+            "net/minecraft/world/level/storage/loot/entries/UniformContainerBase";
+        const INHERITED: &str =
+            "net/minecraft/world/level/storage/loot/entries/SingleEntryContainerBase";
+        const DESC: &str = "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/Products$P4;";
+        const INSTANCE: &str = "com/mojang/serialization/codecs/RecordCodecBuilder$Instance";
+        if route.kind != RouteKind::Static
+            || !matches!(route.member.owner.as_str(), DECLARING | INHERITED)
+            || route.member.name != "uniformFields"
+            || route.member.descriptor != DESC
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self
+                .routes
+                .declared(DECLARING, "uniformFields", DESC)
+                .and_then(|id| self.facts.try_member(id as usize))
+                .is_some_and(|declaration| {
+                    declaration.is_static
+                        && !declaration.field
+                        && declaration.owner == DECLARING
+                        && declaration.name == "uniformFields"
+                        && declaration.desc == DESC
+                })
+            || !self.handles.java_origin(input)
+            || !matches!(self.handles.get(input), Some(Value::Host(h))
+                if h.kind() == HostKind::JarObject && h.class() == Some(INSTANCE))
+            || !matches!(answer, Value::Host(h) if h.kind() == HostKind::UnknownValue
+                && h.key() == placeholder_key(&route.member))
+        {
+            return Ok(None);
+        }
+        let instance = object_for_id(env, input)?;
+        if instance.is_null() {
+            return Ok(None);
+        }
+        self.refuse_if_placeholder_jobject(env, &instance)?;
+        let Value::Host(unknown) = self.checked_output(answer.clone())? else {
+            return Ok(None);
+        };
+        Ok(Some(Produced::CountedUniformFields(
+            instance,
+            unknown.key().to_owned(),
+            self.session_id,
+        )))
+    }
+
     /// The regular host call already counted. A known enum list lets the integer
     /// resolver retain this *unknown* for later use. No lookup is evaluated here.
     fn deferred_lookup_source(
@@ -6485,6 +6541,16 @@ impl State {
                 captures,
             ));
         }
+        if route.member.name == "uniformFields"
+            && recv.is_null()
+            && let Some(original) = boxed.filter(|args| !args.is_null())
+            && env.get_array_length(original)? == 1
+            && let [instance] = args.as_slice()
+            && let Some(input) = self.handles.id(instance)
+            && let Some(result) = self.counted_uniform_fields(env, &route, input, &answer)?
+        {
+            return Ok(result);
+        }
         if route.member.name == "createIndexLookup"
             && recv.is_null()
             && let [list] = args.as_slice()
@@ -7566,6 +7632,8 @@ pub(crate) enum Produced<'l> {
     CountedSettingsField(Value, Arc<str>, i32),
     /// Three counted registrations need fresh, independently verified results.
     CountedWeighted(Value, JObject<'l>, u64),
+    /// A fresh parent DFU product with four already-counted field captures.
+    CountedUniformFields(JObject<'l>, String, u64),
     /// Still a #705 placeholder, eligible only as an unevaluated DFU capture.
     CountedEnumLookup(Value, u64),
     /// A stored field's `String` (`Route::stored_string`) read through route `route` on the
@@ -8442,7 +8510,7 @@ fn prepare_settings_placeholder(env: &mut JNIEnv, route: i32, answer: &Value) ->
     let object = env
         .call_static_method(
             "decaf/rt/Placeholders",
-            "makeStructureSettings",
+            "makeCountedMapCodec",
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             &[JValue::Object(&j_key), JValue::Object(&j_call)],
         )?
@@ -8613,6 +8681,31 @@ fn native_object<'l>(
             Ok(Produced::ConfigureSpec(cfg)) => {
                 return match cfg.run(env) {
                     Ok(pair) => pair.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::CountedUniformFields(instance, key, session)) => {
+                let mut build = || -> Result<JObject<'l>, Fail> {
+                    let j_key = env.new_string(&key)?;
+                    let j_call = env.new_string(placeholder_member(&key))?;
+                    let result = env.call_static_method(
+                        "decaf/rt/Placeholders",
+                        "makeUniformFields",
+                        "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&instance), JValue::Object(&j_key), JValue::Object(&j_call)],
+                    )?.l()?;
+                    with_active_state(|state| {
+                        if state.session_id != session || result.is_null() {
+                            return Err(Fail::Placeholder(placeholder_member(&key)));
+                        }
+                        Ok(result)
+                    })
+                };
+                return match build() {
+                    Ok(product) => product.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);
                         std::ptr::null_mut()
