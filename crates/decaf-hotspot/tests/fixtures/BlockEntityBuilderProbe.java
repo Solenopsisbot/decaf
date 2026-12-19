@@ -46,6 +46,9 @@ public final class BlockEntityBuilderProbe implements ModInitializer {
         source[0] = Blocks.CAULDRON;
         check(builder.canPotentiallyExecuteCommands(true) == builder, "same receiver");
         var first = builder.build();
+        var original = first.builtInRegistryHolder();
+        check(original == first.builtInRegistryHolder() && original.value() == first && !original.isBound(),
+                "constructor intrusive holder");
         check(first.onlyOpCanSetNbt(), "explicit command flag");
         check(blocks(first).size() == 1 && blocks(first).contains(Blocks.COMPOSTER), "deduplication");
         check(builder.addBlock(Blocks.CAULDRON) == builder
@@ -61,6 +64,15 @@ public final class BlockEntityBuilderProbe implements ModInitializer {
         check(blocks(first).size() == 2 && blocks(second).size() == 4, "mutable product");
         var id = Identifier.fromNamespaceAndPath("blockfixture", "type");
         check(Registry.register(BuiltInRegistries.BLOCK_ENTITY_TYPE, id, first) == first, "registration identity");
+        var registry = BuiltInRegistries.BLOCK_ENTITY_TYPE;
+        check(original == first.builtInRegistryHolder() && original.isBound() && original.value() == first
+                && original == registry.get(id).orElseThrow() && original == registry.wrapAsHolder(first),
+                "binding changed the constructor holder");
+        var another = second.builtInRegistryHolder();
+        check(another != original && another.value() == second, "shared intrusive reference");
+        var secondId = Identifier.fromNamespaceAndPath("blockfixture", "second");
+        check(another == Registry.registerForHolder(registry, secondId, second)
+                && another == registry.get(secondId).orElseThrow() && another.isBound(), "registerForHolder");
         BlockApiLookup lookup = BlockApiLookup.get(id, Object.class, Object.class);
         expectNull(() -> lookup.registerForBlockEntity((entity, context) -> null, null));
         try {

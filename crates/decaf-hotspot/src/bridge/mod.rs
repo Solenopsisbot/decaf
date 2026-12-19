@@ -15,6 +15,7 @@
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
 pub(crate) mod bench;
+mod block_entities;
 mod block_items;
 mod chat_values;
 mod colors;
@@ -6486,6 +6487,13 @@ impl State {
                 return Err(Fail::Refuse("invalid BlockItemId invocation".into()));
             }
         }
+        if block_entities::constructor(&route)
+            && self.registry_initialization == Some(true)
+            && self.supports_transfer_api()
+        {
+            // Resolve before charging the constructor or allocating its holder.
+            self.require_initialized("net/minecraft/core/Holder$Reference")?;
+        }
         if chat_values::is_chat_route(&route, &self.facts) {
             self.check_boxed_chat(env, id, &route, recv, args)?;
         }
@@ -6713,6 +6721,15 @@ impl State {
                 literal_rule,
             )?
         };
+        if block_entities::constructor(&route)
+            && let Some(product) = &receiver
+            && let Some(array) = boxed
+            && env.get_array_length(array)? == 2
+        {
+            let factory = env.get_object_array_element(array, 0)?;
+            let blocks = env.get_object_array_element(array, 1)?;
+            self.block_entity_fields(env, product, recv, &factory, &blocks)?;
+        }
         if route.simple_registry_insertion()
             && let [registry, key, object] = args.as_slice()
             && self.backend.host().is_simple_registry(registry)

@@ -312,6 +312,10 @@ macro_rules! lane {
                         let supplier = object_for_id(env, raw)?;
                         return Ok(Produced::FromEnum(s.enum_carrier()?, Arc::clone(&route.result), supplier));
                     }
+                    if super::block_entities::constructor(&route) && s.registry_initialization == Some(true)
+                        && s.supports_transfer_api() {
+                        s.require_initialized("net/minecraft/core/Holder$Reference")?;
+                    }
                     let arrays = s.lane_arrays(env, &route, args)?;
                     let answer = if route.simple_registry_factory() && recv == 0
                         && let &[key, loader] = args.as_slice()
@@ -336,6 +340,16 @@ macro_rules! lane {
                     };
                     if route.member.name == "buildAndRegister" && let [id] = args.as_slice() {
                         s.retain_rule_id(env, *id, &answer)?;
+                    }
+                    if super::block_entities::constructor(&route)
+                        && let &[factory, blocks] = args.as_slice()
+                        && recv != 0 && factory != 0 && blocks != 0
+                    {
+                        let product = value(&s.handles, b'L', recv)?;
+                        let receiver = object_for_id(env, recv)?;
+                        let factory = object_for_id(env, factory)?;
+                        let blocks = object_for_id(env, blocks)?;
+                        s.block_entity_fields(env, &product, &receiver, &factory, &blocks)?;
                     }
                     if route.simple_registry_insertion() {
                         s.pin_simple_entry(env, &args, &answer)?;

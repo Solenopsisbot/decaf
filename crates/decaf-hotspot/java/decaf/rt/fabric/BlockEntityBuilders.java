@@ -17,8 +17,8 @@ import static java.lang.constant.ConstantDescs.*;
  * The builder, its nest and the product are real loader-local classes. The
  * parent game constructor still dispatches normally, including its count.
  * Supply just the valid-block storage and accessors used by Fabric's two
- * constructor/lookup mixins on that parent. There is no holder or game
- * construction model here.
+ * constructor/lookup mixins on that parent. The constructor bridge also
+ * keeps the intrusive reference for a verified HashSet product.
  */
 public final class BlockEntityBuilders {
     private BlockEntityBuilders() {}
@@ -61,6 +61,15 @@ public final class BlockEntityBuilders {
 
     static boolean verify(FabricClassLoader loader) throws IOException {
         return TransferApi.verify(loader, SHIMS, LOCAL) && TransferApi.verify(loader, Map.of(), API);
+    }
+
+    // Called inside the bridge, after the constructor operand guards.
+    // Never iterate a mod collection again or call a mod override.
+    private static boolean constructorProduct(Object product, Object blocks) {
+        return product != null && product.getClass().getName().equals(EXTENDED)
+                && product.getClass().getClassLoader() == decaf.rt.Driver.loader
+                && decaf.rt.Driver.loader instanceof FabricClassLoader loader && loader.verifiedBlockEntities
+                && blocks != null && blocks.getClass() == java.util.HashSet.class;
     }
 
     static boolean contains(String name) { return LOCAL.containsKey(name); }

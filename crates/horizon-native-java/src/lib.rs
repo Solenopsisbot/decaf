@@ -4917,6 +4917,7 @@ pub struct StdHost {
     /// Root entries and deferred loaders installed by registerSimple, in
     /// insertion order. Never mix these with a jar registry named minecraft:root.
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
+    block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
     root_add_hooks_exposed: bool,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
@@ -5411,6 +5412,7 @@ impl StdHost {
             deferred_bus_unknown: BTreeSet::new(),
             jar_registries: BTreeSet::new(),
             simple_registries: Vec::new(),
+            block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
@@ -8852,7 +8854,9 @@ impl StdHost {
             (!namespace.is_empty() && !path.is_empty()).then(|| format!("{namespace}:{path}"))
         })?;
         let value = args.get(value_index).cloned().unwrap_or(Value::Void);
-        if self.rule_registration_conflict(registry, &id, &value) {
+        if self.block_entity_conflict(registry, &id, &value)
+            || self.rule_registration_conflict(registry, &id, &value)
+        {
             return None;
         }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
@@ -8919,7 +8923,10 @@ impl StdHost {
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
-        Some(holder_return.unwrap_or(value))
+        Some(match holder_return {
+            Some(holder) => self.block_entity_holder(registry, &value).unwrap_or(holder),
+            None => value,
+        })
     }
 
     /// The unknown-call key of a registration whose builder record does not know a value its
