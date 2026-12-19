@@ -4114,6 +4114,11 @@ pub trait Host {
         self.store_persistent_class_state(fields, initialized)
     }
 
+    /// Only a HotSpot model session can supply a proof for its current game route.
+    fn file_inert_game_count(&self, _call: &MethodRef) -> bool {
+        false
+    }
+
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
     fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
@@ -4774,6 +4779,8 @@ pub struct StdHost {
     io_files: cow_io::IoFiles,
     // Follows the files across plugin rollback, separate from mod-visible paths.
     io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
+    // One exact game member and both count baselines, never part of a snapshot.
+    game_file_proof: Option<(MethodRef, usize, usize)>,
     io_file_bytes: cow_io::IoFileBytes,
     io_dirs: cow_io::IoDirs,
     registrations: Vec<RegistryEntry>,
@@ -5362,6 +5369,7 @@ impl StdHost {
             io_paths: BTreeMap::new(),
             io_files: Default::default(),
             io_epoch_cause: None,
+            game_file_proof: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
             registrations: Vec::new(),
@@ -19061,6 +19069,16 @@ impl Host for StdHost {
             self.persistent_initialized_classes = initialized;
         }
         Ok(())
+    }
+
+    fn file_inert_game_count(&self, call: &MethodRef) -> bool {
+        self.game_file_proof
+            .as_ref()
+            .is_some_and(|(member, total, own)| {
+                member == call
+                    && self.counted_unknown_calls() == total + 1
+                    && self.counted_unknown_method_calls(call) == own + 1
+            })
     }
 
     fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {

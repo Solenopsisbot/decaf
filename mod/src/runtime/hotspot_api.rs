@@ -1939,6 +1939,39 @@ impl HostContext<'_, '_> {
         self.guarded(|cx| cx.call_unguarded(id, receiver, args))
     }
 
+    /// As `call_keeping_placeholder`, with a caller-proven file-inert game
+    /// implementation. Cover only this route's own single count. Nested calls
+    /// still apply the normal epoch rule, as do unknown members and jar code.
+    #[doc(hidden)]
+    pub fn call_file_inert_game(
+        &mut self,
+        id: RouteId,
+        member: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        if !member.owner.starts_with("net/minecraft/")
+            || !self
+                .routes
+                .entries
+                .get(id.index as usize)
+                .is_some_and(|route| self.routes.id == id.table && &route.method == member)
+        {
+            return self.call_keeping_placeholder(id, receiver, args);
+        }
+        let host = &mut self.runtime.host;
+        host.game_file_proof = Some((
+            member.clone(),
+            host.counted_unknown_calls(),
+            host.counted_unknown_method_calls(member),
+        ));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.call_keeping_placeholder(id, receiver, args)
+        }));
+        self.runtime.host.game_file_proof = None;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
     /// [`Self::call_keeping_placeholder`]'s body, run by [`Self::guarded`].
     fn call_unguarded(
         &mut self,
