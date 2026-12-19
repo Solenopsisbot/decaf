@@ -20,6 +20,7 @@ mod block_items;
 mod block_states;
 mod chat_values;
 mod colors;
+mod equipment;
 mod handles;
 mod lanes;
 mod routes;
@@ -5799,6 +5800,9 @@ impl State {
             }
             _ => None,
         };
+        if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.wood_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
@@ -7087,6 +7091,7 @@ pub(crate) enum Produced<'l> {
     /// Read a verified enum with the session released.
     EnumProperty(block_states::EnumProperty<'l>),
     Wood(wood::Read),
+    Equipment(equipment::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -7945,6 +7950,15 @@ fn native_object<'l>(
                 return match retrying(env, |state, env| {
                     state.encode_block_item_key(env, &key, &identifier)
                 }) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
                         native_failure(env, fail, encoding_site);

@@ -289,6 +289,21 @@ public final class Carriers {
         }
     }
 
+    static boolean isEquipmentSurface() {
+        try {
+            var armor = load("net/minecraft/world/item/equipment/ArmorMaterial");
+            var equip = load("net/minecraft/world/item/equipment/Equippable");
+            var builder = load("net/minecraft/world/item/equipment/Equippable$Builder");
+            return isShim(armor) && isShim(equip) && isShim(builder)
+                    && armor.isRecord() && equip.isRecord() && builder.getSuperclass() == Object.class
+                    && pinnedClass(armor, "700a208f80a47c49faa5fbc7abdac7910a93813413358bf0e59ab2e6d4987ac6")
+                    && pinnedClass(equip, "433a5f99cb0fcdd81eec455e90a2a9a3d5202f6dee162fb7f519a192629ab581")
+                    && pinnedClass(builder, "5c4d44e11983d24d353e985f0ca150875a09e434f56beae634e52dbb147ba4df");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     static boolean isWoodSurface() {
         try {
             var set = load("net/minecraft/world/level/block/state/properties/BlockSetType");

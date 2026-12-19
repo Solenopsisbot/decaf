@@ -2056,6 +2056,193 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn equipment_record_initializer_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("equipment_record_initializer_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+
+            let equip = "net/minecraft/world/item/equipment/Equippable";
+            let builder = "net/minecraft/world/item/equipment/Equippable$Builder";
+            let armor = "net/minecraft/world/item/equipment/ArmorMaterial";
+            let slot = "net/minecraft/world/entity/EquipmentSlot";
+            let holder = "net/minecraft/core/Holder";
+            let key = "net/minecraft/resources/ResourceKey";
+            let head = env
+                .get_static_field(slot, "HEAD", format!("L{slot};"))
+                .unwrap()
+                .l()
+                .unwrap();
+            let iron = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$ARMOR_EQUIP_IRON",
+                    format!("()L{holder};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let asset = env
+                .call_static_method(
+                    "net/minecraft/world/item/equipment/EquipmentAssets",
+                    "$decaf$get$ROOT_ID",
+                    format!("()L{key};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let map = env.new_object("java/util/HashMap", "()V", &[]).unwrap();
+            let material = env
+                .new_object(
+                    armor,
+                    format!("(ILjava/util/Map;IL{holder};FFLnet/minecraft/tags/TagKey;L{key};)V"),
+                    &[
+                        JValue::Int(15),
+                        JValue::Object(&map),
+                        JValue::Int(9),
+                        JValue::Object(&iron),
+                        JValue::Float(2.0),
+                        JValue::Float(0.0),
+                        JValue::Object(&JObject::null()),
+                        JValue::Object(&asset),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(
+                env.call_method(&material, "enchantmentValue", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap(),
+                9
+            );
+            assert_eq!(
+                env.call_method(&material, "toughness", "()F", &[])
+                    .unwrap()
+                    .f()
+                    .unwrap(),
+                2.0
+            );
+            for (getter, ty, expected) in [
+                ("defense", "java/util/Map", &map),
+                ("equipSound", holder, &iron),
+                ("assetId", key, &asset),
+            ] {
+                let actual = env
+                    .call_method(&material, getter, format!("()L{ty};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(actual, expected).unwrap());
+            }
+            let b = env
+                .call_static_method(
+                    equip,
+                    "builder",
+                    format!("(L{slot};)L{builder};"),
+                    &[JValue::Object(&head)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &b));
+            let first = env
+                .call_method(&b, "build", format!("()L{equip};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            for (field, expected) in [
+                ("dispensable", true),
+                ("swappable", true),
+                ("damageOnHurt", true),
+                ("equipOnInteract", false),
+                ("canBeSheared", false),
+            ] {
+                assert_eq!(
+                    env.call_method(&first, field, "()Z", &[])
+                        .unwrap()
+                        .z()
+                        .unwrap(),
+                    expected
+                );
+            }
+            let generic = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$ARMOR_EQUIP_GENERIC",
+                    format!("()L{holder};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            for (name, ty, value) in [("setEquipSound", holder, &iron), ("setAsset", key, &asset)] {
+                let same = env
+                    .call_method(
+                        &b,
+                        name,
+                        format!("(L{ty};)L{builder};"),
+                        &[JValue::Object(value)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(same, &b).unwrap());
+            }
+            let mut build = || {
+                env.call_method(&b, "build", format!("()L{equip};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+            };
+            let second = build()?;
+            let third = build()?;
+            assert!(!env.is_same_object(&second, &third).unwrap());
+            for (obj, want) in [(&first, &generic), (&second, &iron)] {
+                let held = env
+                    .call_method(obj, "equipSound", format!("()L{holder};"), &[])
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                assert!(env.is_same_object(held, want).unwrap());
+            }
+            for (getter, ty) in [
+                ("assetId", "java/util/Optional"),
+                ("shearingSound", holder),
+                ("slot", slot),
+            ] {
+                let mut read = |object: &JObject| {
+                    env.call_method(object, getter, format!("()L{ty};"), &[])
+                        .unwrap()
+                        .l()
+                        .unwrap()
+                };
+                let v = read(&second);
+                let other = read(&third);
+                assert!(!v.is_null() && env.is_same_object(&v, other).unwrap());
+                if getter == "assetId" {
+                    let actual = env
+                        .call_method(v, "get", "()Ljava/lang/Object;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    assert!(env.is_same_object(actual, &asset).unwrap());
+                }
+            }
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn wood_record_initializer_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
         let Some((vm, out)) =

@@ -27,6 +27,8 @@ struct Slot {
     java_origin: bool,
     /// Set only for an eligible counted enum lookup, lost on slot reuse.
     deferred_lookup: bool,
+    /// An equipment constructor populated every field in this generation.
+    equipment: bool,
 }
 
 /// What makes two host values one Java object, as a reverse-index key.
@@ -199,6 +201,22 @@ impl Handles {
         }
     }
 
+    pub(super) fn equipment(&self, id: i64) -> bool {
+        self.slots
+            .get(id as u32 as usize)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|slot| slot.live == id && slot.java_origin && slot.equipment)
+    }
+
+    pub(super) fn mark_equipment(&mut self, id: i64, complete: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(id as u32 as usize)
+            && slot.live == id
+            && slot.java_origin
+        {
+            slot.equipment = complete;
+        }
+    }
+
     pub(super) fn can_defer_lookup(&self, id: i64) -> bool {
         self.slots
             .get(id as u32 as usize)
@@ -235,6 +253,7 @@ impl Handles {
             value,
             java_origin,
             deferred_lookup: false,
+            equipment: false,
         });
         previous
     }
