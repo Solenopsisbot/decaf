@@ -88,6 +88,10 @@ fn runtime(work: &Work) -> Runtime {
         .collect();
     for (name, text) in [
         (
+            "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint",
+            "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+        ),
+        (
             "net/fabricmc/api/DedicatedServerModInitializer",
             "package net.fabricmc.api; public interface DedicatedServerModInitializer { void onInitializeServer(); }",
         ),
@@ -181,6 +185,122 @@ fn phase<'a>(report: &'a Value, stage: &str) -> &'a Value {
         .iter()
         .find(|p| p["stage"] == stage)
         .unwrap_or_else(|| panic!("no {stage} phase: {report}"))
+}
+
+/// Knot.init gives each declaration to PreLaunchEntrypoint::onPreLaunch before
+/// the game hooks. NewEntry caches per declaration and requested interface.
+#[test]
+fn pre_launch_uses_typed_slots_in_declaration_order() {
+    let work = work("pre-launch");
+    let rt = runtime(&work);
+    let source = write(
+        &work.0.join("Early.java"),
+        r#"import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+import net.fabricmc.loader.api.FabricLoader;
+public class Early implements PreLaunchEntrypoint {
+    static int constructed, called;
+    final int ordinal = constructed++;
+    static java.util.List<PreLaunchEntrypoint> query() {
+        return FabricLoader.getInstance().getEntrypoints("preLaunch", PreLaunchEntrypoint.class);
+    }
+    public void onPreLaunch() {
+        if (ordinal != called++ || query().get(ordinal) != this) throw new AssertionError();
+        if (query().get(2) != query().get(2)) throw new AssertionError("proxy identity");
+    }
+    public static void boot() { if (++called != 3) throw new AssertionError(); }
+    public static final PreLaunchEntrypoint FIELD = () -> {
+        if (++called != 4 || query().get(3) != Early.FIELD) throw new AssertionError();
+    };
+    public static class Member {
+        static int created;
+        public Member() { created++; }
+        public int run() {
+            if (++called != 5 || created != 1) throw new AssertionError("bound receiver");
+            return 10;
+        }
+    }
+    public static void main() {
+        if (called != 5 || constructed != 2 || Member.created != 2) throw new AssertionError("wrong order");
+    }
+    public static class Recursive implements PreLaunchEntrypoint {
+        static PreLaunchEntrypoint first;
+        static int created;
+        public Recursive() {
+            if (++created == 1) first = FabricLoader.getInstance()
+                .getEntrypoints("preLaunch", PreLaunchEntrypoint.class).getFirst();
+        }
+        public void onPreLaunch() {
+            if (created != 2 || first != this) throw new AssertionError("putIfAbsent");
+        }
+    }
+    public static class Bad {
+        public static void onPreLaunch() { throw new AssertionError("not an initializer"); }
+    }
+    public static class Caught implements PreLaunchEntrypoint {
+        public void onPreLaunch() {
+            try { System.loadLibrary("decaf-fixture-absent"); } catch (Throwable ignored) {}
+        }
+    }
+}"#,
+    );
+    javac(
+        &["-cp", rt.classes.to_str().unwrap()],
+        &[source],
+        &rt.fixture,
+    );
+    let file = |name: &'static str| (name, class(&rt.fixture, name));
+    let root = work.0.join("early.jar");
+    fs::write(
+        &root,
+        jar(
+            json!({"schemaVersion":1,"id":"early","version":"1",
+                   "entrypoints":{"preLaunch":["Early","Early","Early::boot","Early::FIELD",
+                   "Early$Member::run","Early$Member::<init>"],"main":["Early::main"]}}),
+            vec![file("Early.class"), file("Early$Member.class")],
+        ),
+    )
+    .unwrap();
+    let report = launch(&rt, &[&root], "preLaunch,main,server", false);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(
+        report["entrypoint_stages"],
+        json!([
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "preLaunch",
+            "main"
+        ])
+    );
+    let recursive = work.0.join("recursive.jar");
+    fs::write(
+        &recursive,
+        jar(
+            json!({"schemaVersion":1,"id":"recursive","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Recursive"]}}),
+            vec![file("Early$Recursive.class")],
+        ),
+    )
+    .unwrap();
+    let report = launch(&rt, &[&recursive], "preLaunch", false);
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    let bad = work.0.join("bad.jar");
+    fs::write(
+        &bad,
+        jar(
+            json!({"schemaVersion":1,"id":"bad","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Bad","Early$Caught"]}}),
+            vec![file("Early$Bad.class"), file("Early$Caught.class")],
+        ),
+    )
+    .unwrap();
+    let report = launch(&rt, &[&bad], "preLaunch", false);
+    let failures = report["failed"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{report}");
+    assert!(failures[0].as_str().unwrap().contains("cannot be cast to"));
+    assert!(failures[1].as_str().unwrap().contains("loadLibrary"));
 }
 
 /// Loader 0.20.1 finishModLoading adds aardvark before zulu even when the former

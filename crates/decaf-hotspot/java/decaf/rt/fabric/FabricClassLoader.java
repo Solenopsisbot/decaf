@@ -168,6 +168,11 @@ final class FabricClassLoader extends ModClassLoader {
                         "0e459e4ce26dab96e7dc51aa1d395f2be7aa1a650670d5d15953d6feb101f03e");
     }
 
+    static boolean pinnedMixinExtrasBootstrap() {
+        return pinnedShim("com/llamalad7/mixinextras/MixinExtrasBootstrap.class",
+                "89c9354e735f91b52f7739954a1376c452bc8d708d2a90d877f0e089c406e314");
+    }
+
     private static boolean pinnedShim(String path, String sha256) {
         URL url = FabricClassLoader.class.getClassLoader().getResource(path);
         if (url == null || !(url.getProtocol().equals("file") || url.toExternalForm().startsWith("jar:file:"))) {

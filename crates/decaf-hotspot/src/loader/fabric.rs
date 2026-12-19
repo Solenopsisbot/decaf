@@ -1626,6 +1626,7 @@ pub fn invoke<'l>(
 ) -> Result<jni::objects::JValueOwned<'l>, String> {
     let method = match (entry.method.as_deref(), kind) {
         (Some(method), _) => method,
+        (None, "preLaunch") => "onPreLaunch",
         (None, "main") => "onInitialize",
         (None, "client") => "onInitializeClient",
         (None, "server") => "onInitializeServer",

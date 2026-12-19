@@ -536,7 +536,8 @@ public final class Entrypoints {
      * built that {@code create} could not have built refuses.
      *
      * <p>Allow-list: another adapter (the declaration's own, {@code "kotlin"} included), a
-     * {@code Class::member} value, a null type, a class outside the mod set, and every failure
+     * method value outside preLaunch, a null type, a class outside the mod set (except
+     * the bundled MixinExtras bootstrap below), and every failure
      * (Fabric's {@code LanguageAdapterException} in an {@code EntrypointException}, which Decaf
      * does not build) refuse.
      */
@@ -550,6 +551,23 @@ public final class Entrypoints {
         if (type == null) throw Bridge.refuse(where + ": no requested type");
         boolean stage = type.getName().equals(stageInterface(row.kind));
         Object made = stage ? instances[slot] : typed[slot] == null ? null : typed[slot].get(type);
+        if (stage && "preLaunch".equals(row.kind)) {
+            try {
+                if (type != Class.forName(stageInterface(row.kind), false, Entrypoints.class.getClassLoader())) {
+                    throw Bridge.refuse(where + ": not the loader's PreLaunchEntrypoint");
+                }
+                if (made != null) return made;
+                made = preLaunchReceiver(row, type, where);
+                // NewEntry.getOrCreate uses putIfAbsent. Construction may have
+                // reentered getEntrypoints and completed this slot first.
+                if (instances[slot] == null) instances[slot] = made;
+                return instances[slot];
+            } catch (decaf.rt.Refused refused) {
+                throw refused;
+            } catch (Throwable t) {
+                throw Bridge.refuse(where + ": " + Driver.describe(t));
+            }
+        }
         Class<?> cls;
         try {
             cls = Class.forName(row.className, true, Driver.loader);
@@ -724,6 +742,7 @@ public final class Entrypoints {
     /** The interface Fabric gives {@code DefaultLanguageAdapter.create} for a stage, or null. */
     private static String stageInterface(String kind) {
         return switch (kind) {
+            case "preLaunch" -> "net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint";
             case "main" -> "net.fabricmc.api.ModInitializer";
             case "server" -> "net.fabricmc.api.DedicatedServerModInitializer";
             case "client" -> "net.fabricmc.api.ClientModInitializer";
@@ -734,6 +753,7 @@ public final class Entrypoints {
     /** The initializer method name on {@link #stageInterface(String)}, or null. */
     private static String stageMethod(String kind) {
         return switch (kind) {
+            case "preLaunch" -> "onPreLaunch";
             case "main" -> "onInitialize";
             case "server" -> "onInitializeServer";
             case "client" -> "onInitializeClient";
@@ -855,8 +875,68 @@ public final class Entrypoints {
         return null;
     }
 
+    // The Loader supplies MixinExtras itself. Friends&Foes declares its static init
+    // method. Require the actual parent bootstrap from 0.5.5 and a live weave.
+    private static boolean builtinInit(Declaration row, Class<?> cls) {
+        return row.className.equals("com.llamalad7.mixinextras.MixinExtrasBootstrap")
+                && row.method.equals("init") && cls.getClassLoader() == Entrypoints.class.getClassLoader()
+                && ((FabricClassLoader) Driver.loader).weaving != null
+                && FabricClassLoader.pinnedMixinExtrasBootstrap();
+    }
+
+    // DefaultLanguageAdapter.create (0.20.1, BCI 42-763). Check ownership
+    // before initialization. The adapter accesses public members from another
+    // loader, without setAccessible or a private lookup into the mod.
+    private static Object preLaunchReceiver(Declaration row, Class<?> type, String where) throws Throwable {
+        Class<?> cls = Class.forName(row.className, false, Driver.loader);
+        if (cls.getClassLoader() != Driver.loader && !builtinInit(row, cls)) {
+            throw Bridge.refuse(where + ": entrypoint class outside the selected mod set");
+        }
+        Class.forName(row.className, true, Driver.loader);
+        if (row.method.isEmpty()) {
+            if (!type.isAssignableFrom(cls)) {
+                throw Bridge.refuse(where + ": Class " + cls.getName() + " cannot be cast to " + type.getName() + "!");
+            }
+            return cls.getDeclaredConstructor().newInstance();
+        }
+        Field field = findDeclaredField(cls, row.method);
+        if (field != null) {
+            String problem = fieldEntrypointProblem(cls, row.definition, field, type);
+            if (problem != null) throw Bridge.refuse(where + ": " + problem);
+            return field.get(null);
+        }
+        var candidates = new ArrayList<java.lang.reflect.Executable>();
+        for (Method method : cls.getDeclaredMethods()) {
+            if (method.getName().equals(row.method)) candidates.add(method);
+        }
+        if ("<init>".equals(row.method)) Collections.addAll(candidates, cls.getDeclaredConstructors());
+        if (candidates.isEmpty()) throw Bridge.refuse(where + ": Could not find " + row.definition + "!");
+        if (candidates.size() > 1) {
+            throw Bridge.refuse(where + ": Found multiple method entries of name " + row.definition + "!");
+        }
+        MethodHandle handle;
+        if (candidates.getFirst() instanceof Method method) {
+            Object receiver = Modifier.isStatic(method.getModifiers()) ? null : cls.getDeclaredConstructor().newInstance();
+            handle = MethodHandles.lookup().unreflect(method);
+            if (receiver != null) handle = handle.bindTo(receiver);
+        } else {
+            handle = MethodHandles.lookup().unreflectConstructor((Constructor<?>) candidates.getFirst());
+        }
+        return java.lang.invoke.MethodHandleProxies.asInterfaceInstance(type, handle);
+    }
+
     private static String run(String binaryName, String method, int slot) {
         try {
+            // Knot.init invokes PreLaunchEntrypoint::onPreLaunch after Mixin.
+            // Use the query path so assignment, access checks and slot identity
+            // agree even when a previous initializer queried this declaration.
+            if (slot >= 0 && slot < declarations.length && "preLaunch".equals(declarations[slot].kind)) {
+                Class<?> type = Class.forName(stageInterface("preLaunch"), false, Entrypoints.class.getClassLoader());
+                Object receiver = entrypoint(slot, type);
+                MethodHandles.publicLookup().findVirtual(type, stageMethod("preLaunch"),
+                        MethodType.methodType(void.class)).invoke(receiver);
+                return null;
+            }
             Class<?> cls = Class.forName(binaryName, false, Driver.loader);
             if (cls.getClassLoader() != Driver.loader) {
                 // Real pack: a Fabric API module nested in fabric-api.jar declares entrypoints
