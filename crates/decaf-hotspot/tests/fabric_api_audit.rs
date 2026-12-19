@@ -1762,6 +1762,18 @@ fn client_mapper_runs_mod_initializer() {
     );
 }
 
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_mapper_runs_enum_supplier() {
+    mapper_probe(
+        "net.minecraft.client.renderer.item.properties.select.SelectItemModelProperties",
+        r#"ID_MAPPER.put(Identifier.withDefaultNamespace("test"),
+                net.minecraft.util.StringRepresentable.fromEnum(fx.Factory::fail));"#,
+        false,
+        true,
+    );
+}
+
 fn mapper_probe(target: &str, body: &str, initializer: bool, throws: bool) {
     let i = inputs();
     let w = tempfile::tempdir().unwrap();
@@ -1794,7 +1806,10 @@ public class Fixture { public static Object VALUE = INIT; }"#
     let factory = write(
         &w.path().join("src/fx/Factory.java"),
         r#"package fx;
-public class Factory {
+public enum Factory implements net.minecraft.util.StringRepresentable {
+    EXAMPLE;
+    public String getSerializedName() { return "example"; }
+    public static Factory[] fail() { throw new IllegalStateException("real failure"); }
     public static net.minecraft.resources.Identifier factory(String name) { throw new IllegalStateException("real failure"); }
 }"#,
     );
@@ -1841,13 +1856,14 @@ public class Factory {
             r["failed"]
         );
     } else {
-        let key = format!("{}#bootstrap", target.replace('.', "/"));
-        assert!(
-            r["unknown_host_calls"]
-                .as_array()
-                .unwrap()
-                .contains(&json!([key, 1]))
-        );
+        let owner = target.replace('.', "/");
+        for key in [
+            format!("{owner}#bootstrap"),
+            format!("{owner}#ID_MAPPERLnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;"),
+            "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
+        ] {
+            assert!(r["unknown_host_calls"].as_array().unwrap().contains(&json!([key, 1])), "{key}");
+        }
     }
 }
 
