@@ -8847,6 +8847,10 @@ public class TagCodec {
         var blocks = net.minecraft.core.registries.Registries.BLOCK;
         var dirt = TagKey.create(blocks, Identifier.parse("minecraft:dirt"));
         var motion = net.minecraft.tags.BlockTags.BLOCKS_MOTION_NO_LEAVES;
+        var crops = net.minecraft.tags.BlockTags.CROPS;
+        if (crops != TagKey.create(blocks, Identifier.parse("minecraft:crops"))
+                || !"minecraft:crops".equals(crops.location().toString()))
+            throw new AssertionError("crops registry and location");
         if (dirt != net.minecraft.tags.BlockTags.DIRT || motion != TagKey.create(blocks,
                 Identifier.parse("minecraft:blocks_motion_no_leaves"))
                 || !"minecraft:blocks_motion_no_leaves".equals(motion.location().toString()))

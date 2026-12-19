@@ -208,12 +208,13 @@ pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location
 }
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
-    // 26.3 BlockTags.<clinit> 2457..2463 calls create directly.
+    // 26.3 BlockTags.<clinit> 837..843 and 2457..2463 call create directly.
     // At 369..375 DIRT reads BlockItemTags.DIRT.block(), whose paired
     // tags share the literal "dirt" (BlockItemTags.<clinit> 465..471).
     if r.owner == "net/minecraft/tags/BlockTags" && r.descriptor == "Lnet/minecraft/tags/TagKey;" {
         let id = match r.name.as_str() {
             "BLOCKS_MOTION_NO_LEAVES" => "minecraft:blocks_motion_no_leaves",
+            "CROPS" => "minecraft:crops",
             "DIRT" => "minecraft:dirt",
             _ => return None,
         };
