@@ -183,12 +183,26 @@ To include the eight early declarations, use `--kind preLaunch,main,server`.
 Fabric Loader 0.20.1's `Knot.init` invokes `PreLaunchEntrypoint.onPreLaunch()`
 after Mixin setup and before the game hooks. Decaf runs those declarations
 in provider and declaration order. Queries and dispatch share a receiver or
-method proxy per declaration for that interface. Friends&Foes calls the
-loader's own MixinExtras 0.5.5 bootstrap. Only its pinned parent-loaded
-`MixinExtrasBootstrap::init` can run this way with the weaver active.
-Each early call has the same refusal checks as a game hook. Decaf continues
-collecting results across requested stages if an initializer fails. Knot
-would report the gathered errors before launching the game.
+method proxy per declaration for that interface. Like Loader's
+`NewEntry.getOrCreate`, construction locks each declaration separately.
+
+Friends&Foes calls `MixinExtrasBootstrap::init`. Knot loads the class from
+the loader's nested MixinExtras jar. Decaf uses the pinned 0.5.5 copy in
+the parent loader and requires an active weaver. Both rely on
+`MixinExtrasConfigPlugin.onLoad` calling `init()` during config selection.
+The subsequent call returns immediately because `initialized` is already
+set. Decaf checks the class fingerprint and weave, but does not inspect
+that private flag.
+
+Each early call has the same refusal checks as a game hook. Knot gathers
+all early failures, then aborts before the game hooks if any failed. Decaf
+continues collecting diagnostic results. The regular JSON report and
+`--facts-json` list each dispatched slot in order in `entrypoint_results`,
+with `stage`, `class`, `returned` and `after_failed_prelaunch`. The last
+field is true for every later stage after an early failure, including
+failed calls. It stays false throughout the early stage. The top-level
+`after_failed_prelaunch` is true when the verdict includes any such
+hypothetical results. Bootstrap failures leave the results list empty.
 
 The synthetic `ticks` harness also recorded 119 successful entrypoints and
 110 failures. In three runs of 200 ticks each, 3,799 of 3,800 callbacks

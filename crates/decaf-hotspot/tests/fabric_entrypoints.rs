@@ -236,6 +236,11 @@ public class Early implements PreLaunchEntrypoint {
     public static class Bad {
         public static void onPreLaunch() { throw new AssertionError("not an initializer"); }
     }
+    public static class Later implements PreLaunchEntrypoint {
+        public void onPreLaunch() {}
+        public static void main() {}
+        public static void server() { throw new AssertionError("server failed"); }
+    }
     public static class Caught implements PreLaunchEntrypoint {
         public void onPreLaunch() {
             try { System.loadLibrary("decaf-fixture-absent"); } catch (Throwable ignored) {}
@@ -249,6 +254,33 @@ public class Early implements PreLaunchEntrypoint {
         &rt.fixture,
     );
     let file = |name: &'static str| (name, class(&rt.fixture, name));
+    // Run each jar in a fresh JVM with Loader's own API instead of the fixture shadows.
+    let resolver = std::env::var("DECAF_FABRIC_RESOLVER_CP").unwrap();
+    let classes = work.0.join("oracle");
+    javac(
+        &["-cp", &resolver],
+        &[PathBuf::from("tests/oracle/PreLaunchOracle.java")],
+        &classes,
+    );
+    let oracle = |jar: &Path, expected: &str| {
+        let output = Command::new("java")
+            .current_dir(&work.0)
+            .args([
+                "-cp",
+                &format!("{}:{resolver}", classes.display()),
+                "PreLaunchOracle",
+            ])
+            .arg(jar)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprintln!("{}: {stdout}", jar.display());
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == expected),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
     let root = work.0.join("early.jar");
     fs::write(
         &root,
@@ -260,7 +292,16 @@ public class Early implements PreLaunchEntrypoint {
         ),
     )
     .unwrap();
+    oracle(&root, "oracle returned 7");
     let report = launch(&rt, &[&root], "preLaunch,main,server", false);
+    assert_eq!(report["after_failed_prelaunch"], false);
+    assert!(
+        report["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| { row["after_failed_prelaunch"] == false && row["returned"] == true })
+    );
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(
         report["entrypoint_stages"],
@@ -284,8 +325,34 @@ public class Early implements PreLaunchEntrypoint {
         ),
     )
     .unwrap();
+    oracle(&recursive, "oracle returned 1");
     let report = launch(&rt, &[&recursive], "preLaunch", false);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
+    let mixed = work.0.join("mixed.jar");
+    fs::write(
+        &mixed,
+        jar(
+            json!({"schemaVersion":1,"id":"mixed","version":"1",
+                   "entrypoints":{"preLaunch":["Early$Bad","Early$Later"],
+                   "main":["Early$Later::main"],"server":["Early$Later::server"]}}),
+            vec![file("Early$Bad.class"), file("Early$Later.class")],
+        ),
+    )
+    .unwrap();
+    oracle(&mixed, "oracle cast failure 1");
+    for census in [false, true] {
+        let report = launch(&rt, &[&mixed], "preLaunch,main,server", census);
+        assert_eq!(report["after_failed_prelaunch"], true, "{report}");
+        assert_eq!(
+            report["entrypoint_results"],
+            json!([
+                {"stage":"preLaunch","class":"Early$Bad","returned":false,"after_failed_prelaunch":false},
+                {"stage":"preLaunch","class":"Early$Later","returned":true,"after_failed_prelaunch":false},
+                {"stage":"main","class":"Early$Later","returned":true,"after_failed_prelaunch":true},
+                {"stage":"server","class":"Early$Later","returned":false,"after_failed_prelaunch":true}
+            ])
+        );
+    }
     let bad = work.0.join("bad.jar");
     fs::write(
         &bad,
