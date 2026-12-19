@@ -10173,7 +10173,10 @@ impl StdHost {
                         item_setter_uncarried(&r.name, &r.descriptor, &args),
                     )
                 } else {
-                    (block_setter_effect(&r.name, &r.descriptor, &args), 0)
+                    (
+                        block_setter_effect(&r.name, &r.descriptor, &args),
+                        bootstrap_constants::captured_setting(r, &args).unwrap_or(0),
+                    )
                 };
                 self.apply_builder_effect(item, marker, effect, uncarried, r)?;
                 // `useItemDescriptionPrefix()` puts 26.3's default description id back (round 19,
@@ -12067,7 +12070,15 @@ impl Host for StdHost {
         if let Some(value) = vanilla_values::static_field(r) {
             return Ok(value);
         }
-        if let Some(value) = bootstrap_constants::static_field(r) {
+        if let Some(value) = bootstrap_constants::static_field(r)
+            && (!matches!(
+                r.owner.as_str(),
+                bootstrap_constants::SOUND_TYPE | bootstrap_constants::MAP_COLOR
+            ) || matches!(r.name.as_str(), "ICE" | "WATER")
+                || (!self.is_neoforge_game_classes()
+                    && !self.linked_classes.contains_key(&r.owner)
+                    && self.pack_mixin_configs(&r.owner).is_empty()))
+        {
             return Ok(value);
         }
         if let Some(value) = voxel_shape::static_field(self, r) {
@@ -47543,6 +47554,27 @@ impl<H: Host> Runtime<'_, H> {
             );
         }
         self.invalidate_static_graph_after_known_call(unknown_before, args);
+        // A previous putfield must not outlive a captured fluent store.
+        if !jar_body
+            && !method_counted
+            && let Some(setting) = bootstrap_constants::captured_setting(r, args)
+        {
+            let (name, descriptor) = if setting == uncarried::OPAQUE_SOUND_TYPE {
+                ("soundType", "Lnet/minecraft/world/level/block/SoundType;")
+            } else {
+                ("mapColor", "Ljava/util/function/Function;")
+            };
+            if let Some(key) = instance_field_key(
+                &value,
+                &MethodRef {
+                    owner: r.owner.clone(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            ) {
+                self.fields.remove(&key);
+            }
+        }
         // Review round 7 (F3): a counted stream or reader call with a primitive result
         // (`read`, `skip`, `available`, `ready`, `transferTo`, `readInt`) has no placeholder:
         // the host's neutral `0` would pass for a byte count Java never gave, and
@@ -53925,7 +53957,7 @@ mod tests {
         let mut host = StdHost::new();
         let _ = host.get_static(&MethodRef {
             owner: "net/minecraft/world/level/block/SoundType".into(),
-            name: "WOOD".into(),
+            name: "GLASS".into(),
             descriptor: "Lnet/minecraft/world/level/block/SoundType;".into(),
         });
         assert_eq!(host.unknown_host_call_count(), 1);

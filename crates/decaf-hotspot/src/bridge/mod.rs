@@ -4581,10 +4581,10 @@ impl State {
             return Err(Fail::Refuse("unverified consumable builder".into()));
         }
         if let Value::Host(handle) = &value
-            && handle.kind() == HostKind::MapColor
+            && matches!(handle.kind(), HostKind::MapColor | HostKind::SoundType)
             && !handle.canonical()
         {
-            return Err(Fail::Refuse("unverified map color".into()));
+            return Err(Fail::Refuse("unverified block setting".into()));
         }
         if let Value::Host(handle) = &value
             && matches!(
@@ -6623,7 +6623,7 @@ impl Backend {
         // A counted property or component observation must not leak a
         // neutral primitive (e.g. hashCode or equals) on either transport.
         let guarded_receiver = matches!(receiver, Some(Value::Host(h))
-            if matches!(h.kind(), HostKind::BlockStateProperty
+            if matches!(h.kind(), HostKind::BlockStateProperty | HostKind::MapColor | HostKind::SoundType
                 | HostKind::CauldronLevels
                 | HostKind::ColorCollection
                 | HostKind::GameRuleCategory

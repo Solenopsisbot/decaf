@@ -404,9 +404,10 @@ For the piston reaction, a real enum constant comes from the
 generated JVM initializer. The host counts its conversion to a model
 argument and makes no assumption about the enum's ordinal.
 
-The captured `MapColor.ICE` and `MapColor.WATER` fields keep one Java
-object each throughout a bridge session. No other color or sound acquires
-a static identity from a block declaration.
+The captured MapColor fields ICE, WATER, WOOD and COLOR_GRAY and
+SoundType fields STONE and WOOD keep distinct Java identities throughout
+the bridge session. The latter four still charge for missing settings in
+inferred declarations. Other unaudited field reads remain counted.
 
 ### Static block properties on Fabric
 

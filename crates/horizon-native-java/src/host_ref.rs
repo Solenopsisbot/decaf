@@ -760,6 +760,8 @@ pub enum HostKind {
     UnknownValue,
     /// One of the modelled 26.3 `MapColor` constants.
     MapColor,
+    /// A verified static 26.3 SoundType object, without sound-event values.
+    SoundType,
     /// One of NeoForge's four public `PermissionType` constants.
     NeoForgePermissionType,
     /// Fabric Loader's single AnyVersionPredicate.INSTANCE, keyed by the empty string.
@@ -3373,6 +3375,13 @@ const KINDS: &[KindInfo] = &[
         class: ClassRule::Unknown { declared: |_| &[] },
         canonical: never_canonical,
         methods: &crate::UNKNOWN_VALUE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::SoundType,
+        tag: "soundtype",
+        class: ClassRule::Fixed(crate::bootstrap_constants::SOUND_TYPE),
+        canonical: crate::bootstrap_constants::captured_sound,
+        methods: &crate::game_object::IDENTITY_METHODS,
     },
     KindInfo {
         kind: HostKind::MapColor,

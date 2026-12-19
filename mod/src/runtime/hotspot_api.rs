@@ -2307,6 +2307,93 @@ mod tests {
     }
 
     #[test]
+    fn captured_block_settings_retain_identity_and_omission_charges() {
+        let mut session = empty_session();
+        let mut ctx = session.enter();
+        let builder = ctx
+            .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+            .unwrap();
+        let marker = expect_ref(&builder).unwrap();
+        let mut held = Vec::new();
+        let mut missing = 0;
+        for (owner, name, setter, color, bit) in [
+            (
+                bootstrap_constants::MAP_COLOR,
+                "WOOD",
+                "mapColor",
+                Some((13, 9_402_184)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                bootstrap_constants::MAP_COLOR,
+                "COLOR_GRAY",
+                "mapColor",
+                Some((21, 5_000_268)),
+                uncarried::OPAQUE_MAP_COLOR,
+            ),
+            (
+                bootstrap_constants::SOUND_TYPE,
+                "WOOD",
+                "sound",
+                None,
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
+            (
+                bootstrap_constants::SOUND_TYPE,
+                "STONE",
+                "sound",
+                None,
+                uncarried::OPAQUE_SOUND_TYPE,
+            ),
+        ] {
+            let desc = format!("L{owner};");
+            let field = block_member(owner, name, &desc);
+            let val = ctx
+                .call_member(Access::GetStatic, field.clone(), None, &[])
+                .unwrap();
+            assert!(matches!(&val, Value::Host(h) if h.canonical()));
+            assert_eq!(
+                val,
+                ctx.call_member(Access::GetStatic, field, None, &[])
+                    .unwrap()
+            );
+            assert!(!held.contains(&val));
+            if let Some((id, rgb)) = color {
+                for (field, expected) in [("id", id), ("col", rgb)] {
+                    assert_eq!(
+                        ctx.call_member(
+                            Access::GetField,
+                            block_member(owner, field, "I"),
+                            Some(&val),
+                            &[]
+                        )
+                        .unwrap(),
+                        Value::Int(expected)
+                    );
+                }
+            }
+            let setter = block_properties_method(setter, &desc);
+            assert_eq!(
+                ctx.call_member(
+                    Access::Virtual,
+                    setter,
+                    Some(&builder),
+                    std::slice::from_ref(&val)
+                )
+                .unwrap(),
+                builder
+            );
+            missing |= bit;
+            assert_eq!(
+                ctx.host().block_property_builders[marker].uncarried(),
+                missing
+            );
+            held.push(val);
+        }
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
+    }
+
+    #[test]
     fn counted_block_fields_can_be_stored_but_not_observed() {
         let mut session = empty_session();
         let mut ctx = session.enter();
@@ -2346,13 +2433,13 @@ mod tests {
             (sound, "HONEY_BLOCK", "sound", uncarried::OPAQUE_SOUND_TYPE),
             (
                 bootstrap_constants::MAP_COLOR,
-                "WOOD",
+                "GRASS",
                 "mapColor",
                 uncarried::OPAQUE_MAP_COLOR,
             ),
             (
                 "net/minecraft/world/level/block/SoundType",
-                "WOOD",
+                "GRASS",
                 "sound",
                 uncarried::OPAQUE_SOUND_TYPE,
             ),
@@ -2364,7 +2451,7 @@ mod tests {
             ),
             (
                 bootstrap_constants::MAP_COLOR,
-                "COLOR_GRAY",
+                "COLOR_BLUE",
                 "mapColor",
                 uncarried::OPAQUE_MAP_COLOR,
             ),
@@ -2470,14 +2557,14 @@ mod tests {
         for (owner, name, setter, field, field_type) in [
             (
                 bootstrap_constants::MAP_COLOR,
-                "WOOD",
+                "GRASS",
                 "mapColor",
                 "mapColor",
                 "Ljava/util/function/Function;",
             ),
             (
                 "net/minecraft/world/level/block/SoundType",
-                "WOOD",
+                "GRASS",
                 "sound",
                 "soundType",
                 "Lnet/minecraft/world/level/block/SoundType;",
@@ -2627,9 +2714,13 @@ mod tests {
         );
         let known = build(ctx.runtime.host, &builder, "known", 1);
         for (owner, name, setter) in [
-            (bootstrap_constants::MAP_COLOR, "WOOD", "mapColor"),
-            (bootstrap_constants::MAP_COLOR, "COLOR_GRAY", "mapColor"),
-            ("net/minecraft/world/level/block/SoundType", "WOOD", "sound"),
+            (bootstrap_constants::MAP_COLOR, "GRASS", "mapColor"),
+            (bootstrap_constants::MAP_COLOR, "COLOR_BLUE", "mapColor"),
+            (
+                "net/minecraft/world/level/block/SoundType",
+                "GRASS",
+                "sound",
+            ),
             (
                 "net/minecraft/world/level/material/PushReaction",
                 "POPPED",
@@ -3029,7 +3120,7 @@ mod tests {
         let mut ctx = session.enter();
         let color = MethodRef {
             owner: bootstrap_constants::MAP_COLOR.into(),
-            name: "WOOD".into(),
+            name: "GRASS".into(),
             descriptor: "Lnet/minecraft/world/level/material/MapColor;".into(),
         };
         let setter = MethodRef {

@@ -2118,9 +2118,9 @@ mod tests {
     #[test]
     fn only_captured_map_color_keys_are_canonical_and_pinned() {
         let mut state = State::new(StdHost::with_counted_history(), Facts::default());
-        for key in ["ICE", "WATER", "ice", "WOOD", "UNKNOWN", ""] {
+        for key in ["ICE", "WATER", "ice", "WOOD", "COLOR_GRAY", "UNKNOWN", ""] {
             let color = HostRef::new(HostKind::MapColor, key);
-            let captured = matches!(key, "ICE" | "WATER");
+            let captured = matches!(key, "ICE" | "WATER" | "WOOD" | "COLOR_GRAY");
             assert_eq!(color.canonical(), captured);
             assert_eq!(state.should_session_pin(&Value::Host(color)), captured);
         }
@@ -2151,7 +2151,14 @@ mod tests {
                 let sound = "net/minecraft/world/level/block/SoundType";
                 let props = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
                 let mut held = Vec::new();
-                for field in ["ICE", "WATER"] {
+                for (color, field, kind) in [
+                    (color, "ICE", HostKind::MapColor),
+                    (color, "WATER", HostKind::MapColor),
+                    (color, "WOOD", HostKind::MapColor),
+                    (color, "COLOR_GRAY", HostKind::MapColor),
+                    (sound, "WOOD", HostKind::SoundType),
+                    (sound, "STONE", HostKind::SoundType),
+                ] {
                     let mut get = || {
                         env.call_static_method(
                             color,
@@ -2173,14 +2180,14 @@ mod tests {
                             .decode_value(env, &first, &format!("L{color};"))
                             .ok()
                             .unwrap();
-                        assert_eq!(value, Value::Host(HostRef::new(HostKind::MapColor, field)));
+                        assert_eq!(value, Value::Host(HostRef::new(kind, field)));
                         assert!(s.session_pins.contains_key(&s.handles.id(&value).unwrap()));
                     });
                     held.push(env.new_global_ref(&first).unwrap());
                 }
                 previous = held;
                 with(|s| {
-                    let forged = Value::Host(HostRef::new(HostKind::MapColor, "WOOD"));
+                    let forged = Value::Host(HostRef::new(HostKind::MapColor, "GRASS"));
                     assert!(matches!(
                         s.encode_value(env, forged, &format!("L{color};")),
                         Err(Fail::Refuse(_))
@@ -2193,7 +2200,7 @@ mod tests {
                 assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
                 for (owner, method) in [(color, "mapColor"), (sound, "sound")] {
                     let value = env
-                        .call_static_method(owner, "$decaf$get$WOOD", format!("()L{owner};"), &[])
+                        .call_static_method(owner, "$decaf$get$GRASS", format!("()L{owner};"), &[])
                         .and_then(|v| v.l())
                         .map_err(|_| crate::java_error(env))?;
                     assert!(
@@ -2227,7 +2234,7 @@ mod tests {
                         .is_err()
                     );
                     let error = crate::java_error(env);
-                    assert!(error.contains(&format!("{owner}#WOOD")), "{error}");
+                    assert!(error.contains(&format!("{owner}#GRASS")), "{error}");
                 }
                 assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 2);
                 // Enum constants are real JVM objects. The conversion to a

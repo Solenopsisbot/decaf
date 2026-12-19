@@ -2,6 +2,7 @@
 
 use crate::runtime::{HostKind, HostRef, MethodRef, Value};
 
+pub(crate) const SOUND_TYPE: &str = "net/minecraft/world/level/block/SoundType";
 pub(crate) const MAP_COLOR: &str = "net/minecraft/world/level/material/MapColor";
 pub(crate) const PERMISSION_TYPE: &str =
     "net/neoforged/neoforge/server/permission/nodes/PermissionType";
@@ -10,8 +11,47 @@ pub(crate) const PERMISSION_TYPE: &str =
 // ordinary unknown field policy until their values are modelled.
 pub(crate) fn map_color(name: &str) -> Option<(i32, i32)> {
     match name {
+        // MapColor.<clinit> 184..195 and 296..307, separate allocations.
+        "WOOD" => Some((13, 9_402_184)),
+        "COLOR_GRAY" => Some((21, 5_000_268)),
         "ICE" => Some((5, 10_526_975)),
         "WATER" => Some((12, 4_210_943)),
+        _ => None,
+    }
+}
+
+// SoundType.<clinit> allocates separate objects at 27 and 135,
+// publishing them at 51 and 159. No sound-event accessor is implied.
+pub(crate) fn captured_sound(name: &str) -> bool {
+    matches!(name, "WOOD" | "STONE")
+}
+
+/// The static object is known, but the content declaration still has
+/// no field for this setting. Preserve the existing omission charge.
+pub(crate) fn captured_setting(setter: &MethodRef, args: &[Value]) -> Option<u32> {
+    let [Value::Host(handle)] = args else {
+        return None;
+    };
+    if setter.owner != crate::runtime::BLOCK_PROPERTIES_CLASS || !handle.canonical() {
+        return None;
+    }
+    match (
+        handle.kind(),
+        setter.name.as_str(),
+        setter.descriptor.as_str(),
+    ) {
+        (
+            HostKind::MapColor,
+            "mapColor",
+            "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+        ) if matches!(handle.key(), "COLOR_GRAY" | "WOOD") => {
+            Some(crate::runtime::builder_settings::uncarried::OPAQUE_MAP_COLOR)
+        }
+        (
+            HostKind::SoundType,
+            "sound",
+            "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+        ) => Some(crate::runtime::builder_settings::uncarried::OPAQUE_SOUND_TYPE),
         _ => None,
     }
 }
@@ -115,6 +155,11 @@ pub(crate) fn is_static_permission_type(handle: &HostRef) -> bool {
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     let (kind, key) = match (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()) {
+        (SOUND_TYPE, name, "Lnet/minecraft/world/level/block/SoundType;")
+            if captured_sound(name) =>
+        {
+            (HostKind::SoundType, name.to_owned())
+        }
         (MAP_COLOR, name, "Lnet/minecraft/world/level/material/MapColor;") => {
             map_color(name)?;
             (HostKind::MapColor, name.to_owned())

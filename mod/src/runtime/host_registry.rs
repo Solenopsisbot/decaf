@@ -1077,7 +1077,8 @@ impl crate::runtime::StdHost {
             // Static `CommonComponents.EMPTY` (`MutableComponent` singleton); dynamic components
             // created by `Component.literal`/`translatable`/`empty` are NOT pinned.
             HostKind::Component => crate::runtime::vanilla_static::is_static_component(handle),
-            // The two captured MapColor fields keep their object for the session.
+            // Captured static final block settings live for the session.
+            HostKind::SoundType => crate::runtime::bootstrap_constants::captured_sound(handle.key()),
             HostKind::MapColor => crate::runtime::bootstrap_constants::map_color(handle.key()).is_some(),
             // NeoForge `PermissionTypes.{BOOLEAN,INTEGER,STRING,COMPONENT}` static final singletons
             // (NeoForge only).
