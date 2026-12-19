@@ -43,6 +43,7 @@ pub(crate) struct JvmBlockOwner {
     vanilla_base: String,
     inherits_getter: bool,
     register_hook: bool,
+    known_initial: bool,
 }
 
 pub struct BlockDeclaration {
@@ -50,6 +51,7 @@ pub struct BlockDeclaration {
     vanilla_base: String,
     inherits_getter: bool,
     register_hook: bool,
+    conditional_property: Option<String>,
     fields: Vec<PropertySource>,
 }
 
@@ -147,6 +149,12 @@ impl BlockDeclaration {
                 );
             }
         }
+        let known_initial = matches!(
+            self.vanilla_base.as_str(),
+            BLOCK_CLASS | "net/minecraft/world/level/block/HorizontalDirectionalBlock"
+        ) && self
+            .conditional_property
+            .is_some_and(|name| !rows.contains_key(&name));
         host.block_state_properties.insert(owner.to_owned(), rows);
         host.jvm_block_owners.insert(
             owner.to_owned(),
@@ -155,6 +163,7 @@ impl BlockDeclaration {
                 vanilla_base: self.vanilla_base,
                 inherits_getter: self.inherits_getter,
                 register_hook: self.register_hook,
+                known_initial,
             },
         );
         true
@@ -498,6 +507,7 @@ impl HostContext<'_, '_> {
         };
         Some(BlockDeclaration {
             register_hook: hooks.register,
+            conditional_property: hooks.conditional_property,
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
             // 26.3 BaseEntityBlock extends Block without a getter. Block's
@@ -529,8 +539,19 @@ impl StdHost {
             && self.jvm_block_owners.contains_key(h.key()))
     }
 
-    pub fn hooked_default_write(&self, receiver: &Value) -> bool {
-        matches!(receiver,Value::Host(h) if java_block(h).and_then(|key| self.jvm_block_owners.get(key)).is_some_and(|entry|entry.register_hook && entry.block.origin()==h.origin()))
+    pub fn intercept_default_write(&mut self, receiver: &Value) -> bool {
+        let Value::Host(handle) = receiver else {
+            return false;
+        };
+        let Some(entry) = java_block(handle).and_then(|key| self.jvm_block_owners.get_mut(key))
+        else {
+            return false;
+        };
+        if !entry.register_hook || entry.block.origin() != handle.origin() {
+            return false;
+        }
+        entry.known_initial = false;
+        true
     }
 
     /// Integer bounds coming from arbitrary JVM calculations have no
@@ -619,12 +640,11 @@ impl StdHost {
                 return Ok(None);
             }
             // A selected injection can replace the state after the store.
-            // Neither the constructor default nor later writes are known.
+            // Only an independently proved initial value survives, and
+            // only until the first intercepted explicit write.
             if actual.register_hook
-                && matches!(
-                    r.name.as_str(),
-                    "defaultBlockState" | "registerDefaultState"
-                )
+                && (r.name == "registerDefaultState"
+                    || (r.name == "defaultBlockState" && !actual.known_initial))
             {
                 return Ok(None);
             }
@@ -888,6 +908,7 @@ mod tests {
             vanilla_base: ENTITY_BASE.to_owned(),
             inherits_getter: false,
             register_hook: false,
+            conditional_property: None,
             fields: fields
                 .iter()
                 .map(|field| PropertySource::Captured(property(field)))
@@ -1134,6 +1155,28 @@ mod tests {
             panic!()
         };
         assert_eq!(host.jvm_block_graph(&state).unwrap().2.len(), 12);
+    }
+
+    #[test]
+    fn verified_block_initial_read_requires_a_disjoint_return_guard() {
+        for (guard, known) in [(None, false), (Some("lit"), false), (Some("layers"), true)] {
+            let mut host = StdHost::new();
+            let owner = "demo/Panel#01";
+            let mut declaration = plan(owner, &["LIT"]);
+            declaration.vanilla_base = BLOCK_CLASS.to_owned();
+            declaration.register_hook = true;
+            declaration.conditional_property = guard.map(str::to_string);
+            assert!(declaration.finish(&mut host, &[property("LIT")]));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+            let default = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(default.is_some(), known, "{guard:?}");
+            if let Some(Value::Host(state)) = default {
+                assert_eq!(host.block_states[state.key()].1["lit"], "true");
+            }
+            assert!(host.intercept_default_write(&block));
+            assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+        }
     }
 
     #[test]
@@ -1458,7 +1501,7 @@ mod tests {
         );
         assert_eq!(host.block_default_states[owner]["lit"], "false");
         host.jvm_block_owners.get_mut(owner).unwrap().register_hook = true;
-        assert!(host.hooked_default_write(&block));
+        assert!(host.intercept_default_write(&block));
         assert_eq!(
             host.jvm_block_call(&register, &block, std::slice::from_ref(&first))
                 .unwrap(),

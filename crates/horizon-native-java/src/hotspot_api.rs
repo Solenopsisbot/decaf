@@ -4650,6 +4650,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the pinned 26.3.4 DECAF_SNOW_REAL_MAGIC_JAR"]
+    fn verified_block_selected_return_guard_still_counts() {
+        let path = std::env::var_os("DECAF_SNOW_REAL_MAGIC_JAR").unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut read = |name: &str| {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut zip.by_name(name).unwrap(), &mut buf).unwrap();
+            buf
+        };
+        let mixin = "snownee/snow/mixin/BlockMixin.class";
+        let variant = "snownee/snow/block/SnowVariant.class";
+        let jar = jar_from_entries(&[
+            (mixin, &read(mixin)),
+            (variant, &read(variant)),
+            (
+                "demo.mixins.json",
+                br#"{"package":"snownee.snow.mixin","mixins":["BlockMixin"]}"#,
+            ),
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
+            ),
+        ]);
+        let mut session = HostSession::new(
+            jar,
+            StdHost::with_counted_history(),
+            Arc::new(Routes::default()),
+        );
+        let mut ctx = session.enter();
+        let ctor = block_member(
+            BLOCK_CLASS,
+            "<init>",
+            &format!("({BLOCK_PROPERTIES_DESC})V"),
+        );
+        let hooks = ctx.block_hooks(&ctor, &[]).unwrap();
+        assert!(hooks.register && !hooks.graph);
+        assert_eq!(ctx.host().unknown_host_call_count(), 1);
+        assert_eq!(hooks.conditional_property.as_deref(), Some("layers"));
+    }
+
+    #[test]
     fn verified_block_hooks_follow_selected_targets() {
         let block = "net/minecraft/world/level/block/";
         for (class, selector) in [

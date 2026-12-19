@@ -6,14 +6,15 @@ use crate::runtime::{AnnotationValue, game_hooks::member_annotation_values};
 
 const STATE_BASE: &str = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct BlockHooks {
     pub graph: bool,
     pub register: bool,
+    pub(crate) conditional_property: Option<String>,
 }
 
 impl BlockHooks {
-    pub fn intercepted_calls(self, ctor: &MethodRef) -> usize {
+    pub fn intercepted_calls(&self, ctor: &MethodRef) -> usize {
         if self.graph {
             1
         } else if self.register {
@@ -41,7 +42,10 @@ impl BlockHooks {
             return;
         }
         match name {
-            "registerDefaultState" => self.register = true,
+            "registerDefaultState" => {
+                self.register = true;
+                self.conditional_property = None;
+            }
             "<init>"
             | "<clinit>"
             | "createBlockStateDefinition"
@@ -68,7 +72,7 @@ impl BlockHooks {
         }
     }
 
-    fn inspect(&mut self, file: &ClassFile) -> Option<()> {
+    fn inspect(&mut self, ctx: &HostContext<'_, '_>, target: &str, file: &ClassFile) -> Option<()> {
         if !file.meta.reparsable {
             return None;
         }
@@ -121,7 +125,12 @@ impl BlockHooks {
                     let AnnotationValue::String(name) = value else {
                         return None;
                     };
-                    self.selector(name);
+                    if !self.register && target == BLOCK_CLASS && name == "registerDefaultState" {
+                        self.register = true;
+                        self.conditional_property = ctx.return_guard(file, m, tag);
+                    } else {
+                        self.selector(name);
+                    }
                 }
             }
         }
@@ -130,6 +139,115 @@ impl BlockHooks {
 }
 
 impl HostContext<'_, '_> {
+    // Count every injected write. Separately prove what the unhooked
+    // getter can observe *before* an explicit write. A sole non-cancellable
+    // RETURN handler of the form "if (!state.hasProperty(P)) return;"
+    // cannot have written the field on that branch. Never execute the
+    // handler, resolve P in Java, or assume identity from a matching name.
+    fn return_guard(
+        &self,
+        file: &ClassFile,
+        method: &Method,
+        tag: &crate::runtime::Annotation,
+    ) -> Option<String> {
+        if tag.descriptor != "Lorg/spongepowered/asm/mixin/injection/Inject;"
+            || tag.values.keys().count() != 2
+            || method.access != 2
+            || method.descriptor
+                != "(Lnet/minecraft/world/level/block/state/BlockState;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
+            || !file
+                .exception_handlers(&method.name, &method.descriptor)
+                .ok()?
+                .is_empty()
+        {
+            return None;
+        }
+        let AnnotationValue::Array(points) = tag.values.get("at")? else {
+            return None;
+        };
+        let [AnnotationValue::Annotation(point)] = points.as_ref() else {
+            return None;
+        };
+        if point.descriptor != "Lorg/spongepowered/asm/mixin/injection/At;"
+            || point.values.keys().count() != 1
+            || !matches!(point.values.get("value"), Some(AnnotationValue::String(v)) if v=="RETURN")
+        {
+            return None;
+        }
+        let mut code = method.code.as_deref()?.strip_prefix(&[0x2b])?;
+        let field = file.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
+        let read = &file.method_site(index(&mut code, 0xb6)?).ok()?.method;
+        let jump = usize::from(index(&mut code, 0x99)?);
+        if read.owner != STATE
+            || read.name != "hasProperty"
+            || read.descriptor != "(Lnet/minecraft/world/level/block/state/properties/Property;)Z"
+            || jump != code.len() + 2
+            || code.last() != Some(&0xb1)
+        {
+            return None;
+        }
+        self.literal_property_name(field)
+    }
+
+    // A single fresh integer property stored by the declaring interface's
+    // entire initializer. With an absent name there can be no alias to it.
+    fn literal_property_name(&self, field: &MethodRef) -> Option<String> {
+        const INTEGER: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+        let source = self.runtime.class(&field.owner)?;
+        if !source.meta.reparsable
+            || source.name != field.owner
+            || source.access_flags()? & 0x200 == 0
+            || self.runtime.has_mixin_for_target(&field.owner)
+            || self.runtime.has_mixin_for_target(INTEGER)
+            || field.descriptor != format!("L{INTEGER};")
+            || !source.fields.iter().any(|f| {
+                f.access == 0x19 && f.name == field.name && f.descriptor == field.descriptor
+            })
+            || !source
+                .exception_handlers("<clinit>", "()V")
+                .ok()?
+                .is_empty()
+        {
+            return None;
+        }
+        let [
+            0x12,
+            text,
+            0x03,
+            0x10,
+            1..=127,
+            0xb8,
+            a,
+            b,
+            0xb3,
+            c,
+            d,
+            0xb1,
+        ] = source.method("<clinit>", "()V")?.code.as_deref()?
+        else {
+            return None;
+        };
+        let create = &source
+            .method_site(u16::from_be_bytes([*a, *b]))
+            .ok()?
+            .method;
+        if create.owner != INTEGER
+            || create.name != "create"
+            || create.descriptor != format!("(Ljava/lang/String;II)L{INTEGER};")
+            || source.field_ref_cached(u16::from_be_bytes([*c, *d])).ok()? != field
+        {
+            return None;
+        }
+        let crate::runtime::Cp::String(i) = source.pool.get(usize::from(*text))? else {
+            return None;
+        };
+        let crate::runtime::Cp::Utf8(name) = source.pool.get(usize::from(*i))? else {
+            return None;
+        };
+        (!name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+            .then(|| name.to_string())
+    }
+
     /// A direct vanilla allocation has no superclass entry for the owner
     /// itself. Always include it alongside the actual JVM superclass chain.
     pub fn block_hooks(
@@ -151,7 +269,7 @@ impl HostContext<'_, '_> {
                 if self
                     .runtime
                     .class(name)
-                    .and_then(|file| hooks.inspect(file))
+                    .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
                 {
                     hooks.graph = true;

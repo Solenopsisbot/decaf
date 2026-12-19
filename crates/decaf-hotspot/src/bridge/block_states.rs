@@ -286,7 +286,7 @@ impl State {
         }
         if route.member.name == "registerDefaultState"
             && route.member.descriptor == "(Lnet/minecraft/world/level/block/state/BlockState;)V"
-            && self.backend.host().hooked_default_write(value)
+            && self.backend.host().intercept_default_write(value)
         {
             self.count_block_call(&route.member)?;
             // A counted void call publishes no default. Every observation

@@ -47584,17 +47584,16 @@ impl<H: Host> Runtime<'_, H> {
         if !jar_body
             && r.owner == BLOCK_PROPERTIES_CLASS
             && let Some((name, descriptor)) = bootstrap_constants::captured_field(r)
-        {
-            if let Some(key) = instance_field_key(
+            && let Some(key) = instance_field_key(
                 &value,
                 &MethodRef {
                     owner: r.owner.clone(),
                     name: name.into(),
                     descriptor: descriptor.into(),
                 },
-            ) {
-                self.fields.remove(&key);
-            }
+            )
+        {
+            self.fields.remove(&key);
         }
         // Review round 7 (F3): a counted stream or reader call with a primitive result
         // (`read`, `skip`, `available`, `ready`, `transferTo`, `readInt`) has no placeholder:

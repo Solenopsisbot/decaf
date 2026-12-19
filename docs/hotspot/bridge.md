@@ -359,7 +359,13 @@ state definition, builder and state classes before publishing a graph.
 A hook on construction or a modeled state operation, or an unresolved
 selector, counts the constructor and prevents publication. A hook on
 `registerDefaultState` alone counts the implicit and explicit writes and
-prevents default reads. The definition and `any()` remain independent of
+counts every default read unless the initial field is proved unchanged.
+Before any explicit write, Block and HorizontalDirectionalBlock retain
+the initial state if the sole RETURN handler exits on a property absent
+from the complete graph. This requires an exact hasProperty branch and
+a verified literal integer property initializer. A matching name, an
+additional handler or any explicit write ends this proof. The definition
+and `any()` remain independent of
 those writes. Otherwise the constructor retains its existing counts.
 Unsupported overrides or properties, duplicate names and unknown sources
 stay counted. The normal bound is 128 combinations. A verified declaration
