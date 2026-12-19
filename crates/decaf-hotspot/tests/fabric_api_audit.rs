@@ -1005,6 +1005,75 @@ public final class Versions {
     }
 }
 
+fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
+    let report = work.join("report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(work)
+        .args(["run", "--kind", "main-client", "--facts"])
+        .arg(&i.facts)
+        .args(["--cp", &i.cp, "--report-file"])
+        .arg(&report)
+        .arg(&i.api)
+        .args(jars)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+/// Lattice 2.2.0 (Axiom 6.2.0) compares SharedConstants.WORLD_VERSION
+/// (5023, javap -constants on 26.3) with 4764, 4883, 4998 in that order.
+/// The plugin should choose only the highest applicable version.
+#[test]
+#[ignore = "requires DECAF_LATTICE_JAR, Fabric API, runtime and release shims"]
+fn client_lattice_selects_263() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let lattice = std::env::var("DECAF_LATTICE_JAR").unwrap();
+    let probe = r#"package fx;
+import com.moulberry.lattice.LatticeMixinConfigPlugin;
+public final class LatticeProbe {
+    public static void check() {
+        for (int v = 261; v <= 263; v++) {
+            var plugin = new LatticeMixinConfigPlugin();
+            String pkg = "com.moulberry.lattice.mixin.v" + v;
+            plugin.onLoad(pkg);
+            if (plugin.shouldApplyMixin("", pkg + ".MixinLatticeMultiversion") != (v == 263))
+                throw new AssertionError(v);
+        }
+        if (LatticeProbe.class.getResourceAsStream("/version.json") != null)
+            throw new AssertionError("leaked a game resource");
+    }
+}"#;
+    let runtime_cp = i.cp.clone();
+    i.cp.push_str(&format!(":{lattice}"));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "latticeprobe",
+        None,
+        Some(("fx/LatticeProbe.java", probe)),
+        json!({"main":["fx.LatticeProbe::check"]}),
+    );
+    i.cp = runtime_cp;
+    let r = client_report(&i, w.path(), &[Path::new(&lattice), &jar]);
+    assert_eq!(r["booted"], true, "{}", r["failed"]);
+    assert_eq!(r["failed"], json!([]));
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([
+                "com/moulberry/lattice/LatticeMixinConfigPlugin#<versionResourceEffects>()V",
+                1
+            ]))
+    );
+}
+
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn client_mod_list_stream_is_lazy() {

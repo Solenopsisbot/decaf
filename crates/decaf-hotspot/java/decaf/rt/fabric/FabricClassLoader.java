@@ -158,6 +158,7 @@ final class FabricClassLoader extends ModClassLoader {
     private static final String INDIGO_SHA256 =
             "934ac8f2002a53fcf5a095d44cfd1ce97625ff362058b2556b5d4f59941f0d47";
     private final boolean indigo;
+    private final boolean lattice;
     private final boolean clientMods;
 
     private static boolean selectsIndigo(String side, String[] rows) {
@@ -241,6 +242,7 @@ final class FabricClassLoader extends ModClassLoader {
         // A newly guarded package needs the original load and its normal guard accounting.
         String[][] lists = {refused, counted, weaveRefused, weaveCounted, pluginCounted};
         boolean clientPlugin = selectsIndigo(side, mixinRows);
+        boolean versionReader = LatticeVersion.selected(side, mixinRows);
         boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
         super(jars, facts, FabricClassLoader.class.getClassLoader(),
@@ -251,10 +253,12 @@ final class FabricClassLoader extends ModClassLoader {
                         + (localOptions ? "\nlocal-server-options" : "")
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
+                        + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
+        lattice = versionReader && hasSurface(FABRIC_26_3) && getResource("version.json") == null;
         boolean release = pinnedServer && "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         this.emptyServerArguments = release && emptyServerArguments && isShim("net/fabricmc/loader/api/FabricLoader");
         clientAppAbsent = release
@@ -312,7 +316,12 @@ final class FabricClassLoader extends ModClassLoader {
         if (transferClass(name) && !TransferApi.matches(name, bytes)) {
             throw decaf.rt.Bridge.refuse(name + ": selected transfer implementation changed");
         }
-        return weaving == null ? bytes : weaving.weave(name, bytes);
+        byte[] result = weaving == null ? bytes : weaving.weave(name, bytes);
+        if (lattice && LatticeVersion.PLUGIN.equals(name)
+                && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
+            throw decaf.rt.Bridge.refuse(name + ": selected Lattice plugin changed");
+        }
+        return result;
     }
 
     @Override
@@ -512,6 +521,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
+        if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
             if (clientModList(call)) {
                 code.dup();
