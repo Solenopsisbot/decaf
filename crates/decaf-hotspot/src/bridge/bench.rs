@@ -1353,12 +1353,47 @@ mod tests {
                 with(|state| state.backend.host().unknown_host_call_count()),
                 2
             );
-            env.new_object(chest, format!("(L{props};)V"), &[JValue::Object(&builder)])
+            let chest_object = env
+                .new_object(chest, format!("(L{props};)V"), &[JValue::Object(&builder)])
                 .map_err(|_| crate::java_error(env))?;
             assert_eq!(
                 with(|state| state.backend.host().unknown_host_call_count()),
                 3
             );
+            let chest_default = env
+                .call_method(
+                    &chest_object,
+                    "defaultBlockState",
+                    format!("()L{STATE};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            // Unsupported cross-owner writes must not reach the textual
+            // fallback, which would mutate the donor's default.
+            for count in 4..=5 {
+                assert!(
+                    env.call_method(
+                        &chest_object,
+                        "registerDefaultState",
+                        format!("(L{STATE};)V"),
+                        &[JValue::Object(&first)],
+                    )
+                    .is_err()
+                );
+                env.exception_clear().unwrap();
+                for (target, expected) in [(&block, &dark), (&chest_object, &chest_default)] {
+                    let current = env
+                        .call_method(target, "defaultBlockState", format!("()L{STATE};"), &[])
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?;
+                    assert!(env.is_same_object(&current, expected).unwrap());
+                }
+                assert_eq!(
+                    with(|state| state.backend.host().unknown_host_call_count()),
+                    count
+                );
+            }
             assert_eq!(
                 env.get_static_field(chest, "calls", "I")
                     .unwrap()
