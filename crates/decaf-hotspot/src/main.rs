@@ -20,7 +20,7 @@
 extern crate self as decaf_hotspot;
 mod archive;
 pub mod embed;
-mod fabric_config;
+pub(crate) mod fabric_config;
 mod file_digest;
 pub mod native;
 #[doc(hidden)]

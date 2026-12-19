@@ -161,8 +161,26 @@ When a selected jar matches, Decaf orders provider URLs by mod ID and applies
 the moves. With no jar match the existing roots-first classpath is preserved.
 MixinExtras remains parent-loaded and its config follows the requested order.
 The raw property is visible to plugins, participates in the rewrite cache key
-and appears as `fabric_load_late` in the report. Embedded launches keep their
-existing inputs.
+and appears as `fabric_load_late` in the report.
+
+The Sunrise HotSpot engine accepts these inputs through
+`DECAF_FABRIC_LOAD_LATE` (the raw property) and `DECAF_FABRIC_CONFIG` (a JSON
+array of `NAME=TEXT` strings). Use the Bash array above to export both.
+
+```bash
+export DECAF_ENGINE=hotspot
+export DECAF_FABRIC_LOAD_LATE="${pack[1]}"
+export DECAF_FABRIC_CONFIG="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${pack[3]}" "${pack[5]}")"
+```
+
+The engine validates the same flat filenames, seeds the same virtual bytes and
+uses the same plugin and rewrite configuration as the CLI. Malformed inputs
+decline the pack before JVM creation. Leave both variables unset for the
+original embedded defaults. Sunrise has no standalone dedicated-server argument
+contract, so these inputs do not enable the CLI's server argument policy.
+The mod reads regular `.jar` files from `config/horizon_java/java-mods` in
+filename order. To preserve settlement order, copy the 198 paths starting at
+`${pack[6]}` with zero-padded numeric prefixes into an empty directory.
 
 Check `booted`, `verdict` and `failed` together. In the tested launch,
 `booted: true` means the loader reached the main and server stages. Of 229

@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::hotspot::embed::{self, FabricLaunch, FabricStart, ListenerOutcome};
+use crate::hotspot::fabric_config::FabricConfig;
 use crate::hotspot::vm::{Vm, VmConfig, VmError};
 
 use crate::engine::{Declined, Engine, JarFile};
@@ -177,8 +178,29 @@ impl Collect {
     }
 }
 
+const LOAD_LATE: &str = "DECAF_FABRIC_LOAD_LATE";
+const CONFIG_FILES: &str = "DECAF_FABRIC_CONFIG";
+
+/// The same explicit inputs as the CLI, without inventing dedicated-server argv for Sunrise.
+/// A JSON array keeps newlines, additional equals signs and duplicate names intact for validation.
+fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
+    let mut config = FabricConfig::default();
+    config.load_late = text(env, LOAD_LATE)?;
+    if let Some(raw) = text(env, CONFIG_FILES)? {
+        let files: Vec<String> = serde_json::from_str(&raw)
+            .map_err(|_| format!("{CONFIG_FILES} expects a JSON array of NAME=TEXT strings"))?;
+        for file in files {
+            config
+                .add(&file)
+                .map_err(|e| format!("{CONFIG_FILES}: {e}"))?;
+        }
+    }
+    Ok(config)
+}
+
 /// What the engine needs before it may take a pack.
 struct Config {
+    fabric: FabricConfig,
     vm: VmConfig,
     facts: PathBuf,
     resolver: String,
@@ -223,6 +245,7 @@ impl Config {
         // Last, so no option before it turns it off again.
         vm.options.push("-Xrs".into());
         Ok(Self {
+            fabric: fabric_inputs(env)?,
             vm,
             facts,
             resolver,
@@ -296,6 +319,7 @@ fn start_within(
     }
     let launched = Owner::launch(
         config.vm,
+        config.fabric,
         &files,
         &config.facts,
         &config.resolver,
@@ -1509,6 +1533,7 @@ impl Owner {
     /// deadline.
     fn launch(
         config: VmConfig,
+        fabric: FabricConfig,
         files: &[JarFile],
         facts: &Path,
         resolver: &str,
@@ -1528,6 +1553,7 @@ impl Owner {
             jars.push(jar);
         }
         let launch = Launch {
+            fabric,
             deadline,
             jars,
             facts: facts.to_owned(),
@@ -1618,6 +1644,7 @@ impl Owner {
 
 /// The pack the owner thread starts.
 struct Launch {
+    fabric: FabricConfig,
     deadline: Instant,
     jars: Vec<PathBuf>,
     facts: PathBuf,
@@ -1660,7 +1687,7 @@ fn owner_main(
     // engine's decline; the JVM it started stays until shutdown, like any other decline after
     // creation. A declined pack's JVM is destroyed here once this thread has detached; after a
     // failed attach or detach it is left running, as `serve` leaves it.
-    let prepared = match select_and_prepare(&vm, &fabric) {
+    let prepared = match select_and_prepare(&vm, &fabric, &launch.fabric) {
         Ok(prepared) => prepared.with_start_deadline(launch.deadline),
         Err((reason, detached)) => {
             if detached {
@@ -1702,6 +1729,7 @@ fn owner_main(
 fn select_and_prepare(
     vm: &Vm,
     fabric: &FabricLaunch<'_>,
+    config: &FabricConfig,
 ) -> Result<embed::Prepared, (String, bool)> {
     let mut attachment = vm.attach().map_err(|e| (e.to_string(), false))?;
     let selection = {
@@ -1716,7 +1744,7 @@ fn select_and_prepare(
     attachment.detach().map_err(|e| (e.to_string(), false))?;
     let selection = selection.map_err(|reason| (reason, true))?;
     crate::caught("the HotSpot resolver", || {
-        embed::prepare_fabric(fabric, selection)
+        embed::prepare_fabric_with_config(fabric, selection, config)
     })
     .unwrap_or_else(|panic| Err(format!("the resolver panicked: {panic}")))
     .map_err(|reason| (reason, true))
@@ -2608,6 +2636,45 @@ mod tests {
                 .unwrap_err()
                 .contains("neither interpreter, hotspot nor auto")
         );
+    }
+
+    #[test]
+    fn embedded_fabric_inputs_preserve_loader_property_and_virtual_file_bytes() {
+        use crate::runtime::Host;
+        let scratch = Scratch::new("fabric-inputs");
+        let discover = |extra: &[(&str, &str)]| {
+            let mut env = env_of(&[
+                ("JAVA_HOME", &scratch.home),
+                (CLASS_PATH, "shims.jar"),
+                (FACTS, &scratch.facts),
+                (RESOLVER, "fabric-loader-0.20.1.jar"),
+            ]);
+            env.extend(env_of(extra));
+            Config::discover_in(&|key| env.get(key).cloned()).map(|config| config.fabric)
+        };
+        assert!(discover(&[]).unwrap().is_empty());
+        let raw = "core, c2me-base,core";
+        let config = discover(&[
+            (LOAD_LATE, raw),
+            (
+                CONFIG_FILES,
+                r#"["vmp.properties=use_async_logging=false\n","c2me.toml=version = 3\n"]"#,
+            ),
+        ])
+        .unwrap();
+        assert_eq!(config.load_late.as_deref(), Some(raw));
+        assert!(!config.use_server_arguments);
+        let mut host = StdHost::default();
+        config.seed(&mut host).unwrap();
+        let bytes = host.persistent_io_state().2;
+        assert_eq!(
+            bytes["/horizon/game/config/vmp.properties"],
+            b"use_async_logging=false\n"
+        );
+        assert_eq!(bytes["/horizon/game/config/c2me.toml"], b"version = 3\n");
+        for bad in ["", "{}", r#"["../a=b"]"#, r#"["a=x","a=y"]"#] {
+            assert!(discover(&[(CONFIG_FILES, bad)]).is_err(), "{bad}");
+        }
     }
 
     /// Every way discovery fails before any JVM exists, with the reason the log shows. Reads only
