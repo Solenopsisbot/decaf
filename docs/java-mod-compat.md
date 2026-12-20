@@ -1143,6 +1143,15 @@ present in multiple jars counts when Knot’s first source cannot be established
 Dependent jars are only part of Knot's search path. Unless the fixture supplies a complete
 resource table, lookups of `fabric.mod.json`, `META-INF/MANIFEST.MF`, `pack.mcmeta` and
 the Forge and NeoForge metadata files count even if only one copy is visible.
+A NeoForge jar is different for `Class.getResource*` on one of its own classes. FML 12.0.12
+(NeoForge 26.3.0.101) loads a jar with `META-INF/neoforge.mods.toml` as a mod in its own named
+module. JDK 25's `Class.getResourceAsStream` on a class in a named module skips the loader's
+search order: a name with no valid package (these five) goes to
+`ClassLoader.findResource(module, name)`, and FML's `ModuleClassLoader` answers it from that
+module's jar alone. So those lookups answer the jar's own copy, or `null` when the jar has none,
+whatever other jars ship (javap of `java.lang.Class` and of `loader-12.0.12.jar`). A
+multi-release jar's `META-INF/versions/<n>/` copy of the name, a class the run also links from
+another jar, and `ClassLoader` lookups (which search every module) still count.
 `NativeJar::seed_host` supplies bundled resources and their available bytes. Class-relative names
 resolve against the class package. A missing name cannot prove absence from the whole class path,
 and a marker alone cannot supply stream bytes. The system loader has a different search path.

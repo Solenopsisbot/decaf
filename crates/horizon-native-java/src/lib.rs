@@ -4491,6 +4491,11 @@ pub struct StdHost {
     /// classes, for class precedence (`class_precedence.rs`).
     run_loader: class_precedence::RunLoader,
     own_loader_classes: BTreeSet<String>,
+    /// The running jar's named module on a NeoForge run (`seed_host`), which
+    /// `Class.getResource*` on one of its classes reads alone
+    /// (`own_module_resource`). `None` on a Fabric run, for an unseeded host,
+    /// and for a jar without `META-INF/neoforge.mods.toml`.
+    own_module: Option<Arc<OwnModule>>,
     /// Only the running jar, before dependencies extend the classpath.
     sandbox_jar_entries: Option<BTreeSet<String>>,
     /// The running jar's own mod id (its `fabric.mod.json`'s or `neoforge.mods.toml`'s): the one
@@ -4975,6 +4980,26 @@ fn opposite(direction: &str) -> &'static str {
     }
 }
 
+/// Resource names nearly every jar carries. Knot's first copy of one can come
+/// from any mod in the pack, so a lookup counts unless the class path is
+/// declared complete (`StdHost::resource_query`), except where a NeoForge
+/// mod's own module answers it (`StdHost::own_module_resource`).
+const COMMON_RESOURCE_NAMES: &[&str] = &[
+    "fabric.mod.json",
+    "META-INF/MANIFEST.MF",
+    "META-INF/neoforge.mods.toml",
+    "META-INF/mods.toml",
+    "pack.mcmeta",
+];
+
+/// A NeoForge mod jar's named module: its classes and its entry names
+/// (`StdHost::own_module_resource`).
+#[derive(Debug, Default)]
+struct OwnModule {
+    classes: BTreeSet<String>,
+    entries: BTreeSet<String>,
+}
+
 /// The separator properties of Decaf's declared launch
 /// ([`StdHost::with_declared_launch`]): what a stock JDK 25 reports on this
 /// platform when the launch passes no `-D` for them. JDK 25 on Linux and macOS
@@ -5043,6 +5068,7 @@ impl StdHost {
             neoforge_mod_files: BTreeMap::new(),
             run_loader: class_precedence::RunLoader::default(),
             own_loader_classes: BTreeSet::new(),
+            own_module: None,
             sandbox_jar_entries: None,
             own_mod_id: None,
             fabric_metadata: BTreeMap::new(),
@@ -6125,14 +6151,66 @@ impl StdHost {
         }
     }
 
+    /// `Class.getResource*` of a [`COMMON_RESOURCE_NAMES`] name on one of the
+    /// running jar's classes, on a NeoForge run. `None` leaves the call to
+    /// [`Self::resource_query`], which counts these names.
+    ///
+    /// FML 12.0.12 (NeoForge 26.3.0.101) gives every mod jar a named module in
+    /// its `ModuleClassLoader`. JDK 25's `Class.getResourceAsStream` on a class
+    /// in a named module skips the loader's search order: a name it cannot
+    /// encapsulate (no valid package: these names' directories are empty or
+    /// `META-INF`) goes to `ClassLoader.findResource(moduleName, name)`, and
+    /// FML's override reads that module's `JarContents` alone
+    /// (`JarFileContents.findFile`, `JarFile.getEntry`). So the answer is the
+    /// jar's own copy, or `null` when the jar has none, whatever other mods
+    /// ship (javap of `java.lang.Class` on Temurin 25.0.5+8 and of
+    /// `loader-12.0.12.jar`). Knot, on Fabric, searches every mod first, so a
+    /// Fabric run still counts.
+    ///
+    /// FML opens the jar with `JarFile.runtimeVersion()`, so a multi-release
+    /// jar's `META-INF/versions/<n>/<name>` can stand for the name: any such
+    /// entry counts. A class the run also links from another jar, an entry the
+    /// jar's bytes were not kept for, and every other name count as before.
+    fn own_module_resource(
+        &mut self,
+        r: &MethodRef,
+        class: &str,
+        name: &str,
+    ) -> Option<Result<Value, NativeError>> {
+        if !COMMON_RESOURCE_NAMES.contains(&name) {
+            return None;
+        }
+        let module = self.own_module.as_ref()?;
+        if !module.classes.contains(class) || self.linked_classes.contains_key(class) {
+            return None;
+        }
+        let versioned = module.entries.iter().any(|entry| {
+            entry
+                .strip_prefix("META-INF/versions/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, rest)| rest == name)
+        });
+        if versioned {
+            return None;
+        }
+        if !module.entries.contains(name) {
+            return Some(Ok(Value::Ref(None)));
+        }
+        let marker = self.resources.get(name)?.clone();
+        if r.name.ends_with("AsStream") {
+            let bytes = self.resource_bytes.get(name)?.clone();
+            self.resource_streams.insert(marker.clone(), (bytes, 0));
+        }
+        Some(Ok(Value::Ref(Some(marker))))
+    }
+
     fn resource_query(&mut self, r: &MethodRef, name: &str) -> Result<Value, NativeError> {
         // The system class loader is not Knot. Nor can a first-hit table
         // establish an exhaustive enumeration or an absent classpath name.
         if !self.resources_complete
             // The interpreter links dependencies. Knot also searches unrelated
             // mods and game libraries, which routinely share these names.
-            && (matches!(name, "fabric.mod.json" | "META-INF/MANIFEST.MF"
-                | "META-INF/neoforge.mods.toml" | "META-INF/mods.toml" | "pack.mcmeta")
+            && (COMMON_RESOURCE_NAMES.contains(&name)
                 || self.linked_classes.uncertain_resources.contains(name)
                 || (self.resources.contains_key(name)
                     && self.linked_classes.resources.contains_key(name)))
@@ -15540,6 +15618,9 @@ impl Host for StdHost {
                     return self.unknown_host_call(r);
                 }
                 if let Some(absolute) = name.strip_prefix('/') {
+                    if let Some(answer) = self.own_module_resource(r, class, absolute) {
+                        return answer;
+                    }
                     self.resource_query(r, absolute)
                 } else if let Some((package, _)) = class.rsplit_once('/') {
                     self.resource_query(r, &format!("{package}/{name}"))
@@ -26587,6 +26668,16 @@ impl NativeJar {
         }
         host = host.with_run_loader(self.run_loader());
         host.own_loader_classes = self.loader_namespace_classes();
+        // FML 12 (NeoForge 26.3) loads a jar with `neoforge.mods.toml` as a
+        // mod, in its own named module (`own_module_resource`).
+        host.own_module = (self.run_loader() == class_precedence::RunLoader::NeoForge
+            && self.resources.contains_key("META-INF/neoforge.mods.toml"))
+        .then(|| {
+            Arc::new(OwnModule {
+                classes: self.classes.keys().cloned().collect(),
+                entries: self.resources.keys().cloned().collect(),
+            })
+        });
         host.sandbox_jar_entries = host
             .sandbox_paths
             .then(|| self.resources.keys().cloned().collect());

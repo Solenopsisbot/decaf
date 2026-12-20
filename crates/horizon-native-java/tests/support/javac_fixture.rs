@@ -310,6 +310,28 @@ impl Fixture {
         Self { root, jar, lib }
     }
 
+    /// The probe jar's `demo/` and `demoprobe/` classes (what [`Self::build`]
+    /// packs) in a new jar with no `fabric.mod.json`, plus `extra`
+    /// `(entry, bytes)` files: a NeoForge mod built from the same classes.
+    pub fn repacked(&self, extra: &[(&str, &[u8])]) -> NativeJar {
+        let classes = self.root.join("classes");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for root in [classes.join("demo"), classes.join("demoprobe")] {
+            for class in files_under(&root) {
+                let entry = class.strip_prefix(&classes).unwrap().to_string_lossy();
+                zip.start_file(entry.replace('\\', "/"), SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(&fs::read(class).unwrap()).unwrap();
+            }
+        }
+        for (entry, bytes) in extra {
+            zip.start_file(*entry, SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap()
+    }
+
     /// Run the static `String demo.Probe.<method>()` on a seeded host.
     pub fn text(&self, method: &str) -> String {
         let mut host = self.jar.seed_host(StdHost::new());

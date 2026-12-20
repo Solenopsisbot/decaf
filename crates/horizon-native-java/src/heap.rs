@@ -3416,6 +3416,7 @@ mod tests {
             "neoforge_mod_files",
             "run_loader",
             "own_loader_classes",
+            "own_module",
             "sandbox_jar_entries",
             "own_mod_id",
             "fabric_metadata",

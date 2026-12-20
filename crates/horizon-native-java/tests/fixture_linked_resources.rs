@@ -173,3 +173,72 @@ public class Probe {
     }
     assert_eq!(host.unknown_host_call_count(), 0);
 }
+
+/// PR #749, the NeoForge question. FML 12.0.12 (NeoForge 26.3.0.101) gives a
+/// mod jar a named module, and JDK 25's `Class.getResourceAsStream` on a class
+/// in a named module reads `ClassLoader.findResource(module, name)` for a name
+/// it cannot encapsulate, which FML's `ModuleClassLoader` answers from that
+/// module's jar alone (javap of `java.lang.Class` on Temurin 25.0.5+8 and of
+/// `loader-12.0.12.jar`). So a NeoForge mod reads its own copy of the common
+/// metadata names, or `null`, whatever a linked jar ships, and nothing counts.
+/// The same classes as a Fabric mod still count
+/// (`common_metadata_can_come_from_an_unlinked_code_source`), and so does a
+/// multi-release jar's versioned copy (`JarFile.runtimeVersion()` lookup).
+#[test]
+fn a_neoforge_mod_reads_common_metadata_from_its_own_module() {
+    let fixture = Fixture::build("own-module-resources", &[("demo/Probe.java", PROBE)]);
+    let toml = b"modLoader = \"javafml\"\nloaderVersion = \"[1,)\"\nlicense = \"MIT\"\nfrom = \"own\"\n[[mods]]\nmodId = \"probe\"\nversion = \"1.0\"\n";
+    let manifest = b"Manifest-Version: 1.0\nfrom: own\n";
+    let neoforge = fixture.repacked(&[
+        ("META-INF/neoforge.mods.toml", toml),
+        ("META-INF/MANIFEST.MF", manifest),
+    ]);
+    let lib = jar(&[
+        (
+            "META-INF/neoforge.mods.toml",
+            b"modLoader = \"javafml\"\nloaderVersion = \"[1,)\"\nlicense = \"MIT\"\nfrom = \"lib\"\n[[mods]]\nmodId = \"lib\"\nversion = \"1.0\"\n",
+        ),
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\nfrom: lib\n"),
+        ("pack.mcmeta", b"from=lib\n"),
+        ("fabric.mod.json", br#"{"id":"resource-lib","version":"1.0"}"#),
+    ]);
+    let read = |jar: &NativeJar, host: &mut StdHost, name: &str| {
+        jar.invoke_method_with_args(
+            "demo/Probe",
+            "read",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            None,
+            &[Value::Ref(Some(name.into()))],
+            host,
+        )
+    };
+    let mut host = neoforge.seed_host(StdHost::new().with_strict_unknown_host_calls());
+    host.link_jar("lib", &lib).unwrap();
+    for (name, expected) in [
+        ("/META-INF/neoforge.mods.toml", "\"own\""),
+        ("/META-INF/MANIFEST.MF", "own"),
+        ("/pack.mcmeta", "absent"),
+        ("/fabric.mod.json", "absent"),
+        ("/META-INF/mods.toml", "absent"),
+    ] {
+        let result = read(&neoforge, &mut host, name);
+        assert_eq!(result.unwrap(), Value::Ref(Some(expected.into())), "{name}");
+    }
+    assert_eq!(host.unknown_host_call_count(), 0);
+
+    let versioned = fixture.repacked(&[
+        ("META-INF/neoforge.mods.toml", toml),
+        (
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\nMulti-Release: true\n",
+        ),
+        ("pack.mcmeta", b"from=base\n"),
+        ("META-INF/versions/21/pack.mcmeta", b"from=21\n"),
+    ]);
+    let mut host = versioned.seed_host(StdHost::new().with_strict_unknown_host_calls());
+    let result = read(&versioned, &mut host, "/pack.mcmeta");
+    assert!(
+        matches!(&result, Err(horizon_native_java::NativeError::UnknownHostCall(call)) if call.name == "getResourceAsStream"),
+        "{result:?}"
+    );
+}
