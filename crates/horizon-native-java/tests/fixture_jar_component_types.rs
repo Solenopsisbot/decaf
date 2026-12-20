@@ -1081,6 +1081,56 @@ fn two_mods_injecting_one_game_initializer_are_counted_not_run() {
     assert!(host_a.io_file_unknown("/") && host_b.io_file_unknown("/"));
 }
 
+/// w1220 P5 re-check (R-P1-1): the HotSpot embedder's pass (`run_selected_bootstrap_injectors`)
+/// runs after real Fabric's Mixin selection would have, so a game member a callback reaches is
+/// the woven one. A callback the pass runs whose host answer counted nothing still marks the
+/// root while the hooks are unsettled, and the embedder holds that mark past its selection
+/// like a counted callback's. The interpreter's own pass (no real selection, no Mixin) keeps
+/// the root known. Revert: not enforcing the rule in the selected pass leaves it known.
+#[test]
+fn the_selected_pass_marks_a_hooked_answer_its_callbacks_got() {
+    let fixture = mod_jar(
+        "bootstrap_hooked_answer",
+        "alpha",
+        &[(
+            "AlphaPredicates",
+            tail_mixin(
+                "AlphaPredicates",
+                "net.minecraft.core.component.predicates.DataComponentPredicates",
+                "Identifier.fromNamespaceAndPath(\"alpha\", \"x\");",
+            ),
+        )],
+    );
+    let pass = |selected: bool| {
+        let mut host = server_host(&fixture);
+        let mut units = [horizon_native_java::BootstrapUnit {
+            runner: &fixture.jar,
+            host: &mut host,
+            sources: vec![&fixture.jar],
+        }];
+        let failures = if selected {
+            horizon_native_java::run_selected_bootstrap_injectors(
+                &mut units,
+                &ExecutionBudget::UNBOUNDED,
+            )
+        } else {
+            horizon_native_java::run_bootstrap_injectors(&mut units, &ExecutionBudget::UNBOUNDED)
+        };
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(unknown(&host).is_empty(), "{:?}", unknown(&host));
+        host
+    };
+    let mut selected = pass(true);
+    assert!(selected.io_file_unknown("/"), "a hooked answer in the pass");
+    assert!(selected.defer_file_epoch_past_selection(false));
+    let (cause, _) = selected.deferred_file_epoch().unwrap();
+    assert_eq!(
+        (cause.owner.as_str(), cause.name.as_str()),
+        ("net/minecraft/resources/Identifier", "fromNamespaceAndPath")
+    );
+    assert!(!pass(false).io_file_unknown("/"), "the interpreter's pass");
+}
+
 /// Callbacks of two mods into different classes run in the order the server's bootstrap finishes
 /// those classes, across jars and before any entrypoint: the second jar's `DataComponents`
 /// callback (position 595) runs before the first jar's `DataComponentPredicates` one (1498). The

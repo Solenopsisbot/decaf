@@ -34208,7 +34208,8 @@ impl<H: Host> Runtime<'_, H> {
                             .invoke(&target.owner, &target.name, &target.descriptor, None, args)
                             .map(Some);
                     }
-                    return self.host.invoke(&target, args).map(Some);
+                    // w1220 P5 re-check (R-P1-2): the hooked-answer note.
+                    return self.host_invoke_noting_hooks(&target, args).map(Some);
                 }
                 let Some(receiver) = receiver else {
                     return Ok(None);
@@ -34778,7 +34779,8 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
                     return Ok(Some(answer));
                 }
-                let value = self.host.invoke(&callback.target, &values)?;
+                // w1220 P5 re-check (R-P1-2): the hooked-answer note.
+                let value = self.host_invoke_noting_hooks(&callback.target, &values)?;
                 if let Some(token) = token {
                     self.mod_count_after(token, &value)?;
                 }

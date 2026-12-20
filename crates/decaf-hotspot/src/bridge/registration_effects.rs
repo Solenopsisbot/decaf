@@ -22,11 +22,16 @@
 //!   session skipped, so it no longer marks the root through the generic host-door rule in
 //!   `Backend::dispatch_checked`. Whatever the registration itself runs in real Fabric is the
 //!   listener question above, answered the same way whether omissions were counted or not.
+//!
+//! The P5 review's hooked-answer rule (horizon-native-java `game_mixin_hooks.rs`) lives here
+//! too: [`Backend::note_game_mixin_hooked_answer`] after a dispatch, and, since the re-check
+//! (R-P1-2), [`Backend::note_hooked_route_entry`] where every boxed, scalar and fast call enters.
 
 use super::{
     Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, State, Value, string_value,
 };
 use horizon_native_java::HostKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
 
@@ -124,6 +129,32 @@ impl Backend {
         }
     }
 
+    /// w1220 P5 re-check (R-P1-2): the hooked-answer rule at route entry, before any answer
+    /// path. The bridge answers game members on many paths before (or instead of)
+    /// `dispatch_checked` (equipment, block enums and records, root walks, colors, transfer,
+    /// attachments, the DFU codec cache, the Java fast paths) and every new answer path is one
+    /// more. So the note is made once, where every boxed, scalar and fast call enters
+    /// (`State::boxed_answer`, both lane entries in `lanes.rs`, `call`), for the route's member, whether
+    /// the call is then answered, counted or refused: a refused or counted call gets a mark it
+    /// may not have needed, which is allowed. The one exception is a member whose game-file
+    /// proof is active (`game_file_effects::Active::permits`): its closure was checked against
+    /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
+    /// Once the root is unknown this is one lookup.
+    pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
+        use horizon_native_java::Host;
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        // The cheap test first: most calls of a launch are of game members, but a Mixin-free
+        // launch hooks none of them, and a proof lookup formats the member.
+        if !session.host_mut().game_mixin_hooked(&route.member.owner)
+            || self.game_effects.permits(&route.member)
+        {
+            return;
+        }
+        session.enter().note_game_mixin_hooked_answer(&route.member);
+    }
+
     /// Before anything can observe the session's files: the file epoch for a registration
     /// recorded on a path no dispatch accounted (module docs).
     pub(super) fn settle_registration_effects(&mut self) {
@@ -133,7 +164,24 @@ impl Backend {
     }
 }
 
+/// w1220 P5 re-check (R-P1-2): whether the `call` native's Java fast paths (`Util.make`,
+/// `ListTag`'s one-call members, `mapOrDefault`), which answer with no bridge state borrowed,
+/// must still borrow it once to note their route ([`State::note_fast_route_entry`]). True from
+/// `install` until the session's file root is unknown; after that no note can add anything,
+/// because the epoch is never reset. A launch whose hooks settle Mixin-free keeps borrowing:
+/// a later reselection could hook its members again.
+pub(super) static FAST_ROUTE_NOTES_DUE: AtomicBool = AtomicBool::new(true);
+
 impl State {
+    /// [`Backend::note_hooked_route_entry`] for a route the `call` native answers in Java.
+    pub(super) fn note_fast_route_entry(&mut self, id: i32) {
+        if let Some(route) = self.routes.get(id) {
+            self.backend.note_hooked_route_entry(route);
+        }
+        if self.backend.host().io_file_unknown("/") {
+            FAST_ROUTE_NOTES_DUE.store(false, Ordering::Release);
+        }
+    }
     /// Before a boxed `route` is dispatched: proves to the host which of its Java arguments
     /// (`raw`, converted to `args`) are objects whose class hierarchy, as the JVM gives it, holds
     /// no `BlockItem` ([`extends_named`]). Only
@@ -433,6 +481,49 @@ mod tests {
             None,
             "no target at all"
         );
+    }
+
+    /// w1220 P5 re-check (R-P1-2): the hooked-answer note is made where a call enters, before
+    /// any answer path, so a path that answers (or refuses) without reaching the dispatch's
+    /// tail is marked too. A scalar lane call of a reference route is refused before anything
+    /// answers it, and still marks while a selected Mixin may hook the member; the Java fast
+    /// paths' note marks once, and stops borrowing the state when the root is unknown. Each
+    /// assertion fails when its entry note is reverted.
+    #[test]
+    fn a_hooked_route_is_marked_where_it_enters() {
+        const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
+        let state = |changes: Option<Vec<String>>| {
+            let mut state = State::new(
+                StdHost::new().with_real_fabric_selection(),
+                Facts::default(),
+            )
+            .with_routes([RouteSpec {
+                kind: RouteKind::Static,
+                member: member("net/minecraft/resources/ResourceKey", "create", CREATE),
+            }])
+            .unwrap();
+            state.ensure_models_bound().unwrap();
+            state
+                .backend
+                .model_context()
+                .settle_game_mixin_hooks(changes);
+            state
+        };
+        let lane = |changes: Option<Vec<String>>| {
+            let mut state = state(changes);
+            let refused = super::super::lanes::invoke(&mut state, None, 0, 0, [0, 0]);
+            assert!(matches!(refused, Err(Fail::Refuse(_))), "{refused:?}");
+            assert_eq!(state.host().unknown_host_call_count(), 0);
+            epoch_cause(&mut state)
+        };
+        const CAUSE: Option<&str> = Some("net/minecraft/resources/ResourceKey#create");
+        assert_eq!(lane(None).as_deref(), CAUSE, "unknown changes");
+        assert_eq!(lane(Some(Vec::new())), None, "no target at all");
+        let mut fast = state(None);
+        FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
+        fast.note_fast_route_entry(0);
+        assert_eq!(epoch_cause(&mut fast).as_deref(), CAUSE, "a fast path");
+        assert!(!FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire));
     }
 
     /// Stage 1.2's revert proof: on a real-Fabric launch the omission-only registration of an

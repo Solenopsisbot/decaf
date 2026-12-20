@@ -224,6 +224,10 @@ fn marks(
     let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
     state.backend.game_effects =
         proofs.activate(&changed, crate::game_file_effects::selection(), digests);
+    // w1220 P5 re-check (R-P1-2): the call enters through the route-entry note first, as
+    // every boxed, scalar and fast call does. An active proof leaves it to the counted rule
+    // (revert: dropping `permits` there marks `clean`).
+    state.backend.note_hooked_route_entry(route);
     state.backend.dispatch(route, None, &[], &[]).unwrap();
     assert_eq!(state.host().unknown_host_call_count(), 1, "{name}");
     let marked = state.model_context().file_epoch().0;
