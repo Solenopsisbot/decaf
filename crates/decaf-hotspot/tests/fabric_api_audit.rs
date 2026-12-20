@@ -1236,14 +1236,17 @@ fn server_accessor_proxy_counts_class_keyed_writes() {
             "fx/Access.java",
             r#"package fx;
 import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
+@SuppressWarnings({"rawtypes", "unchecked"})
 public class Access {
+    // The raw Map compiles to the same invokeinterface Map.put as CreativeCore's typed call.
+    private static java.util.Map map() { return ArgumentTypeInfosAccessor.getByClass(); }
     // CreativeCore's own shape: put a mod class, discard the previous mapping.
-    public static void writes() { ArgumentTypeInfosAccessor.getByClass().put(Access.class, "info"); }
+    public static void writes() { map().put(Access.class, "info"); }
     public static void previous() {
-        if (ArgumentTypeInfosAccessor.getByClass().put(Access.class, "info") == null) return;
+        if (map().put(Access.class, "info") == null) return;
     }
-    public static void stringKey() { ArgumentTypeInfosAccessor.getByClass().put("key", "info"); }
-    public static void size() { ArgumentTypeInfosAccessor.getByClass().size(); }
+    public static void stringKey() { map().put("key", "info"); }
+    public static void size() { map().size(); }
 }"#,
         )),
         json!({"main":["fx.Access::writes","fx.Access::previous","fx.Access::stringKey","fx.Access::size"]}),
@@ -1304,8 +1307,18 @@ public class Access {
     class[start] = b'X';
     fs::write(&creativecore, zip(files)).unwrap();
     let other = server_report(&i, w.path(), &[&creativecore, &jar]);
+    // Each of the four entrypoints asks for the filtered accessor and is refused by Mixin.
     assert_eq!(
-        other["mixin"]["failed_transformations"], 1,
+        other["mixin"]["failed_transformations"], 4,
+        "{}",
+        other["failed"]
+    );
+    assert!(
+        other["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| text(e).contains("IllegalClassLoadError")),
         "{}",
         other["failed"]
     );
