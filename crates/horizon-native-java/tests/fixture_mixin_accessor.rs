@@ -588,3 +588,107 @@ public final class Main {
         );
     }
 }
+
+/// w1220 P5 audit: the answers the runtime gives itself for a game member follow the
+/// hooked-answer rule at each place they converge (`game_mixin_hooks.rs`,
+/// `note_outside_answer`). On a host that enforces it, with the selected Mixins unsettled, each
+/// row marks the file root with the expected cause and counts nothing; a host without the rule
+/// keeps the root known. The rows: a model's answer for a game call site (`Optionull.orElse`,
+/// `optionull.rs`) and its throw, a JDK call on a game `Class` constant directly and through a
+/// method reference (`invoke_callback`). Revert: removing one noting point leaves its rows'
+/// roots known, or names the next point's cause instead.
+#[test]
+fn runtime_answers_of_game_members_follow_the_hooked_rule() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "net/minecraft/Optionull.java",
+        r#"package net.minecraft;
+public final class Optionull {
+    public static <T> T orElse(T t, T defaultObj) { return t; }
+}
+"#,
+    );
+    sources.insert(
+        "net/minecraft/world/DemoThing.java",
+        r#"package net.minecraft.world;
+public final class DemoThing {}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Main.java",
+        r#"package demoprobe;
+import java.util.function.Function;
+import net.minecraft.Optionull;
+import net.minecraft.world.DemoThing;
+public final class Main {
+    public static String viaModel() { Optionull.orElse("a", "b"); return "done"; }
+    public static String viaModelThrow() {
+        try {
+            Optionull.orElse(null, null);
+            return "missed";
+        } catch (NullPointerException expected) {
+            return "done";
+        }
+    }
+    public static String viaClassValue() { DemoThing.class.getName(); return "done"; }
+    public static String viaCallbackValue() {
+        Function<Class<?>, String> name = Class::getName;
+        name.apply(DemoThing.class);
+        return "done";
+    }
+}
+"#,
+    );
+    let jar_path = build_jar(
+        "hooked-runtime-answers",
+        sources,
+        &[],
+        &[
+            "net/minecraft/Optionull.class",
+            "net/minecraft/world/DemoThing.class",
+        ],
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    let value_of = "<value of java/lang/Class#getName>";
+    for (method, expected) in [
+        ("viaModel", ("net/minecraft/Optionull", "orElse")),
+        ("viaModelThrow", ("net/minecraft/Optionull", "orElse")),
+        ("viaClassValue", ("net/minecraft/world/DemoThing", value_of)),
+        (
+            "viaCallbackValue",
+            ("net/minecraft/world/DemoThing", value_of),
+        ),
+    ] {
+        let run = |enforced: bool| {
+            let mut host = StdHost::new();
+            if enforced {
+                host.enforce_game_mixin_hooks();
+            }
+            let result = jar
+                .invoke_method(
+                    "demoprobe/Main",
+                    method,
+                    "()Ljava/lang/String;",
+                    None,
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(result, Value::Ref(Some("done".into())), "{method}");
+            assert_eq!(host.unknown_host_call_count(), 0, "{method}");
+            host
+        };
+        let mut hooked = run(true);
+        assert!(hooked.io_file_unknown("/"), "{method}");
+        assert!(hooked.defer_file_epoch_past_selection(false), "{method}");
+        let (cause, _) = hooked.deferred_file_epoch().unwrap();
+        assert_eq!(
+            (cause.owner.as_str(), cause.name.as_str()),
+            expected,
+            "{method}"
+        );
+        assert!(
+            !run(false).io_file_unknown("/"),
+            "{method}: no embedder rule"
+        );
+    }
+}

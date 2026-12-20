@@ -34782,16 +34782,27 @@ impl<H: Host> Runtime<'_, H> {
         // External method references can call the host directly, without a
         // bytecode call-site frame. Their target, rather than the SAM member,
         // is what gets counted. Jar bodies visit their own opaque boundaries.
-        let external = callback_marker::lambda_of(marker)
-            .map(|callback| callback.target)
-            .filter(|target| {
-                self.class(&target.owner).is_none()
-                    || self
-                        .member_owner(&target.owner, &target.name, &target.descriptor)
-                        .is_none_or(|(_, jar_body)| !jar_body)
-            });
+        let external = callback_marker::lambda_of(marker).filter(|callback| {
+            let target = &callback.target;
+            self.class(&target.owner).is_none()
+                || self
+                    .member_owner(&target.owner, &target.name, &target.descriptor)
+                    .is_none_or(|(_, jar_body)| !jar_body)
+        });
         let before = self.host.counted_unknown_calls();
         let answer = self.invoke_callback_body(marker, args);
+        // w1220 P5 audit: the outside-target arms of a method reference (the static,
+        // constructor and bound references' models, the host's answers) converge here, as
+        // `invoke_method_instruction`'s arms do before `finish_invoke_dispatch`. Their
+        // operands are the captures and the call's arguments. `Ok(None)` leaves the answer to
+        // the caller's host call, which stands for the same member (`game_mixin_hooks.rs`).
+        if let Some(callback) = &external {
+            let operands = callback.captures.iter().chain(args);
+            match &answer {
+                Ok(_) => self.note_outside_answer(&callback.target, operands, before),
+                Err(error) => self.note_outside_throw(&callback.target, operands, error, before),
+            }
+        }
         if self.host.counted_unknown_calls() == before
             && args
                 .iter()
@@ -34799,10 +34810,10 @@ impl<H: Host> Runtime<'_, H> {
         {
             self.fields.remove(reachable_taint::STATICS_SCANNED);
         }
-        if let Some(target) = external
+        if let Some(callback) = external
             && self.host.counted_unknown_calls() > before
         {
-            self.taint_counted_reachable(&target, Some(marker), args);
+            self.taint_counted_reachable(&callback.target, Some(marker), args);
         }
         answer
     }
@@ -46783,6 +46794,9 @@ impl<H: Host> Runtime<'_, H> {
         // (which may legitimately be `null`) rather than a host or
         // model answer.
         let mut jar_body = false;
+        // Whether the answer is the jar's own `@Redirect` (or a cancelled `@At("INVOKE")`)
+        // in place of the call: mod code, not an answer for the member (`game_mixin_hooks.rs`).
+        let mut anchor_answered = false;
         // The call's answer: the first arm that matches, in order. Written as flat statements over
         // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
         // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
@@ -46804,6 +46818,16 @@ impl<H: Host> Runtime<'_, H> {
                 match $call {
                     Ok(value) => value,
                     Err(error) => {
+                        // w1220 P5 audit: a model's throw for a game member
+                        // (`game_mixin_hooks.rs`).
+                        if !jar_body && !anchor_answered {
+                            self.note_outside_throw(
+                                &r,
+                                taint_receiver.iter().chain(&args),
+                                &error,
+                                unknown_before,
+                            );
+                        }
                         self.taint_thrown_call(
                             &r,
                             jar_body,
@@ -46869,6 +46893,7 @@ impl<H: Host> Runtime<'_, H> {
         if dispatched.is_none()
             && let Some(value) = anchor_replacement
         {
+            anchor_answered = true;
             dispatched = Some(value);
         }
         if dispatched.is_none()
@@ -47990,6 +48015,11 @@ impl<H: Host> Runtime<'_, H> {
                 )));
             }
         };
+        // w1220 P5 audit: every arm above that answered a game member without the jar's own
+        // code, the host's answers included (`game_mixin_hooks.rs`, `note_outside_answer`).
+        if !jar_body && !anchor_answered {
+            self.note_outside_answer(&r, taint_receiver.iter().chain(&args), unknown_before);
+        }
         let value = invoke_or_catch!(
             at,
             self.finish_invoke_dispatch(

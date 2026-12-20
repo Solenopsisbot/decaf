@@ -208,6 +208,125 @@ impl<H: Host> Runtime<'_, H> {
     }
 }
 
+/// A game class to ask [`Host::game_mixin_hooked`] about when the call itself names none.
+/// While the rule is per launch (module docs: any game target hooks every game member), a host
+/// hooks this class exactly when it hooks every game class.
+const ANY_GAME_CLASS: &str = "net/minecraft/";
+
+/// w1220 P5 audit: the answers the runtime gives itself, outside any jar body and before (or
+/// instead of) the host call `finish_host_call` notes. `invoke_method_instruction`'s ~90
+/// model arms (`recipe_serializer::runtime_call`, `dfu_*`, `text::runtime_call`, the screen,
+/// enum, `Optionull` and server-facade models, reflection, ...) and the outside-target arms of
+/// a method reference (`invoke_callback`) answer game members the same way the host does: from
+/// a model, without the Mixin handlers real Fabric weaves into them. Rather than one note per
+/// arm, each path notes once where its arms converge, with the counted rule `finish_host_call`
+/// uses (an answer that counted is the counted rule's).
+///
+/// What makes an answer a game member's: the call names a game class, or one of its operands
+/// (receiver or argument) is a game value ([`Runtime::game_class_of`]). The second test is the
+/// one a JDK call site needs: `Object#toString` on a game object, `HashMap#put` with a game key
+/// (its `hashCode` and `equals`), `Class#getMethod` on a game class. While the rule is per
+/// launch, every game object a model can hold came through a noting point first: a host answer
+/// (`finish_host_call`), a game call site (here), a static read (`host_static_field`), a
+/// firing (decaf-hotspot's `State::note_firing_hooks`) or a bridge route (`enter_boxed_route`,
+/// `enter_object_lane`). A field read of such an object is no hooked answer (module docs). The
+/// one game value that comes through none is a `Class` constant (`ldc`), which reflection
+/// turns into game members. The operand test makes the argument unnecessary: it marks every one
+/// of these cases where it is used.
+impl<H: Host> Runtime<'_, H> {
+    /// The noting point for an answer the runtime gave for `r` with `operands` (the receiver
+    /// and arguments), when `before` was [`Host::counted_unknown_calls`] as the call began:
+    /// an answer that counted nothing for a game member sets the file epoch (module docs).
+    pub(crate) fn note_outside_answer<'v>(
+        &mut self,
+        r: &MethodRef,
+        operands: impl IntoIterator<Item = &'v Value>,
+        before: usize,
+    ) {
+        // The cheap tests first: a Mixin-free launch hooks nothing, and once the root is
+        // unknown nothing is left to mark.
+        if !self.host.game_mixin_hooked(ANY_GAME_CLASS)
+            || self.host.counted_unknown_calls() != before
+            || self.io_file_unknown("/")
+        {
+            return;
+        }
+        if game_class(&r.owner) {
+            self.note_game_mixin_hooked_answer(r);
+            return;
+        }
+        let Some(class) = operands
+            .into_iter()
+            .find_map(|value| self.game_class_of(value))
+        else {
+            return;
+        };
+        // The cause names the operand's class and the call that used it.
+        self.note_game_mixin_hooked_answer(&MethodRef {
+            owner: class,
+            name: format!("<value of {}#{}>", r.owner, r.name),
+            descriptor: r.descriptor.clone(),
+        });
+    }
+
+    /// [`Self::note_outside_answer`] for a call that threw: a Java throw is an answer too, which
+    /// the code it skipped could have changed. Any other error (a refusal, a bound) answered
+    /// nothing.
+    pub(crate) fn note_outside_throw<'v>(
+        &mut self,
+        r: &MethodRef,
+        operands: impl IntoIterator<Item = &'v Value>,
+        error: &NativeError,
+        before: usize,
+    ) {
+        if matches!(error, NativeError::UncaughtException { .. }) {
+            self.note_outside_answer(r, operands, before);
+        }
+    }
+
+    /// The game class `value` is an object of, or names: a `Class` of a game class, a host
+    /// object of one (or, when its class is not known, declared as one), or a jar object whose
+    /// first superclass outside the jar is one.
+    fn game_class_of(&self, value: &Value) -> Option<String> {
+        if let Some(name) = crate::host_class::class_name(value) {
+            return game_class(name).then(|| name.to_owned());
+        }
+        let class = match value {
+            Value::Host(handle) => match handle.class() {
+                Some(class) => class.to_owned(),
+                None => {
+                    return handle
+                        .declared_types()
+                        .iter()
+                        .find(|class| game_class(class))
+                        .map(|class| (*class).to_owned());
+                }
+            },
+            _ => crate::class_of_value(value)?,
+        };
+        if game_class(&class) {
+            return Some(class);
+        }
+        self.game_superclass(&class)
+    }
+
+    /// The first superclass of jar class `class` outside the jar, when it is a game class.
+    fn game_superclass(&self, class: &str) -> Option<String> {
+        let mut current = class;
+        for _ in 0..crate::MAX_SUPERCLASS_WALK {
+            let super_name = self.class(current)?.super_name.as_str();
+            if super_name.is_empty() {
+                return None;
+            }
+            if self.class(super_name).is_none() {
+                return game_class(super_name).then(|| super_name.to_owned());
+            }
+            current = super_name;
+        }
+        None
+    }
+}
+
 /// Settle what the selected game-target Mixins hook (module docs): `changes` is the embedder's
 /// Mixin-changed member set (`None` when unknown), joined with the runtime's own selection over
 /// every vanilla class. `HostContext::settle_game_mixin_hooks`.
