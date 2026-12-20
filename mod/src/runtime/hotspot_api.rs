@@ -1474,6 +1474,42 @@ impl Drop for BackingAllocation {
     }
 }
 
+impl HostContext<'_, '_> {
+    /// Wave 1220 P9: the boxes `VoxelShape.forAllBoxes` hands its consumer for host shape
+    /// `shape`, in call order, when the host's shape answers are open for call `m`
+    /// (`voxel_shape_gate`); `None` when a selected Mixin may rewrite them or `shape` is no host
+    /// shape.
+    pub fn shape_boxes(&mut self, m: &MethodRef, shape: &Value) -> Option<Vec<[f64; 6]>> {
+        if self.runtime.shape_answer_blocked(m) {
+            return None;
+        }
+        crate::runtime::voxel_shape_view(self.runtime.host, shape).map(|(_, boxes, _)| boxes)
+    }
+
+    /// Wave 1220 P9 review P1-2: whether the host's shape answers are open for call `m`
+    /// (`voxel_shape_gate`), for a bridge path that reaches a shape model without passing
+    /// through `dispatch` (the varargs `Shapes.or`). Closed, the caller counts the call.
+    pub fn shape_answer_open(&self, m: &MethodRef) -> bool {
+        !self.runtime.shape_answer_blocked(m)
+    }
+}
+
+#[cfg(test)]
+impl HostContext<'_, '_> {
+    /// The context's host, for tests outside this module (wave 1220 P9's shape gate).
+    pub(crate) fn host_for_test(&self) -> &StdHost {
+        self.runtime.host
+    }
+}
+
+#[cfg(test)]
+impl<'host> HostContext<'_, 'host> {
+    /// The context's runtime, for tests outside this module (wave 1220 P9's shape gate).
+    pub(crate) fn runtime_for_test(&self) -> &Runtime<'host, StdHost> {
+        self.runtime
+    }
+}
+
 impl HostSession {
     pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
         let backing = Box::new(Backing {
@@ -2057,6 +2093,35 @@ impl HostContext<'_, '_> {
     }
 
     fn dispatch(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let m = &route.method;
+        // Wave 1220 P9: a shape answer stands for 26.3's shape bytecode only; a selected Mixin
+        // that may rewrite it leaves the call counted (`voxel_shape_gate`).
+        if crate::runtime::voxel_shape_gate::is_shape_call(m) && self.runtime.shape_answer_blocked(m) {
+            return self.runtime.host.unknown_host_call(m);
+        }
+        let unknown_before = self.runtime.host.counted_unknown_calls();
+        let answer = self.dispatch_answer(route, receiver, args)?;
+        // The P9 review's backstop (P1-3): whichever producer made it, a host `VoxelShape` is
+        // 26.3's class and singletons, which a selected Mixin on the shape package may replace
+        // (lithium's `VoxelShapeSimpleCube` for `Shapes.BLOCK`). While the geometry rule is
+        // closed, an answer that hands one out uncounted is counted instead.
+        if let Value::Host(handle) = &answer
+            && handle.kind() == HostKind::VoxelShape
+            && self.runtime.host.counted_unknown_calls() == unknown_before
+            && self.runtime.shape_geometry_blocked()
+        {
+            return self.runtime.host.unknown_host_call(m);
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::dispatch`] past the shape gates.
+    fn dispatch_answer(
         &mut self,
         route: &Route,
         receiver: Option<&Value>,
