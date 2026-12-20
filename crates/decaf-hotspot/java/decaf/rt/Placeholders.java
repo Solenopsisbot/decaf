@@ -1291,6 +1291,19 @@ public final class Placeholders {
         }
     }
 
+    /**
+     * P8 (w1220): whether {@code object} is a generated placeholder for exactly the counted call
+     * {@code owner#name desc} ({@code placeholder.ByClassWrites} wraps only that one).
+     */
+    public static boolean producedBy(Object object, String owner, String name, String desc) {
+        return object instanceof Placeholder && key(owner, name, desc).equals(key(object));
+    }
+
+    /** {@link #key(String, String, String)} for a placeholder class outside this package. */
+    public static String callKey(String owner, String name, String desc) {
+        return key(owner, name, desc);
+    }
+
     /** The interpreter's key for a call: {@code serde_json} of {@code [owner, name, desc]}. */
     static String key(String owner, String name, String desc) {
         return "[" + json(owner) + "," + json(name) + "," + json(desc) + "]";

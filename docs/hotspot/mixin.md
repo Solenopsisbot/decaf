@@ -755,6 +755,20 @@ The first map operation refuses. Changed accessor bytes retain the ordinary filt
 `fabric_api_audit::client_accessor_proxies_count_the_actual_maps` takes the two original interfaces from
 the 198 pack directory in `DECAF_CLIENT_MODS` and tests both original and changed targets.
 
+**The same CreativeCore accessor on a dedicated server (P8, w1220).** `creativecore.fabric.mixins.json` lists the
+accessor under `mixins`, so a 26.3 server selects it too, with the same pin. There the counted read of
+`BY_CLASS` is wrapped in `decaf.rt.placeholder.ByClassWrites`, a placeholder that answers one operation. The facts, from
+javap of the 26.3 server: `ArgumentTypeInfos.<clinit>` stores `Maps.newHashMap()` in the field, and vanilla
+only `put`s into it and reads it. `HashMap.put` with a `Class` key decides by identity (`Class` overrides neither
+`hashCode` nor `equals` and is not `Comparable`). It never throws and never reads the value. So the caller
+always continues. The previous mapping depends on the host's map, so it is a counted placeholder
+(`ArgumentTypeInfos#BY_CLASS.put`). That count also stands for the skipped write: no host model of `BY_CLASS`
+exists, and Sunrise's command sync would need it live. Every other operation refuses, as does a use of the
+previous mapping or a key that is not a `Class` (its `hashCode` and `equals` could run against unknown keys).
+CreativeCore's `onInitialize` discards the previous mapping. The client keeps the plain counted read, because no
+26.3 client jar was checked for the same initializer. Tested by
+`fabric_api_audit::server_accessor_proxy_counts_class_keyed_writes`, including the client run and changed bytes.
+
 Phase 1 weaves 101 mixin classes, 4% of the corpus, in 25 jars. Before the review round the code also handed Mixin the
 mixins that name a Fabric API class the shims lack (7 corpus mixins, by the review's count), taking those names for
 absent optional mods; they are left to H5a now. That small share is expected: the corpus is mostly
