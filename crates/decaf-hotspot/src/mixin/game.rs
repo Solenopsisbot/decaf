@@ -11,7 +11,9 @@
 //!   `filtered_game_mixins` (mod → mixin → game targets, the rows `Configs.gameTarget` records
 //!   for left-out and plugin-selected mixins alike) together with the session runtime's own
 //!   selection (w1220-p3's `selected_mixins_targeting` over every jar's configs, the index
-//!   P3's block proofs read). A Mixin either one selects is gated on. Each is summarized from
+//!   P3's block proofs read). A Mixin either one selects is gated on. The weaver's rows are
+//!   real Mixin's own decision, so they also cover what the runtime index misses (linked
+//!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from
 //!   the runtime's linked classes, or, for a class only the mod loader has (a plugin's
 //!   generated or nested-jar Mixin), from the loader's own bytes (`Service.classBytes`, the
 //!   bytes Mixin reads).

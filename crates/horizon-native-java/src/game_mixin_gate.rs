@@ -17,9 +17,11 @@
 //!   also lists woven Mixins Decaf cannot run): a Mixin either one selects is gated on.
 //! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
 //!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any
-//!   other owner gets P3's rule ([`MixinSummary::keeps_declared_statics`]): a selected Mixin on
-//!   it that may run in its `<clinit>`, store or `@Mutable` its statics, add a field or an
-//!   interface that is not a fieldless leaf makes the answer count. A duck Mixin keeps them.
+//!   other owner is class-level ([`statics_class_safe`]): any selected Mixin on it that does
+//!   more than shadow, read fields through getter accessors, add `@Unique` members or
+//!   initialize its own fields, or that adds an interface, makes the answer count. (P3's
+//!   `keeps_declared_statics` would keep duck Mixins, but its 43c4dc133 form is unsound:
+//!   P3 review P1-2.)
 //! * [`StdHost::game_method_exact`]: may a selected handler run in, replace or reshape
 //!   `owner.name(descriptor)` (the builder setters, `TagKey#hashCode`)?
 //!
@@ -119,8 +121,6 @@ pub struct SelectedMixin {
     expressions: BTreeMap<(String, String), Option<Vec<Target>>>,
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
-    /// [`MixinSummary::keeps_declared_statics`] (P3), read with the same lookup.
-    keeps_statics: bool,
 }
 
 /// A method or field a point or a definition names, with the owner and descriptor it gives.
@@ -399,7 +399,6 @@ impl Selection {
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
             let selected = Arc::new(SelectedMixin {
                 mod_id: mod_id.to_owned(),
-                keeps_statics: summary.keeps_declared_statics(lookup),
                 summary,
                 expressions,
                 unique,
@@ -499,6 +498,18 @@ fn class_safe(m: &SelectedMixin) -> bool {
         })
 }
 
+/// Class-level for a class's statics: [`class_safe`], and no added interface (an interface's
+/// field is found before a superclass's, JVMS 5.4.3.2, so it could shadow an inherited static).
+///
+/// Not P3's `MixinSummary::keeps_declared_statics`: at w1220-p3 43c4dc133 it passes a Mixin
+/// whose plain method replaces a method the target's `<clinit>` calls (a lambda passed to
+/// `EnumProperty.create`) without `@Overwrite` (P3 review P1-2). [`class_safe`] admits only
+/// `@Unique` merged methods, which never replace a target method. Hook up the fixed
+/// `keeps_declared_statics` here once P3 lands it.
+fn statics_class_safe(m: &SelectedMixin) -> bool {
+    class_safe(m) && m.summary.interfaces.is_empty()
+}
+
 /// Whether a value-altering handler's point in `<clinit>` provably misses `field`'s dataflow.
 fn point_misses(
     m: &SelectedMixin,
@@ -578,10 +589,9 @@ fn static_safe(m: &SelectedMixin, field: &str, descriptor: &str, fact: Option<&F
     {
         return false;
     }
-    // No pinned dataflow: P3's rule, the static as `<clinit>` stored it unless a handler may
-    // run there or the Mixin may store or reshape the class's statics.
+    // No pinned dataflow: class-level ([`statics_class_safe`]).
     let Some(fact) = fact else {
-        return m.keeps_statics;
+        return statics_class_safe(m);
     };
     s.members.iter().all(|member| {
         if member.effects.may_write(field, descriptor) {
@@ -718,13 +728,15 @@ impl StdHost {
     }
 
     /// Class-level [`Self::game_static_exact`] for a class with no pinned facts: whether every
-    /// selected game Mixin on `class` keeps its declared statics (P3's
-    /// [`MixinSummary::keeps_declared_statics`]). `Absent`: true; `Pending`: false.
+    /// selected game Mixin on `class` passes [`statics_class_safe`]. `Absent`: true;
+    /// `Pending`: false.
     pub fn game_class_statics_exact(&self, class: &str) -> bool {
         match &*self.game_mixins {
             GameMixins::Absent => true,
             GameMixins::Pending => false,
-            GameMixins::Selected(selection) => selection.on(class).iter().all(|m| m.keeps_statics),
+            GameMixins::Selected(selection) => {
+                selection.on(class).iter().all(|m| statics_class_safe(m))
+            }
         }
     }
 
@@ -1015,6 +1027,16 @@ mod tests {
              public interface Duck { Object decafDuck(); }\n",
         ),
         (
+            "demo/BiomesUnique.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(targets = \"net.minecraft.world.level.biome.Biomes\")\n\
+             public class BiomesUnique {\n\
+               @Shadow public static Object PLAINS;\n\
+               @Unique private static Object decafPlains() { return PLAINS; }\n\
+             }\n",
+        ),
+        (
             "demo/BiomesDuck.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.Mixin;\n\
@@ -1262,11 +1284,12 @@ mod tests {
         );
     }
 
-    /// The runtime's own selection (P3's `selected_game_mixins`) gates as the weaver's does,
-    /// and a duck Mixin (a method and a fieldless interface) keeps a class's statics
-    /// (`keeps_declared_statics`).
+    /// The runtime's own selection (P3's `selected_game_mixins`) gates as the weaver's does.
+    /// Class-level: a Mixin of `@Shadow` and `@Unique` members keeps a class's statics; a duck
+    /// Mixin (a plain method and an interface) does not, since a plain method may replace one
+    /// the class's `<clinit>` calls.
     #[test]
-    fn the_runtime_selection_gates_and_a_duck_mixin_keeps_the_statics() {
+    fn the_runtime_selection_gates_like_the_weavers() {
         let Some(classes) = classes(&[]) else {
             return;
         };
@@ -1285,16 +1308,20 @@ mod tests {
         };
         let mut cancel = runtime_host("demo/PlainsCancel");
         assert_eq!(get(&mut cancel, biomes, "PLAINS", key).1, 1);
+        let mut unique = runtime_host("demo/BiomesUnique");
+        assert_eq!(get(&mut unique, biomes, "PLAINS", key).1, 0);
         let mut duck = runtime_host("demo/BiomesDuck");
-        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 0);
-        // The same duck Mixin from the weaver's list keeps them too.
-        let mut weaver = host(&classes, &[("demo/BiomesDuck", biomes)]);
+        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 1);
+        // The same from the weaver's list.
+        let mut weaver = host(&classes, &[("demo/BiomesUnique", biomes)]);
         assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
+        let mut weaver = host(&classes, &[("demo/BiomesDuck", biomes)]);
+        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 1);
     }
 
     /// w1220-p3's stops: a base's static alias is the captured `BlockStateProperties` value,
-    /// counted under a Mixin that may change the alias class's statics and kept under a duck
-    /// Mixin; `Direction$Plane`'s constants are its enum markers, counted under any Mixin
+    /// counted under a Mixin that may change the alias class's statics, a duck Mixin included
+    /// (class-level); `Direction$Plane`'s constants are its enum markers, counted under any Mixin
     /// on the enum that does more than [`class_safe`] allows.
     #[test]
     fn base_aliases_and_plane_constants_follow_the_selection() {
@@ -1333,10 +1360,7 @@ mod tests {
         let mut cancel = host(&classes, &[("demo/ChainCancel", &chain)]);
         assert_eq!(get(&mut cancel, &chain, "WATERLOGGED", &boolean).1, 1);
         let mut duck = host(&classes, &[("demo/ChainDuck", &chain)]);
-        assert_eq!(
-            get(&mut duck, &chain, "WATERLOGGED", &boolean),
-            (property("WATERLOGGED"), 0)
-        );
+        assert_eq!(get(&mut duck, &chain, "WATERLOGGED", &boolean).1, 1);
 
         let plane_desc = format!("L{DIRECTION_PLANE};");
         let marker = Value::Ref(Some(format!("enum/{DIRECTION_PLANE}/HORIZONTAL")));
