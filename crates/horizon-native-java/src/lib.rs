@@ -5009,6 +5009,12 @@ const COMMON_RESOURCE_NAMES: &[&str] = &[
 struct OwnModule {
     classes: BTreeSet<String>,
     entries: BTreeSet<String>,
+    /// The jar's own marker and kept bytes for each [`COMMON_RESOURCE_NAMES`]
+    /// entry it ships. Captured from the jar itself, never from the host's
+    /// merged tables: those also hold linked jars' copies, which fill a name
+    /// whose own bytes were not kept (the per-entry cap or the resource
+    /// budget), and FML's module lookup never reads another jar.
+    common: BTreeMap<String, (String, Option<ResourceBytes>)>,
 }
 
 /// The separator properties of Decaf's declared launch
@@ -6207,9 +6213,13 @@ impl StdHost {
         if !module.entries.contains(name) {
             return Some(Ok(Value::Ref(None)));
         }
-        let marker = self.resources.get(name)?.clone();
+        // The jar ships the name. Answer only from its own copy; when its
+        // bytes were not kept, the call counts (`resource_query`) rather than
+        // reading the host's merged table, where a linked jar may fill it.
+        let (marker, bytes) = module.common.get(name)?;
+        let marker = marker.clone();
         if r.name.ends_with("AsStream") {
-            let bytes = self.resource_bytes.get(name)?.clone();
+            let bytes = bytes.clone()?;
             self.resource_streams.insert(marker.clone(), (bytes, 0));
         }
         Some(Ok(Value::Ref(Some(marker))))
@@ -26751,6 +26761,14 @@ impl NativeJar {
             Arc::new(OwnModule {
                 classes: self.classes.keys().cloned().collect(),
                 entries: self.resources.keys().cloned().collect(),
+                common: COMMON_RESOURCE_NAMES
+                    .iter()
+                    .filter_map(|name| {
+                        let marker = self.resources.get(*name)?;
+                        let bytes = self.resource_bytes.get(*name).cloned();
+                        Some(((*name).to_owned(), (marker.clone(), bytes)))
+                    })
+                    .collect(),
             })
         });
         host.sandbox_jar_entries = host

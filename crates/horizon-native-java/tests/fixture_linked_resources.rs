@@ -242,3 +242,56 @@ fn a_neoforge_mod_reads_common_metadata_from_its_own_module() {
         "{result:?}"
     );
 }
+
+/// The own-module answer comes from the running jar's own copy only. When the
+/// jar ships a common name but its bytes were not kept (an entry over the
+/// per-entry cap, or one read after the resource budget ran out), the host's
+/// merged table may hold a linked jar's copy under that name. FML's module
+/// lookup never reads another jar, so the stream must not be the linked copy:
+/// the call counts instead (found in the PR #749 re-review).
+#[test]
+fn a_neoforge_mod_never_streams_a_linked_copy_of_its_own_unkept_entry() {
+    const TOML: &[u8] = b"modLoader = \"javafml\"\nloaderVersion = \"[1,)\"\nlicense = \"MIT\"\n[[mods]]\nmodId = \"probe\"\nversion = \"1.0\"\n";
+    let check = |label: &str, own: NativeJar| {
+        let lib = jar(&[
+            ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+            ("pack.mcmeta", b"from=lib\n"),
+        ]);
+        let mut host = own.seed_host(StdHost::new().with_strict_unknown_host_calls());
+        host.link_jar("lib", &lib).unwrap();
+        let result = own.invoke_method_with_args(
+            "demo/Probe",
+            "read",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            None,
+            &[Value::Ref(Some("/pack.mcmeta".into()))],
+            &mut host,
+        );
+        assert!(
+            !matches!(&result, Ok(Value::Ref(Some(text))) if text == "lib"),
+            "{label}: the running jar's /pack.mcmeta streamed the linked jar's bytes: {result:?}"
+        );
+        assert!(
+            result.is_err() || host.unknown_host_call_count() > 0,
+            "{label}: an unkept own entry must count, got {result:?} with no count"
+        );
+    };
+
+    let fixture = Fixture::build("own-module-unkept", &[("demo/Probe.java", PROBE)]);
+    let mut big = b"from=own\n#".to_vec();
+    big.resize(4 * 1024 * 1024 + 16, b'x');
+    big.push(b'\n');
+    check(
+        "over the entry cap",
+        fixture.repacked(&[("META-INF/neoforge.mods.toml", TOML), ("pack.mcmeta", &big)]),
+    );
+
+    let blob = vec![0u8; 4 * 1024 * 1024];
+    let names: Vec<String> = (0..8).map(|i| format!("assets/probe/big{i}.bin")).collect();
+    let mut extra: Vec<(&str, &[u8])> = vec![("META-INF/neoforge.mods.toml", TOML)];
+    for name in &names {
+        extra.push((name.as_str(), &blob));
+    }
+    extra.push(("pack.mcmeta", b"from=own\n"));
+    check("past the resource budget", fixture.repacked(&extra));
+}
