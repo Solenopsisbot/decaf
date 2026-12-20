@@ -1875,7 +1875,25 @@ fn without_weaver(kind: &str, why: &str) {
             .filter(|p| !p.contains("sponge-mixin-"))
             .collect::<Vec<_>>()
             .join(":");
-    veto(kind, &launch(&i, w.path(), kind, &i.api, &jar, kind), why);
+    let l = launch_report(&i, w.path(), kind, &i.api, &jar, kind);
+    // No weaver, so Mixin's selection is unknown and no codec constant is
+    // vanilla's for sure (`clinit_hooks.rs`): the two Fabric API initializers
+    // that build on `Identifier`'s codecs stop at their first use of the
+    // counted constant, as the minimal class path's runs do.
+    let failed = l.report["failed"].as_array().unwrap();
+    let text = |f: &Value| f.as_str().unwrap().to_owned();
+    assert_eq!(failed.len(), 2, "{kind}: {failed:?}");
+    assert!(
+        failed.iter().map(text).any(|f| f.contains("BiomeModifiersImpl")
+            && f.ends_with("counted host call net/minecraft/resources/Identifier#CODECLcom/mojang/serialization/Codec; was used")),
+        "{kind}: {failed:?}"
+    );
+    assert!(
+        failed.iter().map(text).any(|f| f.contains("ModProtocolInit")
+            && f.ends_with("counted host call net/minecraft/resources/Identifier#STREAM_CODECLnet/minecraft/network/codec/StreamCodec; was used")),
+        "{kind}: {failed:?}"
+    );
+    veto(kind, &l, why);
 }
 
 #[test]
