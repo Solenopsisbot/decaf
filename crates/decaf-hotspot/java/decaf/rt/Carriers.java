@@ -320,6 +320,7 @@ public final class Carriers {
                 {"net/minecraft/server/network/Filterable", "d45963d250cad8ba756a60602ca1d409aed8559f8d3eedec95e20e02e2070e42"},
                 {"net/minecraft/world/item/component/WrittenBookContent", "55a0da7fabbf716135c3fe9800ee6b9495b60c9d15d2664ffe7f16b6686aa798"},
                 {"net/minecraft/world/item/equipment/ArmorMaterial", "700a208f80a47c49faa5fbc7abdac7910a93813413358bf0e59ab2e6d4987ac6"},
+                {"net/minecraft/world/item/ToolMaterial", "63336fba6d392e33d78c78d459313deffb1f2878957b32d3603bf313a2122f59"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {

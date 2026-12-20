@@ -2652,6 +2652,31 @@ mod tests {
             }
             assert_eq!(env.call_method(&written, "generation", "()I", &[]).unwrap().i().unwrap(), 2);
             assert!(env.call_method(&written, "resolved", "()Z", &[]).unwrap().z().unwrap());
+
+            // A mod's own ToolMaterial: the record keeps its arguments (null tags included).
+            let tool = env
+                .new_object(
+                    "net/minecraft/world/item/ToolMaterial",
+                    "(Lnet/minecraft/tags/TagKey;IFFILnet/minecraft/tags/TagKey;)V",
+                    &[
+                        JValue::Object(&JObject::null()),
+                        JValue::Int(2031),
+                        JValue::Float(9.5),
+                        JValue::Float(4.25),
+                        JValue::Int(15),
+                        JValue::Object(&JObject::null()),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(env.call_method(&tool, "durability", "()I", &[]).unwrap().i().unwrap(), 2031);
+            assert_eq!(env.call_method(&tool, "speed", "()F", &[]).unwrap().f().unwrap(), 9.5);
+            assert_eq!(
+                env.call_method(&tool, "attackDamageBonus", "()F", &[]).unwrap().f().unwrap(),
+                4.25
+            );
+            assert_eq!(env.call_method(&tool, "enchantmentValue", "()I", &[]).unwrap().i().unwrap(), 15);
+            let tags = read(env, &tool, "repairItems", "net/minecraft/tags/TagKey");
+            assert!(tags.is_null());
             with(|s| assert_eq!(s.unknown_count(), 0));
             Ok(())
         })

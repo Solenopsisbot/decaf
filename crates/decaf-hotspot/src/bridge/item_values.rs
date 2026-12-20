@@ -1,6 +1,6 @@
 //! JVM-owned 26.3 item values (wave 1220 P4): `AttributeModifier`, `ItemAttributeModifiers` with
 //! its builder, entries and default display, `ArmorMaterial.createAttributes`,
-//! `Filterable.passThrough` and `WrittenBookContent`.
+//! `Filterable.passThrough`, `WrittenBookContent` and a mod's own `ToolMaterial`.
 //!
 //! Every class here is a record (or, for the builder, a class with one Guava field) whose 26.3
 //! canonical constructor is `Record.<init>` followed by straight field stores (`javap -c -p` of the
@@ -31,6 +31,8 @@ const DISPLAY_DEFAULT: &str =
     "net/minecraft/world/item/component/ItemAttributeModifiers$Display$Default";
 pub(super) const FILTERABLE: &str = "net/minecraft/server/network/Filterable";
 pub(super) const BOOK: &str = "net/minecraft/world/item/component/WrittenBookContent";
+const TOOL_MATERIAL: &str = "net/minecraft/world/item/ToolMaterial";
+const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
 const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
@@ -58,6 +60,7 @@ pub(super) mod kind {
     pub(in super::super) const BOOK: u8 = 7;
     /// `entity_data.rs`'s `EntityDataAccessor`.
     pub(in super::super) const ACCESSOR: u8 = 8;
+    pub(in super::super) const TOOL_MATERIAL: u8 = 9;
 }
 
 type Fields = &'static [(&'static str, &'static str)];
@@ -119,6 +122,21 @@ pub(super) const RECORDS: &[Record] = &[
             ("generation", "I"),
             ("pages", "Ljava/util/List;"),
             ("resolved", "Z"),
+        ],
+    },
+    // A mod's own `new ToolMaterial(..)` (offsets 0..37). The vanilla constants are host values
+    // (`tool_material.rs`) and never reach this constructor; `applyToolProperties` and
+    // `applySwordProperties` stay with the host, which counts them for a mod's material.
+    Record {
+        class: TOOL_MATERIAL,
+        kind: kind::TOOL_MATERIAL,
+        fields: &[
+            ("incorrectBlocksForDrops", TAG_KEY_DESC),
+            ("durability", "I"),
+            ("speed", "F"),
+            ("attackDamageBonus", "F"),
+            ("enchantmentValue", "I"),
+            ("repairItems", TAG_KEY_DESC),
         ],
     },
 ];
@@ -555,6 +573,7 @@ impl State {
                 | FILTERABLE
                 | BOOK
                 | ARMOR
+                | TOOL_MATERIAL
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
