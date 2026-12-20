@@ -392,6 +392,8 @@ mod tests {
         ];
         for (tag, name, source, want) in cases {
             let Some(jar) = mixin_jar(tag, name, source) else {
+                // Gates grep for this line: a run without javac proves nothing.
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
                 return;
             };
             assert_eq!(answered(jar), *want, "{tag}");
