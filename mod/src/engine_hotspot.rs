@@ -798,6 +798,12 @@ fn withhold(
     for kind in host.attachment_store_types() {
         withheld.push(format!("attachment type {} not declared", kind.id));
     }
+    // wave-1220 P2: a mod's write to `Blocks.FIRE`'s Fabric flammable registry is answered
+    // exactly (`fabric_flammable.rs`), but only Fabric's `FireBlockMixin` hooks would read it,
+    // when fire spreads, and Sunrise runs fire without them.
+    for _ in host.fabric_flammable_entries() {
+        withheld.push("flammable block entry not applied to fire spread".to_owned());
+    }
     for what in withheld {
         host.note_unknown_game_hook(&format!("hotspot: {what}"));
     }

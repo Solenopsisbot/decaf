@@ -596,6 +596,9 @@ pub enum HostKind {
     Uuid,
     /// Fabric Loader's `SemanticVersion`: provider id or fresh allocation number, then version text.
     FabricVersion,
+    /// wave-1220 P2: Fabric Loader's `StringVersion`, a mod metadata's version where
+    /// `SemanticVersionImpl` surely refuses the text: key `[mod id, text]` (`fabric_version.rs`).
+    FabricStringVersion,
     /// `java.time.Duration`: key its nanoseconds (`host_jdk_value.rs`).
     Duration,
     /// `java.net.URI`: key its text (`host_jdk_value.rs`).
@@ -712,6 +715,9 @@ pub enum HostKind {
     CreativeModeTabOutput,
     /// Fabric's `BlockApiLookup`, one per (id, API class, context class) (`fabric_block_api.rs`).
     FabricBlockApiLookup,
+    /// wave-1220 P2: `Blocks.FIRE`'s `FlammableBlockRegistryImpl`, the one object
+    /// `FlammableBlockRegistry.getDefaultInstance()` answers (`fabric_flammable.rs`).
+    FabricFlammableRegistry,
     Url,
     /// A Fabric `ResourceConditionType` that `create` made (`fabric_resource_conditions.rs`).
     FabricResourceConditionType,
@@ -2790,6 +2796,16 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::fabric_version::METHODS,
     },
     KindInfo {
+        kind: HostKind::FabricStringVersion,
+        tag: "fsver",
+        // Exact class in Fabric Loader 0.20.1 where `new SemanticVersionImpl(text, false)` throws
+        // (`VersionParser.parse` catches it and builds a `StringVersion`).
+        class: ClassRule::Fixed(crate::runtime::fabric_version::STRING_VERSION),
+        // Keyed by `(mod_id, version_text)`: one stored final `V1ModMetadata.version` per mod.
+        canonical: always_canonical,
+        methods: &crate::runtime::fabric_version::STRING_VERSION_METHODS,
+    },
+    KindInfo {
         kind: HostKind::Duration,
         tag: "dur",
         class: ClassRule::Fixed("java/time/Duration"),
@@ -3219,6 +3235,15 @@ const KINDS: &[KindInfo] = &[
         kind: HostKind::FabricBlockApiLookup,
         tag: "fbal",
         class: ClassRule::Fixed("net/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup"),
+        canonical: always_canonical,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricFlammableRegistry,
+        tag: "fflam",
+        // `getInstance` answers the impl itself. It overrides nothing of `Object`: identity
+        // `equals`, and `hashCode`/`toString` print the identity hash (counted).
+        class: ClassRule::Fixed(crate::runtime::fabric_flammable::IMPL),
         canonical: always_canonical,
         methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },

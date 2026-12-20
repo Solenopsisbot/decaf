@@ -14,10 +14,18 @@
 //!   (`[-0-9A-Za-z]+(\.[-0-9A-Za-z]+)*`).
 //! - Optional `+<build>` with a non-empty build string.
 //!
-//! Every other text (all `StringVersion` texts such as `"v1.0.0"`, `"abc"`, `"x"`, overflow
-//! integers like `"2147483648"`, malformed prereleases like `"1.0.0-alpha_1"`, empty prerelease or
-//! build like `"1.0.0-"` / `"1.0.0+"`, and leading-zero components like `"01.02"`) returns `None`
-//! and stays counted at `ModMetadata.getVersion()` (never handed out as a plain `String`).
+//! Every other text returns `None` here (leading-zero components like `"01.02"`, which Fabric
+//! accepts and re-spells, or an empty prerelease or build like `"1.0.0-"` / `"1.0.0+"`, which it
+//! accepts too).
+//!
+//! wave-1220 P2: a text the constructor surely refuses ([`string_version_certain`]: a component
+//! `Integer.parseInt` throws on, such as `"4.2.2a"`, `"release-3.4.14-7"`, `"v1.0.0"` or
+//! `"2147483648"`; a prerelease outside `DOT_SEPARATED_ID`; a leading or trailing `.`; an empty
+//! component) is a `StringVersion` (`VersionParser.parse` catches the exception and builds
+//! one): [`mod_string_version`]'s `HostKind::FabricStringVersion` handle, whose
+//! `getFriendlyString` and `toString` are the text. A text Decaf cannot decide (a non-ASCII
+//! character in a component, which `parseInt` may read as a digit) stays counted at
+//! `ModMetadata.getVersion()`.
 //!
 //! Answered on a metadata handle: `getFriendlyString`, `toString`, `getVersionComponentCount`,
 //! `getVersionComponent(int)` (negative: `RuntimeException`; at or past the count: `0`),
@@ -171,6 +179,143 @@ pub(crate) fn version_value(text: &str) -> Option<Value> {
     mod_version("", text)
 }
 
+/// Fabric Loader 0.20.1's `StringVersion` (`javap`: `implements Version`, one final `version`
+/// field; `getFriendlyString` and `toString` return it; `equals` compares it with another
+/// `StringVersion`'s; `compareTo` compares the two friendly strings; `hashCode` is `Object`'s).
+pub(crate) const STRING_VERSION: &str = "net/fabricmc/loader/impl/util/version/StringVersion";
+
+/// Every type a `StringVersion` is (`Version extends Comparable<Version>`).
+const STRING_VERSION_SUPERTYPES: &[&str] = &[
+    STRING_VERSION,
+    VERSION,
+    "java/lang/Comparable",
+    "java/lang/Object",
+];
+
+/// wave-1220 P2: whether Fabric Loader 0.20.1's `VersionParser.parse(text, false)` surely builds a
+/// `StringVersion` for `text`, that is whether `new SemanticVersionImpl(text, false)` surely
+/// throws (`VersionParser.parse` catches `VersionParsingException`, the only exception the
+/// constructor lets out: it wraps `parseInt`'s `NumberFormatException`). The constructor
+/// (`javap -c`, offsets 4-445; `storeX` false skips the wildcard branch):
+/// 1. the build is everything after the first `+` (never checked); the prerelease everything
+///    after the first `-` of the rest; the rest is the version part;
+/// 2. a prerelease must match `DOT_SEPARATED_ID`, `|[-0-9A-Za-z]+(\.[-0-9A-Za-z]+)*` (the empty
+///    string included);
+/// 3. the version part must not end or start with `.`;
+/// 4. `split("\\.")` (no trailing empty strings left, after 3) gives the components; each must be
+///    non-empty after `trim()` (which drops chars up to U+0020) and an `Integer.parseInt`: an
+///    optional sign (never here: `+` and `-` were cut) and decimal digits in `int` range.
+///
+/// Any failure throws, whatever else the text holds, so one sure failure decides. `parseInt` reads
+/// every Unicode decimal digit (`Character.digit`), so a component holding a non-ASCII character
+/// is no sure failure here; an ASCII character other than `0`-`9` is (its `digit` is -1 in radix
+/// 10). An empty text is no version at all (Fabric refuses it before parsing): `false`. So is a
+/// text holding U+FFFD, which may stand for a lone surrogate the document held: the friendly
+/// string would not be Fabric's.
+pub(crate) fn string_version_certain(text: &str) -> bool {
+    if text.is_empty() || text.contains('\u{FFFD}') {
+        return false;
+    }
+    let rest = text.split_once('+').map_or(text, |(rest, _)| rest);
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (rest, None),
+    };
+    // `DOT_SEPARATED_ID` matches the empty string, or identifiers joined by single dots.
+    if let Some(prerelease) = prerelease
+        && !prerelease.is_empty()
+        && !is_nonempty_dot_separated_id(prerelease)
+    {
+        return true;
+    }
+    if core.ends_with('.') || core.starts_with('.') {
+        return true;
+    }
+    // `"".split("\\.")` is `[""]`; with no leading or trailing `.` left, Rust's split agrees.
+    core.split('.').any(|component| {
+        let trimmed = component.trim_matches(|c: char| c <= ' ');
+        if trimmed.is_empty() {
+            return true;
+        }
+        if component
+            .bytes()
+            .any(|b| b.is_ascii() && !b.is_ascii_digit())
+        {
+            return true;
+        }
+        // All ASCII digits: out of `int` range is `parseInt`'s `NumberFormatException`.
+        component.is_ascii() && component.parse::<i32>().is_err()
+    })
+}
+
+/// wave-1220 P2: the `StringVersion` mod `mod_id`'s metadata holds for `text`, where Fabric surely
+/// builds one ([`string_version_certain`]): one object per mod, as `V1ModMetadata.version` is
+/// one final field, keyed `[mod_id, text]` like [`mod_version`]'s.
+pub(crate) fn mod_string_version(mod_id: &str, text: &str) -> Option<Value> {
+    string_version_certain(text).then(|| {
+        Value::Host(HostRef::of_values(
+            HostKind::FabricStringVersion,
+            &[
+                Value::Ref(Some(mod_id.to_owned())),
+                Value::Ref(Some(text.to_owned())),
+            ],
+        ))
+    })
+}
+
+/// The text of a [`mod_string_version`] handle.
+fn string_version_text(handle: &HostRef) -> Option<String> {
+    match handle.values().as_deref() {
+        Some([_, Value::Ref(Some(text))]) if handle.kind() == HostKind::FabricStringVersion => {
+            Some(text.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A call on a `StringVersion` handle: `getFriendlyString` is the text; `toString`, `getClass`,
+/// `equals`, `hashCode` and `compareTo` go to [`STRING_VERSION_METHODS`] (`toString` answered,
+/// the others counted: `equals` and `compareTo` read the other operand's class or friendly
+/// string, which may be a mod's own `Version`, and `hashCode` is `Object`'s identity hash).
+fn string_version_call(r: &MethodRef, handle: &HostRef, args: &[Value]) -> Call {
+    let version_owner = matches!(r.owner.as_str(), VERSION | STRING_VERSION);
+    match (r.name.as_str(), r.descriptor.as_str(), args) {
+        ("getFriendlyString", "()Ljava/lang/String;", []) if version_owner => {
+            match string_version_text(handle) {
+                Some(text) => Call::Answer(Ok(Value::Ref(Some(text)))),
+                None => Call::Counted,
+            }
+        }
+        (
+            "getClass" | "toString" | "hashCode" | "equals" | "compareTo",
+            "()Ljava/lang/Class;"
+            | "()Ljava/lang/String;"
+            | "()I"
+            | "(Ljava/lang/Object;)Z"
+            | "(Ljava/lang/Object;)I"
+            | "(Lnet/fabricmc/loader/api/Version;)I",
+            _,
+        ) if version_owner
+            || r.owner == "java/lang/Object"
+            || r.owner == "java/lang/Comparable" =>
+        {
+            Call::Other
+        }
+        _ => Call::Counted,
+    }
+}
+
+/// `StringVersion` handles: the text is `toString`; `equals`, `hashCode` and `compareTo` counted.
+/// The class is exact, so `instanceof` is `true` for its four types and `false` for any other.
+pub(crate) const STRING_VERSION_METHODS: crate::host_ref::Methods = crate::host_ref::Methods {
+    to_string: |handle, _| Ok(string_version_text(handle)),
+    hash_code: |_, _| Ok(None),
+    equals: |_, _, _| Ok(None),
+    instance_of: |_, wanted, _| Some(STRING_VERSION_SUPERTYPES.contains(&wanted)),
+    crosses_jars: |_, _| true,
+    compare_to: None,
+};
+
 /// Loader 0.20.1 VersionParser.parse(text, false) and parseSemantic(text)
 /// both construct SemanticVersionImpl(text, false) at offset 21. Each
 /// parse constructs a new object, even for the same text. An allocation
@@ -290,6 +435,9 @@ pub(crate) fn instance_call(r: &MethodRef, receiver: &Value, args: &[Value]) -> 
             Call::Counted
         };
     }
+    if handle.kind() == HostKind::FabricStringVersion {
+        return string_version_call(r, handle, args);
+    }
     if handle.kind() != HostKind::FabricVersion {
         return Call::Other;
     }
@@ -383,6 +531,135 @@ mod tests {
             name: name.into(),
             descriptor: desc.into(),
         }
+    }
+
+    /// wave-1220 P2: the texts `SemanticVersionImpl(text, false)` surely refuses (the
+    /// constructor's checks, `string_version_certain`), and those it accepts or may accept.
+    /// `decaf-hotspot`'s `the_version_classifier_agrees_with_fabrics_parser` runs the same kinds
+    /// of text through the real loader.
+    #[test]
+    fn string_versions_are_the_constructors_sure_refusals() {
+        for text in [
+            "abc",
+            "x",
+            "4.2.2a",
+            "release-3.4.14-7",
+            "v1.0.0",
+            "1.x",
+            "1..0",
+            "1.0.",
+            ".1",
+            "-1",
+            "+1",
+            "1.0 ",
+            " 1",
+            "1.\t0",
+            "2147483648",
+            "1.2147483648",
+            "1.0.0-be_ta",
+            "1.0.0-a..b",
+            "1.0-a_b+x",
+            // A sure failure decides even beside a component `parseInt` may read.
+            "\u{0663}.x",
+        ] {
+            assert!(string_version_certain(text), "{text:?}");
+        }
+        for text in [
+            // No version at all, or a lone surrogate's stand-in.
+            "",
+            "a\u{FFFD}",
+            // Accepted: semantic, re-spelled, empty prerelease or build, any build.
+            "1.0.0",
+            "2026.01.05",
+            "01",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0+b+c",
+            "1.0.0+not semantic!",
+            "2147483647",
+            // `parseInt` reads other Unicode digits (`Character.digit`): not decided here.
+            "é",
+            "1.\u{0663}",
+        ] {
+            assert!(!string_version_certain(text), "{text:?}");
+        }
+    }
+
+    /// A `StringVersion` handle: one per mod and text, its class exact, `getFriendlyString` and
+    /// `toString` the text, `instanceof` exact, `equals`/`hashCode`/`compareTo` counted.
+    #[test]
+    fn a_string_version_answers_its_text() {
+        let a = mod_string_version("ctov", "4.2.2a").unwrap();
+        assert_eq!(a, mod_string_version("ctov", "4.2.2a").unwrap());
+        assert_ne!(a, mod_string_version("other", "4.2.2a").unwrap());
+        assert_eq!(mod_string_version("ctov", "1.0.0"), None);
+        let Value::Host(handle) = &a else {
+            unreachable!()
+        };
+        assert_eq!(handle.class(), Some(STRING_VERSION));
+        for owner in [VERSION, STRING_VERSION] {
+            let r = MethodRef {
+                owner: owner.into(),
+                name: "getFriendlyString".into(),
+                descriptor: "()Ljava/lang/String;".into(),
+            };
+            assert!(matches!(
+                instance_call(&r, &a, &[]),
+                Call::Answer(Ok(Value::Ref(Some(ref text)))) if text == "4.2.2a"
+            ));
+        }
+        for (owner, name, descriptor) in [
+            (VERSION, "toString", "()Ljava/lang/String;"),
+            ("java/lang/Object", "hashCode", "()I"),
+            (VERSION, "compareTo", "(Ljava/lang/Object;)I"),
+        ] {
+            let r = MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            assert!(matches!(instance_call(&r, &a, &[]), Call::Other), "{name}");
+        }
+        for (owner, name, descriptor) in [
+            (
+                SEMANTIC_VERSION,
+                "getFriendlyString",
+                "()Ljava/lang/String;",
+            ),
+            (VERSION, "getVersionComponentCount", "()I"),
+        ] {
+            let r = MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            assert!(
+                matches!(instance_call(&r, &a, &[]), Call::Counted),
+                "{name}"
+            );
+        }
+        struct NoNested;
+        impl crate::host_ref::Nested for NoNested {
+            fn hash(&mut self, _: &Value) -> Result<Option<i32>, NativeError> {
+                Ok(None)
+            }
+            fn equals(&mut self, _: &Value, _: &Value) -> Result<Option<bool>, NativeError> {
+                Ok(None)
+            }
+            fn text(&mut self, _: &Value) -> Result<Option<String>, NativeError> {
+                Ok(None)
+            }
+        }
+        let mut nested = NoNested;
+        assert_eq!(
+            (STRING_VERSION_METHODS.to_string)(handle, &mut nested).unwrap(),
+            Some("4.2.2a".to_owned())
+        );
+        assert_eq!(
+            (STRING_VERSION_METHODS.hash_code)(handle, &mut nested).unwrap(),
+            None
+        );
+        assert!(STRING_VERSION_METHODS.compare_to.is_none());
     }
 
     #[test]

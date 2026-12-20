@@ -2,8 +2,8 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
-    Host, LinkedClassTable, MethodRef, MixinSide, MixinSkipReason, NativeJar, StdHost,
-    dependencies, is_platform_class, run_selected_bootstrap_injectors,
+    FabricJarKind, Host, LinkedClassTable, MethodRef, MixinSide, MixinSkipReason, NativeJar,
+    StdHost, dependencies, is_platform_class, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -1026,6 +1026,7 @@ fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
             Some(FabricExactJar {
                 file,
                 shown: format!("{HORIZON_MODS}/{name}"),
+                kind: FabricJarKind::Placed,
             })
         })
         .collect()
@@ -1233,6 +1234,7 @@ fn resolve(
                 .map(|(name, copy)| FabricExactJar {
                     file: copy.to_owned(),
                     shown: format!("{HORIZON_PROCESSED_MODS}/{name}"),
+                    kind: FabricJarKind::Placed,
                 }),
         );
     }
@@ -1281,6 +1283,18 @@ fn resolve(
     let empty_server_arguments =
         config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
     let exact_children = selection.children.clone();
+    // wave-1220 P2: the built-in containers' roots (`builtin_roots.rs`), with the exact loader
+    // surface only (it alone answers container paths). Their files leave the selection's folder.
+    let builtin_roots = if loader_exact {
+        super::builtin_roots::builtin_roots(
+            selection.loader_jar.as_deref(),
+            selection.mixinextras_file.as_deref(),
+            archives_dir,
+            client,
+        )?
+    } else {
+        Default::default()
+    };
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
@@ -1441,7 +1455,10 @@ fn resolve(
     // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
     // the run keeps the interpreter's loader model.
     if loader_exact {
-        host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
+        let mut exact = exact_fabric_mods(&providers, &exact_origins, &exact_jars);
+        builtin_roots.attach(&mut exact);
+        host.set_exact_fabric_mods(exact);
+        host.set_fabric_builtin_roots(builtin_roots.others);
         host.set_exact_fabric_builtins(exact_builtins);
         host.set_exact_fabric_children(exact_children);
     }
@@ -1930,6 +1947,7 @@ mod tests {
         let pa = FabricExactJar {
             file: "/srv/pa.jar".to_owned(),
             shown: "/horizon/game/mods/pa.jar".to_owned(),
+            kind: FabricJarKind::Placed,
         };
         let jars = [Some(pa.clone()), None, None, None, None];
         let exact = exact_fabric_mods(&providers, &origins, &jars);
@@ -1983,6 +2001,7 @@ mod tests {
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
                 shown: "/horizon/game/mods/a.jar".to_owned(),
+                kind: FabricJarKind::Placed,
             })
         );
         assert_eq!(jars[1], None);
@@ -1994,6 +2013,7 @@ mod tests {
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
                 shown: "/horizon/game/mods/link.jar".to_owned(),
+                kind: FabricJarKind::Placed,
             })
         );
         assert_eq!(jars[4], None);
@@ -2025,6 +2045,7 @@ mod tests {
             Some(FabricExactJar {
                 file: format!("/tmp/{shown}"),
                 shown: shown.to_owned(),
+                kind: FabricJarKind::Placed,
             })
         };
         let mut jars = vec![

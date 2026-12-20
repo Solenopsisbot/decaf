@@ -110,10 +110,11 @@ mod fabric_block_api;
 mod fabric_builtin_pack;
 mod fabric_creative_tab;
 mod fabric_exact;
+mod fabric_flammable;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
 };
 mod fabric_game_rules;
@@ -4764,6 +4765,9 @@ pub struct StdHost {
     fabric_exact_builtins: BTreeMap<String, String>,
     /// Unresolved child IDs from the selected Fabric 0.20.1 candidate graph.
     fabric_exact_children: BTreeMap<String, Vec<String>>,
+    /// wave-1220 P2: the root jars of the built-in containers that are not exact mods (`java`,
+    /// `minecraft`), set by `set_fabric_builtin_roots` (`fabric_exact.rs`).
+    fabric_builtin_roots: BTreeMap<String, FabricExactJar>,
     /// realpack-r7: a serial for each exact `findPath`/`getPath` answer, so that two calls are two
     /// handles, as Fabric's `Optional.of(path)` and `root.resolve(..)` are two objects.
     fabric_exact_paths: u64,
@@ -5168,6 +5172,8 @@ pub struct StdHost {
     tool_material: tool_material::State,
     /// one table per host; a conflict between two jars' registrations is not detected
     fabric_block_api: fabric_block_api::State,
+    /// `Blocks.FIRE`'s Fabric flammable-block entries (`fabric_flammable.rs`).
+    fabric_flammable: fabric_flammable::State,
     /// Fabric resource condition types and their registry (`fabric_resource_conditions.rs`).
     fabric_resource_conditions: fabric_resource_conditions::State,
     creative_tab: host_creative_tab::State,
@@ -5380,6 +5386,7 @@ impl StdHost {
             fabric_exact: None,
             fabric_exact_builtins: BTreeMap::new(),
             fabric_exact_children: BTreeMap::new(),
+            fabric_builtin_roots: BTreeMap::new(),
             fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,
@@ -5541,6 +5548,7 @@ impl StdHost {
             entity_registration: entity_registration::State::default(),
             tool_material: tool_material::State::default(),
             fabric_block_api: fabric_block_api::State::default(),
+            fabric_flammable: fabric_flammable::State::default(),
             fabric_resource_conditions: fabric_resource_conditions::State::default(),
             creative_tab: host_creative_tab::State::default(),
             fabric_biome_modifications: fabric_biome_modifications::State::default(),
@@ -12756,6 +12764,12 @@ impl Host for StdHost {
         if let Some(value) = fabric_block_api::static_call(&mut self.fabric_block_api, r, args) {
             return value;
         }
+        let flammable_exact = self.fabric_flammable_exact();
+        if let Some(value) =
+            fabric_flammable::static_call(&mut self.fabric_flammable, flammable_exact, r, args)
+        {
+            return value;
+        }
         // Fabric's `ResourceLoader.registerBuiltinPack` (`fabric_builtin_pack.rs`).
         match fabric_builtin_pack::register(
             r,
@@ -14718,6 +14732,15 @@ impl Host for StdHost {
         if let Some(value) =
             fabric_block_api::instance_call(&mut self.fabric_block_api, r, receiver, args)
         {
+            return value;
+        }
+        if let Some(value) = fabric_flammable::instance_call(
+            &mut self.fabric_flammable,
+            !self.counted_numeric_answered,
+            r,
+            receiver,
+            args,
+        ) {
             return value;
         }
         if let Some(value) =

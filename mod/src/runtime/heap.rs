@@ -542,6 +542,10 @@ impl StdHost {
         for held in self.creative_tab.values() {
             value(held, out);
         }
+        // Blocks a mod wrote to `Blocks.FIRE`'s flammable registry (`fabric_flammable.rs`).
+        for held in self.fabric_flammable.values() {
+            value(held, out);
+        }
         // Fabric biome modifications' ids, selectors and modifiers (`fabric_biome_modifications.rs`).
         for held in self.fabric_biome_modifications.values() {
             value(held, out);
@@ -3784,6 +3788,7 @@ mod tests {
             "entity_registration",
             "tool_material",
             "fabric_block_api",
+            "fabric_flammable",
             "fabric_resource_conditions",
             "creative_tab",
             "fabric_biome_modifications",
@@ -3852,6 +3857,8 @@ mod tests {
             // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.
             "fabric_exact_builtins",
             "fabric_exact_children",
+            // wave-1220 P2: built-in root jars: host file paths and a kind, no heap keys.
+            "fabric_builtin_roots",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",
