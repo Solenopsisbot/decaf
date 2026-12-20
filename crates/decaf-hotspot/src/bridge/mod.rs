@@ -7160,22 +7160,23 @@ impl State {
             None
         };
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let registrations_before = self.backend.host().registrations().len();
-        let answer = if route.simple_registry_factory()
-            && let Some(value) = self.register_simple(env, &args)?
-        {
-            value
-        } else {
-            self.backend.dispatch_checked(
-                &route,
-                receiver.as_ref(),
-                &args,
-                &arrays,
-                literal_rule,
-            )?
+        // w1220 P5: which arguments the JVM proves are no `BlockItem`, for this call only.
+        self.prove_registered_items(env, &route, raw_arguments, &args)?;
+        // Either answer, `Err` included, reaches the clear below before `?` leaves.
+        let answer: Result<Value, Fail> = 'answer: {
+            if route.simple_registry_factory() {
+                match self.register_simple(env, &args) {
+                    Ok(Some(value)) => break 'answer Ok(value),
+                    Ok(None) => {}
+                    Err(error) => break 'answer Err(error),
+                }
+            }
+            self.backend
+                .dispatch_checked(&route, receiver.as_ref(), &args, &arrays, literal_rule)
         };
-        // w1220 P5: Fabric's entry-added listeners for what this call registered.
-        self.registration_effects(env, &route, raw_arguments, &args, registrations_before)?;
+        self.backend.host().clear_non_block_items();
+        self.backend.account_registration_effects(&route);
+        let answer = answer?;
         if block_entities::constructor(&route)
             && let Some(product) = &receiver
             && let Some(array) = boxed
@@ -7770,12 +7771,16 @@ impl Backend {
     /// H6 (docs/hotspot/sandbox.md, "File streams"): the session's model context, for the
     /// sandbox's JDK file streams, whose state lives in the session's runtime.
     pub fn model_context(&mut self) -> hotspot_api::HostContext<'_, 'static> {
+        // w1220 P5: a registration no dispatch accounted sets the epoch before the sandbox
+        // can observe a file through this context (`registration_effects.rs`).
+        self.settle_registration_effects();
         self.session().enter()
     }
 
     /// H6: the host with the session's virtual files published to it, for the sandbox's
     /// whole-file `Files`/`File` models, which run in a runtime of their own.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
+        self.settle_registration_effects();
         self.session().with_host_io(f)
     }
 
@@ -7818,6 +7823,8 @@ impl Backend {
         arrays: &[(usize, String, Vec<Value>)],
         literal_rule: bool,
     ) -> Result<Value, Fail> {
+        // w1220 P5: what an earlier path recorded is accounted before this call can observe.
+        self.settle_registration_effects();
         // #705: a placeholder receiver is a use. Every instruction that uses a receiver
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.
@@ -8094,6 +8101,8 @@ impl Backend {
             }
             _ => self.invoke(route, receiver, args, arrays),
         };
+        // w1220 P5: Fabric's entry-added listeners for what this call registered.
+        self.account_registration_effects(route);
         // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.

@@ -161,12 +161,15 @@ The report's `fabric_tmpdir` object records the temporary-directory inputs as be
 [Netty rule](sandbox.md#runtime-memory-and-background-threads-c2me-fabric).
 
 With the root known at opening, an answered `Registry.register` must account for what real Fabric
-runs inside it: registry-sync's entry-added listeners. The bridge marks the root for every
-registration whose listener effects are not proven file-inert
-(`crates/decaf-hotspot/src/bridge/registration_effects.rs`): every block and fluid, every
-`BlockItem`, every registry whose entry-added event escaped to Java, every item a model registered,
-and every registration on a launch the real Fabric Loader did not select. What a registration's
-typed declaration cannot carry (a counted omission) no longer marks the root by itself.
+runs inside it: registry-sync's entry-added listeners. Every registration whose listener effects
+are not proven file-inert marks the root, right after the call that recorded it
+(`crates/horizon-native-java/src/fabric_registry.rs`, "Registration effects"). That covers every
+block and fluid, every item the JVM has not shown to be something other than a `BlockItem`, every
+registry whose entry-added event escaped to Java, and every registration on a launch the real
+Fabric Loader did not select. The bridge supplies that proof, from the object's own class
+hierarchy, for a boxed `Registry.register` and accounts for registrations it answers itself
+(`crates/decaf-hotspot/src/bridge/registration_effects.rs`). What a registration's typed
+declaration cannot carry (a counted omission) no longer marks the root by itself.
 
 `--fabric-epoch-ladder` adds `fabric_epoch_ladder` to the report: every attempt to mark the file
 root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
