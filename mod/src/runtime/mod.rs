@@ -130,6 +130,7 @@ pub use fabric_mods::fabric_load_late_rank;
 mod fabric_registry;
 mod fabric_resource_conditions;
 mod fabric_version;
+mod facade_abilities;
 mod facade_saved_data;
 mod facade_server;
 mod facade_text;
@@ -11076,6 +11077,10 @@ impl Host for StdHost {
         }
         if let Some(value) = voxel_shape::get_field(receiver, r) {
             return value;
+        }
+        // A player life's `Abilities` (`facade_abilities.rs`): answered or refused, never neutral.
+        if let Some(answer) = self.abilities_field(receiver, r) {
+            return answer;
         }
         // A façade object's own field (`facade_server.rs`).
         if let Some(value) = self.facade_field(receiver, r) {

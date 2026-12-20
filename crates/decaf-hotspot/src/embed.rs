@@ -897,6 +897,15 @@ pub enum ServerBoundary {
     },
     /// After all logout listeners, even when no listener was registered.
     PlayerLeft(u128),
+    /// A player was cloned into a new `ServerPlayer` (`PlayerList#respawn`), from life `from` to
+    /// life `to` (`(session, life)`, the façade's counts), `death` unless it was the End exit:
+    /// Fabric's attachment transfer runs here (`bridge::player_cloned`), once per clone.
+    PlayerCloned {
+        uuid: u128,
+        from: (u32, u32),
+        to: (u32, u32),
+        death: bool,
+    },
     EndIntegrated,
 }
 
@@ -912,6 +921,12 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
         // level class and then retry the update on the same attached thread.
         ServerBoundary::Levels(levels) => bridge::set_server_levels(env, levels.as_deref()),
         ServerBoundary::BeforeStopped { levels, .. } => {
+            // `stopServer` saved and removed every player before `SERVER_STOPPED`
+            // (`PlayerList#removeAll`): their attachments' save points. If the state can't be
+            // entered here (no session, or a re-entrant borrow), the lives stay unretired and
+            // `drop_attachment_lives` counts them when the server's state is released
+            // (`end_server`, `release_server_models`); the stop itself goes on as before.
+            let _ = bridge::try_with(|state| state.attachments_server_stopping());
             bridge::begin_server_stopped(env, levels.as_deref())
         }
         ServerBoundary::FailedBeforeStart { .. } => bridge::begin_failed_server_stopped(env),
@@ -919,6 +934,12 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
             state.player_left(uuid);
         })
         .map_err(|fail| format!("bridge session: {fail:?}")),
+        ServerBoundary::PlayerCloned {
+            uuid,
+            from,
+            to,
+            death,
+        } => bridge::player_cloned(env, uuid, from, to, death),
         ServerBoundary::EndIntegrated => {
             let released = bridge::try_with(|state| state.end_server());
             commands::forget(env);

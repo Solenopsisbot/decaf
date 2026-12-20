@@ -19,6 +19,16 @@ const INITIALIZER: &str = "decaf$attachmentInitializer";
 const UNCERTAIN: &str = "decaf$attachmentUncertain";
 const FACTORY: &str = "decaf$attachmentFactory";
 const IDENTIFIER: &str = "decaf$attachmentId";
+/// `decaf.rt.Attachments`' flag bits a builder or type carrier keeps (`Carriers`): `copyOnDeath`
+/// and `syncWith`. A type's `PERSISTENT` bit is its codec field, never stored here.
+const FLAGS: &str = "decaf$attachmentFlags";
+/// `syncWith`'s stream codec and predicate, as an `Object[2]`, kept reachable as Fabric keeps them.
+const SYNC: &str = "decaf$attachmentSync";
+pub(super) const COPY_ON_DEATH: i32 = 1;
+pub(super) const SYNCED: i32 = 2;
+pub(super) const PERSISTENT: i32 = 4;
+const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+const SYNC_PREDICATE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentSyncPredicate";
 const OBJECT: &str = "Ljava/lang/Object;";
 
 /// Only the exact builder factory mints a tracked builder. Each build
@@ -30,6 +40,9 @@ pub(crate) enum AttachmentOutput<'l> {
         identifier: JObject<'l>,
         codec: JObject<'l>,
         initializer: JObject<'l>,
+        /// The builder's `copyOnDeath`/`syncWith` bits and `syncWith`'s references, as built.
+        flags: i32,
+        sync: JObject<'l>,
     },
 }
 
@@ -43,6 +56,12 @@ pub(super) enum AttachmentCall {
     IsPersistent,
     SetInitializer,
     Initializer,
+    /// `BuilderImpl.copyOnDeath()` @0-6: sets the flag, answers `this`.
+    CopyOnDeath,
+    /// `BuilderImpl.syncWith(StreamCodec, AttachmentSyncPredicate)` @0-27: two null checks, two
+    /// stores, `this`. Sending is what this bridge cannot do; it is counted where Fabric would
+    /// send (`attachment_targets`), not here.
+    SyncWith,
     UnsupportedSetter,
 }
 
@@ -108,6 +127,20 @@ impl State {
             (RouteKind::Virtual, TYPE, "initializer", "()Ljava/util/function/Supplier;") => {
                 AttachmentCall::Initializer
             }
+            (
+                RouteKind::Virtual,
+                BUILDER,
+                "copyOnDeath",
+                "()Lnet/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder;",
+            ) => AttachmentCall::CopyOnDeath,
+            (
+                RouteKind::Virtual,
+                BUILDER,
+                "syncWith",
+                "(Lnet/minecraft/network/codec/StreamCodec;Lnet/fabricmc/fabric/api/attachment/v1/AttachmentSyncPredicate;)Lnet/fabricmc/fabric/api/attachment/v1/AttachmentRegistry$Builder;",
+            ) => AttachmentCall::SyncWith,
+            // The three-argument `syncWith(.., int maxSyncSize)` also raises the shared
+            // `maxSyncPacketSize`, and throws once the configuration phase read it: unmodelled.
             (RouteKind::Virtual, BUILDER, "syncWith", _) => AttachmentCall::UnsupportedSetter,
             _ => return None,
         };
@@ -122,6 +155,40 @@ impl State {
             && self.facts.pinned_fabric_surface()
             && self.routes.uses_facts(&self.facts))
         .then_some(op)
+    }
+
+    /// Whether this session answers the pinned Fabric attachment surface at all: the same gate
+    /// [`Self::attachment_call`] puts on every builder member (a Fabric pack on the pinned
+    /// facts, not host-only, no NeoForge jar).
+    pub(super) fn fabric_attachment_surface(&self) -> bool {
+        !self.backend.host_only
+            && self.backend.neoforge_jar.is_none()
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts)
+    }
+
+    /// A holder call's `AttachmentType` argument (`attachment_targets`): its flags
+    /// ([`COPY_ON_DEATH`], [`SYNCED`], and [`PERSISTENT`] when its codec is set) and its
+    /// `initializer()`, read from the verified type carrier exactly as
+    /// [`AttachmentCall::Initializer`] answers it. `None` for anything else: a counted
+    /// placeholder, a type another factory made, or a carrier whose registration never
+    /// installed its snapshot.
+    pub(super) fn attachment_type_for_holder<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        object: &JObject,
+    ) -> Result<Option<(i32, JObject<'l>)>, Fail> {
+        if self.attachment_receiver(env, object, false)?.is_none()
+            || env.get_field(object, IDENTIFIER, OBJECT)?.l()?.is_null()
+        {
+            return Ok(None);
+        }
+        let mut flags = env.get_field(object, FLAGS, "I")?.i()? & (COPY_ON_DEATH | SYNCED);
+        if !env.get_field(object, CODEC, OBJECT)?.l()?.is_null() {
+            flags |= PERSISTENT;
+        }
+        let initializer = env.get_field(object, INITIALIZER, OBJECT)?.l()?;
+        Ok(Some((flags, initializer)))
     }
 
     fn attachment_receiver(
@@ -207,14 +274,15 @@ impl AttachmentCall {
         if count != route.params.len() || recv.is_null() != (self == Self::Factory) {
             return Ok(None);
         }
-        let arg = if let Some(a) = args
-            && count == 1
-        {
-            env.get_object_array_element(a, 0)?
-        } else {
-            JObject::null()
+        let (arg, second) = match args {
+            Some(a) if count == 1 => (env.get_object_array_element(a, 0)?, JObject::null()),
+            Some(a) if count == 2 => (
+                env.get_object_array_element(a, 0)?,
+                env.get_object_array_element(a, 1)?,
+            ),
+            _ => (JObject::null(), JObject::null()),
         };
-        self.run(state, env, route, recv, arg)
+        self.run(state, env, route, recv, arg, second)
     }
 
     pub(super) fn lanes<'l>(
@@ -240,7 +308,8 @@ impl AttachmentCall {
         };
         let receiver = object(recv)?;
         let arg = object(args.first().copied().unwrap_or(0))?;
-        self.run(state, env, route, &receiver, arg)
+        let second = object(args.get(1).copied().unwrap_or(0))?;
+        self.run(state, env, route, &receiver, arg, second)
     }
 
     fn run<'l>(
@@ -250,6 +319,7 @@ impl AttachmentCall {
         route: &Route,
         recv: &JObject,
         arg: JObject<'l>,
+        second: JObject<'l>,
     ) -> Result<Option<Produced<'l>>, Fail> {
         let result = || Arc::clone(&route.result);
         if self == Self::Factory {
@@ -272,7 +342,12 @@ impl AttachmentCall {
         }
         let builder = matches!(
             self,
-            Self::Persistent | Self::Build | Self::SetInitializer | Self::UnsupportedSetter
+            Self::Persistent
+                | Self::Build
+                | Self::SetInitializer
+                | Self::CopyOnDeath
+                | Self::SyncWith
+                | Self::UnsupportedSetter
         );
         let Some(receiver) = state.attachment_receiver(env, recv, builder)? else {
             return Ok(None);
@@ -286,6 +361,69 @@ impl AttachmentCall {
                 .record_unknown_host_call(&route.member)
                 .map_err(super::native_fail)?;
             return Err(Fail::Counted);
+        }
+        if self == Self::CopyOnDeath {
+            let Value::Host(handle) = &receiver else {
+                unreachable!()
+            };
+            let flags = env.get_field(recv, FLAGS, "I")?.i()?;
+            env.set_field(recv, FLAGS, "I", JValue::Int(flags | COPY_ON_DEATH))?;
+            state.backend.host_calls += 1;
+            state
+                .backend
+                .host()
+                .note_content_builder(ContentBuilderEvent::Flag {
+                    kind: ContentBuilderKind::Attachment,
+                    builder: handle.key().into(),
+                    flag: "copy_on_death",
+                    codec: None,
+                    predicate: None,
+                });
+            return Ok(Some(Produced::Value(receiver, result())));
+        }
+        if self == Self::SyncWith {
+            // BuilderImpl.syncWith @0-10: the codec is checked before the predicate.
+            for (value, message) in [
+                (&arg, "stream codec cannot be null"),
+                (&second, "sync predicate cannot be null"),
+            ] {
+                if value.is_null() {
+                    state.backend.host_calls += 1;
+                    return Err(Fail::Throw {
+                        class: "java/lang/NullPointerException".into(),
+                        message: Some(message.into()),
+                    });
+                }
+            }
+            // Both stay Java objects: neither is handed to the host model, so a counted
+            // stream codec (`ByteBufCodecs.fromCodecWithRegistries` is one) is only kept,
+            // never used. Sending is counted where it would happen.
+            if !state.is_instance_of(env, &arg, STREAM_CODEC)?
+                || !state.is_instance_of(env, &second, SYNC_PREDICATE)?
+            {
+                return Ok(None);
+            }
+            let Value::Host(handle) = &receiver else {
+                unreachable!()
+            };
+            let pair = env.new_object_array(2, "java/lang/Object", JObject::null())?;
+            env.set_object_array_element(&pair, 0, &arg)?;
+            env.set_object_array_element(&pair, 1, &second)?;
+            env.set_field(recv, SYNC, OBJECT, JValue::Object(&pair))?;
+            let flags = env.get_field(recv, FLAGS, "I")?.i()?;
+            env.set_field(recv, FLAGS, "I", JValue::Int(flags | SYNCED))?;
+            state.backend.host_calls += 1;
+            state
+                .backend
+                .host()
+                .note_content_builder(ContentBuilderEvent::Flag {
+                    kind: ContentBuilderKind::Attachment,
+                    builder: handle.key().into(),
+                    flag: "synced",
+                    codec: None,
+                    predicate: None,
+                });
+            return Ok(Some(Produced::Value(receiver, result())));
         }
         if !builder {
             let id = env.get_field(recv, IDENTIFIER, OBJECT)?.l()?;
@@ -398,6 +536,25 @@ impl AttachmentCall {
             env.set_field(recv, UNCERTAIN, "Z", JValue::Bool(0))?;
             return Ok(Some(Produced::Value(receiver, result())));
         }
+        let flags = env.get_field(recv, FLAGS, "I")?.i()?;
+        if flags & SYNCED != 0
+            && let Value::Host(identifier) = &input
+            && matches!(
+                identifier.kind(),
+                HostKind::Identifier | HostKind::FabricStaticIdentifier
+            )
+            && identifier.key().len() > 256
+        {
+            // BuilderImpl.buildAndRegister @8-65, before anything is registered.
+            state.backend.host_calls += 1;
+            return Err(Fail::Throw {
+                class: "java/lang/IllegalArgumentException".into(),
+                message: Some(format!(
+                    "Identifier length is too long for a synced attachment type (was {}, maximum is 256)",
+                    identifier.key().len()
+                )),
+            });
+        }
         if env.get_field(recv, UNCERTAIN, "Z")?.z()? {
             state.backend.host_calls += 1;
             state
@@ -423,6 +580,7 @@ impl AttachmentCall {
         }
         let codec = env.get_field(recv, CODEC, OBJECT)?.l()?;
         let initializer = env.get_field(recv, INITIALIZER, OBJECT)?.l()?;
+        let sync = env.get_field(recv, SYNC, OBJECT)?.l()?;
         let key = identifier.key().to_owned();
         let before = state.backend.host().registrations().len();
         let answer = state
@@ -457,6 +615,8 @@ impl AttachmentCall {
                 identifier: arg,
                 codec,
                 initializer,
+                flags,
+                sync,
             };
             return Ok(Some(Produced::Attachment(
                 answer,
@@ -491,12 +651,16 @@ impl AttachmentOutput<'_> {
                 identifier,
                 codec,
                 initializer,
+                flags,
+                sync,
             } => {
                 if !verified_carrier(env, object, false)? {
                     return Err(Fail::Refuse("unverified attachment type carrier".into()));
                 }
                 env.set_field(object, CODEC, OBJECT, JValue::Object(codec))?;
                 env.set_field(object, INITIALIZER, OBJECT, JValue::Object(initializer))?;
+                env.set_field(object, FLAGS, "I", JValue::Int(*flags))?;
+                env.set_field(object, SYNC, OBJECT, JValue::Object(sync))?;
                 env.set_field(object, IDENTIFIER, OBJECT, JValue::Object(identifier))?;
                 let latest = env.new_global_ref(object)?;
                 if let Some((_, old)) = state.fabric_attachments.get_mut(key) {

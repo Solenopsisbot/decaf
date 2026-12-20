@@ -1109,6 +1109,10 @@ public final class Carriers {
                     && pinnedClass(load("net/minecraft/network/protocol/ping/ServerPingPacketListener"), "30927891616d3b9cbec7e539fe011f24f6dae736ed64d5e3aed16aac723d8727")
                     && pinnedClass(load("net/minecraft/server/network/ServerPlayerConnection"), "8f1858ac0d3e0dc9dd195d68cfc4bffd0502c931fb93ef6ed44d619a6be4482e")
                     && pinnedClass(load("net/minecraft/network/TickablePacketListener"), "ab38214818d7b72e88fb571bfc2e8425a94f9ff1532812457e5139039c152501");
+                // One player life's Player.abilities (server_objects::ABILITIES): extends Object,
+                // no interfaces, no Object overrides in 26.3, so its own bytes are the whole surface.
+                case "net/minecraft/world/entity/player/Abilities" ->
+                    pinnedClass(load("net/minecraft/world/entity/player/Abilities"), "b122b55c03c944ecd937dd384260ab1f17e07bcd8df0efec3673eefbb8db41ac");
                 default -> false;
             };
         } catch (Throwable unavailable) {
@@ -1532,6 +1536,11 @@ public final class Carriers {
                 if (api.equals(ATTACHMENT_BUILDER) || api.equals(ATTACHMENT_TYPE)) {
                     cb.withField("decaf$attachmentCodec", CD_Object, privateField);
                     cb.withField("decaf$attachmentInitializer", CD_Object, privateField);
+                    // BuilderImpl's copyOnDeath and syncWith (decaf.rt.Attachments' COPY_ON_DEATH
+                    // and SYNCED bits), and syncWith's stream codec and predicate, which Fabric's
+                    // builder and AttachmentTypeImpl keep reachable as fields.
+                    cb.withField("decaf$attachmentFlags", CD_int, privateField);
+                    cb.withField("decaf$attachmentSync", CD_Object, privateField);
                     if (api.equals(ATTACHMENT_BUILDER)) {
                         cb.withField("decaf$attachmentFactory", CD_boolean, privateField);
                         cb.withField("decaf$attachmentUncertain", CD_boolean, privateField);
