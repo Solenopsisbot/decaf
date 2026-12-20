@@ -72150,6 +72150,8 @@ mod vendored_nested_jars_cases_txt;
 mod vendored_nested_jars_java25_txt;
 #[path = "nested_jars_predicate_java25.txt.rs"]
 mod vendored_nested_jars_predicate_java25_txt;
+#[path = "resolvable_statics_26_3.tsv.rs"]
+mod vendored_resolvable_statics_26_3_tsv;
 #[path = "resource_keys_26_3.tsv.rs"]
 mod vendored_resource_keys_26_3_tsv;
 #[path = "review579_nested_real_java25.txt.rs"]

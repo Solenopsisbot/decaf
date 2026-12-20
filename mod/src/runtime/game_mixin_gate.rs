@@ -126,7 +126,7 @@ pub struct SelectedMixin {
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
     /// Per target with a pinned [`ClinitReach`] ([`clinit_reach`]): P3's
-    /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_instance_fields`].
+    /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_own_fields`].
     statics_kept: BTreeMap<String, bool>,
 }
 
@@ -404,15 +404,21 @@ impl Selection {
         for (mixin, (mod_id, targets)) in merged {
             let summary = mixin_handlers::summarize(mixin, lookup);
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
-            // An unreadable class adds an unknown field set: as if it added a static.
-            let adds_static = lookup(mixin).is_none_or(|file| {
-                file.fields.iter().any(|f| {
-                    f.access & 0x0008 != 0
-                        && summary
-                            .added_fields
-                            .iter()
-                            .any(|(n, d)| *n == f.name && *d == f.descriptor)
-                })
+            // The added fields that are static (javap of the Mixin's own flags); `None` for an
+            // unreadable class, whose field set is unknown.
+            let added_statics: Option<Vec<(String, String)>> = lookup(mixin).map(|file| {
+                summary
+                    .added_fields
+                    .iter()
+                    .filter(|(n, d)| {
+                        file.fields.iter().any(|f| {
+                            f.access & 0x0008 != 0
+                                && f.name == n.as_str()
+                                && f.descriptor == d.as_str()
+                        })
+                    })
+                    .cloned()
+                    .collect()
             });
             let statics_kept = targets
                 .iter()
@@ -421,7 +427,11 @@ impl Selection {
                     Some((
                         target.to_owned(),
                         summary.keeps_declared_statics(lookup, &reach)
-                            || keeps_with_instance_fields(&summary, adds_static, &reach),
+                            || keeps_with_own_fields(
+                                &summary,
+                                statics_unshadowed(target, added_statics.as_deref()),
+                                &reach,
+                            ),
                     ))
                 })
                 .collect();
@@ -561,7 +571,7 @@ const SELF_CONSTRUCTING: &[&str] = &[
 
 /// `<clinit>` reaches w1220-p3 did not pin, in P3's form: the own methods and lambdas
 /// `<clinit>` runs, transitively, and whether it constructs its own class (javap `-c -p -v`
-/// of the 26.3 server, JDK 25: `hj-scratch/w1220-p1b/capture/reach.py` closes the own
+/// of the 26.3 server, JDK 25: `hj-scratch/w1220-p1b/capture/clinit_closure.py` closes the own
 /// `invoke*` sites and the own `LambdaMetafactory` handles from `<clinit>`).
 ///
 /// * `TurtleEggBlock` and `WallBlock`, base-alias owners whose fields get the alias answers
@@ -620,36 +630,78 @@ const PINNED_REACH: &[(&str, bool, &[(&str, &str)])] = &[
 /// `net/minecraft/core/Direction`.
 const DIRECTION: &str = "net/minecraft/core/Direction";
 
+/// Every static field (name, descriptor) a `getstatic` through the class can resolve to: its own
+/// and every superclass's and superinterface's, private ones included (JVMS 5.4.3.2 looks a
+/// field up before checking access). From javap `-p -s` of the 26.3 server and the classes it
+/// extends (`hj-scratch/w1220-p1b/capture/statics.py`). Only the classes a selected Mixin adds
+/// statics to in the 198 pack are listed: `WallBlock` (modernfix's shape caches).
+const RESOLVABLE_STATICS: &str = crate::runtime::vendored_resolvable_statics_26_3_tsv::VENDORED_DATA;
+
+/// Whether the static fields a Mixin adds to `class` (`added`, `None` when unknown) leave every
+/// `getstatic` through `class` resolving as declared: none, or none whose name and descriptor a
+/// static the class declares or inherits has ([`RESOLVABLE_STATICS`]). Field resolution looks at
+/// the class's own fields first, so an added static that shares a name and descriptor with an
+/// inherited one would take over every access through the class and its subclasses; one that
+/// shares neither changes no resolution.
+fn statics_unshadowed(class: &str, added: Option<&[(String, String)]>) -> bool {
+    let Some(added) = added else {
+        return false;
+    };
+    if added.is_empty() {
+        return true;
+    }
+    let mut known = false;
+    let mut resolvable = BTreeSet::new();
+    for line in RESOLVABLE_STATICS.lines() {
+        let mut row = line.split('\t');
+        if row.next() == Some(class) {
+            known = true;
+            resolvable.extend(row.next().zip(row.next()));
+        }
+    }
+    known
+        && added
+            .iter()
+            .all(|(n, d)| !resolvable.contains(&(n.as_str(), d.as_str())))
+}
+
 /// Whether `s`, woven into a target whose `<clinit>` runs `reach`, keeps the target's declared
-/// statics, by P3's [`MixinSummary::keeps_declared_statics`] with one refusal narrowed: P3
-/// refuses any added field, and any member that may select `<init>` of a class `<clinit>`
-/// constructs. This admits a Mixin that adds only instance fields and sets them from the
-/// constructor (lithium's `fast_blockpos.DirectionMixin` caches each constant's step in three
-/// added `int`s at `<init>` `RETURN`), and nothing else P3 refuses:
+/// statics, by P3's [`MixinSummary::keeps_declared_statics`] with two refusals narrowed. P3
+/// refuses any added field (and so any merged static initializer, which only sets added
+/// statics), and any member that may select `<init>` of a class `<clinit>` constructs. This
+/// admits a Mixin that adds fields of its own and sets them only from its own initializers or a
+/// constructor `@Inject`, and nothing else P3 refuses. Two shapes in the 198 pack need it:
+/// lithium's `fast_blockpos.DirectionMixin` caches each constant's step in three added `int`s at
+/// `<init>` `RETURN`; modernfix's `deduplicate_wall_shapes.WallBlockMixin` adds four `@Unique
+/// static final` shape caches that its static initializer creates and its `makeShapes` wrappers
+/// fill.
 ///
-/// * no `@Mutable`, no added static field (`adds_static`: javap of the Mixin's own fields; an
-///   added static could be found by `getstatic` through the target before an inherited one,
-///   JVMS 5.4.3.2), no added interface, no merged static initializer;
-/// * no member writes a target field other than the Mixin's own added ones, nor stores into an
-///   array it read from one;
-/// * no member may select `<clinit>` or a `reach` method;
-/// * a member that may select `<init>` of a class `<clinit>` constructs is a plain,
-///   non-cancellable `@Inject` (no MixinExtras sugar) or a field initializer, bounded (every
-///   path followed, no reflection, no mod object made), that writes only the Mixin's added
-///   fields and calls no target method.
+/// * No `@Mutable`, no added interface, and added statics only when `statics_unshadowed` (the
+///   caller's [`statics_unshadowed`] for the target).
+/// * No member writes a target field other than the Mixin's own added ones, nor stores into an
+///   array it read from one.
+/// * No member may select `<clinit>` or a `reach` method.
+/// * A member that runs inside `<clinit>` is bounded (every path followed, no reflection, no
+///   mod object made), writes only the Mixin's added fields and calls no target method. Those
+///   members are the merged static initializer and, when `<clinit>` constructs the target, the
+///   field initializers and any member that may select `<init>`; that last kind must be a plain
+///   non-cancellable `@Inject` (no MixinExtras sugar).
 ///
-/// Why that keeps the statics: they are all `static final` in the classes this is asked of
-/// (`Direction`: javap), so only code merged into `<clinit>` can store them (JVMS
-/// `putstatic`), and what `<clinit>` stores is built from the reach methods and the
-/// constructed objects. The constructor handler runs inside `<clinit>` but stores only into
-/// fields no reach method, vanilla method or stored value reads (they are the Mixin's own),
-/// and runs no target code. An instance field can only shadow an instance field: `getstatic`
-/// of a name that resolves to one fails (`IncompatibleClassChangeError`), and no answered
-/// static shares a name and descriptor with an added field, since the target declares it and
-/// Mixin cannot add a second. A handler that throws fails `<clinit>` and with it the launch,
-/// which is never a clean run.
-fn keeps_with_instance_fields(s: &MixinSummary, adds_static: bool, reach: &ClinitReach) -> bool {
-    if s.opaque.is_some() || !s.mutable.is_empty() || adds_static || !s.interfaces.is_empty() {
+/// Why that keeps the statics: in the classes this is asked of they are all `static final`
+/// (javap: `Direction`, `WallBlock`), so only code merged into `<clinit>` can store them (JVMS
+/// `putstatic`), and what `<clinit>` stores is built from the reach methods and the constructed
+/// objects. The code this admits into `<clinit>` stores only the Mixin's own fields, which no
+/// reach method, vanilla method or stored value reads, and runs no target code. An added field
+/// changes no `getstatic` resolution. An instance field can only make a `getstatic` of its name
+/// fail (`IncompatibleClassChangeError`), and the target's own statics already hold their names;
+/// a static one is checked against every inherited static. A handler that throws fails
+/// `<clinit>`, and with it the launch, which is never a clean run.
+fn keeps_with_own_fields(s: &MixinSummary, statics_unshadowed: bool, reach: &ClinitReach) -> bool {
+    if s.opaque.is_some()
+        || !s.mutable.is_empty()
+        || !statics_unshadowed
+        || !s.interfaces.is_empty()
+    {
         return false;
     }
     let added = |f: &FieldKey| {
@@ -676,9 +728,8 @@ fn keeps_with_instance_fields(s: &MixinSummary, adds_static: bool, reach: &Clini
         } => n == name && d.as_deref().is_none_or(|d| d == descriptor),
         Selector::Unresolved(_) => true,
     };
-    // Runs in a constructor `<clinit>` may call: stores only the Mixin's own fields and runs no
-    // target code.
-    let constructor_safe = |member: &MemberSummary| {
+    // Runs inside `<clinit>`: stores only the Mixin's own fields and runs no target code.
+    let in_clinit_safe = |member: &MemberSummary| {
         bounded(member)
             && member.effects.writes.iter().all(added)
             && !member.effects.calls.iter().any(target_call)
@@ -691,8 +742,8 @@ fn keeps_with_instance_fields(s: &MixinSummary, adds_static: bool, reach: &Clini
         }
         let kind = match &member.role {
             Role::Shadow | Role::Accessor | Role::Invoker => return true,
-            Role::StaticInitializer => return false,
-            Role::Initializer => return initializer_safe(s, member) && constructor_safe(member),
+            Role::StaticInitializer => return in_clinit_safe(member),
+            Role::Initializer => return initializer_safe(s, member) && in_clinit_safe(member),
             Role::Injector(kind) => Some(kind.as_str()),
             Role::Merged | Role::Overwrite => None,
         };
@@ -706,7 +757,7 @@ fn keeps_with_instance_fields(s: &MixinSummary, adds_static: bool, reach: &Clini
                 return false;
             }
             !(reach.instantiates && selector.may_select("<init>"))
-                || (kind.is_some_and(|kind| plain_inject(member, kind)) && constructor_safe(member))
+                || (kind.is_some_and(|kind| plain_inject(member, kind)) && in_clinit_safe(member))
         })
     })
 }
@@ -1355,6 +1406,44 @@ mod tests {
              }\n",
         ),
         (
+            "demo/WallCache.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.WallBlock\")\n\
+             public class WallCache {\n\
+               @Unique private static final java.util.Map<Object, Object> SHAPE_CACHE = new java.util.HashMap<>();\n\
+               @Inject(method = \"makeShapes\", at = @At(\"HEAD\"))\n\
+               private void keep(CallbackInfo ci) { SHAPE_CACHE.size(); }\n\
+             }\n",
+        ),
+        (
+            "demo/WallShadowsStatic.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.WallBlock\")\n\
+             public class WallShadowsStatic {\n\
+               private static int UPDATE_ALL = 3;\n\
+               @Inject(method = \"makeShapes\", at = @At(\"HEAD\"))\n\
+               private void keep(CallbackInfo ci) { UPDATE_ALL++; }\n\
+             }\n",
+        ),
+        (
+            "demo/WallStaticCall.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.WallBlock\")\n\
+             public class WallStaticCall {\n\
+               @Shadow private static Object rotateTest() { return null; }\n\
+               @Unique private static final Object SHAPE = rotateTest();\n\
+             }\n",
+        ),
+        (
             "demo/DirCtorCall.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.*;\n\
@@ -1854,11 +1943,12 @@ mod tests {
         assert_eq!(get(&mut cancel, &egg, "HATCH", &integer).1, 1);
     }
 
-    /// `Direction` has a pinned reach ([`PINNED_REACH`]) and [`keeps_with_instance_fields`]:
+    /// `Direction` has a pinned reach ([`PINNED_REACH`]) and [`keeps_with_own_fields`]:
     /// a Mixin that adds an instance field, sets it at `<init>` `RETURN` and overwrites a
     /// method `<clinit>` never runs (lithium's `fast_blockpos.DirectionMixin` in the 198
     /// pack) keeps `Direction` out of the pack map, so P3's `created/enums.rs` may answer
-    /// `EnumProperty.create` over it. Adding a static, running target code or writing a
+    /// `EnumProperty.create` over it. Adding a static (`Direction` has no pinned
+    /// [`RESOLVABLE_STATICS`] to check it against), running target code or writing a
     /// vanilla field from the constructor, hooking a method `<clinit>` runs, or replacing
     /// `getSerializedName` (which `EnumProperty` reads) each keeps it listed and its statics
     /// counted.
@@ -1884,6 +1974,32 @@ mod tests {
                 !mixed.game_static_exact(DIRECTION, "NORTH", &desc),
                 "{mixin}"
             );
+        }
+    }
+
+    /// modernfix's `deduplicate_wall_shapes.WallBlockMixin` shape: `@Unique` static caches its
+    /// static initializer creates, used from a handler in a method `WallBlock.<clinit>` never
+    /// runs. [`keeps_with_own_fields`] keeps `WallBlock` out of the pack map and `UP` answered
+    /// (the client's diagonalblocks and the server's mcwfences stop at a counted `WallBlock#UP`
+    /// under it). An added static whose name and descriptor an inherited one has
+    /// (`Block.UPDATE_ALL:I`), or a static initializer that runs target code, is listed and
+    /// counts `UP`.
+    #[test]
+    fn wall_block_keeps_its_statics_under_static_caches_of_its_own() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let wall = "net/minecraft/world/level/block/WallBlock";
+        let boolean = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
+        let (up, counted) = get(&mut StdHost::new(), wall, "UP", boolean);
+        assert!(matches!(up, Value::Host(_)) && counted == 0, "{up:?}");
+        let mut kept = host(&classes, &[("demo/WallCache", wall)]);
+        assert!(kept.pack_mixin_configs(wall).is_empty());
+        assert_eq!(get(&mut kept, wall, "UP", boolean), (up, 0));
+        for mixin in ["demo/WallShadowsStatic", "demo/WallStaticCall"] {
+            let mut mixed = host(&classes, &[(mixin, wall)]);
+            assert!(!mixed.pack_mixin_configs(wall).is_empty(), "{mixin}");
+            assert_eq!(get(&mut mixed, wall, "UP", boolean).1, 1, "{mixin}");
         }
     }
 
