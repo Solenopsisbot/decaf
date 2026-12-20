@@ -12180,7 +12180,14 @@ impl Host for StdHost {
             && r.name == "ZERO"
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
         {
-            return Ok(game_object::server_value("block-pos/0,0,0".into()));
+            // `BlockPos.<clinit>` stores one `new BlockPos(0, 0, 0)`; every read is that
+            // object (w1220-p1 capture: `ZERO.immutable() == ZERO`, a fresh equal position
+            // is a distinct object, `ZERO != Vec3i.ZERO`). The key keeps `equals`,
+            // `hashCode` and the coordinates field-based; the root proves `==`.
+            return Ok(game_object::static_server_value(
+                "block-pos/0,0,0".into(),
+                "BlockPos.ZERO",
+            ));
         }
         if let Some(value) = vanilla_entity_types::static_field(r) {
             return Ok(value);
@@ -20937,6 +20944,10 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
             &["NONE", "SMALL", "LARGE"]
         }
         "net/minecraft/world/level/block/state/properties/BedPart" => &["HEAD", "FOOT"],
+        // w1220-p1 offline capture of the 26.3 server: declaration order, every constant's
+        // class is the enum itself (no constant bodies), and each field holds its constant.
+        bootstrap_constants::PUSH_REACTION => bootstrap_constants::PUSH_REACTION_CONSTANTS,
+        bootstrap_constants::OFFSET_TYPE => bootstrap_constants::OFFSET_TYPE_CONSTANTS,
         "net/minecraft/world/level/block/state/properties/BellAttachType" => {
             &["FLOOR", "CEILING", "SINGLE_WALL", "DOUBLE_WALL"]
         }
@@ -54117,15 +54128,20 @@ mod tests {
         );
     }
 
-    /// Non-block game constants remain counted until an exact family model exists.
+    /// Non-block game constants remain counted until an exact family model exists. `SoundType`
+    /// has one now (the 131 captured 26.3 constants, w1220-p1): `GLASS` is exact, and a name
+    /// outside the capture stays counted.
     #[test]
     fn non_block_game_constants_stay_counted() {
         let mut host = StdHost::new();
-        let _ = host.get_static(&MethodRef {
+        let sound = |name: &str| MethodRef {
             owner: "net/minecraft/world/level/block/SoundType".into(),
-            name: "GLASS".into(),
+            name: name.into(),
             descriptor: "Lnet/minecraft/world/level/block/SoundType;".into(),
-        });
+        };
+        let _ = host.get_static(&sound("GLASS"));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let _ = host.get_static(&sound("NOT_A_SOUND"));
         assert_eq!(host.unknown_host_call_count(), 1);
     }
 
@@ -72039,6 +72055,10 @@ mandatory = true
 mod ma3_tests;
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
+#[path = "block_color_collections_26_3.tsv.rs"]
+mod vendored_block_color_collections_26_3_tsv;
+#[path = "block_item_tags_26_3.tsv.rs"]
+mod vendored_block_item_tags_26_3_tsv;
 #[path = "bootstrap_clinit_order_26_3.txt.rs"]
 mod vendored_bootstrap_clinit_order_26_3_txt;
 #[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
@@ -72059,6 +72079,8 @@ mod vendored_jdk_interface_methods_25_tsv;
 mod vendored_jdk_text_oracle_json;
 #[path = "live_menu_item_hooks_java25.txt.rs"]
 mod vendored_live_menu_item_hooks_java25_txt;
+#[path = "map_colors_26_3.tsv.rs"]
+mod vendored_map_colors_26_3_tsv;
 #[path = "menu_models_oracle.txt.rs"]
 mod vendored_menu_models_oracle_txt;
 #[path = "nested_jars_cases.txt.rs"]
@@ -72069,6 +72091,8 @@ mod vendored_nested_jars_java25_txt;
 mod vendored_nested_jars_predicate_java25_txt;
 #[path = "review579_nested_real_java25.txt.rs"]
 mod vendored_review579_nested_real_java25_txt;
+#[path = "sound_types_26_3.tsv.rs"]
+mod vendored_sound_types_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]

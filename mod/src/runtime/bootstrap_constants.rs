@@ -4,42 +4,45 @@ use crate::runtime::{HostKind, HostRef, MethodRef, Value};
 
 pub(crate) const SOUND_TYPE: &str = "net/minecraft/world/level/block/SoundType";
 pub(crate) const MAP_COLOR: &str = "net/minecraft/world/level/material/MapColor";
+pub(crate) const PUSH_REACTION: &str = "net/minecraft/world/level/material/PushReaction";
+pub(crate) const OFFSET_TYPE: &str =
+    "net/minecraft/world/level/block/state/BlockBehaviour$OffsetType";
+/// 26.3 `PushReaction` constants in declaration order. The capture checked ordinals, that no
+/// constant has its own body (each `getClass()` is `PushReaction`) and field identity.
+pub(crate) const PUSH_REACTION_CONSTANTS: &[&str] =
+    &["PUSH_PULL", "PUSH", "POPPED", "IMMOVEABLE", "IGNORE_ENTITY"];
+/// 26.3 `BlockBehaviour$OffsetType` constants in declaration order, checked the same way.
+pub(crate) const OFFSET_TYPE_CONSTANTS: &[&str] = &["NONE", "XZ", "XYZ"];
 pub(crate) const PERMISSION_TYPE: &str =
     "net/neoforged/neoforge/server/permission/nodes/PermissionType";
 
-// `MapColor.<clinit>` in the 26.3 server. Other entries still go to the
-// ordinary unknown field policy until their values are modelled.
+// Every public static final `MapColor` and `SoundType` of the 26.3 server, captured after
+// `SharedConstants.tryDetectVersion` and `Bootstrap.bootStrap` from the pinned server jar under
+// JDK 25.0.5 (`hj-scratch/w1220-p1/capture/Capture.java`, run under `unshare -rn`). Each row
+// is one distinct object: the capture checked by identity that no field aliases another and
+// that every object's class is exactly `MapColor` / `SoundType`. Only names and numbers are
+// kept, no game code. `MapColor` rows are `name<TAB>id<TAB>col`, `SoundType` rows are names.
+const MAP_COLORS: &str = crate::runtime::vendored_map_colors_26_3_tsv::VENDORED_DATA;
+const SOUND_TYPES: &str = crate::runtime::vendored_sound_types_26_3_tsv::VENDORED_DATA;
+
+/// The captured `(id, col)` of `MapColor.<name>`, or `None` for a name 26.3's `MapColor` does
+/// not declare. Each constant is its own `new MapColor(id, col)` in `MapColor.<clinit>`, so
+/// two names never share an object (verified by identity in the capture).
 pub(crate) fn map_color(name: &str) -> Option<(i32, i32)> {
-    match name {
-        // MapColor.<clinit> 184..195 and 296..307, separate allocations.
-        "WOOD" => Some((13, 9_402_184)),
-        "COLOR_GRAY" => Some((21, 5_000_268)),
-        "ICE" => Some((5, 10_526_975)),
-        "WATER" => Some((12, 4_210_943)),
-        _ => None,
-    }
+    MAP_COLORS.lines().find_map(|line| {
+        let mut row = line.split('\t');
+        (row.next()? == name).then_some(())?;
+        let id = row.next()?.parse().ok()?;
+        let col = row.next()?.parse().ok()?;
+        row.next().is_none().then_some((id, col))
+    })
 }
 
-// SoundType.<clinit> allocates separate objects at 27 and 135,
-// publishing them at 51 and 159. No sound-event accessor is implied.
+/// Whether `SoundType.<name>` is one of the 131 captured 26.3 constants. Each is a distinct
+/// object (no aliases, verified by identity in the capture). No sound-event accessor is
+/// implied: reading a `SoundType`'s sounds or volume stays counted.
 pub(crate) fn captured_sound(name: &str) -> bool {
-    // Distinct static final fields reached by identity in the vanilla
-    // BlockSetType and WoodType initializer capture (wood_26_3.tsv).
-    matches!(
-        name,
-        "WOOD"
-            | "STONE"
-            | "IRON"
-            | "COPPER"
-            | "METAL"
-            | "CHERRY_WOOD"
-            | "BAMBOO_WOOD"
-            | "NETHER_WOOD"
-            | "HANGING_SIGN"
-            | "NETHER_WOOD_HANGING_SIGN"
-            | "BAMBOO_WOOD_HANGING_SIGN"
-            | "CHERRY_WOOD_HANGING_SIGN"
-    )
+    !name.is_empty() && SOUND_TYPES.lines().any(|line| line == name)
 }
 
 /// A stored builder field no longer represents the result after
@@ -100,68 +103,31 @@ pub(crate) fn opaque_block_setting(setter: &MethodRef, field: &MethodRef) -> Opt
         field.name.as_str(),
         field.descriptor.as_str(),
     ) {
+        // Any captured 26.3 constant of the parameter's own class (`map_colors_26_3.tsv`,
+        // `sound_types_26_3.tsv`, the `PushReaction` enum). These setters never inspect the
+        // argument: `mapColor(MapColor)` captures it in a lambda, `sound` and `pushReaction`
+        // are `aload_0; aload_1; putfield; aload_0; areturn` (javap, w1220-p1 setters.tsv).
         (
             "mapColor",
             "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
             MAP_COLOR,
-            "COLOR_BLACK"
-            | "COLOR_BLUE"
-            | "COLOR_BROWN"
-            | "COLOR_CYAN"
-            | "COLOR_GRAY"
-            | "COLOR_GREEN"
-            | "COLOR_LIGHT_BLUE"
-            | "COLOR_LIGHT_GRAY"
-            | "COLOR_LIGHT_GREEN"
-            | "COLOR_MAGENTA"
-            | "COLOR_ORANGE"
-            | "COLOR_PINK"
-            | "COLOR_PURPLE"
-            | "COLOR_RED"
-            | "COLOR_YELLOW"
-            | "GRASS"
-            | "METAL"
-            | "NONE"
-            | "PLANT"
-            | "QUARTZ"
-            | "STONE"
-            | "TERRACOTTA_BLACK"
-            | "TERRACOTTA_BLUE"
-            | "TERRACOTTA_BROWN"
-            | "TERRACOTTA_CYAN"
-            | "TERRACOTTA_GRAY"
-            | "TERRACOTTA_GREEN"
-            | "TERRACOTTA_LIGHT_BLUE"
-            | "TERRACOTTA_LIGHT_GRAY"
-            | "TERRACOTTA_MAGENTA"
-            | "TERRACOTTA_ORANGE"
-            | "TERRACOTTA_PINK"
-            | "TERRACOTTA_PURPLE"
-            | "TERRACOTTA_RED"
-            | "TERRACOTTA_WHITE"
-            | "TERRACOTTA_YELLOW"
-            | "WOOD"
-            | "WOOL",
+            name,
             "Lnet/minecraft/world/level/material/MapColor;",
-        ) => Some(uncarried::OPAQUE_MAP_COLOR),
+        ) if map_color(name).is_some() => Some(uncarried::OPAQUE_MAP_COLOR),
         (
             "sound",
             "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
-            "net/minecraft/world/level/block/SoundType",
-            "AZALEA_LEAVES" | "BAMBOO" | "BAMBOO_WOOD" | "CALCITE" | "CHAIN" | "CHERRY_LEAVES"
-            | "CHERRY_WOOD" | "CORAL_BLOCK" | "DECORATED_POT" | "DEEPSLATE" | "GLASS" | "GRASS"
-            | "HONEY_BLOCK" | "LANTERN" | "METAL" | "MUD_BRICKS" | "NETHER_BRICKS" | "NETHER_WOOD"
-            | "POPLAR_LEAVES" | "ROOTED_DIRT" | "SAND" | "SCAFFOLDING" | "STONE" | "WET_GRASS"
-            | "WOOD" | "WOOL",
+            SOUND_TYPE,
+            name,
             "Lnet/minecraft/world/level/block/SoundType;",
-        ) => Some(uncarried::OPAQUE_SOUND_TYPE),
+        ) if captured_sound(name) => Some(uncarried::OPAQUE_SOUND_TYPE),
         (
             "pushReaction",
             "(Lnet/minecraft/world/level/material/PushReaction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
-            "net/minecraft/world/level/material/PushReaction",
-            "POPPED",
+            PUSH_REACTION,
+            name,
             "Lnet/minecraft/world/level/material/PushReaction;",
-        ) => Some(uncarried::OPAQUE_PUSH_REACTION),
+        ) if PUSH_REACTION_CONSTANTS.contains(&name) => Some(uncarried::OPAQUE_PUSH_REACTION),
         _ => None,
     }
 }

@@ -35,6 +35,7 @@ mod server_objects;
 mod server_views;
 mod stream_captures;
 mod transfer;
+mod vanilla_statics;
 mod worker_files;
 use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
@@ -4394,7 +4395,7 @@ impl State {
         if exact == COLOR_COLLECTION
             && (!self.supports_transfer_api()
                 || handle.kind() != HostKind::ColorCollection
-                || !matches!(handle.key(), "Items.DYED_SHULKER_BOX" | "Items.DYED_BUNDLE"))
+                || !colors::static_root_key(handle.key()))
         {
             return None;
         }
@@ -6893,6 +6894,9 @@ impl State {
         if let Some(answer) =
             self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
         {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.vanilla_static_answer(env, &route, recv, args)? {
             return Ok(answer);
         }
         if route.member.owner == COLOR_COLLECTION
@@ -10180,7 +10184,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: COLOR_COLLECTION,
         pin: PinPolicy::WhenHostStronglyReachable(
-            "only Items.DYED_BUNDLE and Items.DYED_SHULKER_BOX, never an instance created by a constructor, create, map or prefixWithColor",
+            "only Items.DYED_BUNDLE, Items.DYED_SHULKER_BOX and the 18 captured Blocks ColorCollection statics (colors::static_root_key), never an instance created by a constructor, create, map or prefixWithColor",
         ),
         why: "Fabric fdcd7c055 only, final Record, no interfaces, routed Object methods, verified by Carriers.isColorCollectionShim",
     },
@@ -10242,7 +10246,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/tags/TagKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned iff a real static final EntityTypeTags.* field (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
+            "pinned iff vanilla_values::is_static_tag_key: a real static final EntityTypeTags.* field, BlockTags.BLOCKS_MOTION_NO_LEAVES or DIRT, or a key of a captured BlockItemTags record (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },

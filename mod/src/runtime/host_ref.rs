@@ -123,6 +123,11 @@ enum Payload {
     // TextColor it stores. This chain has at most one edge.
     TextColor,
     Style(Option<HostRef>),
+    /// The object a game `public static final` field holds, named `Owner.FIELD`
+    /// (`BlockPos.ZERO`). Only the producer of that field's read attaches it, so two
+    /// handles carrying the same root are that one object; a key decoded from text, or
+    /// an equal value from any other producer (`new BlockPos(0, 0, 0)`), never has it.
+    StaticRoot(&'static str),
 }
 
 /// A chain a jar builds in a loop (`p = p.negate()` 200,000 times,
@@ -3712,6 +3717,22 @@ impl HostRef {
         }
     }
 
+    /// Mark this handle as the object the game static `root` (`Owner.FIELD`) holds. Only the
+    /// static field's own producer may call this (w1220-p1: `BlockPos.ZERO`).
+    pub(crate) fn with_static_root(mut self, root: &'static str) -> Self {
+        debug_assert!(self.payload.is_none());
+        self.payload = Some(Arc::new(Payload::StaticRoot(root)));
+        self
+    }
+
+    /// The game static whose object this handle is, if its producer said so.
+    pub fn static_root(&self) -> Option<&'static str> {
+        match self.payload.as_deref() {
+            Some(Payload::StaticRoot(root)) => Some(root),
+            _ => None,
+        }
+    }
+
     /// Only a captured registry entry supplies this evidence. A key
     /// decoded from text cannot stand for the game-owned object.
     pub(crate) fn vanilla_entity_type(id: &str) -> Option<Self> {
@@ -3966,6 +3987,13 @@ impl HostRef {
         }
         match (self.server_scope(), other.server_scope()) {
             (Some(a), Some(b)) => return Some(a == b),
+            (None, None) => {}
+            _ => return None,
+        }
+        // One static final field holds one object for the JVM's life. An equal value from
+        // another producer may or may not be it, so that stays unknown.
+        match (self.static_root(), other.static_root()) {
+            (Some(a), Some(b)) if a == b => return Some(true),
             (None, None) => {}
             _ => return None,
         }

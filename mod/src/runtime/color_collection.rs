@@ -202,6 +202,9 @@ pub(crate) const COLOR_COLLECTION: Methods = Methods {
 // contain the undyed item, then the 16 record components in DyeColor order.
 // Require every id and position, not just the shape of the field name.
 pub(super) const CAULDRON_LEVEL: &str = "LayeredCauldronBlock.LEVEL";
+/// Every ColorCollection static of 26.3's `Blocks` with its 16 component block ids in record
+/// order (w1220-p1 offline capture; names and ids only).
+const BLOCK_COLOR_COLLECTIONS: &str = crate::runtime::vendored_block_color_collections_26_3_tsv::VENDORED_DATA;
 const INTEGER_PROPERTY: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
 
 impl StdHost {
@@ -251,6 +254,45 @@ impl StdHost {
             ))),
             _ => None,
         }
+    }
+
+    /// The 16 blocks of the `Blocks.<name>` ColorCollection static (`Blocks.WOOL`, `BED`,
+    /// `STAINED_GLASS`, ...), in record order, as the registry's own block identities.
+    ///
+    /// From the w1220-p1 offline capture of the 26.3 server (`block_color_collections_26_3.tsv`):
+    /// each row is the field name, then the registry id of each component in record order
+    /// (white, orange, ..., black). The capture checked, after bootstrap, that every component
+    /// is the registry's object at that id (`BLOCK.getValue(getKey(b)) == b`), that
+    /// `pick(DyeColor.values()[i])` is component i and that `asList()` lists them in this order.
+    /// Like `Blocks.COPPER_CHEST`, a NeoForge surface or an observed registration at any of these
+    /// ids leaves the field unanswered (counted).
+    pub fn block_colors(&self, value: &Value) -> Option<Vec<Value>> {
+        let Value::Host(h) = value else {
+            return None;
+        };
+        let name = h.key().strip_prefix("Blocks.")?;
+        if h.kind() != HostKind::ColorCollection || self.is_neoforge_game_classes() {
+            return None;
+        }
+        let ids = Self::block_color_ids(name)?;
+        ids.into_iter()
+            .map(|id| {
+                self.observed_registry_entry("minecraft:block", id)
+                    .is_none()
+                    .then(|| crate::runtime::game_object::server_value(format!("game/block/{id}")))
+            })
+            .collect()
+    }
+
+    /// The captured component ids of `Blocks.<name>`, or `None` if 26.3's `Blocks` has no
+    /// such ColorCollection field.
+    pub fn block_color_ids(name: &str) -> Option<Vec<&'static str>> {
+        BLOCK_COLOR_COLLECTIONS.lines().find_map(|line| {
+            let mut row = line.split('\t');
+            (row.next()? == name).then_some(())?;
+            let ids: Vec<_> = row.collect();
+            (ids.len() == COLORS.len()).then_some(ids)
+        })
     }
 
     pub fn dyed_items(value: &Value) -> Option<Vec<Value>> {
@@ -446,5 +488,49 @@ mod transfer_tests {
                 field == "EMPTY"
             );
         }
+    }
+
+    /// w1220-p1: the 18 captured `Blocks` ColorCollection statics, in record order, as the
+    /// registry's canonical block handles; nothing else, and nothing on NeoForge.
+    #[test]
+    fn block_colors_are_the_captured_registry_blocks() {
+        let host = StdHost::new();
+        let names: Vec<_> = BLOCK_COLOR_COLLECTIONS
+            .lines()
+            .map(|line| line.split('\t').next().unwrap())
+            .collect();
+        assert_eq!(names.len(), 18);
+        for name in [
+            "BED",
+            "WOOL",
+            "STAINED_GLASS",
+            "CONCRETE_STAIRS",
+            "DYED_CANDLE_CAKE",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let wool = Value::Host(HostRef::new(HostKind::ColorCollection, "Blocks.WOOL"));
+        let blocks = host.block_colors(&wool).unwrap();
+        for ((_, color, _), block) in COLORS.iter().zip(&blocks) {
+            assert_eq!(
+                block,
+                &crate::runtime::game_object::server_value(format!("game/block/minecraft:{color}_wool"))
+            );
+            assert!(matches!(block, Value::Host(h) if h.canonical()));
+        }
+        let glass = Value::Host(HostRef::new(
+            HostKind::ColorCollection,
+            "Blocks.STAINED_GLASS",
+        ));
+        assert_eq!(
+            host.block_colors(&glass).unwrap()[15],
+            crate::runtime::game_object::server_value("game/block/minecraft:black_stained_glass".into())
+        );
+        for key in ["Blocks.NOT_A_FIELD", "Items.DYED_BUNDLE", "WOOL", "Blocks."] {
+            let other = Value::Host(HostRef::new(HostKind::ColorCollection, key));
+            assert!(host.block_colors(&other).is_none(), "{key}");
+        }
+        let neoforge = StdHost::new().with_neoforge_game_classes(true);
+        assert!(neoforge.block_colors(&wool).is_none());
     }
 }
