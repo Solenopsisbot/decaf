@@ -535,12 +535,25 @@ impl HostContext<'_, '_> {
     /// Called after the original constructor route. This never replaces
     /// it, nor on its own promotes a counted vanilla subclass constructor
     /// into an inferred content declaration.
-    /// [`Mixed`] for this session: the pack map or the runtime's selection.
-    /// The configured CLI launch fills only the latter.
+    /// [`Mixed`] for this session. A class named by the pack map is mixed.
+    /// Otherwise (the configured CLI launch fills only the runtime's
+    /// selection) it is mixed when any Mixin real Mixin weaves into it may
+    /// change its declared statics or `getstatic` resolution through it
+    /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`]). A duck
+    /// Mixin adding a fieldless interface and methods keeps them.
     pub(super) fn mixed_sources(&self) -> impl Fn(&str) -> bool + '_ {
         move |class| {
-            !self.runtime.host.pack_mixin_configs(class).is_empty()
-                || self.runtime.has_mixin_for_target(class)
+            if !self.runtime.host.pack_mixin_configs(class).is_empty() {
+                return true;
+            }
+            let selected = self.runtime.selected_mixins_targeting(class);
+            if selected.is_empty() {
+                return self.runtime.has_mixin_for_target(class);
+            }
+            let lookup = |name: &str| self.runtime.class(name);
+            selected.iter().any(|mixin| {
+                !crate::runtime::mixin_handlers::summarize(mixin, &lookup).keeps_declared_statics(&lookup)
+            })
         }
     }
 

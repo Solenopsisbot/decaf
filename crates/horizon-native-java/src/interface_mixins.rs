@@ -318,6 +318,9 @@ pub(crate) struct LinkedMixinIndex {
     by_target: BTreeMap<String, Vec<String>>,
     /// Host-modelled target internal name → linked active interface-injection mixins targeting it.
     interface_by_target: BTreeMap<String, Vec<ActiveInterfaceMixin>>,
+    /// Target → linked mixins its configs select that `by_target` leaves out only
+    /// because Decaf cannot run their initializer. Real Mixin still weaves them.
+    unrunnable_by_target: BTreeMap<String, Vec<String>>,
     /// Linked mixin internal name → member classification metadata (interned, against `linked` only).
     meta: BTreeMap<String, std::sync::Arc<MixinClassMeta>>,
     /// Non-`java/lang/Object` class names queried during `superclass_chain` for linked mixins →
@@ -380,6 +383,7 @@ impl std::fmt::Debug for LinkedMixinIndexCache {
 struct FlatMixinIndex {
     by_target: BTreeMap<String, Vec<String>>,
     interface_by_target: BTreeMap<String, Vec<ActiveInterfaceMixin>>,
+    unrunnable_by_target: BTreeMap<String, Vec<String>>,
     meta: BTreeMap<String, std::sync::Arc<MixinClassMeta>>,
 }
 
@@ -404,6 +408,8 @@ pub(crate) struct RuntimeMixinIndex {
     meta_override: BTreeMap<String, Option<std::sync::Arc<MixinClassMeta>>>,
     /// Whether the effective `meta` map is non-empty.
     has_any_meta: bool,
+    /// The primary jar's [`LinkedMixinIndex::unrunnable_by_target`].
+    unrunnable_primary: BTreeMap<String, Vec<String>>,
 }
 
 impl RuntimeMixinIndex {
@@ -412,6 +418,29 @@ impl RuntimeMixinIndex {
             return list.as_slice();
         }
         self.linked.by_target.get(target).map_or(&[], Vec::as_slice)
+    }
+
+    /// Selected mixins left out of [`Self::mixins_targeting`] only for an
+    /// initializer Decaf cannot run, primary and linked. A linked one a primary
+    /// class shadows may still be listed: callers use this to refuse.
+    fn unrunnable_mixins_targeting(&self, target: &str) -> Vec<String> {
+        let mut all = self
+            .unrunnable_primary
+            .get(target)
+            .cloned()
+            .unwrap_or_default();
+        for name in self
+            .linked
+            .unrunnable_by_target
+            .get(target)
+            .into_iter()
+            .flatten()
+        {
+            if !all.contains(name) {
+                all.push(name.clone());
+            }
+        }
+        all
     }
 
     fn interface_mixins_targeting(&self, target: &str) -> &[ActiveInterfaceMixin] {
@@ -2441,6 +2470,7 @@ impl<H: Host> Runtime<'_, H> {
                 interface_by_target_override,
                 meta_override,
                 has_any_meta,
+                unrunnable_primary: primary.unrunnable_by_target,
             }
         })
     }
@@ -2449,6 +2479,21 @@ impl<H: Host> Runtime<'_, H> {
     /// and linked jars, respecting config gating.
     pub(crate) fn mixins_targeting(&self, class: &str) -> &[String] {
         self.runtime_mixin_index().mixins_targeting(class)
+    }
+
+    /// Every `@Mixin` class real Mixin weaves into `class` under the same config and
+    /// plugin gates: [`Self::mixins_targeting`] plus those it leaves out only because
+    /// Decaf cannot run their initializer. Proofs about what selected handlers do read
+    /// this, so a woven Mixin is never missed.
+    pub(crate) fn selected_mixins_targeting(&self, class: &str) -> Vec<String> {
+        let index = self.runtime_mixin_index();
+        let mut all = index.mixins_targeting(class).to_vec();
+        for name in index.unrunnable_mixins_targeting(class) {
+            if !all.contains(&name) {
+                all.push(name);
+            }
+        }
+        all
     }
 
     /// Declared vanilla classes of a game handle (using host override when running under
@@ -3827,6 +3872,7 @@ impl LinkedMixinIndex {
         let active_interface_targets = place_mixin(
             &mut self.by_target,
             &mut self.interface_by_target,
+            &mut self.unrunnable_by_target,
             own,
             reg,
             config_active_for_target,
@@ -3857,6 +3903,7 @@ impl FlatMixinIndex {
         let active_interface_targets = place_mixin(
             &mut self.by_target,
             &mut self.interface_by_target,
+            &mut self.unrunnable_by_target,
             &details,
             reg,
             config_active_for_target,
@@ -3885,6 +3932,7 @@ impl FlatMixinIndex {
 fn place_mixin(
     by_target: &mut BTreeMap<String, Vec<String>>,
     interface_by_target: &mut BTreeMap<String, Vec<ActiveInterfaceMixin>>,
+    unrunnable_by_target: &mut BTreeMap<String, Vec<String>>,
     details: &MixinClassDetails,
     reg: MixinRegistration,
     config_active_for_target: impl Fn(&str) -> bool,
@@ -3930,6 +3978,12 @@ fn place_mixin(
             )
         };
 
+        if !include_in_by_target && config_active && details.unrunnable_initializer {
+            let mixins = unrunnable_by_target.entry(target.clone()).or_default();
+            if !mixins.contains(&details.mixin) {
+                mixins.push(details.mixin.clone());
+            }
+        }
         if include_in_by_target {
             let mixins = by_target.entry(target.clone()).or_default();
             if !mixins.contains(&details.mixin) {

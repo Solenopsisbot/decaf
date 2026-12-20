@@ -392,7 +392,9 @@ impl HostContext<'_, '_> {
             )
             .chain([BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE])
         {
-            for name in self.runtime.mixins_targeting(target) {
+            // Every Mixin real Mixin weaves here, including one Decaf could
+            // not run itself: the proof is about what the game runs.
+            for name in &self.runtime.selected_mixins_targeting(target) {
                 if self
                     .runtime
                     .class(name)
@@ -448,8 +450,12 @@ mod tests {
             "package net.minecraft.world.level.block.state; public class BlockState { public boolean hasProperty(net.minecraft.world.level.block.state.properties.Property<?> p) { return false; } }",
         ),
         (
+            "net/minecraft/world/level/block/state/BlockBehaviour.java",
+            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour {}",
+        ),
+        (
             "net/minecraft/world/level/block/Block.java",
-            "package net.minecraft.world.level.block; public class Block { protected final net.minecraft.world.level.block.state.StateDefinition<Block, net.minecraft.world.level.block.state.BlockState> stateDefinition = null; protected final void registerDefaultState(net.minecraft.world.level.block.state.BlockState s) {} public void playerDestroy() {} }",
+            "package net.minecraft.world.level.block; public class Block extends net.minecraft.world.level.block.state.BlockBehaviour { protected final net.minecraft.world.level.block.state.StateDefinition<Block, net.minecraft.world.level.block.state.BlockState> stateDefinition = null; protected final void registerDefaultState(net.minecraft.world.level.block.state.BlockState s) {} public void playerDestroy() {} }",
         ),
     ];
 
@@ -481,8 +487,19 @@ mod tests {
     /// literal), its config and the mod classes. Its host's pack map is
     /// empty, as on the configured CLI launch.
     fn probe_session(target: &str, body: &str) -> Option<HostSession> {
-        let source =
-            format!("{HEADER}@Mixin({target}.class)\npublic abstract class Probe {{\n{body}\n}}\n");
+        let jar = probe_jar(target, "", body)?;
+        Some(HostSession::new(
+            jar,
+            StdHost::with_counted_history(),
+            std::sync::Arc::new(Routes::default()),
+        ))
+    }
+
+    /// The jar of [`probe_session`]: one Mixin `Probe{head}` on `target`.
+    fn probe_jar(target: &str, head: &str, body: &str) -> Option<NativeJar> {
+        let source = format!(
+            "{HEADER}@Mixin({target}.class)\npublic abstract class Probe{head} {{\n{body}\n}}\n"
+        );
         let mut sources: Vec<(&str, &str)> = GAME.to_vec();
         sources.extend_from_slice(MOD);
         sources.push(("demo/Probe.java", &source));
@@ -510,12 +527,7 @@ mod tests {
             zip.start_file(name, opts).unwrap();
             zip.write_all(bytes).unwrap();
         }
-        let jar = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
-        Some(HostSession::new(
-            jar,
-            StdHost::with_counted_history(),
-            std::sync::Arc::new(Routes::default()),
-        ))
+        Some(NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap())
     }
 
     /// Block hooks for one Mixin body on Block.
@@ -534,15 +546,65 @@ mod tests {
     }
 
     #[test]
-    fn verified_block_property_sources_read_the_runtime_mixin_selection() {
-        // The configured CLI launch leaves the pack map empty; only the
-        // runtime's selection names a Mixin on a property source class.
-        let Some(mut session) = probe_session(
-            "net.minecraft.world.level.block.state.properties.BlockStateProperties",
-            "",
+    fn verified_block_hooks_read_linked_mixins_decaf_cannot_run() {
+        // A selected linked Mixin with a non-Object superclass and a written
+        // added field: Decaf's own index leaves it out (it cannot run its
+        // initializer), real Mixin weaves it. The proof still reads it.
+        let Some(linked) = probe_jar(
+            "Block",
+            " extends BlockBehaviour",
+            "private int extra = 5;\n\
+             @Inject(method = \"registerDefaultState\", at = @At(\"HEAD\"))\n\
+             private void h(BlockState s, CallbackInfo ci) throws Exception { Helper.poke(this); }",
         ) else {
             return;
         };
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"primary","version":"1.0"}"#)
+            .unwrap();
+        let primary = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
+        let mut host = StdHost::with_counted_history();
+        host.link_jar("probe", &linked).unwrap();
+        let mut session = HostSession::new(primary, host, std::sync::Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        assert!(ctx.runtime.mixins_targeting(BLOCK_CLASS).is_empty());
+        assert_eq!(
+            ctx.runtime.selected_mixins_targeting(BLOCK_CLASS),
+            ["demo/Probe".to_owned()]
+        );
+        let ctor = MethodRef {
+            owner: BLOCK_CLASS.into(),
+            name: "<init>".into(),
+            descriptor: BLOCK_INIT.descriptor.into(),
+        };
+        assert!(ctx.block_hooks(&ctor, &[]).unwrap().graph);
+    }
+
+    #[test]
+    fn verified_block_property_sources_read_the_runtime_mixin_selection() {
+        // The configured CLI launch leaves the pack map empty; only the
+        // runtime's selection names a Mixin on a property source class.
+        let properties = "net.minecraft.world.level.block.state.properties.BlockStateProperties";
+        // A duck Mixin (methods only) keeps the declared statics.
+        let Some(mut duck) = probe_session(properties, "public boolean sticky() { return true; }")
+        else {
+            return;
+        };
+        {
+            let ctx = duck.enter();
+            assert!(ctx.runtime.has_mixin_for_target(PROPERTIES));
+            assert!(!ctx.mixed_sources()(PROPERTIES));
+        }
+        // A handler in its static initializer may not.
+        let mut session = probe_session(
+            properties,
+            "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+             private static void h(CallbackInfo ci) { }",
+        )
+        .unwrap();
         let ctx = session.enter();
         assert!(ctx.runtime.host.pack_mixin_configs(PROPERTIES).is_empty());
         let mixed = ctx.mixed_sources();
