@@ -620,7 +620,7 @@ mod late_report_tests {
             counted: false,
             post_close: true,
         };
-        let key = "bridge: hotspot: late mod-thread event: reason";
+        let key = "bridge: hotspot: late mod-thread event (a, b): reason";
         let late = [event.clone(), event];
         let mut report = json!({"verdict":"refused", "unknown_host_calls":[[key, 1]],
             "unknown_host_call_count":1, "failed":["prior"]});

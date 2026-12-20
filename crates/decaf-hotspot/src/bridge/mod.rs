@@ -28,6 +28,7 @@ mod fabric_attachment;
 mod file_to_id;
 mod handles;
 mod lanes;
+pub mod owner_shutdown;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -304,6 +305,9 @@ pub struct SessionLedger {
     retired: bool,
     installation_cleanup_started: bool,
     supervision_error: Option<String>,
+    /// What an embedded session's shutdown counted as outliving it, or why it failed
+    /// (`owner_shutdown`). `None` until then, and after a clean shutdown.
+    shutdown_note: Option<String>,
     pub teardown_in_progress: bool,
     // None covers the entire multi-session interval. CLI targets only workers
     // of the quiescent pools it is shutting down, even inside a task window.
@@ -366,6 +370,7 @@ impl SessionLedger {
             retired: false,
             installation_cleanup_started: false,
             supervision_error: None,
+            shutdown_note: None,
             teardown_in_progress: false,
             teardown_targets: None,
             context_refusals: HashMap::new(),
@@ -1407,6 +1412,9 @@ fn check_active() -> Result<(), Fail> {
 pub struct Installation {
     session_id: u64,
     single_launch: bool,
+    /// An embedded installation (`open_embedded`) is its process's only session: its workers
+    /// are stopped with `owner_shutdown`'s JVM rule when it closes, not certified for reuse.
+    embedded: bool,
     /// Only a bare installation owns admission. A scope or embedded guard
     /// retains its reservation until Java has joined the handle reaper.
     owns_admission: bool,
@@ -1449,6 +1457,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         session_id,
         owns_admission,
         single_launch: false,
+        embedded: false,
         _owner: std::marker::PhantomData,
     };
     if let Err(why) = sync_dispatch_thread(Some(session_id)) {
@@ -1518,9 +1527,13 @@ impl Drop for Installation {
             state.backend.finish();
         }
         let already_poisoned = jvm_poisoned().is_some();
-        if let Err(why) =
-            with_installed_env(|env| teardown_threads(env, self.session_id, self.single_launch))
-        {
+        if let Err(why) = with_installed_env(|env| {
+            if self.embedded {
+                owner_shutdown::shutdown_threads(env, self.session_id)
+            } else {
+                teardown_threads(env, self.session_id, self.single_launch)
+            }
+        }) {
             // A timeout after a known survivor already has a counted reason.
             // An otherwise clean report must never hide a failed teardown.
             if !already_poisoned {
@@ -2117,8 +2130,19 @@ pub fn session_late_events(session_id: u64) -> Vec<AttributedEvent> {
         .clone()
 }
 
+/// The host key a late event lands under (the CLI's `fold_late_events` and the embedded
+/// `Session::drain_counts`): its owners are in the key, so the game's host, which keeps only
+/// keys, still attributes it per mod (review P2-2). An event with no owners keeps the bare form.
 pub fn late_event_hook(event: &AttributedEvent) -> String {
-    format!("hotspot: late mod-thread event: {}", event.reason)
+    if event.mod_ids.is_empty() {
+        format!("hotspot: late mod-thread event: {}", event.reason)
+    } else {
+        format!(
+            "hotspot: late mod-thread event ({}): {}",
+            event.mod_ids.join(", "),
+            event.reason
+        )
+    }
 }
 
 /// End the session's model side and hand its host to an embedder that keeps it
@@ -12566,7 +12590,8 @@ pub(crate) fn open_embedded(
         _context: RestoreContext(THREAD_CONTEXT.get()),
     };
     register(env)?;
-    let installation = try_install(state)?;
+    let mut installation = try_install(state)?;
+    installation.embedded = true;
     if let Some(deadline) = deadline {
         installation.set_start_deadline(deadline);
     }
@@ -12625,6 +12650,7 @@ pub fn scope<'l, T>(
         drop(Installation {
             session_id,
             single_launch: false,
+            embedded: false,
             owns_admission: false,
             _owner: std::marker::PhantomData,
         });

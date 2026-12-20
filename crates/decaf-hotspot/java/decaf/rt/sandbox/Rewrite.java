@@ -418,8 +418,8 @@ public final class Rewrite {
     }
 
     /**
-     * An immediate POP consumes this counted reference without observing it. Link the
-     * original member through the normal COUNT site, changing only the caller's stack
+     * An immediate POP consumes this reference without observing it. Link the original
+     * member through its normal COUNT or GUARD site, changing only the caller's stack
      * effect to void. Boundary checks the operands on every execution of the site.
      */
     public boolean discardRun(CodeBuilder code, InvokeInstruction call) {
@@ -428,12 +428,11 @@ public final class Rewrite {
             return false;
         }
         Site site = site(call);
-        // Even when other futures are supervised, this exact discarded submission
-        // keeps its count and the refusal for executors without an inline discard proof.
-        if (site.action == Action.GUARD) {
-            site = new Site(site.owner, site.name, site.descriptor, Action.COUNT, site.kind);
-        }
-        if (site.action != Action.COUNT) return false;
+        // A GUARD site stays guarded: on a real supervised pool the task runs, owned and
+        // attributed, and only the future is dropped (ModThreads.futureCall). On any other
+        // executor the guarded call keeps the counted omission and its refusal unless the
+        // inline discard proof holds (Boundary.discardedRunCount); a COUNT site does the same.
+        if (site.action != Action.COUNT && site.action != Action.GUARD) return false;
         link(code, site, call.typeSymbol().changeReturnType(CD_void));
         return true;
     }

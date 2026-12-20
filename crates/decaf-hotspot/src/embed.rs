@@ -269,6 +269,8 @@ pub fn refused_in_chain(text: &str) -> bool {
 /// session and shuts down its reaper, but cannot clear the Java command roots.
 pub struct Session {
     installation: Option<bridge::Embedded>,
+    /// The bridge session's id, for its shutdown note after [`Self::close`].
+    session_id: u64,
     moved: Moved,
     /// The empty host the session holds while its own is out ([`Self::hand_over`]), kept for
     /// the next hand-over: a new `StdHost` is a few hundred fields and maps to build and drop.
@@ -458,6 +460,7 @@ pub fn start_prepared(
         bridge::open_embedded(env, bridge::State::try_new(host, read)?, start_deadline)?;
     let mut session = Session {
         installation: Some(installation),
+        session_id: bridge::active_session_id(),
         moved: Moved::default(),
         spare: None,
         _plan: plan,
@@ -531,15 +534,20 @@ pub fn start_prepared(
         crate::scale::trim_malloc();
         // Seal just the worker window. Dispatch and its pinned Java listeners
         // stay installed. Never wait for workers while borrowing bridge state.
+        // The entrypoint boundary closes attribution windows only (threads.md
+        // §7.6): finish_window counts every worker unobserved here, and the
+        // report is cut, but nothing is torn down. This is the process's only
+        // session, so no pool has to quiesce for a later one; the workers keep
+        // running, supervised, until `Session::close` stops them at shutdown.
         bridge::finish_window(env)?;
         let sid = bridge::try_with(|state| {
             bridge::seal_report(state, &mut failures);
             state.session_id
         })
         .map_err(|fail| format!("bridge session: {fail:?}"))?;
-        bridge::teardown_threads(env, sid, false)?;
         // seal_report appended only refusals. One late event may have
         // several owners, each with a separate failure but one shared count.
+        // Later ones reach the host through `hand_over` (`drain_counts`).
         causes.resize(failures.len(), FailureCause::Refused);
         for event in bridge::session_late_events(sid) {
             bridge::append_failures(&mut failures, &event);
@@ -701,15 +709,21 @@ impl Session {
     /// session's state is stored and dropped with its global references, Java's handle table is
     /// reset, and the bridge's Java side (its reaper) is shut down. Whatever host is in the
     /// session is dropped with it.
-    pub fn close(&mut self, env: &mut JNIEnv<'_>) {
-        let Some(installation) = self.installation.take() else {
-            return;
-        };
+    ///
+    /// This is also where the session's supervised workers stop (threads.md §7.6,
+    /// `bridge::owner_shutdown`), within [`bridge::owner_shutdown::SHUTDOWN_BUDGET`]: daemon
+    /// workers are abandoned as the JVM abandons them, the rest are shut down, and a non-daemon
+    /// worker that outlives the budget is counted. The answer is what that left running, or why
+    /// it failed, for the embedder's log: `None` when nothing had to be left, and on a second
+    /// call.
+    pub fn close(&mut self, env: &mut JNIEnv<'_>) -> Option<String> {
+        let installation = self.installation.take()?;
         commands::forget(env);
         drop(installation);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+        bridge::owner_shutdown::shutdown_note(self.session_id)
     }
 }
 

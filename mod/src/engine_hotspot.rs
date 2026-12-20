@@ -1873,8 +1873,13 @@ fn serve(
             Ok((start, mut session)) => {
                 let shutdown = dispatch(&mut env, start, &mut session, started, inbox);
                 // The installation releases its global references while this thread is
-                // attached, and the bridge's Java side stops.
-                session.close(&mut env);
+                // attached, and the bridge's Java side stops. The pack's supervised workers
+                // stop here too, not after the entrypoints (docs/hotspot/threads.md §7.6):
+                // daemon ones are abandoned as the JVM abandons them, and a non-daemon one that
+                // outlives the shutdown budget is counted and named in the note.
+                if let Some(note) = session.close(&mut env) {
+                    log::warn!("{LOG}: HotSpot mod threads at shutdown: {note}");
+                }
                 shutdown
             }
         }
@@ -2857,7 +2862,20 @@ mod tests {
         );
         assert_eq!(state.jars.len() + state.pack_members.len(), selected);
         let jar = &state.jars[0];
-        assert_eq!(jar.stages_ran + jar.failures.len(), entries);
+        // `failures` also carries one `mod-thread <mod> (<stage>): ...` row per
+        // attributed worker failure, as the CLI's `failed` list does. Those are
+        // not entrypoints, so only the other rows pair with `stages_ran`.
+        let entry_failures = jar
+            .failures
+            .iter()
+            .filter(|f| !f.starts_with("mod-thread "))
+            .count();
+        assert_eq!(
+            jar.stages_ran + entry_failures,
+            entries,
+            "failures: {}",
+            serde_json::json!(&jar.failures)
+        );
         assert_eq!(
             jar.failures.iter().any(|f| f.starts_with("client ")),
             client
@@ -2867,9 +2885,10 @@ mod tests {
             !client
         );
         eprintln!(
-            "Embedded {side}: {selected} roots, {} returned, {} failed, {} unknown, {} registrations",
+            "Embedded {side}: {selected} roots, {} returned, {} failed ({} mod-thread rows), {} unknown, {} registrations",
             jar.stages_ran,
-            jar.failures.len(),
+            entry_failures,
+            jar.failures.len() - entry_failures,
             jar.host.unknown_host_call_count(),
             jar.host.registrations().len()
         );
