@@ -72,6 +72,36 @@ public final class GameMixins {
         }
     }
 
+    // Game classes (dotted names) whose static initializer a selected game-target mixin may
+    // change the synchronized-data id pool of (Configs.touchesSyncedData). HotSpot never applies
+    // a game-target mixin, so the bridge's SynchedEntityData.defineId model refuses any class
+    // whose superclass chain reaches one (wave 1220 P4). Only ever grows.
+    private static final Set<String> syncedData = ConcurrentHashMap.newKeySet();
+
+    public static void markSyncedData(String target) {
+        syncedData.add(target.replace('/', '.'));
+    }
+
+    public static boolean syncedData(String name) {
+        return syncedData.contains(name.replace('/', '.'));
+    }
+
+    private static final StackWalker SYNCED_DATA_WALK =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    // The class whose code called SynchedEntityData.defineId on this thread: the frame right
+    // after the shim's own, or null. Called by the bridge (bridge/entity_data.rs) while it
+    // answers that call, so the shim frame is on this stack; never calls a native.
+    public static Class<?> syncedDataCaller() {
+        return SYNCED_DATA_WALK.walk(frames -> frames
+                .dropWhile(f -> !f.getClassName().equals("net.minecraft.network.syncher.SynchedEntityData")
+                        || !f.getMethodName().equals("defineId"))
+                .skip(1)
+                .findFirst()
+                .<Class<?>>map(StackWalker.StackFrame::getDeclaringClass)
+                .orElse(null));
+    }
+
     public static boolean added(String iface) {
         return index.byInterface.containsKey(iface);
     }

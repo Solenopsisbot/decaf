@@ -851,7 +851,9 @@ mod tests {
             "chat_value_identity" => {
                 sources.push(crate_dir.join("tests/fixtures/chat/ChatValues.java"))
             }
-            "vanilla_entity_type_identity" => {}
+            "vanilla_entity_type_identity"
+            | "w1220_item_value_records"
+            | "w1220_entity_data_accessor_identity" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
@@ -864,6 +866,7 @@ mod tests {
                 | "verified_block_graph_matches_live_shim_reads"
                 | "verified_custom_property_factory_graph"
                 | "chat_value_identity"
+                | "w1220_entity_data_accessor_identity"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -877,6 +880,8 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
+            } else if test == "w1220_entity_data_accessor_identity" {
+                javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             }
         }
         assert!(javac.status().unwrap().success());
@@ -2341,6 +2346,419 @@ mod tests {
                 }
             }
             with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 (`item_values.rs`): every record keeps the exact references it was given,
+    /// the builder runs the real Guava list, `createAttributes` follows 26.3's offsets 0..139,
+    /// and `WrittenBookContent` throws the game's own generation message. Nothing is counted.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn w1220_item_value_records() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("w1220_item_value_records", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ident = "net/minecraft/resources/Identifier";
+            let op = "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation";
+            let modifier_class = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
+            let attributes = "net/minecraft/world/entity/ai/attributes/Attributes";
+            let iam = "net/minecraft/world/item/component/ItemAttributeModifiers";
+            let builder = "net/minecraft/world/item/component/ItemAttributeModifiers$Builder";
+            let display = "net/minecraft/world/item/component/ItemAttributeModifiers$Display";
+            let group = "net/minecraft/world/entity/EquipmentSlotGroup";
+            let holder = "net/minecraft/core/Holder";
+            let armor_type = "net/minecraft/world/item/equipment/ArmorType";
+            let key = "net/minecraft/resources/ResourceKey";
+            let filterable = "net/minecraft/server/network/Filterable";
+            let book = "net/minecraft/world/item/component/WrittenBookContent";
+            let add3 = format!("(L{holder};L{modifier_class};L{group};)L{builder};");
+
+            fn same(env: &mut JNIEnv, a: &JObject, b: &JObject) -> bool {
+                env.is_same_object(a, b).unwrap()
+            }
+            fn read<'l>(env: &mut JNIEnv<'l>, obj: &JObject, name: &str, ty: &str) -> JObject<'l> {
+                env.call_method(obj, name, format!("()L{ty};"), &[]).unwrap().l().unwrap()
+            }
+            fn entries<'l>(env: &mut JNIEnv<'l>, record: &JObject) -> Vec<JObject<'l>> {
+                let list = read(env, record, "modifiers", "java/util/List");
+                assert!(env.is_instance_of(&list, "com/google/common/collect/ImmutableList").unwrap());
+                let n = env.call_method(&list, "size", "()I", &[]).unwrap().i().unwrap();
+                (0..n)
+                    .map(|i| {
+                        env.call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)])
+                            .unwrap()
+                            .l()
+                            .unwrap()
+                    })
+                    .collect()
+            }
+            let text = env.new_string("armor.test").unwrap();
+            let id = env
+                .call_static_method(
+                    ident,
+                    "withDefaultNamespace",
+                    format!("(Ljava/lang/String;)L{ident};"),
+                    &[JValue::Object(&text)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let add_value = env.get_static_field(op, "ADD_VALUE", format!("L{op};")).unwrap().l().unwrap();
+            let modifier = env
+                .new_object(
+                    modifier_class,
+                    format!("(L{ident};DL{op};)V"),
+                    &[JValue::Object(&id), JValue::Double(2.5), JValue::Object(&add_value)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let held = read(env, &modifier, "id", ident);
+            assert!(same(env, &held, &id));
+            let held = read(env, &modifier, "operation", op);
+            assert!(same(env, &held, &add_value));
+            assert_eq!(env.call_method(&modifier, "amount", "()D", &[]).unwrap().d().unwrap(), 2.5);
+
+            let armor_holder = env
+                .call_static_method(attributes, "$decaf$get$ARMOR", format!("()L{holder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let head = env.get_static_field(group, "HEAD", format!("L{group};")).unwrap().l().unwrap();
+            let b = env
+                .call_static_method(iam, "builder", format!("()L{builder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &b));
+            let chained = env
+                .call_method(
+                    &b,
+                    "add",
+                    &add3,
+                    &[JValue::Object(&armor_holder), JValue::Object(&modifier), JValue::Object(&head)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(same(env, &chained, &b));
+            let built = env
+                .call_method(&b, "build", format!("()L{iam};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let list = entries(env, &built);
+            assert_eq!(list.len(), 1);
+            let shared = env
+                .call_static_method(display, "attributeModifiers", format!("()L{display};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let again = env
+                .call_static_method(display, "attributeModifiers", format!("()L{display};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(same(env, &shared, &again));
+            for (name, ty, want) in [
+                ("attribute", holder, &armor_holder),
+                ("modifier", modifier_class, &modifier),
+                ("slot", group, &head),
+                ("display", display, &shared),
+            ] {
+                let held = read(env, &list[0], name, ty);
+                assert!(same(env, &held, want), "{name}");
+            }
+
+            // ArmorMaterial.createAttributes: defense from the map (0 when absent), toughness,
+            // and knockback only when > 0 (NaN skips it too).
+            let iron = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$ARMOR_EQUIP_IRON",
+                    format!("()L{holder};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let asset = env
+                .call_static_method(
+                    "net/minecraft/world/item/equipment/EquipmentAssets",
+                    "$decaf$get$ROOT_ID",
+                    format!("()L{key};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let helmet = env.get_static_field(armor_type, "HELMET", format!("L{armor_type};")).unwrap().l().unwrap();
+            let chest = env.get_static_field(armor_type, "CHESTPLATE", format!("L{armor_type};")).unwrap().l().unwrap();
+            let map = env.new_object("java/util/HashMap", "()V", &[]).unwrap();
+            let three = env
+                .call_static_method("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[JValue::Int(3)])
+                .unwrap()
+                .l()
+                .unwrap();
+            env.call_method(
+                &map,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Object(&helmet), JValue::Object(&three)],
+            )
+            .unwrap();
+            /// `new ArmorMaterial(15, defense, 9, sound, 2.0F, knockback, null, asset)`.
+            fn material<'l>(
+                env: &mut JNIEnv<'l>,
+                defense: &JObject,
+                sound: &JObject,
+                asset: &JObject,
+                knockback: f32,
+            ) -> JObject<'l> {
+                let armor = "net/minecraft/world/item/equipment/ArmorMaterial";
+                env.new_object(
+                    armor,
+                    "(ILjava/util/Map;ILnet/minecraft/core/Holder;FFLnet/minecraft/tags/TagKey;Lnet/minecraft/resources/ResourceKey;)V",
+                    &[
+                        JValue::Int(15),
+                        JValue::Object(defense),
+                        JValue::Int(9),
+                        JValue::Object(sound),
+                        JValue::Float(2.0),
+                        JValue::Float(knockback),
+                        JValue::Object(&JObject::null()),
+                        JValue::Object(asset),
+                    ],
+                )
+                .unwrap()
+            }
+            let toughness = env
+                .call_static_method(attributes, "$decaf$get$ARMOR_TOUGHNESS", format!("()L{holder};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            let knockback = env
+                .call_static_method(attributes, "$decaf$get$KNOCKBACK_RESISTANCE", format!("()L{holder};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            for (resistance, slot, want) in [
+                (0.0f32, &helmet, vec![(&armor_holder, 3.0), (&toughness, 2.0)]),
+                (f32::NAN, &helmet, vec![(&armor_holder, 3.0), (&toughness, 2.0)]),
+                (0.0f32, &chest, vec![(&armor_holder, 0.0), (&toughness, 2.0)]),
+                (
+                    0.1f32,
+                    &helmet,
+                    vec![(&armor_holder, 3.0), (&toughness, 2.0), (&knockback, f64::from(0.1f32))],
+                ),
+            ] {
+                let m = material(env, &map, &iron, &asset, resistance);
+                let made = env
+                    .call_method(&m, "createAttributes", format!("(L{armor_type};)L{iam};"), &[JValue::Object(slot)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let list = entries(env, &made);
+                assert_eq!(list.len(), want.len());
+                for (entry, (attribute, amount)) in list.iter().zip(want) {
+                    let held = read(env, entry, "attribute", holder);
+                    assert!(same(env, &held, attribute));
+                    let modifier = read(env, entry, "modifier", modifier_class);
+                    assert_eq!(env.call_method(&modifier, "amount", "()D", &[]).unwrap().d().unwrap(), amount);
+                    let held = read(env, &modifier, "operation", op);
+                    assert!(same(env, &held, &add_value));
+                    let held = read(env, entry, "display", display);
+                    assert!(same(env, &held, &shared));
+                    let name = read(env, &modifier, "id", ident);
+                    let name: JString = env
+                        .call_method(&name, "toString", "()Ljava/lang/String;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap()
+                        .into();
+                    let name: String = env.get_string(&name).unwrap().into();
+                    let want = if same(env, slot, &helmet) { "minecraft:armor.helmet" } else { "minecraft:armor.chestplate" };
+                    assert_eq!(name, want);
+                }
+            }
+
+            // Filterable.passThrough and WrittenBookContent.
+            let page = env.new_string("page").unwrap();
+            let title = env
+                .call_static_method(
+                    filterable,
+                    "passThrough",
+                    format!("(Ljava/lang/Object;)L{filterable};"),
+                    &[JValue::Object(&page)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let raw = read(env, &title, "raw", "java/lang/Object");
+            assert!(same(env, &raw, &page));
+            let filtered = read(env, &title, "filtered", "java/util/Optional");
+            let empty = env
+                .call_static_method("java/util/Optional", "empty", "()Ljava/util/Optional;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(same(env, &filtered, &empty));
+            let author = env.new_string("author").unwrap();
+            let pages = env.new_object("java/util/ArrayList", "()V", &[]).unwrap();
+            let ctor = format!("(L{filterable};Ljava/lang/String;ILjava/util/List;Z)V");
+            for generation in [4, -1] {
+                let thrown = env.new_object(
+                    book,
+                    &ctor,
+                    &[
+                        JValue::Object(&title),
+                        JValue::Object(&author),
+                        JValue::Int(generation),
+                        JValue::Object(&pages),
+                        JValue::Bool(1),
+                    ],
+                );
+                assert!(thrown.is_err());
+                assert_eq!(
+                    crate::java_error(env),
+                    format!(
+                        "java.lang.IllegalArgumentException: Generation was {generation}, but must be between 0 and 3"
+                    )
+                );
+            }
+            let written = env
+                .new_object(
+                    book,
+                    &ctor,
+                    &[
+                        JValue::Object(&title),
+                        JValue::Object(&author),
+                        JValue::Int(2),
+                        JValue::Object(&pages),
+                        JValue::Bool(1),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            for (name, ty, want) in [
+                ("title", filterable, &title),
+                ("author", "java/lang/String", &author),
+                ("pages", "java/util/List", &pages),
+            ] {
+                let held = read(env, &written, name, ty);
+                assert!(same(env, &held, want), "{name}");
+            }
+            assert_eq!(env.call_method(&written, "generation", "()I", &[]).unwrap().i().unwrap(), 2);
+            assert!(env.call_method(&written, "resolved", "()Z", &[]).unwrap().z().unwrap());
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 (`entity_data.rs`): `defineId` from a class's own code numbers its pool as
+    /// 26.3's `ClassTreeIdRegistry` does, stores past 254 before throwing, and hands back a real
+    /// `EntityDataAccessor` that holds the exact serializer object (a mod's own, or a vanilla
+    /// constant's carrier). A call from another class is left to the host, and the pool it
+    /// touched is not answered again.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn w1220_entity_data_accessor_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("w1220_entity_data_accessor_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+            let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+            let base = "fixture/entitydata/EntityDataProbe$Base";
+            let child = "fixture/entitydata/EntityDataProbe$Child";
+            let plain = env
+                .new_object("fixture/entitydata/EntityDataProbe$Plain", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let int = env
+                .call_static_method(
+                    "net/minecraft/network/syncher/EntityDataSerializers",
+                    "$decaf$get$INT",
+                    format!("()L{ser};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            fn define<'l>(
+                env: &mut JNIEnv<'l>,
+                class: &str,
+                method: &str,
+                serializer: &JObject,
+            ) -> jni::errors::Result<JObject<'l>> {
+                let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+                let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+                env.call_static_method(class, method, format!("(L{ser};)L{acc};"), &[JValue::Object(serializer)])
+                    .and_then(|v| v.l())
+            }
+            fn id_of(env: &mut JNIEnv, accessor: &JObject) -> i32 {
+                env.call_method(accessor, "id", "()I", &[]).unwrap().i().unwrap()
+            }
+            let mut accessors = Vec::new();
+            for (class, serializer, want) in [(base, &plain, 0), (base, &int, 1), (child, &plain, 2), (child, &int, 3)] {
+                let accessor = define(env, class, "define", serializer).map_err(|_| crate::java_error(env))?;
+                assert!(!is_placeholder(env, &accessor));
+                assert_eq!(id_of(env, &accessor), want);
+                let held = env.call_method(&accessor, "serializer", format!("()L{ser};"), &[]).unwrap().l().unwrap();
+                assert!(env.is_same_object(&held, serializer).unwrap());
+                assert_eq!(env.call_method(&accessor, "hashCode", "()I", &[]).unwrap().i().unwrap(), want);
+                accessors.push(accessor);
+            }
+            fn equals(env: &mut JNIEnv, a: &JObject, b: &JObject) -> bool {
+                env.call_method(a, "equals", "(Ljava/lang/Object;)Z", &[JValue::Object(b)]).unwrap().z().unwrap()
+            }
+            let direct = env
+                .new_object(acc, format!("(IL{ser};)V"), &[JValue::Int(0), JValue::Object(&int)])
+                .map_err(|_| crate::java_error(env))?;
+            assert!(equals(env, &accessors[0], &direct));
+            assert!(!equals(env, &accessors[0], &accessors[1]));
+            assert!(!equals(env, &accessors[0], &JObject::null()));
+            assert!(!equals(env, &accessors[0], &plain));
+            assert!(equals(env, &accessors[1], &accessors[1]));
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            // ClassTreeIdRegistry stores the id before defineId checks it.
+            for want in 4..=254 {
+                let accessor = define(env, child, "define", &plain).map_err(|_| crate::java_error(env))?;
+                assert_eq!(id_of(env, &accessor), want);
+            }
+            for too_big in [255, 256] {
+                assert!(define(env, child, "define", &plain).is_err());
+                assert_eq!(
+                    crate::java_error(env),
+                    format!("java.lang.IllegalArgumentException: Data value id is too big with {too_big}! (Max is 254)")
+                );
+            }
+            // Base's pool from Child's code: not this model's, and Base's pool (and Child's) is
+            // never answered again.
+            let before = with(|s| s.unknown_count());
+            for (class, method) in [(child, "foreign"), (base, "define"), (child, "define")] {
+                let answer = define(env, class, method, &plain);
+                let answered = answer.as_ref().is_ok_and(|a| !is_placeholder(env, a));
+                if answer.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                assert!(!answered, "{class}#{method}");
+            }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
             Ok(())
         })
         .unwrap();

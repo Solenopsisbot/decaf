@@ -1,0 +1,759 @@
+//! JVM-owned 26.3 item values (wave 1220 P4): `AttributeModifier`, `ItemAttributeModifiers` with
+//! its builder, entries and default display, `ArmorMaterial.createAttributes`,
+//! `Filterable.passThrough` and `WrittenBookContent`.
+//!
+//! Every class here is a record (or, for the builder, a class with one Guava field) whose 26.3
+//! canonical constructor is `Record.<init>` followed by straight field stores (`javap -c -p` of the
+//! pinned `server-26.3.jar`; `WrittenBookContent` first checks `0 <= generation <= 3`). So the
+//! JVM object keeps the mod's own references in its real fields, exactly as the game does, and
+//! the accessors read them back: identity, `null`s and the mod's mutable collections included.
+//! Library work (Guava's `ImmutableList.Builder`, `Optional.empty`) is the real library, run
+//! with the state released. Calls that the game makes through other members
+//! (`Display.attributeModifiers()`, `Attributes.ARMOR`, `ArmorType.getSlot`, the record
+//! constructors themselves) go back through their own shim routes, so each is answered or
+//! counted by its own model. A counted placeholder never lands in a record field: the
+//! constructors refuse one, as `equipment.rs` does.
+//!
+//! `equals`, `hashCode`, `toString` and every method not listed here stay with the host, which
+//! counts them for these Java-origin receivers.
+use super::*;
+use jni::objects::{GlobalRef, JValueOwned};
+
+pub(super) const MODIFIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
+const OPERATION: &str = "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation";
+const ATTRIBUTES: &str = "net/minecraft/world/entity/ai/attributes/Attributes";
+pub(super) const IAM: &str = "net/minecraft/world/item/component/ItemAttributeModifiers";
+pub(super) const IAM_BUILDER: &str =
+    "net/minecraft/world/item/component/ItemAttributeModifiers$Builder";
+const ENTRY: &str = "net/minecraft/world/item/component/ItemAttributeModifiers$Entry";
+const DISPLAY: &str = "net/minecraft/world/item/component/ItemAttributeModifiers$Display";
+const DISPLAY_DEFAULT: &str =
+    "net/minecraft/world/item/component/ItemAttributeModifiers$Display$Default";
+pub(super) const FILTERABLE: &str = "net/minecraft/server/network/Filterable";
+pub(super) const BOOK: &str = "net/minecraft/world/item/component/WrittenBookContent";
+const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
+const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
+const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
+const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
+const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
+
+const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
+const MODIFIER_DESC: &str = "Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;";
+const OPERATION_DESC: &str =
+    "Lnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;";
+const GROUP_DESC: &str = "Lnet/minecraft/world/entity/EquipmentSlotGroup;";
+const DISPLAY_DESC: &str = "Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;";
+const LIST_BUILDER_DESC: &str = "Lcom/google/common/collect/ImmutableList$Builder;";
+const IDENTIFIER_DESC: &str = "Lnet/minecraft/resources/Identifier;";
+const FILTERABLE_DESC: &str = "Lnet/minecraft/server/network/Filterable;";
+
+/// `Handles::record` kinds. `0` is "not constructed by these models in this generation".
+pub(super) mod kind {
+    pub(in super::super) const MODIFIER: u8 = 1;
+    pub(in super::super) const BUILDER: u8 = 2;
+    pub(in super::super) const IAM: u8 = 3;
+    pub(in super::super) const ENTRY: u8 = 4;
+    pub(in super::super) const DISPLAY_DEFAULT: u8 = 5;
+    pub(in super::super) const FILTERABLE: u8 = 6;
+    pub(in super::super) const BOOK: u8 = 7;
+    /// `entity_data.rs`'s `EntityDataAccessor`.
+    pub(in super::super) const ACCESSOR: u8 = 8;
+}
+
+type Fields = &'static [(&'static str, &'static str)];
+
+/// A record whose canonical constructor is `Record.<init>` and one `putfield` per component, in
+/// declaration order, and whose accessors are the component names (26.3 `javap -c -p`).
+pub(super) struct Record {
+    pub(super) class: &'static str,
+    pub(super) kind: u8,
+    pub(super) fields: Fields,
+}
+
+pub(super) const RECORDS: &[Record] = &[
+    Record {
+        class: MODIFIER,
+        kind: kind::MODIFIER,
+        fields: &[
+            ("id", IDENTIFIER_DESC),
+            ("amount", "D"),
+            ("operation", OPERATION_DESC),
+        ],
+    },
+    Record {
+        class: IAM,
+        kind: kind::IAM,
+        fields: &[("modifiers", "Ljava/util/List;")],
+    },
+    Record {
+        class: ENTRY,
+        kind: kind::ENTRY,
+        fields: &[
+            ("attribute", HOLDER_DESC),
+            ("modifier", MODIFIER_DESC),
+            ("slot", GROUP_DESC),
+            ("display", DISPLAY_DESC),
+        ],
+    },
+    Record {
+        class: DISPLAY_DEFAULT,
+        kind: kind::DISPLAY_DEFAULT,
+        fields: &[],
+    },
+    Record {
+        class: FILTERABLE,
+        kind: kind::FILTERABLE,
+        fields: &[
+            ("raw", "Ljava/lang/Object;"),
+            ("filtered", "Ljava/util/Optional;"),
+        ],
+    },
+    // The constructor first throws `IllegalArgumentException("Generation was " + g + ", but must
+    // be between 0 and 3")` for `g < 0 || g > 3` (offsets 4..26), after `Record.<init>`.
+    Record {
+        class: BOOK,
+        kind: kind::BOOK,
+        fields: &[
+            ("title", FILTERABLE_DESC),
+            ("author", "Ljava/lang/String;"),
+            ("generation", "I"),
+            ("pages", "Ljava/util/List;"),
+            ("resolved", "Z"),
+        ],
+    },
+];
+
+/// The `(fields)V` descriptor of a canonical constructor.
+pub(super) fn ctor(fields: Fields) -> String {
+    let params: String = fields.iter().map(|&(_, ty)| ty).collect();
+    format!("({params})V")
+}
+
+const ENTRY3: &str = "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;)V";
+const ADD3: &str = "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;";
+const ADD4: &str = "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;)Lnet/minecraft/world/item/component/ItemAttributeModifiers$Builder;";
+const MODIFIER_CTOR: &str = "(Lnet/minecraft/resources/Identifier;DLnet/minecraft/world/entity/ai/attributes/AttributeModifier$Operation;)V";
+
+/// Per-session state: whether the shim surface is the pinned one, and the one
+/// `Display.Default.INSTANCE` (a `private static final` field, reachable only through
+/// `Display.attributeModifiers()` and the 3-argument `Entry` constructor that calls it). The
+/// global reference keeps that object, and so its identity, for the whole session, as the static
+/// field keeps it for the game's.
+///
+/// `entity_surface` is `entity_data.rs`'s pinned-surface check, kept here so the session has
+/// one field for both.
+#[derive(Default)]
+pub(super) struct Session {
+    surface: Option<bool>,
+    display: Option<GlobalRef>,
+    pub(super) entity_surface: Option<bool>,
+}
+
+pub(crate) enum Call<'l> {
+    /// `ItemAttributeModifiers.builder()`: `new Builder()`, through its own constructor route.
+    NewBuilder,
+    /// `Builder.<init>()`: `entries = ImmutableList.builder()` (offsets 4..8).
+    InitBuilder {
+        receiver: JObject<'l>,
+        id: i64,
+        session: u64,
+    },
+    /// `Builder.add(...)`: `entries.add(new Entry(...)); return this` (offsets 0..19 / 0..21).
+    Add {
+        receiver: JObject<'l>,
+        entry: &'static str,
+        operands: Vec<JObject<'l>>,
+    },
+    /// `Builder.build()`: `new ItemAttributeModifiers(entries.build())`.
+    Build { receiver: JObject<'l> },
+    /// `Entry.<init>(holder, modifier, slot)`: `this(holder, modifier, slot,
+    /// Display.attributeModifiers())`.
+    DefaultEntry {
+        receiver: JObject<'l>,
+        id: i64,
+        operands: Vec<JObject<'l>>,
+        session: u64,
+    },
+    /// The first `Display.attributeModifiers()` of the session: `new Display.Default()`.
+    NewDisplay { session: u64 },
+    /// `ArmorMaterial.createAttributes(type)`, offsets 0..139, call by call.
+    CreateAttributes {
+        material: JObject<'l>,
+        armor_type: JObject<'l>,
+    },
+    /// `Filterable.passThrough(value)`: `new Filterable(value, Optional.empty())`.
+    PassThrough { value: JObject<'l> },
+}
+
+/// The host's counted-call total, read with the state borrowed.
+pub(super) fn counted_total(env: &mut JNIEnv) -> Result<usize, Fail> {
+    retrying(env, |state, _| {
+        Ok(state.backend.host().unknown_host_call_count())
+    })
+}
+
+impl<'l> Call<'l> {
+    pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
+        match self {
+            Self::NewBuilder => Ok(env.new_object(IAM_BUILDER, "()V", &[])?),
+            Self::InitBuilder {
+                receiver,
+                id,
+                session,
+            } => {
+                let entries = env
+                    .call_static_method(
+                        "com/google/common/collect/ImmutableList",
+                        "builder",
+                        format!("(){LIST_BUILDER_DESC}"),
+                        &[],
+                    )?
+                    .l()?;
+                retrying(env, |state, env| {
+                    if state.session_id != session
+                        || !state.handles.java_origin(id)
+                        || state.handles.record(id) != 0
+                    {
+                        return Err(Fail::Refuse("stale attribute modifier builder".into()));
+                    }
+                    env.set_field(
+                        &receiver,
+                        "entries",
+                        LIST_BUILDER_DESC,
+                        JValue::Object(&entries),
+                    )?;
+                    state.handles.mark_record(id, kind::BUILDER);
+                    Ok(JObject::null())
+                })
+            }
+            Self::Add {
+                receiver,
+                entry,
+                operands,
+            } => {
+                let args: Vec<_> = operands.iter().map(JValue::Object).collect();
+                // The entry's own constructor route answers or refuses its operands; a counted
+                // one would leave a field-less entry in the list.
+                let before = counted_total(env)?;
+                let made = env.new_object(ENTRY, entry, &args)?;
+                if counted_total(env)? != before {
+                    return Err(Fail::Refuse("attribute modifier entry was counted".into()));
+                }
+                let entries = env
+                    .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
+                    .l()?;
+                if entries.is_null() {
+                    return Err(Fail::Refuse(
+                        "attribute modifier builder lost its entries".into(),
+                    ));
+                }
+                env.call_method(
+                    &entries,
+                    "add",
+                    format!("(Ljava/lang/Object;){LIST_BUILDER_DESC}"),
+                    &[JValue::Object(&made)],
+                )?;
+                Ok(receiver)
+            }
+            Self::Build { receiver } => {
+                let entries = env
+                    .get_field(&receiver, "entries", LIST_BUILDER_DESC)?
+                    .l()?;
+                if entries.is_null() {
+                    return Err(Fail::Refuse(
+                        "attribute modifier builder lost its entries".into(),
+                    ));
+                }
+                let list = env
+                    .call_method(
+                        &entries,
+                        "build",
+                        "()Lcom/google/common/collect/ImmutableList;",
+                        &[],
+                    )?
+                    .l()?;
+                let before = counted_total(env)?;
+                let built = env.new_object(IAM, "(Ljava/util/List;)V", &[JValue::Object(&list)])?;
+                if counted_total(env)? != before {
+                    return Err(Fail::Refuse(
+                        "attribute modifiers record was counted".into(),
+                    ));
+                }
+                Ok(built)
+            }
+            Self::DefaultEntry {
+                receiver,
+                id,
+                operands,
+                session,
+            } => {
+                let display = env
+                    .call_static_method(
+                        DISPLAY,
+                        "attributeModifiers",
+                        format!("(){DISPLAY_DESC}"),
+                        &[],
+                    )?
+                    .l()?;
+                retrying(env, |state, env| {
+                    if state.session_id != session
+                        || !state.handles.java_origin(id)
+                        || state.handles.record(id) != 0
+                    {
+                        return Err(Fail::Refuse("stale attribute modifier entry".into()));
+                    }
+                    let fields = [
+                        ("attribute", HOLDER_DESC, &operands[0]),
+                        ("modifier", MODIFIER_DESC, &operands[1]),
+                        ("slot", GROUP_DESC, &operands[2]),
+                        ("display", DISPLAY_DESC, &display),
+                    ];
+                    for (name, ty, value) in fields {
+                        env.set_field(&receiver, name, ty, JValue::Object(value))?;
+                    }
+                    state.handles.mark_record(id, kind::ENTRY);
+                    Ok(JObject::null())
+                })
+            }
+            Self::NewDisplay { session } => {
+                let made = env.new_object(DISPLAY_DEFAULT, "()V", &[])?;
+                retrying(env, |state, env| {
+                    if state.session_id != session {
+                        return Err(Fail::Refuse("stale attribute display".into()));
+                    }
+                    // Two first calls can race on worker threads: the first one stored wins,
+                    // as the class initializer runs once.
+                    if let Some(existing) = &state.item_values.display {
+                        return Ok(env.new_local_ref(existing.as_obj())?);
+                    }
+                    state.item_values.display = Some(env.new_global_ref(&made)?);
+                    Ok(env.new_local_ref(&made)?)
+                })
+            }
+            Self::CreateAttributes {
+                material,
+                armor_type,
+            } => {
+                let before = counted_total(env)?;
+                // 0..20: defense.getOrDefault(type, Integer.valueOf(0)).intValue()
+                let defense = env
+                    .get_field(&material, "defense", "Ljava/util/Map;")?
+                    .l()?;
+                if defense.is_null() {
+                    return Err(Fail::Refuse("armor material without a defense map".into()));
+                }
+                let zero = env
+                    .call_static_method(
+                        "java/lang/Integer",
+                        "valueOf",
+                        "(I)Ljava/lang/Integer;",
+                        &[JValue::Int(0)],
+                    )?
+                    .l()?;
+                let boxed = env
+                    .call_method(
+                        &defense,
+                        "getOrDefault",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[JValue::Object(&armor_type), JValue::Object(&zero)],
+                    )?
+                    .l()?;
+                // A null or non-Integer value throws (NullPointerException, ClassCastException)
+                // with JDK-built messages: refused rather than imitated.
+                if boxed.is_null() || !env.is_instance_of(&boxed, "java/lang/Integer")? {
+                    return Err(Fail::Refuse("armor defense is not an Integer".into()));
+                }
+                let defense = env.call_method(&boxed, "intValue", "()I", &[])?.i()?;
+                // 21..46
+                let builder = env
+                    .call_static_method(IAM, "builder", format!("()L{IAM_BUILDER};"), &[])?
+                    .l()?;
+                let slot = env
+                    .call_method(&armor_type, "getSlot", format!("()L{SLOT};"), &[])?
+                    .l()?;
+                let group = env
+                    .call_static_method(
+                        GROUP,
+                        "bySlot",
+                        format!("(L{SLOT};){GROUP_DESC}"),
+                        &[JValue::Object(&slot)],
+                    )?
+                    .l()?;
+                let name = env
+                    .call_method(&armor_type, "getName", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                // `"armor." + name` (StringConcatFactory recipe "armor.\u0001"): a new string with
+                // `String.valueOf(name)` appended.
+                let name = env
+                    .call_static_method(
+                        "java/lang/String",
+                        "valueOf",
+                        "(Ljava/lang/Object;)Ljava/lang/String;",
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+                let prefix: JObject = env.new_string("armor.")?.into();
+                let text = env
+                    .call_method(
+                        &prefix,
+                        "concat",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+                let id = env
+                    .call_static_method(
+                        IDENTIFIER,
+                        "withDefaultNamespace",
+                        format!("(Ljava/lang/String;){IDENTIFIER_DESC}"),
+                        &[JValue::Object(&text)],
+                    )?
+                    .l()?;
+                let add_value = env
+                    .get_static_field(OPERATION, "ADD_VALUE", OPERATION_DESC)?
+                    .l()?;
+                let toughness = env.get_field(&material, "toughness", "F")?.f()?;
+                let knockback = env.get_field(&material, "knockbackResistance", "F")?.f()?;
+                // 48..71 ARMOR, 72..98 ARMOR_TOUGHNESS, then 99..105 `fcmpl; ifle`: a NaN or a
+                // value <= 0 skips KNOCKBACK_RESISTANCE.
+                let rows = [
+                    ("ARMOR", f64::from(defense), true),
+                    ("ARMOR_TOUGHNESS", f64::from(toughness), true),
+                    (
+                        "KNOCKBACK_RESISTANCE",
+                        f64::from(knockback),
+                        knockback > 0.0,
+                    ),
+                ];
+                for (field, amount, present) in rows {
+                    if !present {
+                        continue;
+                    }
+                    let holder = env
+                        .call_static_method(
+                            ATTRIBUTES,
+                            format!("$decaf$get${field}"),
+                            format!("(){HOLDER_DESC}"),
+                            &[],
+                        )?
+                        .l()?;
+                    let modifier = env.new_object(
+                        MODIFIER,
+                        MODIFIER_CTOR,
+                        &[
+                            JValue::Object(&id),
+                            JValue::Double(amount),
+                            JValue::Object(&add_value),
+                        ],
+                    )?;
+                    env.call_method(
+                        &builder,
+                        "add",
+                        ADD3,
+                        &[
+                            JValue::Object(&holder),
+                            JValue::Object(&modifier),
+                            JValue::Object(&group),
+                        ],
+                    )?;
+                }
+                let built = env
+                    .call_method(&builder, "build", format!("()L{IAM};"), &[])?
+                    .l()?;
+                // Each step answered for itself; one that was counted made a value this record
+                // may now hold (a counted name's `null`): the whole call is then not exact.
+                if counted_total(env)? != before {
+                    return Err(Fail::Refuse(
+                        "armor attributes built from a counted value".into(),
+                    ));
+                }
+                Ok(built)
+            }
+            Self::PassThrough { value } => {
+                let empty = env
+                    .call_static_method(
+                        "java/util/Optional",
+                        "empty",
+                        "()Ljava/util/Optional;",
+                        &[],
+                    )?
+                    .l()?;
+                Ok(env.new_object(
+                    FILTERABLE,
+                    "(Ljava/lang/Object;Ljava/util/Optional;)V",
+                    &[JValue::Object(&value), JValue::Object(&empty)],
+                )?)
+            }
+        }
+    }
+}
+
+impl State {
+    /// The pinned shim classes, checked once per session (`Carriers.isItemValueSurface`).
+    fn item_value_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
+        if let Some(known) = self.item_values.surface {
+            return Ok(known);
+        }
+        let known = env
+            .call_static_method("decaf/rt/Carriers", "isItemValueSurface", "()Z", &[])?
+            .z()?;
+        self.item_values.surface = Some(known);
+        Ok(known)
+    }
+
+    /// One record operand of declared type `ty`, unboxed for a primitive. A reference keeps the
+    /// mod's own Java object; a counted placeholder is refused, never stored.
+    pub(super) fn record_operand<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        args: &JObjectArray,
+        index: i32,
+        ty: &str,
+    ) -> Result<JValueOwned<'l>, Fail> {
+        let arg = env.get_object_array_element(args, index)?;
+        let (class, unbox, sig) = match ty {
+            "I" => ("java/lang/Integer", "intValue", "()I"),
+            "D" => ("java/lang/Double", "doubleValue", "()D"),
+            "F" => ("java/lang/Float", "floatValue", "()F"),
+            "Z" => ("java/lang/Boolean", "booleanValue", "()Z"),
+            _ => {
+                if arg.is_null() {
+                    return Ok(JValueOwned::Object(arg));
+                }
+                if !self.is_instance_of(env, &arg, &ty[1..ty.len() - 1])? {
+                    return Err(Fail::Refuse("invalid record operand".into()));
+                }
+                let value = self.decode_value(env, &arg, ty)?;
+                Door::Host.refuse_placeholder_arguments(&[value])?;
+                return Ok(JValueOwned::Object(arg));
+            }
+        };
+        if arg.is_null() || !self.is_instance_of(env, &arg, class)? {
+            return Err(Fail::Refuse("invalid record operand".into()));
+        }
+        Ok(env.call_method(arg, unbox, sig, &[])?)
+    }
+
+    pub(super) fn item_value_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        let owner = r.owner.as_str();
+        if !matches!(
+            owner,
+            MODIFIER
+                | IAM
+                | IAM_BUILDER
+                | ENTRY
+                | DISPLAY
+                | DISPLAY_DEFAULT
+                | FILTERABLE
+                | BOOK
+                | ARMOR
+        ) || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return Ok(None);
+        }
+        if owner == ARMOR && r.name != "createAttributes" {
+            // equipment.rs owns every other ArmorMaterial member.
+            return Ok(None);
+        }
+        if !self.item_value_surface(env)? {
+            return Ok(None);
+        }
+        let args = args.filter(|a| !a.is_null());
+        let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
+        let name = r.name.as_str();
+        let desc = r.descriptor.as_str();
+        if route.kind == RouteKind::Static {
+            if !recv.is_null() {
+                return Ok(None);
+            }
+            let answer = if owner == IAM
+                && name == "builder"
+                && desc == format!("()L{IAM_BUILDER};")
+                && arity == 0
+            {
+                Produced::ItemValue(Call::NewBuilder)
+            } else if owner == DISPLAY
+                && name == "attributeModifiers"
+                && desc == format!("(){DISPLAY_DESC}")
+                && arity == 0
+            {
+                match &self.item_values.display {
+                    Some(display) => Produced::GlobalObject(env.new_local_ref(display.as_obj())?),
+                    None => Produced::ItemValue(Call::NewDisplay {
+                        session: self.session_id,
+                    }),
+                }
+            } else if owner == FILTERABLE
+                && name == "passThrough"
+                && desc == format!("(Ljava/lang/Object;){FILTERABLE_DESC}")
+                && arity == 1
+            {
+                let value = self
+                    .record_operand(env, args.unwrap(), 0, "Ljava/lang/Object;")?
+                    .l()?;
+                Produced::ItemValue(Call::PassThrough { value })
+            } else {
+                return Ok(None);
+            };
+            self.backend.host_calls += 1;
+            return Ok(Some(answer));
+        }
+        let Some(receiver) = receiver else {
+            return Ok(None);
+        };
+        if route.kind != RouteKind::Virtual
+            || !java_allocated(receiver)
+            || !self.is_instance_of(env, recv, owner)?
+        {
+            return Ok(None);
+        }
+        let Some(id) = self
+            .handles
+            .id(receiver)
+            .filter(|id| self.handles.java_origin(*id))
+        else {
+            return Ok(None);
+        };
+        let made = self.handles.record(id);
+        let answer = if owner == ARMOR {
+            // createAttributes reads the record's own fields: only one the equipment
+            // constructor populated in this generation.
+            if desc != format!("(L{ARMOR_TYPE};)L{IAM};")
+                || arity != 1
+                || !self.handles.equipment(id)
+            {
+                return Ok(None);
+            }
+            let armor_type = env.get_object_array_element(args.unwrap(), 0)?;
+            if armor_type.is_null() || !self.is_instance_of(env, &armor_type, ARMOR_TYPE)? {
+                return Ok(None);
+            }
+            let value = self.decode_value(env, &armor_type, &format!("L{ARMOR_TYPE};"))?;
+            Door::Host.refuse_placeholder_arguments(&[value])?;
+            Produced::ItemValue(Call::CreateAttributes {
+                material: env.new_local_ref(recv)?,
+                armor_type,
+            })
+        } else if route.is_constructor {
+            if made != 0 {
+                return Ok(None);
+            }
+            if owner == IAM_BUILDER && desc == "()V" && arity == 0 {
+                Produced::ItemValue(Call::InitBuilder {
+                    receiver: env.new_local_ref(recv)?,
+                    id,
+                    session: self.session_id,
+                })
+            } else if owner == ENTRY && desc == ENTRY3 && arity == 3 {
+                let mut operands = Vec::with_capacity(3);
+                for (i, ty) in [HOLDER_DESC, MODIFIER_DESC, GROUP_DESC]
+                    .into_iter()
+                    .enumerate()
+                {
+                    operands.push(self.record_operand(env, args.unwrap(), i as i32, ty)?.l()?);
+                }
+                Produced::ItemValue(Call::DefaultEntry {
+                    receiver: env.new_local_ref(recv)?,
+                    id,
+                    operands,
+                    session: self.session_id,
+                })
+            } else if let Some(record) = RECORDS.iter().find(|record| record.class == owner)
+                && desc == ctor(record.fields)
+                && arity == record.fields.len()
+            {
+                let mut values = Vec::with_capacity(arity);
+                for (i, &(_, ty)) in record.fields.iter().enumerate() {
+                    values.push(self.record_operand(env, args.unwrap(), i as i32, ty)?);
+                }
+                if owner == BOOK {
+                    let generation = values[2].borrow().i()?;
+                    if !(0..=3).contains(&generation) {
+                        self.backend.host_calls += 1;
+                        return Err(Fail::Throw {
+                            class: "java/lang/IllegalArgumentException".into(),
+                            message: Some(format!(
+                                "Generation was {generation}, but must be between 0 and 3"
+                            )),
+                        });
+                    }
+                }
+                for (&(field, ty), value) in record.fields.iter().zip(&values) {
+                    env.set_field(recv, field, ty, value.borrow())?;
+                }
+                self.handles.mark_record(id, record.kind);
+                Produced::Value(Value::Void, Arc::clone(&route.result))
+            } else {
+                return Ok(None);
+            }
+        } else if made == kind::BUILDER && owner == IAM_BUILDER {
+            if name == "add" && (desc == ADD3 && arity == 3 || desc == ADD4 && arity == 4) {
+                let mut operands = Vec::with_capacity(arity);
+                for i in 0..arity {
+                    operands.push(env.get_object_array_element(args.unwrap(), i as i32)?);
+                }
+                let entry = if arity == 3 { ENTRY3 } else { ENTRY4 };
+                Produced::ItemValue(Call::Add {
+                    receiver: env.new_local_ref(recv)?,
+                    entry,
+                    operands,
+                })
+            } else if name == "build" && desc == format!("()L{IAM};") && arity == 0 {
+                Produced::ItemValue(Call::Build {
+                    receiver: env.new_local_ref(recv)?,
+                })
+            } else {
+                return Ok(None);
+            }
+        } else if let Some(record) = RECORDS
+            .iter()
+            .find(|record| record.class == owner && record.kind == made)
+            && arity == 0
+            && let Some(&(field, ty)) = record
+                .fields
+                .iter()
+                .find(|&&(field, ty)| field == name && desc == format!("(){ty}"))
+        {
+            read_field(env, recv, field, ty, route)?
+        } else {
+            return Ok(None);
+        };
+        self.backend.host_calls += 1;
+        Ok(Some(answer))
+    }
+}
+
+const ENTRY4: &str = "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/ai/attributes/AttributeModifier;Lnet/minecraft/world/entity/EquipmentSlotGroup;Lnet/minecraft/world/item/component/ItemAttributeModifiers$Display;)V";
+
+/// A record component read back from the JVM field: the stored reference itself, or the
+/// primitive as the host's value.
+pub(super) fn read_field<'l>(
+    env: &mut JNIEnv<'l>,
+    recv: &JObject,
+    field: &str,
+    ty: &str,
+    route: &Route,
+) -> Result<Produced<'l>, Fail> {
+    let v = env.get_field(recv, field, ty)?;
+    Ok(if ty.starts_with('L') {
+        Produced::GlobalObject(v.l()?)
+    } else {
+        let value = match ty {
+            "I" => Value::Int(v.i()?),
+            "Z" => Value::Int(i32::from(v.z()?)),
+            "F" => Value::Float(f64::from(v.f()?)),
+            "D" => Value::Float(v.d()?),
+            _ => return Err(Fail::Refuse("unsupported record component".into())),
+        };
+        Produced::Value(value, Arc::clone(&route.result))
+    })
+}

@@ -29,6 +29,9 @@ struct Slot {
     deferred_lookup: bool,
     /// An equipment constructor populated every field in this generation.
     equipment: bool,
+    /// The JVM-owned item or entity value (`item_values::Kind`, `0` for none) whose canonical
+    /// constructor populated every field in this generation.
+    record: u8,
 }
 
 /// What makes two host values one Java object, as a reverse-index key.
@@ -221,6 +224,24 @@ impl Handles {
         }
     }
 
+    /// The [`Slot::record`] kind of a Java-origin handle in this generation, `0` for none.
+    pub(super) fn record(&self, id: i64) -> u8 {
+        self.slots
+            .get(id as u32 as usize)
+            .and_then(|slot| slot.as_ref())
+            .filter(|slot| slot.live == id && slot.java_origin)
+            .map_or(0, |slot| slot.record)
+    }
+
+    pub(super) fn mark_record(&mut self, id: i64, kind: u8) {
+        if let Some(Some(slot)) = self.slots.get_mut(id as u32 as usize)
+            && slot.live == id
+            && slot.java_origin
+        {
+            slot.record = kind;
+        }
+    }
+
     pub(super) fn can_defer_lookup(&self, id: i64) -> bool {
         self.slots
             .get(id as u32 as usize)
@@ -258,6 +279,7 @@ impl Handles {
             java_origin,
             deferred_lookup: false,
             equipment: false,
+            record: 0,
         });
         previous
     }

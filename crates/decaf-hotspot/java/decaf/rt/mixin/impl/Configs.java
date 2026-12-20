@@ -306,6 +306,7 @@ final class Configs {
         Set<String> interfaces = new LinkedHashSet<>();
         try {
             ClassModel model = CLASS_FILE.parse(Service.classBytes(name));
+            if (touchesSyncedData(model)) GameMixins.markSyncedData(target);
             // An accessor/invoker mixin is itself an interface added to its targets.
             if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0) interfaces.add(name.replace('.', '/'));
             for (var iface : model.interfaces()) interfaces.add(iface.asInternalName());
@@ -316,6 +317,54 @@ final class Configs {
             throw new IllegalStateException("Cannot inspect filtered mixin " + modId + " " + name + " " + target, e);
         }
         if (!interfaces.isEmpty()) missing.add(new GameMixins.Missing(modId, name, target, Set.copyOf(interfaces)));
+    }
+
+    /**
+     * Whether a game-target mixin can change its targets' synchronized-data id pool
+     * (SynchedEntityData.defineId numbers ids per class through the private
+     * ClassTreeIdRegistry, from the nearest superclass that defined one). It can if it names
+     * {@code SynchedEntityData.defineId} or {@code ClassTreeIdRegistry}, or if an annotation
+     * selects the target's static initializer ({@code "<clinit>"}). Never applied on HotSpot,
+     * such a mixin would leave the game's pool differing from the captured 26.3 table.
+     */
+    static boolean touchesSyncedData(ClassModel model) {
+        for (var entry : model.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.MemberRefEntry ref
+                    && ref.owner().asInternalName().equals("net/minecraft/network/syncher/SynchedEntityData")
+                    && ref.name().equalsString("defineId")) return true;
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry type
+                    && type.asInternalName().equals("net/minecraft/util/ClassTreeIdRegistry")) return true;
+        }
+        for (var method : model.methods()) {
+            for (var element : method) {
+                if (element instanceof java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute a
+                        && selectsClinit(a.annotations())) return true;
+                if (element instanceof java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute a
+                        && selectsClinit(a.annotations())) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean selectsClinit(List<Annotation> annotations) {
+        for (var annotation : annotations) {
+            for (var pair : annotation.elements()) {
+                if (selectsClinit(pair.value())) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean selectsClinit(AnnotationValue value) {
+        return switch (value) {
+            case AnnotationValue.OfString text -> text.stringValue().contains("<clinit>");
+            case AnnotationValue.OfArray array -> {
+                for (var item : array.values()) if (selectsClinit(item)) yield true;
+                yield false;
+            }
+            case AnnotationValue.OfAnnotation nested -> selectsClinit(List.of(nested.annotation()));
+            default -> false;
+        };
     }
 
     private static void soft(List<Annotation> annotations, Set<String> interfaces) {
