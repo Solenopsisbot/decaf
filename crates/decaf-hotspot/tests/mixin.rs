@@ -106,7 +106,16 @@ impl Runtime {
                     .is_some_and(|n| n.starts_with(prefix))
             })
         });
-        let dirs = ["", "sandbox", "fabric", "mixin", "mixin/impl", "logging"];
+        // `island`: the Fabric loader prepares and builds the launch's game-class island (I2).
+        let dirs = [
+            "",
+            "sandbox",
+            "fabric",
+            "mixin",
+            "mixin/impl",
+            "logging",
+            "island",
+        ];
         let sources: Vec<PathBuf> = dirs
             .into_iter()
             .chain(logging.then_some("logging/impl"))

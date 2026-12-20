@@ -1265,6 +1265,42 @@ class HookBase { }
             ctx.shape_route(&move_call, Some(&island_shape), &text),
             Count
         );
+        // A host shape is no island operand: with the entry open it still counts (the island
+        // cannot take a host `VoxelShape`, and the model must not answer a blocked call).
+        let host_shape = crate::voxel_shape::block_shape();
+        assert_eq!(
+            ctx.shape_route(&move_call, Some(&host_shape), &zeros),
+            Count,
+            "host shape receiver, entry open"
+        );
+        drop(session);
+
+        // An Island route that reaches `dispatch` (any caller but the bridge's door) counts even
+        // where the model's answer is no shape, which the P9 backstop on host `VoxelShape`
+        // answers would not catch: `BooleanOp.apply` on a host constant, its entry open.
+        const BOOLEAN_OP: &str = super::BOOLEAN_OP;
+        let apply = shape_call(BOOLEAN_OP, "apply", "(ZZ)Z");
+        let apply_entry = format!("{BOOLEAN_OP}.apply(ZZ)Z");
+        let Some(jar) = mixin_jar("route-apply", "ShapesHook", SHAPES_HOOK) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new();
+        assert!(host.set_island_report(island_report(IslandStatus::Open, &[&apply_entry])));
+        let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let or = Value::Host(crate::host_ref::HostRef::new(
+            crate::host_ref::HostKind::BooleanOp,
+            "OR".to_owned(),
+        ));
+        let bits = [Value::Int(1), Value::Int(0)];
+        assert_eq!(ctx.shape_route(&apply, Some(&or), &bits), Island);
+        let before = ctx.host_for_test().unknown_host_call_count();
+        let answer = ctx.call_member(Access::Interface, apply.clone(), Some(&or), &bits);
+        assert!(
+            ctx.host_for_test().unknown_host_call_count() > before,
+            "apply through dispatch answered {answer:?}"
+        );
         drop(session);
 
         // `BaseEntityBlock.box` resolves to `Block.box`: its entry is `Block`'s
