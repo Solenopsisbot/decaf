@@ -5,6 +5,7 @@
 
 use super::*;
 
+mod bases;
 pub(crate) mod created;
 mod hooks;
 mod mixins;
@@ -33,7 +34,15 @@ const MAX_DYED_STATES: usize = 512;
 /// type. A mod field is read at its declaring depth in the receiver's own
 /// superclass chain. A captured static needs no new JVM field access.
 pub enum PropertySource {
-    Static { depth: usize, field: MethodRef },
+    Static {
+        depth: usize,
+        field: MethodRef,
+    },
+    /// A `public static final` field declared on a mod class outside the
+    /// receiver's chain. Read only from an already initialized class.
+    Foreign {
+        field: MethodRef,
+    },
     Captured(Value),
 }
 
@@ -42,13 +51,22 @@ pub(crate) struct JvmBlockOwner {
     block: HostRef,
     vanilla_base: String,
     inherits_getter: bool,
+    /// A selected handler may replace whatever registerDefaultState stores.
     register_hook: bool,
+    /// The default the vanilla constructor chain registered is known exactly
+    /// (pinned per base) and no unanswered write has replaced it since.
     known_initial: bool,
+    /// The last registerDefaultState was answered exactly; its state is in
+    /// `block_default_states`.
+    written: bool,
 }
 
 impl JvmBlockOwner {
+    /// Whether `defaultBlockState()` and the registered default are known:
+    /// never under a live hook, otherwise the pinned constructor default or
+    /// the last exactly answered explicit write.
     pub(crate) fn default_known(&self) -> bool {
-        !self.register_hook || self.known_initial
+        !self.register_hook && (self.known_initial || self.written)
     }
 }
 
@@ -58,6 +76,7 @@ pub struct BlockDeclaration {
     inherits_getter: bool,
     register_hook: bool,
     conditional_property: Option<String>,
+    guarded_unknown: bool,
     fields: Vec<PropertySource>,
 }
 
@@ -72,7 +91,8 @@ impl BlockDeclaration {
         let Some(owner) = java_block(&self.owner) else {
             return false;
         };
-        if (properties.is_empty() && self.vanilla_base != BLOCK_CLASS)
+        if (properties.is_empty()
+            && !bases::base(&self.vanilla_base).is_some_and(|b| b.properties.is_empty()))
             || properties.len() != self.fields.len()
             || host.jvm_block_owners.contains_key(owner)
             || host.block_state_properties.contains_key(owner)
@@ -89,7 +109,7 @@ impl BlockDeclaration {
                 return false;
             };
             match source {
-                PropertySource::Static { field, .. }
+                PropertySource::Static { field, .. } | PropertySource::Foreign { field }
                     if field.descriptor != format!("L{PROPERTY};")
                         && property
                             .class()
@@ -115,23 +135,31 @@ impl BlockDeclaration {
         if size > MAX_STATES && !dyed {
             return false;
         }
+        // The guarded registerDefaultState handler returns at once for a
+        // state without its property, and no state of this owner has a
+        // property of that name: every write stores exactly its argument.
+        let noop = self
+            .conditional_property
+            .as_ref()
+            .is_some_and(|name| !rows.contains_key(name));
+        if self.guarded_unknown && !noop {
+            return false;
+        }
+        let register_hook = self.register_hook && !noop;
+        // The state the vanilla constructor chain registers, as overrides of
+        // any(). A base constructor sets these properties on any(); a
+        // definition without one of them throws in the real game.
+        let mut initial = BTreeMap::new();
         // TurtleEggBlock.<init> applies HATCH=0 and EGGS=1 to any().
         // Both are the first values. Preserve any subclass properties.
         if self.vanilla_base == TURTLE_EGG {
             for (field, first) in [("HATCH", "0"), ("EGGS", "1")] {
-                if !rows.values().any(|info| {
+                let Some((name, _)) = rows.iter().find(|(_, info)| {
                     info.field == field && info.kind == "integer" && info.values[0] == first
-                }) {
+                }) else {
                     return false;
-                }
-            }
-            if !self.register_hook {
-                host.block_default_states.insert(
-                    owner.to_owned(),
-                    rows.iter()
-                        .map(|(name, info)| (name.clone(), info.values[0].clone()))
-                        .collect(),
-                );
+                };
+                initial.insert(name.clone(), first.to_owned());
             }
         }
         if self.vanilla_base == FENCE {
@@ -146,21 +174,26 @@ impl BlockDeclaration {
             {
                 return false;
             }
-            if !self.register_hook {
-                host.block_default_states.insert(
-                    owner.to_owned(),
-                    rows.keys()
-                        .map(|name| (name.clone(), "false".to_owned()))
-                        .collect(),
-                );
-            }
+            initial = rows
+                .keys()
+                .map(|name| (name.clone(), "false".to_owned()))
+                .collect();
         }
-        let known_initial = matches!(
-            self.vanilla_base.as_str(),
-            BLOCK_CLASS | "net/minecraft/world/level/block/HorizontalDirectionalBlock"
-        ) && self
-            .conditional_property
-            .is_some_and(|name| !rows.contains_key(&name));
+        let base = bases::base(&self.vanilla_base);
+        for &(field, value) in base.map_or(&[][..], |b| b.default) {
+            let Some((name, _)) = rows
+                .iter()
+                .find(|(_, info)| info.field == field && info.values.iter().any(|v| v == value))
+            else {
+                return false;
+            };
+            initial.insert(name.clone(), value.to_owned());
+        }
+        let known_initial = !register_hook
+            && (base.is_some() || matches!(self.vanilla_base.as_str(), TURTLE_EGG | FENCE));
+        if known_initial && !initial.is_empty() {
+            host.block_default_states.insert(owner.to_owned(), initial);
+        }
         host.block_state_properties.insert(owner.to_owned(), rows);
         host.jvm_block_owners.insert(
             owner.to_owned(),
@@ -168,8 +201,9 @@ impl BlockDeclaration {
                 block: self.owner,
                 vanilla_base: self.vanilla_base,
                 inherits_getter: self.inherits_getter,
-                register_hook: self.register_hook,
+                register_hook,
                 known_initial,
+                written: false,
             },
         );
         true
@@ -242,6 +276,11 @@ fn declaration_fields(
             fields = declaration_fields(host, classes, depth + 1, inherited)?;
         } else if call.owner == TURTLE_EGG {
             fields = inherited_eggs(host)?;
+        } else if let Some(base) =
+            bases::base(&call.owner).filter(|base| !base.properties.is_empty())
+        {
+            // The immediate vanilla super declares exactly these (javap).
+            fields = bases::fields(host, base)?;
         } else if !vanilla_block_state_definers::is_block_class(&call.owner)
             || vanilla_block_state_definers::adds_properties(&call.owner)
         {
@@ -302,8 +341,11 @@ fn property_source(
     }
     // An explicit vanilla owner uses exactly the same descriptor, identity
     // and shadow checks as get_static. No additional alias table.
-    if let Some(value) = host.block_property_alias(field) {
+    if let Some(value) = bases::alias(host, field) {
         return Some(PropertySource::Captured(value));
+    }
+    if !classes.iter().any(|c| c.name == field.owner) {
+        return foreign_source(host, field);
     }
     // A field found on an interface could shadow one on the superclass.
     // Do not treat such a lookup as an inherited class field.
@@ -361,8 +403,43 @@ fn property_source(
         owner: classes.last()?.super_name.clone(),
         ..field.clone()
     };
-    host.block_property_alias(&inherited)
-        .map(PropertySource::Captured)
+    bases::alias(host, &inherited).map(PropertySource::Captured)
+}
+
+/// A shared holder class: `getstatic Holder.P` where `Holder` is a mod class
+/// outside the receiver's chain that declares `P` itself, `public static
+/// final` (JVMS 5.4.3.2 finds it there first). Being final, the value the
+/// mod's createBlockStateDefinition read at Block.<init> 29 is the one the
+/// bridge reads, provided the class was already initialized: in the real
+/// game that read would run the holder's initializer, and Decaf runs no mod
+/// code on this path, so the bridge declines an uninitialized holder.
+fn foreign_source(host: &StdHost, field: &MethodRef) -> Option<PropertySource> {
+    if [
+        "net/minecraft/",
+        "com/mojang/",
+        "java/",
+        "javax/",
+        "jdk/",
+        "sun/",
+    ]
+    .iter()
+    .any(|prefix| field.owner.starts_with(prefix))
+    {
+        return None;
+    }
+    let class = host.linked_classes.get(&field.owner)?;
+    if !class.meta.reparsable
+        || class.name != field.owner
+        || !host.pack_mixin_configs(&field.owner).is_empty()
+        || !class.fields.iter().any(|f| {
+            f.name == field.name && f.descriptor == field.descriptor && f.access & 0x19 == 0x19
+        })
+    {
+        return None;
+    }
+    Some(PropertySource::Foreign {
+        field: field.clone(),
+    })
 }
 
 const TURTLE_EGG: &str = "net/minecraft/world/level/block/TurtleEggBlock";
@@ -412,6 +489,10 @@ const CHEST_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour
 /// class table confirms that AbstractChestBlock adds no properties.
 /// This grants only the block state projection, never a Supplier call,
 /// constructor result, inferred registration or initial default state.
+///
+/// DoorBlock(BlockSetType, Properties), ShulkerBoxBlock(DyeColor, Properties)
+/// and StainedGlassBlock(DyeColor, Properties) take the Properties second; their
+/// whole constructor chains are pinned in [`bases`].
 pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
     if ctor.name != "<init>" {
         return false;
@@ -420,9 +501,25 @@ pub fn declaration_constructor(ctor: &MethodRef, args: &[Value]) -> bool {
         (CHEST, CHEST_CTOR, [_, Value::Host(h)]) => {
             matches!(h.kind(), HostKind::Callback | HostKind::JarObject)
         }
+        (bases::DOOR, bases::DOOR_CTOR, [_, _])
+        | (bases::SHULKER | bases::STAINED_GLASS, bases::DYED_CTOR, [_, _]) => true,
         (owner, PROPS_CTOR, [_]) => owner != CHEST,
         _ => false,
     }
+}
+
+/// Whether this declaration constructor is AbstractChestBlock's, whose second
+/// argument the bridge must check is a live Supplier.
+pub fn chest_constructor(ctor: &MethodRef) -> bool {
+    ctor.owner == CHEST && ctor.descriptor == CHEST_CTOR
+}
+
+/// The argument holding the Properties of a [`declaration_constructor`].
+fn properties_argument(ctor: &MethodRef) -> usize {
+    usize::from(matches!(
+        ctor.descriptor.as_str(),
+        bases::DOOR_CTOR | bases::DYED_CTOR
+    ))
 }
 
 impl HostContext<'_, '_> {
@@ -443,7 +540,7 @@ impl HostContext<'_, '_> {
             return None;
         };
         let (mut class, number) = jar_object::parse_key(block.key())?;
-        let builder = args.first()?;
+        let builder = args.get(properties_argument(ctor))?;
         if block.kind() != HostKind::JarObject
             || number.len() < 2
             || !number.starts_with('0')
@@ -495,13 +592,14 @@ impl HostContext<'_, '_> {
         {
             return None;
         }
-        let fields = if ctor.owner == BLOCK_CLASS
-            && selected.is_none()
+        let fields = if selected.is_none()
             && !classes.is_empty()
-            && !self.runtime.has_mixin_for_target(BLOCK_CLASS)
+            && let Some(base) = bases::base(&ctor.owner)
         {
-            // The entire linked superclass chain inherits the bare return.
-            Vec::new()
+            // The entire linked superclass chain inherits the base's own
+            // definition. Selected handlers on Block and the graph classes
+            // were proved unable to replace it ([`BlockHooks`]).
+            bases::fields(self.runtime.host, base)?
         } else if ctor.owner == FENCE {
             if classes.is_empty() || selected.is_some() {
                 return None;
@@ -514,18 +612,19 @@ impl HostContext<'_, '_> {
         Some(BlockDeclaration {
             register_hook: hooks.register,
             conditional_property: hooks.conditional_property,
+            guarded_unknown: hooks.guarded_unknown,
             owner: block.clone(),
             vanilla_base: ctor.owner.clone(),
-            // 26.3 BaseEntityBlock extends Block without a getter. Block's
-            // overridable getter reads stateDefinition directly (0..4).
-            inherits_getter: ctor.owner == ENTITY_BASE
-                && !self.runtime.has_mixin_for_target(ENTITY_BASE)
-                && classes.iter().all(|class| {
-                    !class
-                        .methods
-                        .iter()
-                        .any(|m| m.name == "getStateDefinition" && m.descriptor == GET_DEFINITION)
-                }),
+            // Of the 297 vanilla 26.3 block classes only Block declares
+            // getStateDefinition (javap -p of every class in the definer
+            // table); its overridable getter reads stateDefinition (0..4). A
+            // selected handler naming it is a graph hook.
+            inherits_getter: classes.iter().all(|class| {
+                !class
+                    .methods
+                    .iter()
+                    .any(|m| m.name == "getStateDefinition" && m.descriptor == GET_DEFINITION)
+            }),
             fields,
         })
     }
@@ -557,7 +656,28 @@ impl StdHost {
             return false;
         }
         entry.known_initial = false;
+        entry.written = false;
         true
+    }
+
+    /// A registerDefaultState on a committed owner that was not answered
+    /// exactly (a foreign or unverified state, a counted route) replaced the
+    /// default with something unknown: until the next exact write, neither
+    /// `defaultBlockState()` nor the registered default may be answered.
+    pub fn forget_default(&mut self, receiver: &Value) {
+        let Value::Host(handle) = receiver else {
+            return;
+        };
+        let Some(key) = java_block(handle) else {
+            return;
+        };
+        if let Some(entry) = self.jvm_block_owners.get_mut(key)
+            && entry.block.origin() == handle.origin()
+        {
+            entry.known_initial = false;
+            entry.written = false;
+            self.block_default_states.remove(key);
+        }
     }
 
     /// Integer bounds coming from arbitrary JVM calculations have no
@@ -659,7 +779,6 @@ impl StdHost {
             // construction path that established its inheritance.
             let call = if r.owner == actual.vanilla_base
                 && ((actual.inherits_getter
-                    && r.owner == ENTITY_BASE
                     && call.1 == "getStateDefinition"
                     && call.2 == GET_DEFINITION)
                     || matches!(
@@ -699,16 +818,9 @@ impl StdHost {
                     "()Lnet/minecraft/world/level/block/state/BlockState;",
                     [],
                 )
-                | (BLOCK_CLASS, "defaultBlockState", STATE_DESC, [])
-                    // Block.<init> 55..61 registers any(). BaseEntityBlock
-                    // and HorizontalDirectionalBlock only delegate (0..5).
-                    // AbstractChestBlock stores a Supplier after delegation.
-                    // Other vanilla bases may replace the initial default.
-                    if self.block_default_states.contains_key(owner)
-                        || matches!(actual.vanilla_base.as_str(), BLOCK_CLASS | CHEST
-                            | "net/minecraft/world/level/block/BaseEntityBlock"
-                            | "net/minecraft/world/level/block/HorizontalDirectionalBlock") =>
-                {
+                | (BLOCK_CLASS, "defaultBlockState", STATE_DESC, []) => {
+                    // default_known (checked above): the base's pinned
+                    // constructor default over any(), or the last exact write.
                     Some(self.jvm_state(owner, BTreeMap::new()))
                 }
                 (
@@ -723,6 +835,9 @@ impl StdHost {
                     let (_, values) = &self.block_states[state.key()];
                     self.block_default_states
                         .insert(owner.to_owned(), values.clone());
+                    if let Some(entry) = self.jvm_block_owners.get_mut(owner) {
+                        entry.written = true;
+                    }
                     Some(Value::Void)
                 }
                 _ => None,
@@ -914,6 +1029,7 @@ mod tests {
             inherits_getter: false,
             register_hook: false,
             conditional_property: None,
+            guarded_unknown: false,
             fields: fields
                 .iter()
                 .map(|field| PropertySource::Captured(property(field)))
@@ -1179,9 +1295,369 @@ mod tests {
             if let Some(Value::Host(state)) = default {
                 assert_eq!(host.block_states[state.key()].1["lit"], "true");
             }
-            assert!(host.intercept_default_write(&block));
-            assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+            // A live hook intercepts the explicit write; a guard that returns
+            // for every state of this owner leaves it an exact write.
+            assert_eq!(host.intercept_default_write(&block), !known);
+            if !known {
+                assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+            }
         }
+    }
+
+    /// Answer `registerDefaultState(any().setValue(...))` for `owner`.
+    fn write_default(host: &mut StdHost, owner: &str, values: &[(&str, Value)]) -> Value {
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let get = member(BLOCK_CLASS, "stateDefinition", &format!("L{DEFINITION};"));
+        let def = host.jvm_block_call(&get, &block, &[]).unwrap().unwrap();
+        let mut state = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        for (name, value) in values {
+            state = host
+                .jvm_block_call(
+                    &member(STATE, "setValue", SET),
+                    &state,
+                    &[property(name), value.clone()],
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let write = member(
+            BLOCK_CLASS,
+            "registerDefaultState",
+            &format!("({STATE_DESC})V"),
+        );
+        assert_eq!(
+            host.jvm_block_call(&write, &block, std::slice::from_ref(&state))
+                .unwrap(),
+            Some(Value::Void)
+        );
+        state
+    }
+
+    #[test]
+    fn verified_block_noop_guard_answers_explicit_writes() {
+        let mut host = StdHost::new();
+        let owner = "demo/Panel#01";
+        let mut declaration = plan(owner, &["LIT"]);
+        declaration.vanilla_base = BLOCK_CLASS.to_owned();
+        declaration.register_hook = true;
+        declaration.conditional_property = Some("layers".into());
+        assert!(declaration.finish(&mut host, &[property("LIT")]));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let written = write_default(
+            &mut host,
+            owner,
+            &[("LIT", Value::Boxed(Boxed::Boolean(false)))],
+        );
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+        assert_eq!(
+            host.jvm_block_call(&get, &block, &[]).unwrap(),
+            Some(written)
+        );
+        host.block_property_builders
+            .entry(owner.into())
+            .or_default();
+        let Some(RegistryDeclaration::Block { properties, .. }) =
+            host.inferred_declaration("minecraft:block", &block)
+        else {
+            panic!("missing declaration")
+        };
+        assert_eq!(properties["default_state:lit"], "false");
+    }
+
+    #[test]
+    fn verified_block_guarded_unknown_body_refuses_owners_with_its_property() {
+        for (name, ok) in [("LIT", true), ("LAYERS", false)] {
+            let mut host = StdHost::new();
+            let owner = "demo/Panel#01";
+            let mut declaration = plan(owner, &[name]);
+            declaration.vanilla_base = BLOCK_CLASS.to_owned();
+            declaration.register_hook = true;
+            declaration.conditional_property = Some("layers".into());
+            declaration.guarded_unknown = true;
+            assert_eq!(
+                declaration.finish(&mut host, &[property(name)]),
+                ok,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn verified_block_unanswered_write_forgets_the_default() {
+        let mut host = StdHost::new();
+        let owner = "demo/Panel#01";
+        let mut declaration = plan(owner, &["LIT"]);
+        declaration.vanilla_base = BLOCK_CLASS.to_owned();
+        assert!(declaration.finish(&mut host, &[property("LIT")]));
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let get = member(BLOCK_CLASS, "defaultBlockState", &format!("(){STATE_DESC}"));
+        write_default(
+            &mut host,
+            owner,
+            &[("LIT", Value::Boxed(Boxed::Boolean(false)))],
+        );
+        assert!(host.jvm_block_call(&get, &block, &[]).unwrap().is_some());
+        host.forget_default(&block);
+        assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
+        host.block_property_builders
+            .entry(owner.into())
+            .or_default();
+        let Some(RegistryDeclaration::Block { properties, .. }) =
+            host.inferred_declaration("minecraft:block", &block)
+        else {
+            panic!("missing declaration")
+        };
+        assert!(!properties.contains_key("default_state:lit"));
+        // The next exact write is known again.
+        let again = write_default(&mut host, owner, &[]);
+        assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), Some(again));
+    }
+
+    #[test]
+    fn verified_block_vanilla_bases_pin_definitions_and_defaults() {
+        let get = |base: &str| {
+            member(
+                base,
+                "defaultBlockState",
+                "()Lnet/minecraft/world/level/block/state/BlockState;",
+            )
+        };
+        for (base, count, default) in [
+            (
+                bases::CHAIN,
+                6,
+                &[("waterlogged", "false"), ("axis", "y")][..],
+            ),
+            (
+                bases::DOOR,
+                64,
+                &[
+                    ("facing", "north"),
+                    ("open", "false"),
+                    ("hinge", "left"),
+                    ("powered", "false"),
+                    ("half", "lower"),
+                ][..],
+            ),
+            (bases::SHULKER, 6, &[("facing", "up")][..]),
+        ] {
+            for hooked in [false, true] {
+                let owner = "sample/Base#01";
+                let mut host = StdHost::new();
+                let mut declaration = plan(owner, &[]);
+                declaration.vanilla_base = base.into();
+                declaration.register_hook = hooked;
+                let pinned = bases::base(base).unwrap();
+                declaration.fields = bases::fields(&host, pinned).unwrap();
+                let values: Vec<_> = pinned.properties.iter().map(|p| property(p)).collect();
+                assert!(declaration.finish(&mut host, &values), "{base}");
+                let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+                let answer = host.jvm_block_call(&get(base), &block, &[]).unwrap();
+                assert_eq!(answer.is_some(), !hooked, "{base} hooked={hooked}");
+                host.block_property_builders
+                    .entry(owner.into())
+                    .or_default();
+                let Some(RegistryDeclaration::Block { properties, .. }) =
+                    host.inferred_declaration("minecraft:block", &block)
+                else {
+                    panic!("missing declaration")
+                };
+                for (name, value) in default {
+                    assert_eq!(
+                        properties
+                            .get(&format!("default_state:{name}"))
+                            .map(String::as_str),
+                        (!hooked).then_some(*value),
+                        "{base} {name}"
+                    );
+                }
+                let Some(Value::Host(state)) = answer else {
+                    continue;
+                };
+                let row = &host.block_states[state.key()].1;
+                for (name, value) in default {
+                    assert_eq!(row[*name], *value, "{base} {name}");
+                }
+                let (_, def, states) = host.jvm_block_graph(&state).unwrap();
+                assert_eq!(states.len(), count, "{base}");
+                let any = host
+                    .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(any, Value::Host(state), "{base}");
+            }
+        }
+        // A definition missing a property the base constructor sets throws in
+        // the real game: never a declaration.
+        let mut host = StdHost::new();
+        let mut declaration = plan("sample/Base#01", &["HORIZONTAL_FACING"]);
+        declaration.vanilla_base = bases::DOOR.into();
+        assert!(!declaration.finish(&mut host, &[property("HORIZONTAL_FACING")]));
+        // An empty definition is complete only on a base that adds nothing.
+        for (base, ok) in [(bases::STAINED_GLASS, true), (bases::CHAIN, false)] {
+            let mut host = StdHost::new();
+            let mut declaration = plan("sample/Base#01", &[]);
+            declaration.vanilla_base = base.into();
+            assert_eq!(declaration.finish(&mut host, &[]), ok, "{base}");
+        }
+    }
+
+    #[test]
+    fn verified_block_vanilla_base_aliases_follow_the_static_copies() {
+        let host = StdHost::new();
+        for (owner, name, desc, field) in [
+            (
+                bases::CHAIN,
+                "WATERLOGGED",
+                "BooleanProperty",
+                "WATERLOGGED",
+            ),
+            (
+                "net/minecraft/world/level/block/RotatedPillarBlock",
+                "AXIS",
+                "EnumProperty",
+                "AXIS",
+            ),
+            (bases::DOOR, "FACING", "EnumProperty", "HORIZONTAL_FACING"),
+            (bases::DOOR, "HALF", "EnumProperty", "DOUBLE_BLOCK_HALF"),
+            (bases::DOOR, "HINGE", "EnumProperty", "DOOR_HINGE"),
+            (bases::DOOR, "OPEN", "BooleanProperty", "OPEN"),
+            (bases::DOOR, "POWERED", "BooleanProperty", "POWERED"),
+            (bases::SHULKER, "FACING", "EnumProperty", "FACING"),
+        ] {
+            let field_ref = member(
+                owner,
+                name,
+                &format!("Lnet/minecraft/world/level/block/state/properties/{desc};"),
+            );
+            assert_eq!(
+                bases::alias(&host, &field_ref),
+                Some(property(field)),
+                "{owner}.{name}"
+            );
+            let wrong = member(
+                owner,
+                name,
+                "Lnet/minecraft/world/level/block/state/properties/Property;",
+            );
+            assert_eq!(bases::alias(&host, &wrong), None);
+            let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+                owner.into(),
+                vec![("test".into(), true)],
+            )]));
+            assert_eq!(bases::alias(&mixed, &field_ref), None, "{owner}.{name}");
+        }
+    }
+
+    #[test]
+    fn verified_block_foreign_holder_needs_its_own_public_static_final() {
+        let Some(classes) = crate::mixin_handlers::testing::javac(
+            "foreign-holder",
+            &[
+                (
+                    "net/minecraft/world/level/block/state/properties/EnumProperty.java",
+                    "package net.minecraft.world.level.block.state.properties; public class EnumProperty<T> {}",
+                ),
+                (
+                    "demo/Holder.java",
+                    "package demo; import net.minecraft.world.level.block.state.properties.EnumProperty;\n\
+                     public class Holder extends Base {\n\
+                       public static final EnumProperty<String> SHAPE = new EnumProperty<>();\n\
+                       public static EnumProperty<String> OPEN = new EnumProperty<>();\n\
+                       static final EnumProperty<String> HIDDEN = new EnumProperty<>();\n\
+                     }\n",
+                ),
+                (
+                    "demo/Base.java",
+                    "package demo; public class Base { public static final net.minecraft.world.level.block.state.properties.EnumProperty<String> INHERITED = null; }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let prop = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
+        let parse = |name: &str| ClassFile::parse(&classes[name]).unwrap();
+        let mut host = StdHost::new();
+        host.link_classes("fixture", [parse("demo/Holder"), parse("demo/Base")])
+            .unwrap();
+        let block = ClassFile::from(ClassBody {
+            name: "sample/Block".into(),
+            super_name: BLOCK_CLASS.into(),
+            pool: vec![],
+            bootstrap_methods: vec![],
+            fields: vec![],
+            methods: vec![],
+            annotations: vec![],
+            raw: Arc::new(JarBytes::plain(Vec::new())),
+            meta: ClassParsedMeta::default(),
+        });
+        let lookup = |host: &StdHost, owner: &str, name: &str, desc: &str| {
+            property_source(host, &[&block], &block, &member(owner, name, desc))
+        };
+        let shape = member("demo/Holder", "SHAPE", prop);
+        assert!(
+            matches!(lookup(&host, "demo/Holder", "SHAPE", prop), Some(PropertySource::Foreign { field }) if field == shape)
+        );
+        // Not final, not public, inherited from a superclass, another type,
+        // an unlinked owner, or a game owner: no source.
+        for (owner, name, desc) in [
+            ("demo/Holder", "OPEN", prop),
+            ("demo/Holder", "HIDDEN", prop),
+            ("demo/Holder", "INHERITED", prop),
+            (
+                "demo/Holder",
+                "SHAPE",
+                "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;",
+            ),
+            ("demo/Missing", "SHAPE", prop),
+            ("net/minecraft/world/level/block/Blocks", "SHAPE", prop),
+        ] {
+            assert!(lookup(&host, owner, name, desc).is_none(), "{owner}.{name}");
+        }
+        // A Mixin configuration naming the holder can change its statics.
+        let mut mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+            "demo/Holder".into(),
+            vec![("test".into(), true)],
+        )]));
+        mixed
+            .link_classes("fixture", [parse("demo/Holder")])
+            .unwrap();
+        assert!(lookup(&mixed, "demo/Holder", "SHAPE", prop).is_none());
+    }
+
+    #[test]
+    fn verified_block_second_argument_properties_constructors() {
+        let props = Value::Ref(Some("block/properties/0".into()));
+        let other = Value::Ref(Some("other/0".into()));
+        for (owner, descriptor) in [
+            (bases::DOOR, bases::DOOR_CTOR),
+            (bases::SHULKER, bases::DYED_CTOR),
+            (bases::STAINED_GLASS, bases::DYED_CTOR),
+        ] {
+            let ctor = member(owner, "<init>", descriptor);
+            assert!(declaration_constructor(
+                &ctor,
+                &[other.clone(), props.clone()]
+            ));
+            assert!(!declaration_constructor(
+                &ctor,
+                std::slice::from_ref(&props)
+            ));
+            assert_eq!(properties_argument(&ctor), 1);
+            assert!(!chest_constructor(&ctor));
+            assert!(!declaration_constructor(
+                &member(bases::CHAIN, "<init>", descriptor),
+                &[other.clone(), props.clone()]
+            ));
+        }
+        assert_eq!(
+            properties_argument(&member(bases::CHAIN, "<init>", PROPS_CTOR)),
+            0
+        );
+        assert!(chest_constructor(&member(CHEST, "<init>", CHEST_CTOR)));
     }
 
     #[test]
@@ -1494,9 +1970,16 @@ mod tests {
             host.jvm_block_call(&default, &block, &[]).unwrap(),
             Some(first.clone())
         );
-        // An unaudited vanilla base may choose a different default.
-        host.jvm_block_owners.get_mut(other).unwrap().vanilla_base =
-            "net/minecraft/world/level/block/RotatedPillarBlock".into();
+        // A vanilla base without a pinned constructor may choose a different
+        // default: finish() leaves its initial default unknown.
+        {
+            let mut fresh = StdHost::new();
+            let mut unaudited = plan(other, &fields);
+            unaudited.vanilla_base = "net/minecraft/world/level/block/RotatedPillarBlock".into();
+            assert!(unaudited.finish(&mut fresh, &fields.map(property)));
+            assert!(!fresh.jvm_block_owners[other].default_known());
+        }
+        host.jvm_block_owners.get_mut(other).unwrap().known_initial = false;
         for _ in 0..2 {
             assert!(host.owns_jvm_definition(&different));
             assert_eq!(
