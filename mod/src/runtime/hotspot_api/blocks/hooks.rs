@@ -301,6 +301,81 @@ fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
     }
 }
 
+/// The classes a state graph is built from and kept in: StateDefinition and
+/// its Builder, StateHolder (javap 26.3: non-final `neighbors`, final
+/// arrays `propertyKeys` and `propertyValues`), BlockStateBase and
+/// BlockState.
+const GRAPH_CLASSES: [&str; 5] = [BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE];
+
+/// Property and its three subclasses, all final in 26.3 (javap).
+/// StateDefinition's constructor and its create*States methods call their
+/// getPossibleValues, getName, equals and hashCode, and BooleanProperty /
+/// EnumProperty / IntegerProperty.create shape every vanilla property.
+const PROPERTY_CLASSES: [&str; 4] = [
+    PROPERTY,
+    "net/minecraft/world/level/block/state/properties/BooleanProperty",
+    "net/minecraft/world/level/block/state/properties/EnumProperty",
+    "net/minecraft/world/level/block/state/properties/IntegerProperty",
+];
+
+/// Whether a selected Mixin on a graph or property class is proved to leave
+/// the graph Decaf answers as the game builds and keeps it. Without a
+/// proof the answer counts. Everything else is the caller's.
+///
+/// * No `@Mutable` field or accessor, and no accessor setter. No accessor
+///   getter that hands out an array or a `java.util` object: mod code
+///   could store through it into `propertyValues` or `neighbors`.
+/// * On a property class nothing else: any handler, overwrite or merged
+///   method may replace one of the methods the graph calls (Mixin merges
+///   an unannotated method with a target method's signature as an
+///   overwrite, and the target's method list is not known here).
+/// * On a graph class every other member's closure (on either kind, the
+///   Mixin's own constructor's) is complete and non-reflective, stores no
+///   field of the target (other than one the Mixin adds) or of another graph
+///   class, and stores no array element. Calls into the game's own methods
+///   (`setValue`, `trySetValue`) keep the game's rules.
+fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bool {
+    let property = PROPERTY_CLASSES.contains(&target);
+    if !property && !GRAPH_CLASSES.contains(&target) {
+        return true;
+    }
+    let lookup = |name: &str| ctx.runtime.class(name);
+    let summary = mixin_handlers::summarize(mixin, &lookup);
+    if summary.opaque.is_some() || !summary.mutable.is_empty() {
+        return false;
+    }
+    // The body rule: complete, non-reflective, storing no field of the target
+    // (other than one the Mixin adds) or of another graph class, and no array
+    // element.
+    let body_kept = |effects: &mixin_handlers::Effects| {
+        effects.complete()
+            && !effects.reflective
+            && !effects.array_stores
+            && !effects.writes.iter().any(|field| match &field.owner {
+                // A field the Mixin adds itself is not the game's.
+                mixin_handlers::Owner::Target => !summary
+                    .added_fields
+                    .iter()
+                    .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
+                mixin_handlers::Owner::Class(owner) => {
+                    summary.targets.contains(owner) || GRAPH_CLASSES.contains(&owner.as_str())
+                }
+            })
+    };
+    summary.members.iter().all(|member| match member.role {
+        Role::Shadow => true,
+        Role::Accessor => {
+            let returns = member.descriptor.rsplit(')').next().unwrap_or_default();
+            returns != "V" && !returns.starts_with('[') && !returns.starts_with("Ljava/util/")
+        }
+        // The Mixin's own constructor, a plain super call (`inspect`), adds
+        // nothing to the target's; its body is still read.
+        Role::Initializer => body_kept(&member.effects),
+        _ if property => false,
+        _ => body_kept(&member.effects),
+    })
+}
+
 /// `private BlockState defaultBlockState` (javap 26.3 Block).
 const DEFAULT_FIELD: &str = "defaultBlockState";
 
@@ -429,7 +504,8 @@ impl HostContext<'_, '_> {
                     .map(String::as_str)
                     .filter(|&b| b != ctor.owner),
             )
-            .chain([BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE])
+            .chain(GRAPH_CLASSES)
+            .chain(PROPERTY_CLASSES)
         {
             // Every Mixin real Mixin weaves here, including one Decaf could
             // not run itself: the proof is about what the game runs.
@@ -440,6 +516,7 @@ impl HostContext<'_, '_> {
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
                     || !hooks.bodies(self, name)
+                    || !graph_inputs_kept(self, target, name)
                 {
                     hooks.graph = true;
                 }
@@ -483,6 +560,10 @@ mod tests {
         (
             "net/minecraft/world/level/block/state/StateDefinition.java",
             "package net.minecraft.world.level.block.state; public class StateDefinition<O, S> {}",
+        ),
+        (
+            "net/minecraft/world/level/block/state/StateHolder.java",
+            "package net.minecraft.world.level.block.state; public abstract class StateHolder<O, S> { private final Comparable<?>[] propertyValues = null; private S[][] neighbors; public Object getValues() { return null; } }",
         ),
         (
             "net/minecraft/world/level/block/state/BlockState.java",
@@ -942,5 +1023,78 @@ mod tests {
         );
         assert!(ctx.runtime.mixin_woven_into(target));
         assert!(!ctx.runtime.block_property_mixins_are_accessors());
+    }
+
+    /// Review (w1220-p3) P2-3 and P2-4: a Mixin on a graph class may rewrite
+    /// the graph it keeps from a method no selector list names (StateHolder:
+    /// non-final `neighbors`, final `propertyValues` array, javap 26.3), and
+    /// one on a property class may change what the graph is built from.
+    /// Without a proof the answer counts.
+    #[test]
+    fn verified_block_graph_and_property_class_mixins_count_unless_proved() {
+        let graph_for = |target: &str, body: &str| -> Option<bool> {
+            let mut session = probe_session(target, body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let integer = "net.minecraft.world.level.block.state.properties.IntegerProperty";
+        let Some(neighbors) = graph_for(
+            "StateHolder",
+            "@Shadow private Object[][] neighbors;\n\
+             @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { this.neighbors = null; }",
+        ) else {
+            return;
+        };
+        assert!(neighbors);
+        for (target, body, graph) in [
+            (
+                "StateHolder",
+                "@Shadow @Final private Comparable<?>[] propertyValues;\n\
+                 @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { this.propertyValues[0] = null; }",
+                true,
+            ),
+            (
+                "StateHolder",
+                "@Shadow @Final private Comparable<?>[] propertyValues;\n\
+                 @org.spongepowered.asm.mixin.gen.Accessor(\"propertyValues\") public abstract Comparable<?>[] values();",
+                true,
+            ),
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
+                true,
+            ),
+            (
+                integer,
+                "@Inject(method = \"getName\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { }",
+                true,
+            ),
+            (integer, "public String getName() { return \"x\"; }", true),
+            // Proved: a known gameplay handler that only writes a field the
+            // Mixin adds, and a primitive accessor getter.
+            (
+                "StateHolder",
+                "private int seen;\n\
+                 @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { this.seen = 1; Counter.bump(); }",
+                false,
+            ),
+            (
+                integer,
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"min\") public abstract int min();",
+                false,
+            ),
+        ] {
+            assert_eq!(graph_for(target, body), Some(graph), "{target}: {body}");
+        }
     }
 }
