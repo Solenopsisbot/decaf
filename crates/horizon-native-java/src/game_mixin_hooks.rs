@@ -39,7 +39,7 @@
 //! (P1-2) are given once selection is done, not at the first answer selection asks for.
 use crate::interface_mixins::vanilla_class_names;
 use crate::io_epoch::{ladder, trace_epoch};
-use crate::{Host, MethodRef, OperandTier, Runtime, StdHost};
+use crate::{Host, MethodRef, NativeError, OperandTier, Runtime, StdHost, Value};
 use std::collections::BTreeSet;
 
 /// What the selected Mixins hook (module docs).
@@ -163,6 +163,23 @@ impl<H: Host> Runtime<'_, H> {
         if self.host.game_mixin_hooked(&r.owner) && !self.io_file_unknown("/") {
             self.io_set_epoch(r, OperandTier::Other);
         }
+    }
+
+    /// w1220 P5 re-check (R-P1-2): `self.host.invoke(r, args)` for a host answer that does not
+    /// go through `finish_host_call` (a static `@Invoker` whose target the host answers, a
+    /// method reference to a host-answered static), with the same hooked-answer note: one that
+    /// counted nothing sets the epoch when `r` may be hooked.
+    pub(crate) fn host_invoke_noting_hooks(
+        &mut self,
+        r: &MethodRef,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        let value = self.host.invoke(r, args)?;
+        if self.host.counted_unknown_calls() == before {
+            self.note_game_mixin_hooked_answer(r);
+        }
+        Ok(value)
     }
 }
 
