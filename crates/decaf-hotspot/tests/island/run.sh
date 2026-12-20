@@ -61,6 +61,8 @@ if [ ! -f "$work/build/ok" ]; then
 fi
 
 props=()
+# Extra JVM properties for diagnosis, e.g. ISLAND_PROPS="-Ddecaf.island.explain=<entry key>".
+if [ -n "${ISLAND_PROPS:-}" ]; then read -ra extra <<< "$ISLAND_PROPS"; props+=("${extra[@]}"); fi
 case $control in
   none) ;;
   nomixin) props+=("-Disland.dropMixins=*") ;;

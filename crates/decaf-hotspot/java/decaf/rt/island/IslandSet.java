@@ -47,12 +47,25 @@ public final class IslandSet {
      * keys). A private island loader cannot give that.
      */
     public final Set<String> singletons;
+    /**
+     * The classes a host call may name when P9's shape gate routes it to the island ({@code entry}
+     * lines, I2): island classes (every member is an entry) or slices (their kept methods are).
+     * {@code EntryReach} decides per member whether it may answer.
+     */
+    public final Set<String> entries;
+    /**
+     * Guard fields ({@code guard <class> <field>} lines, I1 review P2-7), as {@code class.field}
+     * (binary class name): mutable statics of the launch's state that a modelled member assumes
+     * (the {@code Util.pauseInIde} identity is exact only while {@code SharedConstants.IS_RUNNING_IN_IDE}
+     * is false). Any writer outside the island closes it.
+     */
+    public final Set<String> guards;
     /** SHA-256 of the declaration text, part of the launch key. */
     public final String digest;
 
     private IslandSet(String name, String version, String jarSha256, String bundlerEntry, Set<String> classes,
             Map<String, Set<String>> slices, Map<String, Set<String>> identities, Set<String> gameEdges,
-            Set<String> singletons, String digest) {
+            Set<String> singletons, Set<String> entries, Set<String> guards, String digest) {
         this.name = name;
         this.version = version;
         this.jarSha256 = jarSha256;
@@ -62,6 +75,8 @@ public final class IslandSet {
         this.identities = Collections.unmodifiableMap(identities);
         this.gameEdges = Collections.unmodifiableSet(gameEdges);
         this.singletons = Collections.unmodifiableSet(singletons);
+        this.entries = Collections.unmodifiableSet(entries);
+        this.guards = Collections.unmodifiableSet(guards);
         this.digest = digest;
     }
 
@@ -100,6 +115,8 @@ public final class IslandSet {
         Map<String, Set<String>> identities = new LinkedHashMap<>();
         Set<String> gameEdges = new LinkedHashSet<>();
         Set<String> singletons = new LinkedHashSet<>();
+        Set<String> entries = new LinkedHashSet<>();
+        Set<String> guards = new LinkedHashSet<>();
         for (int i = 1; i < lines.size(); i++) {
             String line = lines.get(i);
             if (line.isBlank() || line.startsWith("#")) continue;
@@ -130,6 +147,12 @@ public final class IslandSet {
                 case "singleton" -> {
                     if (t.length != 2 || !singletons.add(t[1])) throw new IllegalArgumentException("bad or repeated singleton, " + where);
                 }
+                case "entry" -> {
+                    if (t.length != 2 || !entries.add(t[1])) throw new IllegalArgumentException("bad or repeated entry, " + where);
+                }
+                case "guard" -> {
+                    if (t.length != 3 || !guards.add(t[1] + "." + t[2])) throw new IllegalArgumentException("bad or repeated guard, " + where);
+                }
                 default -> throw new IllegalArgumentException("unknown line kind, " + where);
             }
         }
@@ -150,7 +173,13 @@ public final class IslandSet {
         for (String one : singletons) {
             if (!classes.contains(one)) throw new IllegalArgumentException("a singleton must be an island class: " + one);
         }
-        return new IslandSet(name, version, sha, entry, classes, slices, identities, gameEdges, singletons,
+        for (String e : entries) {
+            if (!classes.contains(e) && !slices.containsKey(e)) throw new IllegalArgumentException("an entry must be an island class or a slice: " + e);
+        }
+        if (!identities.isEmpty() && guards.isEmpty()) {
+            throw new IllegalArgumentException("an identity member needs the guard field its model assumes (a guard line)");
+        }
+        return new IslandSet(name, version, sha, entry, classes, slices, identities, gameEdges, singletons, entries, guards,
                 Hashes.sha256(text.getBytes(StandardCharsets.UTF_8)));
     }
 

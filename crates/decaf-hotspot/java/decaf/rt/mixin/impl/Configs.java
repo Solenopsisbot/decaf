@@ -486,7 +486,9 @@ final class Configs {
                 for (Annotation annotation : annotations) {
                     String type = annotation.className().stringValue();
                     if (type.equals(SHADOW)) shadow = true;
-                    if (game && type.equals("Lorg/spongepowered/asm/mixin/Overwrite;")
+                    // An @Overwrite alias may name any member (I2, from the I1 review's P2-3(d)):
+                    // in mod mode too, so the island's slice rule sees it. Only widens.
+                    if (type.equals("Lorg/spongepowered/asm/mixin/Overwrite;")
                             && annotation.elements().stream().anyMatch(e -> e.name().equalsString("aliases"))) {
                         return Set.of("*");
                     }

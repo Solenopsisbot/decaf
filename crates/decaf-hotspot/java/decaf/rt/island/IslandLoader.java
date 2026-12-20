@@ -88,6 +88,19 @@ public final class IslandLoader extends ClassLoader {
         this.edges = Set.copyOf(edges);
     }
 
+    /**
+     * The mod classes the edge scan reached and settled (I1 review P2-5). Once set, only these are
+     * defined as MOD (woven, real initializer); any other mod class a name resolves to (a lazily
+     * resolved name the scan missed, a {@code Class.forName}) is defined as an aborting edge, so
+     * no initializer the scan never saw runs inside the island. Null until {@link Island#build}
+     * has scanned: nothing runs in the island before that.
+     */
+    private volatile Set<String> reachedMods;
+
+    void reachedMods(Set<String> reached) {
+        this.reachedMods = Set.copyOf(reached);
+    }
+
     /** Island class (binary name) to its handler edges: method name plus descriptor to label. */
     private volatile Map<String, Map<String, String>> handlerEdges = Map.of();
 
@@ -144,11 +157,23 @@ public final class IslandLoader extends ClassLoader {
         }
     }
 
+    /**
+     * Whether {@code binary} is a game class outside the declaration that this loader defines itself
+     * as a NEIGHBOUR stub (I2, the I1 review's P2-10): in the launch layout every class of the
+     * game jar is island-defined, never a parent shim, so island code never links against a shim
+     * whose hierarchy names the shim copies of island types (a silent {@code instanceof} false, a
+     * catchable {@code ClassCastException}, loader-constraint errors on descriptors naming island
+     * types). In the harness's hollow layout the hollow stand-ins play that role.
+     */
+    boolean definesNeighbour(String binary) {
+        return !hollow && !set.definesFromJar(binary) && jar.has(binary.replace('.', '/'));
+    }
+
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         synchronized (getClassLoadingLock(name)) {
             Class<?> c = findLoadedClass(name);
-            if (c == null && set.definesFromJar(name)) c = defineHere(name);
+            if (c == null && (set.definesFromJar(name) || definesNeighbour(name))) c = defineHere(name);
             if (c == null) {
                 try {
                     c = getParent().loadClass(name);
@@ -164,6 +189,33 @@ public final class IslandLoader extends ClassLoader {
 
     /** A class this loader defines itself, or null (see the class docs for the order). */
     private Class<?> defineHere(String name) throws ClassNotFoundException {
+        Defined d;
+        try {
+            d = bytesFor(name);
+            return d == null ? null : define(name, d.bytes(), d.source(), d.checkRuntime());
+        } catch (ClassNotFoundException | LinkageError | VirtualMachineError e) {
+            throw e;
+        } catch (Throwable e) {
+            // I1 review P3-3: a failure here (slice validation, the runtime check, a tweak, the
+            // weaver's Refused) would reach the resolution site in island bytecode unwrapped,
+            // where a catch (Exception) could swallow it uncounted. As a LinkageError whose cause
+            // is a counted IslandEdge, the call that resolved it counts (IslandHits moved).
+            NoClassDefFoundError wrapped = new NoClassDefFoundError("island could not define " + name);
+            wrapped.initCause(IslandEdge.reached(name + " (definition failed: " + e + ")"));
+            throw wrapped;
+        }
+    }
+
+    /** What {@link #bytesFor} decides for one name: the exact bytes, the source tag, and whether to check them. */
+    record Defined(byte[] bytes, String source, boolean checkRuntime) {}
+
+    /**
+     * The exact bytes this loader defines for {@code name}, with their source, or null when it
+     * leaves the name to the parent. {@link #defineHere} defines these, and I2's per-entry reach
+     * ({@link EntryReach}) reads these, so the reach walks exactly the code that would run
+     * (handler edges already aborting, edge classes already aborting, slices already sliced).
+     */
+    Defined bytesFor(String name) throws ClassNotFoundException {
         if (name.startsWith("decaf.rt.")) return null;
         try {
             if (set.isJarClass(name)) {
@@ -171,28 +223,41 @@ public final class IslandLoader extends ClassLoader {
                 byte[] wovenBytes = wovenIsland(name);
                 refuseRuntime(name, wovenBytes);
                 Map<String, String> aborts = handlerEdges.getOrDefault(name, Map.of());
-                return define(name, ClassShapes.abortMethods(wovenBytes, aborts), aborts.isEmpty() ? "JAR" : "JAR handler-edges", false);
+                return new Defined(ClassShapes.abortMethods(wovenBytes, aborts), aborts.isEmpty() ? "JAR" : "JAR handler-edges", false);
             }
             if (set.isGameEdge(name)) {
                 // Real signatures (tweaked, so access is what mods link against), never woven:
                 // nothing of it runs, so no Mixin on it can change an answer.
-                return define(name, ClassShapes.edge(tweakedBytes(name), this::resolvable), "EDGE-GAME", false);
+                return new Defined(ClassShapes.edge(tweakedBytes(name), this::resolvable), "EDGE-GAME", false);
             }
             if (set.isSlice(name)) {
                 byte[] slice = ClassShapes.slice(tweakedBytes(name), set.slices.get(name),
                         set.identities.getOrDefault(name, Set.of()), this::sliceMayCall);
-                return define(name, slice, "SLICE", false);
+                return new Defined(slice, "SLICE", false);
             }
             String internal = name.replace('.', '/');
+            if (definesNeighbour(name)) {
+                // Like a game edge: real (tweaked) signatures, aborting initializer and bodies. No
+                // body of it runs, so no Mixin on it can change an answer (the neighbour rule's
+                // premise is gone), and reaching it counts.
+                byte[] raw = jar.classBytes(internal);
+                if (raw == null) return null;
+                return new Defined(ClassShapes.edge(tweaks == null ? raw : tweaks.apply(internal, raw), this::resolvable), "NEIGHBOUR", false);
+            }
             if (edges.contains(name)) {
                 byte[] raw = mods.bytes(internal);
-                if (raw != null) return define(name, ClassShapes.edge(raw, this::resolvable), "EDGE", false);
+                if (raw != null) return new Defined(ClassShapes.edge(raw, this::resolvable), "EDGE", false);
+            }
+            Set<String> reached = reachedMods;
+            if (reached != null && !reached.contains(name)) {
+                byte[] raw = mods.bytes(internal);
+                if (raw != null) return new Defined(ClassShapes.edge(raw, this::resolvable), "EDGE unscanned", false);
             }
             byte[] mod = wovenMod(name);
-            if (mod != null) return define(name, mod, "MOD", true);
+            if (mod != null) return new Defined(mod, "MOD", true);
             byte[] generated = weaving.generate(name);
-            if (generated != null) return define(name, generated, "GENERATED", true);
-            if (hollow && jar.has(internal)) return define(name, ClassShapes.hollow(jar.classBytes(internal)), "HOLLOW", false);
+            if (generated != null) return new Defined(generated, "GENERATED", true);
+            if (hollow && jar.has(internal)) return new Defined(ClassShapes.hollow(jar.classBytes(internal)), "HOLLOW", false);
         } catch (IOException e) {
             throw new ClassNotFoundException(name, e);
         }

@@ -20,6 +20,9 @@
 # edge <class>                  a game class whose state is the launch's (bootstrap state, the loader,
 #                               the hardware): real signatures from the jar, but its initializer and
 #                               every body abort the call and count it (S2's EDGE-GAME)
+# guard <class> <field>         a mutable static the modelled members assume (an identity's condition):
+#                               a selected Mixin on its class or any mod class naming it closes the island
+# entry <class>                 a class whose members P9's shape gate may route to the island (I2)
 # singleton <class>             an island class that must be the JVM's one copy (S2's registry rule
 #                               1: interned keys are == to the world's); a private island loader
 #                               cannot give that, so the island stays closed there
@@ -134,8 +137,48 @@ slice net.minecraft.util.Util make makeEnumMap
 # Util.pauseInIde(T) returns its argument unless SharedConstants.IS_RUNNING_IN_IDE, a field no class
 # of the 26.3 server jar writes (S1 scan of all 18 classes that name it).
 identity net.minecraft.util.Util pauseInIde(Ljava/lang/Throwable;)Ljava/lang/Throwable;
+# guard <class> <field>: a mutable static of the launch's state that a modelled member assumes. The
+# identity above is exact only while this field is false; mods are launch inputs too (the I1
+# review, P2-7: DistantHorizons' client MixinSharedConstants writes it), so a selected Mixin on the
+# class, or any mod class that names the field (a write, or a reflective one by name), closes the
+# island.
+guard net.minecraft.SharedConstants IS_RUNNING_IN_IDE
 # S2's game edges (s2-nbt-real/REPORT.md, "Comparison") that this island's code names: CrashReport
 # builds a SystemReport, which probes the hardware; SharedConstants holds the launch's mutable
 # bootstrap state (CURRENT_VERSION). Neither runs in the island: a use aborts and counts.
 edge net.minecraft.CrashReport
 edge net.minecraft.SharedConstants
+
+# I2: the classes a host call may name when P9's shape gate routes it to the island. Exactly
+# horizon-native-java's SHAPE_GEOMETRY_CLASSES (the 21 geometry classes of world/phys/shapes plus
+# AABB) and the Block slice (its box/cube/column helpers); tests/island.rs checks the two agree.
+# EntryReach decides member by member which of them may answer.
+entry net.minecraft.world.phys.shapes.ArrayVoxelShape
+entry net.minecraft.world.phys.shapes.ArrayVoxelShape$1
+entry net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape
+entry net.minecraft.world.phys.shapes.BooleanOp
+entry net.minecraft.world.phys.shapes.CubePointRange
+entry net.minecraft.world.phys.shapes.CubeVoxelShape
+entry net.minecraft.world.phys.shapes.DiscreteCubeMerger
+entry net.minecraft.world.phys.shapes.DiscreteVoxelShape
+entry net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntFaceConsumer
+entry net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntLineConsumer
+entry net.minecraft.world.phys.shapes.IdenticalMerger
+entry net.minecraft.world.phys.shapes.IndexMerger
+entry net.minecraft.world.phys.shapes.IndexMerger$IndexConsumer
+entry net.minecraft.world.phys.shapes.IndirectMerger
+entry net.minecraft.world.phys.shapes.NonOverlappingMerger
+entry net.minecraft.world.phys.shapes.OffsetDoubleList
+entry net.minecraft.world.phys.shapes.Shapes
+entry net.minecraft.world.phys.shapes.Shapes$DoubleLineConsumer
+entry net.minecraft.world.phys.shapes.SliceShape
+entry net.minecraft.world.phys.shapes.SubShape
+entry net.minecraft.world.phys.shapes.VoxelShape
+entry net.minecraft.world.phys.AABB
+entry net.minecraft.world.level.block.Block
+# The plain values I2 converts into the island (AABB above): making a Vec3 runs its constructor,
+# and naming a Direction constant initializes the enum, so their members are entries too.
+entry net.minecraft.world.phys.Vec3
+entry net.minecraft.core.Direction
+entry net.minecraft.core.Direction$Axis
+entry net.minecraft.core.Direction$AxisDirection

@@ -89,7 +89,8 @@ public final class EdgeScan {
      * from (an island class for a root): following it back gives one path from island code.
      */
     public record Result(Set<String> edges, Set<String> reached, Map<String, Set<String>> edgeReasons,
-            Map<String, Set<String>> rootsByIslandClass, Map<String, String> via, java.util.List<HandlerEdge> handlerEdges) {
+            Map<String, Set<String>> rootsByIslandClass, Map<String, String> via, java.util.List<HandlerEdge> handlerEdges,
+            Map<String, Set<String>> splicedInitializers) {
         /** One reference path from island code to {@code c}: island class first. */
         public java.util.List<String> path(String c) {
             java.util.LinkedList<String> out = new java.util.LinkedList<>();
@@ -115,6 +116,22 @@ public final class EdgeScan {
 
     private final Names names;
     private final Map<String, Boolean> clean = new HashMap<>();
+    /** The class pass's reached mod classes, for the handler pass's override walk (P2-4(b)). */
+    private Set<String> reached = Set.of();
+
+    /** Whether woven method {@code m} names a class that is neither the JDK, the game jar nor the island, or makes an effect. */
+    private boolean mayBeSpliced(MethodModel m) throws java.io.IOException {
+        CodeModel code = m.code().orElse(null);
+        if (code == null) return false;
+        for (var e : code) {
+            if (effect(e) != null) return true;
+            for (String ref : instructionReferences(e)) {
+                if (ref.startsWith("java.") || ref.startsWith("javax.") || names.island(ref)) continue;
+                if (ref.startsWith("net.fabricmc.") || names.mod(ref) != null) return true;
+            }
+        }
+        return false;
+    }
     private final Map<String, Set<String>> reasons = new TreeMap<>();
 
     private EdgeScan(Names names) {
@@ -156,19 +173,33 @@ public final class EdgeScan {
         Map<String, Set<String>> edgeReasons = new TreeMap<>();
         for (String e : edges) edgeReasons.put(e, scan.reasons.getOrDefault(e, Set.of()));
         via.keySet().retainAll(reached);
+        scan.reached = reached;
         java.util.List<HandlerEdge> handlers = new java.util.ArrayList<>();
+        Map<String, Set<String>> spliced = new TreeMap<>();
         for (var entry : new TreeMap<>(woven).entrySet()) {
             ClassModel model = CF.parse(entry.getValue());
             for (MethodModel m : model.methods()) {
                 String mixin = mergedFrom(m);
-                if (mixin == null) continue;
+                String nd = m.methodName().stringValue() + m.methodType().stringValue();
+                if (mixin == null) {
+                    // I1 review P2-4(d): Mixin splices a Mixin's static initializer into the
+                    // target's <clinit> and its field initializers into every <init>; that code is
+                    // no @MixinMerged method. Game code never names a mod or loader class and
+                    // makes no effect the list knows, so any such instruction in a woven
+                    // initializer is spliced: walk it like a handler. It cannot abort (the class
+                    // could never initialize or construct), so its reasons close the island.
+                    if (!m.methodName().stringValue().startsWith("<") || !scan.mayBeSpliced(m)) continue;
+                    Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges);
+                    if (!why.isEmpty()) spliced.put(entry.getKey() + "." + nd, why);
+                    continue;
+                }
                 Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges);
                 if (!why.isEmpty()) {
-                    handlers.add(new HandlerEdge(entry.getKey(), m.methodName().stringValue() + m.methodType().stringValue(), mixin, why));
+                    handlers.add(new HandlerEdge(entry.getKey(), nd, mixin, why));
                 }
             }
         }
-        return new Result(edges, reached, edgeReasons, roots, via, java.util.List.copyOf(handlers));
+        return new Result(edges, reached, edgeReasons, roots, via, java.util.List.copyOf(handlers), spliced);
     }
 
     /** The Mixin a method was merged from ({@code @MixinMerged}), or null for the class's own. */
@@ -230,8 +261,15 @@ public final class EdgeScan {
                 if (e instanceof FieldInstruction field
                         && (field.opcode() == java.lang.classfile.Opcode.GETSTATIC || field.opcode() == java.lang.classfile.Opcode.PUTSTATIC)) {
                     String fowner = field.owner().asInternalName().replace('/', '.');
-                    if (!edges.contains(fowner) && isMod(fowner) && !finalStatic(fowner, field.name().stringValue())) {
-                        why.add("mutable static " + fowner + "." + field.name().stringValue());
+                    if (!edges.contains(fowner) && isMod(fowner)) {
+                        if (!finalStatic(fowner, field.name().stringValue())) {
+                            why.add("mutable static " + fowner + "." + field.name().stringValue());
+                        }
+                        // A final static holding a mutable object (the I1 review's P2-4(a)) is not
+                        // an edge: EntryReach's per-entry rule decides it (read-only arrays,
+                        // immutable types, confined classes), and only entries it opens are routed.
+                        // Instance fields need no rule here or there: every mod object island code
+                        // holds was made by island code (host values never convert into mod objects).
                     }
                 } else if (e instanceof InvokeInstruction call) {
                     String cowner = call.owner().asInternalName().replace('/', '.');
@@ -243,6 +281,19 @@ public final class EdgeScan {
                     } else if (!edges.contains(cowner) && isMod(cowner)) {
                         Object[] found = modMethod(cowner, key);
                         if (found != null) work.add(found);
+                    }
+                    // I1 review P2-4(b): a virtual or interface call may dispatch to any reached mod
+                    // class's override (a clean initializer can store a ModSub in a ModBase static),
+                    // whatever the symbolic owner: walk them all.
+                    if (call.opcode() == java.lang.classfile.Opcode.INVOKEVIRTUAL || call.opcode() == java.lang.classfile.Opcode.INVOKEINTERFACE) {
+                        for (String r : reached) {
+                            if (edges.contains(r)) continue;
+                            byte[] rb = names.mod(r);
+                            if (rb == null) continue;
+                            ClassModel rm = CF.parse(rb);
+                            MethodModel over = method(rm, key);
+                            if (over != null && over.code().isPresent()) work.add(new Object[] {r, rm, over});
+                        }
                     }
                 } else if (e instanceof InvokeDynamicInstruction indy) {
                     for (var arg : indy.bootstrapArgs()) {
@@ -357,6 +408,22 @@ public final class EdgeScan {
                 return "effect " + what;
             }
             if (owner.equals("java/util/concurrent/CompletableFuture") && name.endsWith("Async")) return "effect " + what;
+            // I1 review P2-4(c): reflection, method handles by name, class loading and service
+            // lookup leave the island by string, past every reference the scans can see.
+            if (owner.startsWith("java/lang/reflect/") || owner.equals("java/util/ServiceLoader")) return "reflection " + what;
+            if (owner.equals("java/lang/invoke/MethodHandles$Lookup")
+                    && (name.startsWith("find") || name.startsWith("unreflect") || name.equals("defineClass") || name.equals("ensureInitialized"))) {
+                return "reflection " + what;
+            }
+            if (owner.equals("java/lang/Class") && (name.equals("forName") || name.startsWith("getMethod") || name.startsWith("getDeclaredMethod")
+                    || name.startsWith("getField") || name.startsWith("getDeclaredField") || name.startsWith("getConstructor")
+                    || name.startsWith("getDeclaredConstructor") || name.equals("newInstance") || name.startsWith("getResource"))) {
+                return "reflection " + what;
+            }
+            if (owner.equals("java/lang/ClassLoader") && (name.startsWith("loadClass") || name.startsWith("getResource")
+                    || name.startsWith("getSystemResource") || name.startsWith("defineClass") || name.equals("findClass"))) {
+                return "reflection " + what;
+            }
             return null;
         }
         for (String t : TARGET_TYPES) {
@@ -392,6 +459,12 @@ public final class EdgeScan {
             Set<String> mods = new TreeSet<>();
             ClassModel atModel = CF.parse(names.mod(at));
             for (String effect : initializerEffects(atModel)) out.add(effect);
+            // I1 review P3-7: initializing a class initializes its superclass first; a game
+            // superclass outside the island would run its own initializer from inside an island call.
+            atModel.superclass().ifPresent(sup -> {
+                String sb = sup.asInternalName().replace('/', '.');
+                if (!sb.startsWith("java.") && !names.island(sb) && names.outsideGame(sb)) out.add(sb + " (game superclass outside the island)");
+            });
             for (String ref : initializerReferences(atModel)) {
                 if (ref.equals(at) || ref.startsWith("java.") || ref.startsWith("javax.") || names.island(ref)) continue;
                 if (names.outsideGame(ref)) {
@@ -521,15 +594,41 @@ public final class EdgeScan {
         else if (e instanceof NewReferenceArrayInstruction n) add(out, n.componentType());
         else if (e instanceof NewMultiArrayInstruction n) add(out, n.arrayType());
         else if (e instanceof TypeCheckInstruction t) add(out, t.type());
-        else if (e instanceof ConstantInstruction c && c.constantValue() instanceof ClassDesc d) addDesc(out, d);
+        else if (e instanceof ConstantInstruction c) {
+            // I1 review P2-4(e): a handle, a method type or a dynamic constant names classes too.
+            Object v = c.constantValue();
+            if (v instanceof ClassDesc d) addDesc(out, d);
+            else if (v instanceof DirectMethodHandleDesc h) {
+                addDesc(out, h.owner());
+                addMethodType(out, h.invocationType());
+            } else if (v instanceof java.lang.constant.MethodTypeDesc t) addMethodType(out, t);
+            else if (v instanceof java.lang.constant.DynamicConstantDesc<?> dc) {
+                addDesc(out, dc.bootstrapMethod().owner());
+                addDesc(out, dc.constantType());
+                for (var arg : dc.bootstrapArgsList()) {
+                    if (arg instanceof ClassDesc d) addDesc(out, d);
+                    else if (arg instanceof DirectMethodHandleDesc h) addDesc(out, h.owner());
+                }
+            }
+        }
         else if (e instanceof InvokeDynamicInstruction indy) {
             addDesc(out, indy.bootstrapMethod().owner());
             for (var arg : indy.bootstrapArgs()) {
                 if (arg instanceof DirectMethodHandleDesc handle) addDesc(out, handle.owner());
                 else if (arg instanceof ClassDesc d) addDesc(out, d);
+                else if (arg instanceof java.lang.constant.MethodTypeDesc t) addMethodType(out, t);
+                else if (arg instanceof java.lang.constant.DynamicConstantDesc<?> dc) {
+                    addDesc(out, dc.bootstrapMethod().owner());
+                    addDesc(out, dc.constantType());
+                }
             }
         }
         return out;
+    }
+
+    private static void addMethodType(Set<String> out, java.lang.constant.MethodTypeDesc t) {
+        addDesc(out, t.returnType());
+        for (ClassDesc p : t.parameterList()) addDesc(out, p);
     }
 
     /** Every class a whole class names through its constant pool (binary names, element classes for arrays). */

@@ -48,8 +48,12 @@ import java.util.function.Predicate;
  * to it while it is OPEN (the seam: {@link #status()}, {@link #key()}, {@link #loader()}).
  */
 public final class Island implements Closeable {
-    /** The island's health for this launch. */
-    public enum Status { OPEN, CLOSED }
+    /**
+     * The island's health for this launch. {@code PARTIAL} (I2): every rule holds but the
+     * neighbour rule, and the per-entry rule ({@link EntryReach}) found entries whose reach misses
+     * every member the neighbour rule forbids; only those may answer.
+     */
+    public enum Status { OPEN, PARTIAL, CLOSED }
 
     private static final ClassFile CF = ClassFile.of();
 
@@ -65,6 +69,27 @@ public final class Island implements Closeable {
     private String keyText = "";
     private String key = "";
     private final Map<String, byte[]> wovenIsland = new TreeMap<>();
+    /** The neighbour rule's reasons, kept apart: they alone may leave the island PARTIAL. */
+    private final java.util.Set<String> neighbourReasons = new java.util.LinkedHashSet<>();
+    /** Internal owner to the member names a selected Mixin may change there (the neighbour rule's input). */
+    private final Map<String, Set<String>> flagged = new TreeMap<>();
+    /** Every entry's verdict ({@link EntryReach}), by entry key; empty until the rules all ran. */
+    private final Map<String, EntryReach.Verdict> verdicts = new TreeMap<>();
+    /** Read-only array statics over the whole pack, filled by {@link #checkOutsideWrites}. */
+    private final ReadOnlyStatics readOnly = new ReadOnlyStatics();
+    /** Which reached mod classes are confined to the island, filled by {@link #checkOutsideWrites}; null until then. */
+    private Confinement confinement;
+    /** How long the I2 passes took, for the report. */
+    private String timing = "";
+    /** The per-entry rule's instantiable classes, with where each was first instantiated (report only). */
+    private final Map<String, String> instantiable = new TreeMap<>();
+    /**
+     * Island classes whose instances the host makes by converting a plain value in (I2's routing:
+     * {@code AABB} and {@code Vec3} by their doubles; {@code Direction}'s constants already exist).
+     */
+    static final Set<String> CONVERTED = Set.of("net/minecraft/world/phys/AABB", "net/minecraft/world/phys/Vec3");
+    /** Whether the per-entry rule is off (revert proofs only: {@code decaf.island.entryRule=off}). */
+    private static final boolean ENTRY_RULE_OFF = "off".equals(System.getProperty("decaf.island.entryRule"));
 
     private Island(IslandSet set, GameJar jar, IslandTweaks tweaks) {
         this.set = set;
@@ -149,7 +174,30 @@ public final class Island implements Closeable {
      *     extends; null when unknown.
      */
     public record Declared(Map<String, Set<String>> selection, Map<String, String> plugins,
-            Map<String, String> configInputs, String launchKey) {}
+            Map<String, String> configInputs, String launchKey, ModFiles modFiles) {
+        /** I1's four parts, with the mod files undeclared (which closes an island that has guards or classes). */
+        public Declared(Map<String, Set<String>> selection, Map<String, String> plugins,
+                Map<String, String> configInputs, String launchKey) {
+            this(selection, plugins, configInputs, launchKey, null);
+        }
+    }
+
+    /**
+     * One file of a mod jar of the launch (nested jars included, at any depth): every class file
+     * ({@code path} ends {@code .class}) and every text resource ({@code fabric.mod.json}, Mixin
+     * configs, {@code META-INF/services}, other configuration). I2 reads them once per build for
+     * writes to island state, read-only array statics and confinement.
+     */
+    public record PackFile(String path, byte[] bytes) {}
+
+    /**
+     * The launch's mod files, streamed: {@code each} is called once per file and must not keep
+     * it (the pack does not fit in a launch's heap at once).
+     */
+    @FunctionalInterface
+    public interface ModFiles {
+        void forEach(java.util.function.Consumer<PackFile> each);
+    }
 
     private Declared declared;
 
@@ -180,10 +228,22 @@ public final class Island implements Closeable {
             weaveAll(weaving);
             checkSelection(weaving);
             checkDeclared(weaving);
+            // I1 review P2-8: the island key extends the launch's own key (mod jar bytes, flags,
+            // environment); without it, a cache keyed by the island key could serve across a mod update.
+            if (declared == null || declared.launchKey() == null) reasons.add("the launch key is unknown");
             if (auditRows == null) reasons.add("the weaver's Mixin audit rows are unknown");
             else checkNeighbours(auditRows);
+            long t0 = System.nanoTime();
             scanEdges();
+            long t1 = System.nanoTime();
+            // After the edge scan: the pack pass also decides which reached mod classes are confined.
+            if (auditRows != null) checkOutsideWrites(weaving, auditRows);
+            long t2 = System.nanoTime();
+            if (reasons.isEmpty() && auditRows != null && edges != null) evaluateEntries();
+            long t3 = System.nanoTime();
+            timing = "edge-scan " + (t1 - t0) / 1_000_000 + " ms, pack " + (t2 - t1) / 1_000_000 + " ms, entries " + (t3 - t2) / 1_000_000 + " ms";
         }
+        reasons.addAll(neighbourReasons);
         decide(weaving);
     }
 
@@ -238,7 +298,12 @@ public final class Island implements Closeable {
         Set<String> appliedAll = new TreeSet<>();
         for (String name : set.classes) {
             Set<String> applied = weaving.appliedMixins(name);
-            if (applied == null) continue; // checkSelection already closed the island for it
+            if (applied == null) {
+                // I1 review P2-6: checkSelection asks only for classes Decaf selected Mixins on, so
+                // an unknown applied set on any other island class must close the island here.
+                reasons.add("the weaver cannot say which Mixins it applied to " + name);
+                continue;
+            }
             appliedAll.addAll(applied);
             Set<String> want = declared.selection().getOrDefault(name, Set.of());
             for (String mixin : want) {
@@ -265,6 +330,9 @@ public final class Island implements Closeable {
      * An audit row is {@code modId \t mixin \t targets \t names} (Configs.auditRow); {@code *}
      * in names means it may touch anything.
      */
+    /** Jar classes outside the declaration that island code names (NEIGHBOUR stubs in a launch), for the key. */
+    private final Set<String> neighbourRefs = new TreeSet<>();
+
     private void checkNeighbours(String[] auditRows) {
         Map<String, Set<String>> touchable = new TreeMap<>();
         set.slices.forEach((slice, kept) -> {
@@ -281,8 +349,14 @@ public final class Island implements Closeable {
                 String owner = ref.owner().asInternalName();
                 if (owner.startsWith("[") || owner.startsWith("java/")) continue;
                 String binary = owner.replace('/', '.');
-                // A game edge never runs a body in the island (every use aborts and counts).
+                // A game edge never runs a body in the island (every use aborts and counts). I2: nor
+                // does any other jar class outside the declaration: the launch layout defines it
+                // as an aborting NEIGHBOUR stub (IslandLoader#definesNeighbour; the harness's
+                // hollow layout has no members at all), so no Mixin on it can change an answer.
+                // Only slices and identities run modelled game code for a world-owning class.
                 if (set.isJarClass(binary) || set.isGameEdge(binary) || !jar.has(owner)) continue;
+                neighbourRefs.add(owner);
+                if (!set.isSlice(binary)) continue;
                 touchable.computeIfAbsent(owner, k -> new TreeSet<>()).add(ref.name().stringValue());
                 from.computeIfAbsent(owner + "." + ref.name().stringValue(), k -> new TreeSet<>()).add(woven.getKey());
             }
@@ -295,17 +369,140 @@ public final class Island implements Closeable {
             }
             Set<String> names = new TreeSet<>(List.of(f[3].split(",")));
             for (String target : f[2].split(",")) {
+                if (target.equals("?")) {
+                    // I1 review P2-2: an unreadable Mixin's targets are unknown; it may target a
+                    // slice, so it closes the island (this check used to sit after a lookup that
+                    // could never match "?").
+                    reasons.add("Mixin " + f[1] + " (" + f[0] + ") has unknown targets");
+                    continue;
+                }
                 Set<String> members = touchable.get(target);
                 if (members == null) continue;
-                boolean all = names.contains("*") || names.contains("?") || target.equals("?");
+                // I1 review P2-3, applied to what is left of the rule. Neighbours are now aborting
+                // stubs (no body runs), so dispatch, inheritance and <clinit> on them change no
+                // answer. A slice keeps only static methods whose bodies read no field of the class
+                // and call only kept members, the island and the JDK (ClassShapes.slice refuses
+                // anything else), so a Mixin can change a slice answer only by naming the member,
+                // by a pattern ("*", from the audit row's selectors) or by an @Overwrite alias
+                // (Configs.selectors widens those to "*"); an added interface or a merged
+                // initializer cannot.
+                boolean all = names.contains("*") || names.contains("?");
                 Set<String> hit = new TreeSet<>(members);
                 if (!all) hit.retainAll(names);
                 if (!hit.isEmpty()) {
+                    flagged.computeIfAbsent(target, k -> new TreeSet<>()).addAll(all ? Set.of("*") : hit);
                     String kind = set.isSlice(target.replace('/', '.')) ? "slice" : "neighbour";
                     Set<String> users = new TreeSet<>();
                     for (String member : hit) users.addAll(from.getOrDefault(target + "." + member, Set.of(kind + " body")));
-                    reasons.add("Mixin " + f[1] + " (" + f[0] + ") may change " + kind + " " + target + " members "
+                    neighbourReasons.add("Mixin " + f[1] + " (" + f[0] + ") may change " + kind + " " + target + " members "
                             + (all ? "(any)" : hit) + " that the island uses (from " + String.join(", ", users) + ")");
+                }
+            }
+        }
+    }
+
+    /**
+     * I1 review P2-7 and design risk 6: state the island reads that code outside it may write.
+     * <ul>
+     *   <li>A guard field ({@code guard} lines): a selected Mixin on its class, or any mod class
+     *       that names the field (a {@code putstatic}, or its name as a constant, which reflection
+     *       needs), closes the island.</li>
+     *   <li>A static of an island class: in the real game a mod could write it, and the island's
+     *       copy would never see that. Any mod class (outside the island's own weave) with a
+     *       {@code putstatic} to an island class closes the island.</li>
+     * </ul>
+     * Mixin classes that do not apply on this side are skipped (their config is not selected);
+     * a selected Mixin whose targets are all island classes runs inside the island, where its
+     * writes are the real ones. Every other class of every mod jar is scanned.
+     */
+    private void checkOutsideWrites(Weaving weaving, String[] auditRows) {
+        if (set.guards.isEmpty() && set.classes.isEmpty()) return;
+        Map<String, List<String>> targetsOf = new java.util.HashMap<>();
+        for (String row : auditRows) {
+            String[] f = row.split("\t", -1);
+            if (f.length < 4) continue;
+            targetsOf.put(f[1], List.of(f[2].split(",")));
+            for (String guard : set.guards) {
+                String owner = guard.substring(0, guard.lastIndexOf('.')).replace('.', '/');
+                if (targetsOf.get(f[1]).contains(owner)) {
+                    reasons.add("selected Mixin " + f[1] + " (" + f[0] + ") targets " + owner + ", whose guard field " + guard + " the island assumes");
+                }
+            }
+        }
+        if (declared == null || declared.modFiles() == null) {
+            reasons.add("the launch's mod classes are not declared, so writes to island state from outside it are unknown");
+            return;
+        }
+        Set<String> candidates = new TreeSet<>();
+        if (edges != null) for (String c : edges.reached()) if (!edges.edges().contains(c)) candidates.add(c.replace('.', '/'));
+        confinement = new Confinement(candidates);
+        // The read-only pass only needs the array statics the reached mod classes declare.
+        Set<String> arrays = new TreeSet<>();
+        for (String c : candidates) {
+            try {
+                byte[] b = loader.wovenMod(c.replace('/', '.'));
+                if (b == null) continue;
+                for (var f : CF.parse(b).fields()) {
+                    if ((f.flags().flagsMask() & java.lang.classfile.ClassFile.ACC_STATIC) != 0 && f.fieldType().stringValue().startsWith("[")) {
+                        arrays.add(f.fieldName().stringValue() + ":" + f.fieldType().stringValue());
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                // Unreadable here means EntryReach cannot read it either; its statics stay unproven.
+            }
+        }
+        readOnly.interest(arrays);
+        Set<String> guardNames = new TreeSet<>();
+        for (String guard : set.guards) guardNames.add(guard.substring(guard.lastIndexOf('.') + 1));
+        declared.modFiles().forEach(file -> scanPackFile(file, weaving, targetsOf, guardNames));
+    }
+
+    /** One file of {@link #checkOutsideWrites}'s pack pass. */
+    private void scanPackFile(PackFile file, Weaving weaving, Map<String, List<String>> targetsOf, Set<String> guardNames) {
+        if (!file.path().endsWith(".class")) {
+            confinement.resource(file.path(), file.bytes());
+            return;
+        }
+        ClassModel model;
+        try {
+            model = CF.parse(file.bytes());
+        } catch (RuntimeException unreadable) {
+            reasons.add("a mod class cannot be read for writes to island state: " + unreadable);
+            return;
+        }
+        String name = model.thisClass().asInternalName().replace('/', '.');
+        List<String> mixinTargets = targetsOf.get(name);
+        boolean unapplied = mixinTargets == null && weaving.mixinPackage(name);
+        boolean islandOnly = unapplied || (mixinTargets != null && !mixinTargets.isEmpty()
+                && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.'))));
+        confinement.classFile(model, islandOnly);
+        if (unapplied) return; // not applied on this side
+        readOnly.scan(model); // the per-entry rule's read-only array statics (EntryReach#modStatic)
+        boolean insideIsland = mixinTargets != null && !mixinTargets.isEmpty()
+                && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.')));
+        // Reads are harmless (they see the launch's value, the island's model assumes it); only
+        // writes and reflective access by name (a String constant equal to the field's name) count.
+        boolean islandField = false, guardRef = false;
+        for (var entry : model.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.FieldRefEntry ref) {
+                String owner = ref.owner().asInternalName().replace('/', '.');
+                if (set.guards.contains(owner + "." + ref.name().stringValue())) guardRef = true;
+                if (set.isJarClass(owner)) islandField = true;
+            } else if (entry instanceof java.lang.classfile.constantpool.StringEntry str && guardNames.contains(str.stringValue())
+                    && !insideIsland) {
+                reasons.add("mod class " + name + " names guard field " + str.stringValue() + " as a string (reflection)");
+            }
+        }
+        if (!guardRef && (!islandField || insideIsland)) return;
+        for (var method : model.methods()) {
+            if (method.code().isEmpty()) continue;
+            for (var e : method.code().get()) {
+                if (!(e instanceof java.lang.classfile.instruction.FieldInstruction fi) || fi.opcode() != java.lang.classfile.Opcode.PUTSTATIC) continue;
+                String owner = fi.owner().asInternalName().replace('/', '.');
+                if (set.guards.contains(owner + "." + fi.name().stringValue())) {
+                    reasons.add("mod class " + name + " writes guard field " + owner + "." + fi.name().stringValue());
+                } else if (!insideIsland && set.isJarClass(owner)) {
+                    reasons.add("mod class " + name + " writes island static " + owner + "." + fi.name().stringValue());
                 }
             }
         }
@@ -324,7 +521,10 @@ public final class Island implements Closeable {
                 }
             });
             loader.edges(edges.edges());
+            loader.reachedMods(edges.reached());
             loader.handlerEdges(edges.handlerEdges());
+            edges.splicedInitializers().forEach((method, why) ->
+                    reasons.add("woven initializer " + method + " runs spliced Mixin code that leaves the island: " + why));
             // An island class whose own initializer reaches an edge could never initialize.
             Set<String> edgeClasses = new TreeSet<>(edges.edges());
             edgeClasses.addAll(set.gameEdges);
@@ -339,8 +539,60 @@ public final class Island implements Closeable {
         }
     }
 
+    /**
+     * I2's per-entry rule ({@link EntryReach}): for every member a routed host call may name (the
+     * declaration's {@code entry} classes), whether its reach can execute a member the neighbour
+     * rule forbids, or any shim member. Runs only when every other rule holds.
+     */
+    private void evaluateEntries() {
+        if (set.entries.isEmpty()) return;
+        ClassLoader parent = loader.getParent();
+        java.util.function.Function<String, ClassModel> classes = internal -> {
+            String binary = internal.replace('/', '.');
+            try {
+                // The island loader is parent-first for every name it does not define from the jar.
+                if (!set.definesFromJar(binary) && parent.getResource(internal + ".class") != null) return null;
+                IslandLoader.Defined d = loader.bytesFor(binary);
+                return d == null || d.source().equals("HOLLOW") ? null : EntryReach.parse(d.bytes());
+            } catch (ClassNotFoundException | RuntimeException | LinkageError e) {
+                return null;
+            }
+        };
+        Predicate<String> outsideGame = internal -> internal.startsWith("net/fabricmc/") || jar.has(internal);
+        Set<String> seeds = new TreeSet<>();
+        for (String c : set.classes) seeds.add(c.replace('.', '/'));
+        for (String c : set.slices.keySet()) seeds.add(c.replace('.', '/'));
+        for (String c : edges.reached()) seeds.add(c.replace('.', '/'));
+        Set<String> mods = new TreeSet<>();
+        for (String c : edges.reached()) if (!edges.edges().contains(c)) mods.add(c.replace('.', '/'));
+        // The island's own (woven) copy of each reached mod class may hold Mixin code the jars do not.
+        for (String m : mods) {
+            ClassModel woven = classes.apply(m);
+            if (woven != null) readOnly.scan(woven);
+        }
+        Confinement confined = confinement;
+        EntryReach reach = new EntryReach(classes, outsideGame, ENTRY_RULE_OFF ? Map.of() : flagged, seeds,
+                mods::contains, readOnly, c -> confined != null && confined.confined(c), CONVERTED, ENTRY_RULE_OFF);
+        List<String> owners = new java.util.ArrayList<>();
+        List<EntryReach.Entry> entries = new java.util.ArrayList<>();
+        for (String e : set.entries) {
+            if (set.isSlice(e)) {
+                for (String m : set.slices.get(e)) entries.addAll(reach.entriesOf(List.of(e.replace('.', '/'))).stream()
+                        .filter(x -> x.name().equals(m) && x.kind() == EntryReach.Kind.STATIC).toList());
+            } else {
+                owners.add(e.replace('.', '/'));
+            }
+        }
+        entries.addAll(reach.entriesOf(owners));
+        for (EntryReach.Verdict v : reach.evaluateAll(entries)) verdicts.put(v.entry().key(), v);
+        instantiable.putAll(reach.instantiated());
+    }
+
     private void decide(Weaving weaving) {
-        status = reasons.isEmpty() ? Status.OPEN : Status.CLOSED;
+        boolean anyOpen = verdicts.values().stream().anyMatch(EntryReach.Verdict::open);
+        if (reasons.isEmpty()) status = Status.OPEN;
+        else if (reasons.size() == neighbourReasons.size() && !verdicts.isEmpty() && anyOpen) status = Status.PARTIAL;
+        else status = Status.CLOSED;
         StringBuilder text = new StringBuilder("decaf island key 1\n");
         text.append("island ").append(set.name).append(' ').append(set.digest).append('\n');
         text.append("jar ").append(jar == null ? "-" : jar.sha256).append('\n');
@@ -363,6 +615,9 @@ public final class Island implements Closeable {
             text.append("edges ").append(String.join(",", edges.edges())).append('\n');
             for (var h : edges.handlerEdges()) text.append("handler-edge ").append(h.label()).append(' ').append(h.method()).append('\n');
         }
+        text.append("layout ").append(layoutName()).append('\n');
+        text.append("neighbours ").append(neighbourRefs.size()).append(' ')
+                .append(Hashes.sha256(String.join("\n", neighbourRefs).getBytes(StandardCharsets.UTF_8))).append('\n');
         text.append("launch ").append(declared == null || declared.launchKey() == null ? "-" : declared.launchKey()).append('\n');
         if (declared != null && declared.plugins() != null) {
             new TreeSet<>(declared.plugins().values()).forEach(plugin -> text.append("plugin ").append(plugin).append(' ')
@@ -371,9 +626,20 @@ public final class Island implements Closeable {
         if (declared != null && declared.configInputs() != null) {
             new TreeMap<>(declared.configInputs()).forEach((path, sha) -> text.append("config-input ").append(path).append(' ').append(sha).append('\n'));
         }
+        if (!verdicts.isEmpty()) {
+            StringBuilder open = new StringBuilder();
+            for (var v : verdicts.values()) if (v.open()) open.append(v.entry().key()).append('\n');
+            text.append("entries ").append(verdicts.size()).append(" open ").append(openEntries().size()).append(' ')
+                    .append(Hashes.sha256(open.toString().getBytes(StandardCharsets.UTF_8))).append('\n');
+        }
         text.append("status ").append(status).append('\n');
         keyText = text.toString();
         key = Hashes.sha256(keyText.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** "launch" (neighbours are island-defined aborting stubs) or "hollow" (the harness's stand-ins). */
+    private String layoutName() {
+        return pendingHollow ? "hollow" : "launch";
     }
 
     /** SHA-256 of mod class {@code binary}'s bytes as the mods' jars give them, or "absent". */
@@ -386,8 +652,22 @@ public final class Island implements Closeable {
         }
     }
 
-    /** OPEN or CLOSED. */
+    /** OPEN, PARTIAL or CLOSED. */
     public Status status() { return status; }
+
+    /**
+     * The entry keys ({@code owner.name desc}, internal owner) that may answer from the island:
+     * empty unless the status is OPEN or PARTIAL; then the entries {@link EntryReach} found open.
+     */
+    public Set<String> openEntries() {
+        Set<String> out = new TreeSet<>();
+        if (status == Status.CLOSED) return out;
+        for (var v : verdicts.values()) if (v.open()) out.add(v.entry().key());
+        return out;
+    }
+
+    /** Every entry's verdict, by key (empty when the rules other than the neighbour rule did not all hold). */
+    public Map<String, EntryReach.Verdict> entryVerdicts() { return Collections.unmodifiableMap(verdicts); }
 
     /** Why the island is CLOSED (empty when OPEN). */
     public List<String> reasons() { return List.copyOf(reasons); }
@@ -479,6 +759,29 @@ public final class Island implements Closeable {
             b.append("tweakers declared ").append(c[0]).append(" read ").append(c[1]).append(" tweaked-island-classes ").append(new TreeSet<>(tweaks.tweaked)).append('\n');
         }
         selected.forEach((t, m) -> b.append("selected ").append(t).append(' ').append(m).append('\n'));
+        if (!timing.isEmpty()) b.append("timing ").append(timing).append('\n');
+        instantiable.forEach((c, where) -> b.append("instantiable ").append(c).append(" by ").append(where).append('\n'));
+        if (confinement != null && edges != null) {
+            for (String c : new TreeSet<>(edges.reached())) {
+                if (edges.edges().contains(c)) continue;
+                String why = confinement.why(c.replace('.', '/'));
+                b.append("mod ").append(why == null ? "confined " : "live ").append(c);
+                if (why != null) b.append(" why ").append(why);
+                b.append('\n');
+            }
+        }
+        for (var v : verdicts.values()) {
+            b.append("entry ").append(v.open() ? "open " : "closed ").append(v.entry().key()).append(" methods ").append(v.methods());
+            if (!v.open()) b.append(" why ").append(v.why()).append(" via ").append(String.join(" > ", v.path()));
+            b.append('\n');
+            if (!v.open()) {
+                for (String why : v.all()) {
+                    b.append("  blocker ").append(why).append('\n');
+                    List<String> path = v.paths().get(why);
+                    if (path != null) b.append("    via ").append(String.join(" > ", path)).append('\n');
+                }
+            }
+        }
         b.append(keyText);
         return b.toString();
     }

@@ -20,6 +20,7 @@ public final class IslandCounted extends Error {
 
     /** Record one counted call of {@code member} ({@code owner#name descriptor}) and return the error to throw. */
     public static Error raise(String member) {
+        IslandHits.hit();
         HITS.computeIfAbsent(member, k -> new AtomicLong()).incrementAndGet();
         return new IslandCounted(member);
     }

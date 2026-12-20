@@ -23,6 +23,7 @@ public final class IslandEdge extends Error {
 
     /** Record one reach of edge class {@code edge} (binary name) and return the error to throw. */
     public static Error reached(String edge) {
+        IslandHits.hit();
         HITS.computeIfAbsent(edge, k -> new AtomicLong()).incrementAndGet();
         return new IslandEdge(edge);
     }

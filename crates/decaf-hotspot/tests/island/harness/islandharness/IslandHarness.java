@@ -200,12 +200,33 @@ public final class IslandHarness {
         for (var o : new TreeMap<>(overrides).entrySet()) {
             launch.append("served ").append(o.getKey()).append(' ').append(sha256(Files.readAllBytes(o.getValue()))).append('\n');
         }
-        Island.Declared declared = new Island.Declared(selection, plugins, configInputs, sha256(launch.toString().getBytes(StandardCharsets.UTF_8)));
+        // Every mod file of the launch (I2: the I1 review's P2-7 writes, read-only array statics,
+        // confinement): every class and text resource of every root jar and of every jar nested in
+        // one, at any depth (not only the nested jars an input names). Streamed: the harness runs
+        // with the launch's heap (lowmem.opts), where the pack does not fit at once.
+        List<Path> scanJars = new ArrayList<>();
+        for (String[] f : rows(inputs.resolve("mods.txt"))) scanJars.add(jar(f[0]));
+        Island.ModFiles modFiles = each -> {
+            for (Path j : scanJars) {
+                try (InputStream in = Files.newInputStream(j)) {
+                    packFiles(j.getFileName().toString(), in, each);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+        };
+        Island.Declared declared = new Island.Declared(selection, plugins, configInputs,
+                Boolean.getBoolean("island.noLaunchKey") ? null : sha256(launch.toString().getBytes(StandardCharsets.UTF_8)),
+                Boolean.getBoolean("island.noModClasses") ? null : modFiles);
         ModLoader mods = new ModLoader(jars, overrides, IslandHarness.class.getClassLoader());
 
         Island island = Island.prepare(set, Path.of(System.getProperty("island.gameJar")),
                 Path.of(System.getProperty("island.cache")), System.getProperty("island.resolverCp"), tweakers);
-        island.bind(internal -> mods.bytes(internal + ".class"), IslandHarness.class.getClassLoader(), true);
+        // I2: the launch layout (every game class outside the declaration is an island-defined
+        // aborting NEIGHBOUR stub, as in a launch whose parent holds shims) is the default; the
+        // hollow layout is I1's stand-in, kept for comparison (island.layout=hollow).
+        boolean hollow = "hollow".equals(System.getProperty("island.layout", "launch"));
+        island.bind(internal -> mods.bytes(internal + ".class"), IslandHarness.class.getClassLoader(), hollow);
         Weaving weaving = Weaving.open(mods, mods, "SERVER", rows.toArray(String[]::new), island.names(), island.tweakedBytes());
         if (weaving == null) throw new IllegalStateException("Mixin is not on the class path");
         if (weaving.failure() == null) weaving.start();
@@ -323,6 +344,28 @@ public final class IslandHarness {
         List<String[]> out = new ArrayList<>();
         for (String l : Files.readAllLines(file)) if (!l.isBlank() && !l.startsWith("#")) out.add(l.split("\t"));
         return out;
+    }
+
+    /**
+     * Hands every class and text resource of the jar read from {@code in} to {@code out}, recursing
+     * into every nested {@code .jar} entry. Text resources are the files a class name can be
+     * written in for something to load it (fabric.mod.json, Mixin configs, services, configs):
+     * everything but images, sounds, models' binary data and other binary formats.
+     */
+    static void packFiles(String where, InputStream in, java.util.function.Consumer<Island.PackFile> out) throws IOException {
+        java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(in);
+        for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+            if (e.isDirectory()) continue;
+            String name = e.getName();
+            String path = where + "!" + name;
+            if (name.endsWith(".jar")) {
+                packFiles(path, new java.io.ByteArrayInputStream(z.readAllBytes()), out);
+            } else if (name.endsWith(".class")) {
+                out.accept(new Island.PackFile(path, z.readAllBytes()));
+            } else if (!name.matches("(?i).*\\.(png|jpe?g|gif|ogg|wav|mp3|nbt|bin|dat|ttf|otf|so|dll|dylib|jnilib|zip|gz|xz|bz2|lzma|zst|webp|ico|icns|psd|blend|bbmodel|fsh|vsh|glsl|lang\\.bin)$")) {
+                out.accept(new Island.PackFile(path, z.readAllBytes()));
+            }
+        }
     }
 
     /** {@code outer.jar}, or {@code outer.jar!inner.jar[!deeper.jar...]} (each under META-INF/jars/), extracted once. */
