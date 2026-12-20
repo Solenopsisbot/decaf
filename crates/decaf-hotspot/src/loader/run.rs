@@ -309,7 +309,7 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.tmpdir_counts = Some(0)).map_err(|e| format!("{e:?}"))?;
             }
             if args.fabric_config.epoch_ladder {
-                horizon_native_java::epoch_ladder::enable("open");
+                horizon_native_java::epoch_ladder::continue_at("open");
             }
             let opened = plan.open(env, &jfacts).and_then(|()| {
                 if args.fabric_config.declared_tmpdir {
