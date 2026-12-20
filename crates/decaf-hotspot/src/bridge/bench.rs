@@ -2808,7 +2808,9 @@ mod tests {
                 }
                 assert!(!answered, "{class}#{method}");
             }
-            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            // Each decline is counted where it is made (review P2-1), not left to the host's
+            // uncounted `define_id` and an encoding refusal.
+            with(|s| assert!(s.unknown_count() >= before + 3, "{} < {before} + 3", s.unknown_count()));
             fn mark(env: &mut JNIEnv, class: &str) {
                 let target = env.new_string(class).unwrap();
                 env.call_static_method(
