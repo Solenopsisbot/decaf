@@ -1119,14 +1119,15 @@ fn accessor_field_descriptor(method: &str) -> String {
         .unwrap_or_default()
 }
 
+/// javac-compiled Mixin fixtures for tests here and in consumers.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testing {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     /// Mixin's own annotations are CLASS-retained, as in sponge-mixin.
-    const ANNOTATIONS: &[(&str, &str)] = &[
+    pub(crate) const ANNOTATIONS: &[(&str, &str)] = &[
         (
             "org/spongepowered/asm/mixin/Mixin.java",
             "package org.spongepowered.asm.mixin; public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
@@ -1165,13 +1166,19 @@ mod tests {
         ),
     ];
 
-    fn compile(name: &str, sources: &[(&str, &str)]) -> Option<BTreeMap<String, ClassFile>> {
+    /// Compile `sources` (relative path, body) together with the Mixin
+    /// annotation stubs and answer every class's bytes by internal name, or
+    /// `None` when no javac is available.
+    pub(crate) fn javac(name: &str, sources: &[(&str, &str)]) -> Option<BTreeMap<String, Vec<u8>>> {
         let javac = std::env::var_os("JAVA_HOME")
             .map(|home| PathBuf::from(home).join("bin/javac"))
             .filter(|p| p.exists())
             .unwrap_or_else(|| "javac".into());
+        // Tests run in parallel threads of one process: one directory per call.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "decaf-mixin-handlers-{}-{name}",
+            "decaf-mixin-handlers-{}-{call}-{name}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -1192,21 +1199,43 @@ mod tests {
             .status()
             .ok()?;
         assert!(status.success(), "javac failed for {name}");
-        let mut classes = BTreeMap::new();
-        fn walk(dir: &Path, out: &mut BTreeMap<String, ClassFile>) {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    walk(&path, out);
+                    walk(&path, base, out);
                 } else if path.extension().is_some_and(|e| e == "class") {
-                    let file = ClassFile::parse(&std::fs::read(&path).unwrap()).unwrap();
-                    out.insert(file.name.clone(), file);
+                    let relative = path.strip_prefix(base).unwrap().with_extension("");
+                    out.insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        std::fs::read(&path).unwrap(),
+                    );
                 }
             }
         }
-        walk(&out, &mut classes);
+        let mut classes = BTreeMap::new();
+        walk(&out, &out, &mut classes);
         let _ = std::fs::remove_dir_all(&root);
         Some(classes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::javac;
+    use super::*;
+
+    fn compile(name: &str, sources: &[(&str, &str)]) -> Option<BTreeMap<String, ClassFile>> {
+        let classes = javac(name, sources)?;
+        Some(
+            classes
+                .values()
+                .map(|bytes| {
+                    let file = ClassFile::parse(bytes).unwrap();
+                    (file.name.to_string(), file)
+                })
+                .collect(),
+        )
     }
 
     fn summary(classes: &BTreeMap<String, ClassFile>, mixin: &str) -> Arc<MixinSummary> {
