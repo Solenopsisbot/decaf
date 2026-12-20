@@ -53969,7 +53969,8 @@ mod tests {
                 "HORIZONTAL_FACING",
                 "EnumProperty",
             ),
-            ("DirectionalBlock", "FACING", "EnumProperty"),
+            // DirectionalBlock.FACING (EnumProperty) is w1220-p3's javap-pinned alias, answered
+            // by `hotspot_api::blocks::vanilla_static_alias` since w1220-p1b.
             ("CrossCollisionBlock", "NORTH", "EnumProperty"),
         ] {
             let member = MethodRef {
@@ -53981,7 +53982,7 @@ mod tests {
                 matches!(host.get_static(&member), Err(NativeError::UnknownHostCall(r)) if r == member)
             );
         }
-        assert_eq!(host.unknown_host_call_count(), 9);
+        assert_eq!(host.unknown_host_call_count(), 8);
     }
 
     #[test]
