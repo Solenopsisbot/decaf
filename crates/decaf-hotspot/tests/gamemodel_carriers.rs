@@ -8338,18 +8338,19 @@ public class CompoundMappings {{
             "{report}"
         );
     }
-    // The leaf's name is exact. 26.3 under `unshare -rn` (JDK 25.0.5):
-    // `CompoundTag.CODEC` is a `Codec$2` named "passthrough[comapFlatMapped]",
-    // and two reads of the name are the same String. An `EitherCodec` over it
-    // names it eagerly in its own `toString` (lostcities' PaletteEntry
-    // `Codec.either(CompoundTag.CODEC, SNBT).xmap(..)` stopped there). Only
+    // The leaf's name is exact where DFU reads it. 26.3 under `unshare -rn`
+    // (JDK 25.0.5): `CompoundTag.CODEC` is a `Codec$2` named
+    // "passthrough[comapFlatMapped]", the same String on every read. A DFU
+    // wrapper names it in its own `toString` (lostcities' PaletteEntry
+    // `Codec.either(CompoundTag.CODEC, SNBT).xmap(..)` stopped there). The
+    // mod's own `toString` call still refuses (`dfu_map_source` below). Only
     // the field reads count.
     let report = launch(
         "dfu_map_source_name",
         r#"
-        String name = CompoundTag.CODEC.toString();
-        if (!"passthrough[comapFlatMapped]".equals(name) || CompoundTag.CODEC.toString() != name)
-            throw new AssertionError("leaf name " + name);
+        String field = CompoundTag.CODEC.fieldOf("in").toString();
+        if (!"Field[in: passthrough[comapFlatMapped]]".equals(field))
+            throw new AssertionError("leaf name " + field);
         Codec<String> text = Codec.STRING;
         Codec<String> real = Codec.PASSTHROUGH.<String>comapFlatMap(
             t -> { throw new AssertionError("decode"); },
@@ -8366,7 +8367,7 @@ public class CompoundMappings {{
     assert!(
         counts
             .iter()
-            .any(|(k, n)| k.contains("CompoundTag#CODEC") && *n == 3),
+            .any(|(k, n)| k.contains("CompoundTag#CODEC") && *n == 2),
         "{report}"
     );
     let changed = s.dir.join(tag).join("changed.txt");
@@ -8378,6 +8379,12 @@ public class CompoundMappings {{
     let flat = "com/mojang/serialization/Codec#flatXmap(";
     for (name, code, member, surface) in [
         ("dfu_map_unpinned", "mapped();", tag_codec, &changed),
+        (
+            "dfu_map_source",
+            "CompoundTag.CODEC.toString();",
+            tag_codec,
+            &facts,
+        ),
         (
             "dfu_map_foreign",
             "UUIDUtil.CODEC.<java.util.UUID>xmap(x -> x, x -> x);",
