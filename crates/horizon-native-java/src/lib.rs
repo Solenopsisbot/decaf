@@ -34524,6 +34524,13 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(());
         }
         if !through_shadow || self.has_class(&target.owner) {
+            // w1220 P5 audit: a write to a game class's own static initializes that class
+            // first, and the runtime keeps the value in its own slot: the class's `<clinit>`
+            // (which a selected Mixin may weave) never runs, as for a host-answered read
+            // (`host_static_field`). A merged Mixin static (`write` is `Some`) is the jar's.
+            if write.is_none() && !self.has_class(&target.owner) {
+                self.note_game_mixin_hooked_answer(&target);
+            }
             {
                 self.fields.remove(reachable_taint::STATICS_SCANNED);
                 Arc::make_mut(&mut self.static_fields)

@@ -595,8 +595,9 @@ public final class Main {
 /// row marks the file root with the expected cause and counts nothing; a host without the rule
 /// keeps the root known. The rows: a model's answer for a game call site (`Optionull.orElse`,
 /// `optionull.rs`) and its throw, a JDK call on a game `Class` constant directly and through a
-/// method reference (`invoke_callback`). Revert: removing one noting point leaves its rows'
-/// roots known, or names the next point's cause instead.
+/// method reference (`invoke_callback`), a write to a game static, and a jar class whose
+/// superclass or superinterface is a game class (its `<clinit>`). Revert: removing one noting
+/// point leaves its rows' roots known, or names the next point's cause instead.
 #[test]
 fn runtime_answers_of_game_members_follow_the_hooked_rule() {
     let mut sources = BTreeMap::new();
@@ -611,7 +612,33 @@ public final class Optionull {
     sources.insert(
         "net/minecraft/world/DemoThing.java",
         r#"package net.minecraft.world;
-public final class DemoThing {}
+public final class DemoThing {
+    public static int counter;
+}
+"#,
+    );
+    sources.insert(
+        "net/minecraft/world/DemoBase.java",
+        "package net.minecraft.world;\npublic class DemoBase {}\n",
+    );
+    sources.insert(
+        "net/minecraft/world/DemoFace.java",
+        "package net.minecraft.world;\npublic interface DemoFace {}\n",
+    );
+    sources.insert(
+        "demoprobe/Sub.java",
+        r#"package demoprobe;
+public final class Sub extends net.minecraft.world.DemoBase {
+    public static String touch() { return "done"; }
+}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Impl.java",
+        r#"package demoprobe;
+public final class Impl implements net.minecraft.world.DemoFace {
+    public static String touch() { return "done"; }
+}
 "#,
     );
     sources.insert(
@@ -636,6 +663,9 @@ public final class Main {
         name.apply(DemoThing.class);
         return "done";
     }
+    public static String viaStaticWrite() { DemoThing.counter = 3; return "done"; }
+    public static String viaSuperclassInit() { return Sub.touch(); }
+    public static String viaInterfaceInit() { return Impl.touch(); }
 }
 "#,
     );
@@ -645,6 +675,8 @@ public final class Main {
         &[],
         &[
             "net/minecraft/Optionull.class",
+            "net/minecraft/world/DemoBase.class",
+            "net/minecraft/world/DemoFace.class",
             "net/minecraft/world/DemoThing.class",
         ],
     );
@@ -657,6 +689,18 @@ public final class Main {
         (
             "viaCallbackValue",
             ("net/minecraft/world/DemoThing", value_of),
+        ),
+        (
+            "viaStaticWrite",
+            ("net/minecraft/world/DemoThing", "counter"),
+        ),
+        (
+            "viaSuperclassInit",
+            ("net/minecraft/world/DemoBase", "<clinit>"),
+        ),
+        (
+            "viaInterfaceInit",
+            ("net/minecraft/world/DemoFace", "<clinit>"),
         ),
     ] {
         let run = |enforced: bool| {

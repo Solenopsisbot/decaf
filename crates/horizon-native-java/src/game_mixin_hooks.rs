@@ -325,6 +325,22 @@ impl<H: Host> Runtime<'_, H> {
         }
         None
     }
+
+    /// w1220 P5 audit: the JVM initializes a jar class's superclass, and a superinterface,
+    /// before the class. Of a game class that is its `<clinit>`, which a selected Mixin may
+    /// have woven and which the host answers by never running it (`ensure_initialized` does
+    /// nothing for a class outside the jar). [`Self::note_game_mixin_hooked_answer`] with
+    /// `class`'s `<clinit>` as the cause.
+    pub(crate) fn note_game_class_initialized(&mut self, class: &str) {
+        if !self.host.game_mixin_hooked(class) || self.io_file_unknown("/") {
+            return;
+        }
+        self.note_game_mixin_hooked_answer(&MethodRef {
+            owner: class.to_owned(),
+            name: "<clinit>".into(),
+            descriptor: "()V".into(),
+        });
+    }
 }
 
 /// Settle what the selected game-target Mixins hook (module docs): `changes` is the embedder's
