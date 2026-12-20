@@ -91,8 +91,11 @@ fn chain_to_block(owner: &str) -> Vec<&str> {
 }
 
 /// A Mixin class that is an interface of `@Accessor` / `@Invoker` members only (abstract or
-/// static, optionally `@Mutable`; no superinterface, no field, no class initializer), or an empty
-/// interface. Woven, it adds members to its target and changes none the target already has.
+/// static; no superinterface, no field, no class initializer), or an empty interface. Woven, it
+/// adds members to its target and changes none the target already has. A setter accessor (one
+/// returning `void`), `@Mutable` or not, does not qualify: it writes state the real game's later
+/// answers read (a `@Mutable` one even `Shapes.BLOCK`), while HotSpot leaves it unapplied (as
+/// `Configs.onlyAddsAccessors` after the P4 review, P3-2).
 pub(crate) fn only_adds_accessors(class: &ClassFile) -> bool {
     const ACC_INTERFACE: u16 = 0x0200;
     const ACC_STATIC: u16 = 0x0008;
@@ -112,9 +115,13 @@ pub(crate) fn only_adds_accessors(class: &ClassFile) -> bool {
         let mut generated = false;
         for annotation in &method.annotations {
             match annotation.descriptor.as_str() {
-                "Lorg/spongepowered/asm/mixin/gen/Accessor;"
-                | "Lorg/spongepowered/asm/mixin/gen/Invoker;" => generated = true,
-                "Lorg/spongepowered/asm/mixin/Mutable;" => {}
+                "Lorg/spongepowered/asm/mixin/gen/Accessor;" => {
+                    if method.descriptor.as_str().ends_with(")V") {
+                        return false;
+                    }
+                    generated = true;
+                }
+                "Lorg/spongepowered/asm/mixin/gen/Invoker;" => generated = true,
                 other
                     if other.starts_with("Lorg/spongepowered/")
                         || other.starts_with("Lcom/llamalad7/") =>
@@ -215,6 +222,10 @@ mod tests {
         (
             "org/spongepowered/asm/mixin/Overwrite.java",
             "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Overwrite { }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/Mutable.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Mutable { }",
         ),
         (
             "org/spongepowered/asm/mixin/gen/Accessor.java",
@@ -361,6 +372,16 @@ mod tests {
 @Mixin(targets = \"net.minecraft.world.phys.shapes.VoxelShape\") public interface VoxelAccess {
   @Accessor(\"shape\") Object getShape(); }",
                 [true, true, true],
+            ),
+            // A setter accessor on Shapes (no `@Mutable` needed to fail: that alone would) writes
+            // what later answers read: every answer counted.
+            (
+                "shapes-setter",
+                "ShapesSetter",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.gen.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public interface ShapesSetter {
+  @Accessor(\"BLOCK\") static void setBlock(net.minecraft.world.phys.shapes.VoxelShape shape) { throw new AssertionError(); } }",
+                [false, false, false],
             ),
             // A handler on another Block method cannot change the static `box`.
             (
