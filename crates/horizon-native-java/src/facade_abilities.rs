@@ -18,7 +18,10 @@
 //!   abilities into `EventFacade::player_abilities` (`mod/src/server_facts.rs`, from Sunrise's
 //!   `player_abilities`, which reads the server player's own `Abilities`). While a listener
 //!   runs, only a mod's write could change them, and the HotSpot bridge refuses a write to a
-//!   shim field (counted). So a read answers the live value.
+//!   shim field (counted). So a read answers the live value. That holds only while nothing
+//!   writes game mode or abilities exactly (today `ServerPlayer#setGameMode` and
+//!   `onUpdateAbilities` are signatures only): any future exact writer must refresh
+//!   `EventFacade::player_abilities`, or a later read in the same firing would be stale.
 //! - **Identity.** `getAbilities()` on a player's current life answers
 //!   `game/server-owned/abilities/<uuid>/<session>.<life>`. That is one key per life, so one Java
 //!   object per life, as in 26.3. The key is a `server-owned` singleton, so it carries the
