@@ -1003,6 +1003,18 @@ public class Main {
         json!({"declared": false, "reason": "TMPDIR is set"}),
         "{inherited}"
     );
+    // w1220 P5 review (P2-2): both undeclared paths open with the root unknown, from Netty's
+    // platform probe, not merely end that way.
+    for (name, report) in [("--fabric-undeclared", &stock), ("TMPDIR", &inherited)] {
+        let open = &report["fabric_boot"]["after_open"];
+        assert_eq!(open["root_unknown"], true, "{name}: {report}");
+        assert!(
+            open["cause"]["member"]
+                .as_str()
+                .is_some_and(|m| m.contains("PlatformDependent#")),
+            "{name}: {report}"
+        );
+    }
 
     for method in ["changed", "jdk", "alias", "reset", "overload"] {
         let report = launch(method, tmp, "", false);
