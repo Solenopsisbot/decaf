@@ -36,7 +36,7 @@ mod server_views;
 mod stream_captures;
 mod transfer;
 mod worker_files;
-use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
+use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -3008,9 +3008,12 @@ impl State {
         // Release the server's root. A mod retaining the old Java listener
         // keeps its handle, never a reference into the next login.
         let prefix = format!("game/server-owned/play/{uuid:032x}/");
+        // Each of the player's lives' `Abilities` (one per `ServerPlayer`) goes with them too.
+        let abilities = format!("game/server-owned/abilities/{uuid:032x}/");
         for id in self.handles.ids_where(|value| {
             matches!(value, Value::Host(h)
-                if h.kind() == HostKind::GameSingleton && h.key().starts_with(&prefix))
+                if h.kind() == HostKind::GameSingleton
+                    && (h.key().starts_with(&prefix) || h.key().starts_with(&abilities)))
         }) {
             self.session_pins.remove(&id);
         }
@@ -4358,7 +4361,10 @@ impl State {
         }
         // Only exact_game_class may authorize these producer-specific
         // identities. A class name on a different host handle never does.
-        if matches!(exact, OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE) {
+        if matches!(
+            exact,
+            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES
+        ) {
             return None;
         }
         if matches!(exact, STYLE | TEXT_COLOR)
@@ -5593,15 +5599,17 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
-            if matches!(carrier, LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER)
-                && !env
-                    .call_static_method(
-                        "decaf/rt/Carriers",
-                        "isServerObjectShim",
-                        "(Ljava/lang/Class;)Z",
-                        &[JValue::Object(class.jclass.as_obj())],
-                    )?
-                    .z()?
+            if matches!(
+                carrier,
+                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES
+            ) && !env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "isServerObjectShim",
+                    "(Ljava/lang/Class;)Z",
+                    &[JValue::Object(class.jclass.as_obj())],
+                )?
+                .z()?
             {
                 return Err(Fail::Refuse(format!(
                     "unaudited server object shim {carrier}"
@@ -10399,6 +10407,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "one per login, released on player_left or server stop",
         ),
         why: "26.3 ServerGamePacketListenerImpl -> ServerCommonPacketListenerImpl -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: ABILITIES,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "one per player life (Player.abilities is private final), released on player_left or server stop",
+        ),
+        why: "26.3 Abilities -> Object, no interfaces, no Object overrides, fdcd7c055 bytes checked by Carriers.isServerObjectShim",
     },
     ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,

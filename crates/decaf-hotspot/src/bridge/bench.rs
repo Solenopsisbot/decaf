@@ -1224,6 +1224,7 @@ mod tests {
             super::super::PLAY_LISTENER,
             super::super::OPS,
             super::super::SCOREBOARD,
+            super::super::ABILITIES,
         ] {
             facts.insert_class(class, Shim::default());
         }
@@ -1240,6 +1241,10 @@ mod tests {
             (
                 HostKind::GameSingleton,
                 "game/server-owned/play/0000000000000000000000000000002a/1",
+            ),
+            (
+                HostKind::GameSingleton,
+                "game/server-owned/abilities/0000000000000000000000000000002a/1.0",
             ),
         ] {
             let h = HostRef::new(kind, key);
