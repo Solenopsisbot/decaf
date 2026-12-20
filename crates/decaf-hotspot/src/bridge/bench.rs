@@ -2576,6 +2576,47 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_pos_zero_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("block_pos_zero_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            fn zero<'l>(env: &mut JNIEnv<'l>) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    "net/minecraft/core/BlockPos",
+                    "$decaf$get$ZERO",
+                    "()Lnet/minecraft/core/BlockPos;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            // BlockPos.<clinit> stores one new BlockPos(0, 0, 0): every read is that object
+            // (toms_storage reads it twice in one initializer).
+            let first = zero(env)?;
+            let second = zero(env)?;
+            assert!(!is_placeholder(env, &first));
+            assert!(env.is_same_object(&first, &second).unwrap());
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn block_item_tag_record_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
         let Some((vm, out)) =
