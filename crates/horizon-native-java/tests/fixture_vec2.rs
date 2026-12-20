@@ -25,3 +25,59 @@ fn vec2_rows_match_java25() {
         vec![("net/minecraft/world/phys/Vec2#<init>(FF)V".to_owned(), 1)]
     );
 }
+
+/// w1220 P5 stage 2 (a), step 1: a field read of an object that exists runs no code, woven or
+/// not, so the host's answer for `Vec2.x` is never a hooked answer, while the hooks are
+/// unsettled and every other game answer marks the root. Revert: noting the read again (through
+/// `finish_host_call`) marks it.
+#[test]
+fn an_instance_field_read_is_never_a_hooked_answer() {
+    const READS: &str = r#"package demo;
+import net.minecraft.world.phys.Vec2;
+public final class Reads {
+    public static Vec2 zero() { return Vec2.ZERO; }
+    public static float x(Vec2 v) { return v.x; }
+}
+"#;
+    let fixture = Fixture::build(
+        "vec2_hooks",
+        &[
+            ("net/minecraft/world/phys/Vec2.java", VEC2),
+            ("demo/Reads.java", READS),
+        ],
+    );
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let zero = |host: &mut StdHost| {
+        fixture
+            .jar
+            .invoke_method(
+                "demo/Reads",
+                "zero",
+                "()Lnet/minecraft/world/phys/Vec2;",
+                None,
+                host,
+            )
+            .unwrap()
+    };
+    // Before the rule: the constant, and nothing marked.
+    let vector = zero(&mut host);
+    assert!(!host.io_file_unknown("/"));
+    host.enforce_game_mixin_hooks();
+    let x = fixture
+        .jar
+        .invoke_method_with_args(
+            "demo/Reads",
+            "x",
+            "(Lnet/minecraft/world/phys/Vec2;)F",
+            None,
+            &[vector],
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(x, horizon_native_java::Value::Float(0.0));
+    assert_eq!(host.unknown_host_call_count(), 0);
+    assert!(!host.io_file_unknown("/"), "a field read");
+    // The control: a static read under the same unsettled hooks marks.
+    zero(&mut host);
+    assert!(host.io_file_unknown("/"), "a static field read");
+}

@@ -144,6 +144,7 @@ mod game_block_classes;
 mod game_codec_fields;
 mod game_codecs;
 mod game_hooks;
+mod game_mixin_hooks;
 mod game_object;
 mod game_rules;
 mod gson_fromjson;
@@ -166,6 +167,8 @@ mod interface_mixins;
 mod io_epoch;
 mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
+/// w1220 P5 stage 1.3: the opt-in first-mark ladder (`io_epoch::ladder`).
+pub use io_epoch::ladder as epoch_ladder;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
 mod food_builder;
@@ -298,6 +301,7 @@ mod method_handles;
 mod mixin_class_loading;
 pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
+pub mod mixin_handlers;
 mod mixin_plugins;
 mod mod_config_register;
 mod mod_config_spec;
@@ -4343,6 +4347,30 @@ pub trait Host {
         0
     }
 
+    /// w1220 P5 stage 1.2: whether the counts `r` added since `before` total counted calls are
+    /// exactly the declaration omissions of the one registration it recorded, on a host whose
+    /// embedder accounts for a registration's own effects itself
+    /// (`StdHost::enforce_registration_effects`). The runtime then leaves the epoch to that
+    /// embedder for this call. Every other host: never.
+    fn declaration_omissions_only(&self, _r: &MethodRef, _before: usize) -> bool {
+        false
+    }
+
+    /// w1220 P5: whether a registration recorded since the last call has effects the host did
+    /// not run and nobody proved file-inert (`fabric_registry.rs`, "Registration effects").
+    /// Each recorded registration is answered once. The runtime then sets the file epoch
+    /// (`Runtime::account_registration_effects`). Every other host: never.
+    fn take_unproven_registration_effects(&mut self) -> bool {
+        false
+    }
+
+    /// w1220 P5 review (P2-1): whether a host answer for a member of `owner` must set the file
+    /// epoch, because a selected game-target Mixin may hook it (`game_mixin_hooks.rs`). Every
+    /// other host: never.
+    fn game_mixin_hooked(&self, _owner: &str) -> bool {
+        false
+    }
+
     /// The latest reference-producing counted call after `before` total calls,
     /// for a runtime model that builds its own neutral reference result.
     #[doc(hidden)]
@@ -5008,6 +5036,42 @@ pub struct StdHost {
     /// What the selected Mixin plan may have changed in game classes' static
     /// initialization (`clinit_hooks.rs`).
     clinit_hooks: clinit_hooks::ClinitGate,
+    /// w1220 P5: the ids of the non-root registries whose Fabric entry-added event has been
+    /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
+    /// have been registered on it since, and real Fabric runs those listeners inside every
+    /// later `Registry.register` of that registry. Static registry ids, no heap value.
+    registry_add_hooks: BTreeSet<String>,
+    /// w1220 P5: how many of `unknown_host_calls` were declaration omissions counted by
+    /// [`Self::registry_register`] after it had modelled the registration: a value the typed
+    /// declaration exported to the loader cannot carry, or a builder record whose declared
+    /// facets are unknown (`count_declaration_omission`). A plain counter.
+    declaration_omissions: u64,
+    /// w1220 P5: the embedder (decaf-hotspot's bridge) marks the file root for a
+    /// registration's own Fabric effects itself (`bridge/registration_effects.rs`), so a
+    /// registration that counted only declaration omissions need not
+    /// ([`Host::declaration_omissions_only`]). Off for the interpreter, which has no such rule.
+    registration_effects_enforced: bool,
+    /// w1220 P5: the last recorded registration's `(counted before, counted after,
+    /// declaration omissions in between)`, for [`Host::declaration_omissions_only`].
+    last_registration_counts: Option<(usize, usize, u64)>,
+    /// w1220 P5: how many of `registrations` the file epoch has answered for
+    /// (`StdHost::unproven_registration_effects`). A plain counter.
+    accounted_registrations: usize,
+    /// w1220 P5: the values of the call running now that the embedder's JVM proved are not a
+    /// `BlockItem` (`StdHost::prove_non_block_items`). Roots while held; cleared after the call.
+    non_block_items: Vec<Value>,
+    /// w1220 P5 review: what the selected game-target Mixins hook, as the embedder settled it
+    /// (`game_mixin_hooks.rs`); every game member until then.
+    game_mixin_hooks: game_mixin_hooks::GameMixinHooks,
+    /// w1220 P5 review: whether a hooked member's host answer sets the file epoch
+    /// (`StdHost::enforce_game_mixin_hooks`). Off for the interpreter's own launches.
+    game_mixin_hooks_enforced: bool,
+    /// w1220 P5 review (P1-1): the file epoch the bootstrap pass set, held past the embedder's
+    /// Mixin selection, which real Fabric runs first (`StdHost::defer_file_epoch_past_selection`).
+    deferred_file_epoch: Option<(MethodRef, OperandTier)>,
+    /// w1220 P5 review (P1-1, P1-2): between the bootstrap pass and the end of the embedder's
+    /// Mixin selection; registrations recorded so far wait for their verdict.
+    awaiting_selection: bool,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5514,6 +5578,16 @@ impl StdHost {
             root_add_hooks_exposed: false,
             registry_epoch: Default::default(),
             clinit_hooks: Default::default(),
+            registry_add_hooks: BTreeSet::new(),
+            declaration_omissions: 0,
+            registration_effects_enforced: false,
+            last_registration_counts: None,
+            accounted_registrations: 0,
+            non_block_items: Vec::new(),
+            game_mixin_hooks: Default::default(),
+            game_mixin_hooks_enforced: false,
+            deferred_file_epoch: None,
+            awaiting_selection: false,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -8997,6 +9071,9 @@ impl StdHost {
         {
             return None;
         }
+        // w1220 P5: the counts this registration adds, for `Host::declaration_omissions_only`.
+        let counted_at_start = self.unknown_host_calls.total();
+        let omissions_at_start = self.declaration_omissions;
         // The root's entries are not part of the id-indexed jar registry
         // table. Count root writes before recording any side effects.
         if receiver
@@ -9101,7 +9178,7 @@ impl StdHost {
             // nothing, and is counted: a declaration with the template's default there would be
             // content the mod never declared (review16 R1).
             if let Some(unknown) = self.undeclarable_builder_record(registry, &value) {
-                self.unknown_host_calls.count(unknown);
+                self.count_declaration_omission(unknown);
             }
             self.inferred_declaration(registry, &value)
         };
@@ -9112,16 +9189,17 @@ impl StdHost {
             self.count_unencoded_lore(&value, declaration.as_ref());
             self.count_uncarried_item_components(&value, declaration.as_ref());
         } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
-            && let Some(row) =
-                expect_ref(&value).and_then(|marker| self.block_property_builders.get(marker))
+            && let Some(uncarried) = expect_ref(&value)
+                .and_then(|marker| self.block_property_builders.get(marker))
+                .map(|row| row.uncarried())
         {
             // The native SDK inherits omitted values from the template. Count
             // each affected setting once per inferred declaration, separately
             // from the original field reads. An explicit adapter or a refused
             // inference has no inferred block here.
             for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
-                if row.uncarried() & (1 << index) != 0 {
-                    self.unknown_host_calls.count(key);
+                if uncarried & (1 << index) != 0 {
+                    self.count_declaration_omission(key);
                 }
             }
         }
@@ -9131,6 +9209,11 @@ impl StdHost {
             value: value.clone(),
             declaration,
         });
+        self.last_registration_counts = Some((
+            counted_at_start,
+            self.unknown_host_calls.total(),
+            self.declaration_omissions - omissions_at_start,
+        ));
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
@@ -9781,7 +9864,7 @@ impl StdHost {
         }
         for (kind, key) in uncarried::KEYS {
             if kinds & kind != 0 {
-                self.unknown_host_calls.count(key);
+                self.count_declaration_omission(key);
             }
         }
     }
@@ -9806,7 +9889,7 @@ impl StdHost {
             return;
         }
         if !properties.contains_key(LORE_SETTING) {
-            self.unknown_host_calls.count(LORE_UNENCODED);
+            self.count_declaration_omission(LORE_UNENCODED);
         }
     }
 
@@ -10982,6 +11065,37 @@ impl Host for StdHost {
 
     fn counted_unknown_calls(&self) -> usize {
         self.unknown_host_call_count()
+    }
+
+    fn declaration_omissions_only(&self, r: &MethodRef, before: usize) -> bool {
+        self.registration_effects_enforced
+            && self.real_fabric_selection
+            // w1220 P5 review (P1-3): a Mixin on the registration path runs code the omission
+            // count knows nothing about.
+            && self.game_mixin_free()
+            && matches!(
+                r.owner.as_str(),
+                "net/minecraft/core/Registry"
+                    | "net/minecraft/core/MappedRegistry"
+                    | "net/minecraft/core/DefaultedMappedRegistry"
+            )
+            && matches!(r.name.as_str(), "register" | "registerForHolder")
+            && self
+                .last_registration_counts
+                .is_some_and(|(start, end, omitted)| {
+                    start == before
+                        && end == self.unknown_host_call_count()
+                        && end > start
+                        && u64::try_from(end - start).is_ok_and(|added| added == omitted)
+                })
+    }
+
+    fn take_unproven_registration_effects(&mut self) -> bool {
+        self.unproven_registration_effects()
+    }
+
+    fn game_mixin_hooked(&self, owner: &str) -> bool {
+        self.mixin_hooked_owner(owner)
     }
 
     fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
@@ -30351,6 +30465,8 @@ impl NativeJar {
             .filter(|v| shape_extraction.is_none() || !is_shape_probe(v))
             .cloned()
             .collect();
+        let counted_before = runtime.host.counted_unknown_calls();
+        let taint_receiver = receiver.clone();
         let result = runtime.invoke(
             &target.owner,
             &target.name,
@@ -30358,6 +30474,16 @@ impl NativeJar {
             receiver,
             args,
         );
+        // w1220 P5 review (P1-1): a top-level frame the host answered (a host-modelled class,
+        // no jar body) never reaches the dispatch path's epoch rule. One that counted ran
+        // nothing of what real Fabric runs there: the same rule applies here.
+        if runtime.host.counted_unknown_calls() != counted_before
+            && !self.classes.contains_key(&target.owner)
+            && jdk_call::site(&target.owner).is_none()
+            && runtime.host.models_class(&target.owner)
+        {
+            runtime.io_counted_call(target, taint_receiver.as_ref(), args);
+        }
         // A failed run keeps what it wrote before failing, as a JVM would.
         let persistence = runtime.persist_class_state();
         let io_persistence = runtime.persist_io_state();
@@ -34248,7 +34374,8 @@ impl<H: Host> Runtime<'_, H> {
                             .invoke(&target.owner, &target.name, &target.descriptor, None, args)
                             .map(Some);
                     }
-                    return self.host.invoke(&target, args).map(Some);
+                    // w1220 P5 re-check (R-P1-2): the hooked-answer note.
+                    return self.host_invoke_noting_hooks(&target, args).map(Some);
                 }
                 let Some(receiver) = receiver else {
                     return Ok(None);
@@ -34444,6 +34571,13 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(());
         }
         if !through_shadow || self.has_class(&target.owner) {
+            // w1220 P5 audit: a write to a game class's own static initializes that class
+            // first, and the runtime keeps the value in its own slot: the class's `<clinit>`
+            // (which a selected Mixin may weave) never runs, as for a host-answered read
+            // (`host_static_field`). A merged Mixin static (`write` is `Some`) is the jar's.
+            if write.is_none() && !self.has_class(&target.owner) {
+                self.note_game_mixin_hooked_answer(&target);
+            }
             {
                 self.fields.remove(reachable_taint::STATICS_SCANNED);
                 Arc::make_mut(&mut self.static_fields)
@@ -34470,8 +34604,10 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
     ) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
-        let result = self.read_instance_field_value(receiver, r);
-        self.finish_host_call(r, before, &[], result)
+        let result = self.read_instance_field_value(receiver, r)?;
+        // w1220 P5 stage 2 (a), step 1 (`game_mixin_hooks.rs`): a field read of an object that
+        // exists runs no code, woven or not, so it is never a hooked answer.
+        self.finish_host_answer(r, before, &[], result)
     }
 
     #[inline(never)]
@@ -34697,16 +34833,27 @@ impl<H: Host> Runtime<'_, H> {
         // External method references can call the host directly, without a
         // bytecode call-site frame. Their target, rather than the SAM member,
         // is what gets counted. Jar bodies visit their own opaque boundaries.
-        let external = callback_marker::lambda_of(marker)
-            .map(|callback| callback.target)
-            .filter(|target| {
-                self.class(&target.owner).is_none()
-                    || self
-                        .member_owner(&target.owner, &target.name, &target.descriptor)
-                        .is_none_or(|(_, jar_body)| !jar_body)
-            });
+        let external = callback_marker::lambda_of(marker).filter(|callback| {
+            let target = &callback.target;
+            self.class(&target.owner).is_none()
+                || self
+                    .member_owner(&target.owner, &target.name, &target.descriptor)
+                    .is_none_or(|(_, jar_body)| !jar_body)
+        });
         let before = self.host.counted_unknown_calls();
         let answer = self.invoke_callback_body(marker, args);
+        // w1220 P5 audit: the outside-target arms of a method reference (the static,
+        // constructor and bound references' models, the host's answers) converge here, as
+        // `invoke_method_instruction`'s arms do before `finish_invoke_dispatch`. Their
+        // operands are the captures and the call's arguments. `Ok(None)` leaves the answer to
+        // the caller's host call, which stands for the same member (`game_mixin_hooks.rs`).
+        if let Some(callback) = &external {
+            let operands = callback.captures.iter().chain(args);
+            match &answer {
+                Ok(_) => self.note_outside_answer(&callback.target, operands, before),
+                Err(error) => self.note_outside_throw(&callback.target, operands, error, before),
+            }
+        }
         if self.host.counted_unknown_calls() == before
             && args
                 .iter()
@@ -34714,10 +34861,10 @@ impl<H: Host> Runtime<'_, H> {
         {
             self.fields.remove(reachable_taint::STATICS_SCANNED);
         }
-        if let Some(target) = external
+        if let Some(callback) = external
             && self.host.counted_unknown_calls() > before
         {
-            self.taint_counted_reachable(&target, Some(marker), args);
+            self.taint_counted_reachable(&callback.target, Some(marker), args);
         }
         answer
     }
@@ -34818,7 +34965,8 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
                     return Ok(Some(answer));
                 }
-                let value = self.host.invoke(&callback.target, &values)?;
+                // w1220 P5 re-check (R-P1-2): the hooked-answer note.
+                let value = self.host_invoke_noting_hooks(&callback.target, &values)?;
                 if let Some(token) = token {
                     self.mod_count_after(token, &value)?;
                 }
@@ -34864,8 +35012,10 @@ impl<H: Host> Runtime<'_, H> {
                     if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
                         return Ok(Some(answer));
                     }
-                    self.host
-                        .invoke_instance(&callback.target, &object, &values)?;
+                    // w1220 P5 re-check 2 (R1-P1-1): the hooked-answer note, as for the
+                    // static method reference above (`Item.Properties::new` runs the woven
+                    // constructor on a real game).
+                    self.host_invoke_instance_noting_hooks(&callback.target, &object, &values)?;
                     if let Some(token) = token {
                         self.mod_count_after(token, &Value::Void)?;
                     }
@@ -35552,7 +35702,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.classes.contains_key(class)
                         || self.linked.contains_key(class)
                         || self.is_unloadable_by_name(class)
-                        || (self.has_mixin_for_target(class)
+                        || (self.mixin_woven_into(class)
                             && (class != BLOCK_PROPERTIES_CLASS
                                 || !self.block_property_mixins_are_accessors()))
                 })
@@ -35787,6 +35937,24 @@ impl<H: Host> Runtime<'_, H> {
         result: Result<Value, NativeError>,
     ) -> Result<Value, NativeError> {
         let result = result?;
+        // w1220 P5 review (P2-1): the host answered without the Mixin handlers real Fabric
+        // weaves into this member (`game_mixin_hooks.rs`). One that counted is the counted
+        // rule's, whose proofs veto on the same Mixin changes.
+        if self.host.counted_unknown_calls() == before {
+            self.note_game_mixin_hooked_answer(r);
+        }
+        self.finish_host_answer(r, before, unknown_args, result)
+    }
+
+    /// [`Self::finish_host_call`] after its hooked-answer note: what a host answer becomes
+    /// when it counted, or carries an unknown value.
+    fn finish_host_answer(
+        &mut self,
+        r: &MethodRef,
+        before: usize,
+        unknown_args: &[Value],
+        result: Value,
+    ) -> Result<Value, NativeError> {
         if is_unknown_value(&result) {
             return Ok(result);
         }
@@ -38915,6 +39083,16 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Mark `path` itself unknown ([`Self::io_unknown_path_key`]).
     pub(crate) fn io_mark_path_unknown(&mut self, path: &str) {
+        // w1220 P5: a root mark no counted call names is a ladder transition of its own
+        // (`io_epoch::ladder`). `io_set_epoch` records its cause and inserts directly.
+        if path == "/" && !self.io_file_unknown("/") {
+            io_epoch::ladder::note_direct();
+        }
+        self.io_insert_unknown_path(path);
+    }
+
+    /// [`Self::io_mark_path_unknown`] without the ladder's direct-mark note.
+    pub(crate) fn io_insert_unknown_path(&mut self, path: &str) {
         let path = if path.len() > 1 {
             path.trim_end_matches('/')
         } else {
@@ -46181,6 +46359,31 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
         result: &Value,
     ) {
+        self.post_dispatch_counted_taint_with(
+            r,
+            jar_body,
+            method_counted,
+            taint_receiver,
+            args,
+            result,
+            false,
+        );
+    }
+
+    /// [`Self::post_dispatch_counted_taint`]; `declaration_only` (w1220 P5) skips only the
+    /// file epoch, for [`Host::declaration_omissions_only`]. Every other taint still applies.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn post_dispatch_counted_taint_with(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        method_counted: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        result: &Value,
+        declaration_only: bool,
+    ) {
         if !jar_body && method_counted {
             self.taint_counted_reachable(r, taint_receiver, args);
             self.taint_counted_collection_result(r, taint_receiver, args, result);
@@ -46193,6 +46396,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         // Round 4, rule 1: a counted call that can touch files sets the epoch.
         if !jar_body
+            && !declaration_only
             && !(method_counted
                 && taint_receiver.is_none()
                 && self.mapper_codec_composition(r, args))
@@ -46641,6 +46845,9 @@ impl<H: Host> Runtime<'_, H> {
         // (which may legitimately be `null`) rather than a host or
         // model answer.
         let mut jar_body = false;
+        // Whether the answer is the jar's own `@Redirect` (or a cancelled `@At("INVOKE")`)
+        // in place of the call: mod code, not an answer for the member (`game_mixin_hooks.rs`).
+        let mut anchor_answered = false;
         // The call's answer: the first arm that matches, in order. Written as flat statements over
         // `dispatched` rather than one `if … else if …` expression of ~90 arms, so Sunrise's
         // mod-source scan (`sunrise-mod-surface`, 256 nesting levels) can read the native mod that
@@ -46662,6 +46869,16 @@ impl<H: Host> Runtime<'_, H> {
                 match $call {
                     Ok(value) => value,
                     Err(error) => {
+                        // w1220 P5 audit: a model's throw for a game member
+                        // (`game_mixin_hooks.rs`).
+                        if !jar_body && !anchor_answered {
+                            self.note_outside_throw(
+                                &r,
+                                taint_receiver.iter().chain(&args),
+                                &error,
+                                unknown_before,
+                            );
+                        }
                         self.taint_thrown_call(
                             &r,
                             jar_body,
@@ -46727,6 +46944,7 @@ impl<H: Host> Runtime<'_, H> {
         if dispatched.is_none()
             && let Some(value) = anchor_replacement
         {
+            anchor_answered = true;
             dispatched = Some(value);
         }
         if dispatched.is_none()
@@ -47848,6 +48066,11 @@ impl<H: Host> Runtime<'_, H> {
                 )));
             }
         };
+        // w1220 P5 audit: every arm above that answered a game member without the jar's own
+        // code, the host's answers included (`game_mixin_hooks.rs`, `note_outside_answer`).
+        if !jar_body && !anchor_answered {
+            self.note_outside_answer(&r, taint_receiver.iter().chain(&args), unknown_before);
+        }
         let value = invoke_or_catch!(
             at,
             self.finish_invoke_dispatch(
@@ -47893,6 +48116,8 @@ impl<H: Host> Runtime<'_, H> {
                 &Value::Void,
             );
         }
+        // w1220 P5: what the call registered before it threw ran its listeners too.
+        self.account_registration_effects(r);
         self.invalidate_static_graph_after_known_call(unknown_before, args);
     }
 
@@ -47919,15 +48144,24 @@ impl<H: Host> Runtime<'_, H> {
         // not make the enclosing model opaque. Keep #705's result marking
         // after taint so an unknown reference cannot hide its mutation edges.
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(
+            // w1220 P5 stage 1.2: a registration that counted only what its typed declaration
+            // cannot carry ran no unknown Java. The embedder that enforces registration
+            // effects marks the root for the registration itself when it must.
+            let declaration_only =
+                !jar_body && self.host.declaration_omissions_only(r, unknown_before);
+            self.post_dispatch_counted_taint_with(
                 r,
                 jar_body,
                 method_counted,
                 taint_receiver,
                 args,
                 &value,
+                declaration_only,
             );
         }
+        // w1220 P5: a registration's own Fabric effects, before any later instruction can
+        // observe a file (`fabric_registry.rs`, "Registration effects").
+        self.account_registration_effects(r);
         self.invalidate_static_graph_after_known_call(unknown_before, args);
         // A previous putfield must not outlive a captured fluent store.
         if !jar_body
@@ -72390,6 +72624,554 @@ mandatory = true
                 &[]
             ),
             u::DESCRIPTION
+        );
+    }
+
+    /// w1220 P5 stage 1.2: `Host::declaration_omissions_only` answers for exactly the counts
+    /// of the one registration just recorded, and only when every one of them was a
+    /// declaration omission, on an enforcing real-Fabric host. Each assertion fails on its own
+    /// when the condition it covers is dropped.
+    #[test]
+    fn p5_declaration_omissions_only_names_one_registration() {
+        let register = r14_call("net/minecraft/core/Registry", "register", R17_REGISTER);
+        let worn = |real_fabric: bool, enforced: bool| {
+            let mut host = StdHost::new();
+            if real_fabric {
+                host = host.with_real_fabric_selection();
+            }
+            if enforced {
+                host.enforce_registration_effects();
+                p5_mixin_free(&mut host);
+            }
+            r17_item(
+                &mut host,
+                1,
+                "worn",
+                &[("durability", "I", vec![Value::Int(32)])],
+            );
+            host
+        };
+        let mut host = worn(true, true);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(host.declaration_omission_count(), 1);
+        assert!(Host::declaration_omissions_only(&host, &register, 0));
+        assert!(
+            !Host::declaration_omissions_only(&host, &register, 1),
+            "the counts before this call are not this registration's"
+        );
+        assert!(
+            !Host::declaration_omissions_only(
+                &host,
+                &r14_call("demo/ModItems", "register", R17_REGISTER),
+                0
+            ),
+            "only Registry.register"
+        );
+        assert!(!Host::declaration_omissions_only(
+            &worn(true, false),
+            &register,
+            0
+        ));
+        assert!(!Host::declaration_omissions_only(
+            &worn(false, true),
+            &register,
+            0
+        ));
+        // w1220 P5 review (P1-3): a selected game-target Mixin, or a selection never settled,
+        // vetoes the exemption.
+        let mut hooked = worn(true, true);
+        p5_hooked(&mut hooked, "net/minecraft/core/MappedRegistry");
+        assert!(
+            !Host::declaration_omissions_only(&hooked, &register, 0),
+            "a Mixin on the registration path"
+        );
+        let mut unsettled = worn(true, true);
+        unsettled.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::Unknown;
+        assert!(
+            !Host::declaration_omissions_only(&unsettled, &register, 0),
+            "an unsettled selection"
+        );
+        host.unknown_host_calls
+            .count("demo: a count after the registration");
+        assert!(
+            !Host::declaration_omissions_only(&host, &register, 0),
+            "a count that is no omission"
+        );
+        let mut clean = StdHost::new().with_real_fabric_selection();
+        clean.enforce_registration_effects();
+        p5_mixin_free(&mut clean);
+        r17_item(
+            &mut clean,
+            1,
+            "plain",
+            &[("stacksTo", "I", vec![Value::Int(16)])],
+        );
+        assert_eq!(clean.unknown_host_call_count(), 0);
+        assert!(
+            !Host::declaration_omissions_only(&clean, &register, 0),
+            "nothing counted, nothing to exempt"
+        );
+    }
+
+    /// w1220 P5: handing a registry's entry-added event to Java exposes that registry's hooks
+    /// (by id) and no other's; the root registry keeps its own flag.
+    #[test]
+    fn p5_registry_add_hooks_are_kept_per_registry() {
+        let mut host = StdHost::new();
+        let sounds = Host::get_static(
+            &mut host,
+            &r14_call(
+                "net/minecraft/core/registries/BuiltInRegistries",
+                "SOUND_EVENT",
+                "Lnet/minecraft/core/Registry;",
+            ),
+        )
+        .unwrap();
+        assert!(!host.registry_add_hooks_exposed("minecraft:sound_event"));
+        host.expose_registry_hooks(&sounds);
+        assert!(host.registry_add_hooks_exposed("minecraft:sound_event"));
+        assert!(!host.registry_add_hooks_exposed("minecraft:item"));
+        // Revert proof: the root's own flag is what a registration into the root asks.
+        assert!(!host.registry_add_hooks_exposed("minecraft:root"));
+        host.expose_registry_hooks(&host_registry::root_registry());
+        assert!(host.registry_add_hooks_exposed("minecraft:root"));
+        assert!(!host.registry_add_hooks_exposed("minecraft:item"));
+    }
+
+    /// w1220 P5 (`fabric_registry.rs`, "Registration effects"): which recorded registrations
+    /// have Fabric listener effects nobody proved file-inert. Each assertion fails on its own
+    /// when the arm it covers is reverted.
+    #[test]
+    fn p5_registration_effects_follow_the_listener_table() {
+        fn host() -> StdHost {
+            let mut host = StdHost::new().with_real_fabric_selection();
+            host.enforce_registration_effects();
+            p5_mixin_free(&mut host);
+            host
+        }
+        fn record(host: &mut StdHost, registry: &str, value: &Value) -> bool {
+            host.registrations.push(RegistryEntry {
+                registry: registry.into(),
+                id: "demo:entry".into(),
+                value: value.clone(),
+                declaration: None,
+            });
+            host.unproven_registration_effects()
+        }
+        let object = |name: &str| Value::Host(HostRef::new(HostKind::JarObject, name));
+        let sound = object("demo/Sound#1");
+        let item = object("demo/Item#2");
+        let mut fabric = host();
+        assert!(!record(&mut fabric, "minecraft:sound_event", &sound));
+        assert!(!record(&mut fabric, "minecraft:root", &sound));
+        // w1220 P5 review (P2-3): the menu listener calls mod-overridable code.
+        for registry in ["minecraft:block", "minecraft:fluid", "minecraft:menu"] {
+            assert!(record(&mut fabric, registry, &sound), "{registry}");
+        }
+        assert!(
+            record(&mut fabric, "minecraft:item", &item),
+            "an item the JVM did not check may be a BlockItem"
+        );
+        fabric.prove_non_block_items(vec![item.clone()]);
+        assert!(!record(&mut fabric, "minecraft:item", &item));
+        assert!(
+            record(&mut fabric, "minecraft:item", &object("demo/Item#3")),
+            "the proof names its own object only"
+        );
+        fabric.clear_non_block_items();
+        assert!(
+            record(&mut fabric, "minecraft:item", &item),
+            "the proof ends with its call"
+        );
+        assert!(
+            !fabric.unproven_registration_effects(),
+            "each registration is answered once"
+        );
+        fabric
+            .registry_add_hooks
+            .insert("minecraft:sound_event".into());
+        assert!(record(&mut fabric, "minecraft:sound_event", &sound));
+        fabric.root_add_hooks_exposed = true;
+        assert!(record(&mut fabric, "minecraft:root", &sound));
+        let mut neoforge = StdHost::new();
+        neoforge.enforce_registration_effects();
+        assert!(
+            record(&mut neoforge, "minecraft:sound_event", &sound),
+            "a launch real Fabric did not select runs other callbacks"
+        );
+        let mut interpreter = StdHost::new().with_real_fabric_selection();
+        assert!(
+            !record(&mut interpreter, "minecraft:block", &sound),
+            "no embedder rule, no answer"
+        );
+        // w1220 P5 review (P1-3): a selected game-target Mixin, or a selection never settled,
+        // vetoes every inert verdict, the item proof's included.
+        let mut hooked = host();
+        p5_hooked(&mut hooked, "net/minecraft/core/MappedRegistry");
+        assert!(
+            record(&mut hooked, "minecraft:sound_event", &sound),
+            "a Mixin on the registration path"
+        );
+        hooked.prove_non_block_items(vec![item.clone()]);
+        assert!(
+            record(&mut hooked, "minecraft:item", &item),
+            "a Mixin under the item proof"
+        );
+        let mut unsettled = StdHost::new().with_real_fabric_selection();
+        unsettled.enforce_registration_effects();
+        assert!(
+            record(&mut unsettled, "minecraft:sound_event", &sound),
+            "an unsettled selection"
+        );
+        // Two registrations in one call: one unproven row answers for both.
+        let mut both = host();
+        both.registrations.push(RegistryEntry {
+            registry: "minecraft:block".into(),
+            id: "demo:a".into(),
+            value: sound.clone(),
+            declaration: None,
+        });
+        assert!(record(&mut both, "minecraft:sound_event", &sound));
+    }
+
+    /// w1220 P5: the embedder's door. An unproven registration sets the epoch once, with the
+    /// answered call as its cause; an inert one leaves it.
+    #[test]
+    fn p5_registration_effects_set_the_epoch_through_the_context() {
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.enforce_registration_effects();
+        p5_mixin_free(&mut host);
+        let mut session = crate::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::hotspot_api::Routes::default()),
+        );
+        let register = r14_call("net/minecraft/core/Registry", "register", R17_REGISTER);
+        let entry = |registry: &str| RegistryEntry {
+            registry: registry.into(),
+            id: "demo:entry".into(),
+            value: Value::Host(HostRef::new(HostKind::JarObject, "demo/Entry#1")),
+            declaration: None,
+        };
+        session
+            .host_mut()
+            .registrations
+            .push(entry("minecraft:sound_event"));
+        session.enter().account_registration_effects(&register);
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        session
+            .host_mut()
+            .registrations
+            .push(entry("minecraft:block"));
+        session.enter().account_registration_effects(&register);
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(register.clone(), OperandTier::Other)))
+        );
+        // Where no call is at hand the cause says so.
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.enforce_registration_effects();
+        host.registrations.push(entry("minecraft:fluid"));
+        let mut session = crate::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::hotspot_api::Routes::default()),
+        );
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        session.enter().account_pending_registration_effects();
+        let (owner, name, descriptor) = crate::hotspot_api::PENDING_REGISTRATION_EFFECTS;
+        let pending = MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(pending, OperandTier::Other)))
+        );
+    }
+
+    /// w1220 P5 review: the selected game-target Mixins settled to none, the one state in
+    /// which the registration verdicts and the omission exemption still answer
+    /// (`game_mixin_hooks.rs`).
+    fn p5_mixin_free(host: &mut StdHost) {
+        host.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::Known(Default::default());
+    }
+
+    /// w1220 P5 review: a selected Mixin targets game class `class`.
+    fn p5_hooked(host: &mut StdHost, class: &str) {
+        host.game_mixin_hooks =
+            crate::game_mixin_hooks::GameMixinHooks::Known([class.to_owned()].into());
+    }
+
+    /// Reviewer test (P1-2): a registration recorded before the embedder enforces still gets
+    /// its verdict from the first enforced answer.
+    #[test]
+    fn rev_p5_a_registration_recorded_before_enforcement_keeps_its_listener_effects() {
+        let register = r14_call("net/minecraft/core/Registry", "register", R17_REGISTER);
+        let mut session = crate::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            StdHost::new().with_real_fabric_selection(),
+            Arc::new(crate::hotspot_api::Routes::default()),
+        );
+        session.host_mut().registrations.push(RegistryEntry {
+            registry: "minecraft:block".into(),
+            id: "demo:bootstrap_block".into(),
+            value: Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1")),
+            declaration: None,
+        });
+        // The resolve phase's interpreter, after the dispatch that recorded it.
+        session.enter().account_registration_effects(&register);
+        // The bridge takes the host over and enforces; it settles before files are observed.
+        session.host_mut().enforce_registration_effects();
+        session.enter().account_pending_registration_effects();
+        assert!(
+            session.enter().file_epoch().0,
+            "a block registered before enforcement leaves the root known"
+        );
+    }
+
+    /// Reviewer test (P1-1): a top-level `invoke_persistent` frame the host answered and
+    /// counted (a host-modelled class, no jar body) sets the epoch as a dispatched counted call
+    /// does.
+    #[test]
+    fn rev_p5_a_counted_bootstrap_callback_sets_the_epoch() {
+        let callback = MethodRef {
+            owner: "net/fabricmc/fabric/mixin/registry/sync/BlocksMixin".into(),
+            name: "initShapeCache".into(),
+            descriptor: "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V".into(),
+        };
+        let mut host = StdHost::new().with_real_fabric_selection();
+        assert!(
+            host.models_class(&callback.owner),
+            "precondition: a host class"
+        );
+        let _ = NativeJar::default().invoke_persistent(
+            &callback,
+            None,
+            &[Value::Ref(None)],
+            &mut host,
+            &ExecutionBudget::UNBOUNDED,
+        );
+        assert_eq!(host.unknown_host_call_count(), 1, "precondition: counted");
+        assert!(
+            host.io_file_unknown("/"),
+            "a counted, unrun bootstrap callback leaves the root known"
+        );
+    }
+
+    /// w1220 P5 review (P1-1), control for the test above: a top-level host-answered frame
+    /// that counted nothing leaves the root known.
+    #[test]
+    fn p5_an_uncounted_top_level_host_frame_keeps_the_root_known() {
+        let get_path = r14_call(
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+        );
+        let mut host = StdHost::new().with_real_fabric_selection();
+        NativeJar::default()
+            .invoke_persistent(
+                &get_path,
+                Some(identifier_value("demo", "x")),
+                &[],
+                &mut host,
+                &ExecutionBudget::UNBOUNDED,
+            )
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert!(!host.io_file_unknown("/"));
+    }
+
+    /// w1220 P5 review (P1-3, P2-1): what `settle` makes of the embedder's Mixin changes.
+    /// Each case fails on its own when the arm it covers is reverted.
+    #[test]
+    fn p5_settled_mixin_changes_decide_the_hooks() {
+        let jar = NativeJar::default();
+        let mut host = StdHost::new();
+        assert!(!host.game_mixin_free(), "never settled");
+        for (changes, free) in [
+            (None, false),
+            (Some(vec!["?"]), false),
+            (Some(vec!["demo/ModClass#tick", ""]), false),
+            (Some(vec![]), true),
+            (Some(vec!["demo/ModClass#tick", "demo/Other"]), true),
+            (
+                Some(vec!["net/minecraft/core/MappedRegistry#register"]),
+                false,
+            ),
+            (Some(vec!["com/mojang/serialization/Codec"]), false),
+        ] {
+            let owned: Option<Vec<String>> = changes
+                .clone()
+                .map(|c: Vec<&str>| c.into_iter().map(str::to_owned).collect());
+            jar.with_persistent_runtime(&mut host, &[], |rt| {
+                crate::game_mixin_hooks::settle(rt, owned);
+                Ok(Value::Void)
+            })
+            .unwrap();
+            assert_eq!(host.game_mixin_free(), free, "{changes:?}");
+        }
+    }
+
+    /// w1220 P5 review (P2-1): a game member the host answered through the interpreter
+    /// (`finish_host_call`) while a selected Mixin may hook it sets the epoch, with the member
+    /// as its cause and nothing counted. Each assertion fails on its own when the arm it covers
+    /// is reverted.
+    #[test]
+    fn p5_a_hooked_host_answer_sets_the_epoch() {
+        use crate::game_mixin_hooks::GameMixinHooks;
+        let get_path = r14_call(
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+        );
+        let answer = |enforced: bool, hooks: GameMixinHooks| {
+            let mut host = StdHost::new().with_real_fabric_selection();
+            if enforced {
+                host.enforce_registration_effects();
+            }
+            host.game_mixin_hooks = hooks;
+            NativeJar::default()
+                .invoke_persistent(
+                    &get_path,
+                    Some(identifier_value("demo", "x")),
+                    &[],
+                    &mut host,
+                    &ExecutionBudget::UNBOUNDED,
+                )
+                .unwrap();
+            assert_eq!(host.unknown_host_call_count(), 0, "nothing counted");
+            host
+        };
+        let hooked = answer(true, GameMixinHooks::Unknown);
+        assert!(hooked.io_file_unknown("/"), "an unsettled selection");
+        assert_eq!(
+            hooked.io_epoch_cause.as_deref(),
+            Some(&(get_path.clone(), OperandTier::Other))
+        );
+        let block = [String::from("net/minecraft/world/level/block/Block")];
+        assert!(
+            answer(true, GameMixinHooks::Known(block.into())).io_file_unknown("/"),
+            "any game target hooks every game member"
+        );
+        assert!(
+            !answer(true, GameMixinHooks::Known(Default::default())).io_file_unknown("/"),
+            "no game target"
+        );
+        assert!(
+            !answer(false, GameMixinHooks::Unknown).io_file_unknown("/"),
+            "no embedder rule"
+        );
+        let mut host = StdHost::new();
+        host.enforce_game_mixin_hooks();
+        assert!(host.mixin_hooked_owner("net/minecraft/core/Registry"));
+        assert!(
+            !host.mixin_hooked_owner("demo/ModClass"),
+            "a mod's own class is no host answer for a game member"
+        );
+    }
+
+    /// w1220 P5 review (P1-1): the HotSpot embedder holds the bootstrap pass's epoch across its
+    /// Mixin selection and sets it again, cause and all, once selection is done; an epoch from
+    /// before the pass never moves. Each assertion fails on its own when its arm is reverted.
+    #[test]
+    fn p5_the_bootstrap_epoch_waits_for_selection_and_is_set_after_it() {
+        let callback = r14_call(
+            "demo/mixin/M",
+            "tail",
+            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+        );
+        let mut host = StdHost::new();
+        host.set_file_epoch(&callback, OperandTier::Other);
+        let mut before = host.clone();
+        assert!(host.defer_file_epoch_past_selection(false));
+        assert!(
+            !host.io_file_unknown("/"),
+            "selection sees the files before bootstrap"
+        );
+        assert_eq!(
+            host.deferred_file_epoch(),
+            Some(&(callback.clone(), OperandTier::Other))
+        );
+        let mut session = crate::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::hotspot_api::Routes::default()),
+        );
+        session.enter().apply_deferred_file_epoch();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(callback.clone(), OperandTier::Other))),
+            "set again after selection"
+        );
+        assert!(session.host_mut().deferred_file_epoch().is_none());
+        assert!(
+            !before.defer_file_epoch_past_selection(true),
+            "an epoch from before the pass stays"
+        );
+        assert!(before.io_file_unknown("/"));
+    }
+
+    /// w1220 P5 review (P1-1, P1-2): registrations the bootstrap pass recorded get no verdict
+    /// while the embedder's selection runs, and get one, from the pending door, once it is
+    /// done.
+    #[test]
+    fn p5_bootstrap_registrations_wait_for_selection() {
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.registrations.push(RegistryEntry {
+            registry: "minecraft:block".into(),
+            id: "demo:bootstrap_block".into(),
+            value: Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1")),
+            declaration: None,
+        });
+        assert!(
+            !host.defer_file_epoch_past_selection(false),
+            "no epoch to hold"
+        );
+        host.enforce_registration_effects();
+        let mut session = crate::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::hotspot_api::Routes::default()),
+        );
+        session.enter().account_pending_registration_effects();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (false, None),
+            "selection reads the files before bootstrap"
+        );
+        session.enter().apply_deferred_file_epoch();
+        session.enter().account_pending_registration_effects();
+        assert!(
+            session.enter().file_epoch().0,
+            "the block's listeners once selection is done"
+        );
+    }
+
+    /// w1220 P5 review (P1-1): a bootstrap callback counted instead of run sets the epoch on
+    /// the host's own files, once, with the callback as the cause.
+    #[test]
+    fn p5_set_file_epoch_marks_the_hosts_files_once() {
+        let callback = r14_call(
+            "demo/mixin/M",
+            "tail",
+            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+        );
+        let later = r14_call(
+            "demo/mixin/N",
+            "tail",
+            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+        );
+        let mut host = StdHost::new();
+        assert!(!host.io_file_unknown("/"));
+        host.set_file_epoch(&callback, OperandTier::Other);
+        assert!(host.io_file_unknown("/"));
+        host.set_file_epoch(&later, OperandTier::Other);
+        assert_eq!(
+            host.io_epoch_cause.as_deref(),
+            Some(&(callback, OperandTier::Other)),
+            "the first cause stays"
         );
     }
 }

@@ -170,6 +170,8 @@ final class FabricClassLoader extends ModClassLoader {
     private final boolean lattice;
     private boolean kuma;
     private final boolean clientMods;
+    /** P8: a 26.3 dedicated server, where CreativeCore's pinned accessor is selected as well. */
+    private final boolean serverMaps;
     private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
 
     private static boolean selectsIndigo(String side, String[] rows) {
@@ -285,6 +287,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
+                        + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
@@ -292,6 +295,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
                 versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
+        serverMaps = "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
         lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
         checkGameFiles = configKey.startsWith("game-file-effects-v2:");
@@ -329,7 +333,7 @@ final class FabricClassLoader extends ModClassLoader {
                     kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
                     return kuma;
                 }
-                ClientMapAccessor getter = clientMods ? ClientMapAccessor.named(name) : null;
+                ClientMapAccessor getter = clientMods || serverMaps ? ClientMapAccessor.named(name, clientMods) : null;
                 if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
                         || !isShim(getter.target()) || owner(name) != Weaving.MOD
                         || owner(getter.target().replace('/', '.')) != Weaving.PARENT) return false;
@@ -673,7 +677,7 @@ final class FabricClassLoader extends ModClassLoader {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
                 var getter = accessors.get(source);
                 if (getter != null && getter.target().equals(call.owner().asInternalName())) {
-                    getter.emit(code);
+                    getter.emit(code, serverMaps);
                     return;
                 }
             }

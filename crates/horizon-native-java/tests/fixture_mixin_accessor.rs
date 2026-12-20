@@ -16,7 +16,7 @@
 mod scratch;
 
 use horizon_native_java::{
-    MixinAccessorKind, MixinSide, MixinSkipReason, NativeJar, StdHost, Value,
+    HostKind, HostRef, MixinAccessorKind, MixinSide, MixinSkipReason, NativeJar, StdHost, Value,
 };
 use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
 use zip::write::SimpleFileOptions;
@@ -457,4 +457,301 @@ public final class Main {
         .unwrap();
     assert_eq!(result, Value::Ref(Some("invoked".into())));
     assert_eq!(invoker_host.unknown_host_calls(), vec![("net/minecraft/commands/synchronization/ArgumentTypeInfos#bootstrap(Ljava/lang/Object;)Ljava/lang/Object;".into(), 1)]);
+}
+
+/// w1220 P5 re-check (R-P1-2): two host answers that do not go through the runtime's host-call
+/// tail, a static `@Invoker` whose game target the host answers and a method reference to a
+/// host-answered game static, still follow the hooked-answer rule: on a host that enforces it,
+/// with the selected Mixins unsettled, each marks the file root with its target as the cause,
+/// and nothing is counted. A host without the rule keeps the root known. Revert: answering
+/// either through `self.host.invoke` again leaves its row known.
+#[test]
+fn host_answers_outside_the_call_tail_follow_the_hooked_rule() {
+    let mut sources = annotation_sources();
+    sources.insert(
+        "net/minecraft/resources/Identifier.java",
+        r#"package net.minecraft.resources;
+public final class Identifier {
+    public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; }
+}
+"#,
+    );
+    // w1220 P5 re-check 2 (R1-P1-1): a game class the host builds itself, without counting, for
+    // a constructor reference (`render_math.rs`: `PoseStack.<init>()V` on its own handle).
+    sources.insert(
+        "com/mojang/blaze3d/vertex/PoseStack.java",
+        r#"package com.mojang.blaze3d.vertex;
+public final class PoseStack {
+    public PoseStack() {}
+}
+"#,
+    );
+    sources.insert(
+        "demo/IdentifierInvoker.java",
+        r#"package demo;
+import net.minecraft.resources.Identifier;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Invoker;
+
+@Mixin(Identifier.class)
+public interface IdentifierInvoker {
+    @Invoker("fromNamespaceAndPath")
+    static Identifier callMake(String namespace, String path) { throw new AssertionError(); }
+}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Main.java",
+        r#"package demoprobe;
+import demo.IdentifierInvoker;
+import com.mojang.blaze3d.vertex.PoseStack;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+import net.minecraft.resources.Identifier;
+public final class Main {
+    public static String viaInvoker() { IdentifierInvoker.callMake("demo", "x"); return "done"; }
+    public static String viaReference() {
+        BiFunction<String, String, Identifier> make = Identifier::fromNamespaceAndPath;
+        make.apply("demo", "x");
+        return "done";
+    }
+    public static String viaConstructorReference() {
+        Supplier<PoseStack> make = PoseStack::new;
+        make.get();
+        return "done";
+    }
+}
+"#,
+    );
+    let jar_path = build_jar(
+        "hooked-host-answers",
+        sources,
+        &[(
+            "demo.mixins.json",
+            r#"{"required":true,"package":"demo","mixins":["IdentifierInvoker"]}"#,
+        )],
+        &[
+            "com/mojang/blaze3d/vertex/PoseStack.class",
+            "net/minecraft/resources/Identifier.class",
+            "org/spongepowered/asm/mixin/Mixin.class",
+            "org/spongepowered/asm/mixin/gen/Accessor.class",
+            "org/spongepowered/asm/mixin/gen/Invoker.class",
+        ],
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    // Revert proofs, each on its own: answering the static `@Invoker`, the static method
+    // reference or the constructor reference without the note leaves that row's root known.
+    for (method, expected) in [
+        (
+            "viaInvoker",
+            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+        ),
+        (
+            "viaReference",
+            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+        ),
+        (
+            "viaConstructorReference",
+            ("com/mojang/blaze3d/vertex/PoseStack", "<init>"),
+        ),
+    ] {
+        let run = |enforced: bool| {
+            let mut host = StdHost::new();
+            if enforced {
+                host.enforce_game_mixin_hooks();
+            }
+            let result = jar
+                .invoke_method(
+                    "demoprobe/Main",
+                    method,
+                    "()Ljava/lang/String;",
+                    None,
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(result, Value::Ref(Some("done".into())), "{method}");
+            assert_eq!(host.unknown_host_call_count(), 0, "{method}");
+            host
+        };
+        let mut hooked = run(true);
+        assert!(hooked.io_file_unknown("/"), "{method}");
+        assert!(hooked.defer_file_epoch_past_selection(false), "{method}");
+        let (cause, _) = hooked.deferred_file_epoch().unwrap();
+        assert_eq!(
+            (cause.owner.as_str(), cause.name.as_str()),
+            expected,
+            "{method}"
+        );
+        assert!(
+            !run(false).io_file_unknown("/"),
+            "{method}: no embedder rule"
+        );
+    }
+}
+
+/// w1220 P5 audit: the answers the runtime gives itself for a game member follow the
+/// hooked-answer rule at each place they converge (`game_mixin_hooks.rs`,
+/// `note_outside_answer`). On a host that enforces it, with the selected Mixins unsettled, each
+/// row marks the file root with the expected cause and counts nothing; a host without the rule
+/// keeps the root known. The rows: a model's answer for a game call site (`Optionull.orElse`,
+/// `optionull.rs`) and its throw, a JDK call on a game `Class` constant directly and through a
+/// method reference (`invoke_callback`), a JDK call on a game object the host made, a write to
+/// a game static, and a jar class whose superclass or superinterface is a game class (its
+/// `<clinit>`). Revert: removing one noting point leaves its rows' roots known, or names the
+/// next point's cause instead.
+#[test]
+fn runtime_answers_of_game_members_follow_the_hooked_rule() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "net/minecraft/Optionull.java",
+        r#"package net.minecraft;
+public final class Optionull {
+    public static <T> T orElse(T t, T defaultObj) { return t; }
+}
+"#,
+    );
+    sources.insert(
+        "net/minecraft/world/DemoThing.java",
+        r#"package net.minecraft.world;
+public final class DemoThing {
+    public static int counter;
+}
+"#,
+    );
+    sources.insert(
+        "net/minecraft/world/DemoBase.java",
+        "package net.minecraft.world;\npublic class DemoBase {}\n",
+    );
+    sources.insert(
+        "net/minecraft/world/DemoFace.java",
+        "package net.minecraft.world;\npublic interface DemoFace {}\n",
+    );
+    sources.insert(
+        "demoprobe/Sub.java",
+        r#"package demoprobe;
+public final class Sub extends net.minecraft.world.DemoBase {
+    public static String touch() { return "done"; }
+}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Impl.java",
+        r#"package demoprobe;
+public final class Impl implements net.minecraft.world.DemoFace {
+    public static String touch() { return "done"; }
+}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Main.java",
+        r#"package demoprobe;
+import java.util.function.Function;
+import net.minecraft.Optionull;
+import net.minecraft.world.DemoThing;
+public final class Main {
+    public static String viaModel() { Optionull.orElse("a", "b"); return "done"; }
+    public static String viaModelThrow() {
+        try {
+            Optionull.orElse(null, null);
+            return "missed";
+        } catch (NullPointerException expected) {
+            return "done";
+        }
+    }
+    public static String viaClassValue() { DemoThing.class.getName(); return "done"; }
+    public static String viaGameObject(Object id) { id.getClass(); return "done"; }
+    public static String viaCallbackValue() {
+        Function<Class<?>, String> name = Class::getName;
+        name.apply(DemoThing.class);
+        return "done";
+    }
+    public static String viaStaticWrite() { DemoThing.counter = 3; return "done"; }
+    public static String viaSuperclassInit() { return Sub.touch(); }
+    public static String viaInterfaceInit() { return Impl.touch(); }
+}
+"#,
+    );
+    let jar_path = build_jar(
+        "hooked-runtime-answers",
+        sources,
+        &[],
+        &[
+            "net/minecraft/Optionull.class",
+            "net/minecraft/world/DemoBase.class",
+            "net/minecraft/world/DemoFace.class",
+            "net/minecraft/world/DemoThing.class",
+        ],
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    let value_of = "<value of java/lang/Class#getName>";
+    for (method, expected) in [
+        ("viaModel", ("net/minecraft/Optionull", "orElse")),
+        ("viaModelThrow", ("net/minecraft/Optionull", "orElse")),
+        ("viaClassValue", ("net/minecraft/world/DemoThing", value_of)),
+        (
+            "viaGameObject",
+            (
+                "net/minecraft/resources/Identifier",
+                "<value of java/lang/Object#getClass>",
+            ),
+        ),
+        (
+            "viaCallbackValue",
+            ("net/minecraft/world/DemoThing", value_of),
+        ),
+        (
+            "viaStaticWrite",
+            ("net/minecraft/world/DemoThing", "counter"),
+        ),
+        (
+            "viaSuperclassInit",
+            ("net/minecraft/world/DemoBase", "<clinit>"),
+        ),
+        (
+            "viaInterfaceInit",
+            ("net/minecraft/world/DemoFace", "<clinit>"),
+        ),
+    ] {
+        let run = |enforced: bool| {
+            let mut host = StdHost::new();
+            if enforced {
+                host.enforce_game_mixin_hooks();
+            }
+            // `viaGameObject`'s argument is an `Identifier` the host made (`host_ids.rs`).
+            let (descriptor, args) = if method == "viaGameObject" {
+                (
+                    "(Ljava/lang/Object;)Ljava/lang/String;",
+                    vec![Value::Host(HostRef::new(HostKind::Identifier, "demo:x"))],
+                )
+            } else {
+                ("()Ljava/lang/String;", Vec::new())
+            };
+            let result = jar
+                .invoke_method_with_args(
+                    "demoprobe/Main",
+                    method,
+                    descriptor,
+                    None,
+                    &args,
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(result, Value::Ref(Some("done".into())), "{method}");
+            assert_eq!(host.unknown_host_call_count(), 0, "{method}");
+            host
+        };
+        let mut hooked = run(true);
+        assert!(hooked.io_file_unknown("/"), "{method}");
+        assert!(hooked.defer_file_epoch_past_selection(false), "{method}");
+        let (cause, _) = hooked.deferred_file_epoch().unwrap();
+        assert_eq!(
+            (cause.owner.as_str(), cause.name.as_str()),
+            expected,
+            "{method}"
+        );
+        assert!(
+            !run(false).io_file_unknown("/"),
+            "{method}: no embedder rule"
+        );
+    }
 }

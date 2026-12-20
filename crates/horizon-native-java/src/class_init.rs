@@ -318,6 +318,11 @@ impl<H: Host> Runtime<'_, H> {
         let super_name = file.super_name.clone();
         let mut pending: Vec<String> = file.interface_names().into_iter().rev().collect();
         if !super_name.is_empty() && super_name != class {
+            // w1220 P5 audit: a game superclass's `<clinit>` runs here in the JVM, and nowhere
+            // in this runtime (`game_mixin_hooks.rs`, `note_game_class_initialized`).
+            if !self.has_class(&super_name) {
+                self.note_game_class_initialized(&super_name);
+            }
             self.ensure_initialized(&super_name)?;
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -329,6 +334,9 @@ impl<H: Host> Runtime<'_, H> {
                 continue;
             }
             let Some(file) = self.class(&interface) else {
+                // A game superinterface: whether it declares a default method (and so is
+                // initialized now) is not known here, so it is noted as if it did.
+                self.note_game_class_initialized(&interface);
                 continue;
             };
             let defaults = declares_default_method(file);
