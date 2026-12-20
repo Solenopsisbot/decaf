@@ -44,6 +44,22 @@ public final class Probe {
     public static void viaInit() { Init.value = 42; }
     public static native void viaNative();
     public static void viaReflection() throws Exception { Class.forName("demo.Writer"); }
+    // w1220 P5 stage 2: a class whose initializer writes a file. Its instance method runs
+    // only on a receiver, so after the initializer; its static method and its `new` run it.
+    static final class Lazy {
+        static { try { Files.write(path, new byte[0]); } catch (Exception ignored) {} }
+        void touch() {}
+        static void poke() {}
+    }
+    static Lazy lazy;
+    public static void viaInstance() { lazy.touch(); }
+    public static void viaStatic() { Lazy.poke(); }
+    public static void viaNew() { new Lazy(); }
+    // A final method a subclass inherits: `invokevirtual Derived.inherited` resolves to Base's.
+    static class Base { final void inherited() {} }
+    static final class Derived extends Base {}
+    static Derived derived;
+    public static void viaInherited() { derived.inherited(); }
 }"#,
     )
     .unwrap();
@@ -112,6 +128,19 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
             ("clean", "net/minecraft/Probe$Leaf#<clinit>()V", true),
             ("clean", "net/minecraft/Probe$Leaf#<init>", true),
             ("clean", "?", true),
+            // w1220 P5 stage 2. Revert proofs: giving instance methods their class's
+            // initializer again makes `viaInstance` mark; dropping JVMS resolution makes
+            // `viaInherited` mark ("unresolved inherited member").
+            ("viaInstance", "", false),
+            ("viaInstance", "net/minecraft/Probe$Lazy#touch()V", true),
+            ("viaStatic", "", true),
+            ("viaNew", "", true),
+            ("viaInherited", "", false),
+            (
+                "viaInherited",
+                "net/minecraft/Probe$Base#inherited()V",
+                true,
+            ),
         ] {
             let member = MethodRef {
                 owner: "net/minecraft/Probe".into(),

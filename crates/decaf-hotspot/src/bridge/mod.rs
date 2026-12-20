@@ -24,6 +24,7 @@ mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod effect_proofs;
 mod entity_data;
 mod equipment;
 mod fabric_attachment;
@@ -7979,9 +7980,8 @@ impl Backend {
             ) && receiver.is_some_and(|v| self.host().owns_jvm_definition(v)))
         {
             self.host_calls += 1;
-            self.model_context()
-                .record_unknown_host_call(r)
-                .map_err(native_fail)?;
+            // w1220 P5 stage 2: under the game file-effect proofs (`effect_proofs.rs`).
+            self.record_counted_member(r)?;
             return Err(Fail::Counted);
         }
         // Only FluidStorage's real initializer may publish this field.

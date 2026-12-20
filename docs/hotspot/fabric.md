@@ -195,8 +195,13 @@ class initialization on active use, superclass and interface initialization,
 and virtual targets in the jar. A non-final overridable receiver also admits
 an unknown mod subclass. The analysis propagates every unknown effect to
 all callers, including callers in recursive cycles. The only external method
-accepted is the empty Java constructor of `Object`. External libraries, file
-APIs, reflection, native and abstract methods, unresolved inherited methods,
+accepted is the empty Java constructor of `Object`. A method a reference names
+but its class does not declare resolves as the JVM resolves it: the class, its
+superclasses, then exactly one superinterface declaration. An instance method
+other than a constructor does not depend on its own class's initializer, since
+a receiver exists only once that class and its superclasses are initialized.
+Constructors and static methods keep it. External libraries, file
+APIs, reflection, native and abstract methods, unresolved or ambiguous inherited methods,
 dynamic constants, method handles and all `invokedynamic` sites block a
 proof. The latter includes lambdas and string concatenation. The output
 contains positive proofs with every reachable method and initializer, including
@@ -229,7 +234,9 @@ Keep every such target, including string names resolved by the prepared
 config's reference mapper. An extension that can edit mixins before application
 widens each affected target to its entire class. Unknown targets or an
 unavailable selection disable all proofs. A late selection revokes the
-snapshot across threads. No veto changes whether a call counts. See the
+snapshot across threads. No veto changes whether a call counts. The same
+proofs cover the counts the bridge records itself on a live block or block
+state (`crates/decaf-hotspot/src/bridge/effect_proofs.rs`). See the
 [counting rule](sandbox.md) for the effect of a count on the file model.
 
 ## Running the settled 198 with explicit settings

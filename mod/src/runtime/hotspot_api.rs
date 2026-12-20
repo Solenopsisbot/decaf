@@ -2071,6 +2071,34 @@ impl HostContext<'_, '_> {
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
+    /// w1220 P5 stage 2: [`Self::record_unknown_host_call`] for a game member the caller proved
+    /// file-inert (decaf-hotspot's `game_file_effects::Active::permits`): the count stays, and
+    /// the file epoch is left alone when this call added exactly that one count, the rule
+    /// `StdHost::file_inert_game_count` applies to a proven routed call. Any other count the call
+    /// added marks as usual, and a member outside `net/minecraft/` is never proven here.
+    #[doc(hidden)]
+    pub fn record_file_inert_game_call(&mut self, member: &MethodRef) -> Result<(), NativeError> {
+        if !member.owner.starts_with("net/minecraft/") {
+            return self.record_unknown_host_call(member);
+        }
+        let host = &self.runtime.host;
+        let (total, own) = (
+            host.counted_unknown_calls(),
+            host.counted_unknown_method_calls(member),
+        );
+        self.guarded(|cx| {
+            let _ = cx.runtime.host.unknown_host_call(member)?;
+            Ok(())
+        })?;
+        let host = &self.runtime.host;
+        if host.counted_unknown_calls() != total + 1
+            || host.counted_unknown_method_calls(member) != own + 1
+        {
+            self.note_counted_call(member, crate::runtime::OperandTier::Other);
+        }
+        Ok(())
+    }
+
     /// [`Self::call_keeping_placeholder`]'s body, run by [`Self::guarded`].
     fn call_unguarded(
         &mut self,
@@ -2629,6 +2657,39 @@ mod tests {
         assert_eq!(
             open(host).enter().file_epoch(),
             (true, Some(&(first, OperandTier::Pure)))
+        );
+    }
+
+    /// w1220 P5 stage 2: a count the caller proved file-inert stays counted and leaves the file
+    /// epoch; the same count unproven, and a proven non-game member, mark it. Revert proof:
+    /// making `record_file_inert_game_call` call `note_counted_call` always fails the first
+    /// assertion.
+    #[test]
+    fn p5_a_proven_game_count_leaves_the_epoch() {
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let game = MethodRef {
+            owner: "net/minecraft/world/level/block/Block".into(),
+            name: "registerDefaultState".into(),
+            descriptor: "(Lnet/minecraft/world/level/block/state/BlockState;)V".into(),
+        };
+        let mut session = open(StdHost::new());
+        session.enter().record_file_inert_game_call(&game).unwrap();
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        assert_eq!(session.enter().host().unknown_host_call_count(), 1);
+        session.enter().record_unknown_host_call(&game).unwrap();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(game.clone(), OperandTier::Other)))
+        );
+        let other = MethodRef {
+            owner: "demo/Block".into(),
+            ..game
+        };
+        let mut session = open(StdHost::new());
+        session.enter().record_file_inert_game_call(&other).unwrap();
+        assert!(
+            session.enter().file_epoch().0,
+            "only game members are proven"
         );
     }
 
