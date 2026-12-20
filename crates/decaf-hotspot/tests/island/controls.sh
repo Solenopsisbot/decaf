@@ -7,9 +7,12 @@
 #  - none: compare.py against the pinned real-Fabric outputs for the run's launch key
 #    (p198/expected/<first 16 hex of the key>/), the per-class Mixin table, and the pinned edge
 #    scan answer and closing reasons;
+#  - none, I2: the oracle replayed through the routing door (RouteReplay) must be EXACT, and the
+#    door must count a member that is no open entry;
 #  - every control: the island must be CLOSED for that control's own reason, a reason line the
-#    real inputs do not give (the real 198 launch is itself CLOSED, by the neighbour rule, so
-#    "closed" alone would prove nothing), and its key must differ from the real inputs' key.
+#    real inputs do not give (I1's real 198 run was itself CLOSED, so "closed" alone proved
+#    nothing; since I2 it is OPEN with no reason at all), its key must differ from the real
+#    inputs' key, and every line of the routing replay must count (a CLOSED island answers nothing).
 # Prints one line per check and exits 0 only when all pass. Skips (exit 0) without the game jar,
 # as run.sh does.
 set -uo pipefail
@@ -41,6 +44,11 @@ elif [ -d "$exp" ]; then
 else
   echo "FAIL none: no pinned outputs for launch key $key (p198/expected/${key:0:16})"; fail=1
 fi
+if grep -q 'ROUTE-REPLAY EXACT' <<<"$out" && grep -q 'ROUTE-PROBE not-an-entry .* => COUNTED' <<<"$out"; then
+  echo "EXACT: $(grep -o 'ROUTE-REPLAY EXACT: [^;]*' <<<"$out"); door probe counted"
+else
+  echo "FAIL none: routing replay [$(grep -o 'ROUTE-REPLAY [^;]*' <<<"$out")] probe [$(grep -o 'ROUTE-PROBE.*' <<<"$out")]"; fail=1
+fi
 echo "none: $(grep -o 'status=[A-Z]*' <<<"$out") key ${key:0:16}, $(grep -c '^reason' "$base.island") reasons"
 
 check() { # control, a regular expression its own reason must match
@@ -49,10 +57,11 @@ check() { # control, a regular expression its own reason must match
   ckey=$(grep -o 'key=[0-9a-f]*' <<<"$cout" | head -1 | cut -d= -f2)
   local own
   own=$(grep '^reason' "$work/run-$control/island.island" 2>/dev/null | grep -vxF -f <(grep '^reason' "$base.island") | grep -E "$want" | head -1)
-  if grep -q 'status=CLOSED' <<<"$cout" && [ -n "$own" ] && [ -n "$ckey" ] && [ "$ckey" != "$key" ]; then
+  if grep -q 'status=CLOSED' <<<"$cout" && [ -n "$own" ] && [ -n "$ckey" ] && [ "$ckey" != "$key" ] \
+      && grep -q 'ROUTE-REPLAY ALL-COUNTED' <<<"$cout"; then
     echo "ok $control: CLOSED, key ${ckey:0:16}, own reason: ${own#reason }" | cut -c1-260
   else
-    echo "FAIL $control: $(grep -o 'status=[A-Z]*' <<<"$cout") key ${ckey:0:16} own reason [${own}]"; fail=1
+    echo "FAIL $control: $(grep -o 'status=[A-Z]*' <<<"$cout") key ${ckey:0:16} own reason [${own}] $(grep -o 'ROUTE-REPLAY [A-Z-]*' <<<"$cout")"; fail=1
   fi
 }
 check nomixin 'which the weaver did not apply'

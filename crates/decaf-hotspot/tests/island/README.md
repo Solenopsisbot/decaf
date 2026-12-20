@@ -55,8 +55,12 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
 - **controls.sh** compares the real inputs' run with `p198/expected/<first 16 hex of the launch key>/`:
   the values (`compare.py`: exact, or counted where the island counts), the fingerprint hash, and
   the per-class Mixin table (`p198/applied-real.tsv`). It also checks the edge scan's answer
-  (`edges.txt`) and the closing reasons (`reasons.txt`). Then it runs each control. The real 198
-  launch is itself CLOSED, by the neighbour rule, so "CLOSED" alone would prove nothing. The
+  (`edges.txt`) and the closing reasons (`reasons.txt`), and (I2) that the oracle replayed
+  through the routing door (`harness/islandharness/RouteReplay.java`) is EXACT and that the door
+  counts a member that is no open entry. Then it runs each control. Under I1 the real 198 run was
+  itself CLOSED, by the neighbour rule; since I2's per-entry rule it is OPEN with no reason, but
+  a control must still close for a reason of its own, and every line of its routing replay must
+  count. The
   harness's launch key covers the pack's jars and every entry it serves in their place (the
   filtered config documents, a control's patched class), as a changed jar changes a launch's key. Each
   control must instead close the island for **its own** reason, one the real inputs do not

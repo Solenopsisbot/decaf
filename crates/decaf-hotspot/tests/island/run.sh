@@ -85,14 +85,16 @@ rm -rf "$run"; mkdir -p "$run/jtmp" "$run/home"
 DECL=$crate/data/island/shapes-26.3.txt
 case $control in
   singleton) DECL=$run/declaration.txt; { cat "$crate/data/island/shapes-26.3.txt"; echo "singleton net.minecraft.core.Direction"; } > "$DECL" ;;
-  edgeinit) DECL=$run/declaration.txt; sed 's/^class net\.minecraft\.core\.Direction\$Axis$/edge net.minecraft.core.Direction$Axis/' \
+  # (An edge is no entry, so its entry line goes too.)
+  edgeinit) DECL=$run/declaration.txt; sed -e 's/^class net\.minecraft\.core\.Direction\$Axis$/edge net.minecraft.core.Direction$Axis/' \
+      -e '/^entry net\.minecraft\.core\.Direction\$Axis$/d' \
       "$crate/data/island/shapes-26.3.txt" > "$DECL" ;;
 esac
 # The fingerprint covers every island class (S2: it caught the Mixin the values missed).
 awk '$1=="class"{print $2}' "$DECL" > "$run/fingerprint-classes.txt"
 # I2: the value lines RouteReplay replays through the routing door. The values are real Fabric's
-# answers to the oracle program; ISLAND_EXPECTED picks the pinned directory (default: the one named by
-# the island's own key, else the newest pin), and the run says whether the key matched it.
+# answers to the oracle program; ISLAND_EXPECTED picks the pinned directory (default: the newest
+# pin, which holds the same values whatever the key), and the run says whether the key matched it.
 EXPECTED_DIR=${ISLAND_EXPECTED:-$(ls -td "$here"/p198/expected/*/ | head -1)}
 FLAGS=$(grep -v '^$' "$crate/scripts/runtime/lowmem.opts" | tr '\n' ' ')
 cd "$run"
