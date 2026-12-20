@@ -428,8 +428,13 @@ fn selector(raw: &str) -> Selector {
     };
     // Qualified (`Lowner;name`), wildcard, regex or remapped forms stay
     // unresolved. Only plain Java identifiers and the two special names pass.
+    // The name is checked, not the descriptor, whose `L...;` always has `;`
+    // and `/`. A qualified selector keeps them in its name part.
     if name.is_empty()
-        || raw.contains(['*', '{', '}', '@', '|', ';', '/', ' '])
+        || name.contains(['*', '{', '}', '@', '|', ';', '/', ' '])
+        || descriptor
+            .as_deref()
+            .is_some_and(|d| d.contains(['*', '{', '}', '@', '|', ' ']))
         || !(matches!(name, "<init>" | "<clinit>")
             || name
                 .bytes()
@@ -1383,6 +1388,38 @@ mod tests {
             order(&selector("playerDestroy"), &Point::Head, &BLOCK_INIT),
             Order::Outside
         );
+        // A selector with its descriptor, Mixin's usual exact form.
+        let described = "dropResources(Lnet/minecraft/BlockState;Lnet/minecraft/Level;)V";
+        assert_eq!(
+            selector(described),
+            Selector::Exact {
+                name: "dropResources".into(),
+                descriptor: Some("(Lnet/minecraft/BlockState;Lnet/minecraft/Level;)V".into()),
+            }
+        );
+        assert_eq!(
+            order(&selector(described), &Point::Head, &BLOCK_INIT),
+            Order::Outside
+        );
+        let own = "<init>(Ljava/lang/Object;)V";
+        assert_eq!(
+            order(&selector(own), &Point::Tail, &BLOCK_INIT),
+            Order::After
+        );
+        assert_eq!(
+            order(&selector("<init>(I)V"), &Point::Tail, &BLOCK_INIT),
+            Order::Outside
+        );
+        for qualified in [
+            "Lnet/minecraft/Target;hook(I)V",
+            "hook*",
+            "drop(Lnet/minecraft/*;)V",
+        ] {
+            assert!(
+                matches!(selector(qualified), Selector::Unresolved(_)),
+                "{qualified}"
+            );
+        }
     }
 
     #[test]
