@@ -2478,9 +2478,14 @@ mod tests {
             let colors = "net/minecraft/world/level/block/ColorCollection";
             let dye = "net/minecraft/world/item/DyeColor";
             let mut read = |field: &str| {
-                env.call_static_method(blocks, format!("$decaf$get${field}"), format!("()L{colors};"), &[])
-                    .and_then(|v| v.l())
-                    .map_err(|_| crate::java_error(env))
+                env.call_static_method(
+                    blocks,
+                    format!("$decaf$get${field}"),
+                    format!("()L{colors};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
             };
             let wool = read("WOOL")?;
             let again = read("WOOL")?;
@@ -2488,15 +2493,6 @@ mod tests {
             assert!(!is_placeholder(env, &wool) && !is_placeholder(env, &glass));
             assert!(env.is_same_object(&wool, &again).unwrap());
             assert!(!env.is_same_object(&wool, &glass).unwrap());
-            let registry = env
-                .call_static_method(
-                    "net/minecraft/core/registries/BuiltInRegistries",
-                    "$decaf$get$BLOCK",
-                    "()Lnet/minecraft/core/DefaultedRegistry;",
-                    &[],
-                )
-                .and_then(|v| v.l())
-                .map_err(|_| crate::java_error(env))?;
             let accessors = [
                 ("white", "WHITE", "white"),
                 ("orange", "ORANGE", "orange"),
@@ -2512,9 +2508,20 @@ mod tests {
                 .call_method(&wool, "asList", "()Ljava/util/List;", &[])
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
-            assert!(!env.is_same_object(&list, &list2).unwrap(), "asList is fresh per call");
-            assert_eq!(env.call_method(&list, "size", "()I", &[]).unwrap().i().unwrap(), 16);
-            let guava = env.find_class("com/google/common/collect/RegularImmutableList").unwrap();
+            assert!(
+                !env.is_same_object(&list, &list2).unwrap(),
+                "asList is fresh per call"
+            );
+            assert_eq!(
+                env.call_method(&list, "size", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap(),
+                16
+            );
+            let guava = env
+                .find_class("com/google/common/collect/RegularImmutableList")
+                .unwrap();
             let class = env.get_object_class(&list).unwrap();
             assert!(env.is_same_object(&class, &guava).unwrap());
             let mut seen: Vec<JObject> = Vec::new();
@@ -2524,44 +2531,87 @@ mod tests {
                     .and_then(|v| v.l())
                     .map_err(|_| crate::java_error(env))?;
                 assert!(!value.is_null() && !is_placeholder(env, &value));
-                let id = with(|state| state.backend.host().invoke(
-                    &route("net/minecraft/resources/Identifier","fromNamespaceAndPath","(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",RouteKind::Static).member,
-                    &[Value::Ref(Some("minecraft".into())),Value::Ref(Some(format!("{color}_wool")))]
-                ).unwrap());
-                let id = super::super::java_for_or_why(env, id, "Lnet/minecraft/resources/Identifier;")?;
-                let registered = env
-                    .call_method(
-                        &registry,
-                        "getValue",
-                        "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
-                        &[JValue::Object(&id)],
-                    )
-                    .and_then(|v| v.l())
-                    .map_err(|_| crate::java_error(env))?;
-                assert!(env.is_same_object(&value, &registered).unwrap(), "{color}");
+                // The component is the registry's block at the captured id, one pinned object.
+                // (26.3 has no per-colour `Blocks` field, so the host's vanilla block table,
+                // built from those fields, cannot answer `BLOCK.getValue` for these ids: that
+                // lookup stays counted and is not used here.)
+                with(|s| {
+                    let decoded = s.decode_value(env, &value, "Ljava/lang/Object;").unwrap();
+                    assert_eq!(
+                        decoded,
+                        Value::Host(HostRef::new(
+                            HostKind::GameRegistryObject,
+                            format!("game/block/minecraft:{color}_wool")
+                        )),
+                        "{color}"
+                    );
+                    let id = s.handles.id(&decoded).unwrap();
+                    assert!(s.session_pins.contains_key(&id), "{color}");
+                });
                 let constant = env
                     .get_static_field(dye, constant, format!("L{dye};"))
                     .and_then(|v| v.l())
                     .map_err(|_| crate::java_error(env))?;
                 let picked = env
-                    .call_method(&wool, "pick", format!("(L{dye};)Ljava/lang/Object;"), &[JValue::Object(&constant)])
+                    .call_method(
+                        &wool,
+                        "pick",
+                        format!("(L{dye};)Ljava/lang/Object;"),
+                        &[JValue::Object(&constant)],
+                    )
                     .and_then(|v| v.l())
                     .map_err(|_| crate::java_error(env))?;
                 assert!(env.is_same_object(&picked, &value).unwrap(), "pick {color}");
-                let ordinal = env.call_method(&constant, "ordinal", "()I", &[]).unwrap().i().unwrap();
+                let ordinal = env
+                    .call_method(&constant, "ordinal", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap();
                 let listed = env
-                    .call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(ordinal)])
+                    .call_method(
+                        &list,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(ordinal)],
+                    )
                     .and_then(|v| v.l())
                     .map_err(|_| crate::java_error(env))?;
-                assert!(env.is_same_object(&listed, &value).unwrap(), "asList {color}");
-                assert!(seen.iter().all(|other| !env.is_same_object(&value, other).unwrap()));
+                assert!(
+                    env.is_same_object(&listed, &value).unwrap(),
+                    "asList {color}"
+                );
+                assert!(
+                    seen.iter()
+                        .all(|other| !env.is_same_object(&value, other).unwrap())
+                );
                 seen.push(value);
             }
+            // Another record's components are other blocks.
+            let white_glass = env
+                .call_method(&glass, "white", "()Ljava/lang/Object;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!env.is_same_object(&white_glass, &seen[0]).unwrap());
+            with(|s| {
+                assert_eq!(
+                    s.decode_value(env, &white_glass, "Ljava/lang/Object;")
+                        .unwrap(),
+                    Value::Host(HostRef::new(
+                        HostKind::GameRegistryObject,
+                        "game/block/minecraft:white_stained_glass"
+                    ))
+                );
+            });
             with(|s| assert_eq!(s.unknown_count(), 0));
             // A null dye is a NullPointerException in Java: refused, never guessed.
             assert!(
-                env.call_method(&wool, "pick", format!("(L{dye};)Ljava/lang/Object;"), &[JValue::Object(&JObject::null())])
-                    .is_err()
+                env.call_method(
+                    &wool,
+                    "pick",
+                    format!("(L{dye};)Ljava/lang/Object;"),
+                    &[JValue::Object(&JObject::null())]
+                )
+                .is_err()
             );
             let error = crate::java_error(env);
             assert!(error.contains("null pick dye"), "{error}");
@@ -3177,7 +3227,8 @@ mod tests {
                         .and_then(|v| v.z())
                         .map_err(|_| crate::java_error(env))?
                     );
-                    for other in previous.iter().chain(&held) {
+                    // `previous` now holds this session's six captured constants.
+                    for other in &previous {
                         assert!(!env.is_same_object(&value, other).unwrap());
                     }
                     let answer = env
