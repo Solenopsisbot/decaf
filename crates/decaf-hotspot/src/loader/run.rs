@@ -310,6 +310,16 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.declared_tmpdir {
                 verify_tmpdir(env, args.fabric_config.launch.get())?;
             }
+            // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for the
+            // host's answers and registration verdicts. `?` (not computed, or unknown) hooks
+            // every game member.
+            let hooks = crate::mixin::strings(env, "gameFileChanges")?;
+            bridge::try_with(|s| {
+                s.backend
+                    .model_context()
+                    .settle_game_mixin_hooks(Some(hooks))
+            })
+            .map_err(|e| format!("{e:?}"))?;
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
                 let changes = crate::mixin::strings(env, "gameFileChanges")?;

@@ -8020,6 +8020,8 @@ impl Backend {
         };
         // w1220 P5: Fabric's entry-added listeners for what this call registered.
         self.account_registration_effects(route);
+        // w1220 P5 review: Mixin handlers the answer skipped.
+        self.note_game_mixin_hooked_answer(route, &result, counted_before);
         // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
