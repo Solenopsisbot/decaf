@@ -1505,7 +1505,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 impl<'host> HostContext<'_, 'host> {
     /// The context's runtime, for tests outside this module (wave 1220 P9's shape gate).
-    pub(crate) fn runtime_for_test(&self) -> &Runtime<'host, StdHost> {
+    pub(super) fn runtime_for_test(&self) -> &Runtime<'host, StdHost> {
         self.runtime
     }
 }
