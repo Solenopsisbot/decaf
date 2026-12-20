@@ -149,11 +149,13 @@ public final class Entrypoints {
                     // A handler's failure is counted inside; nothing escapes but a VM error.
                 }
             }
+            // I2: the game-class island, after Mixin's config selection and before slot 0:
+            // built, then its status, key, classes and open entries go to the host once
+            // (LaunchIsland). Nothing when the launch declared no game jar; a failure only
+            // closes the island. A launch with no Mixin config never builds one: its report
+            // says CLOSED ("never built") and no island report reaches the host.
+            decaf.rt.island.LaunchIsland.build(loader.weaving);
         }
-        // I2: the game-class island, after Mixin's config selection and before slot 0: built,
-        // then its status, key, classes and open entries go to the host once (LaunchIsland).
-        // Nothing when the launch declared no game jar; a failure only closes the island.
-        decaf.rt.island.LaunchIsland.build(loader.weaving);
     }
 
     /** H7: why Mixin's config selection failed, or null (docs/hotspot/mixin.md, "Failure model"). */
