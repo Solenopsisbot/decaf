@@ -112,6 +112,10 @@ pub(crate) fn run<'vm>(
         let loader_exact = facts
             .as_ref()
             .is_ok_and(super::exact::loader_exact_shims_present);
+        let game_jar = facts
+            .as_ref()
+            .ok()
+            .and_then(super::builtin_roots::server_game_jar);
         // `--facts-json`'s bootstrap phase reads the jar's listeners, which can parse a
         // dropped class again (lazyparse). That read is resolve's: a jar that changed on disk
         // by now refuses the launch at `load`, as it does during resolve.
@@ -122,6 +126,7 @@ pub(crate) fn run<'vm>(
                     &args.kind,
                     &game_classes,
                     loader_exact,
+                    game_jar,
                     selection,
                     &args.fabric_config,
                 )

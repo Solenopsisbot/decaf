@@ -27,6 +27,18 @@
 //! with the digest the same program printed over the real jar ([`REAL_JAR_WALK`]). Bytes and
 //! sizes are not the game's, so `JarRoots` counts every member that reads them.
 //!
+//! **Only for that game jar** (integration 1220a, the P2 review's P3-2 and the coordinator's
+//! condition). The index answers for exactly one jar, the one its header names
+//! ([`INDEX_GAME_JAR_SHA256`]). A launch's game is the shim surface it runs on, so the launcher
+//! passes [`server_game_jar`] of the launch's facts: the pinned Fabric surface
+//! (`Facts::pinned_fabric_surface`) is the one `facts/26.3-fabric-sources.json` records as
+//! generated from that server jar; any other surface has no proven game jar. [`builtin_roots`]
+//! attaches the names root only when that hash is the index's. Otherwise `minecraft` has no root,
+//! so every root member on it is counted (`StdHost::exact_root` answers nothing), as on a client
+//! launch. `Plan::open` then withdraws the root again unless the bridge's stronger proof of the
+//! pinned server (route table and shim bytes, `pinnedServerShims`) also holds. Neither step
+//! guesses: a launch on any other game jar is never told 26.3's names.
+//!
 //! **Where a jar lies.** The presented install places a mod jar (`/horizon/game/mods/<file>`) and a
 //! nested copy (`/horizon/game/.fabric/processedMods/<name>`); it does not place the loader jar or
 //! the game jar, whose folders are the launcher's layout (the installer's `fabric-server-launch.jar`
@@ -42,6 +54,27 @@ use std::path::Path;
 
 /// The 26.3 server game jar's entry names (the file's header says how they were taken).
 const SERVER_26_3_ENTRIES: &str = include_str!("../../data/server-26.3-entries.txt");
+
+/// SHA-256 of the one game jar [`SERVER_26_3_ENTRIES`] was taken from, as the index's header
+/// names it (`versions/26.3/server-26.3.jar`, the bundler's extracted 26.3 server game jar).
+/// The names root is attached for this jar only ([`builtin_roots`]).
+pub(crate) const INDEX_GAME_JAR_SHA256: &str =
+    "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
+
+/// SHA-256 of the server game jar the pinned Fabric shim surface was generated from: the
+/// `server-game.jar` row of `facts/26.3-fabric-sources.json`, the inputs `shimgen/build.py`
+/// recorded for the surface whose `# decaf-shims 1` digest `Facts::pinned_fabric_surface` pins.
+const PINNED_SURFACE_SERVER_GAME_JAR: &str =
+    "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
+
+/// The SHA-256 of the server game jar a launch on `facts` runs, where Decaf can prove it: the
+/// pinned Fabric surface's ([`PINNED_SURFACE_SERVER_GAME_JAR`]). `None` for any other surface,
+/// whose game jar is unknown, so nothing keyed by a game jar's hash answers for it.
+pub(crate) fn server_game_jar(facts: &crate::facts::Facts) -> Option<&'static str> {
+    facts
+        .pinned_fabric_surface()
+        .then_some(PINNED_SURFACE_SERVER_GAME_JAR)
+}
 
 /// What `tests/roots/NameWalk.java` printed over the real 26.3 server game jar
 /// (`versions/26.3/server-26.3.jar`, SHA-256
@@ -85,12 +118,16 @@ impl BuiltinRoots {
 /// The built-in roots of a launch whose selection left `loader_jar` (the resolver's verified
 /// private copy of the pinned loader) and `mixinextras` (Fabric's own `copyToDir` copy) in its
 /// folder, which is dropped after resolve: both move into `dir`, the launch's archive folder.
-/// `client` launches have another game jar, so their `minecraft` root stays counted.
+/// `client` launches have another game jar, so their `minecraft` root stays counted. A server
+/// launch gets the names root only when `game_jar` ([`server_game_jar`] of its facts) is the jar
+/// the index was taken from ([`INDEX_GAME_JAR_SHA256`]); for any other game jar, or an unknown
+/// one, `minecraft` has no root and every root member on it is counted.
 pub(super) fn builtin_roots(
     loader_jar: Option<&Path>,
     mixinextras: Option<&Path>,
     dir: &Path,
     client: bool,
+    game_jar: Option<&str>,
 ) -> Result<BuiltinRoots, Refusal> {
     let refuse = |e: String| Refusal::at("resolve", format!("built-in container roots: {e}"));
     let mut roots = BuiltinRoots::default();
@@ -130,7 +167,7 @@ pub(super) fn builtin_roots(
             kind: FabricJarKind::JavaHome,
         },
     );
-    if !client {
+    if !client && game_jar == Some(INDEX_GAME_JAR_SHA256) {
         let file = dir.join("builtin-minecraft-26.3-names.zip");
         write_names_zip(&file).map_err(refuse)?;
         roots.others.insert(
@@ -259,7 +296,14 @@ mod tests {
                 .path()
                 .join(if client { "client" } else { "server" });
             fs::create_dir(&out).unwrap();
-            let roots = builtin_roots(Some(&loader), Some(&extras), &out, client).unwrap();
+            let roots = builtin_roots(
+                Some(&loader),
+                Some(&extras),
+                &out,
+                client,
+                Some(INDEX_GAME_JAR_SHA256),
+            )
+            .unwrap();
             let fabric_loader = &roots.on_exact[0];
             assert_eq!(fabric_loader.0, "fabricloader");
             assert_eq!(fabric_loader.1.kind, FabricJarKind::Unplaced);
@@ -286,5 +330,74 @@ mod tests {
             assert_eq!(exact["fabricloader"].jar, Some(fabric_loader.1.clone()));
             assert_eq!(exact["mixinextras"].jar, Some(mixinextras.1.clone()));
         }
+    }
+
+    /// The index's header names the jar [`INDEX_GAME_JAR_SHA256`] says it was taken from, and the
+    /// pinned shim surface was generated from that same jar (`facts/26.3-fabric-sources.json`).
+    /// A new index or a new surface has to move these together, or the names root is never
+    /// attached.
+    #[test]
+    fn the_index_and_the_pinned_surface_name_one_game_jar() {
+        let header: Vec<&str> = SERVER_26_3_ENTRIES
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .collect();
+        assert!(
+            header
+                .iter()
+                .any(|line| line.contains(&format!("(SHA-256 {INDEX_GAME_JAR_SHA256})"))),
+            "the index header does not name {INDEX_GAME_JAR_SHA256}"
+        );
+        let sources: Vec<(String, String)> =
+            serde_json::from_str(include_str!("../../facts/26.3-fabric-sources.json")).unwrap();
+        let game = sources
+            .iter()
+            .find(|(name, _)| name == "server-game.jar")
+            .map(|(_, sha)| sha.as_str());
+        assert_eq!(game, Some(PINNED_SURFACE_SERVER_GAME_JAR));
+        assert_eq!(PINNED_SURFACE_SERVER_GAME_JAR, INDEX_GAME_JAR_SHA256);
+    }
+
+    /// Facts that are not the pinned Fabric surface have no proven game jar.
+    #[test]
+    fn only_the_pinned_surface_has_a_game_jar() {
+        assert_eq!(server_game_jar(&crate::facts::Facts::default()), None);
+    }
+
+    /// A server launch on any other game jar, or on one Decaf cannot name, gets no `minecraft`
+    /// root at all: it refuses (every root member counted) rather than answering 26.3's names.
+    /// Only the index's own jar gets the names root.
+    #[test]
+    fn the_names_root_is_only_for_the_indexed_game_jar() {
+        let other = "0000000000000000000000000000000000000000000000000000000000000000";
+        let archives = tempfile::tempdir().unwrap();
+        for (i, (game_jar, attached)) in [
+            (Some(INDEX_GAME_JAR_SHA256), true),
+            (Some(other), false),
+            (None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = archives.path().join(i.to_string());
+            fs::create_dir(&out).unwrap();
+            let roots = builtin_roots(None, None, &out, false, game_jar).unwrap();
+            assert_eq!(
+                roots.others.contains_key("minecraft"),
+                attached,
+                "{game_jar:?}"
+            );
+            assert_eq!(
+                out.join("builtin-minecraft-26.3-names.zip").exists(),
+                attached,
+                "{game_jar:?}: the names zip is written only for the indexed jar"
+            );
+            assert_eq!(roots.others["java"].kind, FabricJarKind::JavaHome);
+        }
+        // A client launch never gets it, even naming the indexed jar.
+        let out = archives.path().join("client");
+        fs::create_dir(&out).unwrap();
+        let roots = builtin_roots(None, None, &out, true, Some(INDEX_GAME_JAR_SHA256)).unwrap();
+        assert!(!roots.others.contains_key("minecraft"));
     }
 }

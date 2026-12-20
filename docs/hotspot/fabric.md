@@ -726,6 +726,13 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   read them (`readAllBytes`, `readString`, `readAllLines`, `lines`, `newInputStream`, `newBufferedReader`, `size`, `copy`,
   `move`) are counted on its paths, as are `toUri` and `getFileSystem`. A client launch has another game jar: its
   `minecraft` roots stay counted.
+  The index answers for its own jar only (integration 1220a). Its header names the jar's SHA-256 (`a362163e…`,
+  `builtin_roots::INDEX_GAME_JAR_SHA256`). A launch's game jar is known only through its shim surface:
+  `builtin_roots::server_game_jar` gives the `server-game.jar` row of `facts/26.3-fabric-sources.json` for the pinned
+  Fabric surface (`Facts::pinned_fabric_surface`) and nothing for any other. The names root is attached only when that
+  hash is the index's. `Plan::open` withdraws it again before any mod code runs unless the bridge's full pinned-server
+  proof also holds (route table plus `FabricClassLoader.pinnedServerShims`). On any other game jar `minecraft` has no
+  root, and every root member on it is counted.
 - `java` (`java-home`): the root is `Paths.get(System.getProperty("java.home"))` (`ModDiscoverer.createJavaMod`), a
   default-file-system folder. Since the HotSpot launch answers `java.home` from the embedded JVM's own snapshot
   (`SystemProperties`, intrinsic: a mod's write stays in its overlay), this is the folder Fabric read. Only `findPath` of a

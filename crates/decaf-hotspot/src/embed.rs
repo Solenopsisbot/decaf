@@ -390,11 +390,13 @@ pub(crate) fn prepare_fabric_with_config(
     let selected_roots = selection.0.roots.iter().map(|(index, ..)| *index).collect();
     let game_classes = facts.minecraft_classes();
     let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
+    let game_jar = crate::loader::builtin_roots::server_game_jar(&facts);
     let (jar, mut host, plan) = fabric::prepare(
         launch.jars,
         launch.kind,
         &game_classes,
         loader_exact,
+        game_jar,
         selection.0,
         config,
     )?;

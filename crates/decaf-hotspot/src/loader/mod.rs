@@ -1,5 +1,5 @@
 /// wave-1220 P2: the roots of Fabric Loader 0.20.1's built-in containers.
-mod builtin_roots;
+pub(crate) mod builtin_roots;
 pub mod exact;
 pub mod fabric;
 /// H10 in-game r4 B5: a dual-loader jar on a Fabric launch, as Fabric reads its Mixin configs.

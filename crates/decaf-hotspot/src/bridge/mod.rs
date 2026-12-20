@@ -2221,6 +2221,16 @@ impl State {
         self.facts.pinned_fabric_surface() && self.routes.uses_facts(&self.facts)
     }
 
+    /// Integration 1220a: drop the built-in `minecraft` names root (`loader/builtin_roots.rs`) from
+    /// the session's host, for a launch where the full proof of the pinned 26.3 server game fails
+    /// (`Plan::open`). Every root member on `minecraft` is then counted, never answered from the
+    /// 26.3 index.
+    pub(crate) fn withdraw_unpinned_game_names(&mut self) {
+        self.backend
+            .host()
+            .withdraw_fabric_builtin_root("minecraft");
+    }
+
     /// A session and its route table, or why a row of the table is not a member.
     ///
     /// Every row is checked here; the route a row builds, and its model route,

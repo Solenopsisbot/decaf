@@ -328,6 +328,14 @@ impl Plan {
         self.empty_server_arguments &= pinned_server;
         crate::bridge::try_with(|s| s.empty_server_arguments = self.empty_server_arguments)
             .map_err(|e| format!("installing Fabric server arguments: {e:?}"))?;
+        // Integration 1220a: the built-in `minecraft` names root (`builtin_roots.rs`) was attached
+        // from the facts' pinned surface alone. It answers for the indexed 26.3 server jar only, so
+        // it stays only where the bridge's full proof of that game holds too (route table and shim
+        // bytes); otherwise it goes before any mod code runs, and its members are counted.
+        if !pinned_server {
+            crate::bridge::try_with(|s| s.withdraw_unpinned_game_names())
+                .map_err(|e| format!("withdrawing the minecraft names root: {e:?}"))?;
+        }
         // The side-exclusive shim lookup needs the verified pin even without config files.
         let transfer = self.side == "SERVER"
             && crate::bridge::try_with(|s| s.supports_transfer_api())
@@ -816,10 +824,20 @@ pub fn prepare(
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), String> {
-    prepare_staged(paths, kind, game_classes, loader_exact, selection, config).map_err(String::from)
+    prepare_staged(
+        paths,
+        kind,
+        game_classes,
+        loader_exact,
+        game_jar,
+        selection,
+        config,
+    )
+    .map_err(String::from)
 }
 
 /// The side `kind` launches, as the real resolver takes it (`loader::real`).
@@ -833,11 +851,16 @@ pub fn side(kind: &str) -> &'static str {
 /// `loader_exact` turns on HotSpot's exact loader surface (`StdHost::set_exact_fabric_mods`):
 /// pass `loader::exact::loader_exact_shims_present` of the launch's facts, so it is on only
 /// where every class it hands out has an exact shim.
+///
+/// `game_jar` is the SHA-256 of the server game jar the launch's facts were generated from
+/// (`builtin_roots::server_game_jar`; `None` when it is not proven). Only the indexed 26.3 jar
+/// gets the built-in `minecraft` names root (integration 1220a).
 pub fn prepare_staged(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
@@ -856,6 +879,7 @@ pub fn prepare_staged(
                         kind,
                         game_classes,
                         loader_exact,
+                        game_jar,
                         archives.clone(),
                         selection,
                         config,
@@ -1163,6 +1187,7 @@ fn resolve(
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     archives: std::sync::Arc<Archives>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
@@ -1291,6 +1316,7 @@ fn resolve(
             selection.mixinextras_file.as_deref(),
             archives_dir,
             client,
+            game_jar,
         )?
     } else {
         Default::default()
@@ -1878,6 +1904,7 @@ mod tests {
             kind,
             game_classes,
             false,
+            None,
             selection,
             &Default::default(),
         )

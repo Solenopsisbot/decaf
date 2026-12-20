@@ -907,6 +907,13 @@ impl StdHost {
         self.fabric_builtin_roots = roots;
     }
 
+    /// Integration 1220a: take built-in `id`'s root back, so every root member on it is counted
+    /// again. `decaf-hotspot` withdraws `minecraft`'s names root where it cannot prove the launch
+    /// runs the game jar the names were taken from. Returns the root it held, if any.
+    pub fn withdraw_fabric_builtin_root(&mut self, id: &str) -> Option<FabricExactJar> {
+        self.fabric_builtin_roots.remove(id)
+    }
+
     /// realpack-r9: paths of the presented install that hold files the file model does not
     /// (`docs/hotspot/fabric.md`, "The presented install"): the mod jars in `/horizon/game/mods` and
     /// Fabric's `/horizon/game/.fabric` tree, where the real loader keeps its extracted
@@ -2913,6 +2920,47 @@ mod tests {
                 &[]
             ),
             None
+        );
+        // Integration 1220a: once `minecraft`'s names root is withdrawn (a launch not proven to
+        // run the indexed game jar), every root member on it is counted, and `java` keeps its own.
+        assert_eq!(
+            host.withdraw_fabric_builtin_root("minecraft"),
+            Some(game_jar.clone())
+        );
+        assert_eq!(host.withdraw_fabric_builtin_root("minecraft"), None);
+        assert_eq!(
+            answer(
+                &mut host,
+                "minecraft",
+                "getRootPaths",
+                "()Ljava/util/List;",
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                "minecraft",
+                "getRootPath",
+                "()Ljava/nio/file/Path;",
+                &[]
+            ),
+            None
+        );
+        for name in ["version.json", "data/minecraft/"] {
+            assert_eq!(
+                answer(&mut host, "minecraft", "findPath", FIND, &arg(name)),
+                None
+            );
+            assert_eq!(
+                answer(&mut host, "minecraft", "getPath", GET, &arg(name)),
+                None
+            );
+        }
+        assert_eq!(
+            answer(&mut host, "java", "findPath", FIND, &arg("release")),
+            expect("findPath", "java", &java_home, Some("release"))
         );
         // A `Placed` handle never names its kind, so a jar mod's handle is as before; a handle
         // that writes `placed`, or a kind it does not know, is no root handle.
