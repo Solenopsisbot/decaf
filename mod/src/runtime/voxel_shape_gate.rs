@@ -341,6 +341,10 @@ mod tests {
             "package net.minecraft.world.phys.shapes; public abstract class VoxelShape { }",
         ),
         (
+            "net/minecraft/world/phys/shapes/Shapes.java",
+            "package net.minecraft.world.phys.shapes; public final class Shapes { public static VoxelShape box(double a, double b, double c, double d, double e, double f) { return null; } }",
+        ),
+        (
             "org/spongepowered/asm/mixin/Mixin.java",
             "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
         ),
@@ -405,7 +409,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "javac failed for {tag}");
-        let bytes = std::fs::read(classes.join(format!("demo/mx/{name}.class"))).unwrap();
+        // Every class the source declares (a helper class beside the Mixin, say).
+        let mut compiled: Vec<(String, Vec<u8>)> = std::fs::read_dir(classes.join("demo/mx"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+                (format!("demo/mx/{file}"), std::fs::read(&path).unwrap())
+            })
+            .collect();
+        compiled.sort();
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -415,11 +428,10 @@ mod tests {
         } else {
             br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#
         };
-        for (entry, body) in [
-            (format!("demo/mx/{name}.class"), bytes),
+        for (entry, body) in compiled.into_iter().chain([
             ("demo.mixins.json".to_owned(), config.into_bytes()),
             ("fabric.mod.json".to_owned(), fabric_mod.to_vec()),
-        ] {
+        ]) {
             zip.start_file(entry, opts).unwrap();
             zip.write_all(&body).unwrap();
         }
@@ -754,6 +766,47 @@ class HookBase { }
             let mut host = StdHost::new();
             host.link_jar("demo", &linked).unwrap();
             assert_eq!(answered_in(empty_jar(), host), want, "{tag}");
+        }
+    }
+
+    /// Bytecode the runtime runs itself (a jar method the host invokes) reaches the shape models
+    /// through the host-call funnels, never through `HostSession::dispatch`: they ask the same
+    /// gate. `Caller.call()` is `Shapes.box` of a pixel box, run by the interpreter.
+    #[test]
+    fn w1220_interpreted_shape_calls_ask_the_gate() {
+        const CALLER: &str = "class Caller { static Object call() { return net.minecraft.world.phys.shapes.Shapes.box(0.0625, 0.0, 0.0625, 0.9375, 0.875, 0.9375); } }";
+        let hook = format!(
+            "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {{
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {{}} }}
+{CALLER}"
+        );
+        let plain = format!("package demo.mx; public final class Plain {{ }}\n{CALLER}");
+        for (tag, name, source, open) in [
+            ("funnel-closed", "ShapesHook", hook.as_str(), false),
+            ("funnel-open", "Plain", plain.as_str(), true),
+        ] {
+            // The open jar lists no config at all.
+            let Some(jar) = mixin_jar_with(tag, name, source, !open) else {
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+                return;
+            };
+            let mut host = StdHost::new();
+            let before = host.unknown_host_call_count();
+            let answer = jar.invoke_method(
+                "demo/mx/Caller",
+                "call",
+                "()Ljava/lang/Object;",
+                None,
+                &mut host,
+            );
+            let counted = host.unknown_host_call_count() > before;
+            assert_eq!(counted, !open, "{tag}: {answer:?}");
+            if open {
+                let (_, boxes, _) =
+                    voxel_shape_view(&host, &answer.unwrap()).expect("a host shape");
+                assert_eq!(boxes, vec![PIXEL_BOX], "{tag}");
+            }
         }
     }
 }
