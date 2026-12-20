@@ -3918,6 +3918,9 @@ mod tests {
             "counted_sites_overflowed",
             // Round 20: class names and Mixin config paths, no objects.
             "pack_mixin_targets",
+            // Wave 1220 I2: the island report (`voxel_shape_gate`): a status, a key, class and
+            // entry names, no objects (island objects live in Java, `IslandCalls`).
+            "island",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

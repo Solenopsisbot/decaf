@@ -1265,7 +1265,6 @@ class HookBase { }
             ctx.shape_route(&move_call, Some(&island_shape), &text),
             Count
         );
-        drop(ctx);
         drop(session);
 
         // `BaseEntityBlock.box` resolves to `Block.box`: its entry is `Block`'s
@@ -1285,7 +1284,6 @@ class HookBase { }
             Island,
             "inherited box"
         );
-        drop(ctx);
         drop(session);
 
         // A Mixin on the block chain below `Block` (a static `box` added to `BaseEntityBlock`)
