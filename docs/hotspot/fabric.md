@@ -811,7 +811,15 @@ counted:
 
 The entries matter only when fire spreads. Sunrise runs fire, and Fabric's `FireBlockMixin` hooks are not bound
 there. The in-game start (`engine_hotspot::withhold`) therefore counts each entry as `flammable block entry not
-applied to fire spread`, together with the other bindings it does not make.
+applied to fire spread`, together with the other bindings it does not make. On real Fabric, `FireBlockMixin` has
+every `FireBlock` consult the registry each time fire ticks, spreads or burns a block, for the whole game, so each
+held entry is fire behaviour this game lacks even though the write itself was answered exactly.
+
+Since P0+P7 the embedded session outlives the start, and listener windows run on the same host for the game's
+lifetime. A write made after `withhold` (by a listener, or by a `<clinit>` first reached in one) would go uncounted.
+Integration 1220a (review P2-1) closes that gap: `withhold` calls `StdHost::seal_fabric_flammable`. That counts the
+entries held at that point once each, as before. After it, every answered `add`, `remove` or `clear` is still applied
+as the impl would apply it, and is also counted under the same key.
 
 The impl's constructor also registers a cache-clearing `TAGS_LOADED` listener. No mod can observe that listener
 without reflection into a shim.

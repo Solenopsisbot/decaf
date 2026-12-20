@@ -48,6 +48,14 @@
 //! other unbound binding (`engine_hotspot::withhold`). A mod's own write is exact; only the
 //! effect on the world is counted.
 //!
+//! **Writes after that count** (integration 1220a, review P2-1). Since P0+P7 the embedded
+//! session outlives the start: the engine runs listener windows on the same host for the
+//! game's lifetime, so a listener (or a `<clinit>` first reached in one) can write here after
+//! `withhold` has counted the entries it saw. `withhold` therefore seals the registry
+//! ([`crate::StdHost::seal_fabric_flammable`]): it counts each entry held at that point once,
+//! and from then on every answered write (`add`, `remove`, `clear`) is still answered as the
+//! impl would, and is also counted under the same key, since fire spread will not see it either.
+//!
 //! Mixins into these Fabric API classes are game-side targets (`Configs.isGame`), which
 //! `engine_hotspot` counts as hooks, as for every other Fabric API model. None of the 198 pack
 //! jars targets `FlammableBlockRegistry`, its `Entry` or its impl (a class-byte scan of every
@@ -70,6 +78,10 @@ pub(crate) const MODULE_VERSION: &str = "15.0.9+74ed1ea55d";
 const DEFAULT_INSTANCE: &str = "()Lnet/fabricmc/fabric/api/registry/FlammableBlockRegistry;";
 const ADD_ODDS: &str = "(Lnet/minecraft/world/level/block/Block;II)V";
 const ONE_BLOCK: &str = "(Lnet/minecraft/world/level/block/Block;)V";
+/// What the engine counts for a flammable entry fire spread will not read, under
+/// [`crate::StdHost::note_unknown_game_hook`]: once per entry at the start, and once per write
+/// after it ([`crate::StdHost::seal_fabric_flammable`]).
+pub(crate) const NOT_APPLIED: &str = "hotspot: flammable block entry not applied to fire spread";
 /// The handle key of `Blocks.FIRE`'s registry: there is one, and `getInstance` of any other
 /// block stays counted.
 const FIRE_KEY: &str = "flammable/minecraft:fire";
@@ -84,6 +96,9 @@ pub(crate) struct State {
     /// come from a counted placeholder. A later `put` of the same block replaces its odds in
     /// place, as `HashMap.put` does. `clear` removes it.
     entries: Vec<(Value, Option<(i32, i32)>)>,
+    /// Whether the engine has counted the entries ([`crate::StdHost::seal_fabric_flammable`]):
+    /// every answered write after that is counted as well.
+    sealed: bool,
 }
 
 impl State {
@@ -130,6 +145,46 @@ impl crate::StdHost {
     /// Fire spread would read them; the engine counts each one as a binding it does not make.
     pub fn fabric_flammable_entries(&self) -> &[(Value, Option<(i32, i32)>)] {
         self.fabric_flammable.entries()
+    }
+
+    /// The engine's count of the entries fire spread will not read: [`NOT_APPLIED`] once for
+    /// each entry held now, and, from now on, once for each write the host answers
+    /// ([`Self::fabric_flammable_write`]). The in-game start calls this once, after the
+    /// entrypoints (`engine_hotspot::withhold`); the session's listener windows come after it.
+    ///
+    /// The count of the entries already held is P2's own, unchanged (it was a loop in
+    /// `withhold`): the mod's write was answered exactly, but the game diverges later. On real
+    /// Fabric, `FireBlockMixin` makes every `FireBlock` consult this registry
+    /// (`FireBlockHooks.fabric_getVanillaEntry` and the impl's `get`) each time fire ticks and
+    /// spreads or burns a block, for the whole game. Sunrise runs fire without that hook, so
+    /// every held entry is a world behaviour real Fabric has and this game does not. A write
+    /// after the seal is the same divergence, which `withhold` could not see.
+    pub fn seal_fabric_flammable(&mut self) {
+        for _ in 0..self.fabric_flammable.entries.len() {
+            self.note_unknown_game_hook(NOT_APPLIED);
+        }
+        self.fabric_flammable.sealed = true;
+    }
+
+    /// [`instance_call`] on this host, counting [`NOT_APPLIED`] for an answered write once the
+    /// registry is sealed. The write itself is answered as before.
+    pub(crate) fn fabric_flammable_write(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let answer = instance_call(
+            &mut self.fabric_flammable,
+            !self.counted_numeric_answered,
+            r,
+            receiver,
+            args,
+        )?;
+        if answer.is_ok() && self.fabric_flammable.sealed {
+            self.note_unknown_game_hook(NOT_APPLIED);
+        }
+        Some(answer)
     }
 }
 
@@ -401,6 +456,67 @@ mod tests {
                 &[(block(7), Some((60, 20)))]
             );
         }
+    }
+
+    /// Review P2-1: the entries held when the engine seals the registry count once each, and
+    /// every write answered after that counts too (a listener window's write), while the write
+    /// itself stays answered as the impl would.
+    #[test]
+    fn writes_after_the_seal_are_counted() {
+        use crate::{FabricExactMod, Host, StdHost};
+        use std::collections::BTreeMap;
+        let json = format!(r#"{{"schemaVersion":1,"id":"{MODULE}","version":"{MODULE_VERSION}"}}"#);
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            MODULE.to_owned(),
+            FabricExactMod::from_bytes(MODULE, json.as_bytes(), None).unwrap(),
+        )]));
+        let registry = host
+            .invoke(
+                &method(REGISTRY, "getDefaultInstance", DEFAULT_INSTANCE),
+                &[],
+            )
+            .unwrap();
+        let add = method(REGISTRY, "add", ADD_ODDS);
+        let not_applied = |host: &StdHost| {
+            host.unknown_host_calls()
+                .iter()
+                .filter(|(key, _)| key.as_str() == format!("bridge: {NOT_APPLIED}"))
+                .map(|(_, n)| *n)
+                .sum::<usize>()
+        };
+        // During the start: answered, not counted.
+        let args = [block(1), Value::Int(60), Value::Int(20)];
+        assert_eq!(
+            host.invoke_instance(&add, &registry, &args).unwrap(),
+            Value::Void
+        );
+        assert_eq!(not_applied(&host), 0);
+        // The engine seals: the one entry held counts once.
+        host.seal_fabric_flammable();
+        assert_eq!(not_applied(&host), 1);
+        // After it, each answered write counts: add, remove and clear.
+        let args = [block(2), Value::Int(5), Value::Int(5)];
+        assert_eq!(
+            host.invoke_instance(&add, &registry, &args).unwrap(),
+            Value::Void
+        );
+        assert_eq!(not_applied(&host), 2);
+        let remove = method(REGISTRY, "remove", ONE_BLOCK);
+        assert_eq!(
+            host.invoke_instance(&remove, &registry, &[block(1)])
+                .unwrap(),
+            Value::Void
+        );
+        let clear = method(REGISTRY, "clear", ONE_BLOCK);
+        assert_eq!(
+            host.invoke_instance(&clear, &registry, &[block(2)])
+                .unwrap(),
+            Value::Void
+        );
+        assert_eq!(not_applied(&host), 4);
+        // The writes were still applied as the impl's map would.
+        assert_eq!(host.fabric_flammable_entries(), &[(block(1), Some((0, 0)))]);
     }
 
     #[test]

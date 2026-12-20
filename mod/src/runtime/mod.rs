@@ -14737,13 +14737,7 @@ impl Host for StdHost {
         {
             return value;
         }
-        if let Some(value) = fabric_flammable::instance_call(
-            &mut self.fabric_flammable,
-            !self.counted_numeric_answered,
-            r,
-            receiver,
-            args,
-        ) {
+        if let Some(value) = self.fabric_flammable_write(r, receiver, args) {
             return value;
         }
         if let Some(value) =
