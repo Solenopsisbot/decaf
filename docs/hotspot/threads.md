@@ -1324,7 +1324,8 @@ park and exit timing. **The drain cannot guarantee a complete event history.** A
 past the cutoff, a later tick, or a branch on a counted poll can still change per-mod results.
 A refusal published before close is attributed normally. After close, the old session's ledger
 records late events. The launcher's `fold_late_events` snapshot adds the failures it sees under
-the separate `bridge: hotspot: late mod-thread event: …` count key. Events arriving after that
+the separate `bridge: hotspot: late mod-thread event (<owners>): …` count key (the bare
+`… event: …` form when the event has no owner). Events arriving after that
 snapshot stay in the old ledger and never appear in the returned report. Consequently the
 affected stages, keys and frequencies can still vary across this boundary. The unjoined work
 remains counted and blocks JVM reuse.
@@ -1425,19 +1426,25 @@ teardown only exists to make the JVM reusable for Session N+1, and the embedded 
    session`, `mod thread not joined`, delayed or periodic tasks), poisoning the JVM. `seal_report`
    cuts the report there, the same cut the CLI makes. Nothing is shut down or interrupted at the
    boundary.
-2. **Supervised work runs on for the game's lifetime**, as on real Fabric. Admission stays closed, so
-   a submission after the boundary is still rejected (today's rule, see below). Worker events after
-   the boundary go to the session's late ledger, stay attributed to their mods, and reach the game's
-   host at every `Session::hand_over` under `bridge: hotspot: late mod-thread event: …`.
+2. **Supervised work runs on for the game's lifetime**, as on real Fabric. Admission stays closed:
+   a new thread, pool, `Timer`, common pool or task after the boundary is **refused** (a counted,
+   attributed `Refused`, see "Admission after the boundary" below). Worker events after the
+   boundary go to the session's late ledger, stay attributed to their mods, and reach the game's
+   host at every `Session::hand_over` under `bridge: hotspot: late mod-thread event (<owners>): …`,
+   so the host, which keeps only keys, still attributes them per mod.
 3. **Shutdown happens when the session closes** (`Installation::drop` of an embedded installation →
    `bridge::owner_shutdown::shutdown_threads` → `ModThreads.shutdownSession`), within the existing
-   close budget (`DEFAULT_DRAIN_NANOS`, 1 s) plus the existing 250 ms native drain, ahead of
+   close budget (`DEFAULT_DRAIN_NANOS`, 1 s; the native drain of at most 250 ms is taken from what
+   is left of that second, not added to it, so after a slow pool stop it can be 0 ms and a worker
+   still in a native fails the shutdown as a supervision error), ahead of
    `Vm::destroy`'s unchanged five seconds:
    - a logically daemon worker is **abandoned**, as `System.exit` and `DestroyJavaVM` abandon daemon
      threads: its pool is neither shut down nor interrupted;
    - a pool that was quiescent at the boundary is shut down and must certify, exactly as `teardown`
      requires (its workers have had no task since, so they stop on the interrupt). A failure is a
-     supervision error and poisons the JVM;
+     supervision error and poisons the JVM. If any of its live workers is not logically daemon (an
+     idle core worker of a never-shut-down default-factory pool), the real JVM would wait for it at
+     exit, so it is also counted as a survivor (`outlived shutdown`, `idle pool worker` in the note);
    - a pool with a non-daemon worker, or one whose daemon flag is unproven (§5.1), is shut down and
      awaited;
    - a raw thread is **never interrupted**;
@@ -1455,17 +1462,54 @@ This is not the single-launch exception: the boundary still counts every unobser
 is still poisoned for reuse, nothing the CLI would count is reported clean, and neither the shutdown
 guard nor any budget changed.
 
-**Known gap (unchanged):** with admission closed, `ModThreads.checkAccepting` answers a pool
-submission made after the boundary (from a tick listener, say) with
-`RejectedExecutionException("session closing")`. Real Java would run the task. The exception is
-thrown under `STATE_LOCK` and is not counted on its own; a mod that catches it can read clean. It
-has to be counted outside `STATE_LOCK` (a `Refused` logs through JNI, which `STATE_LOCK` never
-covers). This predates the rule above: the old embedded teardown also ran before any listener.
+**Admission after the boundary (review P1-1).** Admission closes at the boundary and never reopens
+on that session. Afterwards, a `Thread#start`, a `ThreadPoolExecutor`/`Executors.new*`
+construction, a `Timer`, the first `ForkJoinPool.commonPool()` use, a `submit`/`execute`/`schedule*`,
+a `CompletableFuture.*Async`, a dependent stage on a tracked future, or a discarded `runAsync` is
+**refused**. This applies to a tick listener, a class initializer first reached in one, or a live
+worker. The refusal is `Refused("mod thread admission closed at the entrypoint boundary (<owners>):
+<member>")`: counted like every `Refused`, recorded in the dispatch window's refusals (or, on a bound
+worker, in the owner's late ledger), and moved into the game's host at the next `Session::hand_over`.
+Real JDK 25 accepts every one of these calls, and it cannot answer most of them with
+`RejectedExecutionException` at all. So Decaf never answers with that exception: a mod that catches
+it would run on, uncounted.
 
-Tests: `threads_close_monitors::embedded_worker_cutoff_and_close` (`ticker`: a DH-shaped daemon
-ticker; `nondaemon`: the same ticker with a non-daemon factory plus a non-daemon raw ticker; `late`:
-a worker that counts after the boundary), and
-`fabric_entrypoints::worker_reporting_in_cli_and_fabric_start` (CLI and embedded on the same jar).
+How it works:
+* `ModThreads.admit` checks lock-free before any side effect, so no cap slot is taken and no pool or
+  thread object is made.
+* The in-lock `checkAccepting` only decides, by throwing a private marker. That matters only in the
+  race with `finishWindow` closing admission.
+* The method that took `STATE_LOCK` turns the marker into the `Refused` once the lock is released.
+  A `Refused` logs through JNI, which `STATE_LOCK` never covers (§7.3).
+
+Running the work as real Fabric would (new task windows on a closed ledger) is a later design
+question.
+
+**Documented follow-ups (review P2-1, P3-1, P3-3), unchanged on purpose:**
+* **Raw non-daemon threads get no grace at shutdown.** A live one is counted `outlived shutdown` at
+  once, where the real JVM would wait for it.
+* **`shutdownNow` interrupts running tasks of non-daemon pools.** The real JVM never interrupts. Those
+  pools were already counted at the boundary.
+* **Pre-boundary periodic or queued tasks die at their first post-boundary run.** They fail with
+  `IllegalStateException("unadmitted task window")`, and `ScheduledThreadPoolExecutor` then
+  suppresses their later runs. They were counted at schedule time or at the boundary.
+* **Session `Timer`s are cancelled at shutdown.** The daemon rule above says abandon; the Timer thread
+  was counted at the boundary.
+
+Everything in this list happens after the report cut and is counted.
+
+Tests:
+* `threads_close_monitors::embedded_worker_cutoff_and_close`:
+  * `ticker`: a DH-shaped daemon ticker;
+  * `nondaemon`: the same ticker with a non-daemon factory, plus a non-daemon raw ticker;
+  * `late`: a worker that counts after the boundary, landing in the host under its owners' key;
+  * `admission`: a thread start, a pool construction, a submission to a pre-boundary pool and a
+    first common-pool use after the boundary. Each gives one counted refusal with no cap slot kept,
+    and moves one host key naming the owner;
+  * `idle`: a quiescent default-factory pool with a live idle worker, counted `outlived shutdown`
+    and named in the note.
+* `fabric_entrypoints::worker_reporting_in_cli_and_fabric_start`: the CLI and the embedded start on
+  the same jar.
 
 ---
 

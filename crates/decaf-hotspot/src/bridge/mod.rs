@@ -2130,8 +2130,19 @@ pub fn session_late_events(session_id: u64) -> Vec<AttributedEvent> {
         .clone()
 }
 
+/// The host key a late event lands under (the CLI's `fold_late_events` and the embedded
+/// `Session::drain_counts`): its owners are in the key, so the game's host, which keeps only
+/// keys, still attributes it per mod (review P2-2). An event with no owners keeps the bare form.
 pub fn late_event_hook(event: &AttributedEvent) -> String {
-    format!("hotspot: late mod-thread event: {}", event.reason)
+    if event.mod_ids.is_empty() {
+        format!("hotspot: late mod-thread event: {}", event.reason)
+    } else {
+        format!(
+            "hotspot: late mod-thread event ({}): {}",
+            event.mod_ids.join(", "),
+            event.reason
+        )
+    }
 }
 
 /// End the session's model side and hand its host to an embedder that keeps it

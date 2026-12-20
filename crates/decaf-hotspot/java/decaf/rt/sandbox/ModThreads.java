@@ -127,7 +127,8 @@ public final class ModThreads {
 
     private static volatile long currentSessionId = 0L;
     private static volatile Thread dispatchThread;
-    private static boolean accepting;
+    // Written under STATE_LOCK; volatile so admit() can read it before any side effect.
+    private static volatile boolean accepting;
     private static long closeDeadline;
     private static int admissions;
     // A ThreadPoolExecutor calls its factory before rechecking shutdown.
@@ -1813,6 +1814,14 @@ public final class ModThreads {
         if (pool != null && !pool.isShutdown()) return pool;
         Origin origin = submitter == null ? requireOrigin(resolveOrigin(null)) : submitter;
         int procs = Math.max(1, modelledProcessorsNative());
+        try {
+            return createLaunchCommonPool(origin, procs);
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("ForkJoinPool#commonPool");
+        }
+    }
+
+    private static ForkJoinPool createLaunchCommonPool(Origin origin, int procs) {
         synchronized (STATE_LOCK) {
             if (launchCommonPool != null && !launchCommonPool.isShutdown()) {
                 return launchCommonPool;
@@ -1920,8 +1929,51 @@ public final class ModThreads {
 
     // Freeze every registration under STATE_LOCK. Never hold it across user code or
     // executor submission. A submission still in progress at the deadline fails closed.
+    //
+    // Closed admission is never answered with RejectedExecutionException (review P1-1,
+    // threads.md §7.6): real JDK 25 cannot throw it from Thread#start, a pool or Timer
+    // constructor, the common pool or a submission to a live pool, and a mod that catches it
+    // would run on, uncounted. The in-lock decision throws the private AdmissionClosed
+    // marker; the method that took STATE_LOCK catches it after the lock is released and
+    // throws admissionRefused instead, a counted, attributed Refused (a Refused logs through
+    // JNI, which STATE_LOCK never covers, §7.3).
     private static void checkAccepting() {
-        if (!accepting) throw new java.util.concurrent.RejectedExecutionException("session closing");
+        if (!accepting) throw AdmissionClosed.INSTANCE;
+    }
+
+    /** checkAccepting's in-lock answer. It never leaves ModThreads (see checkAccepting). */
+    private static final class AdmissionClosed extends RuntimeException {
+        static final AdmissionClosed INSTANCE = new AdmissionClosed();
+
+        private AdmissionClosed() {
+            super("admission closed", null, false, false);
+        }
+    }
+
+    /**
+     * Lock-free admission check, made before any side effect (a cap reservation, a pool or
+     * thread object). Once admission closes on a session it never reopens (only onSessionOpen
+     * sets it, for the next session), so after the boundary this alone decides every call;
+     * the in-lock checkAccepting covers only the race with finishWindow closing admission.
+     * Must not be called under STATE_LOCK.
+     */
+    private static void admit(String member) {
+        if (!accepting) throw admissionRefused(member);
+    }
+
+    /**
+     * The refusal for {@code member} once admission closed: counted on the Rust side like
+     * every Refused, recorded in the dispatch window's refusals or (on a bound worker) the
+     * owner's late ledger, and moved into the game's host at the next hand-over. The owners
+     * are in the text, so the host attributes it. Never under STATE_LOCK.
+     */
+    private static Refused admissionRefused(String member) {
+        if (Thread.holdsLock(STATE_LOCK)) {
+            throw new IllegalStateException("admission refusal under STATE_LOCK: " + member);
+        }
+        Set<String> owners = resolveOrigin(null).modIds();
+        return new Refused("mod thread admission closed at the entrypoint boundary ("
+                + String.join(", ", owners) + "): " + member);
     }
 
     private static TrackedTask newTrackedTask(
@@ -1931,10 +1983,14 @@ public final class ModThreads {
         TrackedTask task = new TrackedTask(currentSessionId, taskId, origin, upstreams, observesUpstreams);
         inheritObservations(taskContextId(taskId));
         fileEdgeNative(taskContextId(taskId), false);
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            task.started.set(hasBody);
-            SESSION_TASKS.add(task);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                task.started.set(hasBody);
+                SESSION_TASKS.add(task);
+            }
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("task registration");
         }
         return task;
     }
@@ -2479,7 +2535,10 @@ public final class ModThreads {
      *       abandon daemon threads. Its pool is not shut down or interrupted.</li>
      *   <li>A pool that was quiescent at the entrypoint boundary is shut down and must
      *       certify, as {@link #teardown} requires: it has had no task since (admission
-     *       closed at the boundary), so its idle workers stop on the interrupt.</li>
+     *       closed at the boundary), so its idle workers stop on the interrupt. If any of
+     *       its live workers is not logically daemon, the real JVM would wait for it at
+     *       exit (an idle core worker of a never-shut-down default-factory pool), so it is
+     *       a survivor and counted too (review P2-1), even though Decaf stops it.</li>
      *   <li>A pool with a worker that is non-daemon, or whose daemon flag Decaf cannot
      *       prove, is shut down and awaited; a survivor is counted.</li>
      *   <li>A raw thread is never interrupted. A live one that is not logically daemon
@@ -2507,8 +2566,12 @@ public final class ModThreads {
             }
         }
         List<SupervisedPool> stop = new ArrayList<>();
+        // Sampled before the stop interrupts them: quiescent pools whose live workers
+        // include a non-daemon one, which the real JVM would wait for at exit.
+        Set<SupervisedPool> idleNonDaemon = new HashSet<>();
         for (SupervisedPool pool : pools) {
             if (pool.quiescent || !logicallyDaemon(pool)) stop.add(pool);
+            if (pool.quiescent && hasLiveNonDaemonWorker(pool)) idleNonDaemon.add(pool);
         }
         // Only workers of pools actually being shut down can produce interrupt noise.
         long[] targets = stop.stream().flatMap(p -> workers(p).stream())
@@ -2520,6 +2583,11 @@ public final class ModThreads {
             Set<SupervisedPool> stopped = stopPoolsAtShutdown(stop, deadline);
             boolean certified = true;
             for (SupervisedPool pool : stop) {
+                if (idleNonDaemon.contains(pool)) {
+                    recordAttributedCountNative(sessionId, pool.origin.modIdsArray(), "hotspot",
+                            "mod thread outlived shutdown", "()V", true);
+                    appendReason(outlived, "idle pool worker (" + pool.origin.modIds() + ")");
+                }
                 if (stopped.contains(pool)) continue;
                 if (pool.quiescent) {
                     certified = false;
@@ -2552,6 +2620,15 @@ public final class ModThreads {
         synchronized (STATE_LOCK) {
             return Boolean.TRUE.equals(LOGICAL_DAEMON.get(t));
         }
+    }
+
+    /** Whether any live worker of {@code pool} is not (provably) logically daemon. */
+    private static boolean hasLiveNonDaemonWorker(SupervisedPool pool) {
+        for (PoolWorker record : workers(pool)) {
+            Thread worker = record.thread.get();
+            if (worker != null && worker.isAlive() && !logicallyDaemon(worker)) return true;
+        }
+        return false;
     }
 
     /** A pool is daemon when it has a live worker and every live worker is logically daemon. */
@@ -2659,13 +2736,20 @@ public final class ModThreads {
     // Serialize only enrollment. In particular, neither our private lock nor the
     // Thread monitor may surround a mod override or its call to super.start().
     static Object start(Thread t, java.lang.invoke.MethodHandle original, Object[] args) throws Throwable {
+        admit("Thread#start");
         ThreadTag tag;
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            tag = THREAD_TAGS.get(t);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                tag = THREAD_TAGS.get(t);
+            }
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("Thread#start");
         }
         if (tag == null || tag.sessionId != currentSessionId || tag.poolWorker)
             throw new Refused("unregistered mod thread");
+        // Admission closing in between is refused after both monitors are released.
+        boolean closed = false;
         synchronized (tag) {
             if (!tag.rawStarted) {
                 requireOrigin(tag.origin);
@@ -2674,15 +2758,20 @@ public final class ModThreads {
                 TrackedTask task = prepareRawWorker(t, tag);
                 t.setDaemon(true);
                 SupervisedThread st = new SupervisedThread(t, tag, task);
-                synchronized (STATE_LOCK) {
-                    checkAccepting();
-                    tag.rawStarted = true;
-                    SESSION_THREADS.add(st);
-                    THREAD_RECORDS.put(t, st);
+                try {
+                    synchronized (STATE_LOCK) {
+                        checkAccepting();
+                        tag.rawStarted = true;
+                        SESSION_THREADS.add(st);
+                        THREAD_RECORDS.put(t, st);
+                    }
+                } catch (AdmissionClosed c) {
+                    closed = true;
                 }
             }
-            tag.startCalls++;
+            if (!closed) tag.startCalls++;
         }
+        if (closed) throw admissionRefused("Thread#start");
         try {
             return (Object) original.invokeExact(args);
         } finally {
@@ -2743,7 +2832,7 @@ public final class ModThreads {
     public static void beforeTimer(boolean daemon) {
         if (!daemon) throw new Refused("unsupported non-daemon or subclass Timer");
         requireOrigin(resolveOrigin(null));
-        synchronized (STATE_LOCK) { checkAccepting(); }
+        admit("Timer#<init>");
         reserveModThreads(1, "Timer");
         reserveHardSafetyFuse();
     }
@@ -2764,14 +2853,18 @@ public final class ModThreads {
             tag.rawStarted = true;
             TrackedTask task = prepareRawWorker(worker, tag);
             SupervisedThread st = new SupervisedThread(worker, tag, task);
-            synchronized (STATE_LOCK) {
-                checkAccepting();
-                LOGICAL_DAEMON.put(worker, Boolean.TRUE);
-                EXPLICIT_NAME.put(worker, Boolean.TRUE);
-                THREAD_TAGS.put(worker, tag);
-                THREAD_RECORDS.put(worker, st);
-                SESSION_THREADS.add(st);
-                TIMERS.put(timer, st);
+            try {
+                synchronized (STATE_LOCK) {
+                    checkAccepting();
+                    LOGICAL_DAEMON.put(worker, Boolean.TRUE);
+                    EXPLICIT_NAME.put(worker, Boolean.TRUE);
+                    THREAD_TAGS.put(worker, tag);
+                    THREAD_RECORDS.put(worker, st);
+                    SESSION_THREADS.add(st);
+                    TIMERS.put(timer, st);
+                }
+            } catch (AdmissionClosed closed) {
+                throw admissionRefused("Timer#<init>");
             }
         } catch (RuntimeException | Error failure) {
             timer.cancel();
@@ -2794,9 +2887,13 @@ public final class ModThreads {
                     "cross-origin Timer submission", "()V", true);
             throw new Refused("cross-origin Timer submission");
         }
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            admissions++;
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                admissions++;
+            }
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("Timer#" + name);
         }
         try {
             Object result = (Object) original.invokeExact(args);
@@ -2814,6 +2911,7 @@ public final class ModThreads {
         if (pool.getClass() != ThreadPoolExecutor.class && !scheduled) return;
         Origin origin = resolveOrigin(null);
         if (origin.modIds().isEmpty()) return;
+        admit(scheduled ? "ScheduledThreadPoolExecutor#<init>" : "ThreadPoolExecutor#<init>");
         // ScheduledThreadPoolExecutor always uses its core size and an
         // unbounded delay queue. Even core size zero can create one worker.
         int maximum = scheduled ? Math.max(1, pool.getCorePoolSize()) : pool.getMaximumPoolSize();
@@ -2827,10 +2925,14 @@ public final class ModThreads {
         ThreadFactory factory = pool.getThreadFactory();
         sp.trustedFactory = factory.getClass() == DEFAULT_THREAD_FACTORY_CLASS;
         pool.setThreadFactory(wrapFactory(factory, origin, sp));
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            SESSION_POOLS.add(sp);
-            POOL_RECORDS.put(pool, sp);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                SESSION_POOLS.add(sp);
+                POOL_RECORDS.put(pool, sp);
+            }
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused(scheduled ? "ScheduledThreadPoolExecutor#<init>" : "ThreadPoolExecutor#<init>");
         }
     }
 
@@ -2840,6 +2942,10 @@ public final class ModThreads {
         // Only the old identity regression probes request a simulated pool.
         if (origin.modIds().isEmpty() && testHooksEnabled()) return InlineExecutor.factory(name, desc, args);
         requireOrigin(origin);
+        // Only the factories that build a supervised pool need admission; the rest are counted.
+        if (name.startsWith("newFixed") || name.startsWith("newCached")
+                || name.startsWith("newScheduled") || name.startsWith("newSingleThread"))
+            admit("Executors#" + name);
         boolean custom = desc.contains("Ljava/util/concurrent/ThreadFactory;");
         ThreadFactory factory = custom ? (ThreadFactory) args[args.length - 1] : Executors.defaultThreadFactory();
         if (name.equals("newFixedThreadPool") || name.equals("newCachedThreadPool")) {
@@ -2861,10 +2967,14 @@ public final class ModThreads {
             ThreadFactory wrapped = wrapFactory(factory, origin, sp);
             sp.pool = name.equals("newSingleThreadExecutor")
                     ? Executors.newSingleThreadExecutor(wrapped) : Executors.newSingleThreadScheduledExecutor(wrapped);
-            synchronized (STATE_LOCK) {
-                checkAccepting();
-                SESSION_POOLS.add(sp);
-                POOL_RECORDS.put(sp.pool, sp);
+            try {
+                synchronized (STATE_LOCK) {
+                    checkAccepting();
+                    SESSION_POOLS.add(sp);
+                    POOL_RECORDS.put(sp.pool, sp);
+                }
+            } catch (AdmissionClosed closed) {
+                throw admissionRefused("Executors#" + name);
             }
             return sp.pool;
         }
@@ -2893,7 +3003,8 @@ public final class ModThreads {
         java.util.Objects.requireNonNull(unit);
         SupervisedPool sp;
         synchronized (STATE_LOCK) { sp = POOL_RECORDS.get(pool); }
-        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), args[1]), sp);
+        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), args[1]), sp,
+                "ScheduledExecutorService#" + name);
         task.fireAndForget = delayed || periodic;
         try {
             ScheduledFuture<?> future;
@@ -2950,8 +3061,9 @@ public final class ModThreads {
         synchronized (STATE_LOCK) { sp = POOL_RECORDS.get(pool); }
         if (sp == null) throw new Refused("unregistered executor");
         if (command == null) throw new NullPointerException();
+        admit("Executor#execute");
         sp.submission("execute");
-        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), command), sp);
+        TrackedTask task = beginSubmission(taskOrigin(resolveOrigin(null), command), sp, "Executor#execute");
         task.fireAndForget = true;
         try {
             pool.execute(() -> runInTaskWindow(task, command));
@@ -3032,6 +3144,7 @@ public final class ModThreads {
         TrackedTask other = last == 2 ? lookupFutureTask(args[1]) : null;
         if (other != null)
             parents.add(new Upstream((CompletableFuture<?>) args[1], other));
+        admit("CompletableFuture#" + name);
         for (Upstream parent : parents) countUnobservedFutureAccess(parent.task, owner, name, desc);
         TrackedTask task = newTrackedTask(taskOrigin(resolveOrigin(null), fn), parents, true, true);
         try {
@@ -3068,8 +3181,27 @@ public final class ModThreads {
     public static Thread startForTest(Runnable body, String explicitName, String constructingClass) {
         requireTestHooks();
         Origin origin = requireOrigin(resolveOrigin(constructingClass));
+        admit("Thread#start");
         reserveModThreads(1, "Thread#start");
         reserveHardSafetyFuse();
+        // A refusal after the reservation gives the slot back (review P3-4).
+        boolean registered = false;
+        try {
+            Thread t = startForTestRegistered(body, explicitName, origin);
+            registered = true;
+            t.setUncaughtExceptionHandler(makeWorkerUeh());
+            t.setDaemon(true);
+            t.start();
+            return t;
+        } finally {
+            if (!registered) {
+                MOD_REQUESTED_STARTS.decrementAndGet();
+                HARD_WORKER_COUNT.decrementAndGet();
+            }
+        }
+    }
+
+    private static Thread startForTestRegistered(Runnable body, String explicitName, Origin origin) {
         long sid = currentSessionId;
         long threadKey = NEXT_THREAD_KEY.getAndIncrement();
         ThreadTag tag = new ThreadTag(sid, threadKey, origin);
@@ -3088,23 +3220,24 @@ public final class ModThreads {
 
         Thread t = explicitName != null ? new Thread(runner, explicitName) : new Thread(runner);
         task.rawThread = t;
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            Boolean creatorDaemon = LOGICAL_DAEMON.get(Thread.currentThread());
-            if (creatorDaemon != null) {
-                LOGICAL_DAEMON.put(t, creatorDaemon);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                Boolean creatorDaemon = LOGICAL_DAEMON.get(Thread.currentThread());
+                if (creatorDaemon != null) {
+                    LOGICAL_DAEMON.put(t, creatorDaemon);
+                }
+                if (explicitName != null) {
+                    EXPLICIT_NAME.put(t, Boolean.TRUE);
+                }
+                THREAD_TAGS.put(t, tag);
+                SupervisedThread st = new SupervisedThread(t, tag, task);
+                SESSION_THREADS.add(st);
+                THREAD_RECORDS.put(t, st);
             }
-            if (explicitName != null) {
-                EXPLICIT_NAME.put(t, Boolean.TRUE);
-            }
-            THREAD_TAGS.put(t, tag);
-            SupervisedThread st = new SupervisedThread(t, tag, task);
-            SESSION_THREADS.add(st);
-            THREAD_RECORDS.put(t, st);
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("Thread#start");
         }
-        t.setUncaughtExceptionHandler(makeWorkerUeh());
-        t.setDaemon(true);
-        t.start();
         return t;
     }
 
@@ -3121,6 +3254,7 @@ public final class ModThreads {
             RejectedExecutionHandler handler, String constructingClass) {
         requireTestHooks();
         Origin origin = requireOrigin(resolveOrigin(constructingClass));
+        admit("ThreadPoolExecutor#<init>");
         if (handler != null && handler.getClass() != ThreadPoolExecutor.AbortPolicy.class
                 && handler.getClass() != ThreadPoolExecutor.CallerRunsPolicy.class) {
             throw new Refused("unsupported rejection handler");
@@ -3143,10 +3277,14 @@ public final class ModThreads {
         SupervisedPool sp = new SupervisedPool(sid, tpe, origin, false, unbounded, saturable);
         sp.trustedFactory = factory == null || factory.getClass() == DEFAULT_THREAD_FACTORY_CLASS;
         tpe.setThreadFactory(wrapFactory(factory, origin, sp));
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            SESSION_POOLS.add(sp);
-            POOL_RECORDS.put(tpe, sp);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                SESSION_POOLS.add(sp);
+                POOL_RECORDS.put(tpe, sp);
+            }
+        } catch (AdmissionClosed closed) {
+            throw admissionRefused("ThreadPoolExecutor#<init>");
         }
         return tpe;
     }
@@ -3163,7 +3301,8 @@ public final class ModThreads {
         }
     }
 
-    private static TrackedTask beginSubmission(Origin origin, SupervisedPool pool) {
+    private static TrackedTask beginSubmission(Origin origin, SupervisedPool pool, String member) {
+        admit(member);
         if (pool != null && pool.pool instanceof ThreadPoolExecutor tpe) {
             // A custom handler can retain or inspect our internal command.
             // Discard policies can strand a future without running it.
@@ -3172,12 +3311,17 @@ public final class ModThreads {
                 throw new Refused("unsupported rejection handler");
         }
         TrackedTask task = newTrackedTask(origin, List.of(), false, false);
-        synchronized (STATE_LOCK) {
-            checkAccepting();
-            SUBMISSION.set(new Submission(task, SUBMISSION.get(), new ArrayList<>()));
-            admissions++;
-            task.pool = pool;
-            task.started.set(true);
+        try {
+            synchronized (STATE_LOCK) {
+                checkAccepting();
+                SUBMISSION.set(new Submission(task, SUBMISSION.get(), new ArrayList<>()));
+                admissions++;
+                task.pool = pool;
+                task.started.set(true);
+            }
+        } catch (AdmissionClosed closed) {
+            rollbackSubmission(task);
+            throw admissionRefused(member);
         }
         return task;
     }
@@ -3217,8 +3361,9 @@ public final class ModThreads {
         synchronized (STATE_LOCK) {
             sp = POOL_RECORDS.get(pool);
         }
+        admit("ExecutorService#submit");
         if (sp != null) sp.submission("submit");
-        TrackedTask task = beginSubmission(origin, sp);
+        TrackedTask task = beginSubmission(origin, sp, "ExecutorService#submit");
         try {
             Future<T> future = pool.submit(() -> callInTaskWindow(task, callable));
             registerFutureTask(future, task);
@@ -3249,13 +3394,15 @@ public final class ModThreads {
     private static <T> CompletableFuture<T> async(Supplier<T> supplier, Runnable runnable,
             Executor executor, String constructingClass) {
         Origin origin = requireOrigin(resolveOrigin(constructingClass));
+        String member = "CompletableFuture#" + (runnable == null ? "supplyAsync" : "runAsync");
+        admit(member);
         Executor actual = executor == null ? launchCommonPool(origin) : executor;
         SupervisedPool sp;
         synchronized (STATE_LOCK) {
             sp = POOL_RECORDS.get(actual);
         }
         if (sp != null) sp.submission(runnable == null ? "supplyAsync" : "runAsync");
-        TrackedTask task = beginSubmission(taskOrigin(origin, runnable != null ? runnable : supplier), sp);
+        TrackedTask task = beginSubmission(taskOrigin(origin, runnable != null ? runnable : supplier), sp, member);
         try {
             if (runnable != null) {
                 @SuppressWarnings("unchecked")
@@ -3287,8 +3434,9 @@ public final class ModThreads {
         synchronized (STATE_LOCK) {
             sp = POOL_RECORDS.get(executor);
         }
+        admit("CompletableFuture#runAsync");
         if (sp != null) sp.submission("runAsync");
-        TrackedTask task = beginSubmission(taskOrigin(origin, runnable), sp);
+        TrackedTask task = beginSubmission(taskOrigin(origin, runnable), sp, "CompletableFuture#runAsync");
         task.fireAndForget = true;
         try {
             exposeStage(CompletableFuture.runAsync(() -> runInTaskWindow(task, runnable), executor), task);
@@ -3350,6 +3498,7 @@ public final class ModThreads {
     }
 
     private static CompletableFuture<Void> allOf(CompletableFuture<?>[] cfs) {
+        admit("CompletableFuture#allOf");
         List<Upstream> ups = new ArrayList<>();
         for (CompletableFuture<?> cf : cfs) {
             TrackedTask t = lookupFutureTask(cf);

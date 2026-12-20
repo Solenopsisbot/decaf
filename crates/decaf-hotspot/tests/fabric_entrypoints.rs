@@ -3902,7 +3902,8 @@ public class WorkerReport {
                 .unwrap();
             seen.into_inner().unwrap()
         };
-        let late_key = "bridge: hotspot: late mod-thread event: late-worker".to_string();
+        let late_key =
+            "bridge: hotspot: late mod-thread event (reportmod): late-worker".to_string();
         let outlived = ("hotspot#mod thread outlived session()V".to_string(), 1);
         if late {
             // The embedded owner's entrypoint boundary closes attribution windows only
@@ -3922,17 +3923,28 @@ public class WorkerReport {
             )
             .unwrap();
             let (moved, keys) = hand_over(&mut session);
-            assert_eq!((moved, keys), (1, vec![(late_key.clone(), 1), outlived.clone()]));
+            assert_eq!(
+                (moved, keys),
+                (1, vec![(late_key.clone(), 1), outlived.clone()])
+            );
             let (moved, keys) = hand_over(&mut session);
-            assert_eq!((moved, keys), (0, vec![(late_key.clone(), 1), outlived.clone()]));
+            assert_eq!(
+                (moved, keys),
+                (0, vec![(late_key.clone(), 1), outlived.clone()])
+            );
             let late_events = decaf_hotspot::threads_test_support::late_events_for(sid);
             assert_eq!(late_events.len(), 1, "{late_events:?}");
             assert_eq!(late_events[0].mod_ids, ["reportmod"]);
             assert_eq!(late_events[0].reason, "late-worker");
             assert!(late_events[0].post_close);
-            // The pool was quiescent at the boundary: it stops at shutdown, and certifies.
-            // The raw worker already ended. Nothing is left to count.
-            assert_eq!(session.close(&mut env), None);
+            // The pool was quiescent at the boundary: it stops at shutdown, and certifies. Its
+            // prestarted core worker comes from the default factory, so it is non-daemon: the
+            // real JVM would wait for it at exit, and it is counted as a shutdown survivor
+            // (review P2-1). The raw worker already ended.
+            assert_eq!(
+                session.close(&mut env).as_deref(),
+                Some("outlived shutdown: idle pool worker ([reportmod])")
+            );
             let pool_stopped = env
                 .get_static_field("decaf/rt/sandbox/WorkerReport", "shutdown", "Z")
                 .unwrap()
