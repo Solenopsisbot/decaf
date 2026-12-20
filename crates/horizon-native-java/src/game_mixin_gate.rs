@@ -531,9 +531,18 @@ fn statics_kept(m: &SelectedMixin, class: &str) -> bool {
 /// `MapColor`, `SoundType`): javap `-p -s` (`hj-scratch/w1220-p1b/capture/reach.py`).
 const DECLARED_METHODS: &str = include_str!("declared_methods_26_3.tsv");
 
+/// The [`DECLARED_METHODS`] classes whose own code constructs them: javap `-c -p` of every
+/// method of each has `new` of the class itself only in these two (`hj-scratch/w1220-p1b/
+/// capture/reach.py` notes). No other one's `<clinit>` can run a Mixin's merged initializer.
+const SELF_CONSTRUCTING: &[&str] = &[
+    "net/minecraft/world/level/block/SoundType",
+    "net/minecraft/world/level/material/MapColor",
+];
+
 /// What `class`'s `<clinit>` may run of itself: w1220-p3's javap-pinned fact for the block
-/// classes property sources name, else every method the class declares and construction (a
-/// superset, [`DECLARED_METHODS`]), else nothing known.
+/// classes property sources name, else every method the class declares (a superset,
+/// [`DECLARED_METHODS`]) and construction when its code constructs it
+/// ([`SELF_CONSTRUCTING`]), else nothing known.
 fn clinit_reach(class: &str) -> Option<ClinitReach> {
     if let Some(reach) = crate::hotspot_api::blocks::game_clinit_reach(class) {
         return Some(reach);
@@ -546,7 +555,7 @@ fn clinit_reach(class: &str) -> Option<ClinitReach> {
             Some((row.next()?, row.next()?))
         })
         .collect();
-    (!methods.is_empty()).then(|| ClinitReach::pinned(&methods, true))
+    (!methods.is_empty()).then(|| ClinitReach::pinned(&methods, SELF_CONSTRUCTING.contains(&class)))
 }
 
 /// Whether a value-altering handler's point in `<clinit>` provably misses `field`'s dataflow.
