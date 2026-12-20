@@ -55,7 +55,7 @@
 //! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
 //! (report residual R2).
 use crate::runtime::mixin_handlers::{
-    self, ClinitReach, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
+    self, CallKey, ClinitReach, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
 };
 use crate::runtime::{Annotation, AnnotationValue, ClassFile, MethodRef, NativeError, StdHost, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +126,7 @@ pub struct SelectedMixin {
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
     /// Per target with a pinned [`ClinitReach`] ([`clinit_reach`]): P3's
-    /// [`MixinSummary::keeps_declared_statics`] against it.
+    /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_instance_fields`].
     statics_kept: BTreeMap<String, bool>,
 }
 
@@ -404,13 +404,24 @@ impl Selection {
         for (mixin, (mod_id, targets)) in merged {
             let summary = mixin_handlers::summarize(mixin, lookup);
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
+            // An unreadable class adds an unknown field set: as if it added a static.
+            let adds_static = lookup(mixin).is_none_or(|file| {
+                file.fields.iter().any(|f| {
+                    f.access & 0x0008 != 0
+                        && summary
+                            .added_fields
+                            .iter()
+                            .any(|(n, d)| *n == f.name && *d == f.descriptor)
+                })
+            });
             let statics_kept = targets
                 .iter()
                 .filter_map(|&target| {
                     let reach = clinit_reach(target)?;
                     Some((
                         target.to_owned(),
-                        summary.keeps_declared_statics(lookup, &reach),
+                        summary.keeps_declared_statics(lookup, &reach)
+                            || keeps_with_instance_fields(&summary, adds_static, &reach),
                     ))
                 })
                 .collect();
@@ -548,29 +559,169 @@ const SELF_CONSTRUCTING: &[&str] = &[
     "net/minecraft/world/level/material/MapColor",
 ];
 
-/// `<clinit>` reaches w1220-p3 did not pin, for the base-alias owners whose fields get the
-/// alias answers (`vanilla_static_alias`), in P3's form: the own methods and lambdas
-/// `<clinit>` runs (javap `-c -p` of the 26.3 server, JDK 25). `TurtleEggBlock.<clinit>`
-/// copies `HATCH`/`EGGS` from `BlockStateProperties` and builds its shapes with `Block.box` /
-/// `Block.column`; `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and
-/// builds its maps and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and
-/// `Shapes.rotateHorizontal`. Neither runs an own method or lambda, nor constructs its own
-/// class.
-const ALIAS_REACH: &[(&str, &[(&str, &str)])] = &[
-    ("net/minecraft/world/level/block/TurtleEggBlock", &[]),
-    ("net/minecraft/world/level/block/WallBlock", &[]),
+/// `<clinit>` reaches w1220-p3 did not pin, in P3's form: the own methods and lambdas
+/// `<clinit>` runs, transitively, and whether it constructs its own class (javap `-c -p -v`
+/// of the 26.3 server, JDK 25: `hj-scratch/w1220-p1b/capture/reach.py` closes the own
+/// `invoke*` sites and the own `LambdaMetafactory` handles from `<clinit>`).
+///
+/// * `TurtleEggBlock` and `WallBlock`, base-alias owners whose fields get the alias answers
+///   (`vanilla_static_alias`). `TurtleEggBlock.<clinit>` copies `HATCH`/`EGGS` from
+///   `BlockStateProperties` and builds its shapes with `Block.box` / `Block.column`;
+///   `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and builds its maps
+///   and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and `Shapes.rotateHorizontal`.
+///   Neither runs an own method or lambda, nor constructs its own class.
+/// * `Direction`, whose `EnumProperty` answers P3's `created/enums.rs` refuses while the class
+///   is in the pack map. `<clinit>` constructs the six constants and runs `$values`, `values`
+///   (the codec's supplier), `get3DDataValue`/`get2DDataValue` and `getAxis` (the id maps and
+///   the sort), `from3DDataValue`/`from2DDataValue`, `verifyVertical` and the javac lambdas
+///   their handles name. Lazily run handles are listed too: a superset is the conservative
+///   side. So are the overrides game code may call back on a constant (`getSerializedName`,
+///   which `EnumProperty` and `StringRepresentable.fromEnum` read, and `toString`); the other
+///   interface methods (`Directional.getStep*`) are not run by any code `<clinit>` hands a
+///   constant to.
+const PINNED_REACH: &[(&str, bool, &[(&str, &str)])] = &[
+    ("net/minecraft/world/level/block/TurtleEggBlock", false, &[]),
+    ("net/minecraft/world/level/block/WallBlock", false, &[]),
+    (
+        DIRECTION,
+        true,
+        &[
+            ("$values", "()[Lnet/minecraft/core/Direction;"),
+            ("values", "()[Lnet/minecraft/core/Direction;"),
+            ("from2DDataValue", "(I)Lnet/minecraft/core/Direction;"),
+            ("from3DDataValue", "(I)Lnet/minecraft/core/Direction;"),
+            ("get2DDataValue", "()I"),
+            ("get3DDataValue", "()I"),
+            ("getAxis", "()Lnet/minecraft/core/Direction$Axis;"),
+            ("lambda$BY_2D_DATA$0", "(I)[Lnet/minecraft/core/Direction;"),
+            ("lambda$BY_3D_DATA$0", "(I)[Lnet/minecraft/core/Direction;"),
+            (
+                "lambda$static$0",
+                "(Lnet/minecraft/core/Direction;)Ljava/lang/Byte;",
+            ),
+            (
+                "lambda$static$1",
+                "(Lnet/minecraft/core/Direction;)Ljava/lang/Byte;",
+            ),
+            ("lambda$static$2", "(Lnet/minecraft/core/Direction;)I"),
+            ("lambda$static$3", "(Lnet/minecraft/core/Direction;)Z"),
+            ("lambda$static$4", "(Lnet/minecraft/core/Direction;)I"),
+            ("lambda$verifyVertical$0", "()Ljava/lang/String;"),
+            (
+                "verifyVertical",
+                "(Lnet/minecraft/core/Direction;)Lcom/mojang/serialization/DataResult;",
+            ),
+            ("getSerializedName", "()Ljava/lang/String;"),
+            ("toString", "()Ljava/lang/String;"),
+        ],
+    ),
 ];
 
+/// `net/minecraft/core/Direction`.
+const DIRECTION: &str = "net/minecraft/core/Direction";
+
+/// Whether `s`, woven into a target whose `<clinit>` runs `reach`, keeps the target's declared
+/// statics, by P3's [`MixinSummary::keeps_declared_statics`] with one refusal narrowed: P3
+/// refuses any added field, and any member that may select `<init>` of a class `<clinit>`
+/// constructs. This admits a Mixin that adds only instance fields and sets them from the
+/// constructor (lithium's `fast_blockpos.DirectionMixin` caches each constant's step in three
+/// added `int`s at `<init>` `RETURN`), and nothing else P3 refuses:
+///
+/// * no `@Mutable`, no added static field (`adds_static`: javap of the Mixin's own fields; an
+///   added static could be found by `getstatic` through the target before an inherited one,
+///   JVMS 5.4.3.2), no added interface, no merged static initializer;
+/// * no member writes a target field other than the Mixin's own added ones, nor stores into an
+///   array it read from one;
+/// * no member may select `<clinit>` or a `reach` method;
+/// * a member that may select `<init>` of a class `<clinit>` constructs is a plain,
+///   non-cancellable `@Inject` (no MixinExtras sugar) or a field initializer, bounded (every
+///   path followed, no reflection, no mod object made), that writes only the Mixin's added
+///   fields and calls no target method.
+///
+/// Why that keeps the statics: they are all `static final` in the classes this is asked of
+/// (`Direction`: javap), so only code merged into `<clinit>` can store them (JVMS
+/// `putstatic`), and what `<clinit>` stores is built from the reach methods and the
+/// constructed objects. The constructor handler runs inside `<clinit>` but stores only into
+/// fields no reach method, vanilla method or stored value reads (they are the Mixin's own),
+/// and runs no target code. An instance field can only shadow an instance field: `getstatic`
+/// of a name that resolves to one fails (`IncompatibleClassChangeError`), and no answered
+/// static shares a name and descriptor with an added field, since the target declares it and
+/// Mixin cannot add a second. A handler that throws fails `<clinit>` and with it the launch,
+/// which is never a clean run.
+fn keeps_with_instance_fields(s: &MixinSummary, adds_static: bool, reach: &ClinitReach) -> bool {
+    if s.opaque.is_some() || !s.mutable.is_empty() || adds_static || !s.interfaces.is_empty() {
+        return false;
+    }
+    let added = |f: &FieldKey| {
+        f.owner == Owner::Target
+            && s.added_fields
+                .iter()
+                .any(|(n, d)| *n == f.name && *d == f.descriptor)
+    };
+    let target_field = |f: &FieldKey| {
+        !added(f)
+            && match &f.owner {
+                Owner::Target => true,
+                Owner::Class(owner) => s.targets.iter().any(|t| t == owner),
+            }
+    };
+    let target_call = |c: &CallKey| match &c.owner {
+        Owner::Target => true,
+        Owner::Class(owner) => s.targets.iter().any(|t| t == owner),
+    };
+    let selects = |selector: &Selector, name: &str, descriptor: &str| match selector {
+        Selector::Exact {
+            name: n,
+            descriptor: d,
+        } => n == name && d.as_deref().is_none_or(|d| d == descriptor),
+        Selector::Unresolved(_) => true,
+    };
+    // Runs in a constructor `<clinit>` may call: stores only the Mixin's own fields and runs no
+    // target code.
+    let constructor_safe = |member: &MemberSummary| {
+        bounded(member)
+            && member.effects.writes.iter().all(added)
+            && !member.effects.calls.iter().any(target_call)
+    };
+    s.members.iter().all(|member| {
+        let e = &member.effects;
+        if e.writes.iter().any(target_field) || (e.array_stores && e.reads.iter().any(target_field))
+        {
+            return false;
+        }
+        let kind = match &member.role {
+            Role::Shadow | Role::Accessor | Role::Invoker => return true,
+            Role::StaticInitializer => return false,
+            Role::Initializer => return initializer_safe(s, member) && constructor_safe(member),
+            Role::Injector(kind) => Some(kind.as_str()),
+            Role::Merged | Role::Overwrite => None,
+        };
+        member.selectors.iter().all(|selector| {
+            if selector.may_select("<clinit>")
+                || reach
+                    .methods
+                    .iter()
+                    .any(|(name, descriptor)| selects(selector, name, descriptor))
+            {
+                return false;
+            }
+            !(reach.instantiates && selector.may_select("<init>"))
+                || (kind.is_some_and(|kind| plain_inject(member, kind)) && constructor_safe(member))
+        })
+    })
+}
+
 /// What `class`'s `<clinit>` may run of itself: w1220-p3's javap-pinned fact for the block
-/// classes property sources name, else [`ALIAS_REACH`], else every method the class declares
+/// classes property sources name, else [`PINNED_REACH`], else every method the class declares
 /// (a superset, [`DECLARED_METHODS`]) and construction when its code constructs it
 /// ([`SELF_CONSTRUCTING`]), else nothing known.
 fn clinit_reach(class: &str) -> Option<ClinitReach> {
     if let Some(reach) = crate::runtime::hotspot_api::blocks::game_clinit_reach(class) {
         return Some(reach);
     }
-    if let Some((_, methods)) = ALIAS_REACH.iter().find(|(name, _)| *name == class) {
-        return Some(ClinitReach::pinned(methods, false));
+    if let Some((_, instantiates, methods)) = PINNED_REACH.iter().find(|(name, ..)| *name == class)
+    {
+        return Some(ClinitReach::pinned(methods, *instantiates));
     }
     let rows: Vec<(&str, &str)> = DECLARED_METHODS
         .lines()
@@ -1190,6 +1341,84 @@ mod tests {
              }\n",
         ),
         (
+            "demo/DirSteps.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public class DirSteps {\n\
+               private int offsetX;\n\
+               @Inject(method = \"<init>\", at = @At(\"RETURN\"))\n\
+               private void reinit(CallbackInfo ci) { this.offsetX = 1; }\n\
+               @Overwrite public int getStepX() { return this.offsetX; }\n\
+             }\n",
+        ),
+        (
+            "demo/DirCtorCall.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public abstract class DirCtorCall {\n\
+               @Shadow public abstract int getStepX();\n\
+               private int offsetX;\n\
+               @Inject(method = \"<init>\", at = @At(\"RETURN\"))\n\
+               private void reinit(CallbackInfo ci) { this.offsetX = getStepX(); }\n\
+             }\n",
+        ),
+        (
+            "demo/DirStaticCache.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public class DirStaticCache {\n\
+               private static int[] cache;\n\
+               private int offsetX;\n\
+               @Inject(method = \"<init>\", at = @At(\"RETURN\"))\n\
+               private void reinit(CallbackInfo ci) { this.offsetX = 1; }\n\
+             }\n",
+        ),
+        (
+            "demo/DirData.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public class DirData {\n\
+               @Shadow private int data3d;\n\
+               @Inject(method = \"<init>\", at = @At(\"RETURN\"))\n\
+               private void reinit(CallbackInfo ci) { this.data3d = 0; }\n\
+             }\n",
+        ),
+        (
+            "demo/DirIdMap.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public class DirIdMap {\n\
+               @Inject(method = \"get3DDataValue\", at = @At(\"HEAD\"))\n\
+               private void seen(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/DirName.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction\")\n\
+             public class DirName {\n\
+               @Overwrite public String getSerializedName() { return \"x\"; }\n\
+             }\n",
+        ),
+        (
             "demo/ChainDuck.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.Mixin;\n\
@@ -1588,7 +1817,7 @@ mod tests {
         assert!(!hooked.game_enum_exact(DIRECTION_PLANE));
     }
 
-    /// `TurtleEggBlock` and `WallBlock` have a pinned `<clinit>` reach ([`ALIAS_REACH`]): a
+    /// `TurtleEggBlock` and `WallBlock` have a pinned `<clinit>` reach ([`PINNED_REACH`]): a
     /// Mixin injecting into a method `<clinit>` never runs (axiom's and openpartiesandclaims'
     /// egg Mixins, modernfix's wall shapes in the 198 pack) keeps `HATCH` and `UP` answered and
     /// leaves the pack map empty; a cancellable `<clinit>` handler counts them and is listed.
@@ -1623,6 +1852,39 @@ mod tests {
         let mut cancel = host(&classes, &[("demo/EggClinit", &egg)]);
         assert!(!cancel.pack_mixin_configs(&egg).is_empty());
         assert_eq!(get(&mut cancel, &egg, "HATCH", &integer).1, 1);
+    }
+
+    /// `Direction` has a pinned reach ([`PINNED_REACH`]) and [`keeps_with_instance_fields`]:
+    /// a Mixin that adds an instance field, sets it at `<init>` `RETURN` and overwrites a
+    /// method `<clinit>` never runs (lithium's `fast_blockpos.DirectionMixin` in the 198
+    /// pack) keeps `Direction` out of the pack map, so P3's `created/enums.rs` may answer
+    /// `EnumProperty.create` over it. Adding a static, running target code or writing a
+    /// vanilla field from the constructor, hooking a method `<clinit>` runs, or replacing
+    /// `getSerializedName` (which `EnumProperty` reads) each keeps it listed and its statics
+    /// counted.
+    #[test]
+    fn direction_keeps_its_statics_under_mixins_that_add_instance_fields() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let desc = format!("L{DIRECTION};");
+        let kept = host(&classes, &[("demo/DirSteps", DIRECTION)]);
+        assert!(kept.pack_mixin_configs(DIRECTION).is_empty());
+        assert!(kept.game_static_exact(DIRECTION, "NORTH", &desc));
+        for mixin in [
+            "demo/DirStaticCache",
+            "demo/DirCtorCall",
+            "demo/DirData",
+            "demo/DirIdMap",
+            "demo/DirName",
+        ] {
+            let mixed = host(&classes, &[(mixin, DIRECTION)]);
+            assert!(!mixed.pack_mixin_configs(DIRECTION).is_empty(), "{mixin}");
+            assert!(
+                !mixed.game_static_exact(DIRECTION, "NORTH", &desc),
+                "{mixin}"
+            );
+        }
     }
 
     #[test]
