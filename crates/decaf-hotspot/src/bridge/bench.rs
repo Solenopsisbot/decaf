@@ -853,7 +853,8 @@ mod tests {
             }
             "vanilla_entity_type_identity"
             | "w1220_item_value_records"
-            | "w1220_entity_data_accessor_identity" => {}
+            | "w1220_entity_data_accessor_identity"
+            | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
@@ -867,6 +868,7 @@ mod tests {
                 | "verified_custom_property_factory_graph"
                 | "chat_value_identity"
                 | "w1220_entity_data_accessor_identity"
+                | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -880,7 +882,9 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
-            } else if test == "w1220_entity_data_accessor_identity" {
+            } else if test == "w1220_entity_data_accessor_identity"
+                || test == "review_w1220_p4_define_id_on_an_interface_is_not_answered"
+            {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             }
         }
@@ -2847,6 +2851,72 @@ mod tests {
                 let _ = crate::java_error(env);
             }
             with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 review P1-2 (the reviewer's test): `defineId(Iface.class, s)` for an interface
+    /// holder. The real 26.3 `ClassTreeIdRegistry.define` (JDK 25 run) throws
+    /// `NullPointerException: Cannot invoke "java.lang.Class.getSuperclass()" because
+    /// "superclass" is null` and stores no id. Answering an accessor is a wrong answer; a refusal,
+    /// a count or that exact exception would all be honest.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn review_w1220_p4_define_id_on_an_interface_is_not_answered() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "review_w1220_p4_define_id_on_an_interface_is_not_answered",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+            let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+            let plain = env
+                .new_object("fixture/entitydata/EntityDataProbe$Plain", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let answer = env
+                .call_static_method(
+                    "fixture/entitydata/EntityDataProbe$Iface",
+                    "define",
+                    format!("(L{ser};)L{acc};"),
+                    &[JValue::Object(&plain)],
+                )
+                .and_then(|v| v.l());
+            let answered = match &answer {
+                Ok(accessor) => !is_placeholder(env, accessor),
+                Err(_) => {
+                    let error = crate::java_error(env);
+                    eprintln!("review: interface defineId threw {error}");
+                    false
+                }
+            };
+            if let Ok(accessor) = &answer
+                && answered
+            {
+                let id = env
+                    .call_method(accessor, "id", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap();
+                eprintln!("review: interface defineId answered id {id}");
+            }
+            assert!(
+                !answered,
+                "26.3 throws NullPointerException for an interface holder"
+            );
             Ok(())
         })
         .unwrap();

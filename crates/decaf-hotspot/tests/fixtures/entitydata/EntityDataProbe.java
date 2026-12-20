@@ -30,6 +30,17 @@ public final class EntityDataProbe {
         }
     }
 
+    /**
+     * Wave 1220 P4 review P1-2: an interface holder. 26.3's ClassTreeIdRegistry.getLastIdFor walks
+     * getSuperclass until Object, so for an interface (superclass null) it throws
+     * NullPointerException and stores nothing (JDK 25 run of the real class).
+     */
+    public interface Iface extends net.minecraft.network.syncher.SyncedDataHolder {
+        static EntityDataAccessor<?> define(EntityDataSerializer<?> serializer) {
+            return SynchedEntityData.defineId(Iface.class, serializer);
+        }
+    }
+
     /** A holder outside Base's chain, with a pool of its own. */
     public abstract static class Other implements net.minecraft.network.syncher.SyncedDataHolder {
         public static EntityDataAccessor<?> define(EntityDataSerializer<?> serializer) {

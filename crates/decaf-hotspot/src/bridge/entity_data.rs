@@ -22,8 +22,10 @@
 //! * no selected game-target mixin may change a vanilla initializer's pool
 //!   (`GameMixins.syncedData`; HotSpot never applies one, the real game would).
 //!
-//! Otherwise the call goes on to the host, and the class's pool, with every subclass's, is
-//! unknown from then on (`StdHost::forget_entity_data_ids`): the real registry took an id there.
+//! Otherwise the call is counted here ([`State::entity_data_answer`]), never passed on to the
+//! host's older uncounted `entity_registration::define_id`, and the class's pool, with every
+//! subclass's, is unknown from then on (`StdHost::forget_entity_data_ids`): the real registry
+//! took an id there.
 use super::*;
 
 const SYNCHED: &str = "net/minecraft/network/syncher/SynchedEntityData";
@@ -97,7 +99,10 @@ impl State {
     }
 
     /// `class` and its superclasses below `Object`, as internal names; `None` if a game-target
-    /// mixin may change one's synced data pool.
+    /// mixin may change one's synced data pool, or if the walk reaches a null superclass before
+    /// `java.lang.Object` (an interface or primitive class, or `Object` itself): 26.3's
+    /// `ClassTreeIdRegistry.getLastIdFor` never tests for null and throws `NullPointerException`
+    /// there, storing nothing (review P1-2, JDK 25 run of the real class).
     fn synced_data_chain(
         &mut self,
         env: &mut JNIEnv,
@@ -105,14 +110,14 @@ impl State {
     ) -> Result<Option<Vec<String>>, Fail> {
         let mut chain = Vec::new();
         let mut current = env.new_local_ref(class)?;
-        while !current.is_null() {
+        loop {
             let name: JString = env
                 .call_method(&current, "getName", "()Ljava/lang/String;", &[])?
                 .l()?
                 .into();
             let dotted: String = env.get_string(&name)?.into();
             if dotted == "java.lang.Object" {
-                break;
+                return Ok((!chain.is_empty()).then_some(chain));
             }
             let tainted = env
                 .call_static_method(
@@ -129,8 +134,10 @@ impl State {
             current = env
                 .call_method(&current, "getSuperclass", "()Ljava/lang/Class;", &[])?
                 .l()?;
+            if current.is_null() {
+                return Ok(None);
+            }
         }
-        Ok(Some(chain))
     }
 
     /// The id `ClassTreeIdRegistry.define(class)` takes, taken in the host's registry, when the
@@ -163,7 +170,35 @@ impl State {
         Ok(self.backend.host().take_entity_data_id(&chain))
     }
 
+    /// The models of this module. On the pinned surface a `defineId` call they do not answer is
+    /// counted here (review P2-1): passed on, it would reach the host's older
+    /// `entity_registration::define_id`, which answers an approximate id without counting.
     pub(super) fn entity_data_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        let define = r.owner == SYNCHED
+            && r.name == "defineId"
+            && self.facts.pinned_fabric_surface()
+            && self.routes.uses_facts(&self.facts);
+        let answer = self.entity_data_model(env, route, receiver, recv, args)?;
+        if answer.is_none() && define {
+            self.backend.host_calls += 1;
+            self.backend
+                .model_context()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
+        Ok(answer)
+    }
+
+    fn entity_data_model<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         route: &Route,
@@ -188,8 +223,8 @@ impl State {
             return Ok(None);
         }
         // A selected game-target mixin on any class whose 26.3 bytecode these answers stand for
-        // leaves the call to the host, which counts it. For `defineId` that happens below, after
-        // the class's pool is marked unknown. `createAccessor` is an interface call resolved on
+        // leaves the call unanswered: passed on to the host, or for `defineId` counted by
+        // `entity_data_answer`, after the class's pool is marked unknown below. `createAccessor` is an interface call resolved on
         // the serializer object's own class chain: that chain is checked (`targeted_type`) where
         // the serializer is known. `EntityDataSerializers` is none of these: its constants are
         // objects the JVM handed the mod, and `defineId` never reaches the class.
@@ -212,7 +247,7 @@ impl State {
             let args = args.unwrap();
             let class = env.get_object_array_element(args, 0)?;
             let serializer = env.get_object_array_element(args, 1)?;
-            // A null class throws in the registry before any id is taken: the host's.
+            // A null class throws in the registry before any id is taken; counted.
             if class.is_null() || !self.is_instance_of(env, &class, "java/lang/Class")? {
                 return Ok(None);
             }
