@@ -220,6 +220,20 @@ impl BlockHooks {
             if effects.may_write(DEFINITION_FIELD, DEFINITION_DESC) {
                 return false;
             }
+            // `defaultBlockState` is a plain private field and
+            // registerDefaultState a protected final method (javap 26.3). A
+            // member that stores the one or calls the other, on whatever
+            // method it runs or whenever mod code calls it, may replace the
+            // default after construction: default reads count. The guarded
+            // handler is the registerDefaultState handler itself.
+            let guarded_member = self.guarded.as_ref().is_some_and(|(m, name, desc)| {
+                m == mixin && *name == member.name && *desc == member.descriptor
+            });
+            if !guarded_member && replaces_default(member) {
+                self.register = true;
+                self.conditional_property = None;
+                self.guarded = None;
+            }
             if member.role == Role::Shadow || member.role == Role::Accessor {
                 continue;
             }
@@ -264,6 +278,31 @@ impl BlockHooks {
         true
     }
 }
+
+/// Whether a selected member may store `Block.defaultBlockState` or call
+/// `registerDefaultState` ([`BlockHooks::bodies`]): an accessor setter or an
+/// invoker naming them (mod code may call either at any time), or a body
+/// whose closure stores the field or names the method.
+fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
+    match member.role {
+        Role::Shadow => false,
+        Role::Accessor => {
+            member.descriptor.ends_with(")V")
+                && member.selectors.iter().any(|s| s.may_select(DEFAULT_FIELD))
+        }
+        Role::Invoker => member
+            .selectors
+            .iter()
+            .any(|s| s.may_select("registerDefaultState")),
+        _ => {
+            member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
+                || member.effects.may_call("registerDefaultState")
+        }
+    }
+}
+
+/// `private BlockState defaultBlockState` (javap 26.3 Block).
+const DEFAULT_FIELD: &str = "defaultBlockState";
 
 impl HostContext<'_, '_> {
     // Count every injected write. Separately prove what the unhooked
@@ -806,6 +845,48 @@ mod tests {
                 "{} copies its FACING from {source}, whose <clinit> a selected handler runs in",
                 base.class
             );
+        }
+    }
+
+    /// Review (w1220-p3): `Block.defaultBlockState` is a plain private field
+    /// (javap 26.3: `private BlockState defaultBlockState`). A handler on any
+    /// Block method can store it, or call registerDefaultState, without a
+    /// selector naming registerDefaultState. After that the default is not
+    /// the one Decaf answers.
+    #[test]
+    fn review_p3_gameplay_handlers_that_replace_the_default_are_register_hooks() {
+        for body in [
+            "@Shadow private BlockState defaultBlockState;\n\
+             @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { this.defaultBlockState = null; }",
+            "@Shadow protected abstract void registerDefaultState(BlockState s);\n\
+             @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { this.registerDefaultState(null); }",
+        ] {
+            let Some((hooks, _)) = hooks_for(body) else {
+                return;
+            };
+            assert!(hooks.graph || hooks.register, "{body}: {hooks:?}");
+        }
+        // An accessor setter or an invoker lets mod code do the same at any
+        // time; a getter does not.
+        for (body, register) in [
+            (
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract void setDefault(BlockState s);",
+                true,
+            ),
+            (
+                "@org.spongepowered.asm.mixin.gen.Invoker(\"registerDefaultState\") public abstract void callRegister(BlockState s);",
+                true,
+            ),
+            (
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract BlockState getDefault();",
+                false,
+            ),
+        ] {
+            let (hooks, _) = hooks_for(body).unwrap();
+            assert!(!hooks.graph, "{body}");
+            assert_eq!(hooks.register, register, "{body}");
         }
     }
 

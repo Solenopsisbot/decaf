@@ -1333,6 +1333,10 @@ pub(crate) mod testing {
             "package org.spongepowered.asm.mixin.gen; public @interface Accessor { String value() default \"\"; }",
         ),
         (
+            "org/spongepowered/asm/mixin/gen/Invoker.java",
+            "package org.spongepowered.asm.mixin.gen; public @interface Invoker { String value() default \"\"; }",
+        ),
+        (
             "org/spongepowered/asm/mixin/injection/At.java",
             "package org.spongepowered.asm.mixin.injection; public @interface At { String value(); String target() default \"\"; int ordinal() default -1; }",
         ),
