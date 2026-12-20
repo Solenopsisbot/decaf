@@ -864,6 +864,7 @@ mod tests {
                 | "verified_block_graph_matches_live_shim_reads"
                 | "verified_custom_property_factory_graph"
                 | "chat_value_identity"
+                | "voxel_shape_for_all_boxes"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -877,6 +878,8 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
+            } else if test == "voxel_shape_for_all_boxes" {
+                javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
             }
         }
         assert!(javac.status().unwrap().success());
@@ -2340,6 +2343,115 @@ mod tests {
                     assert!(env.is_same_object(actual, &asset).unwrap());
                 }
             }
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P9: `VoxelShape.forAllBoxes` on a host shape hands the mod's consumer the
+    /// boxes real 26.3 gives, in its order, through the JVM's own dispatch, and a consumer
+    /// exception ends the loop and reaches the caller unchanged. Expected boxes: real 26.3 on
+    /// JDK 25 (`horizon-native-java/tests/fixtures/voxel_shapes`) for
+    /// `Shapes.or(box(0,0,0,1,.5,1), box(.25,.5,.25,.75,1,.75))`, two boxes in that order.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn voxel_shape_for_all_boxes() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("voxel_shape_for_all_boxes", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let shapes = "net/minecraft/world/phys/shapes/Shapes";
+            let shape = "Lnet/minecraft/world/phys/shapes/VoxelShape;";
+            fn boxed<'l>(env: &mut JNIEnv<'l>, b: [f64; 6]) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    "net/minecraft/world/phys/shapes/Shapes",
+                    "box",
+                    "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                    &b.map(JValue::Double),
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            let base = boxed(env, [0.0, 0.0, 0.0, 1.0, 0.5, 1.0])?;
+            let post = boxed(env, [0.25, 0.5, 0.25, 0.75, 1.0, 0.75])?;
+            let both = env
+                .call_static_method(
+                    shapes,
+                    "or",
+                    format!("({shape}{shape}){shape}"),
+                    &[JValue::Object(&base), JValue::Object(&post)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &both));
+            fn collect<'l>(env: &mut JNIEnv<'l>, stop: i32) -> Result<JObject<'l>, String> {
+                env.new_object("BoxCollector", "(I)V", &[JValue::Int(stop)])
+                    .map_err(|_| crate::java_error(env))
+            }
+            fn flat(env: &mut JNIEnv, c: &JObject) -> Vec<f64> {
+                let array = env
+                    .call_method(c, "flat", "()[D", &[])
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let array = JDoubleArray::from(array);
+                let mut out = vec![0.0; env.get_array_length(&array).unwrap() as usize];
+                env.get_double_array_region(&array, 0, &mut out).unwrap();
+                out
+            }
+            let all = collect(env, -1)?;
+            env.call_method(
+                &both,
+                "forAllBoxes",
+                "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V",
+                &[JValue::Object(&all)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let want = [
+                0.0, 0.0, 0.0, 1.0, 0.5, 1.0, //
+                0.25, 0.5, 0.25, 0.75, 1.0, 0.75,
+            ];
+            let got = flat(env, &all);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            // The consumer's exception ends the loop after the first box.
+            let stop = collect(env, 1)?;
+            let thrown = env.call_method(
+                &both,
+                "forAllBoxes",
+                "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V",
+                &[JValue::Object(&stop)],
+            );
+            assert!(thrown.is_err() && env.exception_check().unwrap());
+            let exception = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(
+                env.is_instance_of(&exception, "java/lang/IllegalStateException")
+                    .unwrap()
+            );
+            let message = env
+                .call_method(&exception, "getMessage", "()Ljava/lang/String;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            let message: String = env.get_string(&JString::from(message)).unwrap().into();
+            assert_eq!(message, "stop at 1");
+            assert_eq!(flat(env, &stop), want[..6].to_vec());
             with(|s| assert_eq!(s.unknown_count(), 0));
             Ok(())
         })

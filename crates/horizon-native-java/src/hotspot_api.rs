@@ -1474,6 +1474,19 @@ impl Drop for BackingAllocation {
     }
 }
 
+impl HostContext<'_, '_> {
+    /// Wave 1220 P9: the boxes `VoxelShape.forAllBoxes` hands its consumer for host shape
+    /// `shape`, in call order, when the host's shape answers are open for call `m`
+    /// (`voxel_shape_gate`); `None` when a selected Mixin may rewrite them or `shape` is no host
+    /// shape.
+    pub fn shape_boxes(&mut self, m: &MethodRef, shape: &Value) -> Option<Vec<[f64; 6]>> {
+        if self.runtime.shape_answer_blocked(m) {
+            return None;
+        }
+        crate::voxel_shape_view(&self.runtime.host, shape).map(|(_, boxes, _)| boxes)
+    }
+}
+
 #[cfg(test)]
 impl HostContext<'_, '_> {
     /// The context's host, for tests outside this module (wave 1220 P9's shape gate).

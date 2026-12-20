@@ -34,6 +34,7 @@ mod server_objects;
 mod server_views;
 mod stream_captures;
 mod transfer;
+mod voxel_shapes;
 mod worker_files;
 use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
@@ -6866,6 +6867,9 @@ impl State {
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
+            return Ok(answer);
+        }
         if let Some(answer) =
             self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
         {
@@ -8493,6 +8497,8 @@ pub(crate) enum Produced<'l> {
     EnumProperty(block_states::EnumProperty<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
+    VoxelShape(voxel_shapes::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -9620,6 +9626,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::VoxelShape(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
