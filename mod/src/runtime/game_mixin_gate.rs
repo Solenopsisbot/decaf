@@ -111,6 +111,8 @@ pub struct Selection {
     rows: BTreeSet<SelectedRow>,
     /// The weaver's list changed after this selection was read (a late config): counted once.
     late: AtomicBool,
+    /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
+    refused: std::sync::Mutex<BTreeSet<String>>,
 }
 
 /// One selected Mixin: its handler summary and the annotation facts the summary does not keep.
@@ -430,6 +432,7 @@ impl Selection {
             by_target,
             rows: rows.into_iter().collect(),
             late: AtomicBool::new(false),
+            refused: Default::default(),
         }
     }
 
@@ -682,11 +685,29 @@ fn static_safe(
 /// Whether `m` provably leaves `owner.name(descriptor)` as vanilla runs it (`None`: every
 /// method of that name).
 fn method_safe(m: &SelectedMixin, owner: &str, name: &str, descriptor: Option<&str>) -> bool {
+    method_blocker(m, owner, name, descriptor).is_none()
+}
+
+/// Why `m` may not leave `owner.name(descriptor)` as vanilla runs it, or `None` when it
+/// provably does ([`method_safe`]).
+///
+/// A `@Mutable` shadow alone is no reason: it only lets the Mixin's own code store the final
+/// field, and every member that runs in the method is checked below. A merged method of the
+/// same name replaces the method; an injector on it must not write a target field; a field
+/// initializer (which runs in every constructor) may only initialize the Mixin's own fields.
+/// A merged method a mod calls by its own name (`modelId`, `arch$tab`) is that name's
+/// question, and selects it here.
+fn method_blocker(
+    m: &SelectedMixin,
+    owner: &str,
+    name: &str,
+    descriptor: Option<&str>,
+) -> Option<String> {
     let s = &*m.summary;
-    if s.opaque.is_some() || !s.mutable.is_empty() {
-        return false;
+    if let Some(reason) = &s.opaque {
+        return Some(reason.clone());
     }
-    s.members.iter().all(|member| {
+    s.members.iter().find_map(|member| {
         let selects = member.selectors.iter().any(|sel| match sel {
             Selector::Unresolved(_) => true,
             Selector::Exact {
@@ -698,10 +719,12 @@ fn method_safe(m: &SelectedMixin, owner: &str, name: &str, descriptor: Option<&s
                         .is_none_or(|d| descriptor.is_none_or(|want| want == d))
             }
         });
-        let own = (member.name.clone(), member.descriptor.clone());
-        match &member.role {
+        let safe = match &member.role {
             Role::Shadow | Role::Accessor | Role::Invoker => true,
-            Role::Merged => m.unique.contains(&own) || !selects,
+            // `@Unique` or not, a merged method of the asked name and descriptor is the
+            // Mixin's code (a name vanilla also has is renamed when `@Unique`, so refusing it
+            // only counts).
+            Role::Merged => !selects,
             Role::Overwrite => !selects,
             // Field initializers run in every constructor, so in every receiver.
             Role::Initializer => initializer_safe(s, member),
@@ -720,7 +743,24 @@ fn method_safe(m: &SelectedMixin, owner: &str, name: &str, descriptor: Option<&s
                                 || matches!(&c.owner, Owner::Class(o) if o == owner)
                         }))
             }
-        }
+        };
+        (!safe).then(|| {
+            let e = &member.effects;
+            let opaque = e.opaque.iter().next();
+            format!(
+                "{:?} {}{}{}{}{}",
+                member.role,
+                member.name,
+                member.descriptor,
+                opaque.map_or(String::new(), |o| format!(" ({o})")),
+                if e.reflective { " reflective" } else { "" },
+                if e.instances.is_empty() {
+                    ""
+                } else {
+                    " makes objects"
+                },
+            )
+        })
     })
 }
 
@@ -785,10 +825,11 @@ impl StdHost {
             .all(|m| static_safe(m, owner, field, descriptor, fact))
             && fact.is_none_or(|fact| {
                 fact.super_producers.iter().all(|(class, method)| {
-                    selection
-                        .on(class)
-                        .iter()
-                        .all(|m| method_safe(m, class, method, None))
+                    // A `@Mutable` shadow on a producing superclass also lets the Mixin's
+                    // merged code change the stored object's final fields later.
+                    selection.on(class).iter().all(|m| {
+                        m.summary.mutable.is_empty() && method_safe(m, class, method, None)
+                    })
                 })
             })
     }
@@ -813,10 +854,23 @@ impl StdHost {
         match &*self.game_mixins {
             GameMixins::Absent => true,
             GameMixins::Pending => false,
-            GameMixins::Selected(selection) => selection
-                .on(owner)
-                .iter()
-                .all(|m| method_safe(m, owner, name, Some(descriptor))),
+            GameMixins::Selected(selection) => {
+                let blocker = selection.on(owner).iter().find_map(|m| {
+                    method_blocker(m, owner, name, Some(descriptor))
+                        .map(|why| (&m.summary.mixin, why))
+                });
+                let Some((mixin, why)) = blocker else {
+                    return true;
+                };
+                // Once per method: which Mixin makes it counted, for the launch's log.
+                let key = format!("{owner}.{name}{descriptor}");
+                if let Ok(mut refused) = selection.refused.lock()
+                    && refused.insert(key.clone())
+                {
+                    eprintln!("decaf: game mixin gate: {key} counted under {mixin}: {why}");
+                }
+                false
+            }
         }
     }
 
@@ -1508,6 +1562,147 @@ mod tests {
                 .block_property_builders
                 .contains_key("block-properties#gate")
         );
+    }
+
+    /// The shapes the 198 pack selects on the two Properties builders (fabric-item-api's
+    /// `@Shadow @Mutable @Final model` with a merged `modelId`, architectury's `@Unique` tab
+    /// fields, Kiwi's settings field, BetterNether's accessor interface, fabric-block-api's
+    /// plain `blockId`) leave every vanilla builder method as vanilla runs it: none runs in it.
+    /// The Mixins' own methods are theirs, `@Unique` or not, so asking about one counts.
+    #[test]
+    fn builder_mixins_that_only_add_members_keep_the_setters() {
+        let item = "net/minecraft/world/item/Item$Properties";
+        let source = |name: &str, target: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.gen.Accessor;\n\
+                     @Mixin(targets = \"{target}\")\n\
+                     {body}\n"
+                ),
+            )
+        };
+        let item_dotted = "net.minecraft.world.item.Item$Properties";
+        let props_dotted = "net.minecraft.world.level.block.state.BlockBehaviour$Properties";
+        let Some(classes) = classes(&[
+            source(
+                "ItemModel",
+                item_dotted,
+                "public class ItemModel {\n\
+                   @Shadow @Mutable @Final private Object model;\n\
+                   @Shadow private Object id;\n\
+                   public ItemModel modelId(Object name) { this.model = name; return this; }\n\
+                   public Object itemId() { return id; }\n\
+                 }",
+            ),
+            source(
+                "ItemTab",
+                item_dotted,
+                "public class ItemTab {\n\
+                   @Unique private Object tab;\n\
+                   @Unique private Object tabSupplier;\n\
+                   public ItemTab arch$tab(Object tab) { this.tab = tab; this.tabSupplier = null; return this; }\n\
+                   public Object arch$getTab() { return tab; }\n\
+                 }",
+            ),
+            source(
+                "BlockSettings",
+                props_dotted,
+                "public class BlockSettings {\n\
+                   @Unique private Object settings;\n\
+                   public Object kiwi$getSettings() { return settings; }\n\
+                   public void kiwi$setSettings(Object settings) { this.settings = settings; }\n\
+                 }",
+            ),
+            source(
+                "BlockOffsetAccess",
+                props_dotted,
+                "public interface BlockOffsetAccess {\n\
+                   @Accessor(\"offsetFunction\") Object decaf$getOffsetFunction();\n\
+                   @Accessor(\"offsetFunction\") void decaf$setOffsetFunction(Object f);\n\
+                 }",
+            ),
+            source(
+                "BlockIdPlain",
+                props_dotted,
+                "public class BlockIdPlain {\n\
+                   @Shadow private Object id;\n\
+                   public Object blockId() { return id; }\n\
+                 }",
+            ),
+        ]) else {
+            return;
+        };
+        let mut host = host(
+            &classes,
+            &[
+                ("demo/ItemModel", item),
+                ("demo/ItemTab", item),
+                ("demo/BlockSettings", PROPS),
+                ("demo/BlockOffsetAccess", PROPS),
+                ("demo/BlockIdPlain", PROPS),
+            ],
+        );
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        for (owner, name, descriptor) in [
+            (item, "<init>", "()V".to_owned()),
+            (item, "setId", format!("({key})L{item};")),
+            (item, "stacksTo", format!("(I)L{item};")),
+            (PROPS, "setId", format!("({key})L{PROPS};")),
+            (PROPS, "strength", format!("(F)L{PROPS};")),
+            (
+                PROPS,
+                "mapColor",
+                format!("(Lnet/minecraft/world/level/material/MapColor;)L{PROPS};"),
+            ),
+        ] {
+            assert!(
+                host.game_method_exact(owner, name, &descriptor),
+                "{owner}.{name}{descriptor}"
+            );
+        }
+        // The Mixins' own methods: counted, whatever the builder would answer for the name.
+        assert!(!host.game_method_exact(item, "modelId", "(Ljava/lang/Object;)Ldemo/ItemModel;"));
+        assert!(!host.game_method_exact(item, "arch$tab", "(Ljava/lang/Object;)Ldemo/ItemTab;"));
+        assert!(!host.game_method_exact(PROPS, "blockId", "()Ljava/lang/Object;"));
+        let unique = host_with_unique_block_id(&classes);
+        assert!(!unique.game_method_exact(PROPS, "blockId", "()Ljava/lang/Object;"));
+        // Class-level answers about the item builder stay counted under the @Mutable shadow.
+        assert!(!host.game_class_exact(item));
+        // The builder chain answers with no counted call, as with no Mixin at all.
+        let mut deltas = Vec::new();
+        for host in [&mut StdHost::new(), &mut host] {
+            let receiver = Value::Ref(Some("block-properties#keep".into()));
+            let call = |name: &str, descriptor: String| MethodRef {
+                owner: PROPS.into(),
+                name: name.into(),
+                descriptor,
+            };
+            let before = host.unknown_host_call_count();
+            host.property_builder_call(&call("<init>", "()V".into()), &receiver, &[])
+                .unwrap();
+            let answer = host
+                .property_builder_call(
+                    &call("strength", format!("(F)L{PROPS};")),
+                    &receiver,
+                    &[Value::Float(1.5)],
+                )
+                .unwrap();
+            assert_eq!(answer, Some(receiver.clone()));
+            assert!(
+                host.block_property_builders
+                    .contains_key("block-properties#keep")
+            );
+            deltas.push(host.unknown_host_call_count() - before);
+        }
+        assert_eq!(deltas[1], deltas[0]);
+    }
+
+    /// The `@Unique blockId` fixture alone.
+    fn host_with_unique_block_id(classes: &BTreeMap<String, ClassFile>) -> StdHost {
+        host(classes, &[("demo/BlockId", PROPS)])
     }
 
     #[test]
