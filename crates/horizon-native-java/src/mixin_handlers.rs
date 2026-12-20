@@ -260,21 +260,39 @@ impl MixinSummary {
 
     /// Whether, woven into a target, this Mixin leaves every static field
     /// the target declares holding what the target's own static initializer
-    /// stored, and leaves `getstatic` resolution through the target as
+    /// stores, and leaves `getstatic` resolution through the target as
     /// declared. Consumers that read a vanilla static as the game declares
     /// it (property aliases, P1b's static answers) ask this of every Mixin
-    /// the runtime selected for the class.
+    /// the runtime selected for the class ([`crate::Runtime`]'s
+    /// `selected_mixins_targeting`).
+    ///
+    /// `reach` says which of the target's own methods its `<clinit>` runs
+    /// (directly, through javac lambdas, or transitively) and whether it
+    /// instantiates the target. Decaf has no game bytecode at run time, so
+    /// a consumer pins it from javap for a game class, as with
+    /// [`StoreFact`]. A consumer without the fact must not call this: it
+    /// must treat any selected Mixin as changing the statics. Methods of
+    /// *other* classes the initializer calls (`EnumProperty.create`, say)
+    /// are the consumer's to check, through the Mixins selected for them.
     ///
     /// The JVM lets a `final` static be stored only by its class's
     /// `<clinit>` (JVMS 6.5 `putstatic`, enforced for class files from 53),
-    /// so a woven Mixin can change one only by:
+    /// so a woven Mixin can change what one holds only through:
     ///
-    /// * a `@Mutable` shadow or accessor (any entry in [`Self::mutable`]),
-    /// * a handler in the target's `<clinit>` (any selector that may select
-    ///   it, an unresolved one included),
+    /// * a `@Mutable` shadow or accessor (any entry in [`Self::mutable`]);
+    /// * a member that may select `<clinit>` or a method `reach` names: an
+    ///   injector there, an `@Overwrite`, or a merged method with the same
+    ///   name and descriptor, which Mixin merges as an implicit overwrite
+    ///   (`MixinApplicatorStandard.mergeMethod`) unless the config demands
+    ///   `@Overwrite`. A `@Unique` one is refused too (conservative). An
+    ///   unresolved selector may select anything;
+    /// * when `reach.instantiates`, a member that may select `<init>` (its
+    ///   field initializers included);
     /// * its own static initializer, merged into the target's, when it
-    ///   stores a target field or is not fully known,
-    /// * any member storing a target field (a non-final static is writable).
+    ///   stores a target field or is not fully known;
+    /// * any member storing a target field, however the owner is spelled
+    ///   (a non-final static is writable), or storing into an array while
+    ///   reading a target field (a static array's contents).
     ///
     /// Resolution (JVMS 5.4.3.2: the class's own fields, then its
     /// superinterfaces, then its superclass) changes when the Mixin adds a
@@ -283,26 +301,44 @@ impl MixinSummary {
     /// summary keeps nothing. Reflection and `Unsafe` from code that runs
     /// later are the global hazard any mod code is, not a property of the
     /// Mixin.
-    pub fn keeps_declared_statics(&self, lookup: &Lookup<'_>) -> bool {
+    pub fn keeps_declared_statics(&self, lookup: &Lookup<'_>, reach: &ClinitReach) -> bool {
         if self.opaque.is_some() || !self.mutable.is_empty() || !self.added_fields.is_empty() {
             return false;
         }
-        let writes_target = |effects: &Effects| {
-            effects
-                .writes
-                .iter()
-                .any(|field| field.owner == Owner::Target)
+        let target_field = |field: &FieldKey| match &field.owner {
+            Owner::Target => true,
+            Owner::Class(owner) => self.targets.iter().any(|t| t == owner),
+        };
+        let selects = |selector: &Selector, name: &str, descriptor: &str| match selector {
+            Selector::Exact {
+                name: n,
+                descriptor: d,
+            } => n == name && d.as_deref().is_none_or(|d| d == descriptor),
+            Selector::Unresolved(_) => true,
         };
         let members = self.members.iter().all(|member| {
-            if writes_target(&member.effects) {
+            let effects = &member.effects;
+            if effects.writes.iter().any(target_field)
+                || (effects.array_stores && effects.reads.iter().any(target_field))
+            {
                 return false;
             }
-            if member.role == Role::StaticInitializer {
+            match member.role {
                 // Its summary names `<clinit>` because that is where it is
                 // merged: judged by its body, not its selector.
-                return member.effects.complete() && !member.effects.reflective;
+                Role::StaticInitializer => return effects.complete() && !effects.reflective,
+                // These stand for target members; they replace nothing.
+                Role::Shadow | Role::Accessor | Role::Invoker => return true,
+                _ => {}
             }
-            !member.selectors.iter().any(|s| s.may_select("<clinit>"))
+            !member.selectors.iter().any(|s| {
+                s.may_select("<clinit>")
+                    || (reach.instantiates && s.may_select("<init>"))
+                    || reach
+                        .methods
+                        .iter()
+                        .any(|(name, descriptor)| selects(s, name, descriptor))
+            })
         });
         members
             && self.interfaces.iter().all(|name| {
@@ -315,6 +351,44 @@ impl MixinSummary {
                         && file.meta.interfaces.is_empty()
                 })
             })
+    }
+}
+
+/// What a target's `<clinit>` runs of the target itself: for
+/// [`MixinSummary::keeps_declared_statics`]. Pin it from javap for a game
+/// class; [`ClinitReach::of_class`] gives a conservative one for a class
+/// whose bytecode Decaf holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClinitReach {
+    /// `(name, descriptor)` of every target method the initializer may run.
+    pub methods: Vec<(String, String)>,
+    /// Whether the initializer may construct the target.
+    pub instantiates: bool,
+}
+
+impl ClinitReach {
+    /// A pinned fact.
+    pub fn pinned(methods: &[(&str, &str)], instantiates: bool) -> Self {
+        Self {
+            methods: methods
+                .iter()
+                .map(|&(n, d)| (n.to_owned(), d.to_owned()))
+                .collect(),
+            instantiates,
+        }
+    }
+
+    /// Every method `file` declares, and construction: a superset of what
+    /// its initializer can reach, without reading the code.
+    pub fn of_class(file: &ClassFile) -> Self {
+        Self {
+            methods: file
+                .methods
+                .iter()
+                .map(|m| (m.name.to_string(), m.descriptor.to_string()))
+                .collect(),
+            instantiates: true,
+        }
     }
 }
 
@@ -1488,7 +1562,7 @@ mod tests {
             &[
                 (
                     "net/minecraft/Target.java",
-                    "package net.minecraft; public class Target { public static final Object VALUE = new Object(); public static Object open; public void hook(Object o) {} }",
+                    "package net.minecraft; public class Target { public static final Object VALUE = new Object(); public static Object open; public static final Object[] ARR = new Object[1]; public void hook(Object o) {} }",
                 ),
                 (
                     "demo/Leaf.java",
@@ -1597,6 +1671,39 @@ mod tests {
                        @Shadow public static Object open; static { open = null; }\n\
                      }\n",
                 ),
+                (
+                    "demo/NamedWriter.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class NamedWriter {\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\")) private void h(Object s, CallbackInfo ci) { net.minecraft.Target.open = s; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/ArrayStore.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class ArrayStore {\n\
+                       @Shadow @Final public static Object[] ARR; @Inject(method = \"hook\", at = @At(\"HEAD\")) private void h(Object s, CallbackInfo ci) { ARR[0] = s; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/InitHook.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class InitHook {\n\
+                       @Inject(method = \"<init>\", at = @At(\"TAIL\")) private void h(CallbackInfo ci) { }\n\
+                     }\n",
+                ),
             ],
         ) else {
             return;
@@ -1618,10 +1725,98 @@ mod tests {
             ("MutableStatic", false),
             ("StaticWriter", false),
             ("ClinitWriter", false),
+            // A store naming the target class itself, and a static array's
+            // contents.
+            ("NamedWriter", false),
+            ("ArrayStore", false),
+            // Target.<clinit> constructs no Target: a constructor hook does
+            // not run there.
+            ("InitHook", true),
         ] {
             let s = summarize(&format!("demo/{mixin}"), &lookup);
-            assert_eq!(s.keeps_declared_statics(&lookup), kept, "{mixin}: {s:?}");
+            // javap of the stub: <clinit> runs none of Target's methods.
+            let reach = ClinitReach::default();
+            assert_eq!(
+                s.keeps_declared_statics(&lookup, &reach),
+                kept,
+                "{mixin}: {s:?}"
+            );
         }
+        // An initializer that constructs the target runs constructor hooks.
+        let init = summarize("demo/InitHook", &lookup);
+        let constructs = ClinitReach::pinned(&[], true);
+        assert!(!init.keeps_declared_statics(&lookup, &constructs));
+    }
+
+    /// Review w1220-p3 P1-2: a member on a method the target's own
+    /// `<clinit>` runs (a static helper, or javac's `lambda$static$N` that
+    /// BlockStateProperties.<clinit> passes to EnumProperty.create for
+    /// FACING_HOPPER and RAIL_SHAPE_STRAIGHT) changes what the static holds.
+    /// An unannotated Mixin method with the target method's signature
+    /// replaces it (Mixin merges it as an implicit overwrite).
+    #[test]
+    fn review_p3_members_on_clinit_callees_do_not_keep_statics() {
+        let Some(classes) = compile(
+            "review-statics",
+            &[
+                (
+                    "net/minecraft/Target.java",
+                    "package net.minecraft; public class Target {\n\
+                       public static final Object VALUE = make();\n\
+                       public static final boolean B = lambda$static$0(null);\n\
+                       private static Object make() { return new Object(); }\n\
+                       private static boolean lambda$static$0(Object o) { return true; }\n\
+                       public void hook(Object o) {}\n\
+                     }",
+                ),
+                (
+                    "demo/HelperOverwrite.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class HelperOverwrite {\n\
+                       private static Object make() { return null; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/LambdaHook.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class LambdaHook {\n\
+                       @Inject(method = \"lambda$static$0\", at = @At(\"HEAD\"), cancellable = true)\n\
+                       private static void h(Object o, CallbackInfo ci) { }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let lookup = |name: &str| classes.get(name).filter(|f| !game(&f.name));
+        // javap of the stub: <clinit> runs make and lambda$static$0.
+        let reach = ClinitReach::pinned(
+            &[
+                ("make", "()Ljava/lang/Object;"),
+                ("lambda$static$0", "(Ljava/lang/Object;)Z"),
+            ],
+            false,
+        );
+        for mixin in ["demo/HelperOverwrite", "demo/LambdaHook"] {
+            let s = summarize(mixin, &lookup);
+            assert!(
+                !s.keeps_declared_statics(&lookup, &reach),
+                "{mixin} replaces a method Target.<clinit> calls: {s:?}"
+            );
+            // The same members on methods the initializer never runs leave
+            // the statics alone: the answer is only as good as the fact.
+            assert!(s.keeps_declared_statics(&lookup, &ClinitReach::default()));
+        }
+        // Without code facts, a class Decaf holds counts every method.
+        let target = classes.get("net/minecraft/Target").unwrap();
+        let all = ClinitReach::of_class(target);
+        assert!(!summarize("demo/HelperOverwrite", &lookup).keeps_declared_statics(&lookup, &all));
     }
 
     #[test]

@@ -551,8 +551,21 @@ impl HostContext<'_, '_> {
                 return self.runtime.has_mixin_for_target(class);
             }
             let lookup = |name: &str| self.runtime.class(name);
+            // What the class's <clinit> runs of itself: pinned for the game
+            // classes property sources name, every declared method for a
+            // class Decaf holds, and no fact (any Mixin mixes) otherwise.
+            let reach = match bases::clinit_reach(class) {
+                Some(reach) => reach,
+                None => match self.runtime.linked.get(class) {
+                    Some(file) if !class.starts_with("net/minecraft/") => {
+                        crate::mixin_handlers::ClinitReach::of_class(file)
+                    }
+                    _ => return true,
+                },
+            };
             selected.iter().any(|mixin| {
-                !crate::mixin_handlers::summarize(mixin, &lookup).keeps_declared_statics(&lookup)
+                !crate::mixin_handlers::summarize(mixin, &lookup)
+                    .keeps_declared_statics(&lookup, &reach)
             })
         }
     }

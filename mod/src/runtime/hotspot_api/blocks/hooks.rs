@@ -598,6 +598,18 @@ mod tests {
             assert!(ctx.runtime.has_mixin_for_target(PROPERTIES));
             assert!(!ctx.mixed_sources()(PROPERTIES));
         }
+        // A handler on the lambda its <clinit> passes to EnumProperty.create
+        // for FACING_HOPPER (javap; the pinned reach) may not.
+        let mut lambda = probe_session(
+            properties,
+            "@Inject(method = \"lambda$static$0\", at = @At(\"HEAD\"), cancellable = true)\n\
+             private static void h(Object d, CallbackInfo ci) { }",
+        )
+        .unwrap();
+        {
+            let ctx = lambda.enter();
+            assert!(ctx.mixed_sources()(PROPERTIES));
+        }
         // A handler in its static initializer may not.
         let mut session = probe_session(
             properties,
