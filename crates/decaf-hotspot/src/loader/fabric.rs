@@ -1582,6 +1582,12 @@ fn resolve(
     }
     steps.mark("decisions");
     let root_unknown_before_bootstrap = host.io_file_unknown("/");
+    // w1220 P5 stage 2: the first-mark ladder records the pass's attempts under slot
+    // `bootstrap` (each counted callback, by name). The epoch they set is held until open
+    // (below), where the ladder records it again under slot `open`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::enable("bootstrap");
+    }
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,

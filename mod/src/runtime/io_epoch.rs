@@ -727,6 +727,15 @@ pub mod ladder {
         ON.store(true, Ordering::Release);
     }
 
+    /// Keep recording into the ladder already started, now under `slot`; start one at `slot`
+    /// when none is recording. w1220 P5 stage 2: decaf-hotspot starts the ladder at the
+    /// bootstrap pass (slot `bootstrap`), before the slot `open` its runner names.
+    pub fn continue_at(slot: &str) {
+        if with(|ladder| ladder.slot = slot.to_owned()).is_none() {
+            start(slot, None);
+        }
+    }
+
     /// Name the slot later attempts belong to. No effect when recording is off.
     pub fn slot(label: &str) {
         with(|ladder| ladder.slot = label.to_owned());
