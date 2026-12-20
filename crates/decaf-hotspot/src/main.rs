@@ -96,6 +96,9 @@ struct Args {
     respawns: Vec<(i32, bool)>,
     /// `ticks --leave T`: the player logs out before tick `T` (`loader::ticks`).
     leave: Option<i32>,
+    /// `ticks --join T`: the player logs in again, a new session, before tick `T`
+    /// (`loader::ticks`).
+    join: Option<i32>,
     jars: Vec<String>,
     /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
     links: Vec<String>,
@@ -122,6 +125,7 @@ fn parse_args() -> Args {
         player: false,
         respawns: Vec::new(),
         leave: None,
+        join: None,
         jars: Vec::new(),
         links: Vec::new(),
         fabric_config: Default::default(),
@@ -200,6 +204,7 @@ fn parse_args() -> Args {
                 }
             }
             "--leave" => a.leave = it.next().and_then(|v| v.parse().ok()),
+            "--join" => a.join = it.next().and_then(|v| v.parse().ok()),
             _ => a.jars.push(x),
         }
     }

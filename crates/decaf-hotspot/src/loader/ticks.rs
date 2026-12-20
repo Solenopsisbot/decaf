@@ -28,11 +28,13 @@
 //! P11: carryon's `END_SERVER_TICK` reads its Fabric attachment on each player). `--respawn
 //! death@T` or `alive@T` clones them into a new life before tick `T` (a death, or the End exit)
 //! and hands the clone to the bridge as the mod's engine does (`ServerBoundary::PlayerCloned`);
-//! `--leave T` logs them out before tick `T` (`ServerBoundary::PlayerLeft`).
+//! `--leave T` logs them out before tick `T` (`ServerBoundary::PlayerLeft`), and `--join T`
+//! logs them in again before tick `T`: a new session, so a new `ServerPlayer` at life 0 (as the
+//! mod's `next_life` counts a login), with nothing carried over from the last one.
 //!
 //! ```text
 //! decaf-hotspot ticks --facts F --cp CP [--kind fabric] [--n TICKS] [--collect-per-firing]
-//!     [--gc-between] [--use-block] [--player [--respawn death@T|alive@T]... [--leave T]] JAR...
+//!     [--gc-between] [--use-block] [--player [--respawn death@T|alive@T]... [--leave T] [--join T]] JAR...
 //! ```
 //! `DECAF_FABRIC_RESOLVER_CP` names the real Fabric Loader, as for `run`.
 
@@ -420,6 +422,8 @@ fn ticks(
         player: args.player.then(first_life),
     };
     let mut player_steps: Vec<String> = Vec::new();
+    // The last session the player had (`first_life`'s is 1), for a `--join`'s next one.
+    let mut sessions = 1;
     // The start's own bridge counts first, so the counts below are the firings'.
     run.swap(env, session)?;
     let counted_start = session.with_host(|host| counted(host))?;
@@ -480,9 +484,23 @@ fn ticks(
                 ));
             }
         }
-        if args.leave == Some(tick) && run.player.take().is_some() {
+        if args.leave == Some(tick)
+            && let Some(left) = run.player.take()
+        {
+            sessions = left.session;
             embed::server_boundary(env, ServerBoundary::PlayerLeft(PLAYER))?;
             player_steps.push(format!("left before tick {tick}"));
+        }
+        if args.join == Some(tick) && args.player && run.player.is_none() {
+            // A login: the next session's first life, and a new entity id, as vanilla gives
+            // the new `ServerPlayer` (no boundary: the bridge learns the life from its key).
+            sessions += 1;
+            run.player = Some(FacadePlayer {
+                session: sessions,
+                entity_id: i32::try_from(sessions).ok(),
+                ..first_life()
+            });
+            player_steps.push(format!("joined before tick {tick}: session {sessions}"));
         }
         let t = Instant::now();
         let mut this = Tally::default();

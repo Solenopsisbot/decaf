@@ -658,6 +658,7 @@ mod stale_surface_tests {
             player: false,
             respawns: Vec::new(),
             leave: None,
+            join: None,
             n: 1,
             jars: vec![dir.join("absent-mod.jar").display().to_string()],
             links: Vec::new(),
