@@ -2153,16 +2153,18 @@ public class Reg {
     );
 }
 
-/// The registry epoch (`registry_epoch.rs`): with Fabric API 0.168.0's plan
-/// alone selected and nothing counted yet, a miss in the block and item
-/// registries is exact. 26.3's `getOptional(Identifier)` is
-/// `Optional.ofNullable(byLocation.get(id))` and `containsKey` reads the same
-/// map. Once any call is counted, the same miss counts.
+/// The registry epoch (`registry_epoch.rs`) on a real Fabric API 0.168.0
+/// launch. The loader opens it (the whole Mixin plan is Fabric API's own), but
+/// Fabric API's bootstrap is counted before any mod initializer runs:
+/// `Bootstrap#bootStrap`, `BuiltInRegistries#createContents`/`freeze`, its
+/// own initializers and its game-side Mixin hooks (`BlocksMixin`). Each of
+/// those could have registered entries the host never saw, so the epoch is
+/// closed by the time a mod asks, and a block-registry miss stays counted. The
+/// epoch's exact answer is pinned by the hnj unit tests.
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
-fn registry_epoch_answers_absence_until_a_count() {
-    // The minimal class path stops Fabric API's own initializers on counted
-    // calls before the probe runs, and any count closes the epoch.
+fn registry_epoch_is_closed_by_fabric_api_bootstrap_counts() {
+    // The minimal class path stops Fabric API's own initializers earlier.
     if minimal() {
         return;
     }
@@ -2173,17 +2175,8 @@ fn registry_epoch_answers_absence_until_a_count() {
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 public class Epoch {
-    static final Identifier MISSING = Identifier.fromNamespaceAndPath("epochprobe", "missing");
     public static void probe() {
-        if (BuiltInRegistries.BLOCK.getOptional(MISSING).isPresent()
-                || BuiltInRegistries.ITEM.containsKey(MISSING))
-            throw new AssertionError("absent entry");
-        if (BuiltInRegistries.BLOCK.getOptional(Identifier.withDefaultNamespace("stone")).isEmpty())
-            throw new AssertionError("vanilla entry");
-    }
-    // The fluid registry has no complete capture: its miss counts.
-    public static void spoil() {
-        BuiltInRegistries.FLUID.getOptional(MISSING);
+        BuiltInRegistries.BLOCK.getOptional(Identifier.fromNamespaceAndPath("epochprobe", "missing"));
     }
 }"#;
     let jar = fixture_mod(
@@ -2195,33 +2188,21 @@ public class Epoch {
         json!({"main":["fx.Epoch::probe"]}),
     );
     let main = launch_report(&i, w.path(), "epoch", &i.api, &jar, "main");
-    assert_eq!(
-        main.report["failed"],
-        json!([]),
-        "counted before the probe: {}",
-        main.report["unknown_host_calls"]
-    );
-    assert_eq!(main.counted(OPTIONAL), 0, "{}", main.report);
-    let w = tempfile::tempdir().unwrap();
-    let jar = fixture_mod(
-        w.path(),
-        &i,
-        "epochprobe",
-        None,
-        Some(("fx/Epoch.java", source)),
-        json!({"main":["fx.Epoch::spoil", "fx.Epoch::probe"]}),
-    );
-    let late = launch_report(&i, w.path(), "epochlate", &i.api, &jar, "main");
-    let failed = late.report["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 2, "{}", late.report);
+    let failed = main.report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{}", main.report);
     assert!(
-        failed
-            .iter()
-            .all(|row| row.as_str().unwrap().contains(OPTIONAL)),
+        failed[0].as_str().unwrap().contains(OPTIONAL),
         "{}",
-        late.report
+        main.report
     );
-    assert_eq!(late.counted(OPTIONAL), 2, "{}", late.report);
+    assert_eq!(main.counted(OPTIONAL), 1, "{}", main.report);
+    // What closed it: counted bootstrap work ahead of every mod.
+    for member in [
+        "net/minecraft/server/Bootstrap#bootStrap",
+        "net/minecraft/core/registries/BuiltInRegistries#createContents",
+    ] {
+        assert!(main.counted(member) > 0, "{member}: {}", main.report);
+    }
 }
 
 #[test]
