@@ -2401,6 +2401,12 @@ impl HorizonJava {
         facade.dedicated = dedicated;
         if let Some(host) = server.as_deref().or(sound_server.as_deref()) {
             sound::populate_context_sound_facts(host, &facade, &mut context);
+            // The players' `Abilities` as they stand at this firing, for `getAbilities()`
+            // (`server_facts::player_abilities`). Not at a clone: whether Sunrise then reads the
+            // old body or the new one is not pinned, so the façade refuses those reads (counted).
+            if !matches!(lifecycle, Lifecycle::Cloned(..)) {
+                facade.player_abilities = server_facts::player_abilities(host);
+            }
         }
         let defer_seeds = server.is_some() || sound_server.is_some() || hit_host.is_some();
         let mut firing = EventFiring::new(event, Arc::new(facade), context);
