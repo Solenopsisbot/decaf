@@ -109,7 +109,8 @@ rc=$?
 set -e
 echo "control=$control exit=$rc"
 grep -h 'ISLAND-HARNESS-DONE' "$run/err.log" || tail -20 "$run/err.log"
-grep -h 'ROUTE-REPLAY' "$run/err.log" || true
+grep -h "ROUTE-REPLAY" "$run/err.log" || true
+grep -h "ROUTE-PROBE" "$run/island.route" 2>/dev/null || true
 [ -f "$run/island.key" ] && echo "route expected dir $(basename "$EXPECTED_DIR") island key16 $(sha256sum "$run/island.key" | cut -c1-16)"
 echo "services hits: $(grep -ci services "$run/out.log" "$run/err.log" | paste -sd' ')"
 [ -f "$run/island.island" ] && grep -E '^(island|reason|edge |tweakers|reached)' "$run/island.island" | cut -c1-400

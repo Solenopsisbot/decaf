@@ -86,6 +86,10 @@ final class RouteReplay {
         out.append("ROUTE-REPLAY ").append(verdict).append(": ").append(identical).append(" identical, ").append(counted)
                 .append(" counted, ").append(different).append(" different; empty slot ").append(emptySlot)
                 .append(" block slot ").append(blockSlot).append('\n');
+        // The door's own entry check: an island member that is no open entry (Mth.floor: an
+        // island class, not an entry class) must count even when asked directly.
+        Object[] probe = IslandCalls.call("net/minecraft/util/Mth", "floor", "(D)I", IslandCalls.STATIC, -1, new Object[] {0.5});
+        out.append("ROUTE-PROBE not-an-entry Mth.floor => ").append((Integer) probe[0] == IslandCalls.COUNTED ? "COUNTED" : "ANSWERED " + probe[1]).append('\n');
         reasons.forEach((why, n) -> out.append("ROUTE-COUNTED ").append(n).append(' ').append(why).append('\n'));
         if (first != null) out.append("first difference at ").append(first).append('\n');
         return out.toString();
