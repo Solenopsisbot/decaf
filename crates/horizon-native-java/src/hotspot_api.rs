@@ -781,6 +781,12 @@ pub enum StreamVerdict {
     },
 }
 
+/// w1220 P5: the file epoch's cause for registration effects accounted where no answered call
+/// is at hand ([`HostContext::account_pending_registration_effects`]). Not a Java member: no
+/// class of that name exists, so no counted call or allow-list entry can share it.
+pub const PENDING_REGISTRATION_EFFECTS: (&str, &str, &str) =
+    ("decaf/RegistrationEffects", "pending", "()V");
+
 /// The UTF-8 charset marker `FileStreams` sends (`charset/<name>`).
 const UTF8_MARKER: &str = "charset/UTF-8";
 
@@ -1230,6 +1236,52 @@ impl HostContext<'_, '_> {
     pub fn note_counted_call(&mut self, call: &MethodRef, tier: crate::OperandTier) {
         if crate::io_epoch::counted_call_sets_epoch(call, tier) {
             self.runtime.io_set_epoch(call, tier);
+        }
+    }
+
+    /// w1220 P5: after `call` was answered outside the interpreter (the host door, a
+    /// registration the embedder answered itself), set the epoch with `call` as its cause if
+    /// a registration recorded since the last answer has Fabric listener effects nobody proved
+    /// file-inert (`fabric_registry.rs`, "Registration effects"). The interpreter asks the
+    /// same after each of its own dispatches. Nothing is counted.
+    pub fn account_registration_effects(&mut self, call: &MethodRef) {
+        self.runtime.account_registration_effects(call);
+    }
+
+    /// w1220 P5 review (P1-3, P2-1): settle what the selected game-target Mixins hook, from the
+    /// embedder's Mixin-changed member set (`None` when unknown) and the runtime's own
+    /// selection (`game_mixin_hooks.rs`). Until this is called every game member is hooked.
+    pub fn settle_game_mixin_hooks(&mut self, changes: Option<Vec<String>>) {
+        crate::game_mixin_hooks::settle(self.runtime, changes);
+    }
+
+    /// w1220 P5 review (P1-1): once the embedder's Mixin selection is done, set the file epoch
+    /// the bootstrap pass set and `StdHost::defer_file_epoch_past_selection` held, with its
+    /// cause; real Fabric runs that code after selection (`game_mixin_hooks.rs`).
+    pub fn apply_deferred_file_epoch(&mut self) {
+        self.runtime.apply_deferred_file_epoch();
+    }
+
+    /// w1220 P5 review (P2-1): the embedder answered `r` itself; set the file epoch, with `r` as
+    /// its cause, when a selected game-target Mixin may hook it (`game_mixin_hooks.rs`).
+    pub fn note_game_mixin_hooked_answer(&mut self, r: &MethodRef) {
+        self.runtime.note_game_mixin_hooked_answer(r);
+    }
+
+    /// w1220 P5: [`Self::account_registration_effects`] where no answered call is at hand, for
+    /// a registration recorded on a path no dispatch accounted (an embedder's own answer).
+    /// The embedder calls this before it lets anything observe the session's files; the cause
+    /// is [`PENDING_REGISTRATION_EFFECTS`].
+    pub fn account_pending_registration_effects(&mut self) {
+        if self.runtime.host.unproven_registration_effects() {
+            self.runtime.io_set_epoch(
+                &MethodRef {
+                    owner: PENDING_REGISTRATION_EFFECTS.0.into(),
+                    name: PENDING_REGISTRATION_EFFECTS.1.into(),
+                    descriptor: PENDING_REGISTRATION_EFFECTS.2.into(),
+                },
+                crate::OperandTier::Other,
+            );
         }
     }
 
@@ -2019,6 +2071,34 @@ impl HostContext<'_, '_> {
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
+    /// w1220 P5 stage 2: [`Self::record_unknown_host_call`] for a game member the caller proved
+    /// file-inert (decaf-hotspot's `game_file_effects::Active::permits`): the count stays, and
+    /// the file epoch is left alone when this call added exactly that one count, the rule
+    /// `StdHost::file_inert_game_count` applies to a proven routed call. Any other count the call
+    /// added marks as usual, and a member outside `net/minecraft/` is never proven here.
+    #[doc(hidden)]
+    pub fn record_file_inert_game_call(&mut self, member: &MethodRef) -> Result<(), NativeError> {
+        if !member.owner.starts_with("net/minecraft/") {
+            return self.record_unknown_host_call(member);
+        }
+        let host = &self.runtime.host;
+        let (total, own) = (
+            host.counted_unknown_calls(),
+            host.counted_unknown_method_calls(member),
+        );
+        self.guarded(|cx| {
+            let _ = cx.runtime.host.unknown_host_call(member)?;
+            Ok(())
+        })?;
+        let host = &self.runtime.host;
+        if host.counted_unknown_calls() != total + 1
+            || host.counted_unknown_method_calls(member) != own + 1
+        {
+            self.note_counted_call(member, crate::OperandTier::Other);
+        }
+        Ok(())
+    }
+
     /// [`Self::call_keeping_placeholder`]'s body, run by [`Self::guarded`].
     fn call_unguarded(
         &mut self,
@@ -2577,6 +2657,106 @@ mod tests {
         assert_eq!(
             open(host).enter().file_epoch(),
             (true, Some(&(first, OperandTier::Pure)))
+        );
+    }
+
+    /// w1220 P5 stage 2: a count the caller proved file-inert stays counted and leaves the file
+    /// epoch; the same count unproven, and a proven non-game member, mark it. Revert proof:
+    /// making `record_file_inert_game_call` call `note_counted_call` always fails the first
+    /// assertion.
+    #[test]
+    fn p5_a_proven_game_count_leaves_the_epoch() {
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let game = MethodRef {
+            owner: "net/minecraft/world/level/block/Block".into(),
+            name: "registerDefaultState".into(),
+            descriptor: "(Lnet/minecraft/world/level/block/state/BlockState;)V".into(),
+        };
+        let mut session = open(StdHost::new());
+        session.enter().record_file_inert_game_call(&game).unwrap();
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        assert_eq!(session.enter().host().unknown_host_call_count(), 1);
+        session.enter().record_unknown_host_call(&game).unwrap();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(game.clone(), OperandTier::Other)))
+        );
+        let other = MethodRef {
+            owner: "demo/Block".into(),
+            ..game
+        };
+        let mut session = open(StdHost::new());
+        session.enter().record_file_inert_game_call(&other).unwrap();
+        assert!(
+            session.enter().file_epoch().0,
+            "only game members are proven"
+        );
+    }
+
+    /// w1220 P5 stage 1.3: the first-mark ladder records every epoch attempt with its slot,
+    /// the one transition, per-slot member counts, and a direct root mark as such; off, it
+    /// records nothing. One test: the ladder is process-wide (this thread's attempts only).
+    #[test]
+    fn p5_the_epoch_ladder_records_attempts_and_transitions() {
+        use crate::io_epoch::ladder;
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let first = MethodRef {
+            owner: "demo/P5Ladder".into(),
+            name: "first".into(),
+            descriptor: "()V".into(),
+        };
+        let later = MethodRef {
+            name: "later".into(),
+            ..first.clone()
+        };
+        // Off: nothing is recorded and nothing is handed back.
+        let mut session = open(StdHost::new());
+        session.enter().note_counted_call(&first, OperandTier::Pure);
+        assert!(ladder::take().is_none());
+        ladder::enable_for_this_thread("open");
+        let mut session = open(StdHost::new());
+        {
+            let mut ctx = session.enter();
+            ctx.note_counted_call(&first, OperandTier::Pure);
+            ladder::slot("0");
+            ctx.note_counted_call(&later, OperandTier::Other);
+            ctx.note_counted_call(&later, OperandTier::Other);
+        }
+        let mut direct = open(StdHost::new());
+        ladder::slot("1");
+        direct.enter().mark_path_unknown("/");
+        direct.enter().mark_path_unknown("/");
+        let recorded = ladder::take().expect("enabled");
+        assert!(ladder::take().is_none(), "take stops recording");
+        let first_text = "demo/P5Ladder#first()V".to_owned();
+        let later_text = "demo/P5Ladder#later()V".to_owned();
+        assert_eq!(
+            recorded
+                .transitions
+                .iter()
+                .map(|row| (row.slot.as_str(), row.member.as_str(), row.tier.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("open", first_text.as_str(), "Pure"),
+                ("1", ladder::DIRECT, ""),
+            ]
+        );
+        assert_eq!(recorded.rows.len(), 4, "{:?}", recorded.rows);
+        assert_eq!(
+            recorded
+                .rows
+                .iter()
+                .map(|row| row.already)
+                .collect::<Vec<_>>(),
+            vec![false, true, true, false]
+        );
+        assert_eq!(
+            recorded.by_slot,
+            vec![
+                ("open".to_owned(), vec![(first_text, 1)]),
+                ("0".to_owned(), vec![(later_text, 2)]),
+                ("1".to_owned(), vec![(ladder::DIRECT.to_owned(), 1)]),
+            ]
         );
     }
 

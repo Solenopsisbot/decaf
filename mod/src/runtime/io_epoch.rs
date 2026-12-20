@@ -636,15 +636,188 @@ pub(crate) fn trace_epoch(cause: &MethodRef, tier: OperandTier) {
     }
 }
 
+/// **The first-mark ladder** (w1220 P5, stage 1.3): an opt-in, bounded record of every attempt
+/// to set the epoch, so "which slot first marks the root, and which members would still mark
+/// once it is known" can be read off any tip instead of a hand-applied patch.
+///
+/// Diagnostic only. Nothing reads it to decide an answer, it never changes a mark, and it is
+/// off unless the embedder calls [`ladder::enable`] (decaf-hotspot's `--fabric-epoch-ladder`).
+/// It is process-wide like [`trace_epoch`]: the root mark it describes belongs to the one
+/// session a launch opens.
+///
+/// - Every [`Runtime::io_set_epoch`] call is one attempt, whether the root was already
+///   unknown or not. A direct mark of `/` that no counted call names (a poisoned stream,
+///   `HostContext::mark_path_unknown("/")`) is recorded as [`ladder::DIRECT`] when it is the
+///   transition.
+/// - Rows carry the label of the slot that was current ([`ladder::slot`]): `open`, an
+///   entrypoint index, `end`.
+/// - The first [`ladder::ROWS`] attempts are kept in order, and every transition (known to
+///   unknown) up to [`ladder::TRANSITIONS`]. Beyond those only the per-slot, per-member
+///   counts grow, which are bounded by the members a launch can name.
+pub mod ladder {
+    use super::{MethodRef, OperandTier};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::ThreadId;
+
+    /// Ordered attempts kept.
+    pub const ROWS: usize = 512;
+    /// Transitions kept. A root mark is never reset in a launch; only the plugin runs' file
+    /// snapshot restores (`StdHost::restore_files`) can make a second one.
+    pub const TRANSITIONS: usize = 64;
+    /// The member text of a direct root mark.
+    pub const DIRECT: &str = "<direct root mark>";
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Row {
+        /// Attempt number, from 0, in the order the process made them.
+        pub seq: u64,
+        pub slot: String,
+        /// `owner#name descriptor`, or [`DIRECT`].
+        pub member: String,
+        /// `Pure`, `JdkData`, `Other`, or empty for [`DIRECT`].
+        pub tier: String,
+        /// Whether the root was already unknown before this attempt.
+        pub already: bool,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct Ladder {
+        pub slot: String,
+        pub next: u64,
+        pub rows: Vec<Row>,
+        pub transitions: Vec<Row>,
+        /// `(slot, [(member, attempts)])` in the order slots and members first appeared.
+        pub by_slot: Vec<(String, Vec<(String, u64)>)>,
+        /// Record only this thread's attempts (unit tests, which share the process).
+        owner: Option<ThreadId>,
+    }
+
+    static LADDER: Mutex<Option<Ladder>> = Mutex::new(None);
+    /// Whether a ladder is recording: the one check an attempt pays when it is off.
+    static ON: AtomicBool = AtomicBool::new(false);
+
+    fn with<R>(f: impl FnOnce(&mut Ladder) -> R) -> Option<R> {
+        let mut guard = LADDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_mut().map(f)
+    }
+
+    /// Start recording, discarding any earlier ladder. The current slot is `slot`.
+    pub fn enable(slot: &str) {
+        start(slot, None);
+    }
+
+    /// [`enable`] for the calling thread's attempts only.
+    #[cfg(test)]
+    pub(crate) fn enable_for_this_thread(slot: &str) {
+        start(slot, Some(std::thread::current().id()));
+    }
+
+    fn start(slot: &str, owner: Option<ThreadId>) {
+        let mut guard = LADDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Ladder {
+            slot: slot.to_owned(),
+            owner,
+            ..Ladder::default()
+        });
+        ON.store(true, Ordering::Release);
+    }
+
+    /// Keep recording into the ladder already started, now under `slot`; start one at `slot`
+    /// when none is recording. w1220 P5 stage 2: decaf-hotspot starts the ladder at the
+    /// bootstrap pass (slot `bootstrap`), before the slot `open` its runner names.
+    pub fn continue_at(slot: &str) {
+        if with(|ladder| ladder.slot = slot.to_owned()).is_none() {
+            start(slot, None);
+        }
+    }
+
+    /// Name the slot later attempts belong to. No effect when recording is off.
+    pub fn slot(label: &str) {
+        with(|ladder| ladder.slot = label.to_owned());
+    }
+
+    /// Stop recording and hand back what was recorded.
+    pub fn take() -> Option<Ladder> {
+        let mut guard = LADDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ON.store(false, Ordering::Release);
+        guard.take()
+    }
+
+    fn on() -> bool {
+        ON.load(Ordering::Acquire)
+    }
+
+    fn note(member: String, tier: String, already: bool) {
+        with(|ladder| {
+            if ladder
+                .owner
+                .is_some_and(|owner| owner != std::thread::current().id())
+            {
+                return;
+            }
+            let row = Row {
+                seq: ladder.next,
+                slot: ladder.slot.clone(),
+                member,
+                tier,
+                already,
+            };
+            ladder.next += 1;
+            match ladder.by_slot.last_mut() {
+                Some((slot, _)) if *slot == row.slot => {}
+                _ => ladder.by_slot.push((row.slot.clone(), Vec::new())),
+            }
+            let members = &mut ladder.by_slot.last_mut().expect("pushed above").1;
+            match members.iter_mut().find(|(member, _)| *member == row.member) {
+                Some((_, n)) => *n += 1,
+                None => members.push((row.member.clone(), 1)),
+            }
+            if !already && ladder.transitions.len() < TRANSITIONS {
+                ladder.transitions.push(row.clone());
+            }
+            if ladder.rows.len() < ROWS {
+                ladder.rows.push(row);
+            }
+        });
+    }
+
+    pub(crate) fn note_attempt(cause: &MethodRef, tier: OperandTier, already: bool) {
+        if !on() {
+            return;
+        }
+        note(
+            format!("{}#{}{}", cause.owner, cause.name, cause.descriptor),
+            format!("{tier:?}"),
+            already,
+        );
+    }
+
+    pub(crate) fn note_direct() {
+        if on() {
+            note(DIRECT.to_owned(), String::new(), false);
+        }
+    }
+}
+
 impl<H: Host> Runtime<'_, H> {
     /// Sets the epoch: from now on the whole modelled file system is unknown. `cause` is the
     /// counted call that set it, for [`trace_epoch`].
     pub(crate) fn io_set_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
-        if !self.io_file_unknown("/") {
+        let already = self.io_file_unknown("/");
+        ladder::note_attempt(cause, tier, already);
+        if !already {
             trace_epoch(cause, tier);
             self.host.observe_file_epoch(cause, tier);
         }
-        self.io_mark_path_unknown("/");
+        // Not `io_mark_path_unknown`, which records an untraced root mark as a direct one.
+        self.io_insert_unknown_path("/");
     }
 
     /// Whether `marker` is a stream the model built itself, over a file it opened or a text

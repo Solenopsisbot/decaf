@@ -306,6 +306,8 @@ pub(super) extern "system" fn vanilla_item_key<'l>(
             let Some(key) = s.backend.host().vanilla_item_codec_key(&registry, &item) else {
                 return Ok(std::ptr::null_mut());
             };
+            s.backend
+                .note_hooked_members(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS);
             Ok(
                 s.encode_value(env, key, "Lnet/minecraft/resources/Identifier;")?
                     .into_raw(),
