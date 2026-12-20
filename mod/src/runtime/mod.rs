@@ -298,6 +298,7 @@ mod method_handles;
 mod mixin_class_loading;
 pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
+pub mod mixin_handlers;
 mod mixin_plugins;
 mod mod_config_register;
 mod mod_config_spec;
