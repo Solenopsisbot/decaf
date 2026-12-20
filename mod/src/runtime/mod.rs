@@ -3268,6 +3268,14 @@ pub trait Host {
         Err(NativeError::UnknownHostCall(r.clone()))
     }
 
+    /// Whether a top-level `Identifier.toString()` must be counted rather
+    /// than answered with a fresh String, because a selected Mixin may change
+    /// what it returns (`clinit_hooks.rs`, F1 review P1-1). A host with no
+    /// Mixin plan answers it.
+    fn identifier_text_hooked(&mut self) -> bool {
+        false
+    }
+
     /// The chat components this host changed in place (`host_component.rs`
     /// `States`), `None` for a host that keeps none: its components are as
     /// they were made, and a change to one is counted.
@@ -5002,7 +5010,7 @@ pub struct StdHost {
     registry_epoch: registry_epoch::RegistryEpoch,
     /// What the selected Mixin plan may have changed in game classes' static
     /// initialization (`clinit_hooks.rs`).
-    clinit_hooks: clinit_hooks::ClinitHooks,
+    clinit_hooks: clinit_hooks::ClinitGate,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -10950,6 +10958,10 @@ impl Host for StdHost {
         self.unknown_host_call(r)
     }
 
+    fn identifier_text_hooked(&mut self) -> bool {
+        self.identifier_text_hooked_impl()
+    }
+
     fn component_states(&self) -> Option<&host_component::States> {
         Some(&self.component_states)
     }
@@ -12273,8 +12285,13 @@ impl Host for StdHost {
         // A codec constant of a class the selected Mixin plan targets may not
         // be vanilla's: counted, with a placeholder that names nothing
         // (`clinit_hooks.rs`). Ahead of every codec model below.
-        if clinit_hooks::is_codec_descriptor(&r.descriptor) && self.clinit_hooks.hides(&r.owner) {
-            return self.unknown_host_call(r);
+        // Before any plan applies, the read is remembered and counted when the
+        // selection settles, if it hides the owner (F1 review P2-2).
+        if clinit_hooks::is_codec_descriptor(&r.descriptor) {
+            if self.clinit_hooks.hides(&r.owner) {
+                return self.unknown_host_call(r);
+            }
+            self.clinit_hooks.note_answer(r);
         }
         if let Some(value) = self.rule_category_field(r) {
             return Ok(value);
@@ -21683,6 +21700,15 @@ impl StdHost {
                 Some(answer) => Ok(answer),
                 None => self.unknown_host_call(r),
             };
+        }
+        // A selected Mixin on `Identifier` may change what `toString` returns
+        // (c2me caches it per instance): counted (`clinit_hooks.rs`).
+        if r.name == "toString"
+            && r.descriptor == "()Ljava/lang/String;"
+            && clinit_hooks::is_identifier_kind(handle.kind())
+            && self.identifier_text_hooked_impl()
+        {
+            return self.unknown_host_call(&clinit_hooks::identifier_to_string());
         }
         let answer = match r.name.as_str() {
             // A callback's text: counted, a text answered, never its key.

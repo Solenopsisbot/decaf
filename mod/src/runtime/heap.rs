@@ -3803,7 +3803,8 @@ mod tests {
             "root_add_hooks_exposed",
             // A window flag and a bool (`registry_epoch.rs`).
             "registry_epoch",
-            // Class names and a generation (`clinit_hooks.rs`), no objects.
+            // Class names, a generation and remembered field keys
+            // (`clinit_hooks.rs`), no objects.
             "clinit_hooks",
             "game_file_proof",
             // The collection-store generation already covered by saturation.

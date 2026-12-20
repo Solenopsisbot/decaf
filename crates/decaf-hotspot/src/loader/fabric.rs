@@ -394,14 +394,21 @@ impl Plan {
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
         // The selected plan's game targets, now that every config selected
-        // (clinit_hooks.rs). An unreadable answer leaves the gate unknown.
-        if self.bootstrap_failures.is_empty()
-            && let Ok(selectors) = crate::mixin::strings(env, "selectedGameHooks")
-        {
-            let hooks = horizon_native_java::clinit_hooks::ClinitHooks::from_selectors(&selectors);
-            crate::bridge::try_with(|s| s.backend.host().set_clinit_hooks(hooks))
-                .map_err(|e| format!("installing the selected game hooks: {e:?}"))?;
-        }
+        // (clinit_hooks.rs). A failed selection or an unreadable answer
+        // settles the gate unknown. Settling also counts each codec constant
+        // the resolve-time pass answered for a class the selection hides
+        // (F1 review P2-2).
+        use horizon_native_java::clinit_hooks::ClinitHooks;
+        let selectors = if self.bootstrap_failures.is_empty() {
+            crate::mixin::strings(env, "selectedGameHooks").ok()
+        } else {
+            None
+        };
+        let hooks = selectors.map_or(ClinitHooks::Unknown, |selectors| {
+            ClinitHooks::from_selectors(&selectors)
+        });
+        crate::bridge::try_with(|s| s.backend.host().settle_clinit_hooks(hooks))
+            .map_err(|e| format!("installing the selected game hooks: {e:?}"))?;
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
@@ -1525,11 +1532,11 @@ fn resolve(
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The bootstrap injectors and the interpreted config plugins below run
     // before Mixin's selection is known, and they still read the vanilla codec
-    // models (clinit_hooks.rs, "Residual"): hiding every codec constant here
-    // refuses the 198 pack at its one running bootstrap callback
-    // (bettercombat's DataComponents TAIL reads Identifier.CODEC). Plan::open
-    // sets the gate unknown for the JVM's selection and installs the
-    // selection once Mixin made it.
+    // models: hiding every codec constant here refuses the 198 pack at its one
+    // running bootstrap callback (bettercombat's DataComponents TAIL reads
+    // Identifier.CODEC). The host remembers each such read; Plan::open sets
+    // the gate unknown for the JVM's selection, then settles the selection
+    // and counts every remembered read it hides (clinit_hooks.rs).
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();

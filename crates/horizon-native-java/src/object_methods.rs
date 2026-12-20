@@ -1352,6 +1352,19 @@ impl<H: Host> Runtime<'_, H> {
         {
             return Ok(Some(Value::Ref(Some(text))));
         }
+        // A selected Mixin on `Identifier` may change what `toString` returns
+        // (c2me caches it per instance): counted (`clinit_hooks.rs`).
+        if r.name == "toString"
+            && r.descriptor == "()Ljava/lang/String;"
+            && args.is_empty()
+            && crate::clinit_hooks::is_identifier_kind(handle.kind())
+            && self.host.identifier_text_hooked()
+        {
+            return self
+                .host
+                .unknown_operand_call(&crate::clinit_hooks::identifier_to_string())
+                .map(Some);
+        }
         let mut nested = RuntimeNested {
             runtime: self,
             class,

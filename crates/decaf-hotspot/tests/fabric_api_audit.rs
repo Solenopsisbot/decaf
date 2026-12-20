@@ -157,7 +157,43 @@ public final class Main implements net.fabricmc.api.ModInitializer {
     }
     if let Some(body) = plugin {
         meta["mixins"] = json!(["fx.mixins.json"]);
-        let config = if body == "mixin" {
+        let config = if let Some(tail) = body.strip_prefix("tail:") {
+            // A TAIL callback into `DataComponents.<clinit>`, which the
+            // resolve-time bootstrap pass runs (bootstrap_mixins.rs), as
+            // bettercombat's does on the 198 pack.
+            sources.push(write(
+                &src.join("fx/mixin/Tail.java"),
+                &r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.core.component.DataComponents", remap = false)
+public abstract class Tail {
+    @Inject(method = "<clinit>", at = @At("TAIL"))
+    private static void tail(CallbackInfo info) { BODY }
+}"#
+                .replace("BODY", tail),
+            ));
+            json!({"mixins":["Tail"]})
+        } else if body == "identifier" {
+            // A no-op HEAD inject into `Identifier.toString`, standing in
+            // for c2me's `MixinIdentifier` (an `@Overwrite` of it).
+            sources.push(write(
+                &src.join("fx/mixin/IdMixin.java"),
+                r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "net.minecraft.resources.Identifier", remap = false)
+public abstract class IdMixin {
+    @Inject(method = "toString", at = @At("HEAD"))
+    private void probe(CallbackInfoReturnable<String> info) {}
+}"#,
+            ));
+            json!({"mixins":["IdMixin"]})
+        } else if body == "mixin" {
             sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
 @org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
 public abstract class LookupMixin {}"#));
@@ -2285,6 +2321,112 @@ public class Codecs {
         "{}",
         main.report
     );
+}
+
+/// F1 review P2-2: the resolve-time bootstrap pass runs before Mixin's
+/// selection exists, so it reads the vanilla codec models. A callback that
+/// reads `Ingredient.CODEC` there got vanilla's codec while Fabric API's
+/// `IngredientMixin` is selected. Once `Plan::open` settles the selection,
+/// that read is counted under its own key, and a read of a class the
+/// selection leaves alone (`Identifier.CODEC`, with Fabric API alone) is not.
+/// The callback must really have run in the pass (not counted as
+/// `DataComponents#<clinit>`). Settling without counting fails this test
+/// (revert (f)).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_hooked_codec_the_bootstrap_pass_read_is_counted_at_open() {
+    if minimal() {
+        return;
+    }
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "passcodec",
+        Some(
+            r#"tail:Object ingredient = net.minecraft.world.item.crafting.Ingredient.CODEC;
+        Object identifier = net.minecraft.resources.Identifier.CODEC;
+        if (ingredient == null || identifier == null) throw new IllegalStateException("null codec");"#,
+        ),
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    let main = launch_report(&i, w.path(), "passcodec", &i.api, &jar, "main");
+    let counted = |needle: &str| -> u64 {
+        main.report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
+            .map(|row| row[1].as_u64().unwrap())
+            .sum()
+    };
+    const PASS: &str = "(answered by the resolve-time pass before Mixin's selection)";
+    assert_eq!(main.report["booted"], true, "{}", main.report);
+    assert_eq!(
+        counted("net/minecraft/core/component/DataComponents#<clinit>"),
+        0,
+        "the callback was counted, not run: {}",
+        main.report
+    );
+    assert_eq!(
+        counted(&format!(
+            "net/minecraft/world/item/crafting/Ingredient#CODEC{PASS}"
+        )),
+        1,
+        "{}",
+        main.report
+    );
+    assert_eq!(
+        counted(&format!("net/minecraft/resources/Identifier#CODEC{PASS}")),
+        0,
+        "{}",
+        main.report
+    );
+}
+
+/// F1 review P1-1: the host answers `Identifier.toString()` with a fresh
+/// String, as vanilla does; c2me's applied `MixinIdentifier` caches it per
+/// instance, so with a selected Mixin on `Identifier` the call is counted.
+/// Fabric API alone targets no `Identifier` member: answered, uncounted.
+/// Disabling the host gate fails the second half (revert (g)).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn identifier_to_string_is_counted_under_an_identifier_mixin() {
+    if minimal() {
+        return;
+    }
+    const TO_STRING: &str = "net/minecraft/resources/Identifier#toString()Ljava/lang/String;";
+    let source = r#"package fx;
+public class Ids {
+    public static void probe() {
+        net.minecraft.resources.Identifier id =
+            net.minecraft.resources.Identifier.fromNamespaceAndPath("idprobe", "x");
+        String text = id.toString();
+    }
+}"#;
+    let i = inputs();
+    for (mixin, counted) in [(None, false), (Some("identifier"), true)] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "idprobe",
+            mixin,
+            Some(("fx/Ids.java", source)),
+            json!({"main":["fx.Ids::probe"]}),
+        );
+        let main = launch_report(&i, w.path(), "ids", &i.api, &jar, "main");
+        assert_eq!(main.report["booted"], true, "{}", main.report);
+        // Fabric API's own entrypoints may call it too: at least the probe's.
+        assert_eq!(
+            main.counted(TO_STRING) > 0,
+            counted,
+            "mixin {mixin:?}: {}",
+            main.report
+        );
+    }
 }
 
 /// The other side of the loader's plan gate (P6 review P2-1). One more
