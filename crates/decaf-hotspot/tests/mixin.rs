@@ -1003,6 +1003,24 @@ public class Main {
         json!({"declared": false, "reason": "TMPDIR is set"}),
         "{inherited}"
     );
+    // w1220 P5 review (P2-2): both undeclared paths mark the root from Netty's platform probe.
+    // This pack's probes run in its entrypoint, so both open with the root known and end with
+    // it unknown, the probe as the cause (the 198's undeclared launch is measured instead).
+    for (name, report) in [("--fabric-undeclared", &stock), ("TMPDIR", &inherited)] {
+        let boot = &report["fabric_boot"];
+        assert_eq!(
+            boot["after_open"]["root_unknown"], false,
+            "{name}: {report}"
+        );
+        let end = &boot["after_entrypoints"];
+        assert_eq!(end["root_unknown"], true, "{name}: {report}");
+        assert!(
+            end["cause"]["member"]
+                .as_str()
+                .is_some_and(|m| m.contains("PlatformDependent#")),
+            "{name}: {report}"
+        );
+    }
 
     for method in ["changed", "jdk", "alias", "reset", "overload"] {
         let report = launch(method, tmp, "", false);

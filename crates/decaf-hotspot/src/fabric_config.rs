@@ -126,7 +126,10 @@ impl FabricConfig {
                 manifest
             };
             let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
-            if self.game_effects.is_some() {
+            // The prefix makes the Fabric loader compute the Mixin-changed member set
+            // (`gameFileChanges`). w1220 P5 review: the declared launch needs it too, for the
+            // host's Mixin-hook rule (horizon-native-java `game_mixin_hooks.rs`).
+            if self.game_effects.is_some() || self.declared_tmpdir {
                 format!("game-file-effects-v2:{digest}")
             } else {
                 digest

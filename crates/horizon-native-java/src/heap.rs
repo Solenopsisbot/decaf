@@ -3809,6 +3809,11 @@ mod tests {
             "last_registration_counts",
             "accounted_registrations",
             "game_file_proof",
+            // w1220 P5 review: Mixin target names, a flag, and a method plus tier.
+            "game_mixin_hooks",
+            "game_mixin_hooks_enforced",
+            "deferred_file_epoch",
+            "awaiting_selection",
             // The collection-store generation already covered by saturation.
             "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).
