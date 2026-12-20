@@ -1474,6 +1474,14 @@ impl Drop for BackingAllocation {
     }
 }
 
+#[cfg(test)]
+impl HostContext<'_, '_> {
+    /// The context's host, for tests outside this module (wave 1220 P9's shape gate).
+    pub(crate) fn host_for_test(&self) -> &StdHost {
+        &self.runtime.host
+    }
+}
+
 impl HostSession {
     pub fn new(jar: NativeJar, host: StdHost, routes: Arc<Routes>) -> Self {
         let backing = Box::new(Backing {
@@ -2064,6 +2072,11 @@ impl HostContext<'_, '_> {
     ) -> Result<Value, NativeError> {
         let m = &route.method;
         let rt = &mut self.runtime;
+        // Wave 1220 P9: a shape answer stands for 26.3's shape bytecode only; a selected Mixin
+        // that may rewrite it leaves the call counted (`voxel_shape_gate`).
+        if crate::runtime::voxel_shape_gate::is_shape_call(m) && rt.shape_answer_blocked(m) {
+            return rt.host.unknown_host_call(m);
+        }
         // An empty model jar has no overrides, merged members, or jar class
         // initializers. The two operations that read through references apply
         // the same receiver/array-element uncertainty check as the instruction.

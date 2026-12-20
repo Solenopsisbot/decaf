@@ -1651,7 +1651,9 @@ pub(crate) fn static_call(
     {
         return Some(Ok(empty_collision_context()));
     }
-    if r.owner == BLOCK_CLASS {
+    // `X.box(...)` for a vanilla subclass `X` resolves to `Block.box` (JVMS 5.4.3.3; 26.3 declares
+    // these helpers on `Block` only, see `voxel_shape_gate::BLOCK_HELPERS`).
+    if r.owner == BLOCK_CLASS || crate::runtime::voxel_shape_gate::block_helper_owner(r) {
         match (r.name.as_str(), r.descriptor.as_str()) {
             ("box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;") => {
                 let coords = match six_doubles(r, args) {

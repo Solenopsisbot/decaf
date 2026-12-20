@@ -414,6 +414,7 @@ mod vanilla_static;
 mod vanilla_values;
 pub mod verdict;
 mod voxel_shape;
+mod voxel_shape_gate;
 #[doc(hidden)]
 pub use voxel_shape::voxel_shape_view;
 mod watch_service;
