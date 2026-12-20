@@ -72072,7 +72072,9 @@ mandatory = true
                 .invoke_instance(&r14_call(owner, "<init>", ctor), &item, &args)
                 .unwrap();
             assert_eq!(answer, Value::Void, "{owner}");
-            assert_eq!(host.unknown_host_call_count(), 0, "{owner}");
+            // Nothing counted at construction (the previous item's registration counted its
+            // vanilla class behaviour: one per item before this one).
+            assert_eq!(host.unknown_host_call_count(), serial - 1, "{owner}");
             let as_item = host
                 .invoke_instance(
                     &r14_call(owner, "asItem", "()Lnet/minecraft/world/item/Item;"),

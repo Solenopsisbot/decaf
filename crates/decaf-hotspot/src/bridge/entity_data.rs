@@ -160,8 +160,7 @@ impl State {
         let Some(chain) = self.synced_data_chain(env, class)? else {
             return Ok(None);
         };
-        let value = self.decode_value(env, serializer, SERIALIZER_DESC)?;
-        Door::Host.refuse_placeholder_arguments(&[value])?;
+        self.refuse_placeholder_object(env, serializer, SERIALIZER_DESC)?;
         Ok(self.backend.host().take_entity_data_id(&chain))
     }
 
@@ -256,9 +255,7 @@ impl State {
             {
                 return Ok(None);
             }
-            if let Some(receiver) = receiver {
-                Door::Host.refuse_placeholder_arguments(std::slice::from_ref(receiver))?;
-            }
+            self.refuse_placeholder_object(env, recv, SERIALIZER_DESC)?;
             let id = self.record_operand(env, args.unwrap(), 0, "I")?.i()?;
             Produced::EntityData(Call::NewAccessor {
                 serializer: env.new_local_ref(recv)?,

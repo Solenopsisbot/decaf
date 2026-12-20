@@ -569,6 +569,33 @@ impl State {
         Ok(false)
     }
 
+    /// Refuse `obj` if it is a counted placeholder (`Placeholders.isPlaceholder`: a placeholder
+    /// object, or the object of a counted constructor), naming the counted call as every
+    /// placeholder use does. Any other object is stored as it is: a record keeps the very object
+    /// it was given, so the host's view of it (an unmodelled enum constant decodes as a counted
+    /// static read) does not matter, and is not asked for.
+    pub(super) fn refuse_placeholder_object(
+        &mut self,
+        env: &mut JNIEnv,
+        obj: &JObject,
+        ty: &str,
+    ) -> Result<(), Fail> {
+        let placeholder = env
+            .call_static_method(
+                "decaf/rt/Placeholders",
+                "isPlaceholder",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(obj)],
+            )?
+            .z()?;
+        if placeholder {
+            let value = self.decode_value(env, obj, ty)?;
+            Door::Host.refuse_placeholder_arguments(&[value])?;
+            return Err(Fail::Refuse("counted placeholder operand".into()));
+        }
+        Ok(())
+    }
+
     /// The pinned shim classes, checked once per session (`Carriers.isItemValueSurface`).
     fn item_value_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
         if let Some(known) = self.item_values.surface {
@@ -603,8 +630,7 @@ impl State {
                 if !self.is_instance_of(env, &arg, &ty[1..ty.len() - 1])? {
                     return Err(Fail::Refuse("invalid record operand".into()));
                 }
-                let value = self.decode_value(env, &arg, ty)?;
-                Door::Host.refuse_placeholder_arguments(&[value])?;
+                self.refuse_placeholder_object(env, &arg, ty)?;
                 return Ok(JValueOwned::Object(arg));
             }
         };
@@ -744,8 +770,7 @@ impl State {
             if armor_type.is_null() || !self.is_instance_of(env, &armor_type, ARMOR_TYPE)? {
                 return Ok(None);
             }
-            let value = self.decode_value(env, &armor_type, &format!("L{ARMOR_TYPE};"))?;
-            Door::Host.refuse_placeholder_arguments(&[value])?;
+            self.refuse_placeholder_object(env, &armor_type, &format!("L{ARMOR_TYPE};"))?;
             Produced::ItemValue(Call::CreateAttributes {
                 material: env.new_local_ref(recv)?,
                 armor_type,
