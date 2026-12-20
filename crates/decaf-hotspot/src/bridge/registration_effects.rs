@@ -189,7 +189,14 @@ impl State {
         if let Some(route) = self.routes.get(id) {
             self.backend.note_hooked_route_entry(route);
         }
-        if self.backend.host().io_file_unknown("/") {
+        // The runtime's view, which is the one the note reads: the host's own file table only
+        // catches up when the runtime persists into it.
+        if self
+            .backend
+            .session
+            .as_mut()
+            .is_some_and(|session| session.enter().file_epoch().0)
+        {
             FAST_ROUTE_NOTES_DUE.store(false, Ordering::Release);
         }
     }
