@@ -550,9 +550,16 @@ impl HostContext<'_, '_> {
     /// change its declared statics or `getstatic` resolution through it
     /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`]). A duck
     /// Mixin adding a fieldless interface and methods keeps them.
+    ///
+    /// BlockStateProperties is also mixed when a Mixin on a class its
+    /// `<clinit>` builds values from may change them
+    /// ([`bases::keeps_property_values`]).
     pub(super) fn mixed_sources(&self) -> impl Fn(&str) -> bool + '_ {
         move |class| {
             if !self.runtime.host.pack_mixin_configs(class).is_empty() {
+                return true;
+            }
+            if class == PROPERTIES && self.property_values_mixed() {
                 return true;
             }
             let selected = self.runtime.selected_mixins_targeting(class);
@@ -577,6 +584,23 @@ impl HostContext<'_, '_> {
                     .keeps_declared_statics(&lookup, &reach)
             })
         }
+    }
+
+    /// Whether a Mixin on a class BlockStateProperties builds its values from
+    /// ([`bases::PROPERTY_VALUE_CLASSES`]) may change those values.
+    fn property_values_mixed(&self) -> bool {
+        let lookup = |name: &str| self.runtime.class(name);
+        bases::PROPERTY_VALUE_CLASSES.iter().any(|&class| {
+            if !self.runtime.host.pack_mixin_configs(class).is_empty() {
+                return true;
+            }
+            let selected = self.runtime.selected_mixins_targeting(class);
+            // An index entry with no class Mixin behind it is not readable here.
+            (selected.is_empty() && self.runtime.mixin_woven_into(class))
+                || selected.iter().any(|mixin| {
+                    !bases::keeps_property_values(&crate::runtime::mixin_handlers::summarize(mixin, &lookup))
+                })
+        })
     }
 
     pub fn block_declaration(

@@ -265,6 +265,107 @@ const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (LIQUID_CONTAINER, &[]),
 ];
 
+/// The classes `BlockStateProperties.<clinit>` builds its values from
+/// (javap -c -p 26.3: every `ldc` class, `getstatic` owner and
+/// `invokestatic` owner other than BlockStateProperties and the property
+/// classes). EnumProperty.create takes each enum's values through
+/// `Class.getEnumConstants` (its `values()`) and names each with
+/// `StringRepresentable.getSerializedName`; HORIZONTAL_FACING filters
+/// Direction with `Direction$Plane.test`, which calls `Direction.getAxis`
+/// and `Direction$Axis.getPlane`; ROTATION_16's bound is
+/// `RotationSegment.getMaxSegmentIndex()`. A Mixin on one of these can change
+/// what a captured property holds (review R-P2-2).
+pub(super) const PROPERTY_VALUE_CLASSES: &[&str] = &[
+    "net/minecraft/core/Direction",
+    "net/minecraft/core/Direction$Axis",
+    "net/minecraft/core/Direction$Plane",
+    "net/minecraft/core/FrontAndTop",
+    "net/minecraft/world/level/block/CopperGolemStatueBlock$Pose",
+    "net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerState",
+    "net/minecraft/world/level/block/entity/vault/VaultState",
+    "net/minecraft/world/level/block/state/properties/AttachFace",
+    "net/minecraft/world/level/block/state/properties/BambooLeaves",
+    "net/minecraft/world/level/block/state/properties/BedPart",
+    "net/minecraft/world/level/block/state/properties/BellAttachType",
+    "net/minecraft/world/level/block/state/properties/ChestType",
+    "net/minecraft/world/level/block/state/properties/ComparatorMode",
+    "net/minecraft/world/level/block/state/properties/CreakingHeartState",
+    "net/minecraft/world/level/block/state/properties/DoorHingeSide",
+    "net/minecraft/world/level/block/state/properties/DoubleBlockHalf",
+    "net/minecraft/world/level/block/state/properties/Half",
+    "net/minecraft/world/level/block/state/properties/NoteBlockInstrument",
+    "net/minecraft/world/level/block/state/properties/PistonType",
+    "net/minecraft/world/level/block/state/properties/PotentSulfurState",
+    "net/minecraft/world/level/block/state/properties/RailShape",
+    "net/minecraft/world/level/block/state/properties/RedstoneSide",
+    "net/minecraft/world/level/block/state/properties/RotationSegment",
+    "net/minecraft/world/level/block/state/properties/SculkSensorPhase",
+    "net/minecraft/world/level/block/state/properties/SideChainPart",
+    "net/minecraft/world/level/block/state/properties/SlabType",
+    "net/minecraft/world/level/block/state/properties/SpeleothemThickness",
+    "net/minecraft/world/level/block/state/properties/StairsShape",
+    "net/minecraft/world/level/block/state/properties/StructureMode",
+    "net/minecraft/world/level/block/state/properties/TestBlockMode",
+    "net/minecraft/world/level/block/state/properties/Tilt",
+    "net/minecraft/world/level/block/state/properties/WallSide",
+];
+
+/// The methods of [`PROPERTY_VALUE_CLASSES`] that building the properties
+/// runs (the javap facts above), and the initializers that make the values.
+const PROPERTY_VALUE_METHODS: &[&str] = &[
+    "values",
+    "getSerializedName",
+    "test",
+    "getAxis",
+    "getPlane",
+    "getMaxSegmentIndex",
+    "<clinit>",
+    "<init>",
+];
+
+/// Whether a selected Mixin on a [`PROPERTY_VALUE_CLASSES`] class leaves the
+/// values BlockStateProperties builds as the game's own: a readable summary
+/// with no `@Mutable` and no accessor setter; no handler, overwrite or merged
+/// method that may select one of [`PROPERTY_VALUE_METHODS`] (an unresolved
+/// selector may); its own initializers complete and non-reflective; and no
+/// member storing a field of the target (other than one the Mixin adds) or
+/// an array element read from one. A Lithium-style overwrite of an
+/// unrelated method (`getOpposite`) keeps them.
+pub(super) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::MixinSummary) -> bool {
+    use crate::runtime::mixin_handlers::{FieldKey, Owner, Role};
+    if summary.opaque.is_some() || !summary.mutable.is_empty() {
+        return false;
+    }
+    let target_field = |field: &FieldKey| match &field.owner {
+        Owner::Target => !summary
+            .added_fields
+            .iter()
+            .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
+        Owner::Class(owner) => summary.targets.contains(owner),
+    };
+    summary.members.iter().all(|member| {
+        let effects = &member.effects;
+        if effects.writes.iter().any(target_field)
+            || (effects.array_stores && effects.reads.iter().any(target_field))
+        {
+            return false;
+        }
+        match member.role {
+            Role::Shadow | Role::Invoker => true,
+            Role::Accessor => !member.descriptor.ends_with(")V"),
+            // Named for where they are merged: judged by their bodies.
+            Role::Initializer | Role::StaticInitializer => {
+                effects.complete() && !effects.reflective
+            }
+            _ => !member.selectors.iter().any(|selector| {
+                PROPERTY_VALUE_METHODS
+                    .iter()
+                    .any(|name| selector.may_select(name))
+            }),
+        }
+    })
+}
+
 /// The pinned [`CLINIT_REACH`] fact for `class`, if any.
 pub(super) fn clinit_reach(class: &str) -> Option<crate::runtime::mixin_handlers::ClinitReach> {
     CLINIT_REACH

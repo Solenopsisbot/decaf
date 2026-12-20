@@ -312,7 +312,7 @@ fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
 /// BlockState.
 const GRAPH_CLASSES: [&str; 5] = [BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE];
 
-/// Property and its three subclasses, all final in 26.3 (javap).
+/// Property (abstract) and its three subclasses (final), javap 26.3.
 /// StateDefinition's constructor and its create*States methods call their
 /// getPossibleValues, getName, equals and hashCode, and BooleanProperty /
 /// EnumProperty / IntegerProperty.create shape every vanilla property.
@@ -550,6 +550,10 @@ mod tests {
     /// Game stubs to compile against. Only the Mixin and mod classes go in
     /// the jar; the game classes stay outside, as in a real session.
     const GAME: &[(&str, &str)] = &[
+        (
+            "net/minecraft/core/Direction.java",
+            "package net.minecraft.core; public enum Direction { UP, DOWN; public Direction getOpposite() { return this; } public enum Plane { HORIZONTAL; public boolean test(Direction d) { return true; } } }",
+        ),
         (
             "net/minecraft/world/level/block/state/properties/Property.java",
             "package net.minecraft.world.level.block.state.properties; public abstract class Property<T> {}",
@@ -1122,6 +1126,59 @@ mod tests {
             ),
         ] {
             assert_eq!(graph_for(target, body), Some(graph), "{target}: {body}");
+        }
+    }
+
+    /// Review R-P2-2: BlockStateProperties.<clinit> builds HORIZONTAL_FACING
+    /// with `Direction$Plane.HORIZONTAL` as the filter (javap 26.3), and
+    /// every enum property from its class's `values()`. A Mixin that may
+    /// change those mixes every captured property; one on an unrelated
+    /// method does not.
+    #[test]
+    fn verified_block_property_values_read_their_value_classes() {
+        let mixed = |target: &str, body: &str| -> Option<bool> {
+            let mut session = probe_session(target, body)?;
+            let ctx = session.enter();
+            Some(ctx.mixed_sources()(PROPERTIES))
+        };
+        let (direction, plane) = (
+            "net.minecraft.core.Direction",
+            "net.minecraft.core.Direction.Plane",
+        );
+        let Some(test_hook) = mixed(
+            plane,
+            "@Inject(method = \"test\", at = @At(\"HEAD\"), cancellable = true)\n\
+             private void h(net.minecraft.core.Direction d, CallbackInfo ci) { }",
+        ) else {
+            return;
+        };
+        assert!(test_hook);
+        for (target, body, expect) in [
+            (
+                direction,
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+                 private static void h(CallbackInfo ci) { }",
+                true,
+            ),
+            (
+                direction,
+                "@Inject(method = \"*\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { }",
+                true,
+            ),
+            (
+                plane,
+                "public boolean test(net.minecraft.core.Direction d) { return false; }",
+                true,
+            ),
+            // A Lithium-style overwrite of an unrelated method.
+            (
+                direction,
+                "public net.minecraft.core.Direction getOpposite() { return null; }",
+                false,
+            ),
+        ] {
+            assert_eq!(mixed(target, body), Some(expect), "{target}: {body}");
         }
     }
 }
