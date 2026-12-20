@@ -183,7 +183,58 @@ pub(crate) const RANGED_ATTRIBUTE_METHODS: Methods = Methods {
     compare_to: None,
 };
 
+/// Every 26.3 `BlockItemTags` field: name, block tag id, item tag id. Captured offline (w1220-p1,
+/// JDK 25.0.5 after `Bootstrap.bootStrap`, `unshare -rn`): each record is exactly
+/// `BlockItemTagId.create(...)`, whose two keys are `TagKey.create` results, so both are the
+/// interned keys every equal `TagKey.create` returns.
+const BLOCK_ITEM_TAGS: &str = crate::runtime::vendored_block_item_tags_26_3_tsv::VENDORED_DATA;
+
+/// The captured `(field name, block tag id, item tag id)` row of `BlockItemTags.<name>`.
+fn block_item_tag_ids(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    BLOCK_ITEM_TAGS.lines().find_map(|line| {
+        let mut row = line.split('\t');
+        let field = row.next().filter(|&field| field == name)?;
+        Some((field, row.next()?, row.next()?))
+    })
+}
+
+impl StdHost {
+    /// The 26.3 static record `BlockItemTags.<name>`: the field's own name and its two interned
+    /// `TagKey`s in record component order (`block`, `item`), or `None` for any other name.
+    pub fn block_item_tag(name: &str) -> Option<(&'static str, Value, Value)> {
+        let (field, block, item) = block_item_tag_ids(name)?;
+        let key = |registry: &str, id: &str| {
+            host_ids::tag_key(
+                &host_ids::registry_key_of(registry),
+                &host_ids::identifier_of_text(id),
+                Some(id.to_owned()),
+            )
+        };
+        Some((
+            field,
+            key("minecraft:block", block),
+            key("minecraft:item", item),
+        ))
+    }
+}
+
 pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location: &str) -> bool {
+    // `BlockItemTags` is initialized during bootstrap (bootstrap_clinit_order_26_3), so its
+    // records keep their interned keys strongly reachable for the whole run.
+    if key_registry == "minecraft:root"
+        && matches!(key_location, "minecraft:block" | "minecraft:item")
+        && BLOCK_ITEM_TAGS.lines().any(|line| {
+            let mut row = line.split('\t').skip(1);
+            let (block, item) = (row.next(), row.next());
+            if key_location == "minecraft:block" {
+                block == Some(location)
+            } else {
+                item == Some(location)
+            }
+        })
+    {
+        return true;
+    }
     if key_registry == "minecraft:root" && key_location == "minecraft:block" {
         return matches!(
             location,
@@ -406,4 +457,74 @@ fn illegal(message: &str) -> NativeError {
 
 pub(crate) fn random_new(host: &mut StdHost, class: &str) -> Option<Value> {
     (class == RANGED_ATTRIBUTE).then(|| new_ranged_attribute(host))
+}
+
+#[cfg(test)]
+mod block_item_tag_tests {
+    use super::*;
+
+    #[test]
+    fn block_item_tags_are_the_captured_interned_keys() {
+        assert_eq!(BLOCK_ITEM_TAGS.lines().count(), 83);
+        // Three records pair different ids; the rest share one.
+        assert_eq!(
+            block_item_tag_ids("SIGNS"),
+            Some(("SIGNS", "minecraft:standing_signs", "minecraft:signs"))
+        );
+        assert_eq!(
+            block_item_tag_ids("BUTTONS"),
+            Some(("BUTTONS", "minecraft:buttons", "minecraft:buttons"))
+        );
+        let (field, block, item) = StdHost::block_item_tag("BEE_FOOD").unwrap();
+        assert_eq!(field, "BEE_FOOD");
+        assert_eq!(
+            host_ids::tag_key_parts(&block),
+            Some((
+                "minecraft:root".into(),
+                "minecraft:block".into(),
+                "minecraft:bee_attractive".into()
+            ))
+        );
+        assert_eq!(
+            host_ids::tag_key_parts(&item),
+            Some((
+                "minecraft:root".into(),
+                "minecraft:item".into(),
+                "minecraft:bee_food".into()
+            ))
+        );
+        // The same key `TagKey.create` names, so one handle and one pinned object.
+        assert_eq!(
+            block,
+            host_ids::tag_key(
+                &host_ids::registry_key_of("minecraft:block"),
+                &host_ids::identifier_of_text("minecraft:bee_attractive"),
+                Some("minecraft:bee_attractive".into()),
+            )
+        );
+        assert!(is_static_tag_key(
+            "minecraft:root",
+            "minecraft:block",
+            "minecraft:bee_attractive"
+        ));
+        assert!(is_static_tag_key(
+            "minecraft:root",
+            "minecraft:item",
+            "minecraft:bee_food"
+        ));
+        // Not crossed over: bee_food is only an item tag of this record.
+        assert!(!is_static_tag_key(
+            "minecraft:root",
+            "minecraft:block",
+            "minecraft:bee_food"
+        ));
+        assert!(!is_static_tag_key(
+            "minecraft:root",
+            "minecraft:item",
+            "minecraft:not_a_tag"
+        ));
+        for name in ["NOT_A_FIELD", "", "buttons"] {
+            assert!(StdHost::block_item_tag(name).is_none(), "{name}");
+        }
+    }
 }

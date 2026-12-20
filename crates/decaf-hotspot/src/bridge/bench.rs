@@ -2576,6 +2576,102 @@ mod tests {
 
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn block_item_tag_record_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("block_item_tag_record_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+
+            const KEY: &str = "Lnet/minecraft/tags/TagKey;";
+            fn get<'l>(env: &mut JNIEnv<'l>, name: &str) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    "net/minecraft/tags/BlockItemTags",
+                    format!("$decaf$get${name}"),
+                    "()Lnet/minecraft/tags/BlockItemTagId;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            fn part<'l>(
+                env: &mut JNIEnv<'l>,
+                record: &JObject,
+                accessor: &str,
+            ) -> Result<JObject<'l>, String> {
+                env.call_method(record, accessor, format!("(){KEY}"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))
+            }
+            let rows: Vec<Vec<&str>> =
+                include_str!("../../../horizon-native-java/src/block_item_tags_26_3.tsv")
+                    .lines()
+                    .map(|row| row.split('\t').collect())
+                    .collect();
+            let mut roots: Vec<JObject> = Vec::new();
+            for row in &rows {
+                let first = get(env, row[0])?;
+                let second = get(env, row[0])?;
+                assert!(!is_placeholder(env, &first), "{}", row[0]);
+                // One record per field for the whole run, as in Java.
+                assert!(env.is_same_object(&first, &second).unwrap());
+                assert!(
+                    roots
+                        .iter()
+                        .all(|other| !env.is_same_object(&first, other).unwrap())
+                );
+                let block = part(env, &first, "block")?;
+                let item = part(env, &first, "item")?;
+                assert!(!is_placeholder(env, &block) && !is_placeholder(env, &item));
+                // Same id, different registries: two different interned keys.
+                assert!(!env.is_same_object(&block, &item).unwrap());
+                // The accessor reads the stored component: the same key every time.
+                let again = part(env, &second, "block")?;
+                assert!(env.is_same_object(&block, &again).unwrap());
+                for local in [block, item, again, second] {
+                    env.delete_local_ref(local).unwrap();
+                }
+                roots.push(first);
+            }
+            assert_eq!(roots.len(), 83);
+            // BlockItemTags.DIRT is BlockItemTagId.create("dirt"): its block key is the
+            // interned key BlockTags.DIRT also holds.
+            let dirt = get(env, "DIRT")?;
+            let block = part(env, &dirt, "block")?;
+            let interned = env
+                .call_static_method(
+                    "net/minecraft/tags/BlockTags",
+                    "$decaf$get$DIRT",
+                    format!("(){KEY}"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&block, &interned).unwrap());
+            // SIGNS pairs two different ids.
+            let signs = get(env, "SIGNS")?;
+            let (sb, si) = (part(env, &signs, "block")?, part(env, &signs, "item")?);
+            assert!(!env.is_same_object(&sb, &si).unwrap());
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn wood_record_initializer_identity() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
         let Some((vm, out)) =

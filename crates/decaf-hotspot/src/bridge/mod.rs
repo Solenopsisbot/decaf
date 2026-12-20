@@ -10222,7 +10222,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/tags/TagKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned iff a real static final EntityTypeTags.* field (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
+            "pinned iff vanilla_values::is_static_tag_key: a real static final EntityTypeTags.* field, BlockTags.BLOCKS_MOTION_NO_LEAVES or DIRT, or a key of a captured BlockItemTags record (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
