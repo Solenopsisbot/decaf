@@ -22,6 +22,7 @@
 //!
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
+use horizon_native_java::mixin_handlers::{self, MixinSummary};
 use horizon_native_java::{ClassFile, GameMixins, SelectedRow, Selection};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
@@ -127,35 +128,95 @@ fn lookup_in<'a>(
 /// from the mods' own jars ([`class_file`]): the bytes real Fabric weaves and runs. Neither the
 /// session runtime's copy nor the loader's resource (both can be Decaf's shim rewrite). A
 /// class no mod jar has stays unresolved, and the gates on it stay closed.
+///
+/// Round by round, each Mixin whose summary still asked for a class not read yet is summarized
+/// again once those classes are read; a summary that asked for nothing missing is final (it
+/// depends only on the classes it asked for, which are all read). The selection is then built
+/// once from the final summaries, and again only while that build asks for more classes (the
+/// Mixin classes' own annotations and added interfaces, all read by then in practice). One
+/// line reports the work, for the launch timing.
 fn build(
     env: &mut JNIEnv,
     rows: Vec<SelectedRow>,
     runtime: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Selection, String> {
+    let started = std::time::Instant::now();
+    let mut read_time = std::time::Duration::ZERO;
     let mut classes: BTreeMap<String, Option<ClassFile>> = BTreeMap::new();
-    let mut wanted: BTreeSet<String> = rows
+    let mixins: BTreeSet<String> = rows
         .iter()
         .map(|r| r.mixin.clone())
         .chain(runtime.keys().cloned())
         .collect();
-    for _ in 0..MAX_ROUNDS {
-        wanted.retain(|name| !classes.contains_key(name));
-        for name in std::mem::take(&mut wanted) {
-            let file = class_file(env, &name)?;
-            classes.insert(name, file);
+    let mut summaries: BTreeMap<String, Arc<MixinSummary>> = BTreeMap::new();
+    let mut pending = mixins.clone();
+    let mut wanted = mixins;
+    let mut rounds = 0;
+    while !pending.is_empty() {
+        rounds += 1;
+        if rounds > MAX_ROUNDS {
+            return Err("selected mixin closures did not settle".into());
+        }
+        read_time += read(env, &mut classes, std::mem::take(&mut wanted))?;
+        let mut still = BTreeSet::new();
+        for mixin in pending {
+            let misses = RefCell::new(BTreeSet::new());
+            let summary = mixin_handlers::summarize(&mixin, &lookup_in(&classes, &misses));
+            let misses = misses.into_inner();
+            if misses.is_empty() {
+                summaries.insert(mixin, summary);
+            } else {
+                wanted.extend(misses);
+                still.insert(mixin);
+            }
+        }
+        pending = still;
+    }
+    loop {
+        rounds += 1;
+        if rounds > MAX_ROUNDS {
+            return Err("selected mixin closures did not settle".into());
         }
         let misses = RefCell::new(BTreeSet::new());
         let selection = {
             let lookup = lookup_in(&classes, &misses);
-            Selection::build(rows.clone(), runtime, &lookup)
+            Selection::build_with(rows.clone(), runtime, &lookup, &|mixin| {
+                summaries
+                    .get(mixin)
+                    .cloned()
+                    .unwrap_or_else(|| mixin_handlers::summarize(mixin, &lookup))
+            })
         };
         let misses = misses.into_inner();
         if misses.is_empty() {
+            eprintln!(
+                "decaf: game mixin gate: {} mixins summarized from {} classes in {rounds} rounds, \
+                 {} ms ({} ms reading)",
+                summaries.len(),
+                classes.len(),
+                started.elapsed().as_millis(),
+                read_time.as_millis()
+            );
             return Ok(selection);
         }
-        wanted = misses;
+        read_time += read(env, &mut classes, misses)?;
     }
-    Err("selected mixin closures did not settle".into())
+}
+
+/// Read each of `wanted` not read yet into `classes` ([`class_file`]); the time it took.
+fn read(
+    env: &mut JNIEnv,
+    classes: &mut BTreeMap<String, Option<ClassFile>>,
+    wanted: BTreeSet<String>,
+) -> Result<std::time::Duration, String> {
+    let started = std::time::Instant::now();
+    for name in wanted {
+        if !classes.contains_key(&name) {
+            let file = class_file(env, &name)?;
+            classes.insert(name, file);
+        }
+    }
+    Ok(started.elapsed())
 }
 
 /// The bytes of `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.

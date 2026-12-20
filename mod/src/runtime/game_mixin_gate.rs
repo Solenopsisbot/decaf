@@ -389,6 +389,23 @@ impl Selection {
         runtime: &BTreeMap<String, BTreeSet<String>>,
         lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
     ) -> Self {
+        Self::build_with(rows, runtime, lookup, &|mixin| {
+            mixin_handlers::summarize(mixin, lookup)
+        })
+    }
+
+    /// [`Self::build`] with each Mixin's summary from `summarized`: `mixin_handlers::summarize`
+    /// against the same `lookup`, computed beforehand. The HotSpot launcher reads the classes
+    /// a summary asks for round by round and keeps each summary once nothing it asked is
+    /// missing (`decaf-hotspot` `mixin::game::build`). `summarize`'s own cache holds 4,096
+    /// Mixins and the 198 client selects more (4,259 rows), so rebuilding everything each round
+    /// summarized every Mixin again (the client's `open_ms` went from 2.1 s to 38 s).
+    pub fn build_with<'a>(
+        rows: Vec<SelectedRow>,
+        runtime: &BTreeMap<String, BTreeSet<String>>,
+        lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+        summarized: &dyn Fn(&str) -> Arc<MixinSummary>,
+    ) -> Self {
         let mut merged: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
         for row in &rows {
             let entry = merged
@@ -402,7 +419,7 @@ impl Selection {
         }
         let mut by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>> = BTreeMap::new();
         for (mixin, (mod_id, targets)) in merged {
-            let summary = mixin_handlers::summarize(mixin, lookup);
+            let summary = summarized(mixin);
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
             // The added fields that are static (javap of the Mixin's own flags); `None` for an
             // unreadable class, whose field set is unknown.
