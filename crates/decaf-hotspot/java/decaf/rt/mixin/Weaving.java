@@ -108,14 +108,6 @@ public interface Weaving {
     default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
-     * F1 (horizon-native-java clinit_hooks.rs): the selected Mixins' game selectors as
-     * {@link #gameFileHooks}, but without the whole-owner widening a counted non-builtin
-     * {@code IExtension} forces there. That uncertainty is already counted once per launch
-     * ({@code Extensions#preApply}), so the run is never clean.
-     */
-    default String[] clinitHooks() { return new String[]{"?"}; }
-
-    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another

@@ -12,28 +12,32 @@
 //! codecs for custom ingredients. Lithostitched's `BlockPredicateMixin` wraps
 //! `BlockPredicate.CODEC`.
 //!
-//! The rule: a codec-typed static field is counted, with a placeholder that
-//! names nothing, when a selected Mixin hooks its class's `<clinit>` (any
-//! descriptor), or may touch the whole class (an opaque Mixin: a config
-//! plugin, a non-default refmap, `@Implements`, an unreadable class, a
-//! wildcard selector), or a class tweaker extends the enum.
+//! The rule: a codec-typed static field of a class that any selected Mixin
+//! targets (any member, the whole class, or a class-tweaker enum extension) is
+//! counted, with a placeholder that names nothing. Why any member, not only
+//! `<clinit>`: a `<clinit>` that calls its own class's static helper
+//! (`CODEC = createCodec()`) reads the hooked helper, and the host has no
+//! game bytecode to tell which members `<clinit>` reaches. The cost is a few
+//! counted constants on classes with unrelated hooks.
 //!
-//! The selectors are `Configs.gameFileHooks` without the whole-owner widening
-//! a counted non-builtin `IExtension` forces in the game-file-effects audit
-//! (`Weaving.clinitHooks`). Decaf's policy for an extension that may cancel or
-//! adjust mixins H5a applies is one count per launch
-//! (`Extensions#preApply`), so the run is never clean; widening every target
-//! to its whole class here hid `Identifier`'s and `BlockPos`'s codecs on the
-//! 198 (24 entrypoints lost) for that same uncertainty.
+//! This is the bridge's existing rule for values answered from a class's 26.3
+//! bytecode (`State::mixin_targeted` over `GameMixins.targeted`, wave 1220
+//! P4): any selected Mixin on the class counts the answer. A narrower
+//! `<clinit>`-only rule was tried and rejected. It would hand out vanilla
+//! codecs when a hooked same-class helper builds them. Also, an active
+//! non-builtin Mixin `IExtension` (counted once, at `Extensions#preApply`) runs
+//! on every targeted class in real Fabric and may rewrite its `<clinit>`.
+//! On the 198 pack the whole-class rule costs 24 server entrypoints that read
+//! `Identifier`, `BlockPos` and similar codecs. Getting them back needs each
+//! modelled `<clinit>`'s call closure and the extension's behaviour, not a
+//! narrower selector.
 //!
 //! What this does not see:
 //!
-//! * a Mixin into a method that a modelled `<clinit>` *calls* while it
-//!   initializes, in its own class (`CODEC = createCodec()`) or another (an
-//!   `ExtraCodecs` helper). That needs the 26.3 call closure of each modelled
-//!   `<clinit>`, which the opt-in game-file-effects proofs carry and the
-//!   default launch does not. A hooked method the codec calls when *used* is
-//!   not this module's: that call goes through the host;
+//! * a Mixin into a *different* game class that the hooked owner's
+//!   `<clinit>` calls (an `ExtraCodecs` helper, say). That needs the 26.3
+//!   call closure of each modelled `<clinit>`, which the opt-in
+//!   game-file-effects proofs carry and the default launch does not;
 //! * reads made before the HotSpot loader's `Plan::open`: the resolve-time
 //!   bootstrap pass (`bootstrap_mixins.rs`) and the interpreted config
 //!   plugins keep the vanilla models. Marking those unknown refuses the 198
@@ -41,8 +45,8 @@
 //!   reads `Identifier.CODEC`; an exact gate there needs a superset of the
 //!   declared Mixin targets (plugins' `getMixins` included) at resolve time.
 //!
-//! The selection comes from Java (`FabricClassLoader.selectedGameHooks`)
-//! after Mixin selected every config.
+//! The selection comes from Java (`Configs.gameFileHooks`, the same selectors
+//! the game-file-effects audit uses) after Mixin selected every config.
 //! Before that, while plugins run (`onLoad` and `shouldApplyMixin` are mod
 //! code), it is unknown, and every codec constant is counted. A late
 //! reselection ([`revoke`]) makes it unknown again for the rest of the run.
@@ -80,8 +84,7 @@ pub enum ClinitHooks {
     /// A plan applies but its selection is not known (yet): every codec
     /// constant is hidden.
     Unknown,
-    /// The classes whose `<clinit>` the selected plan may change (internal
-    /// names), read at `generation`.
+    /// The selected plan's targets (internal names), read at `generation`.
     Known {
         owners: BTreeSet<String>,
         generation: u64,
@@ -91,30 +94,20 @@ pub enum ClinitHooks {
 impl ClinitHooks {
     /// The selection from Java's selectors: `"?"` alone is unknown; otherwise
     /// each is `owner` (the whole class) or `owner#member` (a member selector
-    /// such as `<clinit>`, `<clinit>()V` or `foo(I)V`). The whole class and
-    /// `<clinit>` count (module docs); another member does not. A malformed selector makes the whole selection
+    /// such as `<clinit>`, `<clinit>()V` or `foo(I)V`). Only the owner
+    /// matters (module docs). A malformed selector makes the whole selection
     /// unknown rather than dropping it.
     pub fn from_selectors<S: AsRef<str>>(selectors: &[S]) -> Self {
         let mut owners = BTreeSet::new();
         for selector in selectors {
             let selector = selector.as_ref();
-            let (owner, member) = selector
+            let owner = selector
                 .split_once('#')
-                .map_or((selector, None), |(owner, member)| (owner, Some(member)));
-            if owner.is_empty()
-                || owner == "?"
-                || owner.contains('.')
-                || owner != owner.trim()
-                || member.is_some_and(str::is_empty)
-            {
+                .map_or(selector, |(owner, _)| owner);
+            if owner.is_empty() || owner == "?" || owner.contains('.') || owner != owner.trim() {
                 return Self::Unknown;
             }
-            let initializer = member.is_none_or(|member| {
-                member == "*" || member == "<clinit>" || member.starts_with("<clinit>(")
-            });
-            if initializer {
-                owners.insert(owner.to_owned());
-            }
+            owners.insert(owner.to_owned());
         }
         Self::Known {
             owners,
@@ -177,10 +170,9 @@ mod tests {
         ]);
         assert!(hooks.hides(INGREDIENT));
         assert!(hooks.hides("net/minecraft/world/level/block/Blocks"));
-        // The whole class: an opaque Mixin.
+        // Any member of the owner, not only <clinit> (module docs).
+        assert!(hooks.hides("net/minecraft/core/BlockPos"));
         assert!(hooks.hides("net/fabricmc/fabric/impl/lookup/ApiLookupImpl"));
-        // Another member's hook leaves the constants (module docs).
-        assert!(!hooks.hides("net/minecraft/core/BlockPos"));
         assert!(!hooks.hides("net/minecraft/resources/Identifier"));
     }
 

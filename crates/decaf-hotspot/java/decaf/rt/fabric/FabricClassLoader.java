@@ -391,15 +391,14 @@ final class FabricClassLoader extends ModClassLoader {
     /**
      * F1 (horizon-native-java clinit_hooks.rs): every game class the selected plan may have
      * changed, read once after selection: the selected Mixins' targets as
-     * {@code Configs.gameFileHooks} selectors ({@code owner} or {@code owner#member}; without a
-     * counted extension's widening, {@link decaf.rt.mixin.Weaving#clinitHooks}) and the
+     * {@code Configs.gameFileHooks} selectors ({@code owner} or {@code owner#member}) and the
      * owners of class-tweaker enum extensions, which add constants to an enum's static
      * initialization. {@code "?"} when not known. A late reselection revokes it on the Rust side
      * ({@code Bridge.gameFileReselected}); this answers {@code "?"} after one too.
      */
     String[] selectedGameHooks() {
         if (reselected) return new String[]{"?"};
-        String[] hooks = weaving == null ? new String[0] : weaving.clinitHooks();
+        String[] hooks = weaving == null ? new String[0] : weaving.gameFileHooks();
         if (hooks.length == 1 && "?".equals(hooks[0])) return hooks;
         var all = new java.util.TreeSet<>(java.util.Arrays.asList(hooks));
         all.addAll(gameFileTweaks.enums().keySet());
