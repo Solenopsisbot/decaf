@@ -34948,8 +34948,10 @@ impl<H: Host> Runtime<'_, H> {
                     if let Some(answer) = token.as_ref().and_then(|token| token.answer.clone()) {
                         return Ok(Some(answer));
                     }
-                    self.host
-                        .invoke_instance(&callback.target, &object, &values)?;
+                    // w1220 P5 re-check 2 (R1-P1-1): the hooked-answer note, as for the
+                    // static method reference above (`Item.Properties::new` runs the woven
+                    // constructor on a real game).
+                    self.host_invoke_instance_noting_hooks(&callback.target, &object, &values)?;
                     if let Some(token) = token {
                         self.mod_count_after(token, &Value::Void)?;
                     }

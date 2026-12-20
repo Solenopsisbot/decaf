@@ -181,6 +181,23 @@ impl<H: Host> Runtime<'_, H> {
         }
         Ok(value)
     }
+
+    /// w1220 P5 re-check 2 (R1-P1-1): [`Self::host_invoke_noting_hooks`] for a host instance
+    /// call outside `finish_host_call`: a constructor reference to a class outside the jar
+    /// (`GameClass::new`), which runs the host's `<init>` on a fresh object.
+    pub(crate) fn host_invoke_instance_noting_hooks(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let before = self.host.counted_unknown_calls();
+        let value = self.host.invoke_instance(r, receiver, args)?;
+        if self.host.counted_unknown_calls() == before {
+            self.note_game_mixin_hooked_answer(r);
+        }
+        Ok(value)
+    }
 }
 
 /// Settle what the selected game-target Mixins hook (module docs): `changes` is the embedder's

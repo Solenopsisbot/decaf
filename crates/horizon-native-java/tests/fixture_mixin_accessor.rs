@@ -476,6 +476,16 @@ public final class Identifier {
 }
 "#,
     );
+    // w1220 P5 re-check 2 (R1-P1-1): a game class the host builds itself, without counting, for
+    // a constructor reference (`render_math.rs`: `PoseStack.<init>()V` on its own handle).
+    sources.insert(
+        "com/mojang/blaze3d/vertex/PoseStack.java",
+        r#"package com.mojang.blaze3d.vertex;
+public final class PoseStack {
+    public PoseStack() {}
+}
+"#,
+    );
     sources.insert(
         "demo/IdentifierInvoker.java",
         r#"package demo;
@@ -494,13 +504,20 @@ public interface IdentifierInvoker {
         "demoprobe/Main.java",
         r#"package demoprobe;
 import demo.IdentifierInvoker;
+import com.mojang.blaze3d.vertex.PoseStack;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import net.minecraft.resources.Identifier;
 public final class Main {
     public static String viaInvoker() { IdentifierInvoker.callMake("demo", "x"); return "done"; }
     public static String viaReference() {
         BiFunction<String, String, Identifier> make = Identifier::fromNamespaceAndPath;
         make.apply("demo", "x");
+        return "done";
+    }
+    public static String viaConstructorReference() {
+        Supplier<PoseStack> make = PoseStack::new;
+        make.get();
         return "done";
     }
 }
@@ -514,6 +531,7 @@ public final class Main {
             r#"{"required":true,"package":"demo","mixins":["IdentifierInvoker"]}"#,
         )],
         &[
+            "com/mojang/blaze3d/vertex/PoseStack.class",
             "net/minecraft/resources/Identifier.class",
             "org/spongepowered/asm/mixin/Mixin.class",
             "org/spongepowered/asm/mixin/gen/Accessor.class",
@@ -521,7 +539,22 @@ public final class Main {
         ],
     );
     let jar = NativeJar::from_path(&jar_path).unwrap();
-    for method in ["viaInvoker", "viaReference"] {
+    // Revert proofs, each on its own: answering the static `@Invoker`, the static method
+    // reference or the constructor reference without the note leaves that row's root known.
+    for (method, expected) in [
+        (
+            "viaInvoker",
+            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+        ),
+        (
+            "viaReference",
+            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+        ),
+        (
+            "viaConstructorReference",
+            ("com/mojang/blaze3d/vertex/PoseStack", "<init>"),
+        ),
+    ] {
         let run = |enforced: bool| {
             let mut host = StdHost::new();
             if enforced {
@@ -546,7 +579,7 @@ public final class Main {
         let (cause, _) = hooked.deferred_file_epoch().unwrap();
         assert_eq!(
             (cause.owner.as_str(), cause.name.as_str()),
-            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+            expected,
             "{method}"
         );
         assert!(
