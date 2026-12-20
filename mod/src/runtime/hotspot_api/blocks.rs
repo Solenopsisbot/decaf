@@ -232,10 +232,18 @@ fn small_int(code: &mut &[u8]) -> Option<usize> {
     }
 }
 
+/// Whether a selected Mixin targets a class: the pack map
+/// ([`StdHost::pack_mixin_configs`]) or the runtime's own selection
+/// (`has_mixin_for_target`), which every launch path fills. A property
+/// source on such a class may have a different initializer, a `@Mutable`
+/// shadow or an injected interface, so it is never read as declared.
+pub(super) type Mixed<'a> = &'a dyn Fn(&str) -> bool;
+
 /// Exact javac varargs form of builder.add(P0, ..., Pn). Reject calls
 /// through helpers, missing/duplicate array slots, branches and handlers.
 fn declaration_fields(
     host: &StdHost,
+    mixed: Mixed<'_>,
     classes: &[&ClassFile],
     depth: usize,
     method: &Method,
@@ -273,14 +281,14 @@ fn declaration_fields(
                 .methods
                 .iter()
                 .find(|m| m.name == call.name && m.descriptor == OVERRIDE)?;
-            fields = declaration_fields(host, classes, depth + 1, inherited)?;
+            fields = declaration_fields(host, mixed, classes, depth + 1, inherited)?;
         } else if call.owner == TURTLE_EGG {
             fields = inherited_eggs(host)?;
         } else if let Some(base) =
             bases::base(&call.owner).filter(|base| !base.properties.is_empty())
         {
             // The immediate vanilla super declares exactly these (javap).
-            fields = bases::fields(host, base)?;
+            fields = bases::fields(host, mixed, base)?;
         } else if !vanilla_block_state_definers::is_block_class(&call.owner)
             || vanilla_block_state_definers::adds_properties(&call.owner)
         {
@@ -301,7 +309,7 @@ fn declaration_fields(
             return None;
         }
         let field = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
-        fields.push(property_source(host, classes, class, field)?);
+        fields.push(property_source(host, mixed, classes, class, field)?);
         code = code.strip_prefix(&[0x53])?;
     }
     let add = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
@@ -311,6 +319,7 @@ fn declaration_fields(
 
 fn property_source(
     host: &StdHost,
+    mixed: Mixed<'_>,
     classes: &[&ClassFile],
     class: &ClassFile,
     field: &MethodRef,
@@ -318,7 +327,7 @@ fn property_source(
     if field.owner == PROPERTIES {
         if host.is_neoforge_game_classes()
             || host.linked_classes.contains_key(PROPERTIES)
-            || !host.pack_mixin_configs(PROPERTIES).is_empty()
+            || mixed(PROPERTIES)
         {
             return None;
         }
@@ -341,11 +350,11 @@ fn property_source(
     }
     // An explicit vanilla owner uses exactly the same descriptor, identity
     // and shadow checks as get_static. No additional alias table.
-    if let Some(value) = bases::alias(host, field) {
+    if let Some(value) = bases::alias(host, mixed, field) {
         return Some(PropertySource::Captured(value));
     }
     if !classes.iter().any(|c| c.name == field.owner) {
-        return foreign_source(host, field);
+        return foreign_source(host, mixed, field);
     }
     // A field found on an interface could shadow one on the superclass.
     // Do not treat such a lookup as an inherited class field.
@@ -376,11 +385,11 @@ fn property_source(
             if name == ENTITY_BLOCK {
                 return host.is_neoforge_game_classes()
                     || host.linked_classes.contains_key(ENTITY_BLOCK)
-                    || !host.pack_mixin_configs(ENTITY_BLOCK).is_empty();
+                    || mixed(ENTITY_BLOCK);
             }
             // A linked leaf interface declaring no fields cannot
             // intercept getstatic. Reject unresolved or injected sources.
-            !host.pack_mixin_configs(name).is_empty()
+            mixed(name)
                 || host.linked_classes.get(name).is_none_or(|iface| {
                     !iface.meta.reparsable
                         || iface.name != *name
@@ -403,7 +412,7 @@ fn property_source(
         owner: classes.last()?.super_name.clone(),
         ..field.clone()
     };
-    bases::alias(host, &inherited).map(PropertySource::Captured)
+    bases::alias(host, mixed, &inherited).map(PropertySource::Captured)
 }
 
 /// A shared holder class: `getstatic Holder.P` where `Holder` is a mod class
@@ -413,7 +422,7 @@ fn property_source(
 /// bridge reads, provided the class was already initialized: in the real
 /// game that read would run the holder's initializer, and Decaf runs no mod
 /// code on this path, so the bridge declines an uninitialized holder.
-fn foreign_source(host: &StdHost, field: &MethodRef) -> Option<PropertySource> {
+fn foreign_source(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Option<PropertySource> {
     if [
         "net/minecraft/",
         "com/mojang/",
@@ -430,7 +439,7 @@ fn foreign_source(host: &StdHost, field: &MethodRef) -> Option<PropertySource> {
     let class = host.linked_classes.get(&field.owner)?;
     if !class.meta.reparsable
         || class.name != field.owner
-        || !host.pack_mixin_configs(&field.owner).is_empty()
+        || mixed(&field.owner)
         || !class.fields.iter().any(|f| {
             f.name == field.name && f.descriptor == field.descriptor && f.access & 0x19 == 0x19
         })
@@ -526,6 +535,15 @@ impl HostContext<'_, '_> {
     /// Called after the original constructor route. This never replaces
     /// it, nor on its own promotes a counted vanilla subclass constructor
     /// into an inferred content declaration.
+    /// [`Mixed`] for this session: the pack map or the runtime's selection.
+    /// The configured CLI launch fills only the latter.
+    pub(super) fn mixed_sources(&self) -> impl Fn(&str) -> bool + '_ {
+        move |class| {
+            !self.runtime.host.pack_mixin_configs(class).is_empty()
+                || self.runtime.has_mixin_for_target(class)
+        }
+    }
+
     pub fn block_declaration(
         &self,
         hooks: BlockHooks,
@@ -592,6 +610,7 @@ impl HostContext<'_, '_> {
         {
             return None;
         }
+        let mixed = &self.mixed_sources();
         let fields = if selected.is_none()
             && !classes.is_empty()
             && let Some(base) = bases::base(&ctor.owner)
@@ -599,7 +618,7 @@ impl HostContext<'_, '_> {
             // The entire linked superclass chain inherits the base's own
             // definition. Selected handlers on Block and the graph classes
             // were proved unable to replace it ([`BlockHooks`]).
-            bases::fields(self.runtime.host, base)?
+            bases::fields(self.runtime.host, mixed, base)?
         } else if ctor.owner == FENCE {
             if classes.is_empty() || selected.is_some() {
                 return None;
@@ -607,7 +626,7 @@ impl HostContext<'_, '_> {
             inherited_fence(self.runtime.host)?
         } else {
             let (depth, method) = selected?;
-            declaration_fields(self.runtime.host, &classes, depth, method)?
+            declaration_fields(self.runtime.host, mixed, &classes, depth, method)?
         };
         Some(BlockDeclaration {
             register_hook: hooks.register,
@@ -1018,6 +1037,11 @@ fn verified_block_copper_chests_use_registry_identity() {
 mod tests {
     use super::*;
 
+    /// The pack-map half of [`Mixed`], for tests without a runtime.
+    fn pack(host: &StdHost) -> impl Fn(&str) -> bool + '_ {
+        |class| !host.pack_mixin_configs(class).is_empty()
+    }
+
     fn property(field: &str) -> Value {
         Value::Host(HostRef::new(HostKind::BlockStateProperty, field))
     }
@@ -1064,7 +1088,7 @@ mod tests {
         let alias = member(parent, "FACING", prop);
         let inherited = member(&class.name, "FACING", prop);
         let lookup = |host: &StdHost, class: &ClassFile, field: &MethodRef| {
-            property_source(host, &[class], class, field)
+            property_source(host, &pack(host), &[class], class, field)
         };
         for source in [&alias, &inherited] {
             assert!(
@@ -1451,7 +1475,7 @@ mod tests {
                 declaration.vanilla_base = base.into();
                 declaration.register_hook = hooked;
                 let pinned = bases::base(base).unwrap();
-                declaration.fields = bases::fields(&host, pinned).unwrap();
+                declaration.fields = bases::fields(&host, &pack(&host), pinned).unwrap();
                 let values: Vec<_> = pinned.properties.iter().map(|p| property(p)).collect();
                 assert!(declaration.finish(&mut host, &values), "{base}");
                 let block = Value::Host(host.jvm_block_owners[owner].block.clone());
@@ -1534,7 +1558,7 @@ mod tests {
                 &format!("Lnet/minecraft/world/level/block/state/properties/{desc};"),
             );
             assert_eq!(
-                bases::alias(&host, &field_ref),
+                bases::alias(&host, &pack(&host), &field_ref),
                 Some(property(field)),
                 "{owner}.{name}"
             );
@@ -1543,12 +1567,23 @@ mod tests {
                 name,
                 "Lnet/minecraft/world/level/block/state/properties/Property;",
             );
-            assert_eq!(bases::alias(&host, &wrong), None);
+            assert_eq!(bases::alias(&host, &pack(&host), &wrong), None);
             let mixed = StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
                 owner.into(),
                 vec![("test".into(), true)],
             )]));
-            assert_eq!(bases::alias(&mixed, &field_ref), None, "{owner}.{name}");
+            assert_eq!(
+                bases::alias(&mixed, &pack(&mixed), &field_ref),
+                None,
+                "{owner}.{name}"
+            );
+            // The runtime's own selection, which the CLI launch fills while
+            // the pack map stays empty, refuses the same alias: the class
+            // itself, its vanilla source or BlockStateProperties.
+            for class in [owner, PROPERTIES] {
+                let live = |c: &str| c == class;
+                assert_eq!(bases::alias(&host, &live, &field_ref), None, "{class}");
+            }
         }
     }
 
@@ -1595,7 +1630,13 @@ mod tests {
             meta: ClassParsedMeta::default(),
         });
         let lookup = |host: &StdHost, owner: &str, name: &str, desc: &str| {
-            property_source(host, &[&block], &block, &member(owner, name, desc))
+            property_source(
+                host,
+                &pack(host),
+                &[&block],
+                &block,
+                &member(owner, name, desc),
+            )
         };
         let shape = member("demo/Holder", "SHAPE", prop);
         assert!(

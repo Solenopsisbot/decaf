@@ -140,24 +140,25 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
 /// descriptor, Fabric game classes, and neither the alias's owner, the class
 /// it copies, nor BlockStateProperties replaced by a jar or targeted by a
 /// selected Mixin configuration.
-pub(super) fn alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
+pub(super) fn alias(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Option<Value> {
     if let Some(value) = host.block_property_alias(field) {
-        return Some(value);
+        return (!mixed(&field.owner) && !mixed(PROPERTIES)).then_some(value);
     }
     let &(owner, _, descriptor, source, name) = ALIASES
         .iter()
         .find(|row| row.0 == field.owner && row.1 == field.name)?;
     if field.descriptor != descriptor
         || host.is_neoforge_game_classes()
-        || [owner, source, PROPERTIES].iter().any(|&class| {
-            host.linked_classes.contains_key(class) || !host.pack_mixin_configs(class).is_empty()
-        })
+        || [owner, source, PROPERTIES]
+            .iter()
+            .any(|&class| host.linked_classes.contains_key(class) || mixed(class))
     {
         return None;
     }
     if source != PROPERTIES {
         return alias(
             host,
+            mixed,
             &MethodRef {
                 owner: source.into(),
                 name: name.into(),
@@ -171,16 +172,16 @@ pub(super) fn alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
 }
 
 /// The base's own properties as captured sources, in declaration order.
-pub(super) fn fields(host: &StdHost, base: &Base) -> Option<Vec<PropertySource>> {
+pub(super) fn fields(host: &StdHost, mixed: Mixed<'_>, base: &Base) -> Option<Vec<PropertySource>> {
     base.properties
         .iter()
         .map(|&name| {
             StdHost::typed_property_class(name)?;
             if host.is_neoforge_game_classes()
                 || host.linked_classes.contains_key(PROPERTIES)
-                || !host.pack_mixin_configs(PROPERTIES).is_empty()
+                || mixed(PROPERTIES)
                 || host.linked_classes.contains_key(base.class)
-                || !host.pack_mixin_configs(base.class).is_empty()
+                || mixed(base.class)
             {
                 return None;
             }

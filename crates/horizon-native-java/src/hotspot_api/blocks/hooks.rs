@@ -436,6 +436,10 @@ mod tests {
             "package net.minecraft.world.level.block.state.properties; public final class IntegerProperty extends Property<Integer> { public static IntegerProperty create(String n, int a, int b) { return null; } }",
         ),
         (
+            "net/minecraft/world/level/block/state/properties/BlockStateProperties.java",
+            "package net.minecraft.world.level.block.state.properties; public final class BlockStateProperties { public static void touch() {} }",
+        ),
+        (
             "net/minecraft/world/level/block/state/StateDefinition.java",
             "package net.minecraft.world.level.block.state; public class StateDefinition<O, S> {}",
         ),
@@ -473,11 +477,12 @@ mod tests {
         ),
     ];
 
-    /// Block hooks for one Mixin body on Block, in a session whose jar holds
-    /// the Mixin, its config and the mod classes.
-    fn hooks_for(body: &str) -> Option<(BlockHooks, usize)> {
+    /// A session whose jar holds one Mixin body on `target` (a class
+    /// literal), its config and the mod classes. Its host's pack map is
+    /// empty, as on the configured CLI launch.
+    fn probe_session(target: &str, body: &str) -> Option<HostSession> {
         let source =
-            format!("{HEADER}@Mixin(Block.class)\npublic abstract class Probe {{\n{body}\n}}\n");
+            format!("{HEADER}@Mixin({target}.class)\npublic abstract class Probe {{\n{body}\n}}\n");
         let mut sources: Vec<(&str, &str)> = GAME.to_vec();
         sources.extend_from_slice(MOD);
         sources.push(("demo/Probe.java", &source));
@@ -506,11 +511,16 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         let jar = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
-        let mut session = HostSession::new(
+        Some(HostSession::new(
             jar,
             StdHost::with_counted_history(),
             std::sync::Arc::new(Routes::default()),
-        );
+        ))
+    }
+
+    /// Block hooks for one Mixin body on Block.
+    fn hooks_for(body: &str) -> Option<(BlockHooks, usize)> {
+        let mut session = probe_session("Block", body)?;
         let mut ctx = session.enter();
         assert!(ctx.runtime.has_mixin_for_target(BLOCK_CLASS));
         let ctor = MethodRef {
@@ -521,6 +531,40 @@ mod tests {
         let hooks = ctx.block_hooks(&ctor, &[]).unwrap();
         let counted = ctx.host().unknown_host_call_count();
         Some((hooks, counted))
+    }
+
+    #[test]
+    fn verified_block_property_sources_read_the_runtime_mixin_selection() {
+        // The configured CLI launch leaves the pack map empty; only the
+        // runtime's selection names a Mixin on a property source class.
+        let Some(mut session) = probe_session(
+            "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+            "",
+        ) else {
+            return;
+        };
+        let ctx = session.enter();
+        assert!(ctx.runtime.host.pack_mixin_configs(PROPERTIES).is_empty());
+        let mixed = ctx.mixed_sources();
+        assert!(mixed(PROPERTIES));
+        assert!(!mixed(super::bases::DOOR));
+        let facing = MethodRef {
+            owner: super::bases::DOOR.into(),
+            name: "FACING".into(),
+            descriptor: "Lnet/minecraft/world/level/block/state/properties/EnumProperty;".into(),
+        };
+        let host: &StdHost = &*ctx.runtime.host;
+        assert_eq!(
+            super::bases::alias(host, &|_: &str| false, &facing),
+            Some(Value::Host(HostRef::new(
+                HostKind::BlockStateProperty,
+                "HORIZONTAL_FACING"
+            )))
+        );
+        assert_eq!(super::bases::alias(host, &mixed, &facing), None);
+        let chain = super::bases::base(super::bases::CHAIN).unwrap();
+        assert!(super::bases::fields(host, &|_: &str| false, chain).is_some());
+        assert!(super::bases::fields(host, &mixed, chain).is_none());
     }
 
     #[test]
