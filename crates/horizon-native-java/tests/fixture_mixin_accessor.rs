@@ -16,7 +16,7 @@
 mod scratch;
 
 use horizon_native_java::{
-    MixinAccessorKind, MixinSide, MixinSkipReason, NativeJar, StdHost, Value,
+    HostKind, HostRef, MixinAccessorKind, MixinSide, MixinSkipReason, NativeJar, StdHost, Value,
 };
 use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
 use zip::write::SimpleFileOptions;
@@ -595,9 +595,10 @@ public final class Main {
 /// row marks the file root with the expected cause and counts nothing; a host without the rule
 /// keeps the root known. The rows: a model's answer for a game call site (`Optionull.orElse`,
 /// `optionull.rs`) and its throw, a JDK call on a game `Class` constant directly and through a
-/// method reference (`invoke_callback`), a write to a game static, and a jar class whose
-/// superclass or superinterface is a game class (its `<clinit>`). Revert: removing one noting
-/// point leaves its rows' roots known, or names the next point's cause instead.
+/// method reference (`invoke_callback`), a JDK call on a game object the host made, a write to
+/// a game static, and a jar class whose superclass or superinterface is a game class (its
+/// `<clinit>`). Revert: removing one noting point leaves its rows' roots known, or names the
+/// next point's cause instead.
 #[test]
 fn runtime_answers_of_game_members_follow_the_hooked_rule() {
     let mut sources = BTreeMap::new();
@@ -658,6 +659,7 @@ public final class Main {
         }
     }
     public static String viaClassValue() { DemoThing.class.getName(); return "done"; }
+    public static String viaGameObject(Object id) { id.getClass(); return "done"; }
     public static String viaCallbackValue() {
         Function<Class<?>, String> name = Class::getName;
         name.apply(DemoThing.class);
@@ -687,6 +689,13 @@ public final class Main {
         ("viaModelThrow", ("net/minecraft/Optionull", "orElse")),
         ("viaClassValue", ("net/minecraft/world/DemoThing", value_of)),
         (
+            "viaGameObject",
+            (
+                "net/minecraft/resources/Identifier",
+                "<value of java/lang/Object#getClass>",
+            ),
+        ),
+        (
             "viaCallbackValue",
             ("net/minecraft/world/DemoThing", value_of),
         ),
@@ -708,12 +717,22 @@ public final class Main {
             if enforced {
                 host.enforce_game_mixin_hooks();
             }
+            // `viaGameObject`'s argument is an `Identifier` the host made (`host_ids.rs`).
+            let (descriptor, args) = if method == "viaGameObject" {
+                (
+                    "(Ljava/lang/Object;)Ljava/lang/String;",
+                    vec![Value::Host(HostRef::new(HostKind::Identifier, "demo:x"))],
+                )
+            } else {
+                ("()Ljava/lang/String;", Vec::new())
+            };
             let result = jar
-                .invoke_method(
+                .invoke_method_with_args(
                     "demoprobe/Main",
                     method,
-                    "()Ljava/lang/String;",
+                    descriptor,
                     None,
+                    &args,
                     &mut host,
                 )
                 .unwrap();
