@@ -282,7 +282,10 @@ impl BlockHooks {
 /// Whether a selected member may store `Block.defaultBlockState` or call
 /// `registerDefaultState` ([`BlockHooks::bodies`]): an accessor setter or an
 /// invoker naming them (mod code may call either at any time), or a body
-/// whose closure stores the field or names the method.
+/// whose closure stores the field or names the method, or is incomplete or
+/// reflective (the summary contract: "may do anything"; a virtual call into
+/// a mod Block subclass may reach `registerDefaultState`, a MethodHandle or
+/// `Unsafe` may store the field).
 fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
     match member.role {
         Role::Shadow => false,
@@ -295,7 +298,9 @@ fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
             .iter()
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
-            member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
+            !member.effects.complete()
+                || member.effects.reflective
+                || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
         }
     }
@@ -610,6 +615,10 @@ mod tests {
             "package demo; public class ModBlock extends net.minecraft.world.level.block.Block { }",
         ),
         (
+            "demo/Resettable.java",
+            "package demo; public interface Resettable { void reset(); }",
+        ),
+        (
             "demo/Layers.java",
             "package demo; public interface Layers { net.minecraft.world.level.block.state.properties.IntegerProperty LAYERS = net.minecraft.world.level.block.state.properties.IntegerProperty.create(\"layers\", 0, 8); }",
         ),
@@ -812,10 +821,19 @@ mod tests {
         };
         assert!(hooks.graph);
         // The same reflection on a gameplay method runs only when that method
-        // does, like any other mod code: not a definition hook.
+        // does: not a definition hook, but it may replace the default then
+        // (review R-P2-1), so default reads count.
         let (hooks, counted) = hooks_for(
             "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
              private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
+        )
+        .unwrap();
+        assert!(!hooks.graph && hooks.register);
+        assert_eq!(counted, 1);
+        // A known gameplay body does not.
+        let (hooks, counted) = hooks_for(
+            "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { Counter.bump(); }",
         )
         .unwrap();
         assert!(!hooks.graph && !hooks.register);
@@ -949,6 +967,15 @@ mod tests {
             };
             assert!(hooks.graph || hooks.register, "{body}: {hooks:?}");
         }
+        // Review R-P2-1: an incomplete closure (a virtual call into mod code,
+        // which a mod Block subclass may answer with registerDefaultState)
+        // may do the same.
+        let (hooks, _) = hooks_for(
+            "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
+        )
+        .unwrap();
+        assert!(!hooks.graph && hooks.register);
         // An accessor setter or an invoker lets mod code do the same at any
         // time; a getter does not.
         for (body, register) in [
