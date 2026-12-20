@@ -3902,7 +3902,8 @@ public class WorkerReport {
                 .unwrap();
             seen.into_inner().unwrap()
         };
-        let late_key = "bridge: hotspot: late mod-thread event: late-worker".to_string();
+        let late_key =
+            "bridge: hotspot: late mod-thread event (reportmod): late-worker".to_string();
         let outlived = ("hotspot#mod thread outlived session()V".to_string(), 1);
         if late {
             // The embedded owner's entrypoint boundary closes attribution windows only

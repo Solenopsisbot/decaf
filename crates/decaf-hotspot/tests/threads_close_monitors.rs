@@ -1322,7 +1322,7 @@ fn embedded(mode: &str) {
             assert_eq!(late.len(), 1, "{late:?}");
             assert_eq!(late[0].mod_ids, ["a", "b"]);
             assert!(late[0].post_close && late[0].counted, "{late:?}");
-            let key = "bridge: hotspot: late mod-thread event: count: java/lang/Thread#isDaemon()Z";
+            let key = "bridge: hotspot: late mod-thread event (a, b): count: java/lang/Thread#isDaemon()Z";
             let before = total(&mut env);
             for expected in [1, 0] {
                 let slot = std::cell::RefCell::new(None);
