@@ -165,6 +165,8 @@ mod interface_mixins;
 mod io_epoch;
 mod io_text;
 pub use interface_mixins::MixinInterfacePlan;
+/// w1220 P5 stage 1.3: the opt-in first-mark ladder (`io_epoch::ladder`).
+pub use io_epoch::ladder as epoch_ladder;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
 mod food_builder;
@@ -4333,6 +4335,15 @@ pub trait Host {
         0
     }
 
+    /// w1220 P5 stage 1.2: whether the counts `r` added since `before` total counted calls are
+    /// exactly the declaration omissions of the one registration it recorded, on a host whose
+    /// embedder accounts for a registration's own effects itself
+    /// (`StdHost::enforce_registration_effects`). The runtime then leaves the epoch to that
+    /// embedder for this call. Every other host: never.
+    fn declaration_omissions_only(&self, _r: &MethodRef, _before: usize) -> bool {
+        false
+    }
+
     /// The latest reference-producing counted call after `before` total calls,
     /// for a runtime model that builds its own neutral reference result.
     #[doc(hidden)]
@@ -4993,6 +5004,24 @@ pub struct StdHost {
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
     block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
     root_add_hooks_exposed: bool,
+    /// w1220 P5: the ids of the non-root registries whose Fabric entry-added event has been
+    /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
+    /// have been registered on it since, and real Fabric runs those listeners inside every
+    /// later `Registry.register` of that registry. Static registry ids, no heap value.
+    registry_add_hooks: BTreeSet<String>,
+    /// w1220 P5: how many of `unknown_host_calls` were declaration omissions counted by
+    /// [`Self::registry_register`] after it had modelled the registration: a value the typed
+    /// declaration exported to the loader cannot carry, or a builder record whose declared
+    /// facets are unknown (`count_declaration_omission`). A plain counter.
+    declaration_omissions: u64,
+    /// w1220 P5: the embedder (decaf-hotspot's bridge) marks the file root for a
+    /// registration's own Fabric effects itself (`bridge/registration_effects.rs`), so a
+    /// registration that counted only declaration omissions need not
+    /// ([`Host::declaration_omissions_only`]). Off for the interpreter, which has no such rule.
+    registration_effects_enforced: bool,
+    /// w1220 P5: the last recorded registration's `(counted before, counted after,
+    /// declaration omissions in between)`, for [`Host::declaration_omissions_only`].
+    last_registration_counts: Option<(usize, usize, u64)>,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5497,6 +5526,10 @@ impl StdHost {
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
+            registry_add_hooks: BTreeSet::new(),
+            declaration_omissions: 0,
+            registration_effects_enforced: false,
+            last_registration_counts: None,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -8975,6 +9008,9 @@ impl StdHost {
         {
             return None;
         }
+        // w1220 P5: the counts this registration adds, for `Host::declaration_omissions_only`.
+        let counted_at_start = self.unknown_host_calls.total();
+        let omissions_at_start = self.declaration_omissions;
         // The root's entries are not part of the id-indexed jar registry
         // table. Count root writes before recording any side effects.
         if receiver
@@ -9079,7 +9115,7 @@ impl StdHost {
             // nothing, and is counted: a declaration with the template's default there would be
             // content the mod never declared (review16 R1).
             if let Some(unknown) = self.undeclarable_builder_record(registry, &value) {
-                self.unknown_host_calls.count(unknown);
+                self.count_declaration_omission(unknown);
             }
             self.inferred_declaration(registry, &value)
         };
@@ -9099,7 +9135,7 @@ impl StdHost {
             // inference has no inferred block here.
             for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
                 if row.uncarried() & (1 << index) != 0 {
-                    self.unknown_host_calls.count(key);
+                    self.count_declaration_omission(key);
                 }
             }
         }
@@ -9109,6 +9145,11 @@ impl StdHost {
             value: value.clone(),
             declaration,
         });
+        self.last_registration_counts = Some((
+            counted_at_start,
+            self.unknown_host_calls.total(),
+            self.declaration_omissions - omissions_at_start,
+        ));
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
@@ -9759,7 +9800,7 @@ impl StdHost {
         }
         for (kind, key) in uncarried::KEYS {
             if kinds & kind != 0 {
-                self.unknown_host_calls.count(key);
+                self.count_declaration_omission(key);
             }
         }
     }
@@ -9784,7 +9825,7 @@ impl StdHost {
             return;
         }
         if !properties.contains_key(LORE_SETTING) {
-            self.unknown_host_calls.count(LORE_UNENCODED);
+            self.count_declaration_omission(LORE_UNENCODED);
         }
     }
 
@@ -10956,6 +10997,26 @@ impl Host for StdHost {
 
     fn counted_unknown_calls(&self) -> usize {
         self.unknown_host_call_count()
+    }
+
+    fn declaration_omissions_only(&self, r: &MethodRef, before: usize) -> bool {
+        self.registration_effects_enforced
+            && self.real_fabric_selection
+            && matches!(
+                r.owner.as_str(),
+                "net/minecraft/core/Registry"
+                    | "net/minecraft/core/MappedRegistry"
+                    | "net/minecraft/core/DefaultedMappedRegistry"
+            )
+            && matches!(r.name.as_str(), "register" | "registerForHolder")
+            && self
+                .last_registration_counts
+                .is_some_and(|(start, end, omitted)| {
+                    start == before
+                        && end == self.unknown_host_call_count()
+                        && end > start
+                        && u64::try_from(end - start).is_ok_and(|added| added == omitted)
+                })
     }
 
     fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
@@ -38869,6 +38930,16 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Mark `path` itself unknown ([`Self::io_unknown_path_key`]).
     pub(crate) fn io_mark_path_unknown(&mut self, path: &str) {
+        // w1220 P5: a root mark no counted call names is a ladder transition of its own
+        // (`io_epoch::ladder`). `io_set_epoch` records its cause and inserts directly.
+        if path == "/" && !self.io_file_unknown("/") {
+            io_epoch::ladder::note_direct();
+        }
+        self.io_insert_unknown_path(path);
+    }
+
+    /// [`Self::io_mark_path_unknown`] without the ladder's direct-mark note.
+    pub(crate) fn io_insert_unknown_path(&mut self, path: &str) {
         let path = if path.len() > 1 {
             path.trim_end_matches('/')
         } else {
@@ -46135,6 +46206,31 @@ impl<H: Host> Runtime<'_, H> {
         args: &[Value],
         result: &Value,
     ) {
+        self.post_dispatch_counted_taint_with(
+            r,
+            jar_body,
+            method_counted,
+            taint_receiver,
+            args,
+            result,
+            false,
+        );
+    }
+
+    /// [`Self::post_dispatch_counted_taint`]; `declaration_only` (w1220 P5) skips only the
+    /// file epoch, for [`Host::declaration_omissions_only`]. Every other taint still applies.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn post_dispatch_counted_taint_with(
+        &mut self,
+        r: &MethodRef,
+        jar_body: bool,
+        method_counted: bool,
+        taint_receiver: Option<&Value>,
+        args: &[Value],
+        result: &Value,
+        declaration_only: bool,
+    ) {
         if !jar_body && method_counted {
             self.taint_counted_reachable(r, taint_receiver, args);
             self.taint_counted_collection_result(r, taint_receiver, args, result);
@@ -46147,6 +46243,7 @@ impl<H: Host> Runtime<'_, H> {
         }
         // Round 4, rule 1: a counted call that can touch files sets the epoch.
         if !jar_body
+            && !declaration_only
             && !(method_counted
                 && taint_receiver.is_none()
                 && self.mapper_codec_composition(r, args))
@@ -47873,13 +47970,19 @@ impl<H: Host> Runtime<'_, H> {
         // not make the enclosing model opaque. Keep #705's result marking
         // after taint so an unknown reference cannot hide its mutation edges.
         if self.host.counted_unknown_calls() > unknown_before {
-            self.post_dispatch_counted_taint(
+            // w1220 P5 stage 1.2: a registration that counted only what its typed declaration
+            // cannot carry ran no unknown Java. The embedder that enforces registration
+            // effects marks the root for the registration itself when it must.
+            let declaration_only =
+                !jar_body && self.host.declaration_omissions_only(r, unknown_before);
+            self.post_dispatch_counted_taint_with(
                 r,
                 jar_body,
                 method_counted,
                 taint_receiver,
                 args,
                 &value,
+                declaration_only,
             );
         }
         self.invalidate_static_graph_after_known_call(unknown_before, args);
@@ -72345,6 +72448,96 @@ mandatory = true
             ),
             u::DESCRIPTION
         );
+    }
+
+    /// w1220 P5 stage 1.2: `Host::declaration_omissions_only` answers for exactly the counts
+    /// of the one registration just recorded, and only when every one of them was a
+    /// declaration omission, on an enforcing real-Fabric host. Each assertion fails on its own
+    /// when the condition it covers is dropped.
+    #[test]
+    fn p5_declaration_omissions_only_names_one_registration() {
+        let register = r14_call("net/minecraft/core/Registry", "register", R17_REGISTER);
+        let worn = |real_fabric: bool, enforced: bool| {
+            let mut host = StdHost::new();
+            if real_fabric {
+                host = host.with_real_fabric_selection();
+            }
+            if enforced {
+                host.enforce_registration_effects();
+            }
+            r17_item(
+                &mut host,
+                1,
+                "worn",
+                &[("durability", "I", vec![Value::Int(32)])],
+            );
+            host
+        };
+        let mut host = worn(true, true);
+        assert_eq!(host.unknown_host_call_count(), 1);
+        assert_eq!(host.declaration_omission_count(), 1);
+        assert!(Host::declaration_omissions_only(&host, &register, 0));
+        assert!(
+            !Host::declaration_omissions_only(&host, &register, 1),
+            "the counts before this call are not this registration's"
+        );
+        assert!(
+            !Host::declaration_omissions_only(
+                &host,
+                &r14_call("demo/ModItems", "register", R17_REGISTER),
+                0
+            ),
+            "only Registry.register"
+        );
+        assert!(!Host::declaration_omissions_only(
+            &worn(true, false),
+            &register,
+            0
+        ));
+        assert!(!Host::declaration_omissions_only(
+            &worn(false, true),
+            &register,
+            0
+        ));
+        host.unknown_host_calls
+            .count("demo: a count after the registration");
+        assert!(
+            !Host::declaration_omissions_only(&host, &register, 0),
+            "a count that is no omission"
+        );
+        let mut clean = StdHost::new().with_real_fabric_selection();
+        clean.enforce_registration_effects();
+        r17_item(
+            &mut clean,
+            1,
+            "plain",
+            &[("stacksTo", "I", vec![Value::Int(16)])],
+        );
+        assert_eq!(clean.unknown_host_call_count(), 0);
+        assert!(
+            !Host::declaration_omissions_only(&clean, &register, 0),
+            "nothing counted, nothing to exempt"
+        );
+    }
+
+    /// w1220 P5: handing a registry's entry-added event to Java exposes that registry's hooks
+    /// (by id) and no other's; the root registry keeps its own flag.
+    #[test]
+    fn p5_registry_add_hooks_are_kept_per_registry() {
+        let mut host = StdHost::new();
+        let sounds = Host::get_static(
+            &mut host,
+            &r14_call(
+                "net/minecraft/core/registries/BuiltInRegistries",
+                "SOUND_EVENT",
+                "Lnet/minecraft/core/Registry;",
+            ),
+        )
+        .unwrap();
+        assert!(!host.registry_add_hooks_exposed("minecraft:sound_event"));
+        host.expose_registry_hooks(&sounds);
+        assert!(host.registry_add_hooks_exposed("minecraft:sound_event"));
+        assert!(!host.registry_add_hooks_exposed("minecraft:item"));
     }
 }
 
