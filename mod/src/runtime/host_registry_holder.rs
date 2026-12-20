@@ -638,10 +638,11 @@ fn registry_membership(host: &StdHost, registry: &str, id: &str) -> Option<bool>
     {
         return Some(true);
     }
-    match host.deferred_register_state(registry, id)? {
-        crate::runtime::host_registry::DeferredState::Registered(_) => Some(true),
-        crate::runtime::host_registry::DeferredState::Unregistered => Some(false),
-        crate::runtime::host_registry::DeferredState::Unknown => None,
+    match host.deferred_register_state(registry, id) {
+        Some(crate::runtime::host_registry::DeferredState::Registered(_)) => Some(true),
+        Some(crate::runtime::host_registry::DeferredState::Unregistered) => Some(false),
+        Some(crate::runtime::host_registry::DeferredState::Unknown) => None,
+        None => host.registry_keys_complete(registry).then_some(false),
     }
 }
 
@@ -681,6 +682,11 @@ fn registry_entry(host: &StdHost, registry: &str, id: &str) -> Entry {
             crate::runtime::host_registry::DeferredState::Unregistered => Entry::Absent,
             crate::runtime::host_registry::DeferredState::Unknown => Entry::Unknown,
         };
+    }
+    // Every key is a captured vanilla entry or an observed row, and neither
+    // holds `id` (`registry_epoch.rs`).
+    if host.registry_keys_complete(registry) {
+        return Entry::Absent;
     }
     Entry::Unknown
 }

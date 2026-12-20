@@ -2153,6 +2153,58 @@ public class Reg {
     );
 }
 
+/// The registry epoch (`registry_epoch.rs`) on a real Fabric API 0.168.0
+/// launch. The loader opens it (the whole Mixin plan is Fabric API's own), but
+/// Fabric API's bootstrap is counted before any mod initializer runs:
+/// `Bootstrap#bootStrap`, `BuiltInRegistries#createContents`/`freeze`, its
+/// own initializers and its game-side Mixin hooks (`BlocksMixin`). Each of
+/// those could have registered entries the host never saw, so the epoch is
+/// closed by the time a mod asks, and a block-registry miss stays counted. The
+/// epoch's exact answer is pinned by the hnj unit tests.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn registry_epoch_is_closed_by_fabric_api_bootstrap_counts() {
+    // The minimal class path stops Fabric API's own initializers earlier.
+    if minimal() {
+        return;
+    }
+    const OPTIONAL: &str = "net/minecraft/core/DefaultedMappedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public class Epoch {
+    public static void probe() {
+        BuiltInRegistries.BLOCK.getOptional(Identifier.fromNamespaceAndPath("epochprobe", "missing"));
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochprobe",
+        None,
+        Some(("fx/Epoch.java", source)),
+        json!({"main":["fx.Epoch::probe"]}),
+    );
+    let main = launch_report(&i, w.path(), "epoch", &i.api, &jar, "main");
+    let failed = main.report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{}", main.report);
+    assert!(
+        failed[0].as_str().unwrap().contains(OPTIONAL),
+        "{}",
+        main.report
+    );
+    assert_eq!(main.counted(OPTIONAL), 1, "{}", main.report);
+    // What closed it: counted bootstrap work ahead of every mod.
+    for member in [
+        "net/minecraft/server/Bootstrap#bootStrap",
+        "net/minecraft/core/registries/BuiltInRegistries#createContents",
+    ] {
+        assert!(main.counted(member) > 0, "{member}: {}", main.report);
+    }
+}
+
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn root_registry_stream() {

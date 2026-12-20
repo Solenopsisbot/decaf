@@ -379,6 +379,7 @@ mod reflect_override;
 mod regex_calls;
 mod regex_matcher;
 mod registry_contents;
+mod registry_epoch;
 mod registry_lookup;
 mod render_math;
 mod sequenced;
@@ -4943,6 +4944,8 @@ pub struct StdHost {
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
     block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
     root_add_hooks_exposed: bool,
+    /// When a built-in registry's miss is exact (`registry_epoch.rs`).
+    registry_epoch: registry_epoch::RegistryEpoch,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5447,6 +5450,7 @@ impl StdHost {
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
+            registry_epoch: Default::default(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
