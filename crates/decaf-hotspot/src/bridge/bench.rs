@@ -926,6 +926,31 @@ mod tests {
                         })
             }));
         }
+        if test == "voxel_shape_for_all_boxes" {
+            // The real `VoxelShape` declares a lambda over commons-lang3's `MutableObject`
+            // (`closestPointTo`); carrier generation reflects over its declared methods, so the
+            // jar must load, as it does in the game's library set. It sits beside the pinned
+            // libraries in the same directory.
+            let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
+            let dir = std::env::split_paths(&libs)
+                .next()
+                .and_then(|path| path.parent().map(Path::to_owned))
+                .unwrap();
+            let lang3 = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("commons-lang3-") && name.ends_with(".jar")
+                        })
+                })
+                .unwrap_or_else(|| {
+                    panic!("no commons-lang3 jar beside the pinned libraries in {dir:?}")
+                });
+            cp.push(lang3);
+        }
         let cp = std::env::join_paths(cp).unwrap();
         let mut config = VmConfig::from_env(cp.to_str().unwrap()).unwrap();
         config

@@ -1491,7 +1491,7 @@ impl HostContext<'_, '_> {
 impl HostContext<'_, '_> {
     /// The context's host, for tests outside this module (wave 1220 P9's shape gate).
     pub(crate) fn host_for_test(&self) -> &StdHost {
-        &self.runtime.host
+        self.runtime.host
     }
 }
 
