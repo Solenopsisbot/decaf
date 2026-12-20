@@ -13,10 +13,9 @@
 //!   selection (w1220-p3's `selected_mixins_targeting` over every jar's configs, the index
 //!   P3's block proofs read). A Mixin either one selects is gated on. The weaver's rows are
 //!   real Mixin's own decision, so they also cover what the runtime index misses (linked
-//!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from
-//!   the runtime's linked classes, or, for a class only the mod loader has (a plugin's
-//!   generated or nested-jar Mixin), from the loader's own bytes (`Service.classBytes`, the
-//!   bytes Mixin reads).
+//!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from the loader's own
+//!   bytes (`Service.classBytes`, the bytes Mixin reads), never from the runtime's rewritten
+//!   copy ([`build`]).
 //!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
@@ -123,8 +122,13 @@ fn lookup_in<'a>(
     }
 }
 
-/// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for:
-/// from the session runtime first, else from the mod loader.
+/// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for
+/// from the mod loader: the bytes Mixin weaves and real Fabric runs. Never the session
+/// runtime's copy: that is Decaf's rewrite (a Mixin's constructor there calls
+/// `decaf/rt/Bridge`), which no summary can follow, so every gate on it would stay closed
+/// (the 198 pack at `8610d6eb8`: fabric-item-api's and fabric-block-api's Properties Mixins
+/// counted every builder setter). A class the loader cannot serve stays unresolved, and the
+/// gates on it stay closed.
 fn build(
     env: &mut JNIEnv,
     rows: Vec<SelectedRow>,
@@ -138,20 +142,8 @@ fn build(
         .collect();
     for _ in 0..MAX_ROUNDS {
         wanted.retain(|name| !classes.contains_key(name));
-        let names: Vec<String> = std::mem::take(&mut wanted).into_iter().collect();
-        let from_runtime = crate::bridge::try_with(|s| {
-            let ctx = s.backend.model_context();
-            names
-                .iter()
-                .map(|name| ctx.runtime_class_file(name))
-                .collect::<Vec<_>>()
-        })
-        .map_err(|e| format!("runtime classes: {e:?}"))?;
-        for (name, file) in names.into_iter().zip(from_runtime) {
-            let file = match file {
-                Some(file) => Some(file),
-                None => class_file(env, &name)?,
-            };
+        for name in std::mem::take(&mut wanted) {
+            let file = class_file(env, &name)?;
             classes.insert(name, file);
         }
         let misses = RefCell::new(BTreeSet::new());
