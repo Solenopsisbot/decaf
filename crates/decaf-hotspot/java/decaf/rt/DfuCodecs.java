@@ -323,6 +323,7 @@ public final class DfuCodecs {
         Object globalPosCodec;
         Object vectorCodec;
         Object uuidNameCodec;
+        Object compoundTagNameCodec;
         Object itemNameCodec;
         Object levelNameCodec;
         Object lootTableNameCodec;
@@ -4636,6 +4637,22 @@ public final class DfuCodecs {
                             codec.getField("INT_STREAM").get(null), unused, unused);
                 }
                 return state.uuidNameCodec.toString();
+            }
+            case "net/minecraft/nbt/CompoundTag" -> {
+                // CompoundTag.<clinit> 6..24 stores
+                // Codec.PASSTHROUGH.comapFlatMap(..) in CODEC. DFU 10.0.21
+                // computes the Codec$2 name eagerly as PASSTHROUGH's name
+                // plus "[comapFlatMapped]", and every read returns that
+                // same String (26.3 oracle under unshare -rn: the name is
+                // "passthrough[comapFlatMapped]", the class Codec$2, and two
+                // reads are ==). Only the name escapes: decode and encode
+                // still hit the counted leaf.
+                if (state.compoundTagNameCodec == null) {
+                    state.compoundTagNameCodec = invokeUnwrapped(
+                            codec.getMethod("comapFlatMap", Function.class, Function.class),
+                            codec.getField("PASSTHROUGH").get(null), unused, unused);
+                }
+                return state.compoundTagNameCodec.toString();
             }
             case "net/minecraft/util/ExtraCodecs" -> {
                 // STRING_RGB_COLOR, 26.3 <clinit> bci 53..76, 221..235,

@@ -8338,6 +8338,37 @@ public class CompoundMappings {{
             "{report}"
         );
     }
+    // The leaf's name is exact. 26.3 under `unshare -rn` (JDK 25.0.5):
+    // `CompoundTag.CODEC` is a `Codec$2` named "passthrough[comapFlatMapped]",
+    // and two reads of the name are the same String. An `EitherCodec` over it
+    // names it eagerly in its own `toString` (lostcities' PaletteEntry
+    // `Codec.either(CompoundTag.CODEC, SNBT).xmap(..)` stopped there). Only
+    // the field reads count.
+    let report = launch(
+        "dfu_map_source_name",
+        r#"
+        String name = CompoundTag.CODEC.toString();
+        if (!"passthrough[comapFlatMapped]".equals(name) || CompoundTag.CODEC.toString() != name)
+            throw new AssertionError("leaf name " + name);
+        Codec<String> text = Codec.STRING;
+        Codec<String> real = Codec.PASSTHROUGH.<String>comapFlatMap(
+            t -> { throw new AssertionError("decode"); },
+            t -> { throw new AssertionError("encode"); });
+        String either = Codec.either(CompoundTag.CODEC, text).toString();
+        if (!Codec.either(real, text).toString().equals(either))
+            throw new AssertionError("either name " + either);
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 1, "{report}");
+    assert!(
+        counts
+            .iter()
+            .any(|(k, n)| k.contains("CompoundTag#CODEC") && *n == 3),
+        "{report}"
+    );
     let changed = s.dir.join(tag).join("changed.txt");
     let mut text = fs::read(&facts).unwrap();
     text.push(b'\n');
@@ -8347,12 +8378,6 @@ public class CompoundMappings {{
     let flat = "com/mojang/serialization/Codec#flatXmap(";
     for (name, code, member, surface) in [
         ("dfu_map_unpinned", "mapped();", tag_codec, &changed),
-        (
-            "dfu_map_source",
-            "CompoundTag.CODEC.toString();",
-            tag_codec,
-            &facts,
-        ),
         (
             "dfu_map_foreign",
             "UUIDUtil.CODEC.<java.util.UUID>xmap(x -> x, x -> x);",
