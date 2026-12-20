@@ -11,18 +11,34 @@
 //!
 //! What is checked, over [`Runtime::selected_mixins_targeting`] (everything real Mixin weaves):
 //!
-//! * any selected Mixin on a geometry class of `net/minecraft/world/phys/shapes` or on `AABB`
-//!   (which `bounds` / `toAabbs` construct) blocks every shape answer, unless it only adds
-//!   accessor/invoker members ([`only_adds_accessors`]); `AABB`'s own members ask only about
-//!   Mixins on `AABB`;
+//! * the geometry rule ([`Runtime::shape_geometry_blocked`]): any selected Mixin on a geometry
+//!   class of `net/minecraft/world/phys/shapes`, on `AABB` (which `bounds` / `toAabbs` construct)
+//!   or on `Direction$Axis` blocks every shape answer, unless it only adds accessor/invoker
+//!   members ([`only_adds_accessors`]); so does a Mixin on `Util` that may touch `pauseInIde` or
+//!   `make`. `AABB`'s own members ask only about Mixins on `AABB` and `Direction$Axis`;
 //! * for `Block`'s static helpers (`box`, `cube`, `column`, reached through `Block` or any vanilla
 //!   subclass as the symbolic owner), a selected Mixin on any class from the owner up to `Block`
-//!   that declares that name and descriptor (an `@Overwrite`, or a static that would take over
-//!   resolution) or names it in any annotation string (an injector selecting it).
+//!   that may touch any of the three ([`may_touch`]: declares the name, or an annotation string
+//!   names it or is a `*` / `/regex/` pattern). `cube` calls `column`, which calls `box`, so one
+//!   Mixin on `box` changes all three;
+//! * for the host's older `getShape` / `getCollisionShape` answers (review P1-3,
+//!   [`Runtime::block_shape_query_blocked`]): the geometry rule, or a selected Mixin on the block's
+//!   class chain up to `BlockBehaviour` or on `BlockStateBase` / `BlockState` that may touch
+//!   either query;
+//! * and a backstop in `HostSession::dispatch`: any host `VoxelShape` an answer hands out while
+//!   the geometry rule is closed is counted instead, whichever producer made it.
+//!
+//! The classes outside the package come from `javap -c` over 26.3's shape classes, following
+//! only the operations the host answers (the wave 1220 P9 review, P2-1): `Direction$Axis.choose`
+//! (`III` through `bounds`/`min`/`max` → `BitSetDiscreteVoxelShape.firstFull`/`lastFull` and
+//! `DiscreteVoxelShape.getSize`; `DDD` through `AABB.min`/`max(Axis)`), `Util.pauseInIde` (the
+//! `join`/`joinUnoptimized` `IllegalArgumentException` path, `ArrayVoxelShape`'s constructor
+//! throw) and `Util.make` (`Shapes.<clinit>`). `AxisCycle`, `Mth` and `Direction` appear only in
+//! `collide`, `findIndex`, `faces`/`edges` and `rotate`, which the host counts.
 //!
 //! The collision contexts in the same package are not geometry and are not checked.
 
-use crate::{AnnotationValue, ClassFile, Host, MethodRef, Runtime};
+use crate::{AnnotationValue, ClassFile, Host, MethodRef, Runtime, Value};
 
 /// The geometry classes of 26.3's `net/minecraft/world/phys/shapes` package (every class of the
 /// package in the 26.3 server jar but the collision contexts, their nested classes and
@@ -59,6 +75,23 @@ const SHAPE_RETURN: &str = ")Lnet/minecraft/world/phys/shapes/VoxelShape;";
 /// every `net/minecraft` class of the server jar found no other declaration of these names
 /// returning `VoxelShape`, so `X.box(...)` resolves to `Block.box` for every subclass `X`).
 const BLOCK_HELPERS: &[&str] = &["box", "cube", "column"];
+/// `Direction$Axis`: `choose(III)` is called by `bounds`/`min`/`max` (through
+/// `BitSetDiscreteVoxelShape.firstFull`/`lastFull` and `DiscreteVoxelShape.getSize`), and
+/// `choose(DDD)` by `AABB.min`/`max(Axis)`.
+const DIRECTION_AXIS: &str = "net/minecraft/core/Direction$Axis";
+/// `Util`: `pauseInIde` (the `join`/`joinUnoptimized` `IllegalArgumentException` path and
+/// `ArrayVoxelShape`'s constructor throw) and `make` (`Shapes.<clinit>`). Only Mixins that may
+/// touch those two are asked: `Util` itself never comes into the shape models.
+const UTIL: &str = "net/minecraft/Util";
+const UTIL_CALLEES: &[&str] = &["pauseInIde", "make"];
+const BLOCK_BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
+const BLOCK_STATE_CLASSES: &[&str] = &[
+    "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase",
+    "net/minecraft/world/level/block/state/BlockState",
+];
+/// The queries the host's older block-shape answers stand for (`getCollisionShape`'s inherited
+/// body calls `state.getShape`, so both names are asked for either).
+const BLOCK_SHAPE_QUERIES: &[&str] = &["getShape", "getCollisionShape"];
 
 /// Whether `m` is a call the shape models answer: a member of a shape geometry class, or one of
 /// `Block`'s static shape helpers through `Block` or a vanilla subclass of it.
@@ -135,28 +168,36 @@ pub(crate) fn only_adds_accessors(class: &ClassFile) -> bool {
     })
 }
 
-/// Whether any annotation value (recursively) is a string containing `name`.
-fn names_in(value: &AnnotationValue, name: &str) -> bool {
+/// Whether any annotation value (recursively) is a string that may select a member named in
+/// `names`: one containing such a name, or a pattern (Mixin selects by `*` wildcards and by
+/// `/regex/`; a pattern need not contain the literal name, so any pattern fails closed).
+fn selects_any(value: &AnnotationValue, names: &[&str]) -> bool {
     match value {
-        AnnotationValue::String(text) => text.as_str().contains(name),
-        AnnotationValue::Array(items) => items.iter().any(|item| names_in(item, name)),
-        AnnotationValue::Annotation(nested) => {
-            nested.values.iter().any(|(_, value)| names_in(value, name))
+        AnnotationValue::String(text) => {
+            let text = text.as_str();
+            text.contains('*') || text.starts_with('/') || names.iter().any(|n| text.contains(n))
         }
+        AnnotationValue::Array(items) => items.iter().any(|item| selects_any(item, names)),
+        AnnotationValue::Annotation(nested) => nested
+            .values
+            .iter()
+            .any(|(_, value)| selects_any(value, names)),
         _ => false,
     }
 }
 
-/// Whether woven Mixin `class` may change static `name(descriptor)` of its target: it declares
-/// that method, or one of its methods carries an annotation whose strings name it.
-fn may_touch_static(class: &ClassFile, name: &str, descriptor: &str) -> bool {
+/// Whether woven Mixin `class` may change a member of its target named in `names`: it declares a
+/// method of such a name (any descriptor: an `@Overwrite`, or a static that would take over
+/// resolution), or one of its methods carries an annotation whose strings may select one
+/// ([`selects_any`]). Accessor interfaces are not exempt here: over-broad, it fails closed.
+fn may_touch(class: &ClassFile, names: &[&str]) -> bool {
     class.methods.iter().any(|method| {
-        (method.name.as_str() == name && method.descriptor.as_str() == descriptor)
+        names.contains(&method.name.as_str())
             || method.annotations.iter().any(|annotation| {
                 annotation
                     .values
                     .iter()
-                    .any(|(_, value)| names_in(value, name))
+                    .any(|(_, value)| selects_any(value, names))
             })
     })
 }
@@ -167,35 +208,117 @@ impl<H: Host> Runtime<'_, H> {
         self.class(&internal)
     }
 
+    /// Whether any selected Mixin on one of `classes` is more than an accessor interface
+    /// ([`only_adds_accessors`]). An unreadable Mixin class counts as more.
+    fn any_rewriting_mixin(&self, classes: &[&str]) -> bool {
+        classes.iter().any(|class| {
+            self.selected_mixins_targeting(class).iter().any(|mixin| {
+                !self
+                    .selected_mixin_class(mixin)
+                    .is_some_and(only_adds_accessors)
+            })
+        })
+    }
+
+    /// Whether any selected Mixin on one of `classes` may change a member named in `names`
+    /// ([`may_touch`]). An unreadable Mixin class counts as one that may.
+    fn any_mixin_touching(&self, classes: &[&str], names: &[&str]) -> bool {
+        classes.iter().any(|class| {
+            self.selected_mixins_targeting(class).iter().any(|mixin| {
+                self.selected_mixin_class(mixin)
+                    .is_none_or(|file| may_touch(file, names))
+            })
+        })
+    }
+
+    /// The geometry rule (module docs): a selected Mixin may rewrite the shape package, `AABB`,
+    /// `Direction$Axis` or the `Util` members the modelled bodies call. Every shape value the host
+    /// holds came out of this package, so this also decides whether such a value may be handed
+    /// out at all ([`crate::hotspot_api`]'s `dispatch` backstop).
+    pub(crate) fn shape_geometry_blocked(&self) -> bool {
+        self.any_rewriting_mixin(SHAPE_GEOMETRY_CLASSES)
+            || self.any_rewriting_mixin(&[DIRECTION_AXIS])
+            || self.any_mixin_touching(&[UTIL], UTIL_CALLEES)
+    }
+
     /// Whether a selected Mixin may make the host's answer for shape call `m` differ from the
     /// real game's (module docs). An unreadable Mixin class counts as one that may.
     pub(crate) fn shape_answer_blocked(&self, m: &MethodRef) -> bool {
-        // `AABB`'s own members read and build only `AABB`s: a Mixin on a shape class does not
-        // reach them, so only Mixins on `AABB` itself are asked.
-        let classes: &[&str] = if m.owner == AABB {
-            &[AABB]
+        // `AABB`'s own members read and build only `AABB`s (and call `Direction$Axis.choose`):
+        // a Mixin on a shape class does not reach them, so only those two classes are asked.
+        let geometry = if m.owner == AABB {
+            self.any_rewriting_mixin(&[AABB, DIRECTION_AXIS])
         } else {
-            SHAPE_GEOMETRY_CLASSES
+            self.shape_geometry_blocked()
         };
-        for class in classes {
-            for mixin in self.selected_mixins_targeting(class) {
-                if !self
-                    .selected_mixin_class(&mixin)
-                    .is_some_and(only_adds_accessors)
-                {
-                    return true;
+        if geometry {
+            return true;
+        }
+        // `cube` calls `column`, which calls `box` (all `invokestatic Block`): a Mixin on any
+        // of the three may change every helper's answer.
+        block_helper_owner(m) && self.any_mixin_touching(&chain_to_block(&m.owner), BLOCK_HELPERS)
+    }
+
+    /// The gate for a host call the runtime makes for bytecode it runs itself (a jar block's
+    /// `getShape` that `BlockStateBase.getShape` invokes, say), which never passes
+    /// `HostSession::dispatch`: a shape call by [`Self::shape_answer_blocked`], and an inherited
+    /// `BlockBehaviour.getShape` on a jar block (the host answers `Shapes.block()`) by
+    /// [`Self::block_shape_query_blocked`]. A runtime with no Mixin class at all answers at
+    /// once, so the interpreter's own runs (which refuse Mixin packs) pay one flag read.
+    pub(crate) fn host_shape_call_blocked(&self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+        if !r.owner.starts_with("net/minecraft/") || !self.has_game_member_mixins() {
+            return false;
+        }
+        if is_shape_call(r) {
+            return self.shape_answer_blocked(r);
+        }
+        r.name == "getShape"
+            && r.descriptor == crate::voxel_shape::GET_SHAPE_DESC
+            && crate::vanilla_block_shapes::inherits_block_behaviour_get_shape(&r.owner)
+            && receiver
+                .and_then(crate::jar_object::object_class)
+                .is_some_and(|class| self.block_shape_query_blocked(&[class, r.owner.as_str()]))
+    }
+
+    /// Wave 1220 P9 review P1-3: whether the host's older answers to `getShape` /
+    /// `getCollisionShape` (`BlockBehaviour`'s inherited bodies, `BlockStateBase.getShape`) may
+    /// differ from the real game's for a block whose class chains are `starts`: the geometry rule
+    /// is closed (they hand out `Shapes.block()` / `Shapes.empty()`, which lithium replaces), or a
+    /// selected Mixin on a class from a start up to `BlockBehaviour`, or on
+    /// `BlockStateBase`/`BlockState`, may touch either query (Kiwi 26.3.2's
+    /// `customization.BlockStateMixin` wraps `Block.getShape` inside `BlockStateBase.getShape`).
+    pub(crate) fn block_shape_query_blocked(&self, starts: &[&str]) -> bool {
+        if self.shape_geometry_blocked() {
+            return true;
+        }
+        let mut classes: Vec<String> = BLOCK_STATE_CLASSES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect();
+        for start in starts {
+            let mut current = (*start).to_owned();
+            // Bounded like the host's own super walks; a chain that leaves the known classes
+            // before `BlockBehaviour` simply ends there.
+            for _ in 0..64 {
+                let next = self
+                    .class(&current)
+                    .map(|file| file.super_name.to_string())
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| {
+                        crate::vanilla_block_use_methods::superclass(&current).map(str::to_owned)
+                    });
+                let done = current == BLOCK_BEHAVIOUR;
+                if !classes.contains(&current) {
+                    classes.push(current);
+                }
+                match next {
+                    Some(next) if !done => current = next,
+                    _ => break,
                 }
             }
         }
-        if !block_helper_owner(m) {
-            return false;
-        }
-        chain_to_block(&m.owner).into_iter().any(|class| {
-            self.selected_mixins_targeting(class).iter().any(|mixin| {
-                self.selected_mixin_class(mixin)
-                    .is_none_or(|file| may_touch_static(file, &m.name, &m.descriptor))
-            })
-        })
+        let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+        self.any_mixin_touching(&classes, BLOCK_SHAPE_QUERIES)
     }
 }
 
@@ -256,8 +379,9 @@ mod tests {
             .map(|_| javac)
     }
 
-    /// A jar holding mixin `demo.mx.<name>` (from `source`), selected by its config.
-    fn mixin_jar(tag: &str, name: &str, source: &str) -> Option<NativeJar> {
+    /// A jar holding mixin `demo.mx.<name>` (from `source`) and a config naming it; the config is
+    /// selected (listed in `fabric.mod.json`) when `selected`.
+    fn mixin_jar_with(tag: &str, name: &str, source: &str, selected: bool) -> Option<NativeJar> {
         let javac = javac()?;
         let root =
             std::env::temp_dir().join(format!("hnj-shape-gate-{tag}-{}", std::process::id()));
@@ -286,14 +410,15 @@ mod tests {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         let config = format!(r#"{{"package":"demo.mx","mixins":["{name}"]}}"#);
+        let fabric_mod: &[u8] = if selected {
+            br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#
+        } else {
+            br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#
+        };
         for (entry, body) in [
             (format!("demo/mx/{name}.class"), bytes),
             ("demo.mixins.json".to_owned(), config.into_bytes()),
-            (
-                "fabric.mod.json".to_owned(),
-                br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#
-                    .to_vec(),
-            ),
+            ("fabric.mod.json".to_owned(), fabric_mod.to_vec()),
         ] {
             zip.start_file(entry, opts).unwrap();
             zip.write_all(&body).unwrap();
@@ -303,43 +428,146 @@ mod tests {
         Some(jar)
     }
 
-    fn box_call(owner: &str) -> MethodRef {
+    fn mixin_jar(tag: &str, name: &str, source: &str) -> Option<NativeJar> {
+        mixin_jar_with(tag, name, source, true)
+    }
+
+    fn shape_call(owner: &str, name: &str, descriptor: &str) -> MethodRef {
         MethodRef {
             owner: owner.into(),
-            name: "box".into(),
-            descriptor: "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
         }
     }
 
     const SHAPES: &str = "net/minecraft/world/phys/shapes/Shapes";
     const BLOCK: &str = "net/minecraft/world/level/block/Block";
     const BASE_ENTITY: &str = "net/minecraft/world/level/block/BaseEntityBlock";
+    const BOX: &str = "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;";
+    const PIXEL_BOX: [f64; 6] = [0.0625, 0.0, 0.0625, 0.9375, 0.875, 0.9375];
 
-    /// For each of `Shapes.box`, `Block.box` and `BaseEntityBlock.box` (a pixel box), whether the
-    /// session answered it with a host shape (`true`) or counted it (`false`).
-    fn answered(jar: NativeJar) -> [bool; 3] {
-        let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+    /// What one session gives under `jar`: for each of `Shapes.box`, `Block.box`,
+    /// `BaseEntityBlock.box`, `Block.cube(D)` and `Block.column(DDD)` (each a pixel box), whether
+    /// it was answered with a host shape (`true`) or counted (`false`); and whether the host's
+    /// older block-shape answers are blocked for a plain `Block` ([`Runtime::block_shape_query_blocked`]).
+    ///
+    /// It also checks, on every jar, the two answers outside the call list that follow the
+    /// geometry rule (`Shapes.box`'s answer): the bridge's varargs `Shapes.or` hook
+    /// (`HostContext::shape_answer_open`, review P1-2) and the `dispatch` backstop (review
+    /// P1-3: `Objects.requireNonNull` handing back a host `Shapes.block()` is counted while the
+    /// rule is closed, and answered unchanged while it is open).
+    fn answered(jar: NativeJar) -> ([bool; 5], bool) {
+        answered_in(jar, StdHost::new())
+    }
+
+    fn answered_in(jar: NativeJar, host: StdHost) -> ([bool; 5], bool) {
+        let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
         let mut ctx = session.enter();
-        [SHAPES, BLOCK, BASE_ENTITY].map(|owner| {
-            let scale = if owner == SHAPES { 1.0 / 16.0 } else { 1.0 };
-            let args = [1.0, 0.0, 1.0, 15.0, 14.0, 15.0].map(|v| Value::Float(v * scale));
+        let calls: [(&str, &str, &str, Vec<f64>, [f64; 6]); 5] = [
+            (
+                SHAPES,
+                "box",
+                BOX,
+                vec![1.0, 0.0, 1.0, 15.0, 14.0, 15.0]
+                    .into_iter()
+                    .map(|v| v / 16.0)
+                    .collect(),
+                PIXEL_BOX,
+            ),
+            (
+                BLOCK,
+                "box",
+                BOX,
+                vec![1.0, 0.0, 1.0, 15.0, 14.0, 15.0],
+                PIXEL_BOX,
+            ),
+            (
+                BASE_ENTITY,
+                "box",
+                BOX,
+                vec![1.0, 0.0, 1.0, 15.0, 14.0, 15.0],
+                PIXEL_BOX,
+            ),
+            // 26.3: `cube(14)` → `cube(14, 14, 14)` → `column(14, 14, 1, 15)` → `box(1, 1, 1, 15, 15, 15)`.
+            (
+                BLOCK,
+                "cube",
+                "(D)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                vec![14.0],
+                [0.0625, 0.0625, 0.0625, 0.9375, 0.9375, 0.9375],
+            ),
+            // `column(14, 0, 14)` → `column(14, 14, 0, 14)` → `box(1, 0, 1, 15, 14, 15)`.
+            (
+                BLOCK,
+                "column",
+                "(DDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                vec![14.0, 0.0, 14.0],
+                PIXEL_BOX,
+            ),
+        ];
+        let answers = calls.map(|(owner, name, descriptor, args, want)| {
+            let args: Vec<Value> = args.into_iter().map(Value::Float).collect();
             let before = ctx.host_for_test().unknown_host_call_count();
-            let answer = ctx.call_member(Access::Static, box_call(owner), None, &args);
+            let answer = ctx.call_member(
+                Access::Static,
+                shape_call(owner, name, descriptor),
+                None,
+                &args,
+            );
             let counted = ctx.host_for_test().unknown_host_call_count() > before;
             match answer {
                 Ok(value) if !counted => {
                     let (class, boxes, _) =
                         voxel_shape_view(ctx.host_for_test(), &value).expect("a host shape");
-                    assert_eq!(class, "ArrayVoxelShape", "{owner}");
-                    assert_eq!(boxes, vec![[0.0625, 0.0, 0.0625, 0.9375, 0.875, 0.9375]]);
+                    assert_eq!(class, "ArrayVoxelShape", "{owner}.{name}");
+                    assert_eq!(boxes, vec![want], "{owner}.{name}");
                     true
                 }
                 _ => {
-                    assert!(counted, "{owner}: not answered and not counted");
+                    assert!(counted, "{owner}.{name}: not answered and not counted");
                     false
                 }
             }
-        })
+        });
+        let geometry_open = answers[0];
+        let or_array = shape_call(
+            SHAPES,
+            "or",
+            "(Lnet/minecraft/world/phys/shapes/VoxelShape;[Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+        );
+        assert_eq!(
+            ctx.shape_answer_open(&or_array),
+            geometry_open,
+            "varargs or"
+        );
+        let block = crate::voxel_shape::block_shape();
+        let before = ctx.host_for_test().unknown_host_call_count();
+        let passed = ctx.call_member(
+            Access::Static,
+            shape_call(
+                "java/util/Objects",
+                "requireNonNull",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            None,
+            std::slice::from_ref(&block),
+        );
+        let counted = ctx.host_for_test().unknown_host_call_count() > before;
+        if geometry_open {
+            assert!(!counted, "backstop counted while the geometry rule is open");
+            assert_eq!(
+                passed.unwrap(),
+                block,
+                "requireNonNull hands the shape back"
+            );
+        } else {
+            assert!(
+                counted,
+                "backstop let a host shape out while the rule is closed"
+            );
+        }
+        let query = ctx.runtime_for_test().block_shape_query_blocked(&[BLOCK]);
+        (answers, query)
     }
 
     fn empty_jar() -> NativeJar {
@@ -351,11 +579,17 @@ mod tests {
         NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap()
     }
 
+    const T: bool = true;
+    const F: bool = false;
+
+    /// Every case but the first needs javac. Without one the test prints the marker below and
+    /// returns after the no-Mixin case; the gates grep for it, because such a run proves nothing
+    /// about Mixins.
     #[test]
     fn w1220_shape_answers_follow_the_selected_mixins() {
-        // No Mixin: all three answered, `BaseEntityBlock.box` resolving to `Block.box`.
-        assert_eq!(answered(empty_jar()), [true, true, true]);
-        let cases: &[(&str, &str, &str, [bool; 3])] = &[
+        // No Mixin: everything answered, `BaseEntityBlock.box` resolving to `Block.box`.
+        assert_eq!(answered(empty_jar()), ([T, T, T, T, T], F));
+        let cases: &[(&str, &str, &str, ([bool; 5], bool))] = &[
             // lithium's shape: a handler on `Shapes.create` counts every shape answer.
             (
                 "shapes-inject",
@@ -363,7 +597,7 @@ mod tests {
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
 @Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
   @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
-                [false, false, false],
+                ([F, F, F, F, F], T),
             ),
             // An accessor-only interface on VoxelShape changes no member: still answered.
             (
@@ -372,7 +606,7 @@ mod tests {
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.gen.*;
 @Mixin(targets = \"net.minecraft.world.phys.shapes.VoxelShape\") public interface VoxelAccess {
   @Accessor(\"shape\") Object getShape(); }",
-                [true, true, true],
+                ([T, T, T, T, T], F),
             ),
             // A setter accessor on Shapes (no `@Mutable` needed to fail: that alone would) writes
             // what later answers read: every answer counted.
@@ -382,25 +616,71 @@ mod tests {
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.gen.*;
 @Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public interface ShapesSetter {
   @Accessor(\"BLOCK\") static void setBlock(net.minecraft.world.phys.shapes.VoxelShape shape) { throw new AssertionError(); } }",
-                [false, false, false],
+                ([F, F, F, F, F], T),
             ),
-            // A handler on another Block method cannot change the static `box`.
+            // A handler on `Direction$Axis` (`choose`, review P2-1) closes the geometry rule.
+            (
+                "axis-inject",
+                "AxisHook",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.core.Direction$Axis\") public abstract class AxisHook {
+  @Inject(method = \"choose(III)I\", at = @At(\"HEAD\")) private void head(Object ci) {} }",
+                ([F, F, F, F, F], T),
+            ),
+            // A handler on `Util.pauseInIde` (review P2-1) closes it too.
+            (
+                "util-pause",
+                "UtilHook",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilHook {
+  @Inject(method = \"pauseInIde\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
+                ([F, F, F, F, F], T),
+            ),
+            // One on another `Util` member does not.
+            (
+                "util-other",
+                "UtilOther",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilOther {
+  @Inject(method = \"getMillis\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
+                ([T, T, T, T, T], F),
+            ),
+            // A handler on another Block method cannot change the static helpers.
             (
                 "block-other",
                 "BlockUse",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
 @Mixin(targets = \"net.minecraft.world.level.block.Block\") public abstract class BlockUse {
   @Inject(method = \"playerWillDestroy\", at = @At(\"HEAD\")) private void head(Object ci) {} }",
-                [true, true, true],
+                ([T, T, T, T, T], F),
             ),
-            // A handler selecting `box` on Block counts Block's helpers, not `Shapes.box`.
+            // A handler selecting `box` on Block counts Block's helpers, not `Shapes.box`: `cube`
+            // and `column` call `box` (review P1-1).
             (
                 "block-box",
                 "BlockBox",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
 @Mixin(targets = \"net.minecraft.world.level.block.Block\") public abstract class BlockBox {
   @Inject(method = \"box\", at = @At(\"RETURN\")) private static void ret(Object ci) {} }",
-                [true, false, false],
+                ([T, F, F, F, F], F),
+            ),
+            // A wildcard selector may select anything (review P2-2): helpers and queries counted.
+            (
+                "block-wildcard",
+                "BlockAll",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.level.block.Block\") public abstract class BlockAll {
+  @Inject(method = \"*\", at = @At(\"RETURN\")) private static void ret(Object ci) {} }",
+                ([T, F, F, F, F], T),
+            ),
+            // So may a regex selector, whose text need not contain the name.
+            (
+                "block-regex",
+                "BlockRegex",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.level.block.Block\") public abstract class BlockRegex {
+  @Inject(method = \"/^b.x$/\", at = @At(\"RETURN\")) private static void ret(Object ci) {} }",
+                ([T, F, F, F, F], T),
             ),
             // A static `box` added to BaseEntityBlock takes over `BaseEntityBlock.box` resolution.
             (
@@ -409,7 +689,26 @@ mod tests {
                 "package demo.mx; import org.spongepowered.asm.mixin.*;
 @Mixin(targets = \"net.minecraft.world.level.block.BaseEntityBlock\") public abstract class BaseBox {
   public static net.minecraft.world.phys.shapes.VoxelShape box(double a, double b, double c, double d, double e, double f) { return null; } }",
-                [true, true, false],
+                ([T, T, F, T, T], F),
+            ),
+            // A wrapper around `getShape` in `BlockStateBase` (Kiwi's `customization.BlockStateMixin`
+            // shape, review P1-3) blocks the older block-shape answers, not the geometry.
+            (
+                "state-wrap",
+                "StateWrap",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$BlockStateBase\") public abstract class StateWrap {
+  @Inject(method = \"getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"RETURN\")) private void ret(Object ci) {} }",
+                ([T, T, T, T, T], T),
+            ),
+            // One on `BlockBehaviour.getCollisionShape` (on the chain from `Block`) does as well.
+            (
+                "behaviour-collision",
+                "BehaviourHook",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour\") public abstract class BehaviourHook {
+  @Inject(method = \"getCollisionShape\", at = @At(\"RETURN\")) private void ret(Object ci) {} }",
+                ([T, T, T, T, T], T),
             ),
         ];
         for (tag, name, source, want) in cases {
@@ -419,6 +718,42 @@ mod tests {
                 return;
             };
             assert_eq!(answered(jar), *want, "{tag}");
+        }
+    }
+
+    /// The real launch links every mod (review P2-3): the primary jar is a stub, and linked
+    /// Mixins are kept only when their config is selected and their initializer runs, the rest
+    /// of the selected ones going to the unrunnable list. A selected linked Mixin with an
+    /// initializer Decaf cannot run (a superclass other than `Object` and an instance field its
+    /// constructor writes) still closes the gate; an unselected config leaves it open.
+    #[test]
+    fn w1220_linked_shape_mixins_follow_the_selection() {
+        const UNRUNNABLE: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+class HookBase { }
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook extends HookBase {
+  private int seen = 1;
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+        for (selected, want) in [(true, ([F, F, F, F, F], T)), (false, ([T, T, T, T, T], F))] {
+            let tag = if selected { "linked-on" } else { "linked-off" };
+            let Some(linked) = mixin_jar_with(tag, "ShapesHook", UNRUNNABLE, selected) else {
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+                return;
+            };
+            let mut host = StdHost::new();
+            host.link_jar("demo", &linked).unwrap();
+            let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+            if selected {
+                // The case is the one the review asked for: left out of `mixins_targeting`
+                // and kept only on the unrunnable list.
+                let ctx = session.enter();
+                let rt = ctx.runtime_for_test();
+                assert!(rt.mixins_targeting(SHAPES).is_empty(), "{tag}: runnable");
+                assert_eq!(rt.selected_mixins_targeting(SHAPES).len(), 1, "{tag}");
+            }
+            drop(session);
+            let mut host = StdHost::new();
+            host.link_jar("demo", &linked).unwrap();
+            assert_eq!(answered_in(empty_jar(), host), want, "{tag}");
         }
     }
 }

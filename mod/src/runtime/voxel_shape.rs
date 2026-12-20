@@ -1600,6 +1600,11 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         r: &MethodRef,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // Wave 1220 P9: bytecode this runtime runs reaches the varargs join here, past
+        // `HostSession::dispatch`'s gate (`voxel_shape_gate`).
+        if self.shape_answer_blocked(r) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let first = args.first().unwrap_or(&Value::Ref(None));
         let rest = args.get(1).unwrap_or(&Value::Ref(None));
         if *rest == Value::Ref(None) {
