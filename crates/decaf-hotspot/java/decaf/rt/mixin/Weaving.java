@@ -130,6 +130,56 @@ public interface Weaving {
     /** A one-line JSON summary for the launcher's report. */
     String summary();
 
+    // ---- I1 game-class island (docs/hotspot/island.md). Every default fails closed: a weaver
+    // ---- that cannot answer these keeps the island CLOSED.
+
+    /** Whether this weaver was opened with an island ({@link #open(ClassLoader, Owners, String, String[], java.util.function.Predicate, java.util.function.Function)}). */
+    default boolean islandMode() {
+        return false;
+    }
+
+    /**
+     * The mixins Mixin selected for every target {@code targets} accepts (binary names), or null
+     * when unknown. Read after {@link #start}.
+     */
+    default Map<String, java.util.Set<String>> selectedOn(java.util.function.Predicate<String> targets) {
+        return null;
+    }
+
+    /**
+     * Mixins of a selected config that target a class {@code targets} accepts but were left out
+     * of the weave (another of their targets is a game class outside the island), by mixin, with
+     * those targets; null when unknown.
+     */
+    default Map<String, java.util.List<String>> leftOutOn(java.util.function.Predicate<String> targets) {
+        return null;
+    }
+
+    /** The mixins Mixin applied to {@code binaryName} so far, or null when unknown. */
+    default java.util.Set<String> appliedMixins(String binaryName) {
+        return null;
+    }
+
+    /** Whether {@code binaryName} is in the weaver's uncertain set (its loads count). */
+    default boolean uncertain(String binaryName) {
+        return true;
+    }
+
+    /** Whether selection itself ran a counted call (every target uncertain). */
+    default boolean selectionCounted() {
+        return true;
+    }
+
+    /** The Mixin, MixinExtras and ASM builds this weaver runs, for a launch key. */
+    default String libraries() {
+        return "?";
+    }
+
+    /** Fabric's {@code fabric-compat} level of the configs that list {@code mixins}, by config path; null when unknown. */
+    default Map<String, Integer> compatOf(java.util.Set<String> mixins) {
+        return null;
+    }
+
     /**
      * Whether {@code name} is in a selected config's mixin package. Mixin enforces those
      * packages itself (a direct load fails its transformation), and lets the loads it makes
@@ -189,6 +239,32 @@ public interface Weaving {
         try {
             return (Weaving) impl.getMethod("open", ClassLoader.class, Owners.class, String.class, String[].class)
                     .invoke(null, loader, owners, side, rows);
+        } catch (InvocationTargetException e) {
+            return new FailedWeaving(describe(e.getCause()));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return new FailedWeaving(describe(e));
+        }
+    }
+
+    /**
+     * I1: {@link #open(ClassLoader, Owners, String, String[])} with a game-class island. Selected
+     * mixins whose targets {@code island} accepts are woven like mod targets, and Mixin reads
+     * {@code islandBytes} (the island's tweaked jar bytes) for those names instead of the shim's.
+     * With an island that matches nothing this is exactly the four-argument open.
+     */
+    static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows,
+            java.util.function.Predicate<String> island, java.util.function.Function<String, byte[]> islandBytes) {
+        Class<?> impl;
+        try {
+            Class.forName("org.spongepowered.asm.mixin.Mixins", false, Weaving.class.getClassLoader());
+            impl = Class.forName("decaf.rt.mixin.impl.MixinWeaver", true, Weaving.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError absent) {
+            return null;
+        }
+        try {
+            return (Weaving) impl.getMethod("open", ClassLoader.class, Owners.class, String.class, String[].class,
+                    java.util.function.Predicate.class, java.util.function.Function.class)
+                    .invoke(null, loader, owners, side, rows, island, islandBytes);
         } catch (InvocationTargetException e) {
             return new FailedWeaving(describe(e.getCause()));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {

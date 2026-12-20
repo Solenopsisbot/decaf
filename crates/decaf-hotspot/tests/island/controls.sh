@@ -1,0 +1,69 @@
+#!/bin/bash
+# The island check on the 198-jar pack with its negative controls (tests/island/README.md).
+#
+#   tests/island/controls.sh <work dir>
+#
+# Runs run.sh for the real launch's inputs and for each control, then:
+#  - none: compare.py against the pinned real-Fabric outputs for the run's launch key
+#    (p198/expected/<first 16 hex of the key>/), the per-class Mixin table, and the pinned edge
+#    scan answer and closing reasons;
+#  - every control: the island must be CLOSED for that control's own reason, a reason line the
+#    real inputs do not give (the real 198 launch is itself CLOSED, by the neighbour rule, so
+#    "closed" alone would prove nothing), and its key must differ from the real inputs' key.
+# Prints one line per check and exits 0 only when all pass. Skips (exit 0) without the game jar,
+# as run.sh does.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=${1:?usage: controls.sh <work dir>}
+out=$(bash "$here/run.sh" "$work" none 2>&1)
+if grep -q "island check skipped" <<<"$out"; then echo "$out"; exit 0; fi
+fail=0
+base=$work/run-none/island
+key=$(grep -o 'key=[0-9a-f]*' <<<"$out" | head -1 | cut -d= -f2)
+exp=$here/p198/expected/${key:0:16}
+if [ -z "$key" ]; then
+  echo "FAIL none: the harness did not finish"; echo "$out" | tail -20; exit 1
+elif [ -d "$exp" ]; then
+  python3 "$here/compare.py" "$base.txt" "$exp" "$base.applied" "$here/p198/applied-real.tsv" || fail=1
+  # The edge scan's answer (both passes, with reasons and paths) is pinned with the outputs.
+  if diff <(grep '^edge \|^handler-edge ' "$base.island") "$exp/edges.txt" > "$work/edges.diff"; then
+    echo "EXACT: edge scan, $(grep -c . "$exp/edges.txt") lines as pinned"
+  else
+    echo "DIFFERS: edge scan (see $work/edges.diff)"; fail=1
+  fi
+  # So are the reasons the real inputs close the island for (a rule change shows here even when
+  # the status, and so the key, stays the same).
+  if diff <(grep '^reason ' "$base.island") "$exp/reasons.txt" > "$work/reasons.diff"; then
+    echo "EXACT: closing reasons, $(grep -c . "$exp/reasons.txt") as pinned"
+  else
+    echo "DIFFERS: closing reasons (see $work/reasons.diff)"; fail=1
+  fi
+else
+  echo "FAIL none: no pinned outputs for launch key $key (p198/expected/${key:0:16})"; fail=1
+fi
+echo "none: $(grep -o 'status=[A-Z]*' <<<"$out") key ${key:0:16}, $(grep -c '^reason' "$base.island") reasons"
+
+check() { # control, a regular expression its own reason must match
+  local control=$1 want=$2 cout ckey
+  cout=$(bash "$here/run.sh" "$work" "$control" 2>&1)
+  ckey=$(grep -o 'key=[0-9a-f]*' <<<"$cout" | head -1 | cut -d= -f2)
+  local own
+  own=$(grep '^reason' "$work/run-$control/island.island" 2>/dev/null | grep -vxF -f <(grep '^reason' "$base.island") | grep -E "$want" | head -1)
+  if grep -q 'status=CLOSED' <<<"$cout" && [ -n "$own" ] && [ -n "$ckey" ] && [ "$ckey" != "$key" ]; then
+    echo "ok $control: CLOSED, key ${ckey:0:16}, own reason: ${own#reason }" | cut -c1-260
+  else
+    echo "FAIL $control: $(grep -o 'status=[A-Z]*' <<<"$cout") key ${ckey:0:16} own reason [${own}]"; fail=1
+  fi
+}
+check nomixin 'which the weaver did not apply'
+check nolithium 'Decaf selects Mixin net\.caffeinemc\.mods\.lithium\.mixin\.shapes\.specialized_shapes\..* which the weaver did not apply'
+check nocreativecore 'Decaf selects Mixin team\.creative\.creativecore\.mixin\.ShapesMixin .* which the weaver did not apply'
+check notweaker 'class tweakers not the full declared set: unread .*roughlyenoughitems'
+check badjar 'game jar SHA-256 [0-9a-f]+ is not the pinned'
+check noconfig 'has plugin .* whose config inputs are not declared'
+check brokenmixin 'selected Mixin net\.caffeinemc\.mods\.lithium\.mixin\.shapes\.precompute_shape_arrays\.CubePointRangeMixin was not applied'
+check failedweave 'island class net\.minecraft\.world\.phys\.shapes\.CubePointRange did not weave: decaf\.rt\.Refused: Mixin transformation'
+check badinject 'selected Mixin net\.caffeinemc\.mods\.lithium\.mixin\.shapes\.precompute_shape_arrays\.CubeVoxelShapeMixin was not applied'
+check singleton 'must be the JVM.s one copy'
+check edgeinit 'cannot initialize: its initializer reaches .*edge net\.minecraft\.core\.Direction\$Axis'
+exit $fail

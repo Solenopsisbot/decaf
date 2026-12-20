@@ -1,0 +1,95 @@
+# Which Mixins the real 198-jar launch merged into each island class, from Mixin's debug export (ref.sh, tools/islandtools/ExportList.java;
+# the export itself is deleted). class, mixins (comma; empty: woven with none). Written by ref.sh, never by hand (S2).
+com.mojang.math.OctahedralGroup	
+com.mojang.math.OctahedralGroup$1	
+com.mojang.math.SymmetricGroup3	
+net.minecraft.core.AxisCycle	
+net.minecraft.core.AxisCycle$1	
+net.minecraft.core.AxisCycle$2	net.caffeinemc.mods.lithium.mixin.math.fast_util.AxisCycleDirectionMixin$ForwardMixin
+net.minecraft.core.AxisCycle$3	net.caffeinemc.mods.lithium.mixin.math.fast_util.AxisCycleDirectionMixin$BackwardMixin
+net.minecraft.core.Direction	carpet.mixins.DirectionMixin,net.caffeinemc.mods.lithium.mixin.math.fast_blockpos.DirectionMixin,net.caffeinemc.mods.lithium.mixin.math.fast_util.DirectionMixin
+net.minecraft.core.Direction$Axis	
+net.minecraft.core.Direction$AxisDirection	
+net.minecraft.core.Direction$Plane	
+net.minecraft.core.Directional	
+net.minecraft.core.IdMap	
+net.minecraft.core.Position	
+net.minecraft.core.UUIDUtil	io.github.satxm.mcwifipnp.mixin.MixinUUIDUtil
+net.minecraft.core.UUIDUtil$1	
+net.minecraft.core.Vec3i	nl.enjarai.cicada.mixin.Vec3iMixin
+net.minecraft.nbt.CompoundTag	com.ishland.c2me.base.mixin.access.INbtCompound,net.caffeinemc.mods.lithium.mixin.alloc.nbt.CompoundTagMixin
+net.minecraft.nbt.NbtAccounter	dev.tonimatas.packetfixer.mixins.NbtAccounterMixin
+net.minecraft.nbt.NbtAccounterException	
+net.minecraft.nbt.NbtException	
+net.minecraft.nbt.NbtOps	
+net.minecraft.nbt.Tag	
+net.minecraft.network.codec.ByteBufCodecs	
+net.minecraft.network.codec.ByteBufCodecs$1	
+net.minecraft.network.codec.ByteBufCodecs$10	
+net.minecraft.network.codec.ByteBufCodecs$11	
+net.minecraft.network.codec.ByteBufCodecs$12	
+net.minecraft.network.codec.ByteBufCodecs$13	
+net.minecraft.network.codec.ByteBufCodecs$14	
+net.minecraft.network.codec.ByteBufCodecs$15	
+net.minecraft.network.codec.ByteBufCodecs$18	
+net.minecraft.network.codec.ByteBufCodecs$2	
+net.minecraft.network.codec.ByteBufCodecs$21	
+net.minecraft.network.codec.ByteBufCodecs$22	
+net.minecraft.network.codec.ByteBufCodecs$23	
+net.minecraft.network.codec.ByteBufCodecs$24	
+net.minecraft.network.codec.ByteBufCodecs$3	
+net.minecraft.network.codec.ByteBufCodecs$31	
+net.minecraft.network.codec.ByteBufCodecs$35	
+net.minecraft.network.codec.ByteBufCodecs$36	
+net.minecraft.network.codec.ByteBufCodecs$4	
+net.minecraft.network.codec.ByteBufCodecs$5	
+net.minecraft.network.codec.ByteBufCodecs$6	
+net.minecraft.network.codec.ByteBufCodecs$7	
+net.minecraft.network.codec.ByteBufCodecs$8	
+net.minecraft.network.codec.ByteBufCodecs$9	
+net.minecraft.network.codec.StreamCodec	
+net.minecraft.network.codec.StreamCodec$1	
+net.minecraft.network.codec.StreamCodec$4	
+net.minecraft.network.codec.StreamCodec$9	
+net.minecraft.network.codec.StreamDecoder	
+net.minecraft.network.codec.StreamEncoder	
+net.minecraft.network.LpVec3	
+net.minecraft.util.ARGB	
+net.minecraft.util.ByIdMap	
+net.minecraft.util.ByIdMap$OutOfBoundsStrategy	
+net.minecraft.util.CryptException	
+net.minecraft.util.ExtraCodecs	
+net.minecraft.util.ExtraCodecs$1ContextRetrievalCodec	
+net.minecraft.util.ExtraCodecs$2	
+net.minecraft.util.ExtraCodecs$3	
+net.minecraft.util.ExtraCodecs$6	
+net.minecraft.util.ExtraCodecs$TagOrElementLocation	org.embeddedt.modernfix.common.mixin.perf.tag_id_caching.TagOrElementLocationMixin
+net.minecraft.util.Mth	net.caffeinemc.mods.lithium.mixin.math.sine_lut.MthMixin
+net.minecraft.util.RandomSource	
+net.minecraft.util.StringRepresentable	
+net.minecraft.util.StringRepresentable$EnumCodec	
+net.minecraft.util.StringRepresentable$StringRepresentableCodec	
+net.minecraft.world.phys.AABB	net.caffeinemc.mods.lithium.mixin.math.fast_util.AABBMixin
+net.minecraft.world.phys.shapes.ArrayVoxelShape	malte0811.ferritecore.mixin.accessors.ArrayVSAccess,malte0811.ferritecore.mixin.accessors.VoxelShapeAccess,net.caffeinemc.mods.lithium.mixin.minimal_nonvanilla.collisions.empty_space.ArrayVoxelShapeInvoker
+net.minecraft.world.phys.shapes.ArrayVoxelShape$1	
+net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape	malte0811.ferritecore.mixin.accessors.BitSetDVSAccess,malte0811.ferritecore.mixin.accessors.DiscreteVSAccess,net.caffeinemc.mods.lithium.mixin.minimal_nonvanilla.collisions.empty_space.BitSetDiscreteVoxelShapeAccessor
+net.minecraft.world.phys.shapes.BooleanOp	
+net.minecraft.world.phys.shapes.CubePointRange	net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin
+net.minecraft.world.phys.shapes.CubeVoxelShape	net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubeVoxelShapeMixin
+net.minecraft.world.phys.shapes.DiscreteCubeMerger	
+net.minecraft.world.phys.shapes.DiscreteVoxelShape	malte0811.ferritecore.mixin.accessors.DiscreteVSAccess
+net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntFaceConsumer	
+net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntLineConsumer	
+net.minecraft.world.phys.shapes.IdenticalMerger	
+net.minecraft.world.phys.shapes.IndexMerger	
+net.minecraft.world.phys.shapes.IndexMerger$IndexConsumer	
+net.minecraft.world.phys.shapes.IndirectMerger	
+net.minecraft.world.phys.shapes.NonOverlappingMerger	
+net.minecraft.world.phys.shapes.OffsetDoubleList	
+net.minecraft.world.phys.shapes.Shapes	net.caffeinemc.mods.lithium.mixin.shapes.optimized_matching.ShapesMixin,net.caffeinemc.mods.lithium.mixin.shapes.shape_merging.ShapesMixin,net.caffeinemc.mods.lithium.mixin.shapes.specialized_shapes.ShapesMixin,team.creative.creativecore.mixin.ShapesMixin
+net.minecraft.world.phys.shapes.Shapes$DoubleLineConsumer	
+net.minecraft.world.phys.shapes.SliceShape	malte0811.ferritecore.mixin.accessors.SliceShapeAccess,malte0811.ferritecore.mixin.accessors.VoxelShapeAccess
+net.minecraft.world.phys.shapes.SubShape	malte0811.ferritecore.mixin.accessors.DiscreteVSAccess,malte0811.ferritecore.mixin.accessors.SubShapeAccess
+net.minecraft.world.phys.shapes.VoxelShape	malte0811.ferritecore.mixin.accessors.VoxelShapeAccess,net.caffeinemc.mods.lithium.mixin.block.moving_block_shapes.VoxelShapeMixin,net.caffeinemc.mods.lithium.mixin.shapes.specialized_shapes.VoxelShapeMixin,team.creative.creativecore.mixin.VoxelShapeAccessor
+net.minecraft.world.phys.Vec3	nl.enjarai.cicada.mixin.Vec3dMixin
+net.minecraft.world.phys.Vec3$1	

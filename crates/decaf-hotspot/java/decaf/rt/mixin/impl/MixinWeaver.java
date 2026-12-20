@@ -154,6 +154,16 @@ public final class MixinWeaver implements Weaving {
 
     /** See {@link Weaving#open}. */
     public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows) throws Exception {
+        return open(loader, owners, side, rows, null, null);
+    }
+
+    /**
+     * I1: see {@link Weaving#open(ClassLoader, Owners, String, String[], java.util.function.Predicate,
+     * java.util.function.Function)}. {@code island} null is the four-argument open.
+     */
+    public static Weaving open(ClassLoader loader, Owners owners, String side, String[] rows,
+            java.util.function.Predicate<String> island, java.util.function.Function<String, byte[]> islandBytes)
+            throws Exception {
         if (!OPENED.compareAndSet(false, true))
             throw new IllegalStateException("Mixin is already running for another mod set in this JVM");
         // Fail closed: without the counted-call native, a weave that followed a counted
@@ -164,6 +174,12 @@ public final class MixinWeaver implements Weaving {
         Service.owners = owners;
         Service.side = side;
         var configs = new Configs(loader, urls, owners, side);
+        if (island != null) {
+            if (islandBytes == null) throw new IllegalArgumentException("an island needs its class bytes");
+            configs.island = island;
+            Service.island = island;
+            Service.islandBytes = islandBytes;
+        }
         configs.read(rows);
         decaf.rt.GameMixins.install(configs.missing);
 
@@ -193,7 +209,13 @@ public final class MixinWeaver implements Weaving {
         gotoPhase.invoke(null, MixinEnvironment.Phase.INIT);
         gotoPhase.invoke(null, MixinEnvironment.Phase.DEFAULT);
         if (Service.transformer == null) throw new IllegalStateException("Mixin offered no transformer");
-        return new MixinWeaver(configs, pinSession(side, rows));
+        MixinWeaver weaver = new MixinWeaver(configs, pinSession(side, rows));
+        if (island != null) {
+            // I1: before selection, which fixes Mixin's active extensions (Extensions#select).
+            weaver.trail = new AppliedTrail();
+            ((org.spongepowered.asm.mixin.transformer.ext.Extensions) Service.transformer.getExtensions()).add(weaver.trail);
+        }
+        return weaver;
     }
 
     /**
@@ -390,7 +412,8 @@ public final class MixinWeaver implements Weaving {
                     String name = target.replace('/', '.');
                     // Ownership first, as in Configs.weaves: a mod's class in a game package
                     // is the mod's.
-                    int owner = Service.owners.owner(name);
+                    // I1: an island class is woven like a mod class (Configs.isGameModClass).
+                    int owner = configs.island.test(name) ? Weaving.MOD : Service.owners.owner(name);
                     if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
                         partial = true;
                         selectedNonModTarget = true;
@@ -734,6 +757,88 @@ public final class MixinWeaver implements Weaving {
             // Unreadable: assume it reads its targets.
         }
         return false;
+    }
+
+    // ---- I1 game-class island (docs/hotspot/island.md) ----
+
+    /** Island mode only: the Mixins each transformation really applied ({@link AppliedTrail}). */
+    private AppliedTrail trail;
+
+    @Override
+    public boolean islandMode() {
+        return Service.island != null;
+    }
+
+    @Override
+    public synchronized Map<String, Set<String>> selectedOn(java.util.function.Predicate<String> targets) {
+        if (!started || failure != null) return null;
+        Map<String, Set<String>> out = new java.util.TreeMap<>();
+        configs.keptBy.forEach((target, mixins) -> {
+            if (targets.test(target)) out.put(target, new java.util.TreeSet<>(mixins));
+        });
+        return out;
+    }
+
+    @Override
+    public synchronized Map<String, List<String>> leftOutOn(java.util.function.Predicate<String> targets) {
+        if (!started || failure != null) return null;
+        Map<String, List<String>> out = new java.util.TreeMap<>();
+        configs.leftOut.forEach((mixin, all) -> {
+            List<String> hit = all.stream().filter(targets).toList();
+            if (!hit.isEmpty()) out.put(mixin, hit);
+        });
+        return out;
+    }
+
+    @Override
+    public Set<String> appliedMixins(String binaryName) {
+        if (trail == null) return null;
+        Set<String> applied = trail.applied(binaryName);
+        // Mixin ran no pass on the class (no mixin selected for it, or never transformed).
+        if (applied == null) return Set.of();
+        return applied.contains("?") ? null : applied;
+    }
+
+    @Override
+    public boolean uncertain(String binaryName) {
+        return uncertain.contains(binaryName);
+    }
+
+    @Override
+    public boolean selectionCounted() {
+        return selectionCounted;
+    }
+
+    @Override
+    public String libraries() {
+        // The same three fingerprints Weaving.context puts in the rewrite cache's name.
+        ClassLoader parent = Weaving.class.getClassLoader();
+        return decaf.rt.sandbox.RewriteCache.libraryFingerprint(parent.getResource("org/spongepowered/asm/mixin/Mixins.class"))
+                + "," + decaf.rt.sandbox.RewriteCache.libraryFingerprint(parent.getResource("com/llamalad7/mixinextras/MixinExtrasBootstrap.class"))
+                + "," + decaf.rt.sandbox.RewriteCache.libraryFingerprint(parent.getResource("org/objectweb/asm/ClassVisitor.class"));
+    }
+
+    @Override
+    public synchronized Map<String, Integer> compatOf(Set<String> mixins) {
+        if (!started || failure != null) return null;
+        Map<String, Integer> out = new java.util.TreeMap<>();
+        try {
+            for (Object config : selectedConfigs()) {
+                var mixinConfig = (IMixinConfig) config;
+                Object level = mixinConfig.getDecoration(FabricUtil.KEY_COMPATIBILITY);
+                for (String list : new String[] {"pendingMixins", "mixins"}) {
+                    Field field = config.getClass().getDeclaredField(list);
+                    field.setAccessible(true);
+                    for (Object info : (List<?>) field.get(config)) {
+                        String name = ((org.spongepowered.asm.mixin.extensibility.IMixinInfo) info).getClassName();
+                        if (mixins.contains(name)) out.put(mixinConfig.getName(), level instanceof Integer i ? i : -1);
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+        return out;
     }
 
     @Override

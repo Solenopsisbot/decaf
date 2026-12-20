@@ -1,0 +1,49 @@
+decaf island key 1
+island shapes-26.3 b8b8a2005bde32adf5bf08a9fa3c0b5d2be285429dd552eb8694cb22f10bc0bf
+jar a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
+tweaks 139/139 9f5eb187bbf5e373f7a50694057185e03550b8dd0563de3666c52a17b64d637c loader d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad,ed825d10ab1399c8c0cb669e688cf0c8c82629b4c8399b58352b68e92ca10fcb,dede75a21306b65974ecd8f87114ff6970f09fb794157a4ca09ab25c888c2bfc,6d0abefb7cbf972ea16edb37ec14835372505063a45f976ab7ea889ed9497895,3dfb0d5b6a106cd40b5b250e39935fbf2f927f4477546a5369a3ac609cf0506b,1bb99d091fba2597dc6d51193e9bbcf0d8447e7ed96bd8f0198b18152f09655c
+weaver jar:65c2c4ed:1551593,jar:2a3b3440:727864,jar:d8169e7d:126151
+selected net.minecraft.core.AxisCycle$2 net.caffeinemc.mods.lithium.mixin.math.fast_util.AxisCycleDirectionMixin$ForwardMixin
+selected net.minecraft.core.AxisCycle$3 net.caffeinemc.mods.lithium.mixin.math.fast_util.AxisCycleDirectionMixin$BackwardMixin
+selected net.minecraft.core.Direction carpet.mixins.DirectionMixin,net.caffeinemc.mods.lithium.mixin.math.fast_blockpos.DirectionMixin,net.caffeinemc.mods.lithium.mixin.math.fast_util.DirectionMixin
+selected net.minecraft.core.UUIDUtil io.github.satxm.mcwifipnp.mixin.MixinUUIDUtil
+selected net.minecraft.core.Vec3i nl.enjarai.cicada.mixin.Vec3iMixin
+selected net.minecraft.nbt.CompoundTag com.ishland.c2me.base.mixin.access.INbtCompound,net.caffeinemc.mods.lithium.mixin.alloc.nbt.CompoundTagMixin
+selected net.minecraft.nbt.NbtAccounter dev.tonimatas.packetfixer.mixins.NbtAccounterMixin
+selected net.minecraft.util.ExtraCodecs$TagOrElementLocation org.embeddedt.modernfix.common.mixin.perf.tag_id_caching.TagOrElementLocationMixin
+selected net.minecraft.util.Mth net.caffeinemc.mods.lithium.mixin.math.sine_lut.MthMixin
+selected net.minecraft.world.phys.AABB net.caffeinemc.mods.lithium.mixin.math.fast_util.AABBMixin
+selected net.minecraft.world.phys.Vec3 nl.enjarai.cicada.mixin.Vec3dMixin
+selected net.minecraft.world.phys.shapes.ArrayVoxelShape malte0811.ferritecore.mixin.accessors.ArrayVSAccess,net.caffeinemc.mods.lithium.mixin.minimal_nonvanilla.collisions.empty_space.ArrayVoxelShapeInvoker
+selected net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape malte0811.ferritecore.mixin.accessors.BitSetDVSAccess,net.caffeinemc.mods.lithium.mixin.minimal_nonvanilla.collisions.empty_space.BitSetDiscreteVoxelShapeAccessor
+selected net.minecraft.world.phys.shapes.CubePointRange net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin
+selected net.minecraft.world.phys.shapes.CubeVoxelShape net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubeVoxelShapeMixin
+selected net.minecraft.world.phys.shapes.DiscreteVoxelShape malte0811.ferritecore.mixin.accessors.DiscreteVSAccess
+selected net.minecraft.world.phys.shapes.Shapes net.caffeinemc.mods.lithium.mixin.shapes.optimized_matching.ShapesMixin,net.caffeinemc.mods.lithium.mixin.shapes.shape_merging.ShapesMixin,net.caffeinemc.mods.lithium.mixin.shapes.specialized_shapes.ShapesMixin,team.creative.creativecore.mixin.ShapesMixin
+selected net.minecraft.world.phys.shapes.SliceShape malte0811.ferritecore.mixin.accessors.SliceShapeAccess
+selected net.minecraft.world.phys.shapes.SubShape malte0811.ferritecore.mixin.accessors.SubShapeAccess
+selected net.minecraft.world.phys.shapes.VoxelShape malte0811.ferritecore.mixin.accessors.VoxelShapeAccess,net.caffeinemc.mods.lithium.mixin.block.moving_block_shapes.VoxelShapeMixin,net.caffeinemc.mods.lithium.mixin.shapes.specialized_shapes.VoxelShapeMixin,team.creative.creativecore.mixin.VoxelShapeAccessor
+compat c2me-base.mixins.json 9002
+compat carpet.mixins.json 17004
+compat cicada.mixins.json 10000
+compat creativecore.mixins.json 17004
+compat ferritecore.accessors.mixin.json 10000
+compat lithium.mixins.json 17004
+compat mcwifipnp.mixins.json 17000
+compat modernfix-common.mixins.json 14000
+compat packetfixer.mixins.json 9002
+edges carpet.CarpetSettings,team.creative.creativecore.CreativeCore,team.creative.creativecore.client.render.VertexFormatUtils,team.creative.creativecore.common.util.math.base.Axis$4,team.creative.creativecore.common.util.math.transformation.Rotation$7
+handler-edge net.minecraft.core.Direction.redirect$zza000$carpet$getYaw (carpet.mixins.DirectionMixin) redirect$zza000$carpet$getYaw(Lnet/minecraft/world/entity/Entity;F)F
+handler-edge net.minecraft.core.Direction.redirect$zza000$carpet$getPitch (carpet.mixins.DirectionMixin) redirect$zza000$carpet$getPitch(Lnet/minecraft/world/entity/Entity;F)F
+handler-edge net.minecraft.core.UUIDUtil.handler$zzk000$mcwifipnp$detour_createOfflinePlayerUUID (io.github.satxm.mcwifipnp.mixin.MixinUUIDUtil) handler$zzk000$mcwifipnp$detour_createOfflinePlayerUUID(Ljava/lang/String;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V
+handler-edge net.minecraft.nbt.NbtAccounter.redirect$zzj000$packetfixer$newSize (dev.tonimatas.packetfixer.mixins.NbtAccounterMixin) redirect$zzj000$packetfixer$newSize(Lnet/minecraft/nbt/NbtAccounter;)J
+handler-edge net.minecraft.nbt.NbtAccounter.constant$zzj000$packetfixer$defaultQuota$newSize (dev.tonimatas.packetfixer.mixins.NbtAccounterMixin) constant$zzj000$packetfixer$defaultQuota$newSize(J)J
+handler-edge net.minecraft.util.ExtraCodecs$TagOrElementLocation.decoratedId (org.embeddedt.modernfix.common.mixin.perf.tag_id_caching.TagOrElementLocationMixin) decoratedId()Ljava/lang/String;
+launch a002d762d7ad5b41376cb3346521b5abd955017b7582ba953ad4c0794131ed7b
+plugin com.ishland.c2me.base.TheMixinPlugin 7df100d2d4f9bbe41020679fcd75a3c4bf10fb8a4ed0f4f3690c48e752117c5d
+plugin dev.tonimatas.packetfixer.mixins.CommonMixinPlugin 1c78744833fd5eb138a6ed79de9f3133c620b30a9153659f789468989faa0792
+plugin net.caffeinemc.mods.lithium.common.LithiumMixinPlugin 87087f497d8922af899f6f533ce3967fdf13d5f5633b78f9d078a7fcc568da01
+plugin org.embeddedt.modernfix.core.ModernFixMixinPlugin 06001ab49517d67716a3c6815475fb01c2b20bd48f0cc9dcf538096181f8cf12
+config-input config/c2me.toml 9e2eaaba67e78b8f6ff8ae3329510506718fe28ddabf064a833e8fd086bfa303
+config-input config/vmp.properties 45f08384289ee7a0915e7b29f06f27d00f4db3a135eeac03f909d1bca4f20ec3
+status CLOSED

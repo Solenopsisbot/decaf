@@ -1,0 +1,107 @@
+#!/bin/bash
+# The island on the 198-jar pack, Java only (tests/island/README.md).
+#
+#   tests/island/run.sh <work dir> [control]
+#
+# control: none (default), nomixin, nolithium, nocreativecore, notweaker, badjar, noconfig,
+# brokenmixin, failedweave, badinject, singleton, edgeinit (controls.sh says what each must show).
+#
+# Needs the player's game jar (DECAF_ISLAND_GAME_JAR, default ~/.cache/server-26.3.jar: the
+# vanilla bundler or its inner jar), the pack (DECAF_ISLAND_PACK, its jars directory), the Mixin
+# and ASM jars plus fabric-loader-0.20.1.jar (DECAF_ISLAND_LIBS), the server's libraries
+# (DECAF_ISLAND_GAMELIBS) and JDK 25.0.5 (DECAF_ISLAND_JDK). Without the game jar it says so and
+# exits 0: the jar never leaves the player's machine, so runners without it skip this check.
+# The JVM runs under `unshare -rn` with an empty environment, Decaf's lowmem flags and a tmpdir
+# inside the work dir. Nothing here downloads anything or contacts any service.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+crate=$(cd "$here/../.." && pwd)
+work=${1:?usage: run.sh <work dir> [control]}
+control=${2:-none}
+JDK=${DECAF_ISLAND_JDK:-$HOME/coding/hj-scratch/jdk25/jdk-25.0.5+8/bin}
+GAME=${DECAF_ISLAND_GAME_JAR:-$HOME/.cache/server-26.3.jar}
+PACK=${DECAF_ISLAND_PACK:-$HOME/scratch-realpack/jars}
+LIBDIR=${DECAF_ISLAND_LIBS:-$HOME/scratch-realpack/lib}
+GAMELIBS=${DECAF_ISLAND_GAMELIBS:-$HOME/scratch-realpack/run/srv-common/libraries}
+if [ ! -f "$GAME" ] || [ ! -d "$PACK" ]; then
+  echo "island check skipped: no game jar ($GAME) or pack ($PACK) on this machine"
+  exit 0
+fi
+"$JDK/java" -version 2>&1 | grep -q '"25.0.5' || { echo "need JDK 25.0.5 at $JDK" >&2; exit 2; }
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+LIBS=$(ls "$LIBDIR"/*.jar | grep -v fabric-loader | tr '\n' ':')
+RESOLVER_CP=$LIBDIR/fabric-loader-0.20.1.jar:$(ls "$LIBDIR"/asm-*9.10.1.jar | tr '\n' ':' | sed 's/:$//')
+GLIBS=$(find "$GAMELIBS" -name '*.jar' | sort | tr '\n' ':')
+
+# Compile once per work dir: Decaf's runtime (as scripts/build.sh does), the harness, the oracle.
+if [ ! -f "$work/build/ok" ]; then
+  rm -rf "$work/build"; mkdir -p "$work/build"/{rt,stub,audit,harness,oracle,gamejar}
+  find "$crate/java" -name '*.java' -not -path '*/fixtures/*' > "$work/build/srcs"
+  "$JDK/javac" --release 25 -nowarn -cp "$LIBS$GLIBS" -d "$work/build/rt" @"$work/build/srcs" 2>&1 | grep -v '^Note:' || true
+  # No Rust host here: rewrite the runtime's natives (four answer 0 or null, the two refusal logs
+  # and the console print to stderr, every other one throws).
+  "$JDK/java" "$here/harness/tools/Denative.java" "$work/build/rt" "$work/build/stub" \
+    decaf/rt/mixin/Counted#total decaf/rt/sandbox/Boundary#refusalCount \
+    decaf/rt/sandbox/Boundary#model decaf/rt/sandbox/Boundary#refusalAt \
+    log:decaf/rt/sandbox/Boundary#logRefusal log:decaf/rt/sandbox/Boundary#logRaised \
+    console:decaf/rt/sandbox/Boundary#writeConsole
+  "$JDK/javac" --release 25 -cp "$work/build/rt:$LIBS" -d "$work/build/audit" "$here"/harness/audit/decaf/rt/mixin/impl/AuditRows.java
+  "$JDK/javac" --release 25 -cp "$work/build/audit:$work/build/rt:$LIBS$GLIBS" -d "$work/build/harness" "$here"/harness/islandharness/*.java "$here/tools/islandtools/ExportList.java"
+  # The oracle compiles against the game's API (the inner jar, read in place; nothing is copied out).
+  inner=$GAME
+  if unzip -l "$GAME" META-INF/versions.list >/dev/null 2>&1; then
+    unzip -p "$GAME" META-INF/versions/26.3/server-26.3.jar > "$work/build/gamejar/server-26.3.jar"
+    inner=$work/build/gamejar/server-26.3.jar
+  fi
+  "$JDK/javac" --release 25 -cp "$inner:$GLIBS" -d "$work/build/oracle" \
+    "$here"/oracle/islandoracle/{OracleCore,Extras,Fingerprint,Main}.java
+  rm -rf "$work/build/gamejar"
+  touch "$work/build/ok"
+fi
+
+props=()
+case $control in
+  none) ;;
+  nomixin) props+=("-Disland.dropMixins=*") ;;
+  nolithium) props+=("-Disland.dropMixins=shapes.specialized_shapes.ShapesMixin,shapes.specialized_shapes.VoxelShapeMixin") ;;
+  nocreativecore) props+=("-Disland.dropMixins=ShapesMixin") ;;
+  notweaker) props+=("-Disland.dropTweakers=RoughlyEnoughItems-26.3.824.jar/roughlyenoughitems.accessWidener") ;;
+  badjar) GAME=$LIBDIR/fabric-loader-0.20.1.jar ;;
+  noconfig) props+=("-Disland.undeclaredConfig=true") ;;
+  brokenmixin) props+=("-Disland.breakShadow=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin:parts") ;;
+  failedweave) props+=("-Disland.breakShadow=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin:parts" -Disland.breakKeepRequired=true) ;;
+  badinject) props+=("-Disland.breakInject=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubeVoxelShapeMixin:onConstructed") ;;
+  singleton|edgeinit) ;;
+  *) echo "unknown control $control" >&2; exit 2 ;;
+esac
+
+run=$work/run-$control
+rm -rf "$run"; mkdir -p "$run/jtmp" "$run/home"
+# Declaration controls change a copy of the declaration: a singleton class, or a class an island
+# initializer needs turned into a game edge.
+DECL=$crate/data/island/shapes-26.3.txt
+case $control in
+  singleton) DECL=$run/declaration.txt; { cat "$crate/data/island/shapes-26.3.txt"; echo "singleton net.minecraft.core.Direction"; } > "$DECL" ;;
+  edgeinit) DECL=$run/declaration.txt; sed 's/^class net\.minecraft\.core\.Direction\$Axis$/edge net.minecraft.core.Direction$Axis/' \
+      "$crate/data/island/shapes-26.3.txt" > "$DECL" ;;
+esac
+# The fingerprint covers every island class (S2: it caught the Mixin the values missed).
+awk '$1=="class"{print $2}' "$DECL" > "$run/fingerprint-classes.txt"
+FLAGS=$(grep -v '^$' "$crate/scripts/runtime/lowmem.opts" | tr '\n' ' ')
+cd "$run"
+set +e
+timeout 900 env -i PATH=/usr/bin:/bin HOME="$run/home" unshare -rn "$JDK/java" $FLAGS -Djava.awt.headless=true \
+  -Djava.io.tmpdir="$run/jtmp" \
+  -Disland.declaration="$DECL" -Disland.gameJar="$GAME" -Disland.cache="$work/cache" \
+  -Disland.resolverCp="$RESOLVER_CP" -Disland.pack="$PACK" -Disland.inputs="$here/p198" -Disland.nested="$work/nested" \
+  -Disland.oracle="$work/build/oracle" -Disland.out="$run/island" -Disland.configInputs="$here/p198/config" \
+  -Doracle.creativecore=true -Doracle.fingerprint="$run/fingerprint-classes.txt" "${props[@]}" \
+  -cp "$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt:$LIBS$GLIBS" islandharness.IslandHarness \
+  >"$run/out.log" 2>"$run/err.log" </dev/null
+rc=$?
+set -e
+echo "control=$control exit=$rc"
+grep -h 'ISLAND-HARNESS-DONE' "$run/err.log" || tail -20 "$run/err.log"
+echo "services hits: $(grep -ci services "$run/out.log" "$run/err.log" | paste -sd' ')"
+[ -f "$run/island.island" ] && grep -E '^(island|reason|edge |tweakers|reached)' "$run/island.island" | cut -c1-400
