@@ -1185,7 +1185,10 @@ because the platform loader has its own provider set.
 The JDK and logging values a config bootstrap reaches before the game live in `src/jdk_model.rs` and
 `src/jdk_stream.rs` (fixture: `tests/fixture_jdk_model.rs`, whose expected strings are what `java` prints for the
 same probe). `StandardCharsets` and `Charset.forName` answer `charset/<name>` markers (six standard charsets;
-any other name raises `UnsupportedCharsetException`); log4j, slf4j, `java.util.logging` and Mojang `LogUtils`
+any other name raises `UnsupportedCharsetException`). `PrintWriter(String|File, String csn)` resolves
+the name first, as JDK 25's `toCharset` does: `null` throws `NullPointerException("charsetName")`, a
+name `Charset.checkName` rejects throws `UnsupportedEncodingException(csn)`, one of the six writes in
+it, and any other legal name counts (JDK 25 opens `windows-1252` and refuses `x-foo-bar`); log4j, slf4j, `java.util.logging` and Mojang `LogUtils`
 factories answer logger handles. Output is discarded and level checks count because no logging configuration is supplied. `Path.resolveSibling`, `List.subList` (a copy, not a
 view), `Collectors.toMap` (duplicate keys throw, merge functions apply), `StreamSupport.stream` over a jar
 spliterator (drained eagerly through `tryAdvance`, at most 4,096 elements), `IntStream`/`LongStream` ranges,

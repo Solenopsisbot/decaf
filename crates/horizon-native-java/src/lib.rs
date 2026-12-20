@@ -34999,6 +34999,50 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// The charset `PrintWriter(String|File, String csn)` writes in, from
+    /// JDK 25's `toCharset(csn)`: `Objects.requireNonNull(csn, "charsetName")`,
+    /// then `Charset.forName(csn)`, whose `IllegalCharsetNameException` or
+    /// `UnsupportedCharsetException` becomes `UnsupportedEncodingException(csn)`.
+    /// A name the model resolves answers its canonical charset. A name that
+    /// breaks `Charset.checkName`'s syntax names no charset on any JVM, so it
+    /// throws. `Ok(None)` (the caller counts) for every other name: JDK 25
+    /// supports many more charsets than the model knows (`windows-1252`
+    /// opens), so a legal unknown name may or may not open, and an opaque
+    /// name is unknown text.
+    fn print_writer_charset_name(
+        &self,
+        csn: Option<&Value>,
+    ) -> Result<Option<&'static str>, NativeError> {
+        let name = match csn {
+            Some(Value::Ref(None)) => {
+                return Err(NativeError::UncaughtException {
+                    class: "java/lang/NullPointerException".into(),
+                    message: Some("charsetName".into()),
+                    frame: None,
+                });
+            }
+            Some(value @ Value::Ref(Some(name))) if !self.is_counted_string(value) => name,
+            _ => return Ok(None),
+        };
+        if let Some(canonical) = jdk_model::canonical_charset(name) {
+            return Ok(Some(canonical));
+        }
+        // `Charset.checkName`: ASCII letters and digits anywhere, and `-`,
+        // `+`, `:`, `_` and `.` after the first char; never empty.
+        let legal = !name.is_empty()
+            && name.chars().enumerate().all(|(i, c)| {
+                c.is_ascii_alphanumeric() || (i > 0 && matches!(c, '-' | '+' | ':' | '_' | '.'))
+            });
+        if legal {
+            return Ok(None);
+        }
+        Err(NativeError::UncaughtException {
+            class: "java/io/UnsupportedEncodingException".into(),
+            message: Some(name.clone()),
+            frame: None,
+        })
+    }
+
     fn encode_io_text(text: &str, charset: &str) -> Option<Vec<u8>> {
         match charset {
             "UTF-8" => Some(text.as_bytes().to_vec()),
@@ -36010,6 +36054,18 @@ impl<H: Host> Runtime<'_, H> {
                     {
                         return self.host.unknown_operand_call(r).map(Some);
                     }
+                    // `PrintWriter(String|File, String csn)` resolves the name
+                    // (`toCharset(csn)`) before it opens the file.
+                    let named = if r.owner == "java/io/PrintWriter"
+                        && r.descriptor.ends_with(";Ljava/lang/String;)V")
+                    {
+                        match self.print_writer_charset_name(args.get(1))? {
+                            Some(canonical) => Some(canonical),
+                            None => return self.host.unknown_operand_call(r).map(Some),
+                        }
+                    } else {
+                        None
+                    };
                     let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
                         return self.host.unknown_operand_call(r).map(Some);
                     };
@@ -36017,6 +36073,14 @@ impl<H: Host> Runtime<'_, H> {
                         return self.host.unknown_operand_call(r).map(Some);
                     }
                     self.io_open_writer(&marker, Some(path), !appending)?;
+                    if let Some(canonical) = named {
+                        // The name was the charset; a `Charset` scan of the
+                        // arguments would only find the file name.
+                        if let Some(key) = self.io_sink_key(&marker) {
+                            self.io_writer_charsets.insert(key, canonical.to_owned());
+                        }
+                        return Ok(Some(Value::Void));
+                    }
                 }
                 self.io_set_writer_charset(&marker, args);
                 Ok(Some(Value::Void))

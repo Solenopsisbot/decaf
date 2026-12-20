@@ -807,3 +807,108 @@ public class Probe {
         matches!(parts(&mut unknown, "a/b"), Err(NativeError::UnknownHostCall(call)) if call.owner == "java/io/File" && call.name == "getParentFile"),
     );
 }
+
+/// PR #749 P3-6b. `PrintWriter(String|File, String csn)` runs JDK 25's
+/// `toCharset(csn)` before it opens the file. Temurin 25.0.5+8 gives
+/// `NullPointerException("charsetName")` for `null`,
+/// `UnsupportedEncodingException(csn)` for `""`, `-bad`, `a b` and `é` (names
+/// `Charset.checkName` rejects), opens `utf8`, and writes `UTF-16` as
+/// `feff00680069` for `"hi"`. A legal name the model does not know may open
+/// (`windows-1252` does) or not (`x-foo-bar` throws), so it counts.
+#[test]
+fn print_writer_charset_names_resolve_before_the_file_opens() {
+    let fixture = javac_fixture::Fixture::build(
+        "print-writer-csn",
+        &[(
+            "demo/Probe.java",
+            r#"package demo;
+import java.io.*;
+import java.nio.file.*;
+public class Probe {
+    public static String open(String csn, boolean file) {
+        try {
+            PrintWriter w = file ? new PrintWriter(new File("out.txt"), csn) : new PrintWriter("out.txt", csn);
+            w.close();
+            return "ok";
+        } catch (UnsupportedEncodingException e) {
+            return "uee:" + e.getMessage();
+        } catch (NullPointerException e) {
+            return "npe:" + e.getMessage();
+        } catch (IOException e) {
+            return "io:" + e;
+        }
+    }
+    public static String utf16() throws Exception {
+        PrintWriter w = new PrintWriter("u.txt", "UTF-16");
+        w.print("hi");
+        w.close();
+        StringBuilder hex = new StringBuilder();
+        for (byte b : Files.readAllBytes(Path.of("u.txt"))) {
+            String h = Integer.toHexString(b & 0xff);
+            if (h.length() < 2) hex.append('0');
+            hex.append(h);
+        }
+        return hex.toString();
+    }
+}"#,
+        )],
+    );
+    let host = || {
+        fixture.jar.seed_host(
+            StdHost::new()
+                .with_sandbox_paths()
+                .with_strict_unknown_host_calls(),
+        )
+    };
+    let open = |host: &mut StdHost, csn: Option<&str>, file: bool| {
+        fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "open",
+            "(Ljava/lang/String;Z)Ljava/lang/String;",
+            None,
+            &[
+                Value::Ref(csn.map(str::to_owned)),
+                Value::Int(i32::from(file)),
+            ],
+            host,
+        )
+    };
+    let mut failures = vec![];
+    for file in [false, true] {
+        for (csn, expected) in [
+            (None, "npe:charsetName"),
+            (Some(""), "uee:"),
+            (Some("-bad"), "uee:-bad"),
+            (Some("a b"), "uee:a b"),
+            (Some("é"), "uee:é"),
+            (Some("utf8"), "ok"),
+        ] {
+            let result = open(&mut host(), csn, file);
+            if result.as_ref().ok() != Some(&string(expected)) {
+                failures.push(format!("file={file} {csn:?}: {result:?}, want {expected}"));
+            }
+        }
+        for csn in ["windows-1252", "x-foo-bar"] {
+            let result = open(&mut host(), Some(csn), file);
+            if !matches!(&result, Err(NativeError::UnknownHostCall(call)) if call.owner == "java/io/PrintWriter")
+            {
+                failures.push(format!("file={file} {csn}: {result:?}, want a count"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let mut written = host();
+    assert_eq!(
+        fixture
+            .jar
+            .invoke_method(
+                "demo/Probe",
+                "utf16",
+                "()Ljava/lang/String;",
+                None,
+                &mut written
+            )
+            .unwrap(),
+        string("feff00680069")
+    );
+}
