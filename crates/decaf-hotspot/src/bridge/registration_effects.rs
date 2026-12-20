@@ -105,6 +105,25 @@ impl Backend {
         }
     }
 
+    /// w1220 P5 review (P2-1): a game member the bridge answered (by the host door or the model)
+    /// without the handlers of a selected game-target Mixin that may hook it sets the file
+    /// epoch, with the member as its cause (horizon-native-java `game_mixin_hooks.rs`). A
+    /// refused call ran nothing; a call that counted is the counted rule's, whose proofs veto
+    /// on the same Mixin changes (`game_file_effects`, `Host::declaration_omissions_only`).
+    pub(super) fn note_game_mixin_hooked_answer(
+        &mut self,
+        route: &Route,
+        result: &Result<Value, Fail>,
+        counted_before: usize,
+    ) {
+        if result.is_ok()
+            && self.host().unknown_host_call_count() == counted_before
+            && let Some(session) = self.session.as_mut()
+        {
+            session.enter().note_game_mixin_hooked_answer(&route.member);
+        }
+    }
+
     /// Before anything can observe the session's files: the file epoch for a registration
     /// recorded on a path no dispatch accounted (module docs).
     pub(super) fn settle_registration_effects(&mut self) {
@@ -220,7 +239,8 @@ mod tests {
     /// its declaration recorded; the declaration cannot carry `minecraft:max_damage`, the
     /// registration's only count. `proven`: the item is proven no `BlockItem` for the call, as
     /// [`State::prove_registered_items`] proves it on the boxed path. Answers the counts and
-    /// the file epoch's cause, if any.
+    /// the file epoch's cause, if any. The selected Mixins are settled to none
+    /// (`HostContext::settle_game_mixin_hooks`), so only the registration rules answer.
     fn register_worn(host: StdHost, proven: bool) -> (Vec<(String, usize)>, Option<String>) {
         use horizon_native_java::Host;
         const PROPS: &str = "net/minecraft/world/item/Item$Properties";
@@ -233,6 +253,10 @@ mod tests {
             }])
             .unwrap();
         state.ensure_models_bound().unwrap();
+        state
+            .backend
+            .model_context()
+            .settle_game_mixin_hooks(Some(Vec::new()));
         let route = Arc::clone(state.route(0).unwrap());
         let item = state.java_object("demo/Item").unwrap();
         let props = state.java_object(PROPS).unwrap();
@@ -303,15 +327,88 @@ mod tests {
         assert_eq!(state.host().registrations().len(), 1);
         assert!(state.host().registrations()[0].declaration.is_some());
         let counts = state.host().unknown_host_calls();
-        let ctx = state.backend.model_context();
-        let cause = match ctx.file_epoch() {
+        (counts, epoch_cause(&mut state))
+    }
+
+    /// The file epoch's cause as `owner#name`, `<direct>` without one, `None` while the root
+    /// is known.
+    fn epoch_cause(state: &mut State) -> Option<String> {
+        match state.backend.model_context().file_epoch() {
             (false, _) => None,
             (true, cause) => Some(cause.map_or_else(
                 || "<direct>".to_owned(),
                 |(m, _)| format!("{}#{}", m.owner, m.name),
             )),
-        };
-        (counts, cause)
+        }
+    }
+
+    /// w1220 P5 review (P2-1): `ResourceKey.create`, answered by the model through a static
+    /// route with nothing counted, after the selected Mixins were settled to `changes`
+    /// (`None`: never settled). Answers the file epoch's cause.
+    fn create_key(changes: Option<Option<Vec<String>>>) -> Option<String> {
+        use horizon_native_java::Host;
+        const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
+        let mut state = State::new(
+            StdHost::new().with_real_fabric_selection(),
+            Facts::default(),
+        )
+        .with_routes([RouteSpec {
+            kind: RouteKind::Static,
+            member: member("net/minecraft/resources/ResourceKey", "create", CREATE),
+        }])
+        .unwrap();
+        state.ensure_models_bound().unwrap();
+        if let Some(changes) = changes {
+            state
+                .backend
+                .model_context()
+                .settle_game_mixin_hooks(changes);
+        }
+        let route = Arc::clone(state.route(0).unwrap());
+        let items = state
+            .host()
+            .get_static(&member(
+                "net/minecraft/core/registries/Registries",
+                "ITEM",
+                "Lnet/minecraft/resources/ResourceKey;",
+            ))
+            .unwrap();
+        let id = Value::Host(HostRef::new(HostKind::Identifier, "demo:key"));
+        state
+            .backend
+            .dispatch(&route, None, &[items, id], &[])
+            .unwrap();
+        assert_eq!(state.host().unknown_host_call_count(), 0);
+        epoch_cause(&mut state)
+    }
+
+    /// w1220 P5 review (P2-1): a game member the bridge answered while a selected Mixin may
+    /// hook it marks the root, with the member as the cause; nothing was counted. Each
+    /// assertion fails on its own when the arm it covers is reverted.
+    #[test]
+    fn a_hooked_answer_marks_the_root() {
+        const CAUSE: Option<&str> = Some("net/minecraft/resources/ResourceKey#create");
+        assert_eq!(create_key(None).as_deref(), CAUSE, "never settled");
+        assert_eq!(create_key(Some(None)).as_deref(), CAUSE, "unknown changes");
+        assert_eq!(
+            create_key(Some(Some(vec!["?".into()]))).as_deref(),
+            CAUSE,
+            "an unresolved target"
+        );
+        assert_eq!(
+            create_key(Some(Some(vec![
+                "net/minecraft/world/level/block/Block#<init>".into()
+            ])))
+            .as_deref(),
+            CAUSE,
+            "any game target"
+        );
+        assert_eq!(create_key(Some(Some(Vec::new()))), None, "no target at all");
+        assert_eq!(
+            create_key(Some(Some(vec!["demo/ModClass#tick".into()]))),
+            None,
+            "a mod target only"
+        );
     }
 
     /// Stage 1.2's revert proof: on a real-Fabric launch the omission-only registration of an
