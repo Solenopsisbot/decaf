@@ -22,7 +22,6 @@
 //!
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
-use horizon_native_java::mixin_handlers::{self, MixinSummary};
 use horizon_native_java::{ClassFile, GameMixins, SelectedRow, Selection};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
@@ -30,10 +29,6 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-/// Rounds of class fetching while summaries ask for classes not yet read (each round reads
-/// one more level of a handler's closure).
-const MAX_ROUNDS: usize = 64;
 
 const SERVICE: &str = "decaf/rt/mixin/impl/Service";
 
@@ -110,113 +105,88 @@ fn rows(summary: &Value) -> Result<Vec<SelectedRow>, String> {
     Ok(out)
 }
 
-/// A lookup over the classes read so far; a name not read yet is noted in `misses`.
-fn lookup_in<'a>(
-    classes: &'a BTreeMap<String, Option<ClassFile>>,
-    misses: &'a RefCell<BTreeSet<String>>,
-) -> impl Fn(&str) -> Option<&'a ClassFile> + 'a {
-    move |name| match classes.get(name) {
-        Some(file) => file.as_ref(),
-        None => {
-            misses.borrow_mut().insert(name.to_owned());
-            None
+/// The classes the summaries ask for, each read from the mods' jars ([`class_file`]) the first
+/// time it is asked for and kept for the rest of [`build`]. One pass over the selection then
+/// walks each Mixin's closure once. (Reading the closures round by round, rebuilding the
+/// selection after each round, walked every pending closure again per round: 24 rounds, and
+/// `mixin_handlers::summarize`'s 4,096-entry cache is smaller than the 198 client's 4,290
+/// Mixins, so the client's `open_ms` went from 2.1 s to 38 s.)
+struct Classes<'e, 'j> {
+    env: RefCell<&'e mut JNIEnv<'j>>,
+    /// Never removed from or replaced: a box's contents stay where they are while the map
+    /// moves the box itself, so a reference into one is valid for as long as `self` is.
+    files: RefCell<BTreeMap<String, Option<Box<ClassFile>>>>,
+    read_time: std::cell::Cell<std::time::Duration>,
+    error: RefCell<Option<String>>,
+}
+
+impl<'e, 'j> Classes<'e, 'j> {
+    fn new(env: &'e mut JNIEnv<'j>) -> Self {
+        Self {
+            env: RefCell::new(env),
+            files: RefCell::new(BTreeMap::new()),
+            read_time: Default::default(),
+            error: RefCell::new(None),
         }
+    }
+
+    /// `name` (internal), read on first use; `None` when no mod jar has it (or a read
+    /// failed, which [`Self::error`] then reports and [`build`] fails on).
+    fn get(&self, name: &str) -> Option<&ClassFile> {
+        if let Some(file) = self.files.borrow().get(name) {
+            return self.pin(file);
+        }
+        let started = std::time::Instant::now();
+        let file = match class_file(&mut **self.env.borrow_mut(), name) {
+            Ok(file) => file,
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(error);
+                None
+            }
+        };
+        self.read_time.set(self.read_time.get() + started.elapsed());
+        let mut files = self.files.borrow_mut();
+        let entry = files.entry(name.to_owned()).or_insert(file.map(Box::new));
+        self.pin(entry)
+    }
+
+    /// A reference to the class in `file`, an entry of `self.files`, that lives as long as
+    /// the borrow of `self` rather than the borrow of the map.
+    fn pin(&self, file: &Option<Box<ClassFile>>) -> Option<&ClassFile> {
+        // SAFETY: `file` is an entry of `self.files`, which only ever gains entries (see the
+        // field doc): the box's heap contents are neither moved nor freed until `self` is
+        // dropped, and nothing hands out a mutable reference to them. The returned reference
+        // borrows `self`, so it cannot outlive the box.
+        file.as_deref()
+            .map(|file| unsafe { &*(file as *const ClassFile) })
     }
 }
 
 /// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for
 /// from the mods' own jars ([`class_file`]): the bytes real Fabric weaves and runs. Neither the
 /// session runtime's copy nor the loader's resource (both can be Decaf's shim rewrite). A
-/// class no mod jar has stays unresolved, and the gates on it stay closed.
-///
-/// Round by round, each Mixin whose summary still asked for a class not read yet is summarized
-/// again once those classes are read; a summary that asked for nothing missing is final (it
-/// depends only on the classes it asked for, which are all read). The selection is then built
-/// once from the final summaries, and again only while that build asks for more classes (the
-/// Mixin classes' own annotations and added interfaces, all read by then in practice). One
-/// line reports the work, for the launch timing.
+/// class no mod jar has stays unresolved, and the gates on it stay closed. One line reports
+/// the work, for the launch timing.
 fn build(
     env: &mut JNIEnv,
     rows: Vec<SelectedRow>,
     runtime: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Selection, String> {
     let started = std::time::Instant::now();
-    let mut read_time = std::time::Duration::ZERO;
-    let mut classes: BTreeMap<String, Option<ClassFile>> = BTreeMap::new();
-    let mixins: BTreeSet<String> = rows
-        .iter()
-        .map(|r| r.mixin.clone())
-        .chain(runtime.keys().cloned())
-        .collect();
-    let mut summaries: BTreeMap<String, Arc<MixinSummary>> = BTreeMap::new();
-    let mut pending = mixins.clone();
-    let mut wanted = mixins;
-    let mut rounds = 0;
-    while !pending.is_empty() {
-        rounds += 1;
-        if rounds > MAX_ROUNDS {
-            return Err("selected mixin closures did not settle".into());
-        }
-        read_time += read(env, &mut classes, std::mem::take(&mut wanted))?;
-        let mut still = BTreeSet::new();
-        for mixin in pending {
-            let misses = RefCell::new(BTreeSet::new());
-            let summary = mixin_handlers::summarize(&mixin, &lookup_in(&classes, &misses));
-            let misses = misses.into_inner();
-            if misses.is_empty() {
-                summaries.insert(mixin, summary);
-            } else {
-                wanted.extend(misses);
-                still.insert(mixin);
-            }
-        }
-        pending = still;
+    let classes = Classes::new(env);
+    let lookup = |name: &str| classes.get(name);
+    let selection = Selection::build(rows, runtime, &lookup);
+    if let Some(error) = classes.error.borrow_mut().take() {
+        return Err(error);
     }
-    loop {
-        rounds += 1;
-        if rounds > MAX_ROUNDS {
-            return Err("selected mixin closures did not settle".into());
-        }
-        let misses = RefCell::new(BTreeSet::new());
-        let selection = {
-            let lookup = lookup_in(&classes, &misses);
-            Selection::build_with(rows.clone(), runtime, &lookup, &|mixin| {
-                summaries
-                    .get(mixin)
-                    .cloned()
-                    .unwrap_or_else(|| mixin_handlers::summarize(mixin, &lookup))
-            })
-        };
-        let misses = misses.into_inner();
-        if misses.is_empty() {
-            eprintln!(
-                "decaf: game mixin gate: {} mixins summarized from {} classes in {rounds} rounds, \
-                 {} ms ({} ms reading)",
-                summaries.len(),
-                classes.len(),
-                started.elapsed().as_millis(),
-                read_time.as_millis()
-            );
-            return Ok(selection);
-        }
-        read_time += read(env, &mut classes, misses)?;
-    }
-}
-
-/// Read each of `wanted` not read yet into `classes` ([`class_file`]); the time it took.
-fn read(
-    env: &mut JNIEnv,
-    classes: &mut BTreeMap<String, Option<ClassFile>>,
-    wanted: BTreeSet<String>,
-) -> Result<std::time::Duration, String> {
-    let started = std::time::Instant::now();
-    for name in wanted {
-        if !classes.contains_key(&name) {
-            let file = class_file(env, &name)?;
-            classes.insert(name, file);
-        }
-    }
-    Ok(started.elapsed())
+    eprintln!(
+        "decaf: game mixin gate: {} mixins summarized from {} classes, {} ms ({} ms reading)",
+        selection.mixin_count(),
+        classes.files.borrow().len(),
+        started.elapsed().as_millis(),
+        classes.read_time.get().as_millis()
+    );
+    Ok(selection)
 }
 
 /// The bytes of `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.
