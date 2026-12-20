@@ -89,6 +89,13 @@ struct Args {
     gc_between: bool,
     /// `ticks --use-block`: a player's `UseBlockCallback` firing every tick (`loader::ticks`).
     use_block: bool,
+    /// `ticks --player`: one online player in every firing's façade (`loader::ticks`).
+    player: bool,
+    /// `ticks --respawn death@T|alive@T` (repeatable): the player is cloned before tick `T`,
+    /// after a death or by the End exit (`loader::ticks`).
+    respawns: Vec<(i32, bool)>,
+    /// `ticks --leave T`: the player logs out before tick `T` (`loader::ticks`).
+    leave: Option<i32>,
     jars: Vec<String>,
     /// Repeatable `--link JAR`: sibling metadata for a NeoForge run (`loader::neoforge`).
     links: Vec<String>,
@@ -112,6 +119,9 @@ fn parse_args() -> Args {
         collect_per_firing: false,
         gc_between: false,
         use_block: false,
+        player: false,
+        respawns: Vec::new(),
+        leave: None,
         jars: Vec::new(),
         links: Vec::new(),
         fabric_config: Default::default(),
@@ -177,6 +187,19 @@ fn parse_args() -> Args {
             "--collect-per-firing" => a.collect_per_firing = true,
             "--gc-between" => a.gc_between = true,
             "--use-block" => a.use_block = true,
+            "--player" => a.player = true,
+            "--respawn" => {
+                let spec = it.next().unwrap_or_default();
+                match spec
+                    .split_once('@')
+                    .map(|(kind, tick)| (kind, tick.parse::<i32>()))
+                {
+                    Some(("death", Ok(tick))) => a.respawns.push((tick, true)),
+                    Some(("alive", Ok(tick))) => a.respawns.push((tick, false)),
+                    _ => a.config_error = Some("--respawn expects death@TICK or alive@TICK".into()),
+                }
+            }
+            "--leave" => a.leave = it.next().and_then(|v| v.parse().ok()),
             _ => a.jars.push(x),
         }
     }

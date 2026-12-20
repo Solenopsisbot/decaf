@@ -2327,3 +2327,358 @@ fn the_game_root_reaches_no_mod() {
     );
     assert_eq!(report["commands"]["roots"], json!({}), "{report}");
 }
+
+/// Wave 1220 P11: the data-attachment probe (`att.Att`). Registration checks run in
+/// `onInitialize`; every per-tick check throws if it doesn't hold, which fails that tick's
+/// `END_SERVER_TICK` listener. The expected answers are fabric-data-attachment-api-v1 2.2.37's
+/// (`AttachmentTargetsMixin`, `AttachmentRegistry`, `AttachmentRegistryImpl.BuilderImpl`,
+/// `AttachmentTargetImpl.transfer`), read with javap from the pinned
+/// `fabric-api-0.168.0+26.3.jar`.
+const ATTACHMENTS: &str = r##"package att;
+
+import com.mojang.serialization.Codec;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+
+/**
+ * Fabric data attachments on a player, as fabric-data-attachment-api-v1 2.2.37 answers them
+ * (wave 1220 P11). Run by `decaf-hotspot ticks --player --n 6 --respawn alive@3
+ * --respawn death@5`: every check that does not hold throws, which fails that tick's listener.
+ */
+public class Att implements ModInitializer {
+    static AttachmentType<StringBuilder> DEFAULTED;
+    static AttachmentType<String> PLAIN;
+    static AttachmentType<Integer> PERSIST;
+    static AttachmentType<String> SYNCED;
+    static AttachmentType<String> DEFAULTED2;
+    static int made;
+    static int ticks;
+    static StringBuilder kept;
+    static ServerPlayer first;
+
+    static Identifier id(String path) {
+        return Identifier.fromNamespaceAndPath("att", path);
+    }
+
+    static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    /** `body` throws `type` with exactly `message`. */
+    static void throwsExactly(Class<?> type, String message, Runnable body) {
+        try {
+            body.run();
+        } catch (Throwable thrown) {
+            if (thrown.getClass() == type && message.equals(thrown.getMessage())) return;
+            throw new AssertionError("expected " + type.getName() + ": " + message + ", got " + thrown, thrown);
+        }
+        throw new AssertionError("expected " + type.getName() + ": " + message + ", nothing thrown");
+    }
+
+    @Override
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public void onInitialize() {
+        DEFAULTED = AttachmentRegistry.create(id("defaulted"),
+                b -> b.initializer(() -> new StringBuilder("made" + (++made))).copyOnDeath());
+        PLAIN = AttachmentRegistry.create(id("plain"));
+        PERSIST = AttachmentRegistry.createPersistent(id("persist"), Codec.INT);
+        StreamCodec utf8 = (StreamCodec) ByteBufCodecs.STRING_UTF8;
+        SYNCED = AttachmentRegistry.create(id("synced"), b -> b.syncWith(utf8, (target, player) -> true));
+        DEFAULTED2 = AttachmentRegistry.createDefaulted(id("defaulted2"), () -> "d2");
+        check(made == 0, "an initializer ran at registration");
+        check(DEFAULTED.identifier().toString().equals("att:defaulted"), "identifier");
+        throwsExactly(NullPointerException.class,
+                "Cannot invoke \"java.util.function.Consumer.accept(Object)\" because \"consumer\" is null",
+                () -> AttachmentRegistry.create(id("no_consumer"), null));
+        throwsExactly(NullPointerException.class, "stream codec cannot be null",
+                () -> AttachmentRegistry.<String>create(id("no_codec"), b -> b.syncWith(null, (t, p) -> true)));
+        throwsExactly(NullPointerException.class, "sync predicate cannot be null",
+                () -> AttachmentRegistry.<String>create(id("no_predicate"), b -> b.syncWith(utf8, null)));
+        String longPath = "a".repeat(260);
+        throwsExactly(IllegalArgumentException.class,
+                "Identifier length is too long for a synced attachment type (was 264, maximum is 256)",
+                () -> AttachmentRegistry.<String>create(id(longPath), b -> b.syncWith(utf8, (t, p) -> true)));
+        // The same identifier is fine without syncWith.
+        AttachmentRegistry.create(id(longPath));
+        ServerTickEvents.END_SERVER_TICK.register(new End());
+        System.out.println("att: registered");
+    }
+
+    static final class End implements ServerTickEvents.EndTick {
+        @Override
+        public void onEndTick(MinecraftServer server) {
+            ticks++;
+            int players = 0;
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                players++;
+                onPlayer(p);
+            }
+            check(players == 1, "players " + players);
+            System.out.println("att: tick " + ticks + " ok");
+        }
+    }
+
+    static void onPlayer(ServerPlayer p) {
+        switch (ticks) {
+            case 1 -> firstLife(p);
+            case 2 -> {
+                // The same objects back on every read, and no second initializer call.
+                check(p == first, "one object for the life");
+                check(p.getAttached(DEFAULTED) == kept && made == 1, "kept across ticks");
+                check(p.getAttached(PERSIST) == 8 && "b".equals(p.getAttached(SYNCED)), "values kept");
+                check(!p.hasAttached(PLAIN), "plain removed");
+            }
+            case 3 -> {
+                // The End exit (alive): AttachmentTargetImpl.transfer moves every value by reference.
+                check(p != first, "a respawn makes a new object");
+                check(p.getAttached(DEFAULTED) == kept, "copyOnDeath value moved");
+                check(p.getAttached(PERSIST) == 8, "persistent value moved");
+                check("b".equals(p.getAttached(SYNCED)), "synced value moved");
+                check("d2".equals(p.getAttached(DEFAULTED2)), "defaulted value moved");
+                // The old object still has its own map, as a Java object keeps its fields.
+                check(first.getAttached(DEFAULTED) == kept && first.getAttached(PERSIST) == 8, "old life kept");
+                check(made == 1, "no initializer call at the transfer");
+            }
+            case 4 -> {
+                // onAttachedSet stays the counted call it was; later sets of that type count too.
+                try {
+                    p.onAttachedSet(PLAIN);
+                } catch (Throwable counted) {
+                    // A refusal, counted by the route.
+                }
+                check(p.setAttached(PLAIN, "x") == null, "set after onAttachedSet");
+            }
+            case 5 -> {
+                // A death: only copyOnDeath types move.
+                check(p.getAttached(DEFAULTED) == kept, "copyOnDeath value kept through death");
+                check(p.getAttached(PERSIST) == null, "persistent value dropped at death");
+                check(p.getAttached(SYNCED) == null, "synced value dropped at death");
+                check(p.getAttached(PLAIN) == null, "plain value dropped at death");
+                check("d2".equals(p.getAttachedOrCreate(DEFAULTED2)), "fresh default after death");
+            }
+            case 6 -> check(p.setAttached(PERSIST, 1) == null, "persistent set before the stop");
+            default -> throw new AssertionError("tick " + ticks);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static void firstLife(ServerPlayer p) {
+        first = p;
+        check(p.getAttached(DEFAULTED) == null && !p.hasAttached(DEFAULTED), "empty at first");
+        StringBuilder v = p.getAttachedOrCreate(DEFAULTED);
+        check(made == 1 && "made1".contentEquals(v), "initializer ran once: " + made + " " + v);
+        check(p.getAttachedOrCreate(DEFAULTED) == v && made == 1, "the same object back");
+        check(p.getAttached(DEFAULTED) == v && p.hasAttached(DEFAULTED), "attached");
+        kept = v;
+
+        throwsExactly(IllegalArgumentException.class,
+                "Single-argument getAttachedOrCreate is reserved for attachment types with default initializers",
+                () -> p.getAttachedOrCreate(PLAIN));
+        check("s".equals(p.getAttachedOrCreate(PLAIN, () -> "s")), "two-argument create");
+        check("s".equals(p.setAttached(PLAIN, "t")), "set answers the previous value");
+        check("t".equals(p.removeAttached(PLAIN)), "remove answers the previous value");
+        check(!p.hasAttached(PLAIN) && p.removeAttached(PLAIN) == null, "removed");
+        throwsExactly(NullPointerException.class, "No value was attached", () -> p.getAttachedOrThrow(PLAIN));
+        throwsExactly(NullPointerException.class, "default value cannot be null",
+                () -> p.getAttachedOrSet(PLAIN, null));
+        check("u".equals(p.getAttachedOrSet(PLAIN, "u")) && "u".equals(p.getAttached(PLAIN)), "getAttachedOrSet");
+        check("u".equals(p.getAttachedOrElse(PLAIN, "e")), "getAttachedOrElse, attached");
+        p.removeAttached(PLAIN);
+        check("e".equals(p.getAttachedOrElse(PLAIN, "e")) && !p.hasAttached(PLAIN), "getAttachedOrElse, empty");
+        throwsExactly(NullPointerException.class, "default value supplier cannot be null",
+                () -> p.getAttachedOrGet(PLAIN, null));
+        check("g".equals(p.getAttachedOrGet(PLAIN, () -> "g")) && !p.hasAttached(PLAIN), "getAttachedOrGet never sets");
+        throwsExactly(NullPointerException.class,
+                "Cannot invoke \"java.util.function.Supplier.get()\" because \"initializer\" is null",
+                () -> p.getAttachedOrCreate(PLAIN, (Supplier<String>) null));
+        throwsExactly(NullPointerException.class, "initializer result cannot be null",
+                () -> p.getAttachedOrCreate(PLAIN, () -> null));
+        check(!p.hasAttached(PLAIN), "a failed create sets nothing");
+
+        check(p.setAttached(PERSIST, 7) == null, "first set");
+        check(p.modifyAttached(PERSIST, x -> x + 1) == 7, "modifyAttached answers the previous value");
+        check(p.getAttached(PERSIST) == 8, "modified");
+        throwsExactly(NullPointerException.class,
+                "Cannot invoke \"java.util.function.UnaryOperator.apply(Object)\" because \"modifier\" is null",
+                () -> p.modifyAttached(PERSIST, (UnaryOperator<Integer>) null));
+
+        // Two changes of a synced value; an equal value is no change (Objects.equals).
+        p.setAttached(SYNCED, "a");
+        check("a".equals(p.setAttached(SYNCED, new String("a"))), "equal set");
+        p.setAttached(SYNCED, "b");
+        check("d2".equals(p.getAttachedOrCreate(DEFAULTED2)), "createDefaulted");
+    }
+}
+"##;
+
+/// Wave 1220 P11: one persistent value set while the player is online, then a logout.
+const ATTACHMENTS_LEAVE: &str = r#"package attleave;
+import com.mojang.serialization.Codec;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentRegistry;
+import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
+public final class Leave implements ModInitializer {
+    static AttachmentType<Integer> PERSIST;
+    static int ticks;
+    public void onInitialize() {
+        PERSIST = AttachmentRegistry.createPersistent(
+                Identifier.fromNamespaceAndPath("attleave", "persist"), Codec.INT);
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            ticks++;
+            int players = 0;
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                players++;
+                p.setAttached(PERSIST, ticks);
+            }
+            System.out.println("attleave: tick " + ticks + " players " + players);
+        });
+    }
+}
+"#;
+
+/// One mod jar (`id`, entrypoint `<package>.<main>`) of `source`, compiled against the run's own
+/// class path (the release shims, Decaf's runtime and the libraries), with no stand-ins.
+fn shim_compiled(work: &Path, inputs: &Inputs, file: &str, source: &str, id: &str) -> PathBuf {
+    let (package, main) = file.split_once('/').unwrap();
+    let classes = work.join("classes");
+    javac(
+        &inputs.cp,
+        &sources(&work.join("src"), &[(file, source)]),
+        &classes,
+    );
+    let jar = work.join(format!("{id}.jar"));
+    fs::write(
+        &jar,
+        mod_jar(
+            json!({"schemaVersion": 1, "id": id, "version": "1.0.0",
+                   "entrypoints": {"main": [format!("{package}.{main}")]}}),
+            &classes,
+            package,
+        ),
+    )
+    .unwrap();
+    jar
+}
+
+/// The count under `bridge: <tag>` in the firings' gaps (0 when absent).
+fn bridge_gap(report: &Value, tag: &str) -> u64 {
+    report["gaps"][format!("bridge: {tag}")]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// Wave 1220 P11: a player's Fabric data attachments answer from one per-life store, exactly as
+/// Fabric's `AttachmentTargetsMixin` does: the same object back on every read, the initializer
+/// run once, `setAttached`/`removeAttached`/`modifyAttached` answering the previous value, and
+/// every refusal with Fabric's exact exception and message. A respawn hands the old life's
+/// values to the new one as `AttachmentTargetImpl.transfer` does: by reference, every type when
+/// alive (the End exit), only `copyOnDeath` types at a death. What HotSpot can't do is counted
+/// at the point it would matter: three synced changes not sent (two on the first life, one from
+/// the transfer), one set of a type with `onAttachedSet` listeners that never ran, and one
+/// persistent value whose codec didn't run when the server stopped.
+#[test]
+fn a_player_s_fabric_attachments_answer_as_fabric_does() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let jar = shim_compiled(work.path(), &inputs, "att/Att", ATTACHMENTS, "att");
+    let report = ticks(
+        &inputs,
+        &[jar],
+        6,
+        &["--player", "--respawn", "alive@3", "--respawn", "death@5"],
+    );
+    assert_eq!(report["start"]["failures"], 0, "{report}");
+    assert_eq!(
+        console_lines(&report, "att: registered").len(),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        report["ticks"]["by_event"]["server_tick_end"],
+        json!({"dispatched": 6, "ok": 6, "failed": 0}),
+        "{report}"
+    );
+    assert_eq!(
+        console_lines(&report, "att: tick "),
+        (1..=6)
+            .map(|t| format!("att: tick {t} ok"))
+            .collect::<Vec<_>>(),
+        "{report}"
+    );
+    assert_eq!(report["player"]["online_at_end"], true, "{report}");
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment sync (not sent)"),
+        3,
+        "{report}"
+    );
+    assert_eq!(
+        bridge_gap(
+            &report,
+            "fabric attachment onAttachedSet listeners (not run)"
+        ),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment save (codec not run)"),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment transfer threw"),
+        0,
+        "{report}"
+    );
+}
+
+/// Wave 1220 P11: a logout is a save point. The online life's one persistent value is counted
+/// there (its codec never ran): in the window of the tick the logout comes before (`last`, tick
+/// 3, whose listener finds no player and calls nothing counted), not at the stop. The stop counts
+/// nothing more for it.
+#[test]
+fn a_logout_counts_the_attachment_save_it_could_not_make() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let jar = shim_compiled(
+        work.path(),
+        &inputs,
+        "attleave/Leave",
+        ATTACHMENTS_LEAVE,
+        "attleave",
+    );
+    let report = ticks(&inputs, &[jar], 3, &["--player", "--leave", "3"]);
+    assert_eq!(report["start"]["failures"], 0, "{report}");
+    assert_eq!(
+        report["ticks"]["by_event"]["server_tick_end"],
+        json!({"dispatched": 3, "ok": 3, "failed": 0}),
+        "{report}"
+    );
+    assert_eq!(
+        console_lines(&report, "attleave: tick "),
+        [
+            "attleave: tick 1 players 1",
+            "attleave: tick 2 players 1",
+            "attleave: tick 3 players 0",
+        ],
+        "{report}"
+    );
+    assert_eq!(report["player"]["online_at_end"], false, "{report}");
+    assert_eq!(report["ticks"]["last"]["counted"], 1, "{report}");
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment save (codec not run)"),
+        1,
+        "{report}"
+    );
+}
