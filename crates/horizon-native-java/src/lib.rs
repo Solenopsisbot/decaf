@@ -8365,6 +8365,7 @@ impl StdHost {
         if r.owner == "net/minecraft/world/level/block/FenceBlock" {
             if self.linked_classes.contains_key(&r.owner)
                 || !self.pack_mixin_configs(&r.owner).is_empty()
+                || !self.game_class_statics_exact(&r.owner)
             {
                 return None;
             }
@@ -8391,6 +8392,7 @@ impl StdHost {
                 let pipe = "net/minecraft/world/level/block/PipeBlock";
                 if self.linked_classes.contains_key(pipe)
                     || !self.pack_mixin_configs(pipe).is_empty()
+                    || !self.game_class_statics_exact(pipe)
                 {
                     return None;
                 }
@@ -8409,6 +8411,7 @@ impl StdHost {
             || [r.owner.as_str(), SOURCE].iter().any(|&owner| {
                 self.linked_classes.contains_key(owner)
                     || !self.pack_mixin_configs(owner).is_empty()
+                    || !self.game_class_statics_exact(owner)
             })
         {
             return None;
@@ -12324,6 +12327,7 @@ impl Host for StdHost {
         if r.owner == "net/minecraft/world/level/block/state/properties/BlockStateProperties"
             && Self::captured_property_type(&r.name)
                 .is_some_and(|class| r.descriptor == format!("L{class};"))
+            && self.game_class_statics_exact(&r.owner)
         {
             if Self::typed_property_class(&r.name).is_some() {
                 return Ok(Value::Host(HostRef::new(
@@ -12337,6 +12341,10 @@ impl Host for StdHost {
             ))));
         }
         if let Some(value) = self.block_property_alias(r) {
+            return Ok(value);
+        }
+        // w1220-p1b: the base aliases w1220-p3 pinned (`ChainBlock.WATERLOGGED`, ...).
+        if let Some(value) = hotspot_api::blocks::vanilla_static_alias(self, r) {
             return Ok(value);
         }
         if let Some(value) = self.client_static(r) {
@@ -20924,7 +20932,6 @@ pub(crate) fn game_enum_class(class: &str) -> bool {
     matches!(
         class,
         "net/minecraft/world/item/Rarity"
-            | "net/minecraft/core/Direction$Plane"
             | "net/minecraft/world/entity/MobCategory"
             | "net/minecraft/world/item/DyeColor"
             | "net/minecraft/world/Difficulty"
@@ -20992,6 +20999,10 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
         // class is the enum itself (no constant bodies), and each field holds its constant.
         bootstrap_constants::PUSH_REACTION => bootstrap_constants::PUSH_REACTION_CONSTANTS,
         bootstrap_constants::OFFSET_TYPE => bootstrap_constants::OFFSET_TYPE_CONSTANTS,
+        // w1220-p1b, javap of 26.3: `public final class Direction$Plane extends Enum`, no
+        // constant bodies; `<clinit>` constructs HORIZONTAL (ordinal 0) then VERTICAL (1) and
+        // stores each in its field.
+        game_mixin_gate::DIRECTION_PLANE => &["HORIZONTAL", "VERTICAL"],
         "net/minecraft/world/level/block/state/properties/BellAttachType" => {
             &["FLOOR", "CEILING", "SINGLE_WALL", "DOUBLE_WALL"]
         }

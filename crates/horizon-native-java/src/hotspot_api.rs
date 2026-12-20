@@ -1695,6 +1695,19 @@ impl HostContext<'_, '_> {
         self.runtime.host
     }
 
+    /// w1220-p1b: the runtime's own game-Mixin selection, `mixin → targets` (internal
+    /// names), over every jar's configs (`Runtime::selected_game_mixins`), for
+    /// [`crate::game_mixin_gate`].
+    pub fn selected_game_mixins(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.runtime.selected_game_mixins()
+    }
+
+    /// w1220-p1b: a class as the runtime reads it (its jar, then the linked classes), for
+    /// summarizing selected Mixins outside this context. The clone shares the class's bytes.
+    pub fn runtime_class_file(&self, name: &str) -> Option<ClassFile> {
+        self.runtime.class(name).cloned()
+    }
+
     /// Install the same live level, clock and server facts used by game listeners.
     pub fn set_game_event_firing(&mut self, firing: Option<events::EventFiring>) {
         self.runtime.host.set_game_event_firing(firing);

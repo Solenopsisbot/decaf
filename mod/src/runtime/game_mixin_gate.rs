@@ -12,11 +12,14 @@
 //!   `Selected` holds one [`SelectedMixin`] per selected game-target Mixin, summarized from its
 //!   bytecode by [`mixin_handlers::summarize`]. The HotSpot launcher installs it
 //!   (`decaf-hotspot` `mixin::game`) from the weaver's own `filtered_game_mixins`, the selection
-//!   Mixin made from Fabric's configs after every config plugin ran.
+//!   Mixin made from Fabric's configs after every config plugin ran, together with the
+//!   session runtime's own selection (w1220-p3's `Runtime::selected_mixins_targeting`, which
+//!   also lists woven Mixins Decaf cannot run): a Mixin either one selects is gated on.
 //! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
-//!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any other
-//!   owner is class-level: any selected Mixin on it that does more than shadow, read fields or
-//!   add `@Unique` members makes the answer count.
+//!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any
+//!   other owner gets P3's rule ([`MixinSummary::keeps_declared_statics`]): a selected Mixin on
+//!   it that may run in its `<clinit>`, store or `@Mutable` its statics, add a field or an
+//!   interface that is not a fieldless leaf makes the answer count. A duck Mixin keeps them.
 //! * [`StdHost::game_method_exact`]: may a selected handler run in, replace or reshape
 //!   `owner.name(descriptor)` (the builder setters, `TagKey#hashCode`)?
 //!
@@ -64,6 +67,8 @@ use std::sync::{Arc, OnceLock};
 const FACTS: &str = crate::runtime::vendored_clinit_inputs_26_3_tsv::VENDORED_DATA;
 
 const CLINIT: &str = "<clinit>";
+/// w1220-p1b: the enum whose constants `game_enum_constants` lists from javap of 26.3.
+pub(crate) const DIRECTION_PLANE: &str = "net/minecraft/core/Direction$Plane";
 const EXPRESSION_POINT: &str = "MIXINEXTRAS:EXPRESSION";
 const DEFINITION: &str = "Lcom/llamalad7/mixinextras/expression/Definition;";
 const DEFINITIONS: &str = "Lcom/llamalad7/mixinextras/expression/Definitions;";
@@ -114,6 +119,8 @@ pub struct SelectedMixin {
     expressions: BTreeMap<(String, String), Option<Vec<Target>>>,
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
+    /// [`MixinSummary::keeps_declared_statics`] (P3), read with the same lookup.
+    keeps_statics: bool,
 }
 
 /// A method or field a point or a definition names, with the owner and descriptor it gives.
@@ -363,26 +370,43 @@ fn member_facts(
 }
 
 impl Selection {
-    /// Summarize each selected Mixin. `lookup` resolves mod and Mixin classes by internal name
+    /// Summarize each selected Mixin: the weaver's `rows` (real Mixin's selection after every
+    /// config plugin ran) together with the runtime's own selection (`runtime`, `mixin →
+    /// targets`, P3's `Runtime::selected_game_mixins`: every jar's configs, woven Mixins Decaf
+    /// cannot run included). A Mixin either one selects is gated on, for each target either
+    /// one names. `lookup` resolves mod and Mixin classes by internal name
     /// ([`mixin_handlers::summarize`]); a class it cannot answer makes that Mixin's summary
     /// incomplete, which every gate treats as "may do anything".
     pub fn build<'a>(
         rows: Vec<SelectedRow>,
+        runtime: &BTreeMap<String, BTreeSet<String>>,
         lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
     ) -> Self {
-        let mut by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>> = BTreeMap::new();
+        let mut merged: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
         for row in &rows {
-            let summary = mixin_handlers::summarize(&row.mixin, lookup);
-            let (expressions, unique) = lookup(&row.mixin).map(member_facts).unwrap_or_default();
+            let entry = merged
+                .entry(&row.mixin)
+                .or_insert((&row.mod_id, BTreeSet::new()));
+            entry.1.extend(row.targets.iter().map(String::as_str));
+        }
+        for (mixin, targets) in runtime {
+            let entry = merged.entry(mixin).or_insert(("runtime", BTreeSet::new()));
+            entry.1.extend(targets.iter().map(String::as_str));
+        }
+        let mut by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>> = BTreeMap::new();
+        for (mixin, (mod_id, targets)) in merged {
+            let summary = mixin_handlers::summarize(mixin, lookup);
+            let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
             let selected = Arc::new(SelectedMixin {
-                mod_id: row.mod_id.clone(),
+                mod_id: mod_id.to_owned(),
+                keeps_statics: summary.keeps_declared_statics(lookup),
                 summary,
                 expressions,
                 unique,
             });
-            for target in &row.targets {
+            for target in targets {
                 by_target
-                    .entry(target.clone())
+                    .entry(target.to_owned())
                     .or_default()
                     .push(Arc::clone(&selected));
             }
@@ -554,8 +578,10 @@ fn static_safe(m: &SelectedMixin, field: &str, descriptor: &str, fact: Option<&F
     {
         return false;
     }
+    // No pinned dataflow: P3's rule, the static as `<clinit>` stored it unless a handler may
+    // run there or the Mixin may store or reshape the class's statics.
     let Some(fact) = fact else {
-        return class_safe(m);
+        return m.keeps_statics;
     };
     s.members.iter().all(|member| {
         if member.effects.may_write(field, descriptor) {
@@ -691,6 +717,17 @@ impl StdHost {
             })
     }
 
+    /// Class-level [`Self::game_static_exact`] for a class with no pinned facts: whether every
+    /// selected game Mixin on `class` keeps its declared statics (P3's
+    /// [`MixinSummary::keeps_declared_statics`]). `Absent`: true; `Pending`: false.
+    pub fn game_class_statics_exact(&self, class: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => selection.on(class).iter().all(|m| m.keeps_statics),
+        }
+    }
+
     /// Whether no selected game Mixin on `owner` may run in, replace or reshape
     /// `owner.name(descriptor)`, nor change its receivers' fields from a constructor
     /// (module docs). `Absent`: true; `Pending`: false.
@@ -717,13 +754,15 @@ impl StdHost {
         }
     }
 
-    /// The two enums w1220-p1 captured (`PushReaction`, `OffsetType`): their constants and
-    /// `values()` stand while no selected game Mixin on the enum does more than
+    /// The enums w1220-p1 and p1b captured (`PushReaction`, `OffsetType`, `Direction$Plane`):
+    /// their constants and `values()` stand while no selected game Mixin on the enum does more than
     /// [`class_safe`] allows. Every other modelled game enum answers as before.
     pub(crate) fn enum_constants_exact(&self, owner: &str) -> bool {
         !matches!(
             owner,
-            crate::runtime::bootstrap_constants::PUSH_REACTION | crate::runtime::bootstrap_constants::OFFSET_TYPE
+            crate::runtime::bootstrap_constants::PUSH_REACTION
+                | crate::runtime::bootstrap_constants::OFFSET_TYPE
+                | DIRECTION_PLANE
         ) || self.game_class_exact(owner)
     }
 
@@ -937,6 +976,53 @@ mod tests {
                private static void stop(CallbackInfo ci) {}\n\
              }\n",
         ),
+        (
+            "demo/ChainCancel.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.ChainBlock\")\n\
+             public class ChainCancel {\n\
+               @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private static void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/ChainDuck.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.ChainBlock\")\n\
+             public class ChainDuck implements Duck {\n\
+               public Object decafDuck() { return null; }\n\
+             }\n",
+        ),
+        (
+            "demo/PlaneHook.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Direction$Plane\")\n\
+             public class PlaneHook {\n\
+               @Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+               private static void after(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/Duck.java",
+            "package demo;\n\
+             public interface Duck { Object decafDuck(); }\n",
+        ),
+        (
+            "demo/BiomesDuck.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             @Mixin(targets = \"net.minecraft.world.level.biome.Biomes\")\n\
+             public class BiomesDuck implements Duck {\n\
+               public Object decafDuck() { return null; }\n\
+             }\n",
+        ),
     ];
 
     /// Compile `extra` with the stubs; `None` without javac.
@@ -971,7 +1057,9 @@ mod tests {
             .collect();
         let mut host = StdHost::new();
         host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-            rows, &lookup,
+            rows,
+            &BTreeMap::new(),
+            &lookup,
         ))));
         host
     }
@@ -1174,6 +1262,96 @@ mod tests {
         );
     }
 
+    /// The runtime's own selection (P3's `selected_game_mixins`) gates as the weaver's does,
+    /// and a duck Mixin (a method and a fieldless interface) keeps a class's statics
+    /// (`keeps_declared_statics`).
+    #[test]
+    fn the_runtime_selection_gates_and_a_duck_mixin_keeps_the_statics() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let biomes = "net/minecraft/world/level/biome/Biomes";
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        let lookup = |name: &str| classes.get(name);
+        let runtime_host = |mixin: &str| {
+            let runtime = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([biomes.to_owned()]))]);
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
+                Vec::new(),
+                &runtime,
+                &lookup,
+            ))));
+            host
+        };
+        let mut cancel = runtime_host("demo/PlainsCancel");
+        assert_eq!(get(&mut cancel, biomes, "PLAINS", key).1, 1);
+        let mut duck = runtime_host("demo/BiomesDuck");
+        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 0);
+        // The same duck Mixin from the weaver's list keeps them too.
+        let mut weaver = host(&classes, &[("demo/BiomesDuck", biomes)]);
+        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
+    }
+
+    /// w1220-p3's stops: a base's static alias is the captured `BlockStateProperties` value,
+    /// counted under a Mixin that may change the alias class's statics and kept under a duck
+    /// Mixin; `Direction$Plane`'s constants are its enum markers, counted under any Mixin
+    /// on the enum that does more than [`class_safe`] allows.
+    #[test]
+    fn base_aliases_and_plane_constants_follow_the_selection() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let block = "net/minecraft/world/level/block/";
+        let properties = "Lnet/minecraft/world/level/block/state/properties/";
+        let boolean = format!("{properties}BooleanProperty;");
+        let enumeration = format!("{properties}EnumProperty;");
+        let chain = format!("{block}ChainBlock");
+        let property =
+            |field: &str| Value::Host(HostRef::new(crate::runtime::HostKind::BlockStateProperty, field));
+        let mut plain = StdHost::new();
+        for (owner, name, desc, field) in [
+            (chain.clone(), "WATERLOGGED", &boolean, "WATERLOGGED"),
+            (
+                format!("{block}DoorBlock"),
+                "FACING",
+                &enumeration,
+                "HORIZONTAL_FACING",
+            ),
+            (
+                format!("{block}ShulkerBoxBlock"),
+                "FACING",
+                &enumeration,
+                "FACING",
+            ),
+        ] {
+            assert_eq!(
+                get(&mut plain, &owner, name, desc),
+                (property(field), 0),
+                "{owner}"
+            );
+        }
+        let mut cancel = host(&classes, &[("demo/ChainCancel", &chain)]);
+        assert_eq!(get(&mut cancel, &chain, "WATERLOGGED", &boolean).1, 1);
+        let mut duck = host(&classes, &[("demo/ChainDuck", &chain)]);
+        assert_eq!(
+            get(&mut duck, &chain, "WATERLOGGED", &boolean),
+            (property("WATERLOGGED"), 0)
+        );
+
+        let plane_desc = format!("L{DIRECTION_PLANE};");
+        let marker = Value::Ref(Some(format!("enum/{DIRECTION_PLANE}/HORIZONTAL")));
+        assert_eq!(
+            get(&mut plain, DIRECTION_PLANE, "HORIZONTAL", &plane_desc),
+            (marker, 0)
+        );
+        let mut hooked = host(&classes, &[("demo/PlaneHook", DIRECTION_PLANE)]);
+        assert_eq!(
+            get(&mut hooked, DIRECTION_PLANE, "HORIZONTAL", &plane_desc).1,
+            1
+        );
+        assert!(!hooked.game_enum_exact(DIRECTION_PLANE));
+    }
+
     #[test]
     fn a_setter_handler_counts_the_setter_and_the_builder() {
         let Some(classes) = classes(&[]) else {
@@ -1268,7 +1446,7 @@ mod tests {
         assert!(pig.with_static_root("X").is_none());
         let plain = HostRef::new(
             crate::runtime::HostKind::GameRegistryObject,
-            "game/block/minecraft:stone".into(),
+            "game/block/minecraft:stone",
         );
         assert_eq!(
             plain.with_static_root("X").unwrap().static_root(),

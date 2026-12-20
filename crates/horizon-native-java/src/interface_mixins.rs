@@ -2496,6 +2496,39 @@ impl<H: Host> Runtime<'_, H> {
         all
     }
 
+    /// The whole selection as `mixin → targets`: [`Self::selected_mixins_targeting`] and the
+    /// interface injections ([`Self::has_mixin_for_target`]'s second half) for every target
+    /// the index names. For consumers that keep the selection past this runtime
+    /// (w1220-p1b `game_mixin_gate`, installed on the host the HotSpot session reopens with).
+    pub(crate) fn selected_game_mixins(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let index = self.runtime_mixin_index();
+        let linked = &index.linked;
+        let targets: BTreeSet<&String> = linked
+            .by_target
+            .keys()
+            .chain(index.by_target_override.keys())
+            .chain(linked.unrunnable_by_target.keys())
+            .chain(index.unrunnable_primary.keys())
+            .chain(linked.interface_by_target.keys())
+            .chain(index.interface_by_target_override.keys())
+            .collect();
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for target in targets {
+            let interfaces = index
+                .interface_mixins_targeting(target)
+                .iter()
+                .map(|active| active.mixin.clone());
+            for mixin in self
+                .selected_mixins_targeting(target)
+                .into_iter()
+                .chain(interfaces)
+            {
+                out.entry(mixin).or_default().insert(target.clone());
+            }
+        }
+        out
+    }
+
     /// Declared vanilla classes of a game handle (using host override when running under
     /// `GameHookHost`, falling back to `game_object::declared_types`).
     pub(crate) fn game_handle_types(&self, key: &str) -> Vec<String> {

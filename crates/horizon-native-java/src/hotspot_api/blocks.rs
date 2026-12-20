@@ -531,6 +531,19 @@ fn properties_argument(ctor: &MethodRef) -> usize {
     ))
 }
 
+/// w1220-p1b: a mod's `getstatic` of a base's static alias ([`bases`]' `ALIASES`, pinned from
+/// javap: `ChainBlock.WATERLOGGED`, `DoorBlock.FACING`, `ShulkerBoxBlock.FACING`, ...), the
+/// captured `BlockStateProperties` value it holds. The alias, every class it copies and
+/// `BlockStateProperties` must be unmixed: no pack-map Mixin, and no selected Mixin that may
+/// change their statics ([`StdHost::game_class_statics_exact`], the HotSpot launch's
+/// selection, P3's `keeps_declared_statics`).
+pub(crate) fn vanilla_static_alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
+    let mixed = |class: &str| {
+        !host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class)
+    };
+    bases::alias(host, &mixed, field)
+}
+
 impl HostContext<'_, '_> {
     /// Called after the original constructor route. This never replaces
     /// it, nor on its own promotes a counted vanilla subclass constructor

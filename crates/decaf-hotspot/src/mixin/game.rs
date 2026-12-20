@@ -9,8 +9,12 @@
 //! * [`install`] once `Entrypoints.open` has run Mixin's selection (every config plugin's
 //!   `onLoad`, `getMixins` and `shouldApplyMixin`; `MixinWeaver.start`): the weaver's
 //!   `filtered_game_mixins` (mod → mixin → game targets, the rows `Configs.gameTarget` records
-//!   for left-out and plugin-selected mixins alike), each Mixin read from the mod loader's own
-//!   class bytes (`Service.classBytes`, the bytes Mixin reads) and summarized.
+//!   for left-out and plugin-selected mixins alike) together with the session runtime's own
+//!   selection (w1220-p3's `selected_mixins_targeting` over every jar's configs, the index
+//!   P3's block proofs read). A Mixin either one selects is gated on. Each is summarized from
+//!   the runtime's linked classes, or, for a class only the mod loader has (a plugin's
+//!   generated or nested-jar Mixin), from the loader's own bytes (`Service.classBytes`, the
+//!   bytes Mixin reads).
 //!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
@@ -45,7 +49,9 @@ pub(crate) fn install(env: &mut JNIEnv) {
             // No real Mixin in this launch (no config rows): nothing is selected.
             None => Vec::new(),
         };
-        build(env, rows)
+        let runtime = crate::bridge::try_with(|s| s.backend.model_context().selected_game_mixins())
+            .map_err(|e| format!("runtime selection: {e:?}"))?;
+        build(env, rows, &runtime)
     })();
     let result = selection.and_then(|selection| {
         crate::bridge::try_with(|s| {
@@ -115,21 +121,41 @@ fn lookup_in<'a>(
     }
 }
 
-/// Summarize `rows`, reading every class the summaries ask for from the mod loader.
-fn build(env: &mut JNIEnv, rows: Vec<SelectedRow>) -> Result<Selection, String> {
+/// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for:
+/// from the session runtime first, else from the mod loader.
+fn build(
+    env: &mut JNIEnv,
+    rows: Vec<SelectedRow>,
+    runtime: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<Selection, String> {
     let mut classes: BTreeMap<String, Option<ClassFile>> = BTreeMap::new();
-    let mut wanted: BTreeSet<String> = rows.iter().map(|r| r.mixin.clone()).collect();
+    let mut wanted: BTreeSet<String> = rows
+        .iter()
+        .map(|r| r.mixin.clone())
+        .chain(runtime.keys().cloned())
+        .collect();
     for _ in 0..MAX_ROUNDS {
-        for name in std::mem::take(&mut wanted) {
-            if !classes.contains_key(&name) {
-                let file = class_file(env, &name)?;
-                classes.insert(name, file);
-            }
+        wanted.retain(|name| !classes.contains_key(name));
+        let names: Vec<String> = std::mem::take(&mut wanted).into_iter().collect();
+        let from_runtime = crate::bridge::try_with(|s| {
+            let ctx = s.backend.model_context();
+            names
+                .iter()
+                .map(|name| ctx.runtime_class_file(name))
+                .collect::<Vec<_>>()
+        })
+        .map_err(|e| format!("runtime classes: {e:?}"))?;
+        for (name, file) in names.into_iter().zip(from_runtime) {
+            let file = match file {
+                Some(file) => Some(file),
+                None => class_file(env, &name)?,
+            };
+            classes.insert(name, file);
         }
         let misses = RefCell::new(BTreeSet::new());
         let selection = {
             let lookup = lookup_in(&classes, &misses);
-            Selection::build(rows.clone(), &lookup)
+            Selection::build(rows.clone(), runtime, &lookup)
         };
         let misses = misses.into_inner();
         if misses.is_empty() {
@@ -191,16 +217,16 @@ mod tests {
                 ["net.minecraft.world.level.block.Blocks"]},
             "a": {"a.M": ["net.minecraft.core.BlockPos", "net.minecraft.core.Vec3i"]},
         }});
-        let rows = rows(&summary).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].mod_id, "a");
-        assert_eq!(rows[0].mixin, "a/M");
+        let read = rows(&summary).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].mod_id, "a");
+        assert_eq!(read[0].mixin, "a/M");
         assert_eq!(
-            rows[0].targets,
+            read[0].targets,
             ["net/minecraft/core/BlockPos", "net/minecraft/core/Vec3i"]
         );
         assert_eq!(
-            rows[1].mixin,
+            read[1].mixin,
             "dev/isxander/debugify/mixins/basic/mc223153/BlocksMixin"
         );
         assert!(rows(&json!({})).unwrap().is_empty());
