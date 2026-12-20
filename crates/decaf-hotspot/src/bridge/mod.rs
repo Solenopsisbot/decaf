@@ -28,6 +28,7 @@ mod fabric_attachment;
 mod file_to_id;
 mod handles;
 mod lanes;
+mod registration_effects;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -2214,6 +2215,10 @@ impl State {
             raw_component_builders: HashSet::new(),
             facts: Arc::clone(&facts),
         };
+        // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
+        // (`registration_effects.rs`), so the host may leave declaration omissions to it.
+        let mut host = host;
+        host.enforce_registration_effects();
         backend.open_session(host, Arc::default(), routes.len());
         let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -7073,6 +7078,7 @@ impl State {
             None
         };
         let arrays = self.boxed_arrays(env, &route, &args)?;
+        let registrations_before = self.backend.host().registrations().len();
         let answer = if route.simple_registry_factory()
             && let Some(value) = self.register_simple(env, &args)?
         {
@@ -7086,6 +7092,8 @@ impl State {
                 literal_rule,
             )?
         };
+        // w1220 P5: Fabric's entry-added listeners for what this call registered.
+        self.registration_effects(env, &route, raw_arguments, &args, registrations_before)?;
         if block_entities::constructor(&route)
             && let Some(product) = &receiver
             && let Some(array) = boxed
@@ -7939,6 +7947,7 @@ impl Backend {
             return Err(Fail::Counted);
         }
         let counted_before = self.host().unknown_host_call_count();
+        let omissions_before = self.host().declaration_omission_count();
         // Loader's erased bridge casts to Version. The generated shim forwards directly.
         // If the host counted an unproven operand, refuse its neutral primitive result
         // on both transports. A counted raw call must never look like a false test.
@@ -8017,6 +8026,13 @@ impl Backend {
                 self.host().unknown_host_call_count() == counted_before + 1
                     && self.host().counted_unknown_method_calls(r) == n + 1
             })
+            && !self.omission_only_registration(
+                route,
+                args,
+                &result,
+                counted_before,
+                omissions_before,
+            )
         {
             self.session()
                 .enter()
