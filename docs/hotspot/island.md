@@ -401,6 +401,21 @@ tweaker, a build failure: each closes the island with its reason, and every shap
 P9 counts it. The woven island classes are not cached. Each server launch builds them again from
 the player's jar, on the player's machine.
 
+**On the 198-jar pack in a real launch the island is CLOSED** (I2 round 2, cytonic CLI launch).
+The build runs (about 17 s per server start), but the weaver reports that Mixin selection ran a
+counted call. Several config plugins' classes load during selection with state that only a
+plugin set (`pluginExact` does not hold: nochatreports, neruina, distanthorizons, fancymenu and
+others). Mod code also calls Mixin internals during selection (`MixinService.getService`,
+`MixinEnvironment.getActiveTransformer`, `Mixins.registerErrorHandlerClass`), and those calls
+count. `MixinWeaver.start` then marks every target of every kept Mixin uncertain, and the island
+closes on that reason and on each island class in the uncertain set. The Java-only harness
+(`tests/island/run.sh`) has no counting host, so it opens there. A closed island also costs the
+launch something: keeping the island-targeting Mixins adds their game targets to the uncertain
+set, so the shim's copies of `Direction`, `Vec3i`, `AABB` and other island classes count on load
+(10 more counted loads per server start). Opening the island in a real launch needs the
+selection rule narrowed to the plugins whose state is uncertain. `docs/hotspot/mixin.md`'s
+plugin-state rule already attributes state by jar.
+
 ### The door (`bridge/island.rs`)
 
 Before the host dispatch, on the boxed path and both scalar lanes, a call routed Island goes to
