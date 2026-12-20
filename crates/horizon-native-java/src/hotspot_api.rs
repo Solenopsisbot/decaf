@@ -2935,7 +2935,8 @@ mod tests {
         assert_eq!(unknown_value_call(&value), Some(missing));
         assert_eq!(ctx.host().unknown_host_call_count(), 1);
         // 26.3 `offsetType` is not a plain store (javap: `arg.ordinal()`, then a tableswitch), so
-        // a null argument throws a NullPointerException there. Never the builder: counted.
+        // a null argument throws a NullPointerException there. Never the builder: counted, as
+        // `block_setter_effect` refuses every null setter argument.
         let offset = format!("L{};", bootstrap_constants::OFFSET_TYPE);
         let method = block_properties_method("offsetType", &offset);
         let answer = ctx
