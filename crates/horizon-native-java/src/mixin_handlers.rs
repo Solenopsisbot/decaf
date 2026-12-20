@@ -257,6 +257,65 @@ impl MixinSummary {
         }
         all
     }
+
+    /// Whether, woven into a target, this Mixin leaves every static field
+    /// the target declares holding what the target's own static initializer
+    /// stored, and leaves `getstatic` resolution through the target as
+    /// declared. Consumers that read a vanilla static as the game declares
+    /// it (property aliases, P1b's static answers) ask this of every Mixin
+    /// the runtime selected for the class.
+    ///
+    /// The JVM lets a `final` static be stored only by its class's
+    /// `<clinit>` (JVMS 6.5 `putstatic`, enforced for class files from 53),
+    /// so a woven Mixin can change one only by:
+    ///
+    /// * a `@Mutable` shadow or accessor (any entry in [`Self::mutable`]),
+    /// * a handler in the target's `<clinit>` (any selector that may select
+    ///   it, an unresolved one included),
+    /// * its own static initializer, merged into the target's, when it
+    ///   stores a target field or is not fully known,
+    /// * any member storing a target field (a non-final static is writable).
+    ///
+    /// Resolution (JVMS 5.4.3.2: the class's own fields, then its
+    /// superinterfaces, then its superclass) changes when the Mixin adds a
+    /// field, or adds an interface that is not a linked leaf interface
+    /// without fields. `lookup` resolves those interfaces. An unreadable
+    /// summary keeps nothing. Reflection and `Unsafe` from code that runs
+    /// later are the global hazard any mod code is, not a property of the
+    /// Mixin.
+    pub fn keeps_declared_statics(&self, lookup: &Lookup<'_>) -> bool {
+        if self.opaque.is_some() || !self.mutable.is_empty() || !self.added_fields.is_empty() {
+            return false;
+        }
+        let writes_target = |effects: &Effects| {
+            effects
+                .writes
+                .iter()
+                .any(|field| field.owner == Owner::Target)
+        };
+        let members = self.members.iter().all(|member| {
+            if writes_target(&member.effects) {
+                return false;
+            }
+            if member.role == Role::StaticInitializer {
+                // Its summary names `<clinit>` because that is where it is
+                // merged: judged by its body, not its selector.
+                return member.effects.complete() && !member.effects.reflective;
+            }
+            !member.selectors.iter().any(|s| s.may_select("<clinit>"))
+        });
+        members
+            && self.interfaces.iter().all(|name| {
+                lookup(name).is_some_and(|file| {
+                    file.name == *name
+                        && file
+                            .access_flags()
+                            .is_some_and(|access| access & 0x0200 != 0)
+                        && file.fields.is_empty()
+                        && file.meta.interfaces.is_empty()
+                })
+            })
+    }
 }
 
 /// Where an injection runs relative to one store in a game method.
@@ -1419,6 +1478,149 @@ mod tests {
                 matches!(selector(qualified), Selector::Unresolved(_)),
                 "{qualified}"
             );
+        }
+    }
+
+    #[test]
+    fn handler_summary_says_whether_target_statics_are_kept() {
+        let Some(classes) = compile(
+            "statics",
+            &[
+                (
+                    "net/minecraft/Target.java",
+                    "package net.minecraft; public class Target { public static final Object VALUE = new Object(); public static Object open; public void hook(Object o) {} }",
+                ),
+                (
+                    "demo/Leaf.java",
+                    "package demo; public interface Leaf { boolean sticky(); }",
+                ),
+                (
+                    "demo/Constants.java",
+                    "package demo; public interface Constants { int LIMIT = 4; }",
+                ),
+                (
+                    "demo/Gameplay.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class Gameplay {\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\")) private void h(Object s, CallbackInfo ci) { }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Duck.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class Duck implements Leaf {\n\
+                       public boolean sticky() { return true; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Quiet.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class Quiet {\n\
+                       private static final String NAME; static { NAME = \"x\".trim(); } @Inject(method = \"hook\", at = @At(\"HEAD\")) private void h(Object s, CallbackInfo ci) { }\n\
+                     }\n",
+                ),
+                (
+                    "demo/WithConstants.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class WithConstants implements Constants {\n\
+                       public int c() { return 0; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/ClinitHook.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class ClinitHook {\n\
+                       @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void h(CallbackInfo ci) { }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Wild.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class Wild {\n\
+                       @Inject(method = \"*\", at = @At(\"HEAD\")) private void h(CallbackInfo ci) { }\n\
+                     }\n",
+                ),
+                (
+                    "demo/MutableStatic.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class MutableStatic {\n\
+                       @Shadow @Mutable @Final public static Object VALUE;\n\
+                     }\n",
+                ),
+                (
+                    "demo/StaticWriter.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class StaticWriter {\n\
+                       @Shadow public static Object open; @Inject(method = \"hook\", at = @At(\"HEAD\")) private void h(Object s, CallbackInfo ci) { open = s; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/ClinitWriter.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class ClinitWriter {\n\
+                       @Shadow public static Object open; static { open = null; }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let lookup = |name: &str| classes.get(name).filter(|f| !game(&f.name));
+        for (mixin, kept) in [
+            // A gameplay handler, and a duck interface with no fields.
+            ("Gameplay", true),
+            ("Duck", true),
+            // A field the Mixin adds (even its own constant, stored by its
+            // own static initializer) or an injected interface with a field
+            // joins getstatic resolution through the target.
+            ("Quiet", false),
+            ("WithConstants", false),
+            // The target's static initializer, or possibly it.
+            ("ClinitHook", false),
+            ("Wild", false),
+            // Writable target statics.
+            ("MutableStatic", false),
+            ("StaticWriter", false),
+            ("ClinitWriter", false),
+        ] {
+            let s = summarize(&format!("demo/{mixin}"), &lookup);
+            assert_eq!(s.keeps_declared_statics(&lookup), kept, "{mixin}: {s:?}");
         }
     }
 
