@@ -471,14 +471,17 @@ impl Selection {
     /// is unreadable), labelled `mod:mixin` (the mod-jar path's `selected_mixin_targets`
     /// filter).
     ///
-    /// Every HotSpot reader of the map asks about declared statics (the static aliases,
-    /// `SoundType`/`MapColor`, P3's `mixed_sources` property sources), and P3's
-    /// `mixed_sources` asks the same question of the runtime's own selection with the same
-    /// rule (`keeps_declared_statics` against the class's pinned reach). Listing every Mixin
-    /// with an injector instead made classes P3 proves kept "mixed" after all, and their
-    /// blocks' state declarations counted: the 198 pack at `ad7854684` lost mcwbridges,
-    /// mcwfences and mcwfurnitures, all of which return with the map left unfilled. What this adds over the runtime's selection is the weaver-only Mixins
-    /// (linked and plugin-added ones, P3 review P1-3).
+    /// Every HotSpot reader of the map asks whether a class's declared statics are as vanilla
+    /// declares them (the static aliases, `SoundType`/`MapColor`, P3's `mixed_sources` property
+    /// sources, and P3's `created/enums.rs`, which also reads the enum's `getSerializedName`,
+    /// pinned in `Direction`'s reach). P3's `mixed_sources` asks the same question of the
+    /// runtime's own selection with the same rule (`keeps_declared_statics` against the class's
+    /// pinned reach), but reads the map first, so an entry here overrides its proof. Listing
+    /// every Mixin with an injector instead made classes P3 proves kept "mixed" after all, and
+    /// their blocks' state declarations counted: the 198 pack at `ad7854684` lost mcwbridges,
+    /// mcwfences and mcwfurnitures, all of which return with the map left unfilled. What this
+    /// adds over the runtime's selection is the weaver-only Mixins (linked and plugin-added
+    /// ones, P3 review P1-3).
     fn pack_targets(&self) -> BTreeMap<String, Vec<(String, bool)>> {
         let mut out: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
         for (target, mixins) in &self.by_target {
@@ -580,6 +583,11 @@ const SELF_CONSTRUCTING: &[&str] = &[
 ///   `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and builds its maps
 ///   and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and `Shapes.rotateHorizontal`.
 ///   Neither runs an own method or lambda, nor constructs its own class.
+/// * `FenceBlock`, whose subclasses' state definitions P3's `mixed_sources` refuses while it is
+///   in the pack map (farmersdelight's `RopeFenceConnectionMixin` handler on `connectsTo`, a
+///   weaver-only selection, stopped mcwfences' `FenceHitbox` at `stateDefinition`). It declares
+///   no static field and has no `<clinit>` (javap), so the reach is empty. The statics read
+///   through it are `CrossCollisionBlock`'s, judged on that class.
 /// * `Direction`, whose `EnumProperty` answers P3's `created/enums.rs` refuses while the class
 ///   is in the pack map. `<clinit>` constructs the six constants and runs `$values`, `values`
 ///   (the codec's supplier), `get3DDataValue`/`get2DDataValue` and `getAxis` (the id maps and
@@ -592,6 +600,7 @@ const SELF_CONSTRUCTING: &[&str] = &[
 const PINNED_REACH: &[(&str, bool, &[(&str, &str)])] = &[
     ("net/minecraft/world/level/block/TurtleEggBlock", false, &[]),
     ("net/minecraft/world/level/block/WallBlock", false, &[]),
+    ("net/minecraft/world/level/block/FenceBlock", false, &[]),
     (
         DIRECTION,
         true,
@@ -1508,6 +1517,18 @@ mod tests {
              }\n",
         ),
         (
+            "demo/FenceRope.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.FenceBlock\")\n\
+             public class FenceRope {\n\
+               @Inject(method = \"connectsTo\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private void rope(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
             "demo/ChainDuck.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.Mixin;\n\
@@ -1906,10 +1927,12 @@ mod tests {
         assert!(!hooked.game_enum_exact(DIRECTION_PLANE));
     }
 
-    /// `TurtleEggBlock` and `WallBlock` have a pinned `<clinit>` reach ([`PINNED_REACH`]): a
-    /// Mixin injecting into a method `<clinit>` never runs (axiom's and openpartiesandclaims'
-    /// egg Mixins, modernfix's wall shapes in the 198 pack) keeps `HATCH` and `UP` answered and
-    /// leaves the pack map empty; a cancellable `<clinit>` handler counts them and is listed.
+    /// `TurtleEggBlock`, `WallBlock` and `FenceBlock` have a pinned `<clinit>` reach
+    /// ([`PINNED_REACH`]). A Mixin injecting into a method `<clinit>` never runs (axiom's and
+    /// openpartiesandclaims' egg Mixins, modernfix's wall shapes, farmersdelight's `connectsTo`
+    /// handler on `FenceBlock`, which has no `<clinit>`, all in the 198 pack) keeps `HATCH` and
+    /// `UP` answered and leaves the pack map empty; a cancellable `<clinit>` handler counts them
+    /// and is listed.
     #[test]
     fn alias_owners_with_a_pinned_reach_keep_their_statics() {
         let Some(classes) = classes(&[]) else {
@@ -1929,12 +1952,18 @@ mod tests {
         let (up, counted) = get(&mut plain, &wall, "UP", &boolean);
         assert!(matches!(up, Value::Host(_)) && counted == 0, "{up:?}");
 
+        let fence = format!("{block}FenceBlock");
         let mut kept = host(
             &classes,
-            &[("demo/EggStep", &egg), ("demo/WallShapes", &wall)],
+            &[
+                ("demo/EggStep", &egg),
+                ("demo/WallShapes", &wall),
+                ("demo/FenceRope", &fence),
+            ],
         );
         assert!(kept.pack_mixin_configs(&egg).is_empty());
         assert!(kept.pack_mixin_configs(&wall).is_empty());
+        assert!(kept.pack_mixin_configs(&fence).is_empty());
         assert_eq!(get(&mut kept, &egg, "HATCH", &integer), (hatch, 0));
         assert_eq!(get(&mut kept, &wall, "UP", &boolean), (up, 0));
 
