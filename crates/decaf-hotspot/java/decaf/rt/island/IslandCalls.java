@@ -58,6 +58,8 @@ public final class IslandCalls {
                     "CAUSED_BY", "OR", "TRUE"));
 
     private static Island island;
+    /** The installed island's open entry keys ({@code owner.name desc}): a call to any other counts. */
+    private static Set<String> open = Set.of();
     private static final List<Object> objects = new ArrayList<>();
     private static final Map<Object, Integer> slots = new IdentityHashMap<>();
 
@@ -69,7 +71,24 @@ public final class IslandCalls {
     public static synchronized boolean install(Island built) {
         if (island != null || built == null || built.status() == Island.Status.CLOSED) return false;
         island = built;
+        open = Set.copyOf(built.openEntries());
         return true;
+    }
+
+    /**
+     * The launch's step after {@link Island#build} and before any entrypoint: installs
+     * {@code built} here (when it may answer) and records its status, key, classes and open
+     * entries in the host ({@link decaf.rt.Bridge#islandReport}), once. The host routes a shape
+     * call to the island only after this, only for an open entry, and only when every operand
+     * converts; a CLOSED island is reported too, so the host's routes count, as without one.
+     * Returns whether the host recorded the report.
+     */
+    public static boolean publish(Island built) {
+        if (built == null) return false;
+        install(built);
+        return decaf.rt.Bridge.islandReport(built.status().name(), built.key(),
+                built.set().classes.stream().map(n -> n.replace('.', '/')).sorted().toArray(String[]::new),
+                built.openEntries().toArray(String[]::new));
     }
 
     /** The installed island (tests), or null. */
@@ -86,6 +105,9 @@ public final class IslandCalls {
      */
     public static synchronized Object[] call(String owner, String name, String desc, int kind, int receiver, Object[] args) {
         if (island == null) return counted("no island installed");
+        // The host routes only open entries here; the boundary checks again so that no other path
+        // (a stale route, a bridge bug) runs a member the per-entry rule did not open.
+        if (kind != CONSTRUCTOR && !open.contains(owner + "." + name + desc)) return counted("entry not open " + owner + "." + name + desc);
         long before = IslandHits.mark();
         Object[] out;
         try {
@@ -105,6 +127,7 @@ public final class IslandCalls {
      */
     public static synchronized double[] boxes(int receiver) {
         if (island == null) return null;
+        if (!open.contains(VOXEL_SHAPE.replace('.', '/') + ".forAllBoxes(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V")) return null;
         long before = IslandHits.mark();
         try {
             Object shape = object(receiver);
@@ -167,7 +190,7 @@ public final class IslandCalls {
     }
 
     /** Converts one bridge argument for a parameter of type {@code p}. */
-    private static Object argument(Object a, Class<?> p) throws ReflectiveOperationException {
+    private static Object argument(Object a, Class<?> p) throws Throwable {
         if (p.isPrimitive()) {
             if (a instanceof Number n) {
                 if (p == int.class) return n.intValue();

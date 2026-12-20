@@ -75,7 +75,7 @@ public final class IslandSelfTest {
 
     static void declaration() {
         IslandSet set = IslandSet.parse(head() + "class g.A\nclass g.B\nslice g.S m n\nidentity g.S id(Ljava/lang/Object;)Ljava/lang/Object;\n"
-                + "edge g.E\nsingleton g.B\n");
+                + "guard g.G IDE\nedge g.E\nsingleton g.B\n");
         check(set.classes.equals(Set.of("g.A", "g.B")), "classes");
         check(set.slices.get("g.S").equals(Set.of("m", "n")), "slice members");
         check(set.isGameEdge("g.E") && set.definesFromJar("g.E") && !set.isJarClass("g.E"), "game edge");
@@ -83,7 +83,8 @@ public final class IslandSelfTest {
         refused(head() + "class g.A\nfrobnicate g.A\n", "unknown line kind");
         refused(head() + "class g.A\nsingleton g.Z\n", "singleton that is not an island class");
         refused(head() + "class g.A\nedge g.A\n", "edge that is also an island class");
-        refused(head() + "class g.A\nidentity g.Q id(I)I\n", "identity of a class that is not a slice");
+        refused(head() + "class g.A\nidentity g.Q id(I)I\nguard g.G IDE\n", "identity of a class that is not a slice");
+        refused(head() + "class g.A\nslice g.S m\nidentity g.S id(I)I\n", "identity without the guard its model assumes (P2-7)");
         refused(head().replace(SHA, "xyz") + "class g.A\n", "bad SHA-256");
         refused("# decaf island 2\n" + head().substring(head().indexOf('\n') + 1) + "class g.A\n", "wrong header");
     }

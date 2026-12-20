@@ -265,12 +265,24 @@ impl<H: Host> Runtime<'_, H> {
     /// `BlockBehaviour.getShape` on a jar block (the host answers `Shapes.block()`) by
     /// [`Self::block_shape_query_blocked`]. A runtime with no Mixin class at all answers at
     /// once, so the interpreter's own runs (which refuse Mixin packs) pay one flag read.
-    pub(crate) fn host_shape_call_blocked(&self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+    ///
+    /// I2: a shape call asks [`Self::shape_route`], and anything but [`ShapeRoute::Model`] is
+    /// blocked here: this runtime has no island to call, so [`ShapeRoute::Island`] counts. An
+    /// island object among the operands of any call blocks it too.
+    pub(crate) fn host_shape_call_blocked(
+        &self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> bool {
+        if receiver.into_iter().chain(args).any(is_island_object) {
+            return true;
+        }
         if !r.owner.starts_with("net/minecraft/") || !self.has_game_member_mixins() {
             return false;
         }
         if is_shape_call(r) {
-            return self.shape_answer_blocked(r);
+            return self.shape_route(r, receiver, args) != ShapeRoute::Model;
         }
         r.name == "getShape"
             && r.descriptor == crate::runtime::voxel_shape::GET_SHAPE_DESC
@@ -321,6 +333,308 @@ impl<H: Host> Runtime<'_, H> {
         self.any_mixin_touching(&classes, BLOCK_SHAPE_QUERIES)
     }
 }
+
+/// Wave 1220 I2: where a shape call's answer comes from ([`Runtime::shape_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeRoute {
+    /// The host's models: no selected Mixin may change this call's answer.
+    Model,
+    /// The game-class island (`decaf.rt.island`, run by the HotSpot bridge): a selected Mixin
+    /// changes the answer, and the island, which weaves the same Mixins into the real classes,
+    /// may answer it. Only the bridge can take this route; anywhere else it is [`Self::Count`].
+    Island,
+    /// Counted (`unknown_host_call`): neither the models nor the island may answer.
+    Count,
+}
+
+/// The island's status, as `decaf.rt.island.Island.Status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IslandStatus {
+    Open,
+    Partial,
+    Closed,
+}
+
+/// What the launch's island reported, once, before any entrypoint (`Island.build`, through the
+/// bridge's `Boundary.islandReport`). Until it arrives the route is never [`ShapeRoute::Island`].
+#[derive(Clone, Debug)]
+pub struct IslandReport {
+    pub status: IslandStatus,
+    /// The island key (it joins the launch's cache key).
+    pub key: String,
+    /// The island's classes (internal names): those defined from the game jar.
+    pub classes: std::collections::BTreeSet<String>,
+    /// The entries the per-entry rule (`EntryReach`) opened, as `owner.name descriptor` with
+    /// internal names (`net/minecraft/world/level/block/Block.box(DDDDDD)L…;`); a static field
+    /// entry's descriptor is its type.
+    pub open_entries: std::collections::BTreeSet<String>,
+}
+
+impl IslandReport {
+    /// Whether the island may answer anything at all.
+    pub fn answers(&self) -> bool {
+        matches!(self.status, IslandStatus::Open | IslandStatus::Partial)
+    }
+}
+
+/// The classes of the plain values an island call converts in and out (`decaf.rt.island
+/// .IslandCalls`): `AABB` by its six doubles, the `Direction` enums and `BooleanOp`'s constants
+/// by name. Everything else an island call returns stays an island object.
+const DIRECTION: &str = "net/minecraft/core/Direction";
+const AXIS_DIRECTION: &str = "net/minecraft/core/Direction$AxisDirection";
+const BOOLEAN_OP: &str = "net/minecraft/world/phys/shapes/BooleanOp";
+
+/// Whether host value `v` may be handed to an island call: a primitive, `null`, an island object,
+/// or a plain value the island converts exactly (an exact host `AABB`, a vanilla `Direction`,
+/// `Direction$Axis` or `Direction$AxisDirection` constant, a vanilla `BooleanOp` constant). A host
+/// `VoxelShape`, a jar object, a string or anything else is not (I1 review P2-9: only exact
+/// classes convert; a mod's object never enters the island).
+pub(crate) fn island_operand(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Ref(None) => true,
+        Value::Host(h) => matches!(
+            h.kind(),
+            crate::runtime::host_ref::HostKind::IslandObject
+                | crate::runtime::host_ref::HostKind::Aabb
+                | crate::runtime::host_ref::HostKind::BooleanOp
+        ),
+        Value::Ref(Some(marker)) => {
+            [DIRECTION, DIRECTION_AXIS, AXIS_DIRECTION]
+                .iter()
+                .any(|class| {
+                    marker
+                        .strip_prefix("enum/")
+                        .and_then(|rest| rest.strip_prefix(class))
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|name| !name.contains('/'))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `v` is an island object (it can only be used by an island call).
+pub(crate) fn is_island_object(v: &Value) -> bool {
+    matches!(v, Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::IslandObject)
+}
+
+/// I2: one operand of an island call as the bridge hands it to `decaf.rt.island.IslandCalls.call`
+/// (one Java object each: a box, `null`, an `Integer` slot, a `double[6]`, or an `"owner|NAME"`
+/// constant).
+#[derive(Clone, Debug, PartialEq)]
+pub enum IslandArg {
+    Int(i32),
+    Long(i64),
+    /// A `float` or `double` (the island narrows to the parameter's type, as the JVM would).
+    Double(f64),
+    Null,
+    /// An island object, by its slot in `IslandCalls`' table.
+    Slot(i32),
+    /// An exact host `AABB`: the island makes its own from these six doubles.
+    Aabb([f64; 6]),
+    /// A vanilla `Direction`, `Direction$Axis`, `Direction$AxisDirection` or `BooleanOp` constant,
+    /// as `owner|NAME` (internal owner).
+    Constant(String),
+}
+
+/// The island form of operand `v`, or `None` when it has none (the call then counts). Exactly the
+/// values [`island_operand`] accepts.
+pub fn island_arg(v: &Value) -> Option<IslandArg> {
+    use crate::runtime::host_ref::HostKind;
+    Some(match v {
+        Value::Int(i) => IslandArg::Int(*i),
+        Value::Long(l) => IslandArg::Long(*l),
+        Value::Float(f) => IslandArg::Double(*f),
+        Value::Ref(None) => IslandArg::Null,
+        Value::Host(h) if h.kind() == HostKind::IslandObject => IslandArg::Slot(island_slot(v)?),
+        Value::Host(h) if h.kind() == HostKind::Aabb => {
+            IslandArg::Aabb(crate::runtime::voxel_shape::aabb_bounds(h.key())?)
+        }
+        Value::Host(h) if h.kind() == HostKind::BooleanOp => {
+            crate::runtime::voxel_shape::BooleanOpKind::from_name(h.key())?;
+            IslandArg::Constant(format!("{BOOLEAN_OP}|{}", h.key()))
+        }
+        Value::Ref(Some(marker)) if island_operand(v) => {
+            let rest = marker.strip_prefix("enum/")?;
+            let (owner, name) = rest.rsplit_once('/')?;
+            IslandArg::Constant(format!("{owner}|{name}"))
+        }
+        _ => return None,
+    })
+}
+
+/// The slot of island object `v`.
+pub fn island_slot(v: &Value) -> Option<i32> {
+    match v {
+        Value::Host(h) if h.kind() == crate::runtime::host_ref::HostKind::IslandObject => h
+            .key()
+            .rsplit_once('|')?
+            .1
+            .parse()
+            .ok()
+            .filter(|slot: &i32| *slot >= 0),
+        _ => None,
+    }
+}
+
+/// The host handle for the island object in `slot`, of host family `family` (`vs`, `v3`, `dvs`,
+/// `op`, `dl`, `list` or `obj`: `IslandCalls.family`, which decides what `instanceof` may answer;
+/// [`island_declared_types`]).
+pub fn island_object(family: &str, slot: i32) -> Value {
+    Value::Host(crate::runtime::host_ref::HostRef::new(
+        crate::runtime::host_ref::HostKind::IslandObject,
+        format!("{family}|{slot}"),
+    ))
+}
+
+/// A host `AABB` with exactly the six fields an island `AABB` (of the exact class) holds. The
+/// fields are kept bit for bit, not re-normalised: they are what the island's own constructor
+/// left (with any Mixin on `AABB` applied), and the host's `AABB` answers read them as they are.
+pub fn island_aabb(fields: [f64; 6]) -> Value {
+    let key = fields.map(|d| format!("{:016x}", d.to_bits())).join(",");
+    Value::Host(crate::runtime::host_ref::HostRef::new(
+        crate::runtime::host_ref::HostKind::Aabb,
+        key,
+    ))
+}
+
+/// The host value of vanilla constant `owner.NAME` an island call returned (`IslandCalls`
+/// returns only the names it checked by identity against the island's own constants), or `None`
+/// for anything else (the call then counts).
+pub fn island_constant(owner: &str, name: &str) -> Option<Value> {
+    if owner == BOOLEAN_OP {
+        crate::runtime::voxel_shape::BooleanOpKind::from_name(name)?;
+        return Some(Value::Host(crate::runtime::host_ref::HostRef::new(
+            crate::runtime::host_ref::HostKind::BooleanOp,
+            name.to_owned(),
+        )));
+    }
+    let marker = Value::Ref(Some(format!("enum/{owner}/{name}")));
+    (name.chars().all(|c| c.is_ascii_uppercase() || c == '_') && island_operand(&marker))
+        .then_some(marker)
+}
+
+/// The owner an island call names for shape call `m` (`Block`'s helpers through a vanilla
+/// subclass are `Block`'s: [`island_entry`]).
+pub fn island_call_owner(m: &MethodRef) -> &str {
+    if block_helper_owner(m) {
+        BLOCK
+    } else {
+        m.owner.as_str()
+    }
+}
+
+/// The island entry a shape call names: `Block`'s helpers through a vanilla subclass resolve to
+/// `Block` (the island's slice declares them there); every other call names its own owner.
+pub(crate) fn island_entry(m: &MethodRef) -> String {
+    format!("{}.{}{}", island_call_owner(m), m.name, m.descriptor)
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// I2: the one decision for a shape call `m` with `receiver` and `args`, taken at every site
+    /// that answers one (`HostSession::dispatch`, the bridge's `shape_answer_open` /
+    /// `shape_boxes`, the runtime's `invoke_host_static` / `host_static_field` /
+    /// `invoke_host_instance` through [`Self::host_shape_call_blocked`]):
+    ///
+    /// * a call with an island object among its operands is [`ShapeRoute::Island`] when the
+    ///   island may answer it (below), else [`ShapeRoute::Count`]: an island object never meets a
+    ///   host model;
+    /// * a shape call P9's gate leaves open is [`ShapeRoute::Model`];
+    /// * a blocked shape call is [`ShapeRoute::Island`] only when the island reported `OPEN` (or
+    ///   `PARTIAL`), the call's entry ([`island_entry`]) is one the per-entry rule opened, no
+    ///   selected Mixin on a class between a `Block` helper's symbolic owner and `Block` may touch
+    ///   the helpers (the island holds only `Block`'s slice), and every operand is an
+    ///   [`island_operand`]; otherwise [`ShapeRoute::Count`]. The per-entry rule has already
+    ///   checked every Mixin the island weaves into what the entry can reach (which is how "every
+    ///   class the gate consults is an island class" is decided, member by member).
+    ///
+    /// Island failures (an edge, a slice stub, a link error) count at the bridge; nothing here
+    /// ever falls back to the model for a blocked call. Callers without the bridge treat
+    /// [`ShapeRoute::Island`] as [`ShapeRoute::Count`].
+    pub(crate) fn shape_route(
+        &self,
+        m: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> ShapeRoute {
+        let operands = || receiver.into_iter().chain(args);
+        let island_operands = operands().any(is_island_object);
+        let shape = is_shape_call(m);
+        if !shape {
+            return if island_operands {
+                ShapeRoute::Count
+            } else {
+                ShapeRoute::Model
+            };
+        }
+        if !island_operands && !self.shape_answer_blocked(m) {
+            return ShapeRoute::Model;
+        }
+        let Some(island) = self.host.island_report() else {
+            return ShapeRoute::Count;
+        };
+        let chain_touched = block_helper_owner(m) && {
+            let chain = chain_to_block(&m.owner);
+            let below_block: Vec<&str> = chain.iter().copied().filter(|c| *c != BLOCK).collect();
+            self.any_mixin_touching(&below_block, BLOCK_HELPERS)
+        };
+        if island.answers()
+            && !chain_touched
+            && island.open_entries.contains(&island_entry(m))
+            && operands().all(island_operand)
+        {
+            ShapeRoute::Island
+        } else {
+            ShapeRoute::Count
+        }
+    }
+}
+
+/// The declared types of an island object ([`crate::runtime::host_ref::ClassRule::Unknown`]): its key is
+/// `<family>|<slot>`, the family the type the bridge proved it is when it took it out of the
+/// island (the island class's nearest vanilla type a mod can name). `getClass()` on one is
+/// counted (its real class may be a mod's, lithium's `VoxelShapeSimpleCube`); `instanceof` is
+/// answered for the declared type's supertypes and counted where it cannot be proven.
+pub(crate) fn island_declared_types(key: &str) -> &'static [&'static str] {
+    match key.split('|').next().unwrap_or("") {
+        "vs" => &[
+            "net/minecraft/world/phys/shapes/VoxelShape",
+            "java/lang/Object",
+        ],
+        "v3" => &["net/minecraft/world/phys/Vec3", "java/lang/Object"],
+        "dvs" => &[
+            "net/minecraft/world/phys/shapes/DiscreteVoxelShape",
+            "java/lang/Object",
+        ],
+        "dl" => &[
+            "it/unimi/dsi/fastutil/doubles/DoubleList",
+            "java/util/List",
+            "java/lang/Object",
+        ],
+        "list" => &["java/util/List", "java/lang/Object"],
+        "op" => &[
+            "net/minecraft/world/phys/shapes/BooleanOp",
+            "java/lang/Object",
+        ],
+        _ => &["java/lang/Object"],
+    }
+}
+
+/// An island object's methods: no host model answers for one. `equals` is answered only for the
+/// same object (an island class may override it); `toString` and `hashCode` are counted.
+pub(crate) const ISLAND_OBJECT_METHODS: crate::runtime::host_ref::Methods = crate::runtime::host_ref::Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |handle, other, _| {
+        Ok(match other {
+            Value::Host(other) if other == handle => Some(true),
+            _ => None,
+        })
+    },
+    instance_of: crate::runtime::host_ref::instance_of_class,
+    crosses_jars: |_, _| true,
+    compare_to: None,
+};
 
 #[cfg(test)]
 mod tests {
@@ -808,5 +1122,202 @@ class HookBase { }
                 assert_eq!(boxes, vec![PIXEL_BOX], "{tag}");
             }
         }
+    }
+    const SHAPES_HOOK: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+
+    fn island_report(status: crate::runtime::IslandStatus, entries: &[&str]) -> crate::runtime::IslandReport {
+        crate::runtime::IslandReport {
+            status,
+            key: "test-key".into(),
+            classes: [SHAPES.to_owned()].into_iter().collect(),
+            open_entries: entries.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    /// I2: `shape_route` takes the island only when the island reported OPEN or PARTIAL, the
+    /// call's entry is open and every operand converts; everything else that P9's gate blocks
+    /// counts, never falls back to the model. An island object never meets a host model, and
+    /// outside the bridge (the interpreter, `dispatch`) an Island route counts.
+    #[test]
+    fn i2_shape_route_takes_the_island_only_when_open() {
+        use crate::runtime::ShapeRoute::{Count, Island, Model};
+        use crate::runtime::{IslandStatus, island_object};
+        let box_call = shape_call(SHAPES, "box", BOX);
+        let box_entry = format!("{SHAPES}.box{BOX}");
+        let args: Vec<Value> = PIXEL_BOX.iter().copied().map(Value::Float).collect();
+        let move_call = shape_call(
+            "net/minecraft/world/phys/shapes/VoxelShape",
+            "move",
+            "(DDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+        );
+        let pass = shape_call(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let island_shape = island_object("vs", 0);
+        let zeros = [Value::Float(0.0), Value::Float(0.0), Value::Float(0.0)];
+
+        // No Mixin: the model answers, report or not; an island object counts anywhere.
+        for report in [None, Some(island_report(IslandStatus::Open, &[&box_entry]))] {
+            let mut host = StdHost::new();
+            if let Some(report) = report {
+                assert!(host.set_island_report(report.clone()));
+                assert!(
+                    !host.set_island_report(report),
+                    "a second report is refused"
+                );
+            }
+            let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+            let ctx = session.enter();
+            assert_eq!(ctx.shape_route(&box_call, None, &args), Model);
+            assert_eq!(
+                ctx.shape_route(&pass, None, std::slice::from_ref(&island_shape)),
+                Count,
+                "an island object on a non-shape call"
+            );
+        }
+
+        let cases = [
+            ("none", None, Count),
+            (
+                "closed",
+                Some(island_report(IslandStatus::Closed, &[&box_entry])),
+                Count,
+            ),
+            (
+                "entry-shut",
+                Some(island_report(IslandStatus::Open, &[])),
+                Count,
+            ),
+            (
+                "open",
+                Some(island_report(IslandStatus::Open, &[&box_entry])),
+                Island,
+            ),
+            (
+                "partial",
+                Some(island_report(IslandStatus::Partial, &[&box_entry])),
+                Island,
+            ),
+        ];
+        for (tag, report, want) in cases {
+            let Some(jar) = mixin_jar(&format!("route-{tag}"), "ShapesHook", SHAPES_HOOK) else {
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+                return;
+            };
+            let mut host = StdHost::new();
+            if let Some(report) = report {
+                assert!(host.set_island_report(report));
+            }
+            let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+            let mut ctx = session.enter();
+            assert_eq!(ctx.shape_route(&box_call, None, &args), want, "{tag}");
+            // A host shape is no island operand: the call counts even where the entry is open.
+            let host_shape = crate::runtime::voxel_shape::block_shape();
+            assert_eq!(
+                ctx.shape_route(&move_call, Some(&host_shape), &zeros),
+                Count,
+                "{tag}: host shape"
+            );
+            // An island receiver needs its own entry to be open.
+            assert_eq!(
+                ctx.shape_route(&move_call, Some(&island_shape), &zeros),
+                Count,
+                "{tag}: island receiver, entry shut"
+            );
+            // Through `dispatch` (any caller but the bridge's island door) every route but
+            // Model counts: nothing falls back to the model.
+            let before = ctx.host_for_test().unknown_host_call_count();
+            let answer = ctx.call_member(Access::Static, box_call.clone(), None, &args);
+            assert!(
+                ctx.host_for_test().unknown_host_call_count() > before,
+                "{tag}: dispatch answered {answer:?}"
+            );
+        }
+
+        // OPEN with `VoxelShape.move` open: the island receiver goes to the island, a string
+        // operand or a host shape operand does not.
+        let move_entry = format!(
+            "{}.{}{}",
+            move_call.owner, move_call.name, move_call.descriptor
+        );
+        let Some(jar) = mixin_jar("route-move", "ShapesHook", SHAPES_HOOK) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new();
+        assert!(host.set_island_report(island_report(IslandStatus::Open, &[&move_entry])));
+        let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+        let ctx = session.enter();
+        assert_eq!(
+            ctx.shape_route(&move_call, Some(&island_shape), &zeros),
+            Island
+        );
+        let text = [
+            Value::Ref(Some("text".into())),
+            Value::Float(0.0),
+            Value::Float(0.0),
+        ];
+        assert_eq!(
+            ctx.shape_route(&move_call, Some(&island_shape), &text),
+            Count
+        );
+    }
+
+    /// I2: the operand and answer conversions the bridge uses (`bridge/island.rs`): exact, and
+    /// nothing else converts.
+    #[test]
+    fn i2_island_values_convert_exactly() {
+        use crate::runtime::{
+            IslandArg, island_aabb, island_arg, island_constant, island_object, island_slot,
+        };
+        assert_eq!(
+            island_arg(&Value::Float(-0.0)),
+            Some(IslandArg::Double(-0.0))
+        );
+        assert_eq!(island_arg(&Value::Ref(None)), Some(IslandArg::Null));
+        assert_eq!(
+            island_arg(&island_object("vs", 7)),
+            Some(IslandArg::Slot(7))
+        );
+        assert_eq!(island_slot(&island_object("v3", 3)), Some(3));
+        let fields = [0.5, -0.0, f64::NAN, 1.0, 2.0, f64::INFINITY];
+        let Some(IslandArg::Aabb(back)) = island_arg(&island_aabb(fields)) else {
+            panic!("an island AABB is a host AABB");
+        };
+        assert_eq!(
+            back.map(f64::to_bits),
+            fields.map(f64::to_bits),
+            "bit for bit"
+        );
+        let up = island_constant("net/minecraft/core/Direction", "UP").unwrap();
+        assert_eq!(
+            island_arg(&up),
+            Some(IslandArg::Constant(
+                "net/minecraft/core/Direction|UP".into()
+            ))
+        );
+        let or = island_constant("net/minecraft/world/phys/shapes/BooleanOp", "OR").unwrap();
+        assert_eq!(
+            island_arg(&or),
+            Some(IslandArg::Constant(
+                "net/minecraft/world/phys/shapes/BooleanOp|OR".into()
+            ))
+        );
+        // Not convertible: a host shape, a string, a mod enum, an unknown constant name.
+        assert_eq!(island_arg(&crate::runtime::voxel_shape::block_shape()), None);
+        assert_eq!(island_arg(&Value::Ref(Some("text".into()))), None);
+        assert_eq!(
+            island_arg(&Value::Ref(Some("enum/demo/Mode/A".into()))),
+            None
+        );
+        assert_eq!(
+            island_constant("net/minecraft/world/phys/shapes/BooleanOp", "XOR"),
+            None
+        );
+        assert_eq!(island_constant("demo/Mode", "A"), None);
     }
 }

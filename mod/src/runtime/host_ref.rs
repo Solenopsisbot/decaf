@@ -272,6 +272,13 @@ pub enum HostKind {
     BooleanOp,
     /// A modelled Minecraft 26.3 `CollisionContext` (`CollisionContext.empty()`).
     CollisionContext,
+    /// Wave 1220 I2: an object of the game-class island (`decaf.rt.island`), which only the
+    /// HotSpot bridge holds (its island slab): key `<family>|<slot>`, one slot per island object
+    /// (so two handles with one key are one object, and an interned island singleton such as
+    /// `Shapes.block()` keeps its identity). Its class is unknown to the host
+    /// ([`crate::runtime::voxel_shape_gate::island_declared_types`]); every call on one is routed by
+    /// `Runtime::shape_route` (to the island, or counted).
+    IslandObject,
     /// `net.minecraft.references.BlockItemId`: key the block and item ids'
     /// [`HostRef::of_values`].
     BlockItemId,
@@ -1604,6 +1611,15 @@ const KINDS: &[KindInfo] = &[
         },
         canonical: always_canonical,
         methods: &crate::runtime::voxel_shape::BOOLEAN_OP_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::IslandObject,
+        tag: "isl",
+        class: ClassRule::Unknown {
+            declared: crate::runtime::voxel_shape_gate::island_declared_types,
+        },
+        canonical: always_canonical,
+        methods: &crate::runtime::voxel_shape_gate::ISLAND_OBJECT_METHODS,
     },
     KindInfo {
         kind: HostKind::CollisionContext,

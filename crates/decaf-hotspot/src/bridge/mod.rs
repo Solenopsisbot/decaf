@@ -27,6 +27,7 @@ mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
+mod island;
 mod lanes;
 pub mod owner_shutdown;
 mod root_stream;
@@ -6904,6 +6905,9 @@ impl State {
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.island_boxes(env, &route, receiver.as_ref(), args)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
             return Ok(answer);
         }
@@ -7116,6 +7120,9 @@ impl State {
         } else {
             None
         };
+        if let Some(answer) = self.island_answer(env, &route, receiver.as_ref(), &args)? {
+            return Ok(Produced::Value(answer, Arc::clone(&route.result)));
+        }
         let arrays = self.boxed_arrays(env, &route, &args)?;
         let answer = if route.simple_registry_factory()
             && let Some(value) = self.register_simple(env, &args)?
@@ -12932,6 +12939,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "carrierGetClass",
             "(Ljava/lang/Object;)V",
             carrier_get_class as *mut std::ffi::c_void,
+        ),
+        native(
+            "islandReport",
+            "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)Z",
+            island::island_report as *mut std::ffi::c_void,
         ),
         native(
             "vanillaItemKey",

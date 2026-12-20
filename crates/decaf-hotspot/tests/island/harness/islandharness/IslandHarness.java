@@ -253,6 +253,17 @@ public final class IslandHarness {
             report.append("oracle-ms ").append((System.nanoTime() - t1) / 1_000_000).append('\n');
             loader.defined().forEach((name, source) -> report.append("defined ").append(source).append(' ').append(name).append('\n'));
         }
+        // I2: the oracle again, through the routing door (RouteReplay). A CLOSED island installs
+        // nothing, so every line counts.
+        String expectedValues = System.getProperty("island.expected");
+        if (expectedValues != null) {
+            boolean installed = decaf.rt.island.IslandCalls.install(island);
+            String route = RouteReplay.run(Files.readAllLines(Path.of(expectedValues)));
+            Files.writeString(Path.of(outPrefix + ".route"), route);
+            String summary = route.lines().filter(l -> l.startsWith("ROUTE-REPLAY")).findFirst().orElse("ROUTE-REPLAY none");
+            report.append("route-installed ").append(installed).append('\n');
+            System.err.println(summary + " installed=" + installed);
+        }
         report.append("edge-hits ").append(IslandEdge.hits()).append('\n');
         report.append("counted-hits ").append(IslandCounted.hits()).append('\n');
         report.append("weaver-counts ").append(weaving.counts().length).append('\n');

@@ -1,0 +1,424 @@
+//! Wave 1220 I2: shape calls answered by the game-class island.
+//!
+//! `horizon_native_java`'s `voxel_shape_gate::shape_route` decides, once per call, whether a
+//! shape call is answered by the host's models (`Model`), by the island (`Island`) or counted
+//! (`Count`). Only the bridge can take the island route, because the island is Java: the island
+//! loader's own copy of the game's shape classes with the selected Mixins woven in
+//! (`decaf.rt.island`, `docs/hotspot/island.md`). This module is that door:
+//!
+//! * [`State::island_answer`] runs before the host dispatch (the boxed path in `boxed_answer`,
+//!   both lane paths in `lanes.rs`). For a call the route sends to the island it converts the
+//!   operands ([`horizon_native_java::island_arg`]), calls `decaf.rt.island.IslandCalls.call`,
+//!   and converts the answer back. Any other route returns `None` and the call goes on to the
+//!   host, whose dispatch counts a `Count` route (and an `Island` route, should one arrive
+//!   there).
+//! * [`State::island_boxes`] answers `VoxelShape.forAllBoxes` on an island shape: the island
+//!   collects the boxes, and the bridge hands them to the mod's consumer exactly as P9 does for
+//!   a host shape (`voxel_shapes::Call`).
+//!
+//! **Values across the loaders.** An island object reaches the mod as a host handle of kind
+//! `IslandObject` (`fam|slot`, the slot interned by identity in `IslandCalls`, so singletons
+//! keep their identity); its `getClass` counts and `instanceof` answers only for the family's
+//! declared supertypes. An exact `AABB`, the vanilla `Direction` enums and `BooleanOp`'s
+//! constants convert both ways; a host `VoxelShape`, an array, a string, a mod object or any
+//! other value never enters the island (the route counts the call first). Only answers the
+//! island returned in one of those forms are converted; anything else counts.
+//!
+//! **Failures count, never fall back.** An island abort (an edge, a slice stub, a link error,
+//! an exception, an abort a Mixin handler swallowed) comes back as `COUNTED`, and the call is
+//! recorded as an unknown host call, as `shape_union_gate` records a closed varargs join. No
+//! island failure is ever answered by the host's model.
+//!
+//! **The report.** `Bridge.islandReport` (below) records the island's status, key, classes and
+//! open entries in the host once, before any entrypoint; without it every blocked shape call
+//! counts, as on the base. The launch does not build the island yet: it never declares the game
+//! jar's path (the presented install leaves the jar unplaced), so no launch calls it.
+
+use super::*;
+use horizon_native_java::{
+    IslandArg, IslandReport, IslandStatus, ShapeRoute, island_aabb, island_arg, island_call_owner,
+    island_constant, island_object, island_slot,
+};
+use std::collections::BTreeSet;
+
+const ISLAND_CALLS: &str = "decaf/rt/island/IslandCalls";
+const VOXEL_SHAPE: &str = "net/minecraft/world/phys/shapes/VoxelShape";
+const FOR_ALL_BOXES: &str = "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V";
+
+/// `IslandCalls`' result tags and call kinds.
+const VALUE: i32 = 0;
+const OBJECT: i32 = 1;
+const AABB: i32 = 2;
+const CONSTANT: i32 = 3;
+const KIND_STATIC: i32 = 0;
+const KIND_VIRTUAL: i32 = 1;
+const KIND_STATIC_FIELD: i32 = 3;
+
+/// Whether a report that may answer has been recorded in this process: a cheap precheck so the
+/// lane fast path decodes nothing when no island can answer (always, until a launch builds one).
+/// The decision itself is always `shape_route`'s, over the host's own report.
+static ISLAND_ANSWERS: AtomicBool = AtomicBool::new(false);
+
+/// Whether any island report that may answer was recorded (the lanes' precheck).
+pub(super) fn may_answer() -> bool {
+    ISLAND_ANSWERS.load(Ordering::Acquire)
+}
+
+impl State {
+    /// The island's answer to `route` with these operands when the shape route is
+    /// [`ShapeRoute::Island`]; `None` for any other route (the host dispatch handles it). A call
+    /// the island cannot answer is counted here: `Err(Fail::Counted)`.
+    pub(super) fn island_answer(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> Result<Option<Value>, Fail> {
+        if !may_answer() || route.is_constructor {
+            return Ok(None);
+        }
+        let r = &route.member;
+        if self.backend.model_context().shape_route(r, receiver, args) != ShapeRoute::Island {
+            return Ok(None);
+        }
+        let kind = match route.kind {
+            RouteKind::Static => KIND_STATIC,
+            RouteKind::Virtual => KIND_VIRTUAL,
+            RouteKind::StaticField => KIND_STATIC_FIELD,
+            RouteKind::InstanceField => return self.island_counted(r).map(Some),
+        };
+        if r.owner == VOXEL_SHAPE && r.name == "forAllBoxes" {
+            // The consumer is the mod's: only `island_boxes` (boxed path) may run it.
+            return self.island_counted(r).map(Some);
+        }
+        let receiver_slot = match receiver {
+            None => -1,
+            Some(v) => match island_slot(v) {
+                Some(slot) => slot,
+                None => return self.island_counted(r).map(Some),
+            },
+        };
+        let operands = match island_operands(route, args) {
+            Some(operands) => operands,
+            None => return self.island_counted(r).map(Some),
+        };
+        self.backend.host_calls += 1;
+        match call_island(
+            env,
+            island_call_owner(r),
+            r,
+            kind,
+            receiver_slot,
+            &operands,
+            &route.result,
+        )? {
+            Some(value) => Ok(Some(value)),
+            None => self.island_counted(r).map(Some),
+        }
+    }
+
+    /// `VoxelShape.forAllBoxes(consumer)` on an island shape: the boxes the island's own
+    /// `forAllBoxes` gave, for the mod's consumer (run with the state released). `None` when the
+    /// route is not the island's; counted when the island cannot answer or the consumer is null
+    /// (the real loop throws only once a box exists).
+    pub(super) fn island_boxes<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if !may_answer()
+            || r.owner != VOXEL_SHAPE
+            || r.name != "forAllBoxes"
+            || r.descriptor != FOR_ALL_BOXES
+            || route.kind != RouteKind::Virtual
+        {
+            return Ok(None);
+        }
+        let Some(shape) = receiver.filter(|v| island_slot(v).is_some()) else {
+            return Ok(None);
+        };
+        let Some(args) = args.filter(|a| !a.is_null()) else {
+            return self.island_counted(r).map(|_| None);
+        };
+        if env.get_array_length(args)? != 1 {
+            return Err(Fail::Refuse("forAllBoxes expects one argument".into()));
+        }
+        let consumer = env.get_object_array_element(args, 0)?;
+        // The consumer is the mod's own object, never an island operand: the route is decided
+        // on the receiver alone, as `shape_boxes` decides it for a host shape.
+        if consumer.is_null()
+            || self
+                .backend
+                .model_context()
+                .shape_route(r, Some(shape), &[])
+                != ShapeRoute::Island
+        {
+            return self.island_counted(r).map(|_| None);
+        }
+        let slot = island_slot(shape).unwrap_or(-1);
+        self.backend.host_calls += 1;
+        let flat = call_static_object(env, "boxes", "(I)[D", &[JValue::Int(slot)])?;
+        if flat.is_null() {
+            return self.island_counted(r).map(|_| None);
+        }
+        let flat = JDoubleArray::from(flat);
+        let len = env.get_array_length(&flat)? as usize;
+        if len % 6 != 0 {
+            return self.island_counted(r).map(|_| None);
+        }
+        let mut doubles = vec![0.0; len];
+        env.get_double_array_region(&flat, 0, &mut doubles)?;
+        let boxes = doubles
+            .chunks_exact(6)
+            .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
+            .collect();
+        Ok(Some(Produced::VoxelShape(voxel_shapes::Call::new(
+            consumer, boxes,
+        ))))
+    }
+
+    /// Records island call `r` as an unknown host call and fails it as counted.
+    fn island_counted(&mut self, r: &MethodRef) -> Result<Value, Fail> {
+        self.backend.host_calls += 1;
+        self.backend
+            .model_context()
+            .record_unknown_host_call(r)
+            .map_err(native_fail)?;
+        Err(Fail::Counted)
+    }
+
+    /// `Bridge.islandReport`: records the launch island's report in the host, once.
+    fn record_island_report(&mut self, report: IslandReport) -> bool {
+        let answers = report.answers();
+        let recorded = self.backend.model_context().set_island_report(report);
+        if recorded && answers {
+            ISLAND_ANSWERS.store(true, Ordering::Release);
+        }
+        recorded
+    }
+}
+
+/// The island forms of `args`, each matched against its parameter's kind (a primitive takes a
+/// number, a reference takes null, a slot, an `AABB` or a constant); `None` when any has none or
+/// a parameter is an array (no array crosses the loaders).
+fn island_operands(route: &Route, args: &[Value]) -> Option<Vec<IslandArg>> {
+    if args.len() != route.params.len() {
+        return None;
+    }
+    route
+        .params
+        .iter()
+        .zip(args)
+        .map(|(param, value)| {
+            let arg = island_arg(value)?;
+            let primitive = matches!(
+                param.as_bytes().first(),
+                Some(b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D')
+            );
+            let fits = match &arg {
+                IslandArg::Int(_) => primitive && !matches!(param.as_str(), "J" | "F" | "D"),
+                IslandArg::Long(_) => param == "J",
+                IslandArg::Double(_) => matches!(param.as_str(), "F" | "D"),
+                IslandArg::Null
+                | IslandArg::Slot(_)
+                | IslandArg::Aabb(_)
+                | IslandArg::Constant(_) => param.starts_with('L'),
+            };
+            fits.then_some(arg)
+        })
+        .collect()
+}
+
+/// One `IslandCalls.call`; `None` when the island counted it or answered in a form the host has
+/// no exact value for.
+fn call_island(
+    env: &mut JNIEnv,
+    owner: &str,
+    r: &MethodRef,
+    kind: i32,
+    receiver: i32,
+    operands: &[IslandArg],
+    result: &str,
+) -> Result<Option<Value>, Fail> {
+    let array = env.new_object_array(operands.len() as i32, "java/lang/Object", JObject::null())?;
+    for (i, arg) in operands.iter().enumerate() {
+        let element = match arg {
+            IslandArg::Int(v) => env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(*v)])?,
+            IslandArg::Long(v) => env.new_object("java/lang/Long", "(J)V", &[JValue::Long(*v)])?,
+            IslandArg::Double(v) => {
+                env.new_object("java/lang/Double", "(D)V", &[JValue::Double(*v)])?
+            }
+            IslandArg::Null => JObject::null(),
+            IslandArg::Slot(slot) => {
+                env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(*slot)])?
+            }
+            IslandArg::Aabb(fields) => {
+                let doubles = env.new_double_array(6)?;
+                env.set_double_array_region(&doubles, 0, &fields[..])?;
+                JObject::from(doubles)
+            }
+            IslandArg::Constant(text) => JObject::from(env.new_string(text)?),
+        };
+        env.set_object_array_element(&array, i as i32, element)?;
+    }
+    let owner = env.new_string(owner)?;
+    let name = env.new_string(&r.name)?;
+    let desc = env.new_string(&r.descriptor)?;
+    let out = call_static_object(
+        env,
+        "call",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;II[Ljava/lang/Object;)[Ljava/lang/Object;",
+        &[
+            JValue::from(&owner),
+            JValue::from(&name),
+            JValue::from(&desc),
+            JValue::Int(kind),
+            JValue::Int(receiver),
+            JValue::from(&array),
+        ],
+    )?;
+    if out.is_null() {
+        return Ok(None);
+    }
+    let out = JObjectArray::from(out);
+    let tag = env.get_object_array_element(&out, 0)?;
+    let tag = env.call_method(&tag, "intValue", "()I", &[])?.i()?;
+    let payload = env.get_object_array_element(&out, 1)?;
+    Ok(match tag {
+        VALUE => plain_value(env, &payload, result)?,
+        OBJECT => {
+            let slot = env.call_method(&payload, "intValue", "()I", &[])?.i()?;
+            let family = env.get_object_array_element(&out, 2)?;
+            let family: String = env.get_string(&JString::from(family))?.into();
+            result
+                .starts_with('L')
+                .then(|| island_object(&family, slot))
+        }
+        AABB => {
+            let doubles = JDoubleArray::from(payload);
+            if env.get_array_length(&doubles)? != 6 || !result.starts_with('L') {
+                return Ok(None);
+            }
+            let mut fields = [0.0; 6];
+            env.get_double_array_region(&doubles, 0, &mut fields)?;
+            Some(island_aabb(fields))
+        }
+        CONSTANT => {
+            let text: String = env.get_string(&JString::from(payload))?.into();
+            text.split_once('|')
+                .filter(|_| result.starts_with('L'))
+                .and_then(|(owner, name)| island_constant(owner, name))
+        }
+        _ => None,
+    })
+}
+
+/// A primitive (or void, or null) answer of declared type `result`; `None` for any other.
+fn plain_value(env: &mut JNIEnv, payload: &JObject, result: &str) -> Result<Option<Value>, Fail> {
+    if result == "V" {
+        return Ok(Some(Value::Void));
+    }
+    if payload.is_null() {
+        return Ok(result.starts_with('L').then_some(Value::Ref(None)));
+    }
+    let boxed = is_box;
+    Ok(match result {
+        "Z" if boxed(env, payload, "java/lang/Boolean")? => Some(Value::Int(i32::from(
+            env.call_method(payload, "booleanValue", "()Z", &[])?.z()?,
+        ))),
+        "C" if boxed(env, payload, "java/lang/Character")? => Some(Value::Int(i32::from(
+            env.call_method(payload, "charValue", "()C", &[])?.c()?,
+        ))),
+        "B" | "S" | "I" if boxed(env, payload, "java/lang/Number")? => Some(Value::Int(
+            env.call_method(payload, "intValue", "()I", &[])?.i()?,
+        )),
+        "J" if boxed(env, payload, "java/lang/Long")? => Some(Value::Long(
+            env.call_method(payload, "longValue", "()J", &[])?.j()?,
+        )),
+        "F" if boxed(env, payload, "java/lang/Float")? => Some(Value::Float(f64::from(
+            env.call_method(payload, "floatValue", "()F", &[])?.f()?,
+        ))),
+        "D" if boxed(env, payload, "java/lang/Double")? => Some(Value::Float(
+            env.call_method(payload, "doubleValue", "()D", &[])?.d()?,
+        )),
+        // A string, a box for a reference type or any other object has no exact host form here.
+        _ => None,
+    })
+}
+
+/// Whether `payload` is an instance of `class`.
+fn is_box(env: &mut JNIEnv, payload: &JObject, class: &str) -> Result<bool, Fail> {
+    Ok(env.is_instance_of(payload, class)?)
+}
+
+/// `IslandCalls.<name>` returning an object. A throwable escaping it (only class loading can:
+/// `IslandCalls` catches everything else) is cleared and gives `null`, which counts.
+fn call_static_object<'l>(
+    env: &mut JNIEnv<'l>,
+    name: &str,
+    sig: &str,
+    args: &[JValue],
+) -> Result<JObject<'l>, Fail> {
+    match env.call_static_method(ISLAND_CALLS, name, sig, args) {
+        Ok(v) => Ok(v.l()?),
+        Err(_) => {
+            if env.exception_check()? {
+                env.exception_clear()?;
+            }
+            Ok(JObject::null())
+        }
+    }
+}
+
+/// `Bridge.islandReport(status, key, classes, openEntries)`: the launch island's report, once,
+/// from `decaf.rt.island.IslandCalls.publish` after `Island.build` and before any entrypoint.
+/// Returns whether it was recorded (a second report, or one with an unknown status, is not).
+pub(super) extern "system" fn island_report<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    status: JString<'l>,
+    key: JString<'l>,
+    classes: JObjectArray<'l>,
+    open: JObjectArray<'l>,
+) -> jboolean {
+    native_call(
+        &mut env,
+        0,
+        |_| "decaf/rt/Bridge#islandReport".into(),
+        |s, env| {
+            let status: String = env.get_string(&status)?.into();
+            let status = match status.as_str() {
+                "OPEN" => IslandStatus::Open,
+                "PARTIAL" => IslandStatus::Partial,
+                "CLOSED" => IslandStatus::Closed,
+                _ => return Ok(0),
+            };
+            let key: String = env.get_string(&key)?.into();
+            let report = IslandReport {
+                status,
+                key,
+                classes: strings(env, &classes)?,
+                open_entries: strings(env, &open)?,
+            };
+            Ok(jboolean::from(s.record_island_report(report)))
+        },
+    )
+}
+
+fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<BTreeSet<String>, Fail> {
+    let mut out = BTreeSet::new();
+    if array.is_null() {
+        return Ok(out);
+    }
+    for i in 0..env.get_array_length(array)? {
+        let element = env.get_object_array_element(array, i)?;
+        if !element.is_null() {
+            out.insert(env.get_string(&JString::from(element))?.into());
+        }
+    }
+    Ok(out)
+}

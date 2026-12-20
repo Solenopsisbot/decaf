@@ -72,6 +72,18 @@ fn declaration_names_classes_of_the_pinned_jar() {
                     classes += 1;
                 }
             }
+            // I2: the members the host may route to the island (`entry`, every member of the
+            // class) and the game statics an island rule reads (`guard`): both name pinned-jar
+            // classes; neither is an island class by itself.
+            "entry" | "guard" => {
+                let entry = format!("{}.class", line[1].replace('.', "/"));
+                assert!(
+                    entries.contains(&entry),
+                    "{} {}: not in the pinned jar",
+                    line[0],
+                    line[1]
+                );
+            }
             "island" | "version" => {}
             other => panic!("unknown line kind {other}"),
         }

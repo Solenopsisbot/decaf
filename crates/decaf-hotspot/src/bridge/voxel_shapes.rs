@@ -28,6 +28,11 @@ pub(crate) struct Call<'l> {
 }
 
 impl<'l> Call<'l> {
+    /// I2: the same replay for an island shape's boxes (`island::State::island_boxes`).
+    pub(super) fn new(consumer: JObject<'l>, boxes: Vec<[f64; 6]>) -> Self {
+        Self { consumer, boxes }
+    }
+
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         for [x1, y1, z1, x2, y2, z2] in self.boxes {
             env.call_method(

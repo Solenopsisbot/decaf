@@ -1601,8 +1601,9 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
         // Wave 1220 P9: bytecode this runtime runs reaches the varargs join here, past
-        // `HostSession::dispatch`'s gate (`voxel_shape_gate`).
-        if self.shape_answer_blocked(r) {
+        // `HostSession::dispatch`'s gate (`voxel_shape_gate`). I2: this runtime has no island,
+        // so anything but the model route counts.
+        if self.shape_route(r, None, args) != crate::runtime::voxel_shape_gate::ShapeRoute::Model {
             return self.host.unknown_operand_call(r).map(Some);
         }
         let first = args.first().unwrap_or(&Value::Ref(None));

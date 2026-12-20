@@ -81,6 +81,32 @@ fn dispatch<const N: usize>(
     backend.dispatch(route, receiver, &values, arrays)
 }
 
+/// I2: the island's answer to lane call `route` when `voxel_shape_gate::shape_route` sends it
+/// to the game-class island (`State::island_answer`); `None` for any other route.
+fn island_lane(
+    state: &mut State,
+    env: &mut JNIEnv,
+    route: &Route,
+    recv: jlong,
+    args: &[jlong],
+) -> Result<Option<Value>, Fail> {
+    let receiver = match (route.kind, recv) {
+        (RouteKind::Static | RouteKind::StaticField, _) | (_, 0) => None,
+        (_, id) => Some(handle(&state.handles, id)?.clone()),
+    };
+    if receiver.is_none() && matches!(route.kind, RouteKind::Virtual | RouteKind::InstanceField) {
+        return Ok(None);
+    }
+    if route.param_codes.len() != args.len() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for (&ty, &raw) in route.param_codes.iter().zip(args) {
+        values.push(value(&state.handles, ty, raw)?);
+    }
+    state.island_answer(env, route, receiver.as_ref(), &values)
+}
+
 /// Answer one scalar lane call. With a JNI environment, a route whose model keeps
 /// an argument pins it afterwards; the FFM benchmark adapters pass none and measure
 /// int and boolean routes, which keep nothing.
@@ -132,6 +158,15 @@ pub(super) fn invoke<const N: usize>(
         {
             return Ok(i64::from(present));
         }
+    }
+    // I2: a shape call the route sends to the game-class island (`island.rs`). The precheck
+    // keeps this path free when no island may answer.
+    if super::island::may_answer()
+        && let Some(env) = env.as_deref_mut()
+        && let Some(route) = state.routes.get(id).cloned()
+        && let Some(answer) = island_lane(state, env, &route, recv, &args)?
+    {
+        return bits(route.result_code, answer);
     }
     // The tables are read while the backend answers; nothing is cloned on this path.
     let (answer, result_code, keeps, is_constructor) = {
@@ -212,6 +247,11 @@ macro_rules! lane {
                     && let Some(answer) = call.lanes(s, env, &route, recv, &args)?
                 {
                     return Ok(answer);
+                }
+                if super::island::may_answer()
+                    && let Some(answer) = island_lane(s, env, &route, recv, &args)?
+                {
+                    return Ok(super::produced(s, &route, id, Some(recv), answer));
                 }
                 let captures = s.stream_captures(env, id, &route)?;
                 let mut copied = false;

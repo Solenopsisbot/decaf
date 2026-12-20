@@ -90,6 +90,10 @@ case $control in
 esac
 # The fingerprint covers every island class (S2: it caught the Mixin the values missed).
 awk '$1=="class"{print $2}' "$DECL" > "$run/fingerprint-classes.txt"
+# I2: the value lines RouteReplay replays through the routing door. The values are real Fabric's
+# answers to the oracle program; ISLAND_EXPECTED picks the pinned directory (default: the one named by
+# the island's own key, else the newest pin), and the run says whether the key matched it.
+EXPECTED_DIR=${ISLAND_EXPECTED:-$(ls -td "$here"/p198/expected/*/ | head -1)}
 FLAGS=$(grep -v '^$' "$crate/scripts/runtime/lowmem.opts" | tr '\n' ' ')
 cd "$run"
 set +e
@@ -98,12 +102,14 @@ timeout 900 env -i PATH=/usr/bin:/bin HOME="$run/home" unshare -rn "$JDK/java" $
   -Disland.declaration="$DECL" -Disland.gameJar="$GAME" -Disland.cache="$work/cache" \
   -Disland.resolverCp="$RESOLVER_CP" -Disland.pack="$PACK" -Disland.inputs="$here/p198" -Disland.nested="$work/nested" \
   -Disland.oracle="$work/build/oracle" -Disland.out="$run/island" -Disland.configInputs="$here/p198/config" \
-  -Doracle.creativecore=true -Doracle.fingerprint="$run/fingerprint-classes.txt" "${props[@]}" \
+  -Disland.expected="${EXPECTED_DIR%/}/values.txt" -Doracle.creativecore=true -Doracle.fingerprint="$run/fingerprint-classes.txt" "${props[@]}" \
   -cp "$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt:$LIBS$GLIBS" islandharness.IslandHarness \
   >"$run/out.log" 2>"$run/err.log" </dev/null
 rc=$?
 set -e
 echo "control=$control exit=$rc"
 grep -h 'ISLAND-HARNESS-DONE' "$run/err.log" || tail -20 "$run/err.log"
+grep -h 'ROUTE-REPLAY' "$run/err.log" || true
+[ -f "$run/island.key" ] && echo "route expected dir $(basename "$EXPECTED_DIR") island key16 $(sha256sum "$run/island.key" | cut -c1-16)"
 echo "services hits: $(grep -ci services "$run/out.log" "$run/err.log" | paste -sd' ')"
 [ -f "$run/island.island" ] && grep -E '^(island|reason|edge |tweakers|reached)' "$run/island.island" | cut -c1-400

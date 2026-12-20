@@ -2487,6 +2487,84 @@ mod tests {
         std::fs::remove_dir_all(out).unwrap();
     }
 
+    /// Wave 1220 I2: the island report reaches the host once through `Bridge.islandReport`
+    /// (the native's registration and signature), and a recorded OPEN report never takes a call
+    /// P9's gate leaves to the models: with no Mixin selected `Shapes.box` (boxed path) and
+    /// `VoxelShape.isEmpty` (scalar lane) still answer from the models, and nothing counts.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn island_report_once_and_models_keep_open_calls() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("island_report_once", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let shape = "Lnet/minecraft/world/phys/shapes/VoxelShape;";
+            let entry = format!("net/minecraft/world/phys/shapes/Shapes.box(DDDDDD){shape}");
+            let mut report = |status: &str| -> Result<bool, String> {
+                let status = env.new_string(status).map_err(|e| e.to_string())?;
+                let key = env.new_string("test-key").map_err(|e| e.to_string())?;
+                let classes = env
+                    .new_object_array(1, "java/lang/String", JObject::null())
+                    .map_err(|e| e.to_string())?;
+                let class = env
+                    .new_string("net/minecraft/world/phys/shapes/Shapes")
+                    .map_err(|e| e.to_string())?;
+                env.set_object_array_element(&classes, 0, class)
+                    .map_err(|e| e.to_string())?;
+                let open = env
+                    .new_object_array(1, "java/lang/String", JObject::null())
+                    .map_err(|e| e.to_string())?;
+                let entry = env.new_string(&entry).map_err(|e| e.to_string())?;
+                env.set_object_array_element(&open, 0, entry)
+                    .map_err(|e| e.to_string())?;
+                env.call_static_method(
+                    "decaf/rt/Bridge",
+                    "islandReport",
+                    "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)Z",
+                    &[
+                        JValue::from(&status),
+                        JValue::from(&key),
+                        JValue::from(&classes),
+                        JValue::from(&open),
+                    ],
+                )
+                .and_then(|v| v.z())
+                .map_err(|_| crate::java_error(env))
+            };
+            assert!(report("OPEN")?, "the first report is recorded");
+            assert!(!report("CLOSED")?, "a second report is refused");
+            let made = env
+                .call_static_method(
+                    "net/minecraft/world/phys/shapes/Shapes",
+                    "box",
+                    format!("(DDDDDD){shape}"),
+                    &[0.0, 0.0, 0.0, 1.0, 0.5, 1.0].map(JValue::Double),
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &made));
+            let empty = env
+                .call_method(&made, "isEmpty", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!empty);
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn copper_record_initializer_identity() {

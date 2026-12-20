@@ -92,6 +92,14 @@ public final class Bridge {
     /** Handle {@code receiver.getClass()} for an {@link UnknownClassCarrier} (counts and refuses). */
     public static native void carrierGetClass(Object receiver);
 
+    /**
+     * Wave 1220 I2: the launch island's status ({@code OPEN}, {@code PARTIAL}, {@code CLOSED}),
+     * key, classes and open entries, recorded in the host once ({@code decaf.rt.island.IslandCalls
+     * #publish}); false when one was already recorded. Until it is, every shape call the host's
+     * gate blocks counts.
+     */
+    public static native boolean islandReport(String status, String key, String[] classes, String[] openEntries);
+
     // Lanes are described in docs/hotspot/bridge.md. The caller keeps every
     // object whose handle it passes strongly reachable across the native.
     public static native long invoke0(int route, long receiver);

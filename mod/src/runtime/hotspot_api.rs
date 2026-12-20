@@ -1480,7 +1480,7 @@ impl HostContext<'_, '_> {
     /// (`voxel_shape_gate`); `None` when a selected Mixin may rewrite them or `shape` is no host
     /// shape.
     pub fn shape_boxes(&mut self, m: &MethodRef, shape: &Value) -> Option<Vec<[f64; 6]>> {
-        if self.runtime.shape_answer_blocked(m) {
+        if self.runtime.shape_route(m, Some(shape), &[]) != crate::runtime::ShapeRoute::Model {
             return None;
         }
         crate::runtime::voxel_shape_view(self.runtime.host, shape).map(|(_, boxes, _)| boxes)
@@ -1490,7 +1490,29 @@ impl HostContext<'_, '_> {
     /// (`voxel_shape_gate`), for a bridge path that reaches a shape model without passing
     /// through `dispatch` (the varargs `Shapes.or`). Closed, the caller counts the call.
     pub fn shape_answer_open(&self, m: &MethodRef) -> bool {
-        !self.runtime.shape_answer_blocked(m)
+        self.runtime.shape_route(m, None, &[]) == crate::runtime::ShapeRoute::Model
+    }
+
+    /// Wave 1220 I2: the route of shape call `m` with these operands (`voxel_shape_gate`'s one
+    /// decision). The bridge asks it before [`Self::dispatch_checked`] and runs
+    /// [`crate::runtime::ShapeRoute::Island`] itself; every other caller counts that route.
+    pub fn shape_route(
+        &self,
+        m: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> crate::runtime::ShapeRoute {
+        self.runtime.shape_route(m, receiver, args)
+    }
+
+    /// Wave 1220 I2: records the launch's island report, once; `false` if one was recorded.
+    pub fn set_island_report(&mut self, report: crate::runtime::IslandReport) -> bool {
+        self.runtime.host.set_island_report(report)
+    }
+
+    /// Wave 1220 I2: the launch's island report, if any.
+    pub fn island_report(&self) -> Option<&crate::runtime::IslandReport> {
+        crate::runtime::Host::island_report(&*self.runtime.host)
     }
 }
 
@@ -2100,8 +2122,10 @@ impl HostContext<'_, '_> {
     ) -> Result<Value, NativeError> {
         let m = &route.method;
         // Wave 1220 P9: a shape answer stands for 26.3's shape bytecode only; a selected Mixin
-        // that may rewrite it leaves the call counted (`voxel_shape_gate`).
-        if crate::runtime::voxel_shape_gate::is_shape_call(m) && self.runtime.shape_answer_blocked(m) {
+        // that may rewrite it leaves the call counted (`voxel_shape_gate`). I2: one route per
+        // call. The bridge runs the island route before it calls here, so an Island route that
+        // still arrives counts too, as does any call with an island object among its operands.
+        if self.runtime.shape_route(m, receiver, args) != crate::runtime::ShapeRoute::Model {
             return self.runtime.host.unknown_host_call(m);
         }
         let unknown_before = self.runtime.host.counted_unknown_calls();

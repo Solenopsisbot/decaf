@@ -413,9 +413,12 @@ mod vanilla_values;
 pub mod verdict;
 mod voxel_shape;
 mod voxel_shape_gate;
-pub use voxel_shape_gate::{IslandReport, IslandStatus, ShapeRoute};
 #[doc(hidden)]
 pub use voxel_shape::voxel_shape_view;
+pub use voxel_shape_gate::{
+    IslandArg, IslandReport, IslandStatus, ShapeRoute, island_aabb, island_arg, island_call_owner,
+    island_constant, island_object, island_slot,
+};
 mod watch_service;
 pub mod weaver;
 

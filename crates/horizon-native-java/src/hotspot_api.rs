@@ -1496,7 +1496,12 @@ impl HostContext<'_, '_> {
     /// Wave 1220 I2: the route of shape call `m` with these operands (`voxel_shape_gate`'s one
     /// decision). The bridge asks it before [`Self::dispatch_checked`] and runs
     /// [`crate::ShapeRoute::Island`] itself; every other caller counts that route.
-    pub fn shape_route(&self, m: &MethodRef, receiver: Option<&Value>, args: &[Value]) -> crate::ShapeRoute {
+    pub fn shape_route(
+        &self,
+        m: &MethodRef,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> crate::ShapeRoute {
         self.runtime.shape_route(m, receiver, args)
     }
 
