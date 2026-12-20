@@ -95,6 +95,10 @@ pub(crate) struct State {
     entities: BTreeMap<String, Entity>,
     dimensions: BTreeMap<String, (f64, f64, f64)>,
     ids: BTreeMap<String, u16>,
+    /// Classes whose last data id this run is unknown: a `defineId` for one was not answered
+    /// by `StdHost::take_entity_data_id` (the JVM model declined it, or refused it), while the
+    /// real registry took an id. No later answer may build on them.
+    unknown_ids: BTreeSet<String>,
     supers: BTreeMap<String, String>,
     registered: BTreeSet<String>,
     /// Each accessor's data id, by the accessor's key: a new object per `defineId`, so the
@@ -107,6 +111,53 @@ pub(crate) struct State {
 }
 
 impl crate::runtime::StdHost {
+    /// `ClassTreeIdRegistry.define(class)` (26.3, called by `SynchedEntityData.defineId`) for a
+    /// class whose superclass chain the JVM reported: `chain` is the class itself, then each
+    /// superclass up to, not including, `java/lang/Object`.
+    ///
+    /// The registry answers the nearest class in that chain that has defined an id (the class
+    /// itself first), plus one, or 0 when none has; then stores the new id for the class, *before*
+    /// `defineId` checks it against 254. A vanilla class's last id is its vanilla
+    /// initializer's (`vanilla_entity_data_pool`) unless this run defined more on it. A vanilla
+    /// class missing from that table makes the answer unknown: `None`, and no id is taken. A
+    /// mod class that defined none is passed over, as the registry's walk does.
+    ///
+    /// The JVM wrapper answers only after checking the chain's initializers ran in the order the
+    /// game's would (the caller is the class itself) and that no game mixin adds synced data
+    /// to a vanilla class in it.
+    pub fn take_entity_data_id(&mut self, chain: &[String]) -> Option<u16> {
+        let (class, supers) = chain.split_first()?;
+        let state = &mut self.entity_registration;
+        if chain.iter().any(|class| state.unknown_ids.contains(class)) {
+            return None;
+        }
+        let mut last = None;
+        for current in std::iter::once(class).chain(supers) {
+            if let Some(id) = state.ids.get(current) {
+                last = Some(*id);
+                break;
+            }
+            if current.starts_with("net/minecraft/") {
+                let (_parent, max) = crate::runtime::vanilla_entity_data_pool::row(current)?;
+                if max.is_some() {
+                    last = max;
+                    break;
+                }
+            }
+        }
+        let id = last.map_or(0, |last| last.saturating_add(1));
+        state.ids.insert(class.clone(), id);
+        Some(id)
+    }
+
+    /// A `defineId(class, …)` the JVM model did not answer: the real registry took an id for
+    /// `class` there, so its pool, and every subclass's, is unknown from now on.
+    pub fn forget_entity_data_ids(&mut self, class: &str) {
+        self.entity_registration
+            .unknown_ids
+            .insert(class.to_owned());
+    }
+
     /// True only for a live EntityType.Builder.build allocation in this
     /// model. Copying the class and number never recovers its origin.
     pub fn is_built_entity_type(&self, handle: &crate::runtime::HostRef) -> bool {
@@ -1032,6 +1083,118 @@ mod tests {
             .join("\n")
             + "\n";
         assert_eq!(captured, crate::runtime::vendored_vanilla_entity_data_subclass_txt::VENDORED_DATA);
+    }
+
+    /// `chain` as the JVM reports it: the class, then its superclasses below `Object`, the
+    /// vanilla ones from the captured table's parent column.
+    fn jvm_chain(mods: &[&str], vanilla: &str) -> Vec<String> {
+        let mut chain: Vec<String> = mods.iter().map(|class| (*class).to_owned()).collect();
+        let mut current = Some(vanilla.to_owned());
+        while let Some(class) = current.filter(|class| class != "java/lang/Object") {
+            current = crate::runtime::vanilla_entity_data_pool::row(&class)
+                .and_then(|(parent, _)| parent)
+                .map(str::to_owned);
+            chain.push(class);
+        }
+        chain
+    }
+
+    #[test]
+    fn w1220_jvm_chain_ids_match_java25() {
+        // The same seven calls as `captured_subclass_pool_rows_match_java25`, against the same
+        // JDK 25 capture, with each superclass chain read from the JVM instead of noted.
+        let mut host = StdHost::new();
+        let rows = [
+            (
+                "child",
+                jvm_chain(&["demo/Child"], "net/minecraft/world/entity/Entity"),
+            ),
+            (
+                "sibling",
+                jvm_chain(&["demo/Sibling"], "net/minecraft/world/entity/Entity"),
+            ),
+            (
+                "grandchild",
+                jvm_chain(
+                    &["demo/Grandchild", "demo/Child"],
+                    "net/minecraft/world/entity/Entity",
+                ),
+            ),
+            (
+                "child2",
+                jvm_chain(&["demo/Child"], "net/minecraft/world/entity/Entity"),
+            ),
+            (
+                "projectile",
+                jvm_chain(
+                    &["demo/ProjectileChild"],
+                    "net/minecraft/world/entity/projectile/Projectile",
+                ),
+            ),
+            (
+                "pathfinder",
+                jvm_chain(
+                    &["demo/PathfinderChild"],
+                    "net/minecraft/world/entity/PathfinderMob",
+                ),
+            ),
+            (
+                "tamable",
+                jvm_chain(
+                    &["demo/TamableChild"],
+                    "net/minecraft/world/entity/TamableAnimal",
+                ),
+            ),
+        ];
+        let captured = rows
+            .iter()
+            .map(|(label, chain)| format!("{label}={}", host.take_entity_data_id(chain).unwrap()))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_eq!(captured, crate::runtime::vendored_vanilla_entity_data_subclass_txt::VENDORED_DATA);
+    }
+
+    #[test]
+    fn w1220_jvm_chain_passes_over_silent_classes_and_stores_before_the_bound() {
+        let mut host = StdHost::new();
+        // A mod class that defined nothing is passed over, to the vanilla ancestor's last id.
+        let silent = jvm_chain(
+            &["demo/Leaf", "demo/Silent"],
+            "net/minecraft/world/entity/Mob",
+        );
+        assert_eq!(host.take_entity_data_id(&silent), Some(16));
+        // A holder outside the entity tree starts at 0.
+        assert_eq!(
+            host.take_entity_data_id(&["demo/Holder".to_owned()]),
+            Some(0)
+        );
+        // An unknown vanilla ancestor takes no id.
+        let unknown = vec![
+            "demo/Odd".to_owned(),
+            "net/minecraft/world/entity/Unknown".to_owned(),
+        ];
+        assert_eq!(host.take_entity_data_id(&unknown), None);
+        assert_eq!(host.take_entity_data_id(&["demo/Odd".to_owned()]), Some(0));
+        // `ClassTreeIdRegistry.define` stores the id before `defineId` refuses it: after 255
+        // the class's next id is 256, and a subclass continues from there.
+        let base = vec!["demo/Base".to_owned()];
+        for expected in 0..=255 {
+            assert_eq!(host.take_entity_data_id(&base), Some(expected));
+        }
+        assert_eq!(host.take_entity_data_id(&base), Some(256));
+        let sub = vec!["demo/Sub".to_owned(), "demo/Base".to_owned()];
+        assert_eq!(host.take_entity_data_id(&sub), Some(257));
+        assert_eq!(host.take_entity_data_id(&[]), None);
+        // A call the JVM model declined took an id the run cannot see: the class and its
+        // subclasses take no more.
+        host.forget_entity_data_ids("demo/Base");
+        assert_eq!(host.take_entity_data_id(&base), None);
+        assert_eq!(host.take_entity_data_id(&sub), None);
+        assert_eq!(
+            host.take_entity_data_id(&["demo/Other".to_owned()]),
+            Some(0)
+        );
     }
 
     #[test]

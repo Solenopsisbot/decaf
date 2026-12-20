@@ -23,10 +23,12 @@ mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod entity_data;
 mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
+mod item_values;
 mod lanes;
 pub mod owner_shutdown;
 mod root_stream;
@@ -167,6 +169,9 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
+    /// `ItemAttributeModifiers.Display.Default` instance of the session.
+    item_values: item_values::Session,
     /// A counted public static final Holder has one root per verified field
     /// offset, released at session end. This grants no model or DFU access.
     counted_holder_fields: BTreeMap<i32, GlobalRef>,
@@ -2273,6 +2278,7 @@ impl State {
             root_walk: root_stream::Walk::Unknown,
             server_class: None,
             session_pins: BTreeMap::new(),
+            item_values: item_values::Session::default(),
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
@@ -6903,6 +6909,12 @@ impl State {
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.item_value_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if let Some(answer) =
             self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
         {
@@ -8533,6 +8545,10 @@ pub(crate) enum Produced<'l> {
     EnumProperty(block_states::EnumProperty<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    /// JVM-owned item values (`item_values.rs`), run with the state released.
+    ItemValue(item_values::Call<'l>),
+    /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
+    EntityData(entity_data::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -9660,6 +9676,24 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::Equipment(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::ItemValue(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::EntityData(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
