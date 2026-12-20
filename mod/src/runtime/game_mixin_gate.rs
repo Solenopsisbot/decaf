@@ -794,7 +794,17 @@ impl StdHost {
     pub fn install_game_mixins(&mut self, mixins: GameMixins) {
         if let GameMixins::Selected(selection) = &mixins {
             let mut targets = (*self.pack_mixin_targets).clone();
-            for (target, configs) in selection.pack_targets() {
+            let listed = selection.pack_targets();
+            // Once per launch: the targets the older class-level gates now see as mixed.
+            if !listed.is_empty() {
+                let names: Vec<&str> = listed.keys().map(String::as_str).collect();
+                eprintln!(
+                    "decaf: game mixin gate: pack map lists {} targets: {}",
+                    names.len(),
+                    names.join(" ")
+                );
+            }
+            for (target, configs) in listed {
                 let entry = targets.entry(target).or_default();
                 for config in configs {
                     if !entry.contains(&config) {
@@ -1459,8 +1469,8 @@ mod tests {
             ],
         );
         assert_eq!(get(&mut mixed, biomes, "PLAINS", key).1, 1);
-        // A @Mutable shadow alone has no injector, so only the new gate sees it.
-        assert!(mixed.pack_mixin_configs(map_color).is_empty());
+        // A @Mutable static shadow may change MapColor's statics: the pack map lists it too.
+        assert!(!mixed.pack_mixin_configs(map_color).is_empty());
         assert_eq!(get(&mut mixed, map_color, "STONE", color).1, 1);
         // Class-level: every captured field of a mixed class counts, not only the one named.
         assert_eq!(get(&mut mixed, biomes, "SUNFLOWER_PLAINS", key).1, 1);
