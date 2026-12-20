@@ -17,9 +17,10 @@ use jni::objects::JValue;
 use super::{SessionLedger, ledger_for_session, mark_jvm_poisoned};
 
 /// The workers' share of the shutdown budget: the default close budget a session without a start
-/// deadline already had (`ModThreads.DEFAULT_DRAIN_NANOS`). `ModThreads` adds its existing 250 ms
-/// native drain. Both fit inside the Sunrise owner's unchanged `SHUTDOWN_WAIT` (10 s) ahead of
-/// `Vm::destroy`'s unchanged five seconds.
+/// deadline already had (`ModThreads.DEFAULT_DRAIN_NANOS`). `ModThreads` takes its native drain
+/// (at most 250 ms) from what is left of this budget, not on top of it, so after a slow pool stop
+/// the drain can be 0 ms. It fits inside the Sunrise owner's unchanged `SHUTDOWN_WAIT` (10 s)
+/// ahead of `Vm::destroy`'s unchanged five seconds.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_000);
 
 /// Stop an embedded session's supervised workers once, at shutdown (see the module docs). The
@@ -67,7 +68,10 @@ pub fn shutdown_threads(env: &mut JNIEnv, session_id: u64) -> Result<(), String>
 }
 
 fn set_note(ledger: &std::sync::Mutex<SessionLedger>, note: Option<String>) {
-    ledger.lock().unwrap_or_else(|e| e.into_inner()).shutdown_note = note;
+    ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shutdown_note = note;
 }
 
 /// What the shutdown of `session_id` left running and counted, or why it failed: `None` when

@@ -76,7 +76,31 @@ public final class CloseMonitor {
     static int calls;
     static volatile boolean counted;
 
+    static ThreadPoolExecutor admissionPool;
+    static Thread idleWorker;
+
     public static void embedded(String mode) throws Exception {
+        if (mode.equals("admission")) {
+            // Built during entrypoints, never used: quiescent at the boundary, nothing counted.
+            ModThreads.pushDispatchOrigin("pool-owner", "main");
+            try {
+                admissionPool = ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.SECONDS,
+                        null, null, null, "pool/Main");
+            } finally { ModThreads.popDispatchOrigin(); }
+            return;
+        }
+        if (mode.equals("idle")) {
+            // A default-factory pool whose task was joined and which is never shut down: its
+            // idle core worker is non-daemon, so the real JVM would wait for it at exit.
+            ModThreads.pushDispatchOrigin("idle-owner", "main");
+            try {
+                var pool = ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.DAYS,
+                        null, null, null, "pool/Main");
+                idleWorker = ModThreads.getForTest(
+                        ModThreads.submitForTest(pool, Thread::currentThread, "task/Main"));
+            } finally { ModThreads.popDispatchOrigin(); }
+            return;
+        }
         if (mode.equals("ticker") || mode.equals("nondaemon")) {
             ticker(mode.equals("ticker"));
             return;
@@ -183,6 +207,36 @@ public final class CloseMonitor {
 
     public static void direct() {
         Boundary.count("java/lang/Thread", "getId", "()J");
+    }
+
+    // Review P1-1 (rev-w1220-p0p7's probe shape): what a listener sees when it starts a
+    // thread, builds a pool, submits to a pool built before the boundary, or first uses the
+    // common pool, on the dispatch thread while the session serves. Real Java accepts every
+    // one; Decaf must refuse it with a counted Refused, never an uncounted
+    // RejectedExecutionException. Answers what came back, how many refusals this dispatch
+    // context recorded, and how many mod-thread cap slots the call kept (review P3-4).
+    public static String admissionAfterBoundary(String op) {
+        int caps = ModThreads.modRequestedStartsForTest();
+        int before = Boundary.refusalCount();
+        String answer;
+        ModThreads.pushDispatchOrigin("late-owner", "main");
+        try {
+            switch (op) {
+                case "start" -> ModThreads.startForTest(() -> {}, "after-boundary", "raw/Main");
+                case "pool" -> ModThreads.newSupervisedPoolForTest(1, 1, 1, TimeUnit.SECONDS,
+                        null, null, null, "pool/Main");
+                case "submit" -> ModThreads.submitForTest(admissionPool, () -> 1, "task/Main");
+                case "common" -> ModThreads.supplyAsyncForTest(() -> 1, null, "task/Main");
+                default -> throw new AssertionError(op);
+            }
+            answer = "accepted";
+        } catch (RejectedExecutionException e) {
+            answer = "REE(" + e.getMessage() + ")";
+        } catch (Refused r) {
+            answer = "Refused";
+        } finally { ModThreads.popDispatchOrigin(); }
+        return answer + " refused=" + (Boundary.refusalCount() - before)
+                + " caps=" + (ModThreads.modRequestedStartsForTest() - caps);
     }
 
     public static boolean retired() {
@@ -1075,6 +1129,8 @@ fn embedded_worker_cutoff_and_close() {
         "late",
         "ticker",
         "nondaemon",
+        "admission",
+        "idle",
     ] {
         let status = std::process::Command::new("timeout")
             .args(["-k", "2s", "20s"])
@@ -1112,7 +1168,10 @@ fn ticker_case(
         "{mode}: the start waited for the ticker: {start_time:?}"
     );
     assert!(start.failures.is_empty(), "{:?}", start.failures);
-    assert!(s1::jvm_poisoned().is_some(), "{mode}: the boundary did not poison");
+    assert!(
+        s1::jvm_poisoned().is_some(),
+        "{mode}: the boundary did not poison"
+    );
     let boundary = s1::off_thread_counts_for(id);
     let has = |counts: &[(Vec<String>, String, usize)], owner: &str, key: &str| {
         counts
@@ -1120,11 +1179,19 @@ fn ticker_case(
             .any(|(mods, k, n)| mods == &[owner.to_owned()] && k == key && *n == 1)
     };
     assert!(
-        has(&boundary, "ticker-owner", "hotspot#mod thread outlived session()V"),
+        has(
+            &boundary,
+            "ticker-owner",
+            "hotspot#mod thread outlived session()V"
+        ),
         "{boundary:?}"
     );
     assert!(
-        has(&boundary, "ticker-owner", "hotspot#mod thread not joined()V"),
+        has(
+            &boundary,
+            "ticker-owner",
+            "hotspot#mod thread not joined()V"
+        ),
         "{boundary:?}"
     );
     let ticking = |env: &mut jni::JNIEnv<'_>| {
@@ -1143,7 +1210,10 @@ fn ticker_case(
         )
         .unwrap()
         .unwrap();
-    assert!(ticking(env), "{mode}: the ticker stopped while the session served");
+    assert!(
+        ticking(env),
+        "{mode}: the ticker stopped while the session served"
+    );
     let now = Instant::now();
     let note = session.close(env);
     let closed = now.elapsed();
@@ -1156,8 +1226,11 @@ fn ticker_case(
         env.get_string((&value).into()).unwrap().into()
     };
     eprintln!("embedded {mode} start={start_time:?} close={closed:?} note={note:?} {state}");
-    // One second of worker budget plus the 250 ms native drain.
-    assert!(closed < Duration::from_secs(2), "{mode}: close took {closed:?}");
+    // One second of worker budget, the native drain included (it is taken from that second).
+    assert!(
+        closed < Duration::from_secs(2),
+        "{mode}: close took {closed:?}"
+    );
     let after = s1::off_thread_counts_for(id);
     let shutdown_key = "hotspot#mod thread outlived shutdown()V";
     if daemon {
@@ -1178,6 +1251,64 @@ fn ticker_case(
         assert!(has(&after, "raw-owner", shutdown_key), "{after:?}");
     }
     assert_eq!(s1::active_session_id(), 0);
+}
+
+/// Review P1-1: after the embedded boundary, while the session serves, a thread start, a pool
+/// construction, a submission to a pool built before the boundary and a first common-pool use
+/// each answer a counted `Refused` (one refusal in the dispatch context, no cap slot kept), and
+/// the next hand-over moves exactly that refusal into the game's host, under a key that names
+/// the owner. Before the fix each answered an uncounted `RejectedExecutionException("session
+/// closing")` and nothing reached the host.
+fn admission_case(env: &mut jni::JNIEnv<'_>, session: &mut decaf_hotspot::embed::Session) {
+    for (op, member) in [
+        ("start", "Thread#start"),
+        ("pool", "ThreadPoolExecutor#<init>"),
+        ("submit", "ExecutorService#submit"),
+        ("common", "CompletableFuture#supplyAsync"),
+    ] {
+        let name = env.new_string(op).unwrap();
+        let value = env
+            .call_static_method(
+                CLASS,
+                "admissionAfterBoundary",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&name)],
+            )
+            .unwrap_or_else(|_| panic!("{}", s1::java_error(env)))
+            .l()
+            .unwrap();
+        let answer: String = env.get_string((&value).into()).unwrap().into();
+        let key = format!(
+            "bridge: hotspot: mod thread admission closed at the entrypoint boundary (late-owner): {member}"
+        );
+        let slot = std::cell::RefCell::new(None);
+        let moved = std::cell::Cell::new(usize::MAX);
+        let in_host = std::cell::Cell::new(None);
+        session
+            .hand_over(
+                |host, _, n| {
+                    moved.set(n);
+                    in_host.set(
+                        host.unknown_host_calls()
+                            .iter()
+                            .find(|(k, _)| *k == key)
+                            .map(|x| x.1),
+                    );
+                    *slot.borrow_mut() = Some(host);
+                },
+                || slot.take().map(|host| (host, ())),
+            )
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "embedded admission op={op} answer={answer} hand_over_moved={} host[{key}]={:?}",
+            moved.get(),
+            in_host.get()
+        );
+        assert_eq!(answer, "Refused refused=1 caps=0", "{op}");
+        assert_eq!(moved.get(), 1, "{op}");
+        assert_eq!(in_host.get(), Some(1), "{op}");
+    }
 }
 
 fn embedded(mode: &str) {
@@ -1297,13 +1428,20 @@ fn embedded(mode: &str) {
             session.with_host(|_| ()).unwrap();
             eprintln!("closed session refused all three operations, current session still active");
         }
-        assert_eq!(s1::jvm_poisoned().is_some(), mode != "clean");
+        // A quiescent pool (admission, idle) is not counted at the boundary.
+        assert_eq!(
+            s1::jvm_poisoned().is_some(),
+            !matches!(mode, "clean" | "admission" | "idle")
+        );
         let total = |env: &mut jni::JNIEnv<'_>| {
             env.call_static_method("decaf/rt/mixin/Counted", "total", "()J", &[])
                 .unwrap()
                 .j()
                 .unwrap()
         };
+        if mode == "admission" {
+            admission_case(&mut env, &mut session);
+        }
         if mode == "task" {
             env.call_static_method(CLASS, "runDeferred", "()V", &[])
                 .unwrap_or_else(|_| panic!("{}", s1::java_error(&mut env)));
@@ -1355,7 +1493,10 @@ fn embedded(mode: &str) {
                 assert_eq!(moved.get(), expected);
                 assert_eq!(after, before);
             }
-            eprintln!("embedded late owners={:?} stage={}", late[0].mod_ids, late[0].stage);
+            eprintln!(
+                "embedded late owners={:?} stage={}",
+                late[0].mod_ids, late[0].stage
+            );
         } else {
             assert!(start.failures.is_empty(), "{:?}", start.failures);
         }
@@ -1374,15 +1515,37 @@ fn embedded(mode: &str) {
             return;
         }
         let now = Instant::now();
+        let mut note = None;
         if mode == "drop" || round == 1 {
             drop(session);
         } else {
-            session.close(&mut env);
+            note = session.close(&mut env);
             if mode == "clean" {
                 closed = Some(session);
             }
         }
         let elapsed = now.elapsed();
+        if mode == "idle" {
+            // Review P2-1: the pool was quiescent at the boundary (no count then), but its live
+            // idle worker is non-daemon, so it is a shutdown survivor: counted and named, even
+            // though Decaf stops it.
+            let counts = s1::off_thread_counts_for(id);
+            eprintln!("embedded idle note={note:?} counts={counts:?}");
+            let note = note
+                .as_deref()
+                .expect("the idle non-daemon worker must be named");
+            assert!(note.contains("idle pool worker ([idle-owner])"), "{note}");
+            assert!(
+                counts
+                    .iter()
+                    .any(|(mods, k, n)| mods == &["idle-owner".to_owned()]
+                        && k == "hotspot#mod thread outlived shutdown()V"
+                        && *n == 1),
+                "{counts:?}"
+            );
+        } else if matches!(mode, "admission" | "clean") {
+            assert_eq!(note, None);
+        }
         let watchdog = env
             .get_static_field(CLASS, "watchdog", "Z")
             .unwrap()
@@ -1408,7 +1571,7 @@ fn embedded(mode: &str) {
                 .z()
                 .unwrap()
         );
-        if mode != "clean" {
+        if !matches!(mode, "clean" | "admission") {
             assert!(
                 s1::try_install_empty()
                     .err()
