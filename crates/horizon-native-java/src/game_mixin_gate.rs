@@ -445,19 +445,25 @@ impl Selection {
         self.rows.iter()
     }
 
-    /// The `pack_mixin_targets` the host's older class-level gates read: each game target of a
-    /// selected Mixin with an injector or `@Overwrite` (or an unreadable one), labelled
-    /// `mod:mixin` (the mod-jar path's `selected_mixin_targets` filter).
+    /// The `pack_mixin_targets` the host's older class-level gates read: each game target a
+    /// selected Mixin may change the declared statics of ([`statics_kept`] fails, or the Mixin
+    /// is unreadable), labelled `mod:mixin` (the mod-jar path's `selected_mixin_targets`
+    /// filter).
+    ///
+    /// Every HotSpot reader of the map asks about declared statics (the static aliases,
+    /// `SoundType`/`MapColor`, P3's `mixed_sources` property sources), and P3's
+    /// `mixed_sources` asks the same question of the runtime's own selection with the same
+    /// rule (`keeps_declared_statics` against the class's pinned reach). Listing every Mixin
+    /// with an injector instead made classes P3 proves kept "mixed" after all, and their
+    /// blocks' state declarations counted: the 198 pack at `ad7854684` lost mcwbridges,
+    /// mcwfences and mcwfurnitures, all of which return with the map left unfilled. What this adds over the runtime's selection is the weaver-only Mixins
+    /// (linked and plugin-added ones, P3 review P1-3).
     fn pack_targets(&self) -> BTreeMap<String, Vec<(String, bool)>> {
         let mut out: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
         for (target, mixins) in &self.by_target {
             for mixin in mixins {
                 let s = &mixin.summary;
-                if s.opaque.is_some()
-                    || s.members
-                        .iter()
-                        .any(|m| matches!(m.role, Role::Injector(_) | Role::Overwrite))
-                {
+                if s.opaque.is_some() || !statics_kept(mixin, target) {
                     let label = (format!("{}:{}", mixin.mod_id, s.mixin), false);
                     let entry = out.entry(target.clone()).or_default();
                     if !entry.contains(&label) {
@@ -542,13 +548,29 @@ const SELF_CONSTRUCTING: &[&str] = &[
     "net/minecraft/world/level/material/MapColor",
 ];
 
+/// `<clinit>` reaches w1220-p3 did not pin, for the base-alias owners whose fields get the
+/// alias answers (`vanilla_static_alias`), in P3's form: the own methods and lambdas
+/// `<clinit>` runs (javap `-c -p` of the 26.3 server, JDK 25). `TurtleEggBlock.<clinit>`
+/// copies `HATCH`/`EGGS` from `BlockStateProperties` and builds its shapes with `Block.box` /
+/// `Block.column`; `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and
+/// builds its maps and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and
+/// `Shapes.rotateHorizontal`. Neither runs an own method or lambda, nor constructs its own
+/// class.
+const ALIAS_REACH: &[(&str, &[(&str, &str)])] = &[
+    ("net/minecraft/world/level/block/TurtleEggBlock", &[]),
+    ("net/minecraft/world/level/block/WallBlock", &[]),
+];
+
 /// What `class`'s `<clinit>` may run of itself: w1220-p3's javap-pinned fact for the block
-/// classes property sources name, else every method the class declares (a superset,
-/// [`DECLARED_METHODS`]) and construction when its code constructs it
+/// classes property sources name, else [`ALIAS_REACH`], else every method the class declares
+/// (a superset, [`DECLARED_METHODS`]) and construction when its code constructs it
 /// ([`SELF_CONSTRUCTING`]), else nothing known.
 fn clinit_reach(class: &str) -> Option<ClinitReach> {
     if let Some(reach) = crate::hotspot_api::blocks::game_clinit_reach(class) {
         return Some(reach);
+    }
+    if let Some((_, methods)) = ALIAS_REACH.iter().find(|(name, _)| *name == class) {
+        return Some(ClinitReach::pinned(methods, false));
     }
     let rows: Vec<(&str, &str)> = DECLARED_METHODS
         .lines()
@@ -767,7 +789,8 @@ fn method_blocker(
 impl StdHost {
     /// Install the launch's selection (or [`GameMixins::Pending`] before it is read). A
     /// selection also fills the class-level `pack_mixin_targets` the older gates read, from
-    /// the same rows.
+    /// the same rows ([`Selection::pack_targets`]: the targets whose statics a Mixin may
+    /// change).
     pub fn install_game_mixins(&mut self, mixins: GameMixins) {
         if let GameMixins::Selected(selection) = &mixins {
             let mut targets = (*self.pack_mixin_targets).clone();
@@ -1118,6 +1141,42 @@ mod tests {
              public class ChainCancel {\n\
                @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true)\n\
                private static void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/EggStep.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.TurtleEggBlock\")\n\
+             public class EggStep {\n\
+               @Inject(method = \"stepOn\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/EggClinit.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.TurtleEggBlock\")\n\
+             public class EggClinit {\n\
+               @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private static void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/WallShapes.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.WallBlock\")\n\
+             public class WallShapes {\n\
+               @Inject(method = \"makeShapes\", at = @At(\"HEAD\"))\n\
+               private void keep(CallbackInfo ci) {}\n\
              }\n",
         ),
         (
@@ -1517,6 +1576,43 @@ mod tests {
             1
         );
         assert!(!hooked.game_enum_exact(DIRECTION_PLANE));
+    }
+
+    /// `TurtleEggBlock` and `WallBlock` have a pinned `<clinit>` reach ([`ALIAS_REACH`]): a
+    /// Mixin injecting into a method `<clinit>` never runs (axiom's and openpartiesandclaims'
+    /// egg Mixins, modernfix's wall shapes in the 198 pack) keeps `HATCH` and `UP` answered and
+    /// leaves the pack map empty; a cancellable `<clinit>` handler counts them and is listed.
+    #[test]
+    fn alias_owners_with_a_pinned_reach_keep_their_statics() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let block = "net/minecraft/world/level/block/";
+        let properties = "Lnet/minecraft/world/level/block/state/properties/";
+        let (egg, wall) = (
+            format!("{block}TurtleEggBlock"),
+            format!("{block}WallBlock"),
+        );
+        let integer = format!("{properties}IntegerProperty;");
+        let boolean = format!("{properties}BooleanProperty;");
+        let mut plain = StdHost::new();
+        let (hatch, counted) = get(&mut plain, &egg, "HATCH", &integer);
+        assert!(matches!(hatch, Value::Host(_)) && counted == 0, "{hatch:?}");
+        let (up, counted) = get(&mut plain, &wall, "UP", &boolean);
+        assert!(matches!(up, Value::Host(_)) && counted == 0, "{up:?}");
+
+        let mut kept = host(
+            &classes,
+            &[("demo/EggStep", &egg), ("demo/WallShapes", &wall)],
+        );
+        assert!(kept.pack_mixin_configs(&egg).is_empty());
+        assert!(kept.pack_mixin_configs(&wall).is_empty());
+        assert_eq!(get(&mut kept, &egg, "HATCH", &integer), (hatch, 0));
+        assert_eq!(get(&mut kept, &wall, "UP", &boolean), (up, 0));
+
+        let mut cancel = host(&classes, &[("demo/EggClinit", &egg)]);
+        assert!(!cancel.pack_mixin_configs(&egg).is_empty());
+        assert_eq!(get(&mut cancel, &egg, "HATCH", &integer).1, 1);
     }
 
     #[test]
