@@ -63,6 +63,19 @@ impl StdHost {
         let wrapped = self
             .synchronized_receiver(wrapped)
             .unwrap_or_else(|| wrapped.clone());
+        // The view of an identity set (`newSetFromMap(new IdentityHashMap<>())`)
+        // is a stand-in `LinkedHashSet` whose class and members are not the
+        // JDK's `Collections$SynchronizedSet` over the identity map's keys:
+        // counted instead of modelled.
+        if kind == "set"
+            && expect_ref(&wrapped).is_some_and(|marker| {
+                self.set_from_map_views
+                    .get(marker)
+                    .is_some_and(|map| map.starts_with("java/util/IdentityHashMap#"))
+            })
+        {
+            return None;
+        }
         let view = if kind == "list" {
             let source_class = expect_ref(&wrapped)
                 .and_then(|key| self.sub_list_class_names.get(key).map(String::as_str))

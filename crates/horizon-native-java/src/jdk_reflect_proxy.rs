@@ -235,6 +235,54 @@ impl<H: Host> Runtime<'_, H> {
         None
     }
 
+    /// Whether `declaring` is the interface the JDK's `Method` for a proxied
+    /// `name`+`descriptor` reports as its declaring class. The JDK takes the
+    /// first proxy interface, in the order `newProxyInstance` was given, whose
+    /// `getMethods()` has the method; that is the interface itself when it
+    /// declares the method, else one of its superinterfaces. Only the first
+    /// case is decided here (and only when no earlier interface can have it),
+    /// so a method inherited from a superinterface, or an interface the class
+    /// model does not hold, is not.
+    fn proxy_declaring_is_exact(
+        &self,
+        marker: &str,
+        name: &str,
+        descriptor: &str,
+        declaring: &str,
+    ) -> bool {
+        for interface in self.proxy_interfaces(marker) {
+            let Some(file) = self.class(&interface) else {
+                return false;
+            };
+            if file
+                .method(name, descriptor)
+                .is_some_and(|method| !method.is_static())
+            {
+                return interface == declaring;
+            }
+            // Not declared here: no superinterface may have it either, or the
+            // JDK would stop at this interface with a different class.
+            let mut queue = std::collections::VecDeque::from(file.interface_names());
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(parent) = queue.pop_front() {
+                if seen.len() >= MAX_SUPERCLASS_WALK {
+                    return false;
+                }
+                if !seen.insert(parent.clone()) {
+                    continue;
+                }
+                let Some(parent_file) = self.class(&parent) else {
+                    return false;
+                };
+                if parent_file.method(name, descriptor).is_some() {
+                    return false;
+                }
+                queue.extend(parent_file.interface_names());
+            }
+        }
+        false
+    }
+
     /// A call on a proxy: `handler.invoke(proxy, method, args)`.
     pub(super) fn invoke_on_proxy(
         &mut self,
@@ -248,16 +296,23 @@ impl<H: Host> Runtime<'_, H> {
                 | ("hashCode", "()I")
                 | ("toString", "()Ljava/lang/String;")
         );
+        // Whether `declaring` is the class the JDK's `Method` reports.
+        let mut exact = true;
         let declaring = if object_method {
             "java/lang/Object".to_owned()
         } else {
             match self.proxy_declaring_interface(marker, &r.name, &r.descriptor) {
-                Some(interface) => interface,
+                Some(interface) => {
+                    exact =
+                        self.proxy_declaring_is_exact(marker, &r.name, &r.descriptor, &interface);
+                    interface
+                }
                 // A call through an interface the class model does not hold
                 // is that interface's own method.
                 None if self.class(&r.owner).is_none()
                     && self.proxy_interfaces(marker).contains(&r.owner) =>
                 {
+                    exact = false;
                     r.owner.clone()
                 }
                 None if r.owner == "java/lang/Object" && r.name == "getClass" => {
@@ -271,7 +326,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
         };
-        let method = self.reflected_method(&declaring, &r.name, Some(&r.descriptor));
+        let method = if exact {
+            self.reflected_method(&declaring, &r.name, Some(&r.descriptor))
+        } else {
+            self.reflected_method_asked_on(&declaring, &r.name, Some(&r.descriptor))
+        };
         // The JVM passes null, not an empty array, for a no-argument method.
         let parameters = descriptor_arguments(&r.descriptor);
         let arguments = if parameters.is_empty() {

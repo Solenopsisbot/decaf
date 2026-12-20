@@ -434,6 +434,11 @@ pub enum HostKind {
     /// The `Sink` a stream push hands a jar spliterator as its `Consumer`:
     /// key `<push>:<stage>` (`stream_pipeline.rs`).
     StreamSink,
+    /// `Stream.iterator()`'s `Spliterators.1Adapter` (and the primitive
+    /// streams' `PrimitiveIterator`s): key `<kind>:<n>`, `kind` one of `r`
+    /// (a `Stream`), `i`, `l`, `d`, `n` the runtime's iterator number
+    /// (`stream_iterator.rs`).
+    StreamIterator,
     /// `Collector.of(...)`'s `Collectors.CollectorImpl`: key the runtime's
     /// collector number (`stream_pipeline.rs`).
     Collector,
@@ -552,6 +557,9 @@ pub enum HostKind {
     FabricVersion,
     /// `java.time.Duration`: key its nanoseconds (`host_jdk_value.rs`).
     Duration,
+    /// `java.time.format.DateTimeFormatter` of `ofPattern`: key a serial, the pattern and the
+    /// locale (`datetime_formatter.rs`).
+    DateTimeFormatter,
     /// `java.net.URI`: key its text (`host_jdk_value.rs`).
     Uri,
     /// The `DecimalFormat` of `NumberFormat.get*Instance(Locale)`: key a serial, the factory
@@ -2234,6 +2242,19 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },
     KindInfo {
+        kind: HostKind::StreamIterator,
+        tag: "sitr",
+        // The adapter's class (`Spliterators$1Adapter`...) is not modelled:
+        // only its declared types are known; `getClass()` is counted.
+        class: ClassRule::Unknown {
+            declared: crate::runtime::stream_pipeline::stream_iterator::iterator_types,
+        },
+        // The key is a per-runtime number: two handles are one iterator only
+        // when their keys are.
+        canonical: never_canonical,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
+    },
+    KindInfo {
         kind: HostKind::Collector,
         tag: "coll",
         class: ClassRule::Fixed("java/util/stream/Collectors$CollectorImpl"),
@@ -2619,6 +2640,14 @@ const KINDS: &[KindInfo] = &[
         // Every zero duration is `Duration.ZERO`.
         canonical: crate::runtime::host_jdk_value::duration_canonical,
         methods: &crate::runtime::host_jdk_value::DURATION_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::DateTimeFormatter,
+        tag: "dtfm",
+        class: ClassRule::Fixed("java/time/format/DateTimeFormatter"),
+        // A serial per `ofPattern` call: the class has no `equals`, a key is one object.
+        canonical: always_canonical,
+        methods: &crate::runtime::datetime_formatter::METHODS,
     },
     KindInfo {
         kind: HostKind::Uri,

@@ -79,6 +79,8 @@ mod commons_lang;
 mod commons_pair;
 mod concurrent_sync;
 pub mod content;
+mod datetime_formatter;
+mod datetime_pattern;
 mod declarations_content;
 pub mod dependencies;
 mod dfu_codec;
@@ -215,6 +217,7 @@ mod jdk_locale_thread;
 mod jdk_model;
 mod jdk_new_set_from_map;
 mod jdk_object_methods;
+mod jdk_public_methods;
 mod jdk_reflect_proxy;
 mod jdk_skeletons;
 mod jdk_spliterators;
@@ -3264,6 +3267,14 @@ pub trait Host {
 
     fn repeated_collection(&self, _value: &Value) -> Option<(usize, Value)> {
         None
+    }
+
+    /// Whether `value` is a `newSetFromMap` set over an `IdentityHashMap`
+    /// with two or more keys: its iteration order is the keys' identity
+    /// hashes', which no run reproduces. Only `random_order` reads this, and
+    /// only for the handle itself, so a view of the set is not covered here.
+    fn set_from_map_order_unknown_value(&self, _value: &Value) -> bool {
+        false
     }
 
     /// Whether a `Collections$SetFromMap` receiver must route through the
@@ -6552,13 +6563,40 @@ impl StdHost {
         self
     }
 
+    /// Whether `marker` is a `newSetFromMap` set over an `IdentityHashMap`
+    /// of two or more keys, whose iteration order is the keys' identity
+    /// hashes', which no run reproduces. The host still returns the keys in
+    /// insertion order from [`Self::set_from_map_values`]; only
+    /// `random_order` consults this flag.
+    fn set_from_map_order_unknown(&self, marker: &str) -> bool {
+        self.set_from_map_views.get(marker).is_some_and(|map| {
+            map.starts_with("java/util/IdentityHashMap#")
+                && self
+                    .mutable_collections
+                    .get(map)
+                    .is_some_and(|entries| entries.len() > 2)
+        })
+    }
+
+    /// Whether `value` is a `newSetFromMap` set over an `IdentityHashMap`,
+    /// whose members compare by `==`. The host's collection models compare
+    /// by value, so a call that reaches them with such a set (a
+    /// `MethodHandle` on a JDK receiver, which skips the runtime's identity
+    /// model) is counted instead.
+    pub(crate) fn is_identity_set_from_map(&self, value: &Value) -> bool {
+        let Value::Host(handle) = value else {
+            return false;
+        };
+        handle.kind() == HostKind::Collection
+            && self
+                .set_from_map_views
+                .get(handle.key())
+                .is_some_and(|map| map.starts_with("java/util/IdentityHashMap#"))
+    }
+
     /// The elements a host collection holds, as the `Value`s it stored (a
     /// handle keeps its origin, so identity survives the read), or `None` for
     /// a value the host keeps no elements for.
-    /// The marker of the list the host keeps for `marker` itself, as
-    /// [`Self::mutable_values`] reads it (through a synchronized wrapper),
-    /// or `None` for a view (whose values are another list's) and a marker
-    /// with no list.
     fn set_from_map_values(&self, marker: &str) -> Option<Vec<Value>> {
         let map = self.set_from_map_views.get(marker)?;
         let values = self.mutable_collections.get(map)?;
@@ -6572,6 +6610,10 @@ impl StdHost {
         )
     }
 
+    /// The marker of the list the host keeps for `marker` itself, as
+    /// [`Self::mutable_values`] reads it (through a synchronized wrapper),
+    /// or `None` for a view (whose values are another list's) and a marker
+    /// with no list.
     fn direct_collection<'a>(&'a self, marker: &'a str) -> Option<&'a str> {
         let marker = self.synchronized_target(marker);
         (self.view_values(marker).is_none()
@@ -9987,6 +10029,12 @@ impl Host for StdHost {
             .is_some_and(|(class, _)| class == "java/util/concurrent/ConcurrentHashMap")
     }
 
+    fn set_from_map_order_unknown_value(&self, value: &Value) -> bool {
+        matches!(value, Value::Host(handle)
+            if handle.kind() == HostKind::Collection
+                && self.set_from_map_order_unknown(handle.key()))
+    }
+
     fn is_set_from_map(&self, value: &Value) -> bool {
         let Value::Host(handle) = value else {
             return false;
@@ -11599,6 +11647,9 @@ impl Host for StdHost {
         if let Some(value) = block_use::static_call(self, r, args) {
             return value;
         }
+        if let Some(value) = datetime_formatter::static_call(self, r, args) {
+            return value;
+        }
         if menu_models::is_menu_class(&r.owner)
             && let Some(value) =
                 menu_models::static_call(&mut self.menu_states, &mut self.next_menu_object, r, args)
@@ -13133,6 +13184,9 @@ impl Host for StdHost {
         args: &[Value],
     ) -> Result<Value, NativeError> {
         unknown_observation::check_host(self, r, Some(receiver), args)?;
+        if let Some(value) = datetime_formatter::instance_call(self, r, receiver, args) {
+            return value;
+        }
         if let Some(value) = number_format::instance_call(self, r, receiver, args) {
             return value;
         }
@@ -13194,6 +13248,23 @@ impl Host for StdHost {
             fabric_version::Call::Other => {}
             fabric_version::Call::Counted => return self.unknown_host_call(r),
             fabric_version::Call::Answer(answer) => return answer,
+        }
+        // The host's collection models compare by value: an identity-backed
+        // `newSetFromMap` set, as receiver or as the collection a bulk call
+        // looks elements up in, is counted for everything but the map's own
+        // `size`/`isEmpty`/`clear` (`jdk_new_set_from_map.rs`).
+        if (self.is_identity_set_from_map(receiver)
+            && !matches!(
+                (r.name.as_str(), r.descriptor.as_str()),
+                ("size", "()I")
+                    | ("isEmpty", "()Z")
+                    | ("clear", "()V")
+                    | ("getClass", "()Ljava/lang/Class;")
+            ))
+            || (matches!(r.name.as_str(), "removeAll" | "retainAll")
+                && args.iter().any(|arg| self.is_identity_set_from_map(arg)))
+        {
+            return self.unknown_host_call(r);
         }
         if r.name == "equals"
             && r.descriptor == "(Ljava/lang/Object;)Z"
@@ -14002,7 +14073,11 @@ impl Host for StdHost {
         if r.owner == "java/lang/reflect/Method"
             && let Some(method) = host_reflect::method_of(receiver)
         {
+            // A lookup that could not tell whether the method exists made a
+            // handle Java may never have made (`NoSuchMethodException`): it
+            // answers nothing, the call is counted.
             match (r.name.as_str(), r.descriptor.as_str(), method.descriptor) {
+                _ if method.unsettled => {}
                 ("getName", "()Ljava/lang/String;", _) => return Ok(Value::Ref(Some(method.name))),
                 ("getParameterCount", "()I", Some(descriptor)) => {
                     return Ok(Value::Int(arg_count(&descriptor) as i32));
@@ -31613,7 +31688,9 @@ impl<H: Host> Runtime<'_, H> {
             // `it::next`/`e::nextElement` bound to a host iterator or enumeration: its cursor,
             // fail-fast guard and enumeration model are the chain's (`iteration_guard.rs`,
             // `host_iterator.rs`), so the call runs through it as a direct call does.
-            if host_iterator::marker(&receiver).is_some() {
+            if host_iterator::marker(&receiver).is_some()
+                || stream_pipeline::stream_iterator::is_handle(&receiver)
+            {
                 return self
                     .call_virtual(
                         jdk_call::Site::Interface,
@@ -33923,7 +34000,9 @@ impl<H: Host> Runtime<'_, H> {
                     host_reflect::MethodLookup::Unknown => {}
                 }
             }
-            return Ok(Some(self.reflected_method(
+            // The lookup could not settle the declaring class: `class` is only
+            // the class it was asked on.
+            return Ok(Some(self.reflected_method_unsettled(
                 class,
                 name,
                 descriptor.as_deref(),
@@ -38523,8 +38602,27 @@ impl<H: Host> Runtime<'_, H> {
             if matches!(array, Value::Ref(None)) {
                 return Ok(None);
             }
-            let values = self.array(array)?.into_owned();
+            let mut values = self.array(array)?.into_owned();
+            if let [_, from, to] = args {
+                // `Arrays.stream(array, from, to)`: the slice. One outside
+                // the array throws an `ArrayIndexOutOfBoundsException` this
+                // model does not word, so it is counted.
+                let (Value::Int(from), Value::Int(to)) = (from, to) else {
+                    return self.host.unknown_operand_call(r).map(Some);
+                };
+                if *from < 0 || from > to || *to as usize > values.len() {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
+                values = values[*from as usize..*to as usize].to_vec();
+            }
+            let from = match args {
+                [_, Value::Int(from), _] => *from as usize,
+                _ => 0,
+            };
             let stream = self.new_stream(class, method, values);
+            // The JDK's `ArraySpliterator` keeps the array and reads it as it
+            // traverses (`stream_pipeline.rs`).
+            self.mark_array_source(&stream, array, from);
             self.mark_sized(&stream);
             return Ok(Some(stream));
         }
@@ -38532,15 +38630,26 @@ impl<H: Host> Runtime<'_, H> {
             && ((r.name == "of" && r.descriptor.contains("Ljava/util/stream/Stream;"))
                 || (r.name == "empty" && r.descriptor == "()Ljava/util/stream/Stream;"))
         {
+            let mut array_source = None;
             let values = if r.name == "empty" {
                 Vec::new()
-            } else if args.len() == 1 && self.array(&args[0]).is_ok() {
-                // `Stream.of(T...)` arrives as the varargs array.
+            } else if args.len() == 1 && r.descriptor.starts_with("([Ljava/lang/Object;)") {
+                // `Stream.of(T...)` arrives as the varargs array; `of(T)`
+                // (descriptor `(Ljava/lang/Object;)`) keeps an array it is
+                // given as its one element. A null varargs array is
+                // `Arrays.stream(null)`'s NullPointerException, not modelled.
+                if args[0] == Value::Ref(None) {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
+                array_source = Some(args[0].clone());
                 self.array(&args[0])?.into_owned()
             } else {
                 args.to_vec()
             };
             let stream = self.new_stream(class, method, values);
+            if let Some(array) = &array_source {
+                self.mark_array_source(&stream, array, 0);
+            }
             self.mark_sized(&stream);
             return Ok(Some(stream));
         }
@@ -38719,6 +38828,16 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         };
         let is_map = owner_is_map || kind == object_methods::CollectionKind::Map;
+        // An identity set of two or more keys prints in identity-hash order,
+        // wherever it is nested (a map's value, an optional's payload, a
+        // record component): counted, never printed in the host's order.
+        if self.identity_set_order_unknown(receiver) {
+            let unknown = self
+                .host
+                .unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
+            refuse_unknown_value(&unknown)?;
+            return Ok(None);
+        }
         // Scan in place first: a collection of values the host prints itself (strings, boxes,
         // its own models) goes to the host's printer without a copy of its elements made here,
         // unless any collection in this runtime/host is tainted (in which case elements must be
@@ -41148,6 +41267,17 @@ impl<H: Host> Runtime<'_, H> {
                 }
             };
         }
+        // An identity-backed `newSetFromMap` set handed to `removeAll`,
+        // `retainAll`, `Collections.disjoint` or a view factory: counted,
+        // never looked up by value (`count_identity_set_operand`).
+        if dispatched.is_none()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.count_identity_set_operand(&r, receiver.as_ref(), &args)
+            )
+        {
+            dispatched = Some(value);
+        }
         // SetFromMap inherits AbstractSet.equals. Handle it at
         // the runtime boundary so an argument whose class is a
         // jar implementation of Set is checked through its own
@@ -41323,6 +41453,18 @@ impl<H: Host> Runtime<'_, H> {
                 at,
                 format_java_string_call(self, &r, &args)
             ));
+        }
+        // A `newSetFromMap(new IdentityHashMap<>())` set is its map's identity
+        // view: `add`/`contains`/`remove` run the identity model and the
+        // calls that depend on identity hashes are counted.
+        if dispatched.is_none()
+            && let Some(set) = receiver.as_ref()
+            && let Some(value) = invoke_or_catch!(
+                at,
+                self.invoke_identity_set_from_map(&r, set, &args, &identity_args)
+            )
+        {
+            dispatched = Some(value);
         }
         if dispatched.is_none()
             && let Some(set) = receiver.as_ref()

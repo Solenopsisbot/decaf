@@ -5,84 +5,7 @@ mod javac_fixture;
 
 use horizon_native_java::StdHost;
 
-const PROBE: &str = r#"package demo;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentSkipListMap;
-public final class Probe {
-  enum Key { A }
-  static String ex(Runnable r) { try { r.run(); return "ok"; } catch (Throwable t) { return t.getClass().getSimpleName()+"|"+t.getMessage(); } }
-  public static String basic() {
-    Map<String,Boolean> m = new LinkedHashMap<>(); Set<String> s = Collections.newSetFromMap(m);
-    boolean a=s.add("a"), b=s.add("a"); m.put("b", true);
-    String before=s.getClass().getName()+"|"+a+"|"+b+"|"+s.contains("a")+"|"+s.size()+"|"+m.size()+"|"+s+"|"+s.hashCode()+"|"+s.equals(Set.of("a","b"));
-    boolean rem=s.remove("a"); m.remove("b");
-    return before+"|"+rem+"|"+s.isEmpty()+"|"+m.isEmpty()+"|"+s;
-  }
-  static String differential(boolean linked) {
-    Map<String,Boolean> m = linked ? new LinkedHashMap<>() : new HashMap<>();
-    Set<String> s = Collections.newSetFromMap(m);
-    s.add("b"); s.add("a");
-    String iter = new ArrayList<>(s).toString();
-    String before = s.getClass().getSimpleName()+"|"+iter+"|"+s.toString()+"|"+s.hashCode()+"|"+s.equals(new HashSet<>(List.of("a","b")))+"|"+m.size();
-    boolean retained = s.retainAll(List.of("a"));
-    boolean retainedWrites = m.size()==1 && m.containsKey("a") && !m.containsKey("b");
-    boolean removed = s.removeIf("a"::equals);
-    boolean removedWrites = m.isEmpty() && s.isEmpty();
-    m.put("x", true);
-    Iterator<String> mapIt = s.iterator();
-    m.put("y", true);
-    String cmeMap = ex(mapIt::next);
-    Iterator<String> setIt = s.iterator();
-    s.add("z");
-    String cmeSet = ex(setIt::next);
-    String nonEmpty = ex(() -> Collections.newSetFromMap(m));
-    return before+"|"+retained+"|"+retainedWrites+"|"+removed+"|"+removedWrites+"|"+cmeMap+"|"+cmeSet+"|"+nonEmpty+"|"+s+"|"+m;
-  }
-  public static String hashMapDifferential() { return differential(false); }
-  public static String linkedMapDifferential() { return differential(true); }
-  public static String duplicate() { Map<String,Boolean> m=new HashMap<>(); m.put("x",true); return ex(()->Collections.newSetFromMap(m)); }
-  public static String nullMap() { return ex(()->Collections.newSetFromMap(null)); }
-  public static String chmExact() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); boolean a=s.add("a"), d=s.add("a"), c=s.contains("a"), r=s.remove("a"), n=s.remove("z"); String e=ex(()->s.add(null)); return a+"|"+d+"|"+c+"|"+r+"|"+n+"|"+s.size()+"|"+s.isEmpty()+"|"+e; }
-  public static String chmIterate() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("b"); s.add("a"); return s.toString(); }
-  public static String chmToArray() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.toArray(); return "counted"; }
-  public static String chmToArrayGenerator() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.toArray(String[]::new); return "counted"; }
-  public static String chmForEach() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); StringBuilder b=new StringBuilder(); s.forEach(b::append); return "counted"; }
-  public static String chmBulk() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("z"); s.add("a"); s.add("m"); boolean a1=s.addAll(List.of("a","b","c")); int n1=s.size(); boolean a2=s.addAll(List.of()); boolean r1=s.removeAll(List.of("z","q")); int n2=s.size(); boolean r2=s.removeAll(List.of("q")); return a1+"|"+n1+"|"+a2+"|"+r1+"|"+n2+"|"+r2+"|"+s.contains("b")+"|"+s.contains("z")+"|"+s.size(); }
-  public static String chmRemoveIf() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("z"); s.add("a"); s.removeIf(x -> x.equals("a")); return "counted"; }
-  public static String chmStream() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.add("a"); s.stream(); return "counted"; }
-  public static String chmParallelStream() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.parallelStream(); return "counted"; }
-  public static String chmSpliterator() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); s.spliterator(); return "counted"; }
-  public static String chmRemoveNull() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); return ex(() -> s.remove(null)); }
-  public static String chmContainsNull() { Set<String> s=Collections.newSetFromMap(new ConcurrentHashMap<>()); return ex(() -> s.contains(null)); }
-  public static String countedReads() { chmIterate(); chmToArray(); chmToArrayGenerator(); chmForEach(); chmRemoveIf(); chmStream(); chmParallelStream(); chmSpliterator(); return "counted"; }
-  public static String identity() { return ex(()->Collections.newSetFromMap(new IdentityHashMap<>())); }
-  public static String weak() { return ex(()->Collections.newSetFromMap(new WeakHashMap<>())); }
-  public static String concurrent() { return ex(()->Collections.newSetFromMap(new ConcurrentHashMap<>())); }
-  public static String skipList() { return ex(()->Collections.newSetFromMap(new ConcurrentSkipListMap<>())); }
-  public static String tree() { return ex(()->Collections.newSetFromMap(new TreeMap<>())); }
-  public static String enumMap() { return ex(()->Collections.newSetFromMap(new EnumMap<Key,Boolean>(Key.class))); }
-  public static String hashtable() { return ex(()->Collections.newSetFromMap(new Hashtable<>())); }
-  public static void main(String[] args) {
-    System.out.println("basic=" + basic());
-    System.out.println("hashMapDifferential=" + hashMapDifferential());
-    System.out.println("linkedMapDifferential=" + linkedMapDifferential());
-    System.out.println("duplicate=" + duplicate());
-    System.out.println("nullMap=" + nullMap());
-    System.out.println("chmExact=" + chmExact());
-    System.out.println("chmRemoveNull=" + chmRemoveNull());
-    System.out.println("chmContainsNull=" + chmContainsNull());
-    System.out.println("chmBulk=" + chmBulk());
-    System.out.println("identity=" + identity());
-    System.out.println("weak=" + weak());
-    System.out.println("concurrent=" + concurrent());
-    System.out.println("skipList=" + skipList());
-    System.out.println("tree=" + tree());
-    System.out.println("enumMap=" + enumMap());
-    System.out.println("hashtable=" + hashtable());
-  }
-}
-"#;
+const PROBE: &str = include_str!("fixtures/new_set_from_map/demo/Probe.java");
 
 const JAVA25: &str = include_str!("fixtures/new_set_from_map/java25.txt");
 
@@ -161,6 +84,133 @@ fn concurrent_hash_map_order_dependent_operations_are_counted() {
 }
 
 #[test]
+fn identity_map_view_answers_membership_and_writes_through() {
+    let fixture = fixture();
+    for method in [
+        "identityBasic",
+        "identityStrings",
+        "identityWriteThrough",
+        "identityNulls",
+        "identityNullValue",
+        "identityNonEmpty",
+        "identityEquals",
+        "identityNullHash",
+        "identityNestedSingle",
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        assert_eq!(
+            fixture.text_on(&mut host, method),
+            expected(method),
+            "{method}"
+        );
+        assert_eq!(
+            host.unknown_host_calls(),
+            Vec::<(String, usize)>::new(),
+            "{method} must be answered with no unknown host call"
+        );
+    }
+}
+
+#[test]
+fn identity_map_view_order_and_bulk_calls_are_counted() {
+    let fixture = fixture();
+    let mut misses = Vec::new();
+    for (method, call) in [
+        (
+            "identityIterator",
+            "java/util/Set#iterator()Ljava/util/Iterator;",
+        ),
+        (
+            "identityToString",
+            "java/util/Set#toString()Ljava/lang/String;",
+        ),
+        ("identityHashCode", "java/util/Set#hashCode()I"),
+        (
+            "identityContainsAll",
+            "java/util/Set#containsAll(Ljava/util/Collection;)Z",
+        ),
+        (
+            "identityAddAll",
+            "java/util/Set#addAll(Ljava/util/Collection;)Z",
+        ),
+        (
+            "identityRemoveAll",
+            "java/util/Set#removeAll(Ljava/util/Collection;)Z",
+        ),
+        (
+            "identityRetainAll",
+            "java/util/Set#retainAll(Ljava/util/Collection;)Z",
+        ),
+        (
+            "identityStream",
+            "java/util/Set#stream()Ljava/util/stream/Stream;",
+        ),
+        (
+            "identityForEach",
+            "java/util/Set#forEach(Ljava/util/function/Consumer;)V",
+        ),
+        (
+            "identityToArray",
+            "java/util/Set#toArray()[Ljava/lang/Object;",
+        ),
+        (
+            "identityRemoveIf",
+            "java/util/Set#removeIf(Ljava/util/function/Predicate;)Z",
+        ),
+        ("identityCopyMany", "java/util/ArrayList#<init>"),
+        ("identityHashSetCopy", "java/util/HashSet#<init>"),
+        ("identityAddAllInto", "java/util/List#addAll"),
+        ("identityWrapped", "java/util/Collections#unmodifiableSet"),
+        ("identityValueOf", "java/lang/String#valueOf"),
+        ("identityConcat", "java/lang/String#valueOf"),
+        // An identity set handed to a call that looks elements up in it is
+        // asked `==`, which the host collection models do not run: counted,
+        // for the set itself and for a view over it.
+        ("identityArgRemoveAll", "java/util/List#removeAll"),
+        ("identityArgRetainAll", "java/util/List#retainAll"),
+        ("identityArgSetRemoveAll", "java/util/Set#removeAll"),
+        ("identityArgSetRetainAll", "java/util/Set#retainAll"),
+        ("identityArgDisjoint", "java/util/Collections#disjoint"),
+        (
+            "identityArgSyncRemoveAll",
+            "java/util/Collections#synchronizedSet",
+        ),
+        // A live view made while the set held one key iterates in identity
+        // hash order once it grew.
+        ("identityViewGrown", "java/util/Collections#unmodifiableSet"),
+        (
+            "identityViewCollection",
+            "java/util/Collections#unmodifiableCollection",
+        ),
+        ("identitySyncGrown", "java/util/ArrayList#<init>"),
+        (
+            "identitySyncIterator",
+            "java/util/Collections#synchronizedSet",
+        ),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let counted = host.unknown_host_calls();
+        if !counted
+            .iter()
+            .any(|(name, count)| name.starts_with(call) && *count > 0)
+        {
+            misses.push(format!(
+                "{method} ({result:?}) must be counted as {call}: {counted:?}"
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{misses:#?}");
+}
+
+#[test]
 fn unsupported_map_implementations_are_counted() {
     let fixture = fixture();
     let mut host = fixture.jar.seed_host(StdHost::new());
@@ -180,8 +230,295 @@ fn unsupported_map_implementations_are_counted() {
         host.unknown_host_calls()
             .iter()
             .find_map(|(call, count)| (call == factory).then_some(*count)),
-        Some(6),
+        Some(5),
         "unsupported map implementations must remain counted: {:?}",
         host.unknown_host_calls()
+    );
+}
+
+/// Run each `(row, call)` and assert the run counted a host call named `call`.
+fn assert_rows_counted(fixture: &javac_fixture::Fixture, rows: &[(&str, &str)]) {
+    let mut misses = Vec::new();
+    for (method, call) in rows {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let counted = host.unknown_host_calls();
+        if !counted
+            .iter()
+            .any(|(name, count)| name.starts_with(call) && *count > 0)
+        {
+            misses.push(format!(
+                "{method} ({result:?}) must be counted as {call}: {counted:?}"
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{misses:#?}");
+}
+
+// An identity set hashes by its keys' identity hashes: the value formula the
+// host runs for every other set is wrong for it (`Set.of(a)` is not a key
+// equal to it, a list holding it hashes differently), so every host path that
+// hashes it counts, whether the set is the argument or nested in one.
+#[test]
+fn identity_set_hashed_by_host_paths_is_counted() {
+    let fixture = fixture();
+    assert_rows_counted(
+        &fixture,
+        &[
+            ("identityHashKey", "java/util/Map#get"),
+            (
+                "identityHashKeySync",
+                "java/util/Collections#synchronizedSet",
+            ),
+            ("identityHashEqualsKeyOrder", "java/util/Map#containsKey"),
+            ("identityHashMapOfKeys", "java/util/Map#get"),
+            ("identityListHashCode", "java/util/List#hashCode"),
+            ("identityObjectsHash", "java/util/Objects#hash"),
+            ("identityObjectsHashCode", "java/util/Objects#hashCode"),
+            ("identityHashSetOfSets", "java/util/HashSet#contains"),
+            ("identityHashArrays", "java/util/Arrays#hashCode"),
+            ("identityHashDeepArrays", "java/util/Arrays#deepHashCode"),
+            ("identityHashMapOfValue", "java/util/Map#hashCode"),
+            ("identityHashOptional", "java/util/Optional#hashCode"),
+            ("identityHashEntry", "java/util/Map$Entry#hashCode"),
+            ("identityHashRecord", "java/lang/Object#hashCode"),
+            ("identityHashSingletonList", "java/util/List#hashCode"),
+            ("identityHashArrayList", "java/util/ArrayList#hashCode"),
+            ("identityHashHashSet", "java/util/Set#hashCode"),
+            ("identityHashHashMapValue", "java/util/Map#hashCode"),
+            ("identityHashSync", "java/util/Collections#synchronizedSet"),
+        ],
+    );
+}
+
+// A set of two or more identity keys prints in identity-hash order. A copy,
+// a string concatenation or a stream of it counts, and so does every path
+// that prints a collection holding it: a factory's, an optional's, a record's.
+#[test]
+fn identity_set_printed_inside_another_value_is_counted() {
+    let fixture = fixture();
+    assert_rows_counted(
+        &fixture,
+        &[
+            ("identityNestedMapOf", "java/lang/Object#toString"),
+            ("identityNestedOptional", "java/lang/Object#toString"),
+            (
+                "identityNestedOptionalOfNullable",
+                "java/lang/Object#toString",
+            ),
+            ("identityNestedList", "java/util/List#of"),
+            ("identityNestedArrayList", "java/lang/Object#toString"),
+            ("identityNestedListAdd", "java/lang/Object#toString"),
+            ("identityNestedAsList", "java/lang/Object#toString"),
+            ("identityNestedStreamList", "java/lang/Object#toString"),
+            ("identityNestedDeque", "java/lang/Object#toString"),
+            ("identityNestedDeepToString", "java/lang/Object#toString"),
+            ("identityNestedFormat", "java/lang/Object#toString"),
+            ("identityNestedRecord", "java/lang/Object#toString"),
+            ("identityNestedHashSetAdd", "java/lang/Object#toString"),
+            ("identityUnmodListAdd", "java/lang/Object#toString"),
+            ("identityNestedSimpleEntry", "java/lang/Object#toString"),
+            ("identityNestedMapOfTwo", "java/lang/Object#toString"),
+            ("identityNestedBuilder", "java/lang/Object#toString"),
+            ("identityNestedObjectsToString", "java/lang/Object#toString"),
+            ("identityNestedMapOfEntries", "java/util/Map#entry"),
+            ("identityNestedHashMap", "java/util/Map#put"),
+            ("identityNestedConcat", "java/lang/String#valueOf"),
+            ("identityNestedArraysToString", "java/util/Arrays#toString"),
+            ("identitySyncToString", "java/lang/String#valueOf"),
+            ("identityStringJoin", "java/lang/String#join"),
+            ("identityListCopyOf", "java/util/List#copyOf"),
+            ("identitySetCopyOf", "java/util/Set#copyOf"),
+            ("identityCollectionsMax", "java/util/Collections#max"),
+            ("identityFrequency", "java/util/Collections#frequency"),
+            ("identityMapKeyStringify", "java/util/Map#put"),
+            ("identityNestedEntry", "java/util/Map#entry"),
+            (
+                "identityNestedSync",
+                "java/util/Collections#synchronizedSet",
+            ),
+            ("identityNestedListSet", "java/util/List#set"),
+            (
+                "identityNestedSingletonList",
+                "java/util/Collections#singletonList",
+            ),
+            ("identityNestedSingleton", "java/util/Collections#singleton"),
+            (
+                "identityNestedSingletonMap",
+                "java/util/Collections#singletonMap",
+            ),
+            (
+                "identityNestedAtomic",
+                "java/util/concurrent/atomic/AtomicReference#",
+            ),
+            ("identityNestedIter", "java/lang/String#valueOf"),
+            ("identityNestedOptionalGet", "java/lang/String#valueOf"),
+        ],
+    );
+}
+
+// Walking an identity set in its own order shows the order through the
+// elements' `hashCode` and `equals` calls (`h.containsAll(s)` logged `h2h1`
+// or `h1` as the identity hashes fell), so every collection that asks its own
+// `contains` of the set's elements counts.
+#[test]
+fn identity_set_walked_by_a_bulk_call_on_a_value_collection_is_counted() {
+    let fixture = fixture();
+    assert_rows_counted(
+        &fixture,
+        &[
+            ("identityContainsAllHashSet", "java/util/Set#containsAll"),
+            ("identityContainsAllList", "java/util/ArrayList#containsAll"),
+            ("identityContainsAllImmutable", "java/util/Set#containsAll"),
+            ("identityHashSetEquals", "java/util/HashSet#equals"),
+            (
+                "identityLinkedHashSetEquals",
+                "java/util/LinkedHashSet#equals",
+            ),
+            ("identityImmutableSetEquals", "java/util/Set#equals"),
+            ("identityHashSetAddAll", "java/util/HashSet#addAll"),
+            ("identityTreeSetAddAll", "java/util/TreeSet#addAll"),
+        ],
+    );
+}
+
+// `Set.of`/`Map.of` over an identity set (review of #738). A stored key keeps
+// the hash it had when the table was laid out: a lookup hashes its argument
+// once and never runs the stored key's `hashCode` again (Java `1|1`, the
+// guard once made it `1|2`). The lookup is counted, though: the identity set
+// sits at a slot no run can name, and Java's probe runs the argument's
+// `equals` against it only if it is on the way. So the row has an oracle line
+// but no exact answer; the `k.calls` half of its text is still Java's.
+#[test]
+fn immutable_table_lookup_never_hashes_a_stored_key_again() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let text = fixture.text_on(&mut host, "immStoredKeyHashOnce");
+    let oracle = expected("immStoredKeyHashOnce");
+    assert_eq!(oracle, "1|1");
+    assert!(
+        text.ends_with("|1"),
+        "the stored key was hashed again: {text} (Java {oracle})"
+    );
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(name, count)| name.starts_with("java/lang/Object#equals") && *count > 0),
+        "the lookup is counted: {:?}",
+        host.unknown_host_calls()
+    );
+}
+
+// An identity set equals a value set by `equals` and hashes by its keys'
+// identity hashes, so whether `Set.of`/`Map.of` throws a duplicate, or a
+// lookup hits it, depends on slots no run can name (Java throws once over
+// four `code`s, the model used to throw four times; its lookups hit every
+// time). Equal keys not proved to hash alike are counted, at construction and
+// at lookup.
+#[test]
+fn immutable_table_over_an_identity_set_counts_what_the_hash_cannot_place() {
+    let fixture = fixture();
+    assert_rows_counted(
+        &fixture,
+        &[
+            ("immDuplicateMapOf", "java/lang/Object#equals"),
+            ("immDuplicateMapOfReversed", "java/lang/Object#equals"),
+            ("immDuplicateSetOf", "java/lang/Object#equals"),
+            ("immLookupHitsUnknownHashes", "java/util/Map#get"),
+            ("immLookupContainsUnknownHashes", "java/util/Set#contains"),
+        ],
+    );
+}
+
+// Java compares at the slots its probe visits and `List.hashCode` hashes every
+// element (`immConstructExtraEquals` and `immLookupExtraEquals` print `1/0|1/0`
+// and `0/0|1/0`, `immListHashSkippedMapOf`/`SetOf` print `1`, on every identity
+// hash). Horizon cannot place an identity hash, so a hash it cannot know is
+// counted where it is met, before any further user `equals` or `hashCode`
+// runs: it used to scan every stored key (extra `equals` calls, run again by
+// `lay_out`) and to stop hashing a list at its identity set (a missed
+// `hashCode`). The two `equals` rows still print Java's counters, with no extra
+// call; the two `hashCode` rows are counted, not answered (the call that never
+// ran is the one counted, so their own counter reads `0`).
+#[test]
+fn immutable_table_counts_an_unknown_hash_before_running_more_user_code() {
+    let fixture = fixture();
+    let rows = [
+        ("immConstructExtraEquals", "java/lang/Object#equals"),
+        ("immLookupExtraEquals", "java/lang/Object#equals"),
+        ("immListHashSkippedMapOf", "java/lang/Object#hashCode"),
+        ("immListHashSkippedSetOf", "java/lang/Object#hashCode"),
+    ];
+    assert_rows_counted(&fixture, &rows);
+    for (row, _) in &rows[..2] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        assert_eq!(
+            fixture.text_on(&mut host, row),
+            expected(row),
+            "{row}: user code ran where Java's probe does not"
+        );
+    }
+}
+
+// A synchronized view of an identity set is counted when it is made: the model
+// stands a `LinkedHashSet` in for `Collections$SynchronizedSet`, so the
+// membership and hash rows (`identitySyncMembership`, `identityEmptyHash`, both
+// answered before, their oracle lines unchanged) and the sync rows that counted
+// a later call (`identityArgSyncRemoveAll`, `identitySyncIterator`,
+// `identityHashKeySync`, `identityHashSync`) stop at the wrapper.
+#[test]
+fn synchronized_view_of_an_identity_set_is_counted_when_made() {
+    let fixture = fixture();
+    let rows: Vec<(&str, &str)> = [
+        "identitySyncMembership",
+        "identityEmptyHash",
+        "identityArgSyncRemoveAll",
+        "identitySyncIterator",
+        "identityHashKeySync",
+        "identityHashSync",
+    ]
+    .iter()
+    .map(|row| (*row, "java/util/Collections#synchronizedSet"))
+    .collect();
+    assert_rows_counted(&fixture, &rows);
+}
+
+// A `Collections.synchronizedMap` wrapper is a stand-in for the map it wraps,
+// so a set over it (empty or not, whatever it wraps) is counted, and so is a
+// synchronized view of an identity set (its class is `SynchronizedSet`).
+#[test]
+fn synchronized_wrappers_around_identity_sets_are_counted() {
+    let fixture = fixture();
+    assert_rows_counted(
+        &fixture,
+        &[
+            (
+                "syncMapIdentitySet",
+                "java/util/Collections#newSetFromMap(Ljava/util/Map;)Ljava/util/Set;",
+            ),
+            (
+                "syncMapHashSet",
+                "java/util/Collections#newSetFromMap(Ljava/util/Map;)Ljava/util/Set;",
+            ),
+            (
+                "syncMapNonEmpty",
+                "java/util/Collections#newSetFromMap(Ljava/util/Map;)Ljava/util/Set;",
+            ),
+            (
+                "syncMapNonEmptyHash",
+                "java/util/Collections#newSetFromMap(Ljava/util/Map;)Ljava/util/Set;",
+            ),
+            (
+                "syncSetOverIdentitySet",
+                "java/util/Collections#synchronizedSet(Ljava/util/Set;)Ljava/util/Set;",
+            ),
+        ],
     );
 }

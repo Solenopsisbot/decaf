@@ -914,6 +914,18 @@ impl<H: Host> Runtime<'_, H> {
         if mine != theirs {
             return Ok(false);
         }
+        // `containsAll(b)` asks `a.contains(e)` for `b`'s elements in `b`'s
+        // order: an identity set of two or more keys has no reproducible order
+        // (the elements' `hashCode` and `equals` calls show it). Another
+        // identity set's `contains` is `==` and shows nothing.
+        if self.identity_set_from_map_root(a).is_none() && self.identity_set_order_unknown(b) {
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/util/Set".into(),
+                name: "equals".into(),
+                descriptor: EQUALS.into(),
+            })?;
+            return Ok(false);
+        }
         if self.host_collection_kind(b).is_some() {
             // Host-backed JDK/Guava collections already expose their exact
             // iteration order and contents.  Walking those values directly

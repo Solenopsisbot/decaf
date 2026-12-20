@@ -1250,6 +1250,15 @@ collections as `java.util` maps, lists and sets with their primitive overloads (
 Default filesystem operations on `Files` and `File`, including attribute reads and watch
 registration, require the explicit fixture filesystem. In that model a missing file stays
 missing even if a jar has an entry with the same name. A mod root has its own class listing.
+`DateTimeFormatter.ofPattern(String, Locale)` and `ofPattern(String)` build the formatter Java 25 builds, or throw its
+exact `IllegalArgumentException` (an unknown letter, too many or a wrong number of letters, an incomplete quote, an
+unmatched `]`, a reserved `{`, `}` or `#`; the pattern is read left to right) or `NullPointerException` (the pattern, then
+the locale), for every letter but the pad letter `p` repeated up to 25 times and any other printable or BMP character,
+with `toString()`, `getLocale()`, `withLocale(Locale)` (the receiver for an equal locale), `getZone()`,
+`getChronology()`, `getResolverFields()` and `equals` (captured in `tests/fixtures/datetime_formatter/java25.txt`, the
+same under any default locale). A longer run of one letter, `p`, a character outside the Basic Multilingual Plane, a
+pattern shaped like one of the runtime's own markers (`dd/MM/yyyy`), a jar-made `Locale`, `format`, `parse`, `withZone`,
+`hashCode`, the default-locale formatter's `getLocale()`/`withLocale` and every other call are counted.
 For native client paths that mirror bootstrap-visible `NumberFormat.getIntegerInstance(Locale.US)`,
 `horizon_client::java_text::format_integer_us` provides deterministic ASCII digit grouping (including negative
 values) without emulating arbitrary locale or formatter patterns.

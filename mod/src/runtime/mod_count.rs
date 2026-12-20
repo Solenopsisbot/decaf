@@ -15,7 +15,7 @@
 //!
 //! - **Always**: `clear` everywhere; `ArrayList`/`Vector` `addAll`, `sort`,
 //!   `replaceAll` and `trimToSize`; `Vector.removeElement`/`setSize`/
-//!   `removeAllElements`; `PriorityQueue`'s `removeIf`/`removeAll`/
+//!   `removeAllElements`/`remove`; `PriorityQueue`'s `removeIf`/`removeAll`/
 //!   `retainAll` (`bulkRemove` bumps first).
 //! - **When the size changed**: every other member that can insert or
 //!   remove (`add`, `remove`, `put` of a new key, `poll`, `compute`...).
@@ -320,6 +320,10 @@ fn mod_rule(class: &str, name: &str) -> Option<ModRule> {
         "clear" => ModRule::Always,
         "addAll" | "sort" | "replaceAll" | "trimToSize" if array_list => ModRule::Always,
         "removeElement" | "removeAllElements" | "setSize" if vector => ModRule::Always,
+        // `Vector.remove(Object)` is `removeElement` and `remove(int)` counts
+        // before it checks the index: both bump the counter for an absent
+        // element or an index out of range too (`ArrayList`'s do not).
+        "remove" if vector => ModRule::Always,
         "removeIf" | "removeAll" | "retainAll" if class == "java/util/PriorityQueue" => {
             ModRule::Always
         }
