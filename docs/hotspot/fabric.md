@@ -776,6 +776,44 @@ time and attribute calls (the counts must be equal, with three `getLastModifiedT
 because a counted `FileTime` cannot be a placeholder: it is a refusal, and the report keeps the entrypoint's first one. `a_second_launch_in_the_jvm_reads_its_own_jar` plays two launches' resets in one JVM
 around a jar replaced in between, and expects the new bytes and the old file system closed.
 
+### Flammable blocks (wave-1220 P2)
+
+Read from the bytecode of `fabric-content-registries-v0` 15.0.9+74ed1ea55d in Fabric API 0.168.0+26.3:
+
+- `FlammableBlockRegistry.getDefaultInstance()` is `FlammableBlockRegistryImpl.getInstance(Blocks.FIRE)`.
+  The module's required `FireBlockMixin` makes every `FireBlock` a `FireBlockHooks`, so the call does not throw.
+  It answers the same impl object every time, from `REGISTRIES.computeIfAbsent`.
+- `add(Block, int, int)` puts a new `Entry` in a `HashMap`. `remove(Block)` puts `Entry(0, 0)` there.
+  `clear(Block)` removes the key. Each one then drops the computed cache.
+
+The host answers these calls as that code would, in `fabric_flammable.rs`. Three conditions must hold:
+
+- The launch places its mods exactly.
+- The selected module is that version.
+- The block is a mod's jar object. Its handle is its Java identity. `Block` overrides neither `equals` nor `hashCode`.
+
+The registry is a `FabricFlammableRegistry` handle whose class is the impl. The host keeps every entry in write order,
+rooted. After a counted number has been answered in the session, the stored odds are unknown. Everything else is
+counted:
+
+- a vanilla block, a tag, `null` or a placeholder as the key;
+- the `Entry` overloads;
+- `getInstance(Block)`;
+- the reads (`get` and `getFabric`), which expand tags and fall back to the vanilla `FireBlock` odds, neither held
+  by the host.
+
+The entries matter only when fire spreads. Sunrise runs fire, and Fabric's `FireBlockMixin` hooks are not bound
+there. The in-game start (`engine_hotspot::withhold`) therefore counts each entry as `flammable block entry not
+applied to fire spread`, together with the other bindings it does not make.
+
+The impl's constructor also registers a cache-clearing `TAGS_LOADED` listener. No mod can observe that listener
+without reflection into a shim.
+
+FarmersDelight's straw bale, rice bale and wild crop constructors write their own odds this way, and chefsdelight
+reaches them through FarmersDelight's `ModBlocks`. Other users in the 198 are beautify (a stream over
+`BuiltInRegistries.BLOCK`, still counted), Friends&Foes, Kiwi and Puzzles Lib. No pack jar mixes into these Fabric
+classes. The pins are in `fabric_flammable::tests`.
+
 ### Class tweakers
 
 Knot applies every selected mod's access widener or class tweaker (`fabric.mod.json` `accessWidener`, either header) to the game classes as it loads them: `FabricLoaderImpl.loadClassTweakers` reads the files, and `ClassTweakerImpl` chains the access-widener, interface-injection and enum-extension visitors. Decaf's game classes are the shim surface. Its builder applies Fabric API's own tweakers ([shims.md](shims.md)), and a pack mod's only when it is passed with `--fabric-pack`. The shared surface therefore keeps vanilla access for every other mod's rows. Jade widens the private `GameRules.registerInteger`. On the shared surface the call raises `IllegalAccessError`. Real Fabric never hits that error, and a mod that catches it would run clean on a wrong answer.

@@ -710,6 +710,9 @@ pub enum HostKind {
     CreativeModeTabOutput,
     /// Fabric's `BlockApiLookup`, one per (id, API class, context class) (`fabric_block_api.rs`).
     FabricBlockApiLookup,
+    /// wave-1220 P2: `Blocks.FIRE`'s `FlammableBlockRegistryImpl`, the one object
+    /// `FlammableBlockRegistry.getDefaultInstance()` answers (`fabric_flammable.rs`).
+    FabricFlammableRegistry,
     Url,
     /// A Fabric `ResourceConditionType` that `create` made (`fabric_resource_conditions.rs`).
     FabricResourceConditionType,
@@ -3227,6 +3230,15 @@ const KINDS: &[KindInfo] = &[
         kind: HostKind::FabricBlockApiLookup,
         tag: "fbal",
         class: ClassRule::Fixed("net/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup"),
+        canonical: always_canonical,
+        methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricFlammableRegistry,
+        tag: "fflam",
+        // `getInstance` answers the impl itself. It overrides nothing of `Object`: identity
+        // `equals`, and `hashCode`/`toString` print the identity hash (counted).
+        class: ClassRule::Fixed(crate::runtime::fabric_flammable::IMPL),
         canonical: always_canonical,
         methods: &crate::runtime::host_events::DECLARED_TYPE_METHODS,
     },
