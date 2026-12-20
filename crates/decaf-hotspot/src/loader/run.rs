@@ -306,7 +306,13 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 horizon_native_java::epoch_ladder::enable("open");
             }
-            plan.open(env, &jfacts)?;
+            let opened = plan.open(env, &jfacts);
+            // w1220 P5 review (P1-1): selection is done (or failed); the file epoch the
+            // bootstrap pass set before it is set now, where real Fabric's
+            // `Bootstrap.bootStrap()` sets it (`loader/fabric.rs`).
+            bridge::try_with(|s| s.backend.model_context().apply_deferred_file_epoch())
+                .map_err(|e| format!("{e:?}"))?;
+            opened?;
             if args.fabric_config.declared_tmpdir {
                 verify_tmpdir(env, args.fabric_config.launch.get())?;
             }

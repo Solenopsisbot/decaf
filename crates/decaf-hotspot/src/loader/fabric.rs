@@ -1581,6 +1581,7 @@ fn resolve(
         return Err(Refusal::at("discover", format!("no {kind} entrypoint")));
     }
     steps.mark("decisions");
+    let root_unknown_before_bootstrap = host.io_file_unknown("/");
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -1593,6 +1594,10 @@ fn resolve(
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
     // the JVM itself (see `plugin_counted`).
     let bootstrap_state = host.persistent_class_state_shared().1;
+    // w1220 P5 review (P1-1): real Fabric runs these callbacks in `Bootstrap.bootStrap()`,
+    // after the config plugins and Mixin selection below: the file epoch the pass set waits
+    // until selection is done (`loader/run.rs` sets it again, cause and all).
+    host.defer_file_epoch_past_selection(root_unknown_before_bootstrap);
     steps.mark("bootstrap");
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
