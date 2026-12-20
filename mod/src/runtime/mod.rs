@@ -54135,15 +54135,20 @@ mod tests {
         );
     }
 
-    /// Non-block game constants remain counted until an exact family model exists.
+    /// Non-block game constants remain counted until an exact family model exists. `SoundType`
+    /// has one now (the 131 captured 26.3 constants, w1220-p1): `GLASS` is exact, and a name
+    /// outside the capture stays counted.
     #[test]
     fn non_block_game_constants_stay_counted() {
         let mut host = StdHost::new();
-        let _ = host.get_static(&MethodRef {
+        let sound = |name: &str| MethodRef {
             owner: "net/minecraft/world/level/block/SoundType".into(),
-            name: "GLASS".into(),
+            name: name.into(),
             descriptor: "Lnet/minecraft/world/level/block/SoundType;".into(),
-        });
+        };
+        let _ = host.get_static(&sound("GLASS"));
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let _ = host.get_static(&sound("NOT_A_SOUND"));
         assert_eq!(host.unknown_host_call_count(), 1);
     }
 

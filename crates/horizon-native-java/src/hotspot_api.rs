@@ -2949,18 +2949,6 @@ mod tests {
         assert_ne!(answer, builder);
         assert_eq!(unknown_value_call(&answer), Some(method));
         assert_eq!(ctx.host().unknown_host_call_count(), 2);
-        // `pushReaction` is a plain store: null is stored and the builder returned, as in Java.
-        let push = format!("L{};", bootstrap_constants::PUSH_REACTION);
-        let answer = ctx
-            .call_member(
-                Access::Virtual,
-                block_properties_method("pushReaction", &push),
-                Some(&builder),
-                &[Value::Ref(None)],
-            )
-            .unwrap();
-        assert_eq!(answer, builder);
-        assert_eq!(ctx.host().unknown_host_call_count(), 2);
     }
 
     fn block_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {
@@ -3063,7 +3051,9 @@ mod tests {
                 Value::Ref(None)
             );
         }
-        assert_eq!(ctx.host().unknown_host_call_count(), 6);
+        // Three counted field reads after the stores. The three arguments are captured 26.3
+        // constants (w1220-p1), exact values rather than counted reads.
+        assert_eq!(ctx.host().unknown_host_call_count(), 3);
     }
 
     #[test]
@@ -3192,7 +3182,9 @@ mod tests {
                 builder
             );
         }
-        assert_eq!(ctx.host().unknown_host_call_count(), 4);
+        // GRASS, COLOR_BLUE, SoundType.GRASS and POPPED are captured 26.3 constants (w1220-p1):
+        // exact values, not counted reads. The omission charges below are unchanged.
+        assert_eq!(ctx.host().unknown_host_call_count(), 0);
         let host = &mut *ctx.runtime.host;
         let opaque = build(host, &builder, "opaque", 2);
         // The first block retains its earlier row when the builder changes.
@@ -3200,7 +3192,7 @@ mod tests {
         check(host, [1, 0, 0]);
         assert!(register(host, "opaque", &opaque));
         check(host, [2, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 8);
+        assert_eq!(host.unknown_host_call_count(), 4);
 
         // An explicit adapter and an unknown required facet both leave no
         // inferred declaration. The unknown facet keeps its own count.
@@ -3209,7 +3201,7 @@ mod tests {
         let explicit = build(host, &builder, "explicit", 3);
         assert!(!register(host, "explicit", &explicit));
         check(host, [2, 1, 1]);
-        assert_eq!(host.unknown_host_call_count(), 8);
+        assert_eq!(host.unknown_host_call_count(), 4);
         let params = "Lnet/minecraft/world/level/block/state/BlockBehaviour;";
         for (serial, factory, source) in [(4, "ofFullCopy", &opaque), (6, "ofLegacyCopy", &known)] {
             let copy = host
@@ -3486,7 +3478,14 @@ mod tests {
                 ("demo.mixins.json",br#"{"package":"demo.mixin","mixins":["Extras"]}"#),
                 ("fabric.mod.json",br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#)
             ]);
-            let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+            // A NeoForge surface keeps MapColor.NONE a counted read, so the setter's argument
+            // is an opaque source and the accessor-mixin gate applies (on Fabric NONE is a
+            // captured exact constant, checked below).
+            let mut session = HostSession::new(
+                jar.clone(),
+                StdHost::new().with_neoforge_game_classes(true),
+                Arc::new(Routes::default()),
+            );
             let mut ctx = session.enter();
             assert!(ctx.runtime.has_mixin_for_target(BLOCK_PROPERTIES_CLASS));
             assert_eq!(
@@ -3514,24 +3513,46 @@ mod tests {
                 assert_eq!(result, builder);
                 assert_eq!(ctx.host().unknown_host_call_count(), 1);
             } else {
-                assert_eq!(unknown_value_call(&result), Some(setter));
+                assert_eq!(unknown_value_call(&result), Some(setter.clone()));
                 assert_eq!(ctx.host().unknown_host_call_count(), 2);
             }
+            // On Fabric MapColor.NONE is a captured 26.3 constant (w1220-p1): an exact value,
+            // no opaque store, so the setter answers like any modelled setter, the builder.
+            let mut session = HostSession::new(jar, StdHost::new(), Arc::new(Routes::default()));
+            let mut ctx = session.enter();
+            let builder = ctx
+                .call_member(Access::Static, block_properties_method("of", ""), None, &[])
+                .unwrap();
+            let color = ctx
+                .call_member(
+                    Access::GetStatic,
+                    block_member(bootstrap_constants::MAP_COLOR, "NONE", &desc),
+                    None,
+                    &[],
+                )
+                .unwrap();
+            let result = ctx
+                .call_member(Access::Virtual, setter, Some(&builder), &[color])
+                .unwrap();
+            assert_eq!(result, builder);
+            assert_eq!(ctx.host().unknown_host_call_count(), 0);
         }
     }
 
     #[test]
     fn only_prepared_routes_store_opaque_fields_and_preserve_registration_identity() {
-        let mut session = empty_session();
+        // Every 26.3 PushReaction constant is now an exact value (w1220-p1), so the counted
+        // source is a MapColor read on a NeoForge surface, which keeps it counted.
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new().with_neoforge_game_classes(true),
+            Arc::new(Routes::default()),
+        );
         let mut ctx = session.enter();
         let factory = block_properties_method("of", "");
-        let desc = "Lnet/minecraft/world/level/material/PushReaction;";
-        let reaction = block_properties_method("pushReaction", desc);
-        let source = block_member(
-            "net/minecraft/world/level/material/PushReaction",
-            "POPPED",
-            desc,
-        );
+        let desc = "Lnet/minecraft/world/level/material/MapColor;";
+        let reaction = block_properties_method("mapColor", desc);
+        let source = block_member(bootstrap_constants::MAP_COLOR, "GRASS", desc);
         let popped = ctx
             .call_member(Access::GetStatic, source.clone(), None, &[])
             .unwrap();
@@ -3643,8 +3664,9 @@ mod tests {
         let other = ctx
             .call_member(
                 Access::GetStatic,
+                // Not a 26.3 constant: a counted read the opaque table does not list.
                 MethodRef {
-                    name: "PUSH_PULL".into(),
+                    name: "NOT_A_COLOR".into(),
                     ..source
                 },
                 None,
