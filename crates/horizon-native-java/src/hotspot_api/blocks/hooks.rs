@@ -205,7 +205,7 @@ impl BlockHooks {
     /// * A member that runs before the store, or only on other methods, can
     ///   affect neither the stored graph nor its default: the store overwrites
     ///   anything earlier, and a later write needs the first rule.
-    fn bodies(&mut self, ctx: &HostContext<'_, '_>, mixin: &str) -> bool {
+    fn bodies(&mut self, ctx: &HostContext<'_, '_>, mixin: &str, chain_registers: bool) -> bool {
         let lookup = |name: &str| ctx.runtime.class(name);
         let summary = mixin_handlers::summarize(mixin, &lookup);
         if summary.opaque.is_some()
@@ -229,7 +229,7 @@ impl BlockHooks {
             let guarded_member = self.guarded.as_ref().is_some_and(|(m, name, desc)| {
                 m == mixin && *name == member.name && *desc == member.descriptor
             });
-            if !guarded_member && replaces_default(member) {
+            if !guarded_member && replaces_default(member, chain_registers) {
                 self.register = true;
                 self.conditional_property = None;
                 self.guarded = None;
@@ -282,11 +282,19 @@ impl BlockHooks {
 /// Whether a selected member may store `Block.defaultBlockState` or call
 /// `registerDefaultState` ([`BlockHooks::bodies`]): an accessor setter or an
 /// invoker naming them (mod code may call either at any time), or a body
-/// whose closure stores the field or names the method, or is incomplete or
-/// reflective (the summary contract: "may do anything"; a virtual call into
-/// a mod Block subclass may reach `registerDefaultState`, a MethodHandle or
-/// `Unsafe` may store the field).
-fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
+/// whose closure stores the field, names the method or is reflective.
+///
+/// A body whose closure is not fully known (`Effects::opaque`) replaces the
+/// default only when `chain_registers` ([`HostContext::chain_registers_later`]).
+/// Code past the unknown call is not merged into Block. The field is
+/// private, so without reflection only merged code or an accessor stores it.
+/// The method is `protected final`, so only a Block subclass calls it, and
+/// on this block only a class in the block's own chain (JVMS 4.10.1.8: the
+/// receiver must be the caller's class or a subclass). The game's own
+/// classes call it only in constructors (javap 26.3, every caller). Reflection
+/// from code Decaf never follows is the same for a handler on any class and
+/// is not what this proof reads.
+fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: bool) -> bool {
     match member.role {
         Role::Shadow => false,
         Role::Accessor => {
@@ -298,7 +306,7 @@ fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
             .iter()
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
-            !member.effects.complete()
+            (chain_registers && !member.effects.complete())
                 || member.effects.reflective
                 || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
@@ -517,6 +525,65 @@ impl HostContext<'_, '_> {
             .then(|| name.to_string())
     }
 
+    /// Whether a class in the block's own chain may call
+    /// `registerDefaultState` on it after construction: a mod class with a
+    /// method other than a constructor that invokes it, or that names it in
+    /// a method handle (`this::registerDefaultState`), or a class Decaf can
+    /// read neither as a mod class nor as a game class. The game's classes
+    /// call it only in constructors (javap 26.3: every caller in the jar).
+    /// Only these classes can reach the protected method on this block
+    /// without reflection ([`replaces_default`]).
+    fn chain_registers_later(&self, ctor: &MethodRef, bases: &[String]) -> bool {
+        const REGISTER: &str = "registerDefaultState";
+        std::iter::once(ctor.owner.as_str())
+            .chain(bases.iter().map(String::as_str))
+            .any(|class| {
+                let Some(file) = self.runtime.class(class) else {
+                    return crate::interface_mixins::vanilla_supertypes(class).is_none();
+                };
+                if !file.meta.reparsable {
+                    return true;
+                }
+                let handle = file.pool.iter().any(|entry| match entry {
+                    // A field handle names no method; anything unreadable counts.
+                    crate::Cp::MethodHandle {
+                        reference_kind,
+                        reference_index,
+                    } => {
+                        *reference_kind >= 5
+                            && !file
+                                .method_ref(*reference_index)
+                                .is_ok_and(|m| m.name != REGISTER)
+                    }
+                    _ => false,
+                });
+                handle
+                    || file.methods.iter().filter(|m| m.name != "<init>").any(|m| {
+                        let Some(code) = m.code.as_deref() else {
+                            return false;
+                        };
+                        let mut pc = 0;
+                        while pc < code.len() {
+                            if matches!(code[pc], 0xb6..=0xb9) {
+                                let Some(&[hi, lo]) = code.get(pc + 1..pc + 3) else {
+                                    return true;
+                                };
+                                match file.method_site(u16::from_be_bytes([hi, lo])) {
+                                    Ok(site) if site.method.name != REGISTER => {}
+                                    _ => return true,
+                                }
+                            }
+                            let Some(len) = crate::reference_identity::instruction_length(code, pc)
+                            else {
+                                return true;
+                            };
+                            pc += len;
+                        }
+                        false
+                    })
+            })
+    }
+
     /// A direct vanilla allocation has no superclass entry for the owner
     /// itself. Always include it alongside the actual JVM superclass chain.
     pub fn block_hooks(
@@ -525,6 +592,7 @@ impl HostContext<'_, '_> {
         bases: &[String],
     ) -> Result<BlockHooks, NativeError> {
         let mut hooks = BlockHooks::default();
+        let chain_registers = self.chain_registers_later(ctor, bases);
         for target in std::iter::once(ctor.owner.as_str())
             .chain(
                 bases
@@ -543,7 +611,7 @@ impl HostContext<'_, '_> {
                     .class(name)
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
-                    || !hooks.bodies(self, name)
+                    || !hooks.bodies(self, name, chain_registers)
                     || !graph_inputs_kept(self, target, name)
                 {
                     hooks.graph = true;
@@ -646,6 +714,10 @@ mod tests {
             "package demo; public interface Resettable { void reset(); }",
         ),
         (
+            "demo/ResetBlock.java",
+            "package demo; public class ResetBlock extends net.minecraft.world.level.block.Block implements Resettable { public void reset() { registerDefaultState(null); } }",
+        ),
+        (
             "demo/Layers.java",
             "package demo; public interface Layers { net.minecraft.world.level.block.state.properties.IntegerProperty LAYERS = net.minecraft.world.level.block.state.properties.IntegerProperty.create(\"layers\", 0, 8); }",
         ),
@@ -721,15 +793,27 @@ mod tests {
 
     /// Block hooks for one Mixin body on Block.
     fn hooks_for(body: &str) -> Option<(BlockHooks, usize)> {
+        hooks_for_owner(BLOCK_CLASS, body)
+    }
+
+    /// [`hooks_for`] for a block of class `owner`, a direct Block subclass
+    /// or Block itself.
+    fn hooks_for_owner(owner: &str, body: &str) -> Option<(BlockHooks, usize)> {
         let mut session = probe_session("Block", body)?;
         let mut ctx = session.enter();
         assert!(ctx.runtime.has_mixin_for_target(BLOCK_CLASS));
         let ctor = MethodRef {
-            owner: BLOCK_CLASS.into(),
+            owner: owner.into(),
             name: "<init>".into(),
-            descriptor: BLOCK_INIT.descriptor.into(),
+            descriptor: if owner == BLOCK_CLASS {
+                BLOCK_INIT.descriptor
+            } else {
+                "()V"
+            }
+            .into(),
         };
-        let hooks = ctx.block_hooks(&ctor, &[]).unwrap();
+        let bases = [BLOCK_CLASS.to_owned()];
+        let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
         let counted = ctx.host().unknown_host_call_count();
         Some((hooks, counted))
     }
@@ -994,15 +1078,23 @@ mod tests {
             };
             assert!(hooks.graph || hooks.register, "{body}: {hooks:?}");
         }
-        // Review R-P2-1: an incomplete closure (a virtual call into mod code,
-        // which a mod Block subclass may answer with registerDefaultState)
-        // may do the same.
-        let (hooks, _) = hooks_for(
-            "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
-             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
-        )
-        .unwrap();
-        assert!(!hooks.graph && hooks.register);
+        // Review R-P2-1: an incomplete closure (a virtual call into mod
+        // code) may do the same when a class in the block's own chain calls
+        // the protected registerDefaultState outside a constructor: here
+        // ResetBlock.reset, which the call may reach on this block. A chain
+        // that calls it only in constructors (Block's own, ModBlock) cannot
+        // be made to by code that is not merged into Block.
+        let unknown = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }";
+        for (owner, register) in [
+            ("demo/ResetBlock", true),
+            ("demo/ModBlock", false),
+            (BLOCK_CLASS, false),
+        ] {
+            let (hooks, _) = hooks_for_owner(owner, unknown).unwrap();
+            assert!(!hooks.graph, "{owner}");
+            assert_eq!(hooks.register, register, "{owner}");
+        }
         // An accessor setter or an invoker lets mod code do the same at any
         // time; a getter does not.
         for (body, register) in [
