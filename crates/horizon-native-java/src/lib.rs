@@ -34428,8 +34428,10 @@ impl<H: Host> Runtime<'_, H> {
         r: &MethodRef,
     ) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
-        let result = self.read_instance_field_value(receiver, r);
-        self.finish_host_call(r, before, &[], result)
+        let result = self.read_instance_field_value(receiver, r)?;
+        // w1220 P5 stage 2 (a), step 1 (`game_mixin_hooks.rs`): a field read of an object that
+        // exists runs no code, woven or not, so it is never a hooked answer.
+        self.finish_host_answer(r, before, &[], result)
     }
 
     #[inline(never)]
@@ -35752,6 +35754,18 @@ impl<H: Host> Runtime<'_, H> {
         if self.host.counted_unknown_calls() == before {
             self.note_game_mixin_hooked_answer(r);
         }
+        self.finish_host_answer(r, before, unknown_args, result)
+    }
+
+    /// [`Self::finish_host_call`] after its hooked-answer note: what a host answer becomes
+    /// when it counted, or carries an unknown value.
+    fn finish_host_answer(
+        &mut self,
+        r: &MethodRef,
+        before: usize,
+        unknown_args: &[Value],
+        result: Value,
+    ) -> Result<Value, NativeError> {
         if is_unknown_value(&result) {
             return Ok(result);
         }

@@ -27,6 +27,14 @@
 //! host answers and registration verdicts; narrowing that needs closures over the server jar
 //! (P5 stage 2), not a hierarchy guess.
 //!
+//! P5 stage 2 (a) narrows that in the re-check's order (w1220-p5-recheck.md, Item 3), one sound
+//! step at a time. Step 1: a read of an existing object's field (`getfield`, the bridge's
+//! instance-field routes) is never hooked. The receiver exists, so its class is initialized,
+//! and Mixin weaves no code into a field read; code that redirects an access lives in the
+//! reading method, which is mod code that really runs. Static reads, calls and `new` stay
+//! coarse: a static read can still run a changed `<clinit>`, and a call runs its member's
+//! closure, which only the stage-2 analyzer can bound.
+//!
 //! P1-1 is the other half: a bootstrap callback the pass counts instead of running, or a
 //! host-answered top-level frame that counted, ran nothing real Fabric ran. Those set the
 //! epoch too ([`StdHost::set_file_epoch`], `invoke_persistent`). Real Fabric runs that code in

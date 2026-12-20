@@ -28,7 +28,8 @@
 //! (R-P1-2), [`Backend::note_hooked_route_entry`] where every boxed, scalar and fast call enters.
 
 use super::{
-    Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, State, Value, string_value,
+    Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, RouteKind, State, Value,
+    string_value,
 };
 use horizon_native_java::HostKind;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +123,7 @@ impl Backend {
         counted_before: usize,
     ) {
         if result.is_ok()
+            && !field_read(route)
             && self.host().unknown_host_call_count() == counted_before
             && let Some(session) = self.session.as_mut()
         {
@@ -142,6 +144,9 @@ impl Backend {
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
         use horizon_native_java::Host;
+        if field_read(route) {
+            return;
+        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -162,6 +167,12 @@ impl Backend {
             session.enter().account_pending_registration_effects();
         }
     }
+}
+
+/// w1220 P5 stage 2 (a), step 1 (horizon-native-java `game_mixin_hooks.rs`): a read of an
+/// existing object's field runs no code, woven or not, so it is never a hooked answer.
+fn field_read(route: &Route) -> bool {
+    route.kind == RouteKind::InstanceField
 }
 
 /// w1220 P5 re-check (R-P1-2): whether the `call` native's Java fast paths (`Util.make`,
@@ -524,6 +535,56 @@ mod tests {
         fast.note_fast_route_entry(0);
         assert_eq!(epoch_cause(&mut fast).as_deref(), CAUSE, "a fast path");
         assert!(!FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire));
+    }
+
+    /// w1220 P5 stage 2 (a), step 1: a read of an existing object's field runs no code, woven
+    /// or not, so the bridge never marks it as a hooked answer, at entry or after it, while
+    /// a static read under the same unsettled hooks marks. Revert: dropping `field_read` from
+    /// either note marks the field read.
+    #[test]
+    fn a_field_read_is_never_a_hooked_answer() {
+        const VEC2: &str = "net/minecraft/world/phys/Vec2";
+        let mut state = State::new(
+            StdHost::new().with_real_fabric_selection(),
+            Facts::default(),
+        )
+        .with_routes([
+            RouteSpec {
+                kind: RouteKind::StaticField,
+                member: member(VEC2, "ZERO", "Lnet/minecraft/world/phys/Vec2;"),
+            },
+            RouteSpec {
+                kind: RouteKind::InstanceField,
+                member: member(VEC2, "x", "F"),
+            },
+            RouteSpec {
+                kind: RouteKind::StaticField,
+                member: member(VEC2, "ONE", "Lnet/minecraft/world/phys/Vec2;"),
+            },
+        ])
+        .unwrap();
+        state.ensure_models_bound().unwrap();
+        let [zero, x, one] = [0, 1, 2].map(|id| Arc::clone(state.route(id).unwrap()));
+        // The receiver, made while no selected Mixin hooks anything.
+        state
+            .backend
+            .model_context()
+            .settle_game_mixin_hooks(Some(Vec::new()));
+        let vector = state.backend.dispatch(&zero, None, &[], &[]).unwrap();
+        assert_eq!(epoch_cause(&mut state), None);
+        state.backend.model_context().settle_game_mixin_hooks(None);
+        state.backend.note_hooked_route_entry(&x);
+        let answer = state.backend.dispatch(&x, Some(&vector), &[], &[]).unwrap();
+        assert_eq!(answer, Value::Float(0.0));
+        assert_eq!(state.host().unknown_host_call_count(), 0);
+        assert_eq!(epoch_cause(&mut state), None, "a field read");
+        state.backend.note_hooked_route_entry(&one);
+        state.backend.dispatch(&one, None, &[], &[]).unwrap();
+        assert_eq!(
+            epoch_cause(&mut state).as_deref(),
+            Some("net/minecraft/world/phys/Vec2#ONE"),
+            "a static read"
+        );
     }
 
     /// Stage 1.2's revert proof: on a real-Fabric launch the omission-only registration of an
