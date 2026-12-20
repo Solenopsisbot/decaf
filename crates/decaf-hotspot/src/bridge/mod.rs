@@ -6872,7 +6872,9 @@ impl State {
         {
             return Ok(answer);
         }
-        if let Some(answer) = self.vanilla_static_answer(env, &route, recv, args)? {
+        if let Some(answer) =
+            self.vanilla_static_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
             return Ok(answer);
         }
         if route.member.owner == COLOR_COLLECTION
@@ -10222,7 +10224,7 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/tags/TagKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned iff vanilla_values::is_static_tag_key: a real static final EntityTypeTags.* field, BlockTags.BLOCKS_MOTION_NO_LEAVES or DIRT, or a key of a captured BlockItemTags record (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
+            "pinned iff vanilla_values::is_static_tag_key: a real static final field of a captured net.minecraft.tags.*Tags class (tag_keys_26_3.tsv), BlockTags.BLOCKS_MOTION_NO_LEAVES or DIRT, or a key of a captured BlockItemTags record (interned via TagKey.VALUES weak interner); all other TagKeys are unpinned",
         ),
         why: "final record; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
     },
@@ -10540,7 +10542,7 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
     ExactShimEntry {
         class: "net/minecraft/resources/ResourceKey",
         pin: PinPolicy::WhenHostStronglyReachable(
-            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, and NeoForgeRegistries$Keys.* on NeoForge only), plus completed Fabric GAME_RULE registrations. Other dynamic keys remain weak in ResourceKey.VALUES",
+            "pinned for exact static final ResourceKey fields (Registries.*, Enchantments.*, CreativeModeTabs.*, DamageTypes.*, Level.OVERWORLD/NETHER/END, the captured Biomes/LevelStem/Noises/WorldPresets/ContextFloatProviders keys, and NeoForgeRegistries$Keys.* on NeoForge only), plus completed Fabric GAME_RULE registrations. Other dynamic keys remain weak in ResourceKey.VALUES",
         ),
         why: "super=Object; toString is a shim bridge stub; equals/hashCode are Object identity on 26.3 (interned singleton)",
     },

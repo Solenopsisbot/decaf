@@ -18,8 +18,10 @@
 //! launcher that opens a plan (`loader::run`, H10's embedded launch) gets both.
 //!
 //! Game (shim) targets are not woven: they keep H5a's counted loads and Decaf's
-//! mixin-to-hook routing, unchanged.
+//! mixin-to-hook routing, unchanged. [`game`] hands their selection to the host, whose
+//! captured vanilla answers check it (w1220-p1b).
 pub mod compat;
+pub mod game;
 
 use horizon_native_java::{Host, MethodRef};
 use jni::objects::{JClass, JObjectArray, JString};
@@ -299,8 +301,19 @@ pub fn start_failure(env: &mut JNIEnv) -> Result<Option<String>, String> {
     Ok(Some(format!("mixin config selection: {text}")))
 }
 
-/// The weave's summary for the report, or `None` when the real Mixin did not run.
+/// The weave's summary for the report, or `None` when the real Mixin did not run. Reading it
+/// also checks the selected game Mixins the host installed are still the weaver's
+/// ([`game::check_late`]).
 pub fn summary(env: &mut JNIEnv) -> Result<Option<Value>, String> {
+    let summary = summary_value(env)?;
+    if let Some(value) = &summary {
+        game::check_late(value);
+    }
+    Ok(summary)
+}
+
+/// The weave's summary as the weaver writes it.
+pub(crate) fn summary_value(env: &mut JNIEnv) -> Result<Option<Value>, String> {
     let value = env
         .call_static_method(
             "decaf/rt/fabric/Entrypoints",

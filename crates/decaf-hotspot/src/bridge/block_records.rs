@@ -295,6 +295,22 @@ impl State {
             TAG_IDS => (TAG_IDS, TAG_FIELDS),
             _ => return Ok(None),
         };
+        // w1220-p1b (review P2-1): a captured static, or a record of a captured class, answers
+        // only while the launch's selected game Mixins leave it as vanilla builds it
+        // (`game_mixin_gate`); otherwise the call takes the ordinary counted path.
+        let exact = if route.kind == RouteKind::StaticField {
+            let values: &[&str] = match owner {
+                BLOCKS => &[COLLECTION, GROUP],
+                TAG_IDS => &[TAG_ID],
+                _ => &[],
+            };
+            self.selected_mixins_leave(owner, &r.name, &r.descriptor, values)
+        } else {
+            self.backend.host().game_class_exact(owner)
+        };
+        if !exact {
+            return Ok(None);
+        }
         if !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
             || !env

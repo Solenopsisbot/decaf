@@ -307,6 +307,11 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Option<Produced<'l>>, Fail> {
+        // w1220-p1b (review P2-1): `ColorCollection` answers stand only while no selected game
+        // Mixin on the record class does more than `game_mixin_gate`'s class-level check allows.
+        if !self.backend.host().game_class_exact(COLOR_COLLECTION) {
+            return Ok(None);
+        }
         let member = &route.member;
         let name = member.name.as_str();
         let desc = member.descriptor.as_str();

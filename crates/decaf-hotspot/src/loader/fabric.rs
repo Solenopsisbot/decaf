@@ -288,6 +288,7 @@ impl Plan {
             self.side == "SERVER" && s.pinned_fabric_surface()
         })
         .map_err(|e| format!("installing Fabric API audit: {e:?}"))?;
+        crate::mixin::game::pend()?;
         // Fabric leaves Log4j to Mojang's log4j2.xml on a server and the launcher's
         // client-1.21.2.xml on a client (docs/hotspot/sandbox.md, "Game logging").
         let logging = if self.side == "CLIENT" {
@@ -380,6 +381,8 @@ impl Plan {
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
+        // w1220-p1b: Mixin's selection is final here (`mixin::game`).
+        crate::mixin::game::install(env);
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
