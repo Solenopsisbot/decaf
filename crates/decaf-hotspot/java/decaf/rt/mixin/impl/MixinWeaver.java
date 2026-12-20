@@ -561,6 +561,15 @@ public final class MixinWeaver implements Weaving {
 
     @Override
     public synchronized String[] gameFileHooks() {
+        return hookSelectors(h5aExtensionCounted);
+    }
+
+    @Override
+    public synchronized String[] clinitHooks() {
+        return hookSelectors(false);
+    }
+
+    private String[] hookSelectors(boolean extension) {
         if (!started || failure != null) return new String[]{"?"};
         try {
             Map<String, IReferenceMapper> mappers = new HashMap<>();
@@ -569,7 +578,7 @@ public final class MixinWeaver implements Weaving {
                 getter.setAccessible(true);
                 mappers.put(((IMixinConfig) config).getName(), (IReferenceMapper) getter.invoke(config));
             }
-            return configs.gameFileHooks(h5aExtensionCounted, mappers);
+            return configs.gameFileHooks(extension, mappers);
         } catch (ReflectiveOperationException | RuntimeException unknown) {
             return new String[]{"?"};
         }
