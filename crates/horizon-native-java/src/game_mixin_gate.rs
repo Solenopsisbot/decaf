@@ -1,0 +1,1276 @@
+//! Selected game-target Mixins as an input to the host's answers (w1220-p1b, review P2-1).
+//!
+//! Real Fabric weaves every selected Mixin into its game target. Decaf's HotSpot launch weaves
+//! none of them (game classes are shims; `decaf-hotspot` `mixin/mod.rs`), so a selected handler
+//! on a game class is code the real game runs and Decaf never does. An answer about such a class
+//! is exact only while no selected handler could have changed it. This module holds the launch's
+//! selection and the gates the captured vanilla answers check before they answer:
+//!
+//! * [`GameMixins`]: the selection state on [`StdHost`]. `Absent` (no Mixin selection applies:
+//!   the interpreter, which refuses packs with Mixin, and unit tests) answers as before;
+//!   `Pending` (a HotSpot launch whose selection is not read yet) counts every gated answer;
+//!   `Selected` holds one [`SelectedMixin`] per selected game-target Mixin, summarized from its
+//!   bytecode by [`mixin_handlers::summarize`]. The HotSpot launcher installs it
+//!   (`decaf-hotspot` `mixin::game`) from the weaver's own `filtered_game_mixins`, the selection
+//!   Mixin made from Fabric's configs after every config plugin ran.
+//! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
+//!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any other
+//!   owner is class-level: any selected Mixin on it that does more than shadow, read fields or
+//!   add `@Unique` members makes the answer count.
+//! * [`StdHost::game_method_exact`]: may a selected handler run in, replace or reshape
+//!   `owner.name(descriptor)` (the builder setters, `TagKey#hashCode`)?
+//!
+//! # The static-field proof
+//!
+//! A `static final` field is stored once, in its class's `<clinit>`; after that only `Unsafe` or
+//! JNI can replace it (JVMS `putstatic`: a final field only from the declaring class's
+//! `<clinit>`; `Field.set` and `VarHandle` refuse static finals). A selected handler can still
+//! change the stored value:
+//!
+//! * by making it non-final (`@Mutable`) or storing it from a merged static initializer;
+//! * by replacing or reshaping a method the value is produced in: the field's *producers*, the
+//!   owner's `<clinit>` and every owner method the store's dataflow reaches (helpers, lambdas);
+//! * from inside `<clinit>`, with a value-altering injector (`@ModifyArg`, `@Redirect`,
+//!   `@WrapOperation`, `@ModifyExpressionValue`, ...) or a cancellable `@Inject`, at an
+//!   instruction on the store's dataflow.
+//!
+//! [`FACTS`] pins, from javap of the 26.3 server, each answered field's producers and every call
+//! and field read on its dataflow (`Blocks.<clinit>` uses no locals: each statement's value is
+//! built on the stack between two `putstatic`s, and lambdas and helpers are followed, as are the
+//! owner fields they read). A value-altering `<clinit>` handler is then proven harmless only when
+//! every instruction it can target is named (a literal `INVOKE`/`FIELD` target, or a MixinExtras
+//! expression made only of defined calls and field reads) and none of them lies on the dataflow.
+//! A non-cancellable `@Inject` cannot change a value on the stack or in a local (MixinExtras
+//! sugar references are refused) nor skip the store; it must not reach reflection, and outside
+//! `<clinit>`'s `TAIL`/`RETURN` its closure must be complete and construct no mod object, as in
+//! `hotspot_api/blocks/hooks.rs`. At `TAIL`/`RETURN` every store has happened: the remaining
+//! write path is `Unsafe`/JNI through code the walk could not follow (report residual R1).
+//!
+//! The proof covers the owner's own classes: what the value's *factory* class does (`TagKey`,
+//! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
+//! (report residual R2).
+use crate::mixin_handlers::{self, MemberSummary, MixinSummary, Owner, Point, Role, Selector};
+use crate::{Annotation, AnnotationValue, ClassFile, MethodRef, NativeError, StdHost, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Per answered field, javap of the 26.3 server (`hj-scratch/w1220-p1b/capture/deps.py` over
+/// `javap -c -p -v`): `owner \t kind \t key \t fields`, where `kind` is `producer` (an owner
+/// method whose run may change the field: `<clinit>`, lambdas, helpers), `super-producer` (a
+/// superclass method, `class.method`), `call` (a method invoked on the field's dataflow,
+/// `owner.name:descriptor`) or `read` (a field read on it, `owner.name:descriptor`), and `fields`
+/// the comma-separated fields the row applies to.
+const FACTS: &str = include_str!("clinit_inputs_26_3.tsv");
+
+const CLINIT: &str = "<clinit>";
+const EXPRESSION_POINT: &str = "MIXINEXTRAS:EXPRESSION";
+const DEFINITION: &str = "Lcom/llamalad7/mixinextras/expression/Definition;";
+const DEFINITIONS: &str = "Lcom/llamalad7/mixinextras/expression/Definitions;";
+const EXPRESSION: &str = "Lcom/llamalad7/mixinextras/expression/Expression;";
+const EXPRESSIONS: &str = "Lcom/llamalad7/mixinextras/expression/Expressions;";
+const UNIQUE: &str = "Lorg/spongepowered/asm/mixin/Unique;";
+/// MixinExtras sugar (`LocalRef`, `Share`): a handler that calls into it may write the target
+/// method's locals.
+const SUGAR: &str = "com/llamalad7/mixinextras/sugar/";
+
+/// The launch's selected game-target Mixins. See the module docs.
+#[derive(Debug, Default, Clone)]
+pub enum GameMixins {
+    /// No Mixin selection applies: every gate answers as before.
+    #[default]
+    Absent,
+    /// A launch with a selection not read yet: every gate counts.
+    Pending,
+    Selected(Arc<Selection>),
+}
+
+/// One selected Mixin with game targets, as the weaver lists it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SelectedRow {
+    pub mod_id: String,
+    /// Internal name.
+    pub mixin: String,
+    /// Internal names of its game targets.
+    pub targets: Vec<String>,
+}
+
+/// The selected game-target Mixins, by target.
+#[derive(Debug, Default)]
+pub struct Selection {
+    by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>>,
+    rows: BTreeSet<SelectedRow>,
+    /// The weaver's list changed after this selection was read (a late config): counted once.
+    late: AtomicBool,
+}
+
+/// One selected Mixin: its handler summary and the annotation facts the summary does not keep.
+#[derive(Debug)]
+pub struct SelectedMixin {
+    pub mod_id: String,
+    pub summary: Arc<MixinSummary>,
+    /// Per member with a MixinExtras expression: every member its definitions name, or `None`
+    /// when an expression may match anything else (literals, operators, `new`, captures).
+    expressions: BTreeMap<(String, String), Option<Vec<Target>>>,
+    /// `@Unique` members: they never replace a target method.
+    unique: BTreeSet<(String, String)>,
+}
+
+/// A method or field a point or a definition names, with the owner and descriptor it gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    owner: Option<String>,
+    name: String,
+    descriptor: Option<String>,
+    field: bool,
+}
+
+impl Target {
+    /// `Lowner;name(desc)ret`, `name(desc)ret`, `Lowner;name:desc` or a bare name. Wildcards,
+    /// regexes and dotted forms are not a literal member: `None`.
+    fn parse(raw: &str, field: bool) -> Option<Self> {
+        let raw = raw.trim();
+        let (owner, rest) = match raw.strip_prefix('L').and_then(|r| r.split_once(';')) {
+            Some((owner, rest)) => (Some(owner.to_owned()), rest),
+            None if raw.contains(';') => return None,
+            None => (None, raw),
+        };
+        let (name, descriptor) = if field {
+            match rest.split_once(':') {
+                Some((name, desc)) => (name, Some(desc.to_owned())),
+                None => (rest, None),
+            }
+        } else {
+            match rest.find('(') {
+                Some(i) => (&rest[..i], Some(rest[i..].to_owned())),
+                None => (rest, None),
+            }
+        };
+        let plain = matches!(name, "<init>" | "<clinit>")
+            || (!name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')));
+        if !plain
+            || descriptor
+                .as_deref()
+                .is_some_and(|d| d.contains(['*', ' ']))
+        {
+            return None;
+        }
+        Some(Self {
+            owner,
+            name: name.to_owned(),
+            descriptor,
+            field,
+        })
+    }
+
+    /// Whether this may name `key` (`(owner, name, descriptor)`): a missing owner or
+    /// descriptor matches any.
+    fn may_name(&self, key: &(String, String, String)) -> bool {
+        self.name == key.1
+            && self.owner.as_ref().is_none_or(|o| *o == key.0)
+            && self.descriptor.as_ref().is_none_or(|d| *d == key.2)
+    }
+}
+
+/// One answered field's pinned facts. See [`FACTS`].
+#[derive(Debug, Default)]
+struct FieldFact {
+    producers: BTreeSet<String>,
+    super_producers: Vec<(String, String)>,
+    calls: Vec<(String, String, String)>,
+    reads: Vec<(String, String, String)>,
+}
+
+/// `owner.name:descriptor` → `(owner, name, descriptor)`.
+fn fact_key(key: &str) -> Option<(String, String, String)> {
+    let (member, descriptor) = key.split_once(':')?;
+    let (owner, name) = member.rsplit_once('.')?;
+    Some((owner.to_owned(), name.to_owned(), descriptor.to_owned()))
+}
+
+fn facts() -> &'static BTreeMap<(&'static str, &'static str), FieldFact> {
+    static FACT_TABLE: OnceLock<BTreeMap<(&'static str, &'static str), FieldFact>> =
+        OnceLock::new();
+    FACT_TABLE.get_or_init(|| {
+        let mut out: BTreeMap<(&'static str, &'static str), FieldFact> = BTreeMap::new();
+        for line in FACTS.lines() {
+            let mut row = line.split('\t');
+            let (Some(owner), Some(kind), Some(key), Some(fields)) =
+                (row.next(), row.next(), row.next(), row.next())
+            else {
+                continue;
+            };
+            for field in fields.split(',') {
+                let fact = out.entry((owner, field)).or_default();
+                match kind {
+                    "producer" => {
+                        fact.producers.insert(key.to_owned());
+                    }
+                    "super-producer" => {
+                        if let Some((class, method)) = key.rsplit_once('.') {
+                            fact.super_producers
+                                .push((class.to_owned(), method.to_owned()));
+                        }
+                    }
+                    "call" => fact.calls.extend(fact_key(key)),
+                    "read" => fact.reads.extend(fact_key(key)),
+                    _ => {}
+                }
+            }
+        }
+        out
+    })
+}
+
+fn fact(owner: &str, field: &str) -> Option<&'static FieldFact> {
+    facts().get(&(owner, field))
+}
+
+fn strings(value: Option<&AnnotationValue>) -> Option<Vec<String>> {
+    match value? {
+        AnnotationValue::String(text) => Some(vec![text.to_string()]),
+        AnnotationValue::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                AnnotationValue::String(text) => Some(text.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// One `@Definition`: its id and the members it names, or `None` for any other kind (`type`,
+/// `local`, ...), which an expression could use to match something unnamed.
+fn definition(tag: &Annotation, ids: &mut BTreeMap<String, Vec<Target>>) -> Option<()> {
+    let id = strings(tag.values.get("id"))?.into_iter().next()?;
+    let mut targets = Vec::new();
+    for (key, value) in tag.values.iter() {
+        match key {
+            "id" | "remap" => {}
+            "method" | "field" => {
+                for raw in strings(Some(value))? {
+                    targets.push(Target::parse(&raw, key == "field")?);
+                }
+            }
+            _ => return None,
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    ids.entry(id).or_default().extend(targets);
+    Some(())
+}
+
+fn nested<'t>(tag: &'t Annotation, inner: &str) -> Option<Vec<&'t Annotation>> {
+    match tag.values.get("value")? {
+        AnnotationValue::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                AnnotationValue::Annotation(a) if a.descriptor.as_str() == inner => Some(&**a),
+                _ => None,
+            })
+            .collect(),
+        AnnotationValue::Annotation(a) if a.descriptor.as_str() == inner => Some(vec![&**a]),
+        _ => None,
+    }
+}
+
+/// The members a member's MixinExtras expressions can target: `None` unless each expression is
+/// a call to a defined method whose text holds only defined names, `?` wildcards, argument
+/// lists and member access (no literal, operator, `new`, cast, `this` or `@(...)` capture), so
+/// every instruction it can match is a call or field read its definitions name.
+fn expression_targets(tags: &[Annotation]) -> Option<Vec<Target>> {
+    let mut ids = BTreeMap::new();
+    let mut texts = Vec::new();
+    for tag in tags {
+        match tag.descriptor.as_str() {
+            DEFINITION => definition(tag, &mut ids)?,
+            DEFINITIONS => {
+                for inner in nested(tag, DEFINITION)? {
+                    definition(inner, &mut ids)?;
+                }
+            }
+            EXPRESSION => texts.extend(strings(tag.values.get("value"))?),
+            EXPRESSIONS => {
+                for inner in nested(tag, EXPRESSION)? {
+                    texts.extend(strings(inner.values.get("value"))?);
+                }
+            }
+            _ => {}
+        }
+    }
+    if texts.is_empty() {
+        return None;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    for text in &texts {
+        if !text
+            .chars()
+            .all(|c| word(c) || matches!(c, '?' | '(' | ')' | ',' | '.' | ' ' | '\t'))
+        {
+            return None;
+        }
+        let text = text.trim_start();
+        let root: String = text.chars().take_while(|&c| word(c)).collect();
+        if root.is_empty()
+            || !text[root.len()..].trim_start().starts_with('(')
+            || !text
+                .split(|c: char| !word(c))
+                .all(|w| w.is_empty() || ids.contains_key(w))
+        {
+            return None;
+        }
+    }
+    Some(ids.into_values().flatten().collect())
+}
+
+/// The annotation facts of `file` the summary drops: expressions and `@Unique` members.
+fn member_facts(
+    file: &ClassFile,
+) -> (
+    BTreeMap<(String, String), Option<Vec<Target>>>,
+    BTreeSet<(String, String)>,
+) {
+    let mut expressions = BTreeMap::new();
+    let mut unique = BTreeSet::new();
+    // Unreadable: no expression is known and no member is unique, so every gate fails closed.
+    let Ok((_, methods)) = crate::game_hooks::member_annotation_values(file) else {
+        return (expressions, unique);
+    };
+    for method in &file.methods {
+        let key = (method.name.to_string(), method.descriptor.to_string());
+        let Some(tags) = methods.get(&format!("{}|{}", key.0, key.1)) else {
+            continue;
+        };
+        if tags.iter().any(|a| a.descriptor.as_str() == UNIQUE) {
+            unique.insert(key.clone());
+        }
+        if tags
+            .iter()
+            .any(|a| matches!(a.descriptor.as_str(), EXPRESSION | EXPRESSIONS))
+        {
+            expressions.insert(key, expression_targets(tags));
+        }
+    }
+    (expressions, unique)
+}
+
+impl Selection {
+    /// Summarize each selected Mixin. `lookup` resolves mod and Mixin classes by internal name
+    /// ([`mixin_handlers::summarize`]); a class it cannot answer makes that Mixin's summary
+    /// incomplete, which every gate treats as "may do anything".
+    pub fn build<'a>(
+        rows: Vec<SelectedRow>,
+        lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+    ) -> Self {
+        let mut by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>> = BTreeMap::new();
+        for row in &rows {
+            let summary = mixin_handlers::summarize(&row.mixin, lookup);
+            let (expressions, unique) = lookup(&row.mixin).map(member_facts).unwrap_or_default();
+            let selected = Arc::new(SelectedMixin {
+                mod_id: row.mod_id.clone(),
+                summary,
+                expressions,
+                unique,
+            });
+            for target in &row.targets {
+                by_target
+                    .entry(target.clone())
+                    .or_default()
+                    .push(Arc::clone(&selected));
+            }
+        }
+        Self {
+            by_target,
+            rows: rows.into_iter().collect(),
+            late: AtomicBool::new(false),
+        }
+    }
+
+    /// The selected Mixins that target `class`.
+    pub fn on(&self, class: &str) -> &[Arc<SelectedMixin>] {
+        self.by_target.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = &SelectedRow> {
+        self.rows.iter()
+    }
+
+    /// The `pack_mixin_targets` the host's older class-level gates read: each game target of a
+    /// selected Mixin with an injector or `@Overwrite` (or an unreadable one), labelled
+    /// `mod:mixin` (the mod-jar path's `selected_mixin_targets` filter).
+    fn pack_targets(&self) -> BTreeMap<String, Vec<(String, bool)>> {
+        let mut out: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+        for (target, mixins) in &self.by_target {
+            for mixin in mixins {
+                let s = &mixin.summary;
+                if s.opaque.is_some()
+                    || s.members
+                        .iter()
+                        .any(|m| matches!(m.role, Role::Injector(_) | Role::Overwrite))
+                {
+                    let label = (format!("{}:{}", mixin.mod_id, s.mixin), false);
+                    let entry = out.entry(target.clone()).or_default();
+                    if !entry.contains(&label) {
+                        entry.push(label);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A member's effects are bounded: every path followed, no reflection, no mod object made.
+fn bounded(member: &MemberSummary) -> bool {
+    let e = &member.effects;
+    e.complete() && !e.reflective && e.instances.is_empty()
+}
+
+/// A non-cancellable `@Inject` that touches no target-method local: it cannot change a value
+/// on the stack or in a local, nor skip the rest of the method.
+fn plain_inject(member: &MemberSummary, kind: &str) -> bool {
+    kind == "Inject"
+        && !member.cancellable
+        && !member
+            .effects
+            .calls
+            .iter()
+            .any(|c| matches!(&c.owner, Owner::Class(o) if o.starts_with(SUGAR)))
+}
+
+/// A Mixin constructor (its field initializers run in every target constructor) that only
+/// initializes the Mixin's own added fields.
+fn initializer_safe(s: &MixinSummary, member: &MemberSummary) -> bool {
+    bounded(member)
+        && member.effects.writes.iter().all(|f| {
+            f.owner == Owner::Target
+                && s.added_fields
+                    .iter()
+                    .any(|(n, d)| *n == f.name && *d == f.descriptor)
+        })
+}
+
+/// Class-level: the Mixin only shadows, reads fields, adds `@Unique` members or initializes
+/// its own added fields.
+fn class_safe(m: &SelectedMixin) -> bool {
+    let s = &*m.summary;
+    s.opaque.is_none()
+        && s.mutable.is_empty()
+        && s.members.iter().all(|member| match member.role {
+            Role::Shadow => true,
+            Role::Accessor => member.descriptor.starts_with("()") && member.descriptor != "()V",
+            Role::Merged => m
+                .unique
+                .contains(&(member.name.clone(), member.descriptor.clone())),
+            Role::Initializer => initializer_safe(s, member),
+            _ => false,
+        })
+}
+
+/// Whether a value-altering handler's point in `<clinit>` provably misses `field`'s dataflow.
+fn point_misses(
+    m: &SelectedMixin,
+    member: &MemberSummary,
+    point: &Point,
+    field: &str,
+    fact: &FieldFact,
+) -> bool {
+    let misses = |t: &Target| {
+        if t.field {
+            t.name != field && !fact.reads.iter().any(|r| t.may_name(r))
+        } else {
+            !fact.calls.iter().any(|c| t.may_name(c))
+        }
+    };
+    match point {
+        Point::Invoke(Some(raw)) => Target::parse(raw, false).is_some_and(|t| misses(&t)),
+        Point::Field(Some(raw)) => Target::parse(raw, true).is_some_and(|t| misses(&t)),
+        Point::Other(value) if value == EXPRESSION_POINT => matches!(
+            m.expressions.get(&(member.name.clone(), member.descriptor.clone())),
+            Some(Some(targets)) if targets.iter().all(misses)
+        ),
+        _ => false,
+    }
+}
+
+fn injector_static_safe(
+    m: &SelectedMixin,
+    member: &MemberSummary,
+    kind: &str,
+    field: &str,
+    fact: &FieldFact,
+) -> bool {
+    let (mut in_clinit, mut elsewhere) = (false, false);
+    for selector in &member.selectors {
+        match selector {
+            Selector::Unresolved(_) => (in_clinit, elsewhere) = (true, true),
+            Selector::Exact { name, descriptor } if name == CLINIT => {
+                in_clinit |= descriptor.as_deref().is_none_or(|d| d == "()V");
+            }
+            Selector::Exact { name, .. } => elsewhere |= fact.producers.contains(name),
+        }
+    }
+    if !in_clinit && !elsewhere {
+        return true;
+    }
+    let at_end = |member: &MemberSummary| {
+        !member.points.is_empty()
+            && member
+                .points
+                .iter()
+                .all(|p| matches!(p, Point::Tail | Point::Return))
+    };
+    if plain_inject(member, kind) {
+        return !member.effects.reflective && ((!elsewhere && at_end(member)) || bounded(member));
+    }
+    if elsewhere || !bounded(member) {
+        return false;
+    }
+    if kind == "Inject" {
+        // Cancellable: cancelling at the very end skips nothing.
+        return at_end(member);
+    }
+    !member.points.is_empty()
+        && member
+            .points
+            .iter()
+            .all(|p| point_misses(m, member, p, field, fact))
+}
+
+fn static_safe(m: &SelectedMixin, field: &str, descriptor: &str, fact: Option<&FieldFact>) -> bool {
+    let s = &*m.summary;
+    if s.opaque.is_some()
+        || s.mutable
+            .iter()
+            .any(|(n, d)| n == field && (d.is_empty() || d == descriptor))
+    {
+        return false;
+    }
+    let Some(fact) = fact else {
+        return class_safe(m);
+    };
+    s.members.iter().all(|member| {
+        if member.effects.may_write(field, descriptor) {
+            return false;
+        }
+        let own = (member.name.clone(), member.descriptor.clone());
+        match &member.role {
+            Role::Shadow | Role::Invoker => true,
+            Role::Accessor => {
+                !(member.descriptor.ends_with(")V")
+                    && member.selectors.iter().any(|sel| sel.may_select(field)))
+            }
+            Role::Initializer => !fact.producers.contains("<init>") || initializer_safe(s, member),
+            Role::StaticInitializer => bounded(member),
+            Role::Merged => m.unique.contains(&own) || !fact.producers.contains(&member.name),
+            Role::Overwrite => !fact.producers.contains(&member.name),
+            Role::Injector(kind) => injector_static_safe(m, member, kind, field, fact),
+        }
+    })
+}
+
+/// Whether `m` provably leaves `owner.name(descriptor)` as vanilla runs it (`None`: every
+/// method of that name).
+fn method_safe(m: &SelectedMixin, owner: &str, name: &str, descriptor: Option<&str>) -> bool {
+    let s = &*m.summary;
+    if s.opaque.is_some() || !s.mutable.is_empty() {
+        return false;
+    }
+    s.members.iter().all(|member| {
+        let selects = member.selectors.iter().any(|sel| match sel {
+            Selector::Unresolved(_) => true,
+            Selector::Exact {
+                name: n,
+                descriptor: d,
+            } => {
+                n == name
+                    && d.as_deref()
+                        .is_none_or(|d| descriptor.is_none_or(|want| want == d))
+            }
+        });
+        let own = (member.name.clone(), member.descriptor.clone());
+        match &member.role {
+            Role::Shadow | Role::Accessor | Role::Invoker => true,
+            Role::Merged => m.unique.contains(&own) || !selects,
+            Role::Overwrite => !selects,
+            // Field initializers run in every constructor, so in every receiver.
+            Role::Initializer => initializer_safe(s, member),
+            Role::StaticInitializer => bounded(member),
+            Role::Injector(kind) => {
+                let e = &member.effects;
+                !selects
+                    || (plain_inject(member, kind)
+                        && bounded(member)
+                        && e.writes.iter().all(|f| {
+                            f.owner != Owner::Target
+                                && !matches!(&f.owner, Owner::Class(o) if o == owner)
+                        })
+                        && !e.calls.iter().any(|c| {
+                            c.owner == Owner::Target
+                                || matches!(&c.owner, Owner::Class(o) if o == owner)
+                        }))
+            }
+        }
+    })
+}
+
+impl StdHost {
+    /// Install the launch's selection (or [`GameMixins::Pending`] before it is read). A
+    /// selection also fills the class-level `pack_mixin_targets` the older gates read, from
+    /// the same rows.
+    pub fn install_game_mixins(&mut self, mixins: GameMixins) {
+        if let GameMixins::Selected(selection) = &mixins {
+            let mut targets = (*self.pack_mixin_targets).clone();
+            for (target, configs) in selection.pack_targets() {
+                let entry = targets.entry(target).or_default();
+                for config in configs {
+                    if !entry.contains(&config) {
+                        entry.push(config);
+                    }
+                }
+            }
+            self.pack_mixin_targets = Arc::new(targets);
+        }
+        self.game_mixins = Arc::new(mixins);
+    }
+
+    pub fn game_mixins(&self) -> &GameMixins {
+        &self.game_mixins
+    }
+
+    /// The weaver's current rows, read again for the report: a selection that grew after it
+    /// was installed (a config added late) leaves earlier answers unproven, so the first
+    /// difference is one counted call. `true` when it differs.
+    pub fn note_game_mixin_rows(&mut self, rows: &[SelectedRow]) -> bool {
+        let GameMixins::Selected(selection) = &*self.game_mixins else {
+            return false;
+        };
+        let now: BTreeSet<&SelectedRow> = rows.iter().collect();
+        let then: BTreeSet<&SelectedRow> = selection.rows.iter().collect();
+        if now == then {
+            return false;
+        }
+        if !selection.late.swap(true, Ordering::Relaxed) {
+            let _ = self.unknown_host_call(&MethodRef {
+                owner: "decaf/GameMixins".into(),
+                name: "<late selection>".into(),
+                descriptor: "()V".into(),
+            });
+        }
+        true
+    }
+
+    /// Whether no selected game Mixin may change the value of `static final owner.field`
+    /// (module docs). `Absent`: true; `Pending`: false.
+    pub fn game_static_exact(&self, owner: &str, field: &str, descriptor: &str) -> bool {
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        let fact = fact(owner, field);
+        selection
+            .on(owner)
+            .iter()
+            .all(|m| static_safe(m, field, descriptor, fact))
+            && fact.is_none_or(|fact| {
+                fact.super_producers.iter().all(|(class, method)| {
+                    selection
+                        .on(class)
+                        .iter()
+                        .all(|m| method_safe(m, class, method, None))
+                })
+            })
+    }
+
+    /// Whether no selected game Mixin on `owner` may run in, replace or reshape
+    /// `owner.name(descriptor)`, nor change its receivers' fields from a constructor
+    /// (module docs). `Absent`: true; `Pending`: false.
+    pub fn game_method_exact(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => selection
+                .on(owner)
+                .iter()
+                .all(|m| method_safe(m, owner, name, Some(descriptor))),
+        }
+    }
+
+    /// Class-level: whether every selected game Mixin on `class` only shadows, reads fields,
+    /// adds `@Unique` members or initializes its own fields ([`class_safe`]). For answers about
+    /// a value class's instances (record components, accessors, captured enum or record
+    /// fields). `Absent`: true; `Pending`: false.
+    pub fn game_class_exact(&self, class: &str) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => selection.on(class).iter().all(|m| class_safe(m)),
+        }
+    }
+
+    /// The two enums w1220-p1 captured (`PushReaction`, `OffsetType`): their constants and
+    /// `values()` stand while no selected game Mixin on the enum does more than
+    /// [`class_safe`] allows. Every other modelled game enum answers as before.
+    pub(crate) fn enum_constants_exact(&self, owner: &str) -> bool {
+        !matches!(
+            owner,
+            crate::bootstrap_constants::PUSH_REACTION | crate::bootstrap_constants::OFFSET_TYPE
+        ) || self.game_class_exact(owner)
+    }
+
+    /// A captured vanilla `TagKey`/`ResourceKey` static (`vanilla_values::captured_tag_static`,
+    /// `vanilla_registry_keys::captured_key_static`): the interned key while
+    /// [`Self::game_static_exact`] holds, else a counted call.
+    pub(crate) fn captured_vanilla_static(
+        &mut self,
+        r: &MethodRef,
+    ) -> Option<Result<Value, NativeError>> {
+        let value = crate::vanilla_values::captured_tag_static(r)
+            .or_else(|| crate::vanilla_registry_keys::captured_key_static(r))?;
+        Some(
+            if self.game_static_exact(&r.owner, &r.name, &r.descriptor) {
+                Ok(value)
+            } else {
+                self.unknown_host_call(r)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixin_handlers::testing::javac;
+    use crate::{Host, HostRef};
+
+    const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
+    const COLOR_DESC: &str = "Lnet/minecraft/world/level/block/ColorCollection;";
+    const BLOCK_POS: &str = "net/minecraft/core/BlockPos";
+    const PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+
+    /// The annotations these fixtures use beyond `mixin_handlers::testing::ANNOTATIONS`, and
+    /// the mod classes their handlers call.
+    const STUBS: &[(&str, &str)] = &[
+        (
+            "org/spongepowered/asm/mixin/Unique.java",
+            "package org.spongepowered.asm.mixin; public @interface Unique {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/Overwrite.java",
+            "package org.spongepowered.asm.mixin; public @interface Overwrite {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/ModifyArg.java",
+            "package org.spongepowered.asm.mixin.injection; public @interface ModifyArg { String[] method() default {}; At at(); int index() default -1; }",
+        ),
+        (
+            "com/llamalad7/mixinextras/expression/Definition.java",
+            "package com.llamalad7.mixinextras.expression; public @interface Definition { String id(); String[] method() default {}; String[] field() default {}; }",
+        ),
+        (
+            "com/llamalad7/mixinextras/expression/Definitions.java",
+            "package com.llamalad7.mixinextras.expression; public @interface Definitions { Definition[] value(); }",
+        ),
+        (
+            "com/llamalad7/mixinextras/expression/Expression.java",
+            "package com.llamalad7.mixinextras.expression; public @interface Expression { String[] value(); }",
+        ),
+        (
+            "demo/Absent.java",
+            "package demo; public class Absent { public static void call() {} }",
+        ),
+    ];
+
+    /// debugify's `mc223153.BlocksMixin`, re-declared: one `@ModifyArg` on the `Properties` of
+    /// `Blocks.register(BlockItemId, Properties)` for `RAW_COPPER_BLOCK` in `Blocks.<clinit>`.
+    const COPPER_SOUND: (&str, &str) = (
+        "demo/CopperSound.java",
+        "package demo;\n\
+         import org.spongepowered.asm.mixin.Mixin;\n\
+         import org.spongepowered.asm.mixin.injection.*;\n\
+         import com.llamalad7.mixinextras.expression.*;\n\
+         @Mixin(targets = \"net.minecraft.world.level.block.Blocks\")\n\
+         public class CopperSound {\n\
+           @Definitions({\n\
+             @Definition(id = \"register\", method = \"Lnet/minecraft/world/level/block/Blocks;register(Lnet/minecraft/references/BlockItemId;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/Block;\"),\n\
+             @Definition(id = \"RAW_COPPER_BLOCK\", field = \"Lnet/minecraft/references/BlockItemIds;RAW_COPPER_BLOCK:Lnet/minecraft/references/BlockItemId;\")\n\
+           })\n\
+           @Expression(\"register(RAW_COPPER_BLOCK, ?)\")\n\
+           @ModifyArg(method = \"<clinit>\", at = @At(\"MIXINEXTRAS:EXPRESSION\"))\n\
+           private static Object copper(Object properties) { return properties; }\n\
+         }\n",
+    );
+
+    /// The same shape aimed at the call that builds `Blocks.WOOL`.
+    const WOOL_ARG: (&str, &str) = (
+        "demo/WoolArg.java",
+        "package demo;\n\
+         import org.spongepowered.asm.mixin.Mixin;\n\
+         import org.spongepowered.asm.mixin.injection.*;\n\
+         import com.llamalad7.mixinextras.expression.*;\n\
+         @Mixin(targets = \"net.minecraft.world.level.block.Blocks\")\n\
+         public class WoolArg {\n\
+           @Definitions({\n\
+             @Definition(id = \"registerBlocks\", method = \"Lnet/minecraft/world/level/block/ColorCollection;registerBlocks(Lnet/minecraft/world/level/block/ColorCollection;Lorg/apache/commons/lang3/function/TriFunction;Ljava/util/function/BiFunction;Ljava/util/function/Function;)Lnet/minecraft/world/level/block/ColorCollection;\"),\n\
+             @Definition(id = \"WOOL\", field = \"Lnet/minecraft/references/BlockItemIds;WOOL:Lnet/minecraft/world/level/block/ColorCollection;\")\n\
+           })\n\
+           @Expression(\"registerBlocks(WOOL, ?, ?, ?)\")\n\
+           @ModifyArg(method = \"<clinit>\", at = @At(\"MIXINEXTRAS:EXPRESSION\"))\n\
+           private static Object wool(Object factory) { return factory; }\n\
+         }\n",
+    );
+
+    /// A literal `INVOKE` on the same call.
+    const WOOL_INVOKE: (&str, &str) = (
+        "demo/WoolInvoke.java",
+        "package demo;\n\
+         import org.spongepowered.asm.mixin.Mixin;\n\
+         import org.spongepowered.asm.mixin.injection.*;\n\
+         @Mixin(targets = \"net.minecraft.world.level.block.Blocks\")\n\
+         public class WoolInvoke {\n\
+           @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/level/block/ColorCollection;registerBlocks(Lnet/minecraft/world/level/block/ColorCollection;Lorg/apache/commons/lang3/function/TriFunction;Ljava/util/function/BiFunction;Ljava/util/function/Function;)Lnet/minecraft/world/level/block/ColorCollection;\"))\n\
+           private static Object wool(Object factory) { return factory; }\n\
+         }\n",
+    );
+
+    /// fabric registry-sync's `BlocksMixin` shape: a non-cancellable `<clinit>` handler whose
+    /// closure the walk cannot follow (`demo/Absent` is left out of the lookup).
+    fn listener(point: &str) -> (String, String) {
+        let name = format!("Listener{point}");
+        (
+            format!("demo/{name}.java"),
+            format!(
+                "package demo;\n\
+                 import org.spongepowered.asm.mixin.Mixin;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 @Mixin(targets = \"net.minecraft.world.level.block.Blocks\")\n\
+                 public class {name} {{\n\
+                   @Inject(method = \"<clinit>\", at = @At(\"{point}\"))\n\
+                   private static void listen(CallbackInfo ci) {{ demo.Absent.call(); }}\n\
+                 }}\n"
+            ),
+        )
+    }
+
+    /// lithium's `BlockPosMixin` shape (an `@Overwrite` of `above`), and a value-altering
+    /// handler on the constructor call that builds `BlockPos.ZERO`.
+    const POS_MIXINS: &[(&str, &str)] = &[
+        (
+            "demo/Above.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(targets = \"net.minecraft.core.BlockPos\")\n\
+             public class Above { @Overwrite public Object above() { return null; } }\n",
+        ),
+        (
+            "demo/ZeroArg.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             @Mixin(targets = \"net.minecraft.core.BlockPos\")\n\
+             public class ZeroArg {\n\
+               @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/core/BlockPos;<init>(III)V\"))\n\
+               private static int x(int x) { return 1; }\n\
+             }\n",
+        ),
+        (
+            "demo/VecInit.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.core.Vec3i\")\n\
+             public class VecInit {\n\
+               @Shadow private int x;\n\
+               @Inject(method = \"<init>(III)V\", at = @At(\"RETURN\"))\n\
+               private void init(int x, int y, int z, CallbackInfo ci) { this.x = 5; }\n\
+             }\n",
+        ),
+        (
+            "demo/StrengthHook.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\")\n\
+             public class StrengthHook {\n\
+               @Inject(method = \"strength\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private void strength(float f, CallbackInfo ci) {}\n\
+             }\n",
+        ),
+        (
+            "demo/BlockId.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\")\n\
+             public class BlockId {\n\
+               @Shadow Object id;\n\
+               @Unique public Object blockId() { return id; }\n\
+             }\n",
+        ),
+        (
+            "demo/MutableColor.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(targets = \"net.minecraft.world.level.material.MapColor\")\n\
+             public class MutableColor { @Shadow @Mutable @Final public static Object STONE; }\n",
+        ),
+        (
+            "demo/PlainsCancel.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(targets = \"net.minecraft.world.level.biome.Biomes\")\n\
+             public class PlainsCancel {\n\
+               @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true)\n\
+               private static void stop(CallbackInfo ci) {}\n\
+             }\n",
+        ),
+    ];
+
+    /// Compile `extra` with the stubs; `None` without javac.
+    fn classes(extra: &[(String, String)]) -> Option<BTreeMap<String, ClassFile>> {
+        let mut sources: Vec<(&str, &str)> = STUBS.to_vec();
+        sources.extend([COPPER_SOUND, WOOL_ARG, WOOL_INVOKE]);
+        sources.extend_from_slice(POS_MIXINS);
+        sources.extend(extra.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+        let compiled = javac("game-mixin-gate", &sources)?;
+        Some(
+            compiled
+                .values()
+                .map(|bytes| {
+                    let file = ClassFile::parse(bytes).unwrap();
+                    (file.name.to_string(), file)
+                })
+                .filter(|(name, _)| name != "demo/Absent")
+                .collect(),
+        )
+    }
+
+    /// A host whose selection is `mixins` (internal name, game target).
+    fn host(classes: &BTreeMap<String, ClassFile>, mixins: &[(&str, &str)]) -> StdHost {
+        let lookup = |name: &str| classes.get(name);
+        let rows = mixins
+            .iter()
+            .map(|(mixin, target)| SelectedRow {
+                mod_id: "demo".into(),
+                mixin: (*mixin).into(),
+                targets: vec![(*target).into()],
+            })
+            .collect();
+        let mut host = StdHost::new();
+        host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
+            rows, &lookup,
+        ))));
+        host
+    }
+
+    fn get(host: &mut StdHost, owner: &str, name: &str, descriptor: &str) -> (Value, usize) {
+        let before = host.unknown_host_call_count();
+        let value = host
+            .get_static(&MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            })
+            .unwrap();
+        (value, host.unknown_host_call_count() - before)
+    }
+
+    #[test]
+    fn no_selection_answers_and_a_pending_one_counts() {
+        let mut host = StdHost::new();
+        assert!(host.game_static_exact(BLOCKS, "WOOL", COLOR_DESC));
+        assert!(host.game_method_exact(PROPS, "strength", "(F)V"));
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.game_static_exact(BLOCKS, "WOOL", COLOR_DESC));
+        assert!(!host.game_static_exact(BLOCK_POS, "ZERO", "Lnet/minecraft/core/BlockPos;"));
+        assert!(!host.game_method_exact(PROPS, "strength", "(F)V"));
+        assert!(!host.game_class_exact("net/minecraft/world/level/block/ColorCollection"));
+    }
+
+    /// The facts pin the dataflow `debugify`'s expression must miss: the colour fields come from
+    /// `ColorCollection.registerBlocks`, `COPPER_CHEST` from `WeatheringCopperCollection`, and
+    /// none of them from `Blocks.register(BlockItemId, Properties)`.
+    #[test]
+    fn colour_field_facts_follow_the_clinit_dataflow() {
+        let wool = fact(BLOCKS, "WOOL").unwrap();
+        assert!(wool.producers.contains("<clinit>"));
+        let register_blocks = (
+            "net/minecraft/world/level/block/ColorCollection".to_owned(),
+            "registerBlocks".to_owned(),
+            "(Lnet/minecraft/world/level/block/ColorCollection;Lorg/apache/commons/lang3/function/TriFunction;Ljava/util/function/BiFunction;Ljava/util/function/Function;)Lnet/minecraft/world/level/block/ColorCollection;".to_owned(),
+        );
+        assert!(wool.calls.contains(&register_blocks));
+        for field in [
+            "BED",
+            "WOOL",
+            "WOOL_STAIRS",
+            "WOOL_SLAB",
+            "STAINED_GLASS",
+            "DYED_TERRACOTTA",
+            "STAINED_GLASS_PANE",
+            "CARPET",
+            "BANNER",
+            "WALL_BANNER",
+            "DYED_SHULKER_BOX",
+            "GLAZED_TERRACOTTA",
+            "CONCRETE",
+            "CONCRETE_STAIRS",
+            "CONCRETE_SLAB",
+            "CONCRETE_POWDER",
+            "DYED_CANDLE",
+            "DYED_CANDLE_CAKE",
+            "COPPER_CHEST",
+        ] {
+            let fact = fact(BLOCKS, field).unwrap_or_else(|| panic!("{field}"));
+            assert!(
+                !fact.calls.iter().any(|(_, name, desc)| name == "register"
+                    && desc.starts_with("(Lnet/minecraft/references/BlockItemId;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)")),
+                "{field}"
+            );
+            assert!(
+                !fact
+                    .reads
+                    .iter()
+                    .any(|(_, name, _)| name == "RAW_COPPER_BLOCK")
+            );
+        }
+        // `DYED_CANDLE_CAKE`'s lambdas read `CANDLE_CAKE`, built by its own `register` call.
+        let cake = fact(BLOCKS, "DYED_CANDLE_CAKE").unwrap();
+        assert!(cake.reads.iter().any(|(_, name, _)| name == "CANDLE_CAKE"));
+        assert!(
+            fact(BLOCK_POS, "ZERO").unwrap().super_producers
+                == [("net/minecraft/core/Vec3i".to_owned(), "<init>".to_owned())]
+        );
+        assert!(fact(BLOCKS, "STONE").is_none());
+    }
+
+    #[test]
+    fn a_clinit_handler_off_the_dataflow_keeps_the_colour_fields() {
+        let Some(classes) = classes(&[listener("TAIL"), listener("HEAD")]) else {
+            return;
+        };
+        // debugify's shape and registry-sync's TAIL shape: every answered `Blocks` static stands.
+        let host = host(
+            &classes,
+            &[("demo/CopperSound", BLOCKS), ("demo/ListenerTAIL", BLOCKS)],
+        );
+        for field in ["WOOL", "BED", "DYED_CANDLE_CAKE", "CONCRETE_POWDER"] {
+            assert!(host.game_static_exact(BLOCKS, field, COLOR_DESC), "{field}");
+        }
+        assert!(host.game_static_exact(
+            BLOCKS,
+            "COPPER_CHEST",
+            "Lnet/minecraft/world/level/block/WeatheringCopperCollection;"
+        ));
+        // A field without a fact table is class-level: debugify's handler counts it.
+        assert!(!host.game_static_exact(
+            BLOCKS,
+            "STONE",
+            "Lnet/minecraft/world/level/block/Block;"
+        ));
+        // The older class-level gates see debugify's injector too.
+        assert!(!host.pack_mixin_configs(BLOCKS).is_empty());
+    }
+
+    #[test]
+    fn a_clinit_handler_on_the_dataflow_counts_the_colour_fields() {
+        let Some(classes) = classes(&[listener("TAIL"), listener("HEAD")]) else {
+            return;
+        };
+        for mixin in ["demo/WoolArg", "demo/WoolInvoke"] {
+            let host = host(&classes, &[(mixin, BLOCKS)]);
+            assert!(
+                !host.game_static_exact(BLOCKS, "WOOL", COLOR_DESC),
+                "{mixin}"
+            );
+            // WOOL_STAIRS zips WOOL, so its dataflow holds the same call.
+            assert!(
+                !host.game_static_exact(BLOCKS, "WOOL_STAIRS", COLOR_DESC),
+                "{mixin}"
+            );
+        }
+        // The expression names `BlockItemIds.WOOL`: BED's dataflow reads `BlockItemIds.BED`, but
+        // it calls `registerBlocks` too, so it counts as well.
+        let wool_arg = host(&classes, &[("demo/WoolArg", BLOCKS)]);
+        assert!(!wool_arg.game_static_exact(BLOCKS, "BED", COLOR_DESC));
+        // A handler the walk cannot follow, before the stores: counted.
+        let head = host(&classes, &[("demo/ListenerHEAD", BLOCKS)]);
+        assert!(!head.game_static_exact(BLOCKS, "WOOL", COLOR_DESC));
+    }
+
+    #[test]
+    fn block_pos_zero_counts_under_a_handler_on_its_constructor() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let zero = "Lnet/minecraft/core/BlockPos;";
+        let mut plain = host(&classes, &[("demo/Above", BLOCK_POS)]);
+        let (value, counted) = get(&mut plain, BLOCK_POS, "ZERO", zero);
+        assert_eq!(counted, 0);
+        assert!(matches!(&value, Value::Host(h) if h.static_root() == Some("BlockPos.ZERO")));
+        for (mixin, target) in [
+            ("demo/ZeroArg", BLOCK_POS),
+            ("demo/VecInit", "net/minecraft/core/Vec3i"),
+        ] {
+            let mut mixed = host(&classes, &[(mixin, target)]);
+            let (value, counted) = get(&mut mixed, BLOCK_POS, "ZERO", zero);
+            assert_eq!(counted, 1, "{mixin}");
+            assert!(
+                !matches!(&value, Value::Host(h) if h.static_root().is_some()),
+                "{mixin}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_statics_count_under_a_mixin_on_their_class() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let biomes = "net/minecraft/world/level/biome/Biomes";
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        let map_color = "net/minecraft/world/level/material/MapColor";
+        let color = "Lnet/minecraft/world/level/material/MapColor;";
+        let mut plain = StdHost::new();
+        assert_eq!(get(&mut plain, biomes, "PLAINS", key).1, 0);
+        assert_eq!(get(&mut plain, map_color, "STONE", color).1, 0);
+        let mut mixed = host(
+            &classes,
+            &[
+                ("demo/PlainsCancel", biomes),
+                ("demo/MutableColor", map_color),
+            ],
+        );
+        assert_eq!(get(&mut mixed, biomes, "PLAINS", key).1, 1);
+        // A @Mutable shadow alone has no injector, so only the new gate sees it.
+        assert!(mixed.pack_mixin_configs(map_color).is_empty());
+        assert_eq!(get(&mut mixed, map_color, "STONE", color).1, 1);
+        // Class-level: every captured field of a mixed class counts, not only the one named.
+        assert_eq!(get(&mut mixed, biomes, "SUNFLOWER_PLAINS", key).1, 1);
+        assert_eq!(get(&mut mixed, map_color, "GRASS", color).1, 1);
+        // Another class's captured fields stand.
+        assert_eq!(
+            get(
+                &mut mixed,
+                "net/minecraft/world/level/levelgen/presets/WorldPresets",
+                "NORMAL",
+                key
+            )
+            .1,
+            0
+        );
+    }
+
+    #[test]
+    fn a_setter_handler_counts_the_setter_and_the_builder() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let strength = format!("(F)L{PROPS};");
+        let unique = host(&classes, &[("demo/BlockId", PROPS)]);
+        assert!(unique.game_method_exact(PROPS, "strength", &strength));
+        assert!(unique.game_class_exact(PROPS));
+        let mut hooked = host(&classes, &[("demo/StrengthHook", PROPS)]);
+        assert!(!hooked.game_method_exact(PROPS, "strength", &strength));
+        assert!(hooked.game_method_exact(
+            PROPS,
+            "sound",
+            "(Lnet/minecraft/world/level/block/SoundType;)V"
+        ));
+        let mut deltas = Vec::new();
+        for host in [&mut StdHost::new(), &mut hooked] {
+            let receiver = Value::Ref(Some("block-properties#gate".into()));
+            let call = |name: &str, descriptor: &str| MethodRef {
+                owner: PROPS.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            host.property_builder_call(&call("<init>", "()V"), &receiver, &[])
+                .unwrap();
+            let before = host.unknown_host_call_count();
+            let answer = host
+                .property_builder_call(
+                    &call("strength", &strength),
+                    &receiver,
+                    &[Value::Float(1.5)],
+                )
+                .unwrap();
+            assert_eq!(answer, Some(receiver.clone()));
+            deltas.push(host.unknown_host_call_count() - before);
+        }
+        assert_eq!(deltas[1], deltas[0] + 1);
+        assert!(
+            !hooked
+                .block_property_builders
+                .contains_key("block-properties#gate")
+        );
+    }
+
+    #[test]
+    fn expression_targets_need_only_defined_names() {
+        let def = |id: &str, method: &str| Annotation {
+            descriptor: DEFINITION.into(),
+            values: [
+                ("id", AnnotationValue::String(id.into())),
+                (
+                    "method",
+                    AnnotationValue::Array(vec![AnnotationValue::String(method.into())].into()),
+                ),
+            ]
+            .into(),
+        };
+        let expr = |text: &str| Annotation {
+            descriptor: EXPRESSION.into(),
+            values: [(
+                "value",
+                AnnotationValue::Array(vec![AnnotationValue::String(text.into())].into()),
+            )]
+            .into(),
+        };
+        let call = def("f", "La/B;f(I)V");
+        assert!(expression_targets(&[call.clone(), expr("f(?)")]).is_some_and(|t| t.len() == 1));
+        for text in [
+            "f(1)",
+            "f(?) + 1",
+            "g(?)",
+            "?",
+            "new f(?)",
+            "f(@(?))",
+            "this.f(?)",
+        ] {
+            assert!(
+                expression_targets(&[call.clone(), expr(text)]).is_none(),
+                "{text}"
+            );
+        }
+        assert!(Target::parse("Lnet/a/B;<init>(III)V", false).is_some());
+        assert!(Target::parse("Lnet/a/B;*", false).is_none());
+        assert!(Target::parse("net.a.B.f", false).is_none());
+    }
+
+    /// Review P3-4: a handle with a payload never becomes a static root, in any build.
+    #[test]
+    fn a_static_root_never_replaces_other_provenance() {
+        let pig = HostRef::vanilla_entity_type("minecraft:pig").unwrap();
+        assert!(pig.with_static_root("X").is_none());
+        let plain = HostRef::new(
+            crate::HostKind::GameRegistryObject,
+            "game/block/minecraft:stone".into(),
+        );
+        assert_eq!(
+            plain.with_static_root("X").unwrap().static_root(),
+            Some("X")
+        );
+    }
+}

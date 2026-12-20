@@ -218,7 +218,68 @@ impl StdHost {
     }
 }
 
+/// Every `public static final TagKey` of the 20 26.3 `net.minecraft.tags.*Tags` classes
+/// (857 rows: simple class name, field, registry id, tag location), from the w1220-p1b offline
+/// capture (JDK 25.0.5 after `Bootstrap.bootStrap`, under `unshare -rn`). The capture checked for
+/// every field: exactly `TagKey`, no field aliases another, `TagKey.create(registry, location)`
+/// returns that very object (interned), the registry key is the `Registries` field's own object
+/// in `minecraft:root`, and `hashCode() == 31 * identityHashCode(registry) + location.hashCode()`.
+const TAG_KEYS: &str = crate::runtime::vendored_tag_keys_26_3_tsv::VENDORED_DATA;
+
+/// The registry id and tag location of `net.minecraft.tags.<class>.<field>`, from [`TAG_KEYS`].
+fn captured_tag(owner: &str, field: &str) -> Option<(&'static str, &'static str)> {
+    let class = owner.strip_prefix("net/minecraft/tags/")?;
+    TAG_KEYS.lines().find_map(|line| {
+        let mut row = line.split('\t');
+        (row.next()? == class && row.next()? == field).then_some(())?;
+        Some((row.next()?, row.next()?))
+    })
+}
+
+/// Whether `(registry, location)` is one of the captured static tag fields.
+fn is_captured_tag(registry: &str, location: &str) -> bool {
+    TAG_KEYS.lines().any(|line| {
+        let mut row = line.split('\t').skip(2);
+        row.next() == Some(registry) && row.next() == Some(location)
+    })
+}
+
+impl StdHost {
+    /// For `TagKey#hashCode`: a named tag's registry key (`Registries.<X>`, the `minecraft:root` key
+    /// of its registry) and its location's `Identifier.hashCode()`, or `None` for an unnamed tag.
+    ///
+    /// 26.3 `TagKey` is a record whose `hashCode` is the `ObjectMethods` bootstrap over
+    /// `(registry, location)`: `31 * registry.hashCode() + location.hashCode()`. `ResourceKey`
+    /// declares no `hashCode` (identity), and `Identifier.hashCode` is
+    /// `31 * namespace.hashCode() + path.hashCode()` (javap; c2me's `@Overwrite` on `Identifier`
+    /// replaces only `toString`). The registry key's identity hash exists only in the JVM, so the
+    /// caller combines it with this location hash.
+    pub fn tag_hash_parts(value: &Value) -> Option<(Value, i32)> {
+        let (key_registry, key_location, location) = host_ids::tag_key_parts(value)?;
+        if key_registry != "minecraft:root" {
+            return None;
+        }
+        let (namespace, path) = location.split_once(':')?;
+        let hash = 31i32
+            .wrapping_mul(java_string_hash(namespace))
+            .wrapping_add(java_string_hash(path));
+        Some((host_ids::registry_key_of(&key_location), hash))
+    }
+}
+
+/// `String.hashCode()`: `h = 31 * h + c` over the UTF-16 code units, wrapping.
+pub(crate) fn java_string_hash(text: &str) -> i32 {
+    text.encode_utf16().fold(0i32, |h, unit| {
+        h.wrapping_mul(31).wrapping_add(i32::from(unit))
+    })
+}
+
 pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location: &str) -> bool {
+    // Every captured `*Tags` field: the class's static final field keeps the interned key
+    // strongly reachable once read, and a later `TagKey.create` of the same pair interns to it.
+    if key_registry == "minecraft:root" && is_captured_tag(key_location, location) {
+        return true;
+    }
     // `BlockItemTags` is initialized during bootstrap (bootstrap_clinit_order_26_3), so its
     // records keep their interned keys strongly reachable for the whole run.
     if key_registry == "minecraft:root"
@@ -256,6 +317,21 @@ pub(crate) fn is_static_tag_key(key_registry: &str, key_location: &str, location
     ENTITY_TYPE_TAG_NAMES
         .iter()
         .any(|name| name.eq_ignore_ascii_case(path))
+}
+
+/// A captured `net.minecraft.tags.*Tags` field ([`TAG_KEYS`]): the interned key. Read only
+/// through `StdHost::captured_vanilla_static`, which first checks the launch's selected game
+/// Mixins (`game_mixin_gate`); [`static_field`] never answers these fields itself.
+pub(crate) fn captured_tag_static(r: &MethodRef) -> Option<Value> {
+    if r.descriptor != format!("L{TAG_KEY};") {
+        return None;
+    }
+    let (registry, location) = captured_tag(&r.owner, &r.name)?;
+    Some(host_ids::tag_key(
+        &host_ids::registry_key_of(registry),
+        &host_ids::identifier_of_text(location),
+        Some(location.to_owned()),
+    ))
 }
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
@@ -526,5 +602,61 @@ mod block_item_tag_tests {
         for name in ["NOT_A_FIELD", "", "buttons"] {
             assert!(StdHost::block_item_tag(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod captured_tag_tests {
+    use super::*;
+
+    fn read(owner: &str, field: &str) -> Option<Value> {
+        captured_tag_static(&MethodRef {
+            owner: owner.into(),
+            name: field.into(),
+            descriptor: format!("L{TAG_KEY};"),
+        })
+    }
+
+    /// w1220-p1b: every captured `*Tags` field is its interned key, pinned, with 26.3's record
+    /// hash parts.
+    #[test]
+    fn captured_tags_are_the_interned_keys_with_their_record_hash() {
+        assert_eq!(TAG_KEYS.lines().count(), 857);
+        let dragon = read("net/minecraft/tags/BlockTags", "DRAGON_IMMUNE").unwrap();
+        assert_eq!(
+            host_ids::tag_key_parts(&dragon),
+            Some((
+                "minecraft:root".into(),
+                "minecraft:block".into(),
+                "minecraft:dragon_immune".into()
+            ))
+        );
+        assert!(is_static_tag_key(
+            "minecraft:root",
+            "minecraft:block",
+            "minecraft:dragon_immune"
+        ));
+        assert!(!is_static_tag_key(
+            "minecraft:root",
+            "minecraft:block",
+            "minecraft:no_such_tag"
+        ));
+        assert!(read("net/minecraft/tags/BlockTags", "NO_SUCH_FIELD").is_none());
+        assert!(read("net/minecraft/tags/ItemTags", "BOATS").is_some());
+        // `String.hashCode` (JDK 25): "minecraft" 695073197, "dragon_immune" -1816395729.
+        assert_eq!(java_string_hash("minecraft"), 695073197);
+        assert_eq!(java_string_hash("dragon_immune"), -1816395729);
+        let (registry, hash) = StdHost::tag_hash_parts(&dragon).unwrap();
+        assert_eq!(registry, host_ids::registry_key_of("minecraft:block"));
+        assert_eq!(hash, -1743963102);
+        // `static_field` itself never answers a captured field: only the gated path does.
+        assert!(
+            static_field(&MethodRef {
+                owner: "net/minecraft/tags/BlockTags".into(),
+                name: "DRAGON_IMMUNE".into(),
+                descriptor: format!("L{TAG_KEY};"),
+            })
+            .is_none()
+        );
     }
 }

@@ -144,6 +144,7 @@ mod game_block_classes;
 mod game_codec_fields;
 mod game_codecs;
 mod game_hooks;
+mod game_mixin_gate;
 mod game_object;
 mod game_rules;
 mod gson_fromjson;
@@ -296,6 +297,7 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
+pub use game_mixin_gate::{GameMixins, SelectedMixin, SelectedRow, Selection};
 pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
 pub mod mixin_handlers;
@@ -3048,6 +3050,11 @@ pub trait Host {
     fn is_neoforge_game_classes(&self) -> bool {
         false
     }
+    /// Whether the constants `game_enum_constants` lists for `owner` stand under the launch's
+    /// selected game Mixins (`game_mixin_gate`, w1220-p1b). A host without a selection: true.
+    fn game_enum_exact(&self, _owner: &str) -> bool {
+        true
+    }
 
     /// Record the run's loader game-class numbering when the caller did not explicitly set it
     /// via [`StdHost::with_neoforge_game_classes`].
@@ -4878,6 +4885,9 @@ pub struct StdHost {
     /// the pack's loader hands them over ([`Self::with_pack_mixin_targets`]), since this jar's
     /// own run never links a jar that depends on it.
     pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
+    /// The launch's selected game-target Mixins (`game_mixin_gate`, w1220-p1b): what the
+    /// captured vanilla answers check before they answer.
+    game_mixins: std::sync::Arc<game_mixin_gate::GameMixins>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     /// A complete verified declaration belongs to the original JVM object.
@@ -5417,6 +5427,7 @@ impl StdHost {
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
+            game_mixins: Default::default(),
             block_state_properties: BTreeMap::new(),
             jvm_block_owners: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
@@ -10136,6 +10147,30 @@ impl StdHost {
         match r.owner.as_str() {
             ITEM_PROPERTIES_CLASS | BLOCK_PROPERTIES_CLASS => {
                 let item = r.owner == ITEM_PROPERTIES_CLASS;
+                // w1220-p1b (review P2-1): a selected game Mixin that may run in or reshape this
+                // builder method makes it code real Fabric runs and Decaf does not
+                // (`game_mixin_gate`). The call is counted and the builder loses its row, so
+                // every later call on it is counted too (review15 F1).
+                if !self.game_method_exact(&r.owner, &r.name, &r.descriptor) {
+                    if item {
+                        self.item_property_builders.remove(marker);
+                    } else {
+                        self.block_property_builders.remove(marker);
+                    }
+                    let counted = self.unknown_host_call(r)?;
+                    let returns_self = r.descriptor.ends_with(if item {
+                        ITEM_PROPERTIES_DESC
+                    } else {
+                        BLOCK_PROPERTIES_DESC
+                    });
+                    return Ok(Some(if r.name == "<init>" {
+                        Value::Void
+                    } else if returns_self {
+                        receiver.clone()
+                    } else {
+                        counted
+                    }));
+                }
                 if item {
                     // `Item$Properties.<init>` (`server-26.3.jar` offsets 13..17):
                     // `this.requiredFeatures = FeatureFlags.VANILLA_SET`.
@@ -11915,6 +11950,10 @@ impl Host for StdHost {
         self.neoforge_game_classes.unwrap_or(false)
     }
 
+    fn game_enum_exact(&self, owner: &str) -> bool {
+        self.enum_constants_exact(owner)
+    }
+
     fn set_neoforge_game_classes_if_unset(&mut self, neoforge: bool) {
         if self.neoforge_game_classes.is_none() {
             self.neoforge_game_classes = Some(neoforge);
@@ -12157,6 +12196,11 @@ impl Host for StdHost {
         if let Some(value) = vanilla_static::static_field(r) {
             return Ok(value);
         }
+        // w1220-p1b: the captured `*Tags` and worldgen `ResourceKey` statics, while no selected
+        // game Mixin may change them (`game_mixin_gate`); counted otherwise.
+        if let Some(value) = self.captured_vanilla_static(r) {
+            return value;
+        }
         if let Some(value) = vanilla_values::static_field(r) {
             return Ok(value);
         }
@@ -12167,7 +12211,8 @@ impl Host for StdHost {
             ) || matches!(r.name.as_str(), "ICE" | "WATER")
                 || (!self.is_neoforge_game_classes()
                     && !self.linked_classes.contains_key(&r.owner)
-                    && self.pack_mixin_configs(&r.owner).is_empty()))
+                    && self.pack_mixin_configs(&r.owner).is_empty()
+                    && self.game_static_exact(&r.owner, &r.name, &r.descriptor)))
         {
             return Ok(value);
         }
@@ -12180,15 +12225,15 @@ impl Host for StdHost {
         if r.owner == "net/minecraft/core/BlockPos"
             && r.name == "ZERO"
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
-        {
+            && self.game_static_exact(&r.owner, &r.name, &r.descriptor)
             // `BlockPos.<clinit>` stores one `new BlockPos(0, 0, 0)`; every read is that
             // object (w1220-p1 capture: `ZERO.immutable() == ZERO`, a fresh equal position
             // is a distinct object, `ZERO != Vec3i.ZERO`). The key keeps `equals`,
             // `hashCode` and the coordinates field-based; the root proves `==`.
-            return Ok(game_object::static_server_value(
-                "block-pos/0,0,0".into(),
-                "BlockPos.ZERO",
-            ));
+            && let Some(value) =
+                game_object::static_server_value("block-pos/0,0,0".into(), "BlockPos.ZERO")
+        {
+            return Ok(value);
         }
         if let Some(value) = vanilla_entity_types::static_field(r) {
             return Ok(value);
@@ -12370,6 +12415,7 @@ impl Host for StdHost {
         if r.descriptor == format!("L{};", r.owner)
             && game_enum_constants(&r.owner)
                 .is_some_and(|constants| constants.contains(&r.name.as_str()))
+            && self.game_enum_exact(&r.owner)
         {
             return Ok(Value::Ref(Some(format!("enum/{}/{}", r.owner, r.name))));
         }
@@ -37961,7 +38007,7 @@ impl<H: Host> Runtime<'_, H> {
             return Some(self.new_array_value(&format!("[L{};", r.owner), values));
         }
         let constants = game_enum_constants(&r.owner)?;
-        if r.descriptor != format!("()[L{};", r.owner) {
+        if r.descriptor != format!("()[L{};", r.owner) || !self.host.game_enum_exact(&r.owner) {
             return None;
         }
         let values = constants
@@ -72056,6 +72102,8 @@ mandatory = true
 mod ma3_tests;
 
 // Data files the runtime embeds, as the Rust source a Sunrise package carries (tools/vendor.py).
+#[path = "block_collection_ids_26_3.txt.rs"]
+mod vendored_block_collection_ids_26_3_txt;
 #[path = "block_color_collections_26_3.tsv.rs"]
 mod vendored_block_color_collections_26_3_tsv;
 #[path = "block_item_tags_26_3.tsv.rs"]
@@ -72064,6 +72112,8 @@ mod vendored_block_item_tags_26_3_tsv;
 mod vendored_bootstrap_clinit_order_26_3_txt;
 #[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
 mod vendored_bootstrap_clinit_order_26_3_client_txt;
+#[path = "clinit_inputs_26_3.tsv.rs"]
+mod vendored_clinit_inputs_26_3_tsv;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
 #[path = "game_rules_dedicated_oracle.tsv.rs"]
@@ -72090,10 +72140,14 @@ mod vendored_nested_jars_cases_txt;
 mod vendored_nested_jars_java25_txt;
 #[path = "nested_jars_predicate_java25.txt.rs"]
 mod vendored_nested_jars_predicate_java25_txt;
+#[path = "resource_keys_26_3.tsv.rs"]
+mod vendored_resource_keys_26_3_tsv;
 #[path = "review579_nested_real_java25.txt.rs"]
 mod vendored_review579_nested_real_java25_txt;
 #[path = "sound_types_26_3.tsv.rs"]
 mod vendored_sound_types_26_3_tsv;
+#[path = "tag_keys_26_3.tsv.rs"]
+mod vendored_tag_keys_26_3_tsv;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]
