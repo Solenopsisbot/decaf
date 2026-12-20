@@ -20,10 +20,18 @@
 //! game bytecode to tell which members `<clinit>` reaches. The cost is a few
 //! counted constants on classes with unrelated hooks.
 //!
-//! What this does not see: a Mixin into a *different* game class that the
-//! hooked owner's `<clinit>` calls (an `ExtraCodecs` helper, say). That
-//! needs the 26.3 call closure of each modelled `<clinit>`, which the opt-in
-//! game-file-effects proofs carry and the default launch does not.
+//! What this does not see:
+//!
+//! * a Mixin into a *different* game class that the hooked owner's
+//!   `<clinit>` calls (an `ExtraCodecs` helper, say). That needs the 26.3
+//!   call closure of each modelled `<clinit>`, which the opt-in
+//!   game-file-effects proofs carry and the default launch does not;
+//! * reads made before the HotSpot loader's `Plan::open`: the resolve-time
+//!   bootstrap pass (`bootstrap_mixins.rs`) and the interpreted config
+//!   plugins keep the vanilla models. Marking those unknown refuses the 198
+//!   pack at bettercombat's `DataComponents.<clinit>` TAIL callback, which
+//!   reads `Identifier.CODEC`; an exact gate there needs a superset of the
+//!   declared Mixin targets (plugins' `getMixins` included) at resolve time.
 //!
 //! The selection comes from Java (`Configs.gameFileHooks`, the same selectors
 //! the game-file-effects audit uses) after Mixin selected every config.

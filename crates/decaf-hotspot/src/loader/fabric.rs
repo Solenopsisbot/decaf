@@ -1524,10 +1524,12 @@ fn resolve(
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The bootstrap injectors and the interpreted config plugins below run
-    // before Mixin's selection is known: no codec constant of a game class is
-    // vanilla's for sure (horizon-native-java clinit_hooks.rs). Plan::open
-    // installs the selection once Mixin made it.
-    host.set_clinit_hooks(horizon_native_java::clinit_hooks::ClinitHooks::Unknown);
+    // before Mixin's selection is known, and they still read the vanilla codec
+    // models (clinit_hooks.rs, "Residual"): hiding every codec constant here
+    // refuses the 198 pack at its one running bootstrap callback
+    // (bettercombat's DataComponents TAIL reads Identifier.CODEC). Plan::open
+    // sets the gate unknown for the JVM's selection and installs the
+    // selection once Mixin made it.
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
