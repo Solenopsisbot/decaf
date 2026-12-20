@@ -515,7 +515,9 @@ impl StdHost {
         let from = self.accounted_registrations.min(recorded);
         // w1220 P5 review (P1-2): rows recorded before enforcement stay unanswered, so the
         // first enforced answer judges them too (a bootstrap injector's registrations).
-        if !self.registration_effects_enforced {
+        // w1220 P5 review (P1-1): the bootstrap pass's rows wait for the embedder's Mixin
+        // selection, which real Fabric runs before them (`game_mixin_hooks.rs`).
+        if !self.registration_effects_enforced || self.awaiting_selection {
             return false;
         }
         if from == recorded {

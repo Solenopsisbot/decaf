@@ -5056,6 +5056,9 @@ pub struct StdHost {
     /// w1220 P5 review (P1-1): the file epoch the bootstrap pass set, held past the embedder's
     /// Mixin selection, which real Fabric runs first (`StdHost::defer_file_epoch_past_selection`).
     deferred_file_epoch: Option<(MethodRef, OperandTier)>,
+    /// w1220 P5 review (P1-1, P1-2): between the bootstrap pass and the end of the embedder's
+    /// Mixin selection; registrations recorded so far wait for their verdict.
+    awaiting_selection: bool,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5569,6 +5572,7 @@ impl StdHost {
             game_mixin_hooks: Default::default(),
             game_mixin_hooks_enforced: false,
             deferred_file_epoch: None,
+            awaiting_selection: false,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -73008,6 +73012,42 @@ mandatory = true
             "an epoch from before the pass stays"
         );
         assert!(before.io_file_unknown("/"));
+    }
+
+    /// w1220 P5 review (P1-1, P1-2): registrations the bootstrap pass recorded get no verdict
+    /// while the embedder's selection runs, and get one, from the pending door, once it is
+    /// done.
+    #[test]
+    fn p5_bootstrap_registrations_wait_for_selection() {
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.registrations.push(RegistryEntry {
+            registry: "minecraft:block".into(),
+            id: "demo:bootstrap_block".into(),
+            value: Value::Host(HostRef::new(HostKind::JarObject, "demo/Block#1")),
+            declaration: None,
+        });
+        assert!(
+            !host.defer_file_epoch_past_selection(false),
+            "no epoch to hold"
+        );
+        host.enforce_registration_effects();
+        let mut session = crate::runtime::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::runtime::hotspot_api::Routes::default()),
+        );
+        session.enter().account_pending_registration_effects();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (false, None),
+            "selection reads the files before bootstrap"
+        );
+        session.enter().apply_deferred_file_epoch();
+        session.enter().account_pending_registration_effects();
+        assert!(
+            session.enter().file_epoch().0,
+            "the block's listeners once selection is done"
+        );
     }
 
     /// w1220 P5 review (P1-1): a bootstrap callback counted instead of run sets the epoch on
