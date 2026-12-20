@@ -266,8 +266,8 @@ public final class EdgeScan {
                             why.add("mutable static " + fowner + "." + field.name().stringValue());
                         }
                         // A final static holding a mutable object (the I1 review's P2-4(a)) is not
-                        // an edge: EntryReach's per-entry rule decides it (read-only arrays,
-                        // immutable types, confined classes), and only entries it opens are routed.
+                        // an edge: EntryReach's per-entry rule decides it (a primitive, or a
+                        // confined class), and only entries it opens are routed.
                         // Instance fields need no rule here or there: every mod object island code
                         // holds was made by island code (host values never convert into mod objects).
                     }

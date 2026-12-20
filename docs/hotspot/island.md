@@ -331,7 +331,7 @@ I2 makes the seam above real, on the host and bridge side, and replaces I1's per
 rule with a per-entry rule that opens the shape entries on the 198-jar pack. Code:
 `horizon-native-java/src/voxel_shape_gate.rs` (the route, the report, value conversion),
 `decaf-hotspot/src/bridge/island.rs` (the door), `java/decaf/rt/island/` (`EntryReach`,
-`ReadOnlyStatics`, `Confinement`, `IslandCalls`). Measurements and history:
+`Confinement`, `IslandCalls`). Measurements and history:
 `hj-scratch/i2-island-shapes/REPORT.md`.
 
 ### The route
@@ -355,10 +355,51 @@ anything but Model as Count, so an Island route that reaches them counts. The ol
 `IslandCalls.publish(island)` installs the island for the door and records its status, key,
 classes and open entries in the host once, through `Bridge.islandReport`
 (`StdHost::set_island_report` refuses a second report). Without a report every blocked shape call
-counts. **Nothing calls `publish` in a launch yet**: `Island.build` needs the player's game jar,
-and the declared launch never names its path (the presented install leaves it unplaced,
-`builtin_roots`). Making the launch declare it (and fold the island key into the launch key) is the
-remaining launch-integration step.
+counts. A launch publishes once it declares the game jar (below).
+
+### Launch integration
+
+A launch declares the player's game jar with `--fabric-game-jar PATH`: the vanilla 26.3 server
+bundler (`server.jar`) or its inner jar. `FabricConfig` reads and hashes it once. Its path, size
+and SHA-256 go in the report (`fabric_game_jar`), and its size and SHA-256 go in the launch's
+cache key (`FabricConfig::cache_key`, which keys `FabricClassLoader`'s rewrite cache). The path
+is left out of the key: no answer depends on where the file lies, and `GameJar.open` hashes the
+inner jar again after copying it out of the bundler, against the declaration's pin. Only a server
+launch builds an island. A client launch runs the client jar, whose classes nothing has compared,
+so its report says CLOSED with that reason, and its shape calls count as without an island.
+
+The steps (`decaf-hotspot/src/loader/island.rs`, `java/decaf/rt/island/LaunchIsland.java`):
+
+1. `loader::island::declare`, before `Entrypoints.open`, hands over the declaration
+   (`data/island/shapes-26.3.txt`), the jar, the player's cache directory
+   (`DECAF_CACHE_DIR/island`, else `~/.cache/decaf/hotspot/island`), the resolver class path
+   (`DECAF_FABRIC_RESOLVER_CP`, Fabric's own class-tweaker reader), the declared config files
+   (`config/NAME` and SHA-256) and the config key. A launch without a jar resets instead.
+2. `FabricClassLoader` calls `LaunchIsland.prepare` before it opens Mixin. That runs
+   `Island.prepare` with every class tweaker the launch's jars declare, in jar order (the order
+   `Tweaks.read` merges them in). It binds the island to the loader: mod classes come from the
+   launch's own jars, and the parent is the loader's parent. Mixin then opens in island mode, so
+   the weaver keeps the selected Mixins on island classes (with the I1 review's P2-1
+   bookkeeping) and reads their tweaked jar bytes.
+3. `Entrypoints.open` calls `LaunchIsland.build` after the weaver's config selection (plugins
+   included) and before entrypoint slot 0. `Island.build` gets the weaver's audit rows and
+   `Declared`. That holds:
+   - the selection: Decaf's own `selected_mixins_targeting` per island class, through
+     `Bridge.islandSelection`, so the weaver's applied set is checked against Decaf's computation,
+     not a hand list;
+   - each selected Mixin's config plugin (`Weaving.plugins`, null when unknown, which closes);
+   - the declared config files;
+   - the launch key: config key, side, and every class-path jar by content, in order;
+   - the mod files: every class and text resource of every class-path jar (`PackFiles`). Fabric
+     puts each selected nested jar on the class path itself, so nested jars are not opened again.
+4. `IslandCalls.publish` then records status, key, classes and open entries in the host. The
+   report's `island` says what happened: status, key, classes, open entries, prepare and build
+   time, reasons, and the island's own report lines.
+
+Nothing here refuses a launch. A missing cache directory, an unreadable or wrong jar, a missing
+tweaker, a build failure: each closes the island with its reason, and every shape call counts as
+P9 counts it. The woven island classes are not cached. Each server launch builds them again from
+the player's jar, on the player's machine.
 
 ### The door (`bridge/island.rs`)
 
@@ -406,9 +447,11 @@ reads state the launch may not share. The walk:
 - forbids an edge, a neighbour, a handler edge, a counted slice member, a library callback into a
   mod, and a mod static unless it is **confined** (a reached mod class named only by island-only
   code, with no string, package string or text resource naming it: its statics are island state),
-  **final and immutable** (primitives, `IMMUTABLE_JDK`, immutable island types), or a **final
-  primitive or `String` array proven read-only** (`ReadOnlyStatics`: a whole-pack slot-level
-  scan of array copies; created only in its own `<clinit>`).
+  or a **final primitive**. A final reference of an unconfined class never qualifies, however
+  immutable its contents look. Round 1 also opened final statics of immutable types (`String`,
+  boxed values, final island records) and final arrays a whole-pack scan proved read-only; the
+  revert proofs showed neither opened an entry on the 198 that confinement did not already open,
+  so round 2 dropped both to shrink the rule.
 
 `decaf.island.explain=<entry key>` prints a path for every blocker. `decaf.island.entryRule=off`
 (revert proofs only) turns the rule off.
@@ -427,3 +470,7 @@ reads state the launch may not share. The walk:
   the value conversions.
 - `bridge::bench::tests::island_report_once_and_models_keep_open_calls`: the report native, once,
   and Model answers unchanged with a report recorded.
+- `fabric_config::tests::a_declared_game_jar_keys_the_launch_by_its_bytes`: the declared jar is in
+  the report and keys the launch by its bytes alone.
+- The 198 CLI launch with `--fabric-game-jar` runs on the player's machine only, since the jar never
+  leaves it (`hj-scratch/i2-island-shapes/REPORT.md`).

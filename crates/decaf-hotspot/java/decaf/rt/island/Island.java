@@ -75,8 +75,6 @@ public final class Island implements Closeable {
     private final Map<String, Set<String>> flagged = new TreeMap<>();
     /** Every entry's verdict ({@link EntryReach}), by entry key; empty until the rules all ran. */
     private final Map<String, EntryReach.Verdict> verdicts = new TreeMap<>();
-    /** Read-only array statics over the whole pack, filled by {@link #checkOutsideWrites}. */
-    private final ReadOnlyStatics readOnly = new ReadOnlyStatics();
     /** Which reached mod classes are confined to the island, filled by {@link #checkOutsideWrites}; null until then. */
     private Confinement confinement;
     /** How long the I2 passes took, for the report. */
@@ -186,7 +184,7 @@ public final class Island implements Closeable {
      * One file of a mod jar of the launch (nested jars included, at any depth): every class file
      * ({@code path} ends {@code .class}) and every text resource ({@code fabric.mod.json}, Mixin
      * configs, {@code META-INF/services}, other configuration). I2 reads them once per build for
-     * writes to island state, read-only array statics and confinement.
+     * writes to island state and confinement.
      */
     public record PackFile(String path, byte[] bytes) {}
 
@@ -436,22 +434,6 @@ public final class Island implements Closeable {
         Set<String> candidates = new TreeSet<>();
         if (edges != null) for (String c : edges.reached()) if (!edges.edges().contains(c)) candidates.add(c.replace('.', '/'));
         confinement = new Confinement(candidates);
-        // The read-only pass only needs the array statics the reached mod classes declare.
-        Set<String> arrays = new TreeSet<>();
-        for (String c : candidates) {
-            try {
-                byte[] b = loader.wovenMod(c.replace('/', '.'));
-                if (b == null) continue;
-                for (var f : CF.parse(b).fields()) {
-                    if ((f.flags().flagsMask() & java.lang.classfile.ClassFile.ACC_STATIC) != 0 && f.fieldType().stringValue().startsWith("[")) {
-                        arrays.add(f.fieldName().stringValue() + ":" + f.fieldType().stringValue());
-                    }
-                }
-            } catch (IOException | RuntimeException e) {
-                // Unreadable here means EntryReach cannot read it either; its statics stay unproven.
-            }
-        }
-        readOnly.interest(arrays);
         Set<String> guardNames = new TreeSet<>();
         for (String guard : set.guards) guardNames.add(guard.substring(guard.lastIndexOf('.') + 1));
         declared.modFiles().forEach(file -> scanPackFile(file, weaving, targetsOf, guardNames));
@@ -477,7 +459,6 @@ public final class Island implements Closeable {
                 && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.'))));
         confinement.classFile(model, islandOnly);
         if (unapplied) return; // not applied on this side
-        readOnly.scan(model); // the per-entry rule's read-only array statics (EntryReach#modStatic)
         boolean insideIsland = mixinTargets != null && !mixinTargets.isEmpty()
                 && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.')));
         // Reads are harmless (they see the launch's value, the island's model assumes it); only
@@ -565,14 +546,9 @@ public final class Island implements Closeable {
         for (String c : edges.reached()) seeds.add(c.replace('.', '/'));
         Set<String> mods = new TreeSet<>();
         for (String c : edges.reached()) if (!edges.edges().contains(c)) mods.add(c.replace('.', '/'));
-        // The island's own (woven) copy of each reached mod class may hold Mixin code the jars do not.
-        for (String m : mods) {
-            ClassModel woven = classes.apply(m);
-            if (woven != null) readOnly.scan(woven);
-        }
         Confinement confined = confinement;
         EntryReach reach = new EntryReach(classes, outsideGame, ENTRY_RULE_OFF ? Map.of() : flagged, seeds,
-                mods::contains, readOnly, c -> confined != null && confined.confined(c), CONVERTED, ENTRY_RULE_OFF);
+                mods::contains, c -> confined != null && confined.confined(c), CONVERTED, ENTRY_RULE_OFF);
         List<String> owners = new java.util.ArrayList<>();
         List<EntryReach.Entry> entries = new java.util.ArrayList<>();
         for (String e : set.entries) {

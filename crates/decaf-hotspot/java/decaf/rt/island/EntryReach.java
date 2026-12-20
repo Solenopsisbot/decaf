@@ -107,7 +107,6 @@ public final class EntryReach {
     private final Predicate<String> outsideGame;
     private final Map<String, Set<String>> flagged;
     private final Predicate<String> isMod;
-    private final ReadOnlyStatics readOnly;
     private final Predicate<String> confined;
     private final boolean off;
     private final Map<String, ClassModel> models = new HashMap<>();
@@ -132,7 +131,6 @@ public final class EntryReach {
      * @param seeds the island-defined classes to start the class-hierarchy analysis from (every
      *     island class and every mod class the edge scan reached)
      * @param isMod whether an internal name is a mod class the island defines (MOD)
-     * @param readOnly the whole-pack scan for read-only array statics, or null (no array static qualifies)
      * @param confined whether a mod class is {@linkplain Confinement confined} to the island (its
      *     statics are island state, as an island class's are)
      * @param converted island classes whose instances the host makes by converting a value into
@@ -140,13 +138,12 @@ public final class EntryReach {
      * @param off the rule reverted (revert proofs only): every entry is open
      */
     public EntryReach(Function<String, ClassModel> classes, Predicate<String> outsideGame,
-            Map<String, Set<String>> flagged, Set<String> seeds, Predicate<String> isMod, ReadOnlyStatics readOnly,
+            Map<String, Set<String>> flagged, Set<String> seeds, Predicate<String> isMod,
             Predicate<String> confined, Set<String> converted, boolean off) {
         this.classes = classes;
         this.outsideGame = outsideGame;
         this.flagged = flagged;
         this.isMod = isMod;
-        this.readOnly = readOnly;
         this.confined = confined;
         this.off = off;
         for (String s : seeds) know(s);
@@ -660,12 +657,9 @@ public final class EntryReach {
      * <ul>
      *   <li>any static of a {@linkplain Confinement confined} class qualifies: the launch's copy
      *       never runs, so the island's is the real one;</li>
-     *   <li>otherwise a non-final static never qualifies (a toggle, a plugin's config);</li>
-     *   <li>a final static of an {@linkplain #immutable immutable} type qualifies;</li>
-     *   <li>a final static array of primitives or Strings qualifies when the whole-pack scan
-     *       ({@link ReadOnlyStatics}) proves no element is written after the initializer: javac's
-     *       {@code $SwitchMap} tables, lookup tables such as lithium's sine table;</li>
-     *   <li>everything else (a list, a map, an object with a non-final field) does not.</li>
+     *   <li>otherwise a final static of a primitive type qualifies: its value is all it holds;</li>
+     *   <li>everything else does not: a non-final static (a toggle, a plugin's config), and any
+     *       final reference, whatever it points to (an array, a list, a String).</li>
      * </ul>
      * Instance fields need no rule: every mod object the island holds was made by island code
      * (operands from outside never convert into mod objects), so its state is the island's own.
@@ -689,77 +683,16 @@ public final class EntryReach {
                 boolean fin = (field.flags().flagsMask() & ClassFile.ACC_FINAL) != 0;
                 if (!fin) return "mutable mod static " + owner + "." + name;
                 ClassDesc t = field.fieldTypeSymbol();
-                String d = t.descriptorString();
-                if (t.isArray()) {
-                    ClassDesc component = t.componentType();
-                    if (!component.isPrimitive() && !component.descriptorString().equals("Ljava/lang/String;")) {
-                        return "final mod static array of mutable elements " + owner + "." + name + " (" + d + ")";
-                    }
-                    String why = readOnly == null ? "no pack scan for array statics" : readOnly.why(name, d);
-                    return why == null ? null : "final mod static array " + owner + "." + name + " may change: " + why;
-                }
-                String why = immutable(t, new TreeSet<>());
-                return why == null ? null : "final mod static with mutable contents " + owner + "." + name + " (" + d + "): " + why;
+                if (t.isPrimitive()) return null;
+                // I2 round 2 dropped the read-only-array and immutable-type rules: on the 198 they
+                // opened no entry that confinement does not (revert proofs), so a final reference
+                // of an unconfined class never qualifies, however immutable it looks.
+                return "final mod static of reference type " + owner + "." + name + " (" + t.descriptorString()
+                        + ") in a class that is not confined";
             }
             c = superOf(m);
         }
         return "mod static " + owner + "." + name + " not found";
-    }
-
-    /** Final JDK classes whose instances never change. */
-    private static final Set<String> IMMUTABLE_JDK = Set.of("java/lang/String", "java/lang/Integer", "java/lang/Long",
-            "java/lang/Double", "java/lang/Float", "java/lang/Boolean", "java/lang/Short", "java/lang/Byte",
-            "java/lang/Character", "java/util/HexFormat", "java/util/regex/Pattern", "java/util/UUID", "java/util/Locale");
-
-    /**
-     * Why a value of static type {@code t} may change after construction, or null when it cannot.
-     * Immutable: a primitive; a final JDK class in {@link #IMMUTABLE_JDK}; or an island-defined
-     * class (a mod class or an island class) that is final, a record, or an enum, whose every
-     * instance field up its superclass chain is final and itself immutable. A non-final class
-     * does not qualify, whatever its fields: the value may be a subclass with fields of its own.
-     * For an enum the classes are the enum and the constant bodies its initializer creates.
-     * {@code assuming} holds the classes being checked further up (a cycle is assumed immutable;
-     * immutability is the largest such set, so that is sound).
-     */
-    private String immutable(ClassDesc t, Set<String> assuming) {
-        if (t.isPrimitive()) return null;
-        if (t.isArray()) return "an array";
-        String c = internal(t);
-        if (IMMUTABLE_JDK.contains(c) || assuming.contains(c)) return null;
-        ClassModel m = know(c);
-        if (m == null) return c + " is not a class the island defines or a known immutable JDK class";
-        assuming.add(c);
-        int flags = m.flags().flagsMask();
-        List<String> dynamic = new ArrayList<>();
-        dynamic.add(c);
-        if ((flags & ClassFile.ACC_ENUM) != 0 && "java/lang/Enum".equals(superOf(m))) {
-            MethodModel clinit = method(m, "<clinit>()V");
-            if (clinit != null && clinit.code().isPresent()) {
-                for (var e : clinit.code().get()) {
-                    if (e instanceof NewObjectInstruction n && !n.className().asInternalName().equals(c)) {
-                        String sub = n.className().asInternalName();
-                        if (c.equals(superOf(know(sub)))) dynamic.add(sub);
-                    }
-                }
-            }
-        } else if ((flags & ClassFile.ACC_FINAL) == 0) {
-            return c + " is not final";
-        }
-        for (String k : dynamic) {
-            for (String s = k; s != null && !s.equals(OBJECT) && !s.equals("java/lang/Record") && !s.equals("java/lang/Enum"); ) {
-                ClassModel sm = know(s);
-                if (sm == null) return "superclass " + s + " of " + c + " is not one the island defines";
-                for (FieldModel field : sm.fields()) {
-                    int ff = field.flags().flagsMask();
-                    if ((ff & ClassFile.ACC_STATIC) != 0) continue;
-                    if ((ff & ClassFile.ACC_FINAL) == 0) return s + "." + field.fieldName().stringValue() + " is not final";
-                    String why = immutable(field.fieldTypeSymbol(), assuming);
-                    if (why != null) return s + "." + field.fieldName().stringValue() + ": " + why;
-                }
-                s = superOf(sm);
-            }
-        }
-        return null;
     }
 
     /**

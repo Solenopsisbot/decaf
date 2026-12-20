@@ -45,7 +45,7 @@ import java.util.TreeSet;
  * jar's hash, {@code FabricConfig::cache_key}), the side, and every class-path jar of the launch
  * by content (SHA-256), in order. A changed mod jar is another key.
  *
- * <p><b>The mod files</b> the island scans (writes to island state, read-only array statics,
+ * <p><b>The mod files</b> the island scans (writes to island state and
  * confinement) are every class and text resource of every jar on the launch's class path. Fabric
  * puts every selected nested jar there itself, so nested jars are not opened again: a nested jar
  * Fabric did not select never runs in this launch.
