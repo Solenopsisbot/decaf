@@ -51,9 +51,22 @@
 //!   codec would run on the JVM against `NbtOps`, which is a model shim here, so nothing is
 //!   saved and the next session starts without the value. Counted at the save point it
 //!   matters for, never silently dropped.
+//! * [`SAVE_NO_BOUNDARY`]: a persistent type's first value on a life (once per type and life,
+//!   a transfer's sets included, since Fabric saves the new `ServerPlayer`). From then on Fabric
+//!   writes it at every save of that player: `PlayerList#saveAll` on the autosave interval,
+//!   `/save-all`, a logout, the stop. HotSpot hears only the last two, so a crash or a backup
+//!   after a save it did not hear would otherwise diverge from Fabric's world uncounted (wave
+//!   1220 P11 review, P1-2). The logout and stop keep their own [`SAVE_NOT_RUN`] counts.
+//! * [`LOAD_NOT_RUN`]: the first call touching a persistent type on a login life (life 0 of a
+//!   session). At a login Fabric's `EntityMixin` reads `fabric:attachments` from the player's
+//!   saved data through each type's codec; Sunrise exposes no such read here, so the login's
+//!   store starts empty, and an input world that holds saved values would be answered without
+//!   them (review P1-1). Non-persistent types are exact: Fabric loads only persistent ones. A
+//!   respawn's life loads nothing in Fabric either (the transfer moves the values).
 //! * [`LISTENERS_NOT_RUN`]: a set on a type whose `onAttachedSet` event a mod asked this life
 //!   for. The request itself stays the counted host call it was.
 
+use super::fabric_attachment::PERSISTENT;
 use super::{
     Fail, HostKind, JNIEnv, JObject, JObjectArray, JValue, RouteKind, Routes, SERVER_PLAYER, State,
     Value, native_failure, player_key_life, retrying,
@@ -73,6 +86,10 @@ const TYPE_DESC: &str = "Lnet/fabricmc/fabric/api/attachment/v1/AttachmentType;"
 pub(super) const SYNC_NOT_SENT: &str = "fabric attachment sync (not sent)";
 /// A persistent value the game would save at a logout or a stop.
 pub(super) const SAVE_NOT_RUN: &str = "fabric attachment save (codec not run)";
+/// A persistent type's first value on a life: a save owed at points HotSpot does not hear.
+pub(super) const SAVE_NO_BOUNDARY: &str = "fabric attachment save (no save boundary)";
+/// A login life's first persistent access: the saved values Fabric would have read.
+pub(super) const LOAD_NOT_RUN: &str = "fabric attachment load (codec not run)";
 /// A set whose `onAttachedSet` listeners Fabric would run.
 pub(super) const LISTENERS_NOT_RUN: &str = "fabric attachment onAttachedSet listeners (not run)";
 
@@ -429,8 +446,8 @@ fn holder<'l>(
     Ok(Some(answer?.l()?.into_raw()))
 }
 
-/// Count what the last call on `target` did ([`SYNC_NOT_SENT`], [`LISTENERS_NOT_RUN`]) and keep
-/// how many persistent values it holds now, for the save points.
+/// Count what the last call on `target` did ([`SYNC_NOT_SENT`], [`LISTENERS_NOT_RUN`],
+/// [`SAVE_NO_BOUNDARY`]) and keep how many persistent values it holds now, for the save points.
 fn drain(env: &mut JNIEnv, session: u64, life: Life, target: &JObject) -> Result<(), Fail> {
     let counts = env
         .call_static_method(
@@ -440,9 +457,9 @@ fn drain(env: &mut JNIEnv, session: u64, life: Life, target: &JObject) -> Result
             &[JValue::Object(target)],
         )?
         .l()?;
-    let mut read = [0i32; 3];
+    let mut read = [0i32; 4];
     env.get_int_array_region(JIntArray::from(counts), 0, &mut read)?;
-    let [syncs, unheard, unsaved] = read.map(|n| usize::try_from(n).unwrap_or(0));
+    let [syncs, unheard, unsaved, owed] = read.map(|n| usize::try_from(n).unwrap_or(0));
     retrying(env, |state, _| {
         if state.session_id != session {
             return Err(Fail::Refuse("an attachment call crossed sessions".into()));
@@ -453,6 +470,9 @@ fn drain(env: &mut JNIEnv, session: u64, life: Life, target: &JObject) -> Result
         }
         for _ in 0..unheard {
             host.note_unknown_game_hook(LISTENERS_NOT_RUN);
+        }
+        for _ in 0..owed {
+            host.note_unknown_game_hook(SAVE_NO_BOUNDARY);
         }
         if let Some(store) = state.attachment_lives.lives.get_mut(&life) {
             store.unsaved = unsaved;
@@ -475,6 +495,8 @@ struct LifeStore {
     unsaved: usize,
     /// The game no longer holds this life: it was saved (and counted) when it was retired.
     retired: bool,
+    /// A login life's load was counted ([`LOAD_NOT_RUN`]).
+    load_counted: bool,
 }
 
 /// Every life's store this server made ([`State::attachment_lives`]).
@@ -512,6 +534,18 @@ impl State {
             return Ok(None);
         }
         let target = self.life_target(env, life, Some(recv))?;
+        // A login life (the mod's `next_life` starts each session at life 0) that a persistent
+        // type is first read or written on: the load Fabric would have done ([`LOAD_NOT_RUN`]).
+        // `onAttachedSet` reads no value, so it does not count it.
+        if life.1.1 == 0
+            && flags & PERSISTENT != 0
+            && op != TargetOp::OnAttachedSet
+            && let Some(store) = self.attachment_lives.lives.get_mut(&life)
+            && !store.load_counted
+        {
+            store.load_counted = true;
+            self.backend.host().note_unknown_game_hook(LOAD_NOT_RUN);
+        }
         Ok(Some(Admitted {
             session: self.session_id,
             life,
@@ -583,6 +617,7 @@ impl State {
                     player: None,
                     unsaved: 0,
                     retired: false,
+                    load_counted: false,
                 },
             );
         }
@@ -680,7 +715,12 @@ pub fn player_cloned(
 ) -> Result<(), String> {
     let lives = retrying(env, |state, env| {
         let (old, new) = ((uuid, from), (uuid, to));
-        if old == new || !state.attachment_lives.lives.contains_key(&old) {
+        // A clone handed over twice (or a new life that already has a store) transfers once:
+        // a second run would re-count the sets' listeners and syncs (review P3-2).
+        if old == new
+            || !state.attachment_lives.lives.contains_key(&old)
+            || state.attachment_lives.lives.contains_key(&new)
+        {
             return Ok(None);
         }
         state.retire_life(old, false);

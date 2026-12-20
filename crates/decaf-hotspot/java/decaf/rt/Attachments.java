@@ -28,9 +28,11 @@ import java.util.function.UnaryOperator;
  *
  * <p>What the bridge cannot do exactly is counted, never dropped: a change Fabric would sync to
  * clients ({@link Target#syncs}), a set whose {@code onAttachedSet} listeners did not run
- * ({@link Target#unheard}), and a persistent value Fabric would save ({@link #unsaved}). The
- * bridge drains the first two after each call ({@link #drain}) and counts the third at the save
- * points it hears (a logout, the server stopping).
+ * ({@link Target#unheard}), a persistent type's first value on a life, whose save Fabric owes
+ * from then on at every player save, autosave and {@code /save-all} included, none of which
+ * HotSpot hears ({@link Target#owedNew}), and the persistent values Fabric would save
+ * ({@link #unsaved}). The bridge drains the first three after each call ({@link #drain}) and
+ * counts the last at the save points it hears (a logout, the server stopping).
  */
 public final class Attachments {
     private Attachments() {}
@@ -67,6 +69,10 @@ public final class Attachments {
         private int syncs;
         /** Sets since the last {@link #drain} whose {@code onAttachedSet} listeners did not run. */
         private int unheard;
+        /** Persistent types that have held a value on this life (each counted once). */
+        private IdentityHashMap<Object, Boolean> owed;
+        /** Persistent types whose first value on this life came since the last {@link #drain}. */
+        private int owedNew;
     }
 
     /** A new life's empty target (the mixin's constructor leaves every field null). */
@@ -188,6 +194,18 @@ public final class Attachments {
         if (t.listened != null && t.listened.containsKey(type)) {
             t.unheard++;
         }
+        // From a persistent type's first value on, Fabric's EntityMixin writes it through the
+        // type's codec at every save of this player (PlayerList#saveAll on the autosave interval,
+        // /save-all, a logout, the stop). HotSpot hears only the last two, so the save that is
+        // owed is counted now, once per type and life (wave 1220 P11 review, P1-2).
+        if (value != null && (t.flags.getOrDefault(type, 0) & PERSISTENT) != 0) {
+            if (t.owed == null) {
+                t.owed = new IdentityHashMap<>();
+            }
+            if (t.owed.put(type, Boolean.TRUE) == null) {
+                t.owedNew++;
+            }
+        }
         if (!Objects.equals(old, value) && (t.flags.getOrDefault(type, 0) & SYNCED) != 0) {
             t.syncs++;
         }
@@ -208,13 +226,14 @@ public final class Attachments {
 
     /**
      * The counts since the last drain and zero them, with how many persistent values {@code t}
-     * holds now: {@code {syncs, unheard, unsaved(t)}}. The bridge keeps the last for the save
-     * points it hears, which come with no Java call of their own.
+     * holds now: {@code {syncs, unheard, unsaved(t), owedNew}}. The bridge keeps the third for the
+     * save points it hears, which come with no Java call of their own.
      */
     public static int[] drain(Target t) {
-        int[] counts = {t.syncs, t.unheard, unsaved(t)};
+        int[] counts = {t.syncs, t.unheard, unsaved(t), t.owedNew};
         t.syncs = 0;
         t.unheard = 0;
+        t.owedNew = 0;
         return counts;
     }
 

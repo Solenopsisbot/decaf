@@ -920,8 +920,10 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
         ServerBoundary::Levels(levels) => bridge::set_server_levels(env, levels.as_deref()),
         ServerBoundary::BeforeStopped { levels, .. } => {
             // `stopServer` saved and removed every player before `SERVER_STOPPED`
-            // (`PlayerList#removeAll`): their attachments' save points. A session that cannot
-            // be entered has no stores to count; the stop itself goes on as before.
+            // (`PlayerList#removeAll`): their attachments' save points. If the state can't be
+            // entered here (no session, or a re-entrant borrow), the lives stay unretired and
+            // `drop_attachment_lives` counts them when the server's state is released
+            // (`end_server`, `release_server_models`); the stop itself goes on as before.
             let _ = bridge::try_with(|state| state.attachments_server_stopping());
             bridge::begin_server_stopped(env, levels.as_deref())
         }
