@@ -479,11 +479,16 @@ fn run_bootstrap(
             && !unordered
             && owners_by_target[&entry.plan.target.owner].len() == 1
     });
+    // w1220 P5 review (P1-1): a callback counted instead of run is code real Fabric runs in
+    // `Bootstrap.bootStrap()`, before any mod entrypoint, with unknown file effects: each one
+    // sets the file epoch, with the callback as its cause (`game_mixin_hooks.rs`).
     for entry in counted {
-        units[entry.unit].host.unknown_host_calls.count(format!(
+        let host = &mut *units[entry.unit].host;
+        host.unknown_host_calls.count(format!(
             "{}#{}",
             entry.plan.target.owner, entry.plan.target.name
         ));
+        host.set_file_epoch(&entry.plan.callback, OperandTier::Other);
     }
     // The global finish order; stable, so one class's callbacks keep Mixin's apply order and one
     // mod's callbacks on several hosts run in unit order.
@@ -530,6 +535,9 @@ fn run_bootstrap(
                 unit.host.unknown_host_calls.count(
                     "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
                 );
+                // w1220 P5 review (P1-1): the rest of the callback did not run.
+                unit.host
+                    .set_file_epoch(&entry.plan.callback, OperandTier::Other);
             } else {
                 return vec![format!("{site}: {error}")];
             }
@@ -539,6 +547,9 @@ fn run_bootstrap(
                 "{}#{} <registration after BuiltInRegistries.freeze()>",
                 entry.plan.target.owner, entry.plan.target.name
             ));
+            // w1220 P5 review (P1-1): which game it is decides what ran; not modelled.
+            unit.host
+                .set_file_epoch(&entry.plan.callback, OperandTier::Other);
         }
     }
     Vec::new()

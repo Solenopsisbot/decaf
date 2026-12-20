@@ -1248,6 +1248,19 @@ impl HostContext<'_, '_> {
         self.runtime.account_registration_effects(call);
     }
 
+    /// w1220 P5 review (P1-3, P2-1): settle what the selected game-target Mixins hook, from the
+    /// embedder's Mixin-changed member set (`None` when unknown) and the runtime's own
+    /// selection (`game_mixin_hooks.rs`). Until this is called every game member is hooked.
+    pub fn settle_game_mixin_hooks(&mut self, changes: Option<Vec<String>>) {
+        crate::game_mixin_hooks::settle(self.runtime, changes);
+    }
+
+    /// w1220 P5 review (P2-1): the embedder answered `r` itself; set the file epoch, with `r` as
+    /// its cause, when a selected game-target Mixin may hook it (`game_mixin_hooks.rs`).
+    pub fn note_game_mixin_hooked_answer(&mut self, r: &MethodRef) {
+        self.runtime.note_game_mixin_hooked_answer(r);
+    }
+
     /// w1220 P5: [`Self::account_registration_effects`] where no answered call is at hand, for
     /// a registration recorded on a path no dispatch accounted (an embedder's own answer).
     /// The embedder calls this before it lets anything observe the session's files; the cause

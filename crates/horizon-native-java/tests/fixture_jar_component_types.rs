@@ -1076,6 +1076,9 @@ fn two_mods_injecting_one_game_initializer_are_counted_not_run() {
     let shared = "net/minecraft/core/component/DataComponents#<clinit>".to_owned();
     assert_eq!(unknown(&host_a), BTreeMap::from([(shared.clone(), 1)]));
     assert_eq!(unknown(&host_b), BTreeMap::from([(shared, 1)]));
+    // w1220 P5 review (P1-1): a callback counted instead of run is code real Fabric runs before
+    // any entrypoint; each host's file root is unknown from it on.
+    assert!(host_a.io_file_unknown("/") && host_b.io_file_unknown("/"));
 }
 
 /// Callbacks of two mods into different classes run in the order the server's bootstrap finishes
@@ -1188,6 +1191,8 @@ fn one_mod_in_two_jars_runs_on_each_host() {
     for host in [&host_a, &host_b] {
         assert_eq!(rows(host).len(), 1);
         assert!(unknown(host).is_empty());
+        // w1220 P5 review (P1-1), control: a callback that ran counts nothing and marks nothing.
+        assert!(!host.io_file_unknown("/"));
     }
 }
 
