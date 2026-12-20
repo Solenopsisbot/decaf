@@ -35377,7 +35377,7 @@ impl<H: Host> Runtime<'_, H> {
                     self.classes.contains_key(class)
                         || self.linked.contains_key(class)
                         || self.is_unloadable_by_name(class)
-                        || (self.has_mixin_for_target(class)
+                        || (self.mixin_woven_into(class)
                             && (class != BLOCK_PROPERTIES_CLASS
                                 || !self.block_property_mixins_are_accessors()))
                 })

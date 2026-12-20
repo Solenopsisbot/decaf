@@ -324,8 +324,8 @@ impl HostContext<'_, '_> {
         if !source.meta.reparsable
             || source.name != field.owner
             || source.access_flags()? & 0x200 == 0
-            || self.runtime.has_mixin_for_target(&field.owner)
-            || self.runtime.has_mixin_for_target(INTEGER)
+            || self.runtime.mixin_woven_into(&field.owner)
+            || self.runtime.mixin_woven_into(INTEGER)
             || field.descriptor != format!("L{INTEGER};")
             || !source.fields.iter().any(|f| {
                 f.access == 0x19 && f.name == field.name && f.descriptor == field.descriptor
@@ -451,7 +451,7 @@ mod tests {
         ),
         (
             "net/minecraft/world/level/block/state/BlockBehaviour.java",
-            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour {}",
+            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties {} }",
         ),
         (
             "net/minecraft/world/level/block/Block.java",
@@ -476,6 +476,10 @@ mod tests {
         (
             "demo/Counter.java",
             "package demo; public class Counter { static int n; static { n = 0; } public static void bump() { n++; } }",
+        ),
+        (
+            "demo/ModBlock.java",
+            "package demo; public class ModBlock extends net.minecraft.world.level.block.Block { }",
         ),
         (
             "demo/Layers.java",
@@ -530,6 +534,27 @@ mod tests {
         Some(NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap())
     }
 
+    /// A session whose primary jar is empty and whose host links the jar of
+    /// [`probe_jar`]: a selected linked Mixin, as from a nested or sibling
+    /// mod jar. `None` without a JDK to compile the fixture.
+    fn linked_session(target: &str, head: &str, body: &str) -> Option<HostSession> {
+        let linked = probe_jar(target, head, body)?;
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"schemaVersion":1,"id":"primary","version":"1.0"}"#)
+            .unwrap();
+        let primary = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
+        let mut host = StdHost::with_counted_history();
+        host.link_jar("probe", &linked).unwrap();
+        Some(HostSession::new(
+            primary,
+            host,
+            std::sync::Arc::new(Routes::default()),
+        ))
+    }
+
     /// Block hooks for one Mixin body on Block.
     fn hooks_for(body: &str) -> Option<(BlockHooks, usize)> {
         let mut session = probe_session("Block", body)?;
@@ -550,7 +575,7 @@ mod tests {
         // A selected linked Mixin with a non-Object superclass and a written
         // added field: Decaf's own index leaves it out (it cannot run its
         // initializer), real Mixin weaves it. The proof still reads it.
-        let Some(linked) = probe_jar(
+        let Some(mut session) = linked_session(
             "Block",
             " extends BlockBehaviour",
             "private int extra = 5;\n\
@@ -559,16 +584,6 @@ mod tests {
         ) else {
             return;
         };
-        use std::io::Write as _;
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(br#"{"schemaVersion":1,"id":"primary","version":"1.0"}"#)
-            .unwrap();
-        let primary = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
-        let mut host = StdHost::with_counted_history();
-        host.link_jar("probe", &linked).unwrap();
-        let mut session = HostSession::new(primary, host, std::sync::Arc::new(Routes::default()));
         let mut ctx = session.enter();
         assert!(ctx.runtime.mixins_targeting(BLOCK_CLASS).is_empty());
         assert_eq!(
@@ -743,5 +758,59 @@ mod tests {
             };
             assert_eq!(hooks.intercepted_calls(&ctor), count, "{base}");
         }
+    }
+
+    /// Review (w1220-p3): the refuse-if-mixed checks (the mod-class chain in
+    /// `block_declaration`, `state_mixins_verified`, the Representable and
+    /// property-interface checks, the opaque builder store) read
+    /// `mixin_woven_into`, which sees a selected linked Mixin Decaf cannot
+    /// run; real Mixin (H7 on HotSpot) weaves it.
+    #[test]
+    fn review_p3_mod_chain_check_sees_unrunnable_linked_mixins() {
+        let Some(mut session) = linked_session(
+            "demo.ModBlock",
+            " extends BlockBehaviour",
+            "private int extra = 5;\n\
+             @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { }",
+        ) else {
+            return;
+        };
+        let ctx = session.enter();
+        assert_eq!(
+            ctx.runtime.selected_mixins_targeting("demo/ModBlock"),
+            ["demo/Probe".to_owned()]
+        );
+        assert!(!ctx.runtime.has_mixin_for_target("demo/ModBlock"));
+        assert!(
+            ctx.runtime.mixin_woven_into("demo/ModBlock"),
+            "the chain check in block_declaration cannot see a woven Mixin"
+        );
+        assert!(!ctx.state_mixins_verified("demo/ModBlock"));
+        assert!(ctx.state_mixins_verified("demo/Helper"));
+    }
+
+    /// The opaque builder-store exception for accessor-only Mixins on
+    /// BlockBehaviour$Properties reads every selected Mixin: one Decaf cannot
+    /// run (a non-Object superclass and an added field its constructor
+    /// writes) is no accessor, and the class counts as woven.
+    #[test]
+    fn verified_block_property_accessor_exception_reads_unrunnable_mixins() {
+        let Some(mut session) = linked_session(
+            "BlockBehaviour.Properties",
+            " extends Counter",
+            "private int extra = 5;",
+        ) else {
+            return;
+        };
+        let ctx = session.enter();
+        let target = crate::BLOCK_PROPERTIES_CLASS;
+        assert!(ctx.runtime.mixins_targeting(target).is_empty());
+        assert_eq!(
+            ctx.runtime.selected_mixins_targeting(target),
+            ["demo/Probe".to_owned()]
+        );
+        assert!(ctx.runtime.mixin_woven_into(target));
+        assert!(!ctx.runtime.block_property_mixins_are_accessors());
     }
 }

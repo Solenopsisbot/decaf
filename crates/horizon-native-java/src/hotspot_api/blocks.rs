@@ -234,7 +234,8 @@ fn small_int(code: &mut &[u8]) -> Option<usize> {
 
 /// Whether a selected Mixin targets a class: the pack map
 /// ([`StdHost::pack_mixin_configs`]) or the runtime's own selection
-/// (`has_mixin_for_target`), which every launch path fills. A property
+/// (`Runtime::mixin_woven_into`, which counts a selected Mixin Decaf
+/// cannot run), which every launch path fills. A property
 /// source on such a class may have a different initializer, a `@Mutable`
 /// shadow or an injected interface, so it is never read as declared.
 pub(super) type Mixed<'a> = &'a dyn Fn(&str) -> bool;
@@ -548,7 +549,7 @@ impl HostContext<'_, '_> {
             }
             let selected = self.runtime.selected_mixins_targeting(class);
             if selected.is_empty() {
-                return self.runtime.has_mixin_for_target(class);
+                return self.runtime.mixin_woven_into(class);
             }
             let lookup = |name: &str| self.runtime.class(name);
             // What the class's <clinit> runs of itself: pinned for the game
@@ -605,7 +606,7 @@ impl HostContext<'_, '_> {
         while class != ctor.owner {
             if classes.len() >= 32
                 || class.starts_with("net/minecraft/")
-                || self.runtime.has_mixin_for_target(class)
+                || self.runtime.mixin_woven_into(class)
             {
                 return None;
             }
@@ -616,7 +617,7 @@ impl HostContext<'_, '_> {
                     .meta
                     .interfaces
                     .iter()
-                    .any(|iface| self.runtime.has_mixin_for_target(iface))
+                    .any(|iface| self.runtime.mixin_woven_into(iface))
             {
                 return None;
             }
