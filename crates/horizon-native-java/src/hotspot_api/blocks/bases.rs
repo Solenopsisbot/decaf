@@ -171,6 +171,46 @@ pub(super) fn alias(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Opti
         .then(|| Value::Host(HostRef::new(HostKind::BlockStateProperty, name)))
 }
 
+/// What each game class a property source may name runs of itself from its
+/// `<clinit>` (javap -c -p -v of the 26.3 server classes, JDK 25): the
+/// `invokedynamic` lambdas it creates and own methods it invokes. None of
+/// these constructs its own class there.
+const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
+    (
+        PROPERTIES,
+        &[
+            ("lambda$static$0", "(Lnet/minecraft/core/Direction;)Z"),
+            (
+                "lambda$static$1",
+                "(Lnet/minecraft/world/level/block/state/properties/RailShape;)Z",
+            ),
+        ],
+    ),
+    (
+        "net/minecraft/world/level/block/CrossCollisionBlock",
+        &[("lambda$static$0", "(Ljava/util/Map$Entry;)Z")],
+    ),
+    ("net/minecraft/world/level/block/PipeBlock", &[]),
+    ("net/minecraft/world/level/block/BaseEntityBlock", &[]),
+    ("net/minecraft/world/level/block/AbstractChestBlock", &[]),
+    ("net/minecraft/world/level/block/EntityBlock", &[]),
+    (CHAIN, &[]),
+    (ROTATED_PILLAR, &[]),
+    (DOOR, &[]),
+    (HORIZONTAL, &[]),
+    (DIRECTIONAL, &[]),
+    (SHULKER, &[]),
+    (STAINED_GLASS, &[]),
+];
+
+/// The pinned [`CLINIT_REACH`] fact for `class`, if any.
+pub(super) fn clinit_reach(class: &str) -> Option<crate::mixin_handlers::ClinitReach> {
+    CLINIT_REACH
+        .iter()
+        .find(|(name, _)| *name == class)
+        .map(|(_, methods)| crate::mixin_handlers::ClinitReach::pinned(methods, false))
+}
+
 /// The base's own properties as captured sources, in declaration order.
 pub(super) fn fields(host: &StdHost, mixed: Mixed<'_>, base: &Base) -> Option<Vec<PropertySource>> {
     base.properties
