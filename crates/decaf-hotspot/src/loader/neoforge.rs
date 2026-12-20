@@ -670,6 +670,9 @@ mod stale_surface_tests {
     #[test]
     fn a_neoforge_run_on_the_stale_70d9b323f_surface_is_refused_before_the_pack() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own facts cache: the facts files here are written by this test, and a shared cache
+        // once answered another test's digest for them (wave 1220 stale-surface flake).
+        let _cache = crate::facts::PrivateFactsCache::under(&dir.path().join("cache"));
         let stale = "b8440b0423862e692c5784b8fa4811f7eeeaeee5658c04484d25a1314ba47b10";
         let mut owner = None;
         let refused = run(&args(dir.path(), stale, false), &mut owner).unwrap_err();
