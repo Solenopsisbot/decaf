@@ -719,9 +719,10 @@ public class Counted implements DedicatedServerModInitializer {
         var loader = FabricLoader.getInstance();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
         kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
-        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`); a built-in's
-        // are counted.
-        kept = loader.getModContainer("minecraft").get().getRootPaths();
+        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`). wave-1220 P2:
+        // so are the server's `minecraft` and `fabricloader` roots; `java`'s are still counted
+        // (only its `findPath` of a name absent from every JDK is answered).
+        kept = loader.getModContainer("java").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
         // A counted `String` cannot be a placeholder: the call throws once counted.
