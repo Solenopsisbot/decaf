@@ -327,6 +327,18 @@ const PROPERTY_CLASSES: [&str; 4] = [
 /// the graph Decaf answers as the game builds and keeps it. Without a
 /// proof the answer counts. Everything else is the caller's.
 ///
+/// A member on one of the methods the graph is built through is already a
+/// graph hook ([`BlockHooks::selector`]). What is left is whether the
+/// Mixin's code, merged into the class, can change a built graph later.
+/// Only merged code can reach the graph's private state without
+/// reflection: `propertyKeys`, `propertyValues` and `neighbors` are
+/// private, no public game method hands one out (`getProperties` copies
+/// with `List.of`, javap 26.3), the only non-public mutator,
+/// `initializeNeighbors`, throws once `neighbors` is set (javap 0..14), and
+/// the receivers are the game's own `BlockState`s, so a mod subclass gets
+/// no protected access to them (JVMS 4.10.1.8). So the proof reads the
+/// merged bytecode and every Mixin-made way in:
+///
 /// * No `@Mutable` field or accessor, and no accessor setter. No accessor
 ///   getter that hands out an array or a `java.util` object: mod code
 ///   could store through it into `propertyValues` or `neighbors`.
@@ -334,11 +346,19 @@ const PROPERTY_CLASSES: [&str; 4] = [
 ///   method may replace one of the methods the graph calls (Mixin merges
 ///   an unannotated method with a target method's signature as an
 ///   overwrite, and the target's method list is not known here).
-/// * On a graph class every other member's closure (on either kind, the
-///   Mixin's own constructor's) is complete and non-reflective, stores no
-///   field of the target (other than one the Mixin adds) or of another graph
-///   class, and stores no array element. Calls into the game's own methods
-///   (`setValue`, `trySetValue`) keep the game's rules.
+/// * On a graph class every other member (the Mixin's own constructor
+///   too) is non-reflective where it is read, stores no field of the target
+///   (other than one the Mixin adds) or of another graph class, and reads
+///   no array field of them: an array it reads it could store into or hand
+///   to code that does. Calls into the game's own methods (`setValue`,
+///   `trySetValue`) keep the game's rules.
+/// * Code past an unknown call (`Effects::opaque`) is not merged into the
+///   class, so it has none of that access: it can reach the graph's state
+///   only through one of the ways in above, each checked where it is
+///   declared, or through reflection. Reflection from code Decaf never
+///   follows is not something a check on graph-class Mixins can see: a
+///   handler on any other class could do the same. The proof covers the
+///   access a Mixin on a graph class adds, and says so.
 fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bool {
     let property = PROPERTY_CLASSES.contains(&target);
     if !property && !GRAPH_CLASSES.contains(&target) {
@@ -349,23 +369,26 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
-    // The body rule: complete, non-reflective, storing no field of the target
-    // (other than one the Mixin adds) or of another graph class, and no array
-    // element.
+    // The body rule (see above): non-reflective where read, storing no field
+    // of the target (other than one the Mixin adds), of another target or of
+    // a graph class, and reading no array field of them.
+    let game_field = |field: &mixin_handlers::FieldKey| match &field.owner {
+        // A field the Mixin adds itself is not the game's.
+        mixin_handlers::Owner::Target => !summary
+            .added_fields
+            .iter()
+            .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
+        mixin_handlers::Owner::Class(owner) => {
+            summary.targets.contains(owner) || GRAPH_CLASSES.contains(&owner.as_str())
+        }
+    };
     let body_kept = |effects: &mixin_handlers::Effects| {
-        effects.complete()
-            && !effects.reflective
-            && !effects.array_stores
-            && !effects.writes.iter().any(|field| match &field.owner {
-                // A field the Mixin adds itself is not the game's.
-                mixin_handlers::Owner::Target => !summary
-                    .added_fields
-                    .iter()
-                    .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
-                mixin_handlers::Owner::Class(owner) => {
-                    summary.targets.contains(owner) || GRAPH_CLASSES.contains(&owner.as_str())
-                }
-            })
+        !effects.reflective
+            && !effects.writes.iter().any(game_field)
+            && !effects
+                .reads
+                .iter()
+                .any(|field| field.descriptor.starts_with('[') && game_field(field))
     };
     summary.members.iter().all(|member| match member.role {
         Role::Shadow => true,
@@ -1110,6 +1133,14 @@ mod tests {
                 true,
             ),
             (integer, "public String getName() { return \"x\"; }", true),
+            // A graph array read in merged code may be stored into or handed on.
+            (
+                "StateHolder",
+                "@Shadow @Final private Comparable<?>[] propertyValues;\n\
+                 @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object kept = this.propertyValues; Counter.bump(); }",
+                true,
+            ),
             // Proved: a known gameplay handler that only writes a field the
             // Mixin adds, and a primitive accessor getter.
             (
@@ -1122,6 +1153,23 @@ mod tests {
             (
                 integer,
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"min\") public abstract int min();",
+                false,
+            ),
+            // Proved: a gameplay handler whose closure is not fully known.
+            // Code past the unknown call is not merged into the class and
+            // has no way into the graph's private state (the 198's
+            // BlockStateBase gameplay injectors are this shape).
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
+                false,
+            ),
+            // Proved: an array store into the handler's own array.
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { int[] own = new int[1]; own[0] = 1; Counter.bump(); }",
                 false,
             ),
         ] {
