@@ -202,8 +202,10 @@ impl<H: Host> Runtime<'_, H> {
 #[cfg(test)]
 mod tests {
     //! The gate through `HostSession::dispatch` (what the HotSpot bridge calls): a pack jar whose
-    //! config selects one Mixin, compiled with javac against annotation stubs. Skipped without a
-    //! JDK, like the crate's other javac fixtures.
+    //! config selects one Mixin, compiled with javac against annotation stubs. The stubs keep
+    //! sponge-mixin 0.8.7's retention (`@Mixin` CLASS, member annotations RUNTIME): the parser
+    //! reads member annotations from `RuntimeVisibleAnnotations` only. Skipped without a JDK,
+    //! like the crate's other javac fixtures.
     use crate::runtime::hotspot_api::{Access, HostSession, Routes};
     use crate::runtime::{MethodRef, NativeJar, StdHost, Value, voxel_shape_view};
     use std::io::Write as _;
@@ -221,23 +223,23 @@ mod tests {
         ),
         (
             "org/spongepowered/asm/mixin/Overwrite.java",
-            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Overwrite { }",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Overwrite { }",
         ),
         (
             "org/spongepowered/asm/mixin/Mutable.java",
-            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Mutable { }",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Mutable { }",
         ),
         (
             "org/spongepowered/asm/mixin/gen/Accessor.java",
-            "package org.spongepowered.asm.mixin.gen; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Accessor { String value() default \"\"; }",
+            "package org.spongepowered.asm.mixin.gen; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Accessor { String value() default \"\"; }",
         ),
         (
             "org/spongepowered/asm/mixin/injection/At.java",
-            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target({}) public @interface At { String value() default \"\"; }",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target({}) public @interface At { String value() default \"\"; }",
         ),
         (
             "org/spongepowered/asm/mixin/injection/Inject.java",
-            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.METHOD) public @interface Inject { String[] method(); At[] at(); }",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Inject { String[] method(); At[] at(); }",
         ),
     ];
 
@@ -311,7 +313,6 @@ mod tests {
 
     const SHAPES: &str = "net/minecraft/world/phys/shapes/Shapes";
     const BLOCK: &str = "net/minecraft/world/level/block/Block";
-    const AABB: &str = "net/minecraft/world/phys/AABB";
     const BASE_ENTITY: &str = "net/minecraft/world/level/block/BaseEntityBlock";
 
     /// For each of `Shapes.box`, `Block.box` and `BaseEntityBlock.box` (a pixel box), whether the

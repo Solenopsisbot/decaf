@@ -2420,7 +2420,7 @@ mod tests {
                 &[JValue::Object(&all)],
             )
             .map_err(|_| crate::java_error(env))?;
-            let want = [
+            let want: [f64; 12] = [
                 0.0, 0.0, 0.0, 1.0, 0.5, 1.0, //
                 0.25, 0.5, 0.25, 0.75, 1.0, 0.75,
             ];

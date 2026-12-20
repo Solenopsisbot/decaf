@@ -1483,7 +1483,7 @@ impl HostContext<'_, '_> {
         if self.runtime.shape_answer_blocked(m) {
             return None;
         }
-        crate::runtime::voxel_shape_view(&self.runtime.host, shape).map(|(_, boxes, _)| boxes)
+        crate::runtime::voxel_shape_view(self.runtime.host, shape).map(|(_, boxes, _)| boxes)
     }
 }
 
