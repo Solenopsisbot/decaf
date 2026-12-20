@@ -115,11 +115,27 @@ pub(crate) fn server_facts(host: &dyn ServerHost) -> ServerFacts {
 /// the server player's own five flags and two speeds), by UUID, for the façade's
 /// `getAbilities()` (`runtime/facade_abilities.rs`). A player the host gives none for (stale,
 /// or unavailable inside another player's turn) is left out, so the façade refuses their reads.
+///
+/// Both reads are best-effort, as in `sound::try_read_entity_facts`: a host that doesn't
+/// provide the player list or the abilities read (the SDK's test `FakeHost` and the minimal
+/// test hosts, whose defaults panic "not implemented") gives no entry, and the façade refuses
+/// (counted) rather than answering. Sunrise implements both, so a real server always reads.
+/// Every server firing calls this (wave 1220 P10), so an unprovided read must not abort the
+/// firing: integration 1220b's mod tests caught exactly that (a death event and seven sound
+/// firings ran no listener).
 pub(crate) fn player_abilities(host: &dyn ServerHost) -> BTreeMap<u128, FacadeAbilities> {
-    host.players()
-        .server_players()
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let Ok(players) = catch_unwind(AssertUnwindSafe(|| host.players().server_players())) else {
+        return BTreeMap::new();
+    };
+    players
         .into_iter()
-        .filter_map(|player| Some((player.uuid(), abilities_fact(player.abilities(host)?))))
+        .filter_map(|player| {
+            let abilities = catch_unwind(AssertUnwindSafe(|| player.abilities(host)))
+                .ok()
+                .flatten()?;
+            Some((player.uuid(), abilities_fact(abilities)))
+        })
         .collect()
 }
 
