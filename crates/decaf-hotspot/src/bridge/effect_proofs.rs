@@ -53,13 +53,13 @@ mod tests {
     fn marks(key: &str, changed: &[&str]) -> bool {
         let sha = "0".repeat(64);
         let proofs = Proofs::parse(
-            format!("game-file-effects-v2\t{sha}\n{SET_DEFAULT}\t{SET_DEFAULT}\n").as_bytes(),
+            format!("game-file-effects-v3\t{sha}\n{SET_DEFAULT}\t{SET_DEFAULT}\n").as_bytes(),
             &sha,
         )
         .unwrap();
         let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
         let mut state = State::try_new(StdHost::new(), Facts::default()).unwrap();
-        state.backend.game_effects = proofs.activate(&changed, selection());
+        state.backend.game_effects = proofs.activate(&changed, selection(), &Default::default());
         state.backend.record_counted_member(&member(key)).unwrap();
         assert_eq!(state.host().unknown_host_call_count(), 1, "{key}");
         state.backend.model_context().file_epoch().0

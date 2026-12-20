@@ -340,7 +340,8 @@ pub(crate) fn run<'vm>(
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
                 let changes = crate::mixin::strings(env, "gameFileChanges")?;
-                let active = proofs.activate(&changes, selection);
+                let digests = crate::game_file_effects::pinned_digests(env, proofs)?;
+                let active = proofs.activate(&changes, selection, &digests);
                 bridge::try_with(|s| s.backend.game_effects = active)
                     .map_err(|e| format!("{e:?}"))?;
             }
