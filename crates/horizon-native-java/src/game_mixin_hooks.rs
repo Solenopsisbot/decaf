@@ -1,0 +1,131 @@
+//! w1220 P5 review (P1-1, P1-3, P2-1): host answers that skipped code real Fabric runs.
+//!
+//! docs/hotspot/sandbox.md, "Counted game methods": any selected Mixin that can edit a member
+//! invalidates a proof about it, including game Mixins left to H5a, and an unresolved target
+//! invalidates every proof. A host answer is such a proof: the host answers a game member from
+//! its model and never runs the Mixin handlers real Fabric weaves into it. So, on a host that
+//! enforces it ([`StdHost::enforce_game_mixin_hooks`], the HotSpot embedder's), the answer for
+//! a member a selected game-target Mixin may edit sets the file epoch, with the member as its
+//! cause and nothing counted. An answer that counted is left to the counted rule, whose proofs
+//! veto on the same Mixin changes (decaf-hotspot's game-file effects, and
+//! `Host::declaration_omissions_only` below). The same set decides whether the registration path is
+//! Mixin-free, which the registration-effects verdicts need (`fabric_registry.rs`,
+//! "Registration effects").
+//!
+//! What "may edit" means here is deliberately coarse, because nothing at run time knows the
+//! closure of a host-answered member: the host's answer for `Registry.register` stands for
+//! `MappedRegistry.register`, `ResourceKey.create`, `Holder$Reference.bindValue` and whatever
+//! they call, and a Mixin on any of those runs inside it. So the settled set
+//! ([`GameMixinHooks`]) is the game classes any selected Mixin targets: the changes the
+//! embedder settled (`HostContext::settle_game_mixin_hooks`: decaf-hotspot's `gameFileChanges`,
+//! every target of every selected Mixin, by class or member, plus the class tweaks), joined
+//! with the runtime's own selection over the vanilla table
+//! ([`Runtime::selected_mixins_targeting`], which includes linked Mixins and those Decaf cannot
+//! run). If that set has any game class, every host answer for a game member is hooked and no
+//! registration path is Mixin-free. Until the changes are settled, or when they are `?` or
+//! `""`, the same holds. Only a launch whose selection targets no game class at all keeps its
+//! host answers and registration verdicts; narrowing that needs closures over the server jar
+//! (P5 stage 2), not a hierarchy guess.
+//!
+//! P1-1 is the other half: a bootstrap callback the pass counts instead of running, or a
+//! host-answered top-level frame that counted, ran nothing real Fabric ran. Those set the
+//! epoch too ([`StdHost::set_file_epoch`], `invoke_persistent`).
+use crate::interface_mixins::vanilla_class_names;
+use crate::io_epoch::{ladder, trace_epoch};
+use crate::{Host, MethodRef, OperandTier, Runtime, StdHost};
+use std::collections::BTreeSet;
+
+/// What the selected Mixins hook (module docs).
+#[derive(Debug, Clone, Default)]
+pub(crate) enum GameMixinHooks {
+    /// Not settled, `?` or `""`: every game member.
+    #[default]
+    Unknown,
+    /// The game classes some selected Mixin targets; any one hooks every game member.
+    Known(BTreeSet<String>),
+}
+
+/// Whether `owner` names a game class: the server jar's packages.
+fn game_class(owner: &str) -> bool {
+    owner.starts_with("net/minecraft/") || owner.starts_with("com/mojang/")
+}
+
+impl GameMixinHooks {
+    /// Whether some selected Mixin may run inside a host-answered game member.
+    fn any(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Known(targets) => !targets.is_empty(),
+        }
+    }
+}
+
+impl StdHost {
+    /// From now on, a host answer for a game member a selected Mixin may hook sets the file
+    /// epoch, and the registration-effects verdicts need a Mixin-free path (module docs).
+    /// decaf-hotspot's bridge turns this on with [`Self::enforce_registration_effects`].
+    pub fn enforce_game_mixin_hooks(&mut self) {
+        self.game_mixin_hooks_enforced = true;
+    }
+
+    /// Whether a host answer for a member of `owner` must set the file epoch: enforced, a game
+    /// class, and hooked (module docs). [`Host::game_mixin_hooked`] for this host.
+    pub(crate) fn mixin_hooked_owner(&self, owner: &str) -> bool {
+        self.game_mixin_hooks_enforced && game_class(owner) && self.game_mixin_hooks.any()
+    }
+
+    /// Whether no selected Mixin can run inside a registration (the registration verdicts'
+    /// condition): the settled set has no game class (module docs).
+    pub(crate) fn game_mixin_free(&self) -> bool {
+        !self.game_mixin_hooks.any()
+    }
+
+    /// P1-1: set the file epoch on the host's own files, for code it counted outside any
+    /// runtime (a bootstrap callback counted instead of run): the mark at `/` that
+    /// `Runtime::io_set_epoch` sets, with the same ladder note, trace and cause.
+    pub fn set_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
+        let already = self.io_file_unknown("/");
+        ladder::note_attempt(cause, tier, already);
+        if !already {
+            trace_epoch(cause, tier);
+            self.observe_file_epoch(cause, tier);
+        }
+        self.io_paths
+            .insert("?unknown-path:/".to_owned(), "/".to_owned());
+    }
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// [`Host::game_mixin_hooked`] for an answer the host gave for `r`: sets the file epoch
+    /// with `r` as its cause, once (a later hooked answer finds the root already unknown and
+    /// adds no ladder attempt).
+    pub(crate) fn note_game_mixin_hooked_answer(&mut self, r: &MethodRef) {
+        if self.host.game_mixin_hooked(&r.owner) && !self.io_file_unknown("/") {
+            self.io_set_epoch(r, OperandTier::Other);
+        }
+    }
+}
+
+/// Settle what the selected game-target Mixins hook (module docs): `changes` is the embedder's
+/// Mixin-changed member set (`None` when unknown), joined with the runtime's own selection over
+/// every vanilla class. `HostContext::settle_game_mixin_hooks`.
+pub(crate) fn settle(runtime: &mut Runtime<'_, StdHost>, changes: Option<Vec<String>>) {
+    let hooks = match changes {
+        Some(changes) if !changes.iter().any(|c| c.is_empty() || c == "?") => {
+            let mut targets: BTreeSet<String> = changes
+                .iter()
+                .map(|c| c.split_once('#').map_or(c.as_str(), |(owner, _)| owner))
+                .filter(|owner| game_class(owner))
+                .map(str::to_owned)
+                .collect();
+            for class in vanilla_class_names() {
+                if game_class(class) && !runtime.selected_mixins_targeting(class).is_empty() {
+                    targets.insert(class.to_owned());
+                }
+            }
+            GameMixinHooks::Known(targets)
+        }
+        _ => GameMixinHooks::Unknown,
+    };
+    runtime.host.game_mixin_hooks = hooks;
+}
