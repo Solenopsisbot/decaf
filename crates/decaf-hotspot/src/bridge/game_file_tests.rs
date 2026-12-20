@@ -129,7 +129,11 @@ public final class Probe {
         ("jar", vec!["cf", "lib.jar", "-C", "classes", "lib"]),
         (
             "mkdir",
-            vec!["-p", "bundle/META-INF/versions/1", "bundle/META-INF/libraries/lib"],
+            vec![
+                "-p",
+                "bundle/META-INF/versions/1",
+                "bundle/META-INF/libraries/lib",
+            ],
         ),
         ("cp", vec!["game.jar", "bundle/META-INF/versions/1/"]),
         ("cp", vec!["lib.jar", "bundle/META-INF/libraries/lib/"]),
@@ -271,8 +275,12 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
             // Revert proofs, each on its own: leaving super calls unresolved makes `viaSuper`
             // mark; selecting from the symbolic class instead would not change it, but a super
             // body that writes still marks. Blocking every string concatenation makes
-            // `viaConcat` mark; skipping the argument check unmarks `viaConcatObject`. Blocking
-            // every finalizer makes `viaQuiet` mark; ignoring finalizers unmarks `viaLoud`.
+            // `viaConcat` mark. `viaConcatObject` marks through `String.valueOf`, which javac
+            // 19 and later emits for each object operand before the `invokedynamic`, so the
+            // indy's own argument check (no object types) is not reached by any javac-built
+            // fixture or by the 26.3 server: it guards older bytecode and has no revert proof
+            // here. Blocking every finalizer makes `viaQuiet` mark; ignoring finalizers unmarks
+            // `viaLoud`.
             ("viaSuper", "", false),
             ("viaSuper", "net/minecraft/Probe$Sup#m()V", true),
             ("viaSuperWrite", "", true),
@@ -299,8 +307,14 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
     for digest in ["", zeros.as_str()] {
         let mut digests = pins.clone();
         digests.insert("lib/Pure".into(), digest.into());
-        assert!(marks(&proofs, "viaLibrary", &[], &digests, false), "{digest:?}");
-        assert!(!marks(&proofs, "clean", &[], &digests, false), "unrelated members stay");
+        assert!(
+            marks(&proofs, "viaLibrary", &[], &digests, false),
+            "{digest:?}"
+        );
+        assert!(
+            !marks(&proofs, "clean", &[], &digests, false),
+            "unrelated members stay"
+        );
     }
     let mut digests = pins.clone();
     digests.remove("java/lang/invoke/LambdaMetafactory");

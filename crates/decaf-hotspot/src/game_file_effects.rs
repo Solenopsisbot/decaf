@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const SERVER: &str = "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
-const PROOFS: &str = "ca42504c35085e6b4c056bd5c85b42c17cd09d9e7f9dd24d4b109bd7562a4f3d";
+const PROOFS: &str = "0c21cc21f0cca803b45d1ea83aa6d598e9de4ae58ad3196b330cf19c386b06f2";
 
 pub fn identity() -> Value {
     json!({"game_sha256": SERVER, "effects_sha256": PROOFS})
@@ -50,14 +50,18 @@ impl Proofs {
         for row in rows {
             let (member, closure) = row.split_once('\t').ok_or("missing file-effect closure")?;
             if member.starts_with('@') {
-                return Err("file-effect dispatch conditions are not checked by this runtime".into());
+                return Err(
+                    "file-effect dispatch conditions are not checked by this runtime".into(),
+                );
             }
             if let Some(class) = member.strip_prefix('!') {
                 if class.is_empty()
                     || class.contains(['#', '(', ','])
                     || closure.len() != 64
                     || !closure.bytes().all(|b| b.is_ascii_hexdigit())
-                    || pinned.insert(class.to_owned(), closure.to_owned()).is_some()
+                    || pinned
+                        .insert(class.to_owned(), closure.to_owned())
+                        .is_some()
                 {
                     return Err("invalid file-effect class pin".into());
                 }
@@ -164,7 +168,11 @@ pub fn pinned_digests(
 ) -> Result<HashMap<String, String>, String> {
     let classes = proofs.pinned_classes();
     let names = env
-        .new_object_array(classes.len() as i32, "java/lang/String", jni::objects::JObject::null())
+        .new_object_array(
+            classes.len() as i32,
+            "java/lang/String",
+            jni::objects::JObject::null(),
+        )
         .map_err(|e| e.to_string())?;
     for (i, class) in classes.iter().enumerate() {
         let name = env.new_string(class).map_err(|e| e.to_string())?;
