@@ -16,6 +16,10 @@ const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
 pub(super) const DOOR_CTOR: &str = "(Lnet/minecraft/world/level/block/state/properties/BlockSetType;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 pub(super) const DYED_CTOR: &str = "(Lnet/minecraft/world/item/DyeColor;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+// ChainBlock's superinterfaces (javap -p): no fields, no <clinit>.
+const WATERLOGGABLE: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
+const BUCKET_PICKUP: &str = "net/minecraft/world/level/block/BucketPickup";
+const LIQUID_CONTAINER: &str = "net/minecraft/world/level/block/LiquidBlockContainer";
 const BOOLEAN: &str = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
 const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
 
@@ -27,6 +31,10 @@ const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProper
 pub(super) struct Base {
     pub class: &'static str,
     pub properties: &'static [&'static str],
+    /// The `getstatic`s its createBlockStateDefinition makes, one per
+    /// property, resolved (JVMS 5.4.3.2) to the [`ALIASES`] row that declares
+    /// the field, with the classes resolution passes through first.
+    pub reads: &'static [(&'static str, &'static str, &'static [&'static str])],
     pub default: &'static [(&'static str, &'static str)],
     pub registers: usize,
 }
@@ -36,6 +44,7 @@ const BASES: &[Base] = &[
     Base {
         class: BLOCK_CLASS,
         properties: &[],
+        reads: &[],
         default: &[],
         registers: 1,
     },
@@ -43,12 +52,14 @@ const BASES: &[Base] = &[
     Base {
         class: ENTITY_BASE,
         properties: &[],
+        reads: &[],
         default: &[],
         registers: 1,
     },
     Base {
         class: HORIZONTAL,
         properties: &[],
+        reads: &[],
         default: &[],
         registers: 1,
     },
@@ -58,6 +69,7 @@ const BASES: &[Base] = &[
     Base {
         class: CHEST,
         properties: &[],
+        reads: &[],
         default: &[],
         registers: 1,
     },
@@ -67,6 +79,7 @@ const BASES: &[Base] = &[
     Base {
         class: STAINED_GLASS,
         properties: &[],
+        reads: &[],
         default: &[],
         registers: 1,
     },
@@ -76,6 +89,17 @@ const BASES: &[Base] = &[
     Base {
         class: CHAIN,
         properties: &["WATERLOGGED", "AXIS"],
+        // getstatic ChainBlock.WATERLOGGED (7) and ChainBlock.AXIS (20); the
+        // latter resolves through ChainBlock's fieldless superinterfaces to
+        // RotatedPillarBlock.AXIS.
+        reads: &[
+            (CHAIN, "WATERLOGGED", &[]),
+            (
+                ROTATED_PILLAR,
+                "AXIS",
+                &[WATERLOGGABLE, BUCKET_PICKUP, LIQUID_CONTAINER],
+            ),
+        ],
         default: &[("WATERLOGGED", "false"), ("AXIS", "y")],
         registers: 3,
     },
@@ -90,6 +114,14 @@ const BASES: &[Base] = &[
             "OPEN",
             "DOOR_HINGE",
             "POWERED",
+        ],
+        // getstatic DoorBlock.HALF, FACING, OPEN, HINGE, POWERED (7..31).
+        reads: &[
+            (DOOR, "HALF", &[]),
+            (DOOR, "FACING", &[]),
+            (DOOR, "OPEN", &[]),
+            (DOOR, "HINGE", &[]),
+            (DOOR, "POWERED", &[]),
         ],
         default: &[
             ("HORIZONTAL_FACING", "north"),
@@ -106,6 +138,8 @@ const BASES: &[Base] = &[
     Base {
         class: SHULKER,
         properties: &["FACING"],
+        // getstatic ShulkerBoxBlock.FACING (7).
+        reads: &[(SHULKER, "FACING", &[])],
         default: &[("FACING", "up")],
         registers: 2,
     },
@@ -142,7 +176,13 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
 /// selected Mixin configuration.
 pub(super) fn alias(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Option<Value> {
     if let Some(value) = host.block_property_alias(field) {
-        return (!mixed(&field.owner) && !mixed(PROPERTIES)).then_some(value);
+        // The host table checks these classes against the pack map only,
+        // which the configured CLI launch leaves empty.
+        return [field.owner.as_str(), PROPERTIES]
+            .iter()
+            .chain(host_alias_path(field))
+            .all(|&class| !mixed(class))
+            .then_some(value);
     }
     let &(owner, _, descriptor, source, name) = ALIASES
         .iter()
@@ -169,6 +209,25 @@ pub(super) fn alias(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Opti
     let class = StdHost::typed_property_class(name)?;
     (descriptor == format!("L{class};"))
         .then(|| Value::Host(HostRef::new(HostKind::BlockStateProperty, name)))
+}
+
+/// The vanilla classes a [`StdHost::block_property_alias`] value passes
+/// through between the read's owner and BlockStateProperties (javap -p -c
+/// 26.3). FenceBlock declares no fields or interfaces, so getstatic resolves
+/// its five to CrossCollisionBlock's own (JVMS 5.4.3.2), whose `<clinit>`
+/// copies the four cardinal ones from PipeBlock; PipeBlock's copies them
+/// from BlockStateProperties. A Mixin on any of them can change the value.
+fn host_alias_path(field: &MethodRef) -> &'static [&'static str] {
+    const FENCE: &str = "net/minecraft/world/level/block/FenceBlock";
+    const CROSS: &str = "net/minecraft/world/level/block/CrossCollisionBlock";
+    const PIPE: &str = "net/minecraft/world/level/block/PipeBlock";
+    let cardinal = matches!(field.name.as_str(), "NORTH" | "EAST" | "SOUTH" | "WEST");
+    match field.owner.as_str() {
+        FENCE if cardinal => &[CROSS, PIPE],
+        FENCE => &[CROSS],
+        CROSS if cardinal => &[PIPE],
+        _ => &[],
+    }
 }
 
 /// What each game class a property source may name runs of itself from its
@@ -201,6 +260,9 @@ const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (DIRECTIONAL, &[]),
     (SHULKER, &[]),
     (STAINED_GLASS, &[]),
+    (WATERLOGGABLE, &[]),
+    (BUCKET_PICKUP, &[]),
+    (LIQUID_CONTAINER, &[]),
 ];
 
 /// The pinned [`CLINIT_REACH`] fact for `class`, if any.
@@ -212,23 +274,44 @@ pub(super) fn clinit_reach(class: &str) -> Option<crate::mixin_handlers::ClinitR
 }
 
 /// The base's own properties as captured sources, in declaration order.
+/// Each is the value of the `getstatic` the base's own
+/// createBlockStateDefinition makes, followed through [`alias`] exactly as
+/// a mod's read would be: every class on the way (the base, the classes a
+/// static is copied from such as HorizontalDirectionalBlock for DoorBlock,
+/// the interfaces resolution passes, and BlockStateProperties) must be
+/// neither replaced by a jar nor mixed.
 pub(super) fn fields(host: &StdHost, mixed: Mixed<'_>, base: &Base) -> Option<Vec<PropertySource>> {
+    if base.reads.len() != base.properties.len()
+        || (!base.properties.is_empty()
+            && (host.is_neoforge_game_classes()
+                || [base.class, PROPERTIES]
+                    .iter()
+                    .any(|&c| host.linked_classes.contains_key(c) || mixed(c))))
+    {
+        return None;
+    }
     base.properties
         .iter()
-        .map(|&name| {
+        .zip(base.reads)
+        .map(|(&name, &(owner, field, via))| {
             StdHost::typed_property_class(name)?;
-            if host.is_neoforge_game_classes()
-                || host.linked_classes.contains_key(PROPERTIES)
-                || mixed(PROPERTIES)
-                || host.linked_classes.contains_key(base.class)
-                || mixed(base.class)
+            if via
+                .iter()
+                .any(|&c| host.linked_classes.contains_key(c) || mixed(c))
             {
                 return None;
             }
-            Some(PropertySource::Captured(Value::Host(HostRef::new(
-                HostKind::BlockStateProperty,
-                name,
-            ))))
+            let &(_, _, descriptor, _, _) = ALIASES
+                .iter()
+                .find(|row| row.0 == owner && row.1 == field)?;
+            let read = MethodRef {
+                owner: owner.into(),
+                name: field.into(),
+                descriptor: descriptor.into(),
+            };
+            let value = alias(host, mixed, &read)?;
+            let expected = Value::Host(HostRef::new(HostKind::BlockStateProperty, name));
+            (value == expected).then_some(PropertySource::Captured(value))
         })
         .collect()
 }

@@ -454,6 +454,14 @@ mod tests {
             "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties {} }",
         ),
         (
+            "net/minecraft/world/level/block/HorizontalDirectionalBlock.java",
+            "package net.minecraft.world.level.block; public abstract class HorizontalDirectionalBlock extends Block {}",
+        ),
+        (
+            "net/minecraft/world/level/block/DirectionalBlock.java",
+            "package net.minecraft.world.level.block; public abstract class DirectionalBlock extends Block {}",
+        ),
+        (
             "net/minecraft/world/level/block/Block.java",
             "package net.minecraft.world.level.block; public class Block extends net.minecraft.world.level.block.state.BlockBehaviour { protected final net.minecraft.world.level.block.state.StateDefinition<Block, net.minecraft.world.level.block.state.BlockState> stateDefinition = null; protected final void registerDefaultState(net.minecraft.world.level.block.state.BlockState s) {} public void playerDestroy() {} }",
         ),
@@ -757,6 +765,47 @@ mod tests {
                 descriptor: descriptor.into(),
             };
             assert_eq!(hooks.intercepted_calls(&ctor), count, "{base}");
+        }
+    }
+
+    /// Review (w1220-p3): DoorBlock.FACING is HorizontalDirectionalBlock's and
+    /// ShulkerBoxBlock.FACING is DirectionalBlock's (their `<clinit>`s copy
+    /// them, javap 26.3). Neither class is in the receiver's superclass chain,
+    /// so `block_hooks` never reads its Mixins: only `bases::fields` can.
+    #[test]
+    fn review_p3_base_fields_read_their_alias_source_classes() {
+        for (source, base) in [
+            (
+                "net.minecraft.world.level.block.HorizontalDirectionalBlock",
+                super::super::bases::DOOR,
+            ),
+            (
+                "net.minecraft.world.level.block.DirectionalBlock",
+                super::super::bases::SHULKER,
+            ),
+        ] {
+            let Some(mut session) = probe_session(
+                source,
+                "@Inject(method = \"<clinit>\", at = @At(\"TAIL\"))\n\
+                 private static void h(CallbackInfo ci) { }",
+            ) else {
+                return;
+            };
+            let ctx = session.enter();
+            let mixed = ctx.mixed_sources();
+            assert!(mixed(source.replace('.', "/").as_str()), "{source}");
+            let host: &StdHost = &*ctx.runtime.host;
+            let base = super::super::bases::base(base).unwrap();
+            assert!(
+                super::super::bases::fields(host, &|_: &str| false, base).is_some(),
+                "{}",
+                base.class
+            );
+            assert!(
+                super::super::bases::fields(host, &mixed, base).is_none(),
+                "{} copies its FACING from {source}, whose <clinit> a selected handler runs in",
+                base.class
+            );
         }
     }
 
