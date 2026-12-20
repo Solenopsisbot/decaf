@@ -1009,6 +1009,27 @@ fn client_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
     client_report_with_options(i, work, jars, None)
 }
 
+/// The `--kind main` (dedicated server) report of `jars` after Fabric API.
+fn server_report(i: &Inputs, work: &Path, jars: &[&Path]) -> Value {
+    let report = work.join("server-report.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+        .current_dir(work)
+        .args(["run", "--kind", "main", "--facts"])
+        .arg(&i.facts)
+        .args(["--cp", &i.cp, "--report-file"])
+        .arg(&report)
+        .arg(&i.api)
+        .args(jars)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
 fn client_report_with_options(
     i: &Inputs,
     work: &Path,
@@ -1163,6 +1184,135 @@ public class Access {
         !other["unknown_host_calls"]
             .to_string()
             .contains("#ENTRIES_BY_ID")
+    );
+}
+
+/// P8 (w1220): CreativeCore 2.14.25's common config selects its static `BY_CLASS` accessor on
+/// a dedicated server as well. 26.3's `ArgumentTypeInfos.<clinit>` makes `BY_CLASS` a
+/// `java.util.HashMap` (javap), and `HashMap.put` with a `Class` key decides by identity: it
+/// returns normally, with a previous mapping that depends on the host's map. So the counted
+/// read takes that one write: the skipped host write is counted, and the previous mapping is a
+/// placeholder. Every other use of the map, a use of the previous mapping and a key that could
+/// run code all refuse. The client keeps its plain counted read (no client jar was checked).
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn server_accessor_proxy_counts_class_keyed_writes() {
+    const READ: &str =
+        "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASSLjava/util/Map;";
+    const WRITE: &str = "net/minecraft/commands/synchronization/ArgumentTypeInfos#BY_CLASS.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let config = "creativecore.fabric.mixins.json";
+    let name = "team/creative/creativecore/mixin/ArgumentTypeInfosAccessor.class";
+    let mut archive = ZipArchive::new(
+        fs::File::open(dir.join("CreativeCore_FABRIC_v2.14.25_mc26.3.jar")).unwrap(),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    archive
+        .by_name(name)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let meta = json!({"schemaVersion":1, "id":"creativecore", "version":"1", "mixins":[config]});
+    let cfg = json!({"required":true, "package":"team.creative.creativecore.mixin",
+        "compatibilityLevel":"JAVA_21", "mixins":["ArgumentTypeInfosAccessor"]});
+    let mut files = vec![
+        ("fabric.mod.json".to_owned(), meta.to_string().into_bytes()),
+        (config.to_owned(), cfg.to_string().into_bytes()),
+        (name.to_owned(), bytes),
+    ];
+    let creativecore = w.path().join("creativecore.jar");
+    fs::write(&creativecore, zip(files.clone())).unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", creativecore.display()));
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "byclassprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import team.creative.creativecore.mixin.ArgumentTypeInfosAccessor;
+public class Access {
+    // CreativeCore's own shape: put a mod class, discard the previous mapping.
+    public static void writes() { ArgumentTypeInfosAccessor.getByClass().put(Access.class, "info"); }
+    public static void previous() {
+        if (ArgumentTypeInfosAccessor.getByClass().put(Access.class, "info") == null) return;
+    }
+    public static void stringKey() { ArgumentTypeInfosAccessor.getByClass().put("key", "info"); }
+    public static void size() { ArgumentTypeInfosAccessor.getByClass().size(); }
+}"#,
+        )),
+        json!({"main":["fx.Access::writes","fx.Access::previous","fx.Access::stringKey","fx.Access::size"]}),
+    );
+    i.cp = runtime;
+    let r = server_report(&i, w.path(), &[&creativecore, &jar]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 3, "{}", r["failed"]);
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    assert!(
+        calls.contains(&json!([READ, 4])),
+        "{}",
+        r["unknown_host_calls"]
+    );
+    // `writes` and `previous` reach the put; the String key is refused before it.
+    assert!(
+        calls.contains(&json!([WRITE, 2])),
+        "{}",
+        r["unknown_host_calls"]
+    );
+    let text = |e: &Value| e.as_str().unwrap().to_owned();
+    // The previous mapping is the write's placeholder.
+    assert!(
+        failed.iter().any(|e| text(e).contains(&format!(
+            "unknown value from counted host call {WRITE} was used"
+        ))),
+        "{}",
+        r["failed"]
+    );
+    for site in [
+        "java/util/Map#put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        "java/util/Map#size()I",
+    ] {
+        let refusal = format!("{site}: unknown value from counted host call {READ} was used");
+        assert!(
+            failed.iter().any(|e| text(e).contains(&refusal)),
+            "{refusal}: {}",
+            r["failed"]
+        );
+    }
+    // The same launch on a client: the plain counted read refuses CreativeCore's put too.
+    let client = client_report(&i, w.path(), &[&creativecore, &jar]);
+    assert_eq!(
+        client["failed"].as_array().unwrap().len(),
+        4,
+        "{}",
+        client["failed"]
+    );
+    assert!(
+        !client["unknown_host_calls"]
+            .to_string()
+            .contains("BY_CLASS.put")
+    );
+    // A different @Accessor field under the same binary name stays filtered on the server.
+    let class = &mut files.last_mut().unwrap().1;
+    let start = class.windows(8).position(|v| v == b"BY_CLASS").unwrap();
+    class[start] = b'X';
+    fs::write(&creativecore, zip(files)).unwrap();
+    let other = server_report(&i, w.path(), &[&creativecore, &jar]);
+    assert_eq!(
+        other["mixin"]["failed_transformations"], 1,
+        "{}",
+        other["failed"]
+    );
+    assert!(
+        !other["unknown_host_calls"]
+            .to_string()
+            .contains("#BY_CLASS")
     );
 }
 

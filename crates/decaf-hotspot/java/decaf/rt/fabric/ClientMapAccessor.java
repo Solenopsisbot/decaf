@@ -11,6 +11,10 @@ import java.lang.constant.MethodTypeDesc;
  * select them (including the plugin veto) and generate its real static proxy.
  * The parent shim cannot acquire the synthetic target method. Only that
  * proxy's call can be lowered to the corresponding private static field read.
+ *
+ * <p>P8 (w1220): CreativeCore's accessor is in its common config, so a dedicated server
+ * selects it too ({@link #named(String, boolean)}). There the counted read is wrapped in
+ * {@link decaf.rt.placeholder.ByClassWrites}, which answers only a {@code put} with a {@code Class} key.
  */
 record ClientMapAccessor(String mod, String config, String name, String digest,
                          String method, String target, String field) {
@@ -25,8 +29,11 @@ record ClientMapAccessor(String mod, String config, String name, String digest,
             "5beabbf14cdaa07d3ed44539495b39051429f6d11843f90ce89748bc5d22007d",
             "sodium$getEntries", "net/minecraft/client/gui/components/debug/DebugScreenEntries", "ENTRIES_BY_ID");
 
-    static ClientMapAccessor named(String name) {
-        return ARGUMENTS.name.equals(name) ? ARGUMENTS : DEBUG.name.equals(name) ? DEBUG : null;
+    /** The pinned accessor binary-named {@code name} on a client, or on a server ({@code client} false). */
+    static ClientMapAccessor named(String name, boolean client) {
+        if (ARGUMENTS.name.equals(name)) return ARGUMENTS;
+        // Sodium's debug screen map exists only on the client.
+        return client && DEBUG.name.equals(name) ? DEBUG : null;
     }
 
     static boolean proxyCall(InvokeInstruction call) {
@@ -39,13 +46,18 @@ record ClientMapAccessor(String mod, String config, String name, String digest,
         return name.replace('.', '/') + "#" + method;
     }
 
-    void emit(CodeBuilder code) {
+    void emit(CodeBuilder code, boolean server) {
         // Both maps contain vanilla registrations before the hook. Neither
         // populated object graph is available. Count at invocation, and let
         // the ordinary unknown-value machinery refuse the first use.
         code.ldc(target).ldc(field).ldc("Ljava/util/Map;")
                 .invokestatic(ClassDesc.of("decaf.rt.sandbox.Boundary"), "countedField",
-                        MethodTypeDesc.ofDescriptor("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;"))
-                .checkcast(ClassDesc.of("java.util.Map"));
+                        MethodTypeDesc.ofDescriptor("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;"));
+        if (server && this == ARGUMENTS) {
+            // P8: on the server the same counted placeholder also takes a Class-keyed put.
+            code.invokestatic(ClassDesc.of("decaf.rt.placeholder.ByClassWrites"), "wrap",
+                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Ljava/lang/Object;"));
+        }
+        code.checkcast(ClassDesc.of("java.util.Map"));
     }
 }
