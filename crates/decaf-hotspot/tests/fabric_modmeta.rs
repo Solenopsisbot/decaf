@@ -214,14 +214,40 @@ fn oracle_args(mods: &Path) -> Vec<String> {
 
 /// One `decaf-hotspot run` over the case jars: the parsed report.
 fn launch(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
         .args(["run", "--kind", kind, "--facts"])
         .arg(&inputs.facts)
         .arg("--cp")
         .arg(&inputs.cp)
-        .args(jars)
-        .output()
-        .unwrap();
+        .args(jars);
+    report_of(command)
+}
+
+/// w1220 P5's default for a configured server launch, the declared one
+/// (`declared_launch.rs`): `run --kind fabric` with `TMPDIR` unset, which the harness may set.
+/// Its Fabric loader computes what the selected Mixins hook (`gameFileChanges`), so the host's
+/// hooked-answer rule (horizon-native-java `game_mixin_hooks.rs`) sees the settled set.
+fn launch_declared(inputs: &Inputs, jars: &[PathBuf]) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .env_remove("TMPDIR")
+        .args(["run", "--kind", "fabric", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .args(jars);
+    let report = report_of(command);
+    assert_eq!(
+        report["fabric_declared_launch"]["declared"], true,
+        "{report}"
+    );
+    report
+}
+
+/// The last JSON line a `decaf-hotspot run` printed: its report.
+fn report_of(mut command: Command) -> Value {
+    let out = command.output().unwrap();
     out.stdout
         .split(|&b| b == b'\n')
         .rev()
@@ -4035,30 +4061,17 @@ public class HashProbe implements ModInitializer {
         ]),
     )
     .unwrap();
-    let rep = launch(&inputs, "main", &[block_jar]);
-    // w1220 P5 (horizon-native-java `game_mixin_hooks.rs`): `run --kind main` never settles
-    // what the selected Mixins hook (`gameFileChanges` stays `?`), and under unsettled hooks a
-    // static read of a game class is a hooked answer that sets the file epoch. So the probe's
-    // first `Blocks.CAMPFIRE` read marks the root before any `hashCode` runs, and the later
-    // `Files.exists` counts. The identity answers still hold uncounted (the probe returned and
-    // no `hashCode` key is counted); that they do not themselves advance the epoch is
-    // unobservable here until P5 stage 2 stops static reads of clinit-order classes marking.
-    assert_eq!(rep["verdict"], "ran-hollow", "{rep}");
-    assert_eq!(rep["entrypoint_results"][0]["returned"], true, "{rep}");
+    // A declared launch (w1220 P5's default for `run --kind fabric`): the loader settles what the
+    // selected Mixins hook, and this pack selects none, so the static `Blocks`/`Items` reads are
+    // not hooked answers. Only then can the identity answers' own effect on the file epoch be
+    // seen. On `run --kind main` the hooks stay unsettled (`?`) and the first `Blocks.CAMPFIRE`
+    // read marks the root before any `hashCode` runs, which would hide that.
+    let rep = launch_declared(&inputs, &[block_jar]);
+    assert_eq!(rep["verdict"], "ran-clean", "{rep}");
+    assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
     assert_eq!(
-        counted(&rep),
-        BTreeMap::from([(
-            "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z"
-                .to_owned(),
-            1
-        )]),
-        "{rep}"
-    );
-    let cause = &rep["fabric_boot"]["after_entrypoints"]["cause"];
-    assert_eq!(
-        cause["member"],
-        "net/minecraft/world/level/block/Blocks#CAMPFIRELnet/minecraft/world/level/block/Block;",
-        "the epoch comes from the static read, not an identity hashCode: {rep}"
+        rep["fabric_boot"]["after_entrypoints"]["root_unknown"], false,
+        "the identity hashCode answers must not advance the file epoch: {rep}"
     );
 
     let state_jar = work.0.join("hash-state.jar");
