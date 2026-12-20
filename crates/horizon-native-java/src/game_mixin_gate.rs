@@ -191,11 +191,13 @@ fn fact_key(key: &str) -> Option<(String, String, String)> {
     Some((owner.to_owned(), name.to_owned(), descriptor.to_owned()))
 }
 
-fn facts() -> &'static BTreeMap<(&'static str, &'static str), FieldFact> {
-    static FACT_TABLE: OnceLock<BTreeMap<(&'static str, &'static str), FieldFact>> =
-        OnceLock::new();
+/// owner → field → its fact.
+type FactTable = BTreeMap<&'static str, BTreeMap<&'static str, FieldFact>>;
+
+fn facts() -> &'static FactTable {
+    static FACT_TABLE: OnceLock<FactTable> = OnceLock::new();
     FACT_TABLE.get_or_init(|| {
-        let mut out: BTreeMap<(&'static str, &'static str), FieldFact> = BTreeMap::new();
+        let mut out = FactTable::new();
         for line in FACTS.lines() {
             let mut row = line.split('\t');
             let (Some(owner), Some(kind), Some(key), Some(fields)) =
@@ -204,7 +206,7 @@ fn facts() -> &'static BTreeMap<(&'static str, &'static str), FieldFact> {
                 continue;
             };
             for field in fields.split(',') {
-                let fact = out.entry((owner, field)).or_default();
+                let fact = out.entry(owner).or_default().entry(field).or_default();
                 match kind {
                     "producer" => {
                         fact.producers.insert(key.to_owned());
@@ -226,7 +228,7 @@ fn facts() -> &'static BTreeMap<(&'static str, &'static str), FieldFact> {
 }
 
 fn fact(owner: &str, field: &str) -> Option<&'static FieldFact> {
-    facts().get(&(owner, field))
+    facts().get(owner)?.get(field)
 }
 
 fn strings(value: Option<&AnnotationValue>) -> Option<Vec<String>> {
