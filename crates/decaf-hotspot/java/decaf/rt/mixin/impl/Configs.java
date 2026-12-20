@@ -111,6 +111,15 @@ final class Configs {
     int excluded;
     /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
     final Set<String> packagePrefixes = new java.util.HashSet<>();
+    /**
+     * I1 (docs/hotspot/island.md): the game classes a game-class island defines from the
+     * player's jar (binary names). A mixin whose game targets are all island classes or mod
+     * classes is woven like a mod-target mixin. Matches nothing outside island mode, so the
+     * classification is then exactly the one without an island.
+     */
+    java.util.function.Predicate<String> island = name -> false;
+    /** Mixins left out of the weave, by mixin, with their targets (binary names). */
+    final Map<String, List<String>> leftOut = new LinkedHashMap<>();
 
     private final URL[] urls;
     private final Weaving.Owners owners;
@@ -264,6 +273,9 @@ final class Configs {
      * {@link Weaving#MOD}, avoiding a parent-classpath zip scan across 20+ jars including shims.jar.
      */
     private boolean isGameModClass(String target) {
+        // I1: an island class is defined from the player's jar by the island loader and woven
+        // by this weaver, like a mod class.
+        if (island.test(target)) return true;
         Boolean cached = gameModCache.get(target);
         if (cached != null) return cached;
         boolean result;
@@ -353,6 +365,7 @@ final class Configs {
     private void unwovenTargets(String modId, String name, boolean required) {
         List<String> targets = targets(name);
         if (targets == null) return;
+        leftOut.put(name, targets);
         for (String target : targets) {
             if (isGame(target)) {
                 if (isGameModClass(target)) {

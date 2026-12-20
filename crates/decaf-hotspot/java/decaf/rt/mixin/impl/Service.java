@@ -49,6 +49,13 @@ public final class Service {
     static final Map<String, byte[]> configs = new ConcurrentHashMap<>();
     /** The transformer Mixin offered the service ({@code MixinServiceKnot#offer}). */
     public static volatile IMixinTransformer transformer;
+    /**
+     * I1 (docs/hotspot/island.md): the game-class island's names and their tweaked jar bytes,
+     * read in place of the shim's bytes so Mixin's class metadata is the real class's. Null
+     * outside island mode.
+     */
+    static volatile java.util.function.Predicate<String> island;
+    static volatile java.util.function.Function<String, byte[]> islandBytes;
 
     private Service() {}
 
@@ -162,6 +169,11 @@ public final class Service {
         refuseDecaf(name, "class bytes");
         if (decaf.rt.sandbox.DecafNames.unsupportedMixinBytes(name)) {
             throw decaf.rt.Bridge.refuse("Mixin service class bytes " + name);
+        }
+        var islandNames = island;
+        if (islandNames != null && islandNames.test(name.replace('/', '.'))) {
+            byte[] bytes = islandBytes.apply(name.replace('/', '.'));
+            if (bytes != null) return bytes;
         }
         URL url = loader.getResource(name.replace('.', '/') + ".class");
         if (url == null) throw new ClassNotFoundException(name.replace('/', '.'));

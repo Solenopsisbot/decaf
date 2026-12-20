@@ -1,0 +1,141 @@
+# decaf island 1
+#
+# The shapes island (docs/hotspot/island.md): value-type game classes whose ORIGINAL bodies Decaf
+# reads at launch from the player's own 26.3 server jar, weaves with the pack's selected Mixins and
+# class tweakers, and defines in an island class loader (decaf.rt.island.IslandLoader). Names only:
+# no Mojang code is committed. Every name must be an entry of data/server-26.3-entries.txt, the
+# index of the same jar (checked by tests/island.rs).
+#
+# island <name>                 the island's name, part of its launch key
+# version <id>                  the game version the bundler lists the jar under (META-INF/versions.list)
+# game-jar-sha256 <hex>         the inner server jar's SHA-256; any other jar means no island
+# bundler-entry <path>          where the vanilla bundler keeps that jar
+# class <binary name>           a game class defined from the jar (tweaked, then woven); exact names
+# slice <class> <method>...     a world-owning class the island reaches only through these static
+#                               methods: they are copied byte for byte from the jar into a class of
+#                               that name (superclass Object, no fields, no initializer); every other
+#                               static method of the real class becomes a counted stub
+# identity <class> <name><desc> a static method of a slice class modelled as "return the first
+#                               argument" (the reason is the comment above the line)
+# edge <class>                  a game class whose state is the launch's (bootstrap state, the loader,
+#                               the hardware): real signatures from the jar, but its initializer and
+#                               every body abort the call and count it (S2's EDGE-GAME)
+# singleton <class>             an island class that must be the JVM's one copy (S2's registry rule
+#                               1: interned keys are == to the world's); a private island loader
+#                               cannot give that, so the island stays closed there
+#
+# The class set is S1's measured closure (s1-shapes-real/REPORT.md section 3: 91 classes the
+# oracle loaded against the real 198-mod weave) plus the two geometry classes of P9's
+# SHAPE_GEOMETRY_CLASSES the oracle never loaded (DiscreteVoxelShape$IntFaceConsumer,
+# IndirectMerger), so that the whole geometry package but the collision contexts is island.
+island shapes-26.3
+version 26.3
+game-jar-sha256 a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
+bundler-entry META-INF/versions/26.3/server-26.3.jar
+class com.mojang.math.OctahedralGroup
+class com.mojang.math.OctahedralGroup$1
+class com.mojang.math.SymmetricGroup3
+class net.minecraft.core.AxisCycle
+class net.minecraft.core.AxisCycle$1
+class net.minecraft.core.AxisCycle$2
+class net.minecraft.core.AxisCycle$3
+class net.minecraft.core.Direction
+class net.minecraft.core.Direction$Axis
+class net.minecraft.core.Direction$AxisDirection
+class net.minecraft.core.Direction$Plane
+class net.minecraft.core.Directional
+class net.minecraft.core.IdMap
+class net.minecraft.core.Position
+class net.minecraft.core.UUIDUtil
+class net.minecraft.core.UUIDUtil$1
+class net.minecraft.core.Vec3i
+class net.minecraft.nbt.CompoundTag
+class net.minecraft.nbt.NbtAccounter
+class net.minecraft.nbt.NbtAccounterException
+class net.minecraft.nbt.NbtException
+class net.minecraft.nbt.NbtOps
+class net.minecraft.nbt.Tag
+class net.minecraft.network.codec.ByteBufCodecs
+class net.minecraft.network.codec.ByteBufCodecs$1
+class net.minecraft.network.codec.ByteBufCodecs$10
+class net.minecraft.network.codec.ByteBufCodecs$11
+class net.minecraft.network.codec.ByteBufCodecs$12
+class net.minecraft.network.codec.ByteBufCodecs$13
+class net.minecraft.network.codec.ByteBufCodecs$14
+class net.minecraft.network.codec.ByteBufCodecs$15
+class net.minecraft.network.codec.ByteBufCodecs$18
+class net.minecraft.network.codec.ByteBufCodecs$2
+class net.minecraft.network.codec.ByteBufCodecs$21
+class net.minecraft.network.codec.ByteBufCodecs$22
+class net.minecraft.network.codec.ByteBufCodecs$23
+class net.minecraft.network.codec.ByteBufCodecs$24
+class net.minecraft.network.codec.ByteBufCodecs$3
+class net.minecraft.network.codec.ByteBufCodecs$31
+class net.minecraft.network.codec.ByteBufCodecs$35
+class net.minecraft.network.codec.ByteBufCodecs$36
+class net.minecraft.network.codec.ByteBufCodecs$4
+class net.minecraft.network.codec.ByteBufCodecs$5
+class net.minecraft.network.codec.ByteBufCodecs$6
+class net.minecraft.network.codec.ByteBufCodecs$7
+class net.minecraft.network.codec.ByteBufCodecs$8
+class net.minecraft.network.codec.ByteBufCodecs$9
+class net.minecraft.network.codec.StreamCodec
+class net.minecraft.network.codec.StreamCodec$1
+class net.minecraft.network.codec.StreamCodec$4
+class net.minecraft.network.codec.StreamCodec$9
+class net.minecraft.network.codec.StreamDecoder
+class net.minecraft.network.codec.StreamEncoder
+class net.minecraft.network.LpVec3
+class net.minecraft.util.ARGB
+class net.minecraft.util.ByIdMap
+class net.minecraft.util.ByIdMap$OutOfBoundsStrategy
+class net.minecraft.util.CryptException
+class net.minecraft.util.ExtraCodecs
+class net.minecraft.util.ExtraCodecs$1ContextRetrievalCodec
+class net.minecraft.util.ExtraCodecs$2
+class net.minecraft.util.ExtraCodecs$3
+class net.minecraft.util.ExtraCodecs$6
+class net.minecraft.util.ExtraCodecs$TagOrElementLocation
+class net.minecraft.util.Mth
+class net.minecraft.util.RandomSource
+class net.minecraft.util.StringRepresentable
+class net.minecraft.util.StringRepresentable$EnumCodec
+class net.minecraft.util.StringRepresentable$StringRepresentableCodec
+class net.minecraft.world.phys.AABB
+class net.minecraft.world.phys.shapes.ArrayVoxelShape
+class net.minecraft.world.phys.shapes.ArrayVoxelShape$1
+class net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape
+class net.minecraft.world.phys.shapes.BooleanOp
+class net.minecraft.world.phys.shapes.CubePointRange
+class net.minecraft.world.phys.shapes.CubeVoxelShape
+class net.minecraft.world.phys.shapes.DiscreteCubeMerger
+class net.minecraft.world.phys.shapes.DiscreteVoxelShape
+class net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntFaceConsumer
+class net.minecraft.world.phys.shapes.DiscreteVoxelShape$IntLineConsumer
+class net.minecraft.world.phys.shapes.IdenticalMerger
+class net.minecraft.world.phys.shapes.IndexMerger
+class net.minecraft.world.phys.shapes.IndexMerger$IndexConsumer
+class net.minecraft.world.phys.shapes.IndirectMerger
+class net.minecraft.world.phys.shapes.NonOverlappingMerger
+class net.minecraft.world.phys.shapes.OffsetDoubleList
+class net.minecraft.world.phys.shapes.Shapes
+class net.minecraft.world.phys.shapes.Shapes$DoubleLineConsumer
+class net.minecraft.world.phys.shapes.SliceShape
+class net.minecraft.world.phys.shapes.SubShape
+class net.minecraft.world.phys.shapes.VoxelShape
+class net.minecraft.world.phys.Vec3
+class net.minecraft.world.phys.Vec3$1
+# Block's static shape helpers (cube -> column -> box -> Shapes): P9's Block-helper rule and its
+# review's P1-1 closure fix. A selected Mixin on any of them closes the island.
+slice net.minecraft.world.level.block.Block box cube column
+# Util's real class initializer starts BACKGROUND_EXECUTOR, IO_POOL and DOWNLOAD_POOL, so the island
+# never runs it. These three bodies use only the JDK (javap of the 26.3 jar).
+slice net.minecraft.util.Util make makeEnumMap
+# Util.pauseInIde(T) returns its argument unless SharedConstants.IS_RUNNING_IN_IDE, a field no class
+# of the 26.3 server jar writes (S1 scan of all 18 classes that name it).
+identity net.minecraft.util.Util pauseInIde(Ljava/lang/Throwable;)Ljava/lang/Throwable;
+# S2's game edges (s2-nbt-real/REPORT.md, "Comparison") that this island's code names: CrashReport
+# builds a SystemReport, which probes the hardware; SharedConstants holds the launch's mutable
+# bootstrap state (CURRENT_VERSION). Neither runs in the island: a use aborts and counts.
+edge net.minecraft.CrashReport
+edge net.minecraft.SharedConstants

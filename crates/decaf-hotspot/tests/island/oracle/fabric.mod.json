@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "islandoracle",
+  "version": "1.0.0",
+  "name": "Decaf island shape oracle (test harness, never published)",
+  "environment": "*",
+  "entrypoints": {
+    "preLaunch": ["islandoracle.FabricEntry"],
+    "main": ["islandoracle.FabricEntry"]
+  },
+  "depends": {"fabricloader": ">=0.20.1", "minecraft": "*"}
+}

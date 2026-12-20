@@ -1,0 +1,13 @@
+# The config documents of the 198 jars that hold a Mixin of the declared selection (IslandHarness checks that each
+# declared Mixin is in exactly one of them): mod id, fabric-compat (as Fabric computes it from the fabricloader
+# dependency, s1-shapes-real/cand/configs-p198-full.tsv), jar (pack-relative; outer!inner = META-INF/jars/inner), config.
+# Which of a config's Mixins the weave gets is not listed here: it is the declared selection (applied-real.tsv).
+c2me-base	9002	c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar!c2me-fabric-base-mc26.3-0.4.2-alpha.0.126-all.jar	c2me-base.mixins.json
+carpet	17004	fabric-carpet-26.3+v260915.jar	carpet.mixins.json
+cicada	10000	cicada-lib-0.15.3+26.3.jar	cicada.mixins.json
+creativecore	17004	CreativeCore_FABRIC_v2.14.25_mc26.3.jar	creativecore.mixins.json
+ferritecore	10000	ferritecore-9.0.0-fabric.jar	ferritecore.accessors.mixin.json
+lithium	17004	lithium-fabric-0.26.5+mc26.3.jar	lithium.mixins.json
+mcwifipnp	17000	mcwifipnp-2.1.4-26.3-fabric.jar	mcwifipnp.mixins.json
+modernfix	14000	modernfix-5.27.21-build.1.jar	modernfix-common.mixins.json
+packetfixer	9002	PacketFixer-fabric-3.3.6.jar	packetfixer.mixins.json

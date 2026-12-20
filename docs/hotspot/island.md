@@ -1,0 +1,243 @@
+# Game-class islands (I1)
+
+An **island** is a small set of value-type game classes (shapes, vectors, directions, NBT) that Decaf
+runs from their **original bodies**, read at launch from the player's own game jar, tweaked with the
+pack's class tweakers and woven with the pack's selected Mixins. World-owning classes stay on shims.
+It is the README's "component swap" note made concrete: Mojang code is never committed or shipped.
+It is read from the player's jar at launch, checked against a pinned SHA-256, and anything derived
+from it (woven bytes) stays on the player's machine.
+
+I1 builds the infrastructure and decides the island's **health** for a launch. **I1 changes no answer
+a mod gets**: no mod call reaches the island yet. I2 switches P9's shape gate to answer from the island
+while it is OPEN ([I2 seam](#the-i2-seam)).
+
+Code: `java/decaf/rt/island/` (`Island`, `IslandSet`, `IslandLoader`, `EdgeScan`, `ClassShapes`,
+`GameJar`, `IslandTweaks`), with island mode in `java/decaf/rt/mixin/` (`Weaving`, `impl/MixinWeaver`,
+`impl/Configs`, `impl/Service`, `impl/AppliedTrail`). Data: `data/island/shapes-26.3.txt`. Tests:
+`tests/island/` (the 198-jar check, Java only, on the player's machine) and `tests/island.rs`.
+
+The measurements behind it are S1 (shapes, `hj-scratch/s1-shapes-real/REPORT.md`) and S2 (NBT,
+`hj-scratch/s2-nbt-real/REPORT.md`), both EXACT against a real Fabric 0.20.1 launch of the 198-jar pack.
+
+## The declaration
+
+An island is data, not code: `data/island/<name>.txt`, header `# decaf island 1`. The file's own
+comments document each line kind:
+
+| Line | Meaning |
+|---|---|
+| `island`, `version`, `game-jar-sha256`, `bundler-entry` | the island's name, and the one jar it accepts: the inner server jar of the vanilla bundler, by SHA-256 |
+| `class <name>` | an island class: jar bytes, then every class tweaker, then the Mixin weaver |
+| `slice <class> <method>...` | a world-owning class reached only through these static helpers: their bodies are copied, every other static method is a counted stub, no initializer |
+| `identity <class> <member>` | a slice member modelled as "return the first argument" |
+| `edge <class>` | a **game edge** (S2's EDGE-GAME): a game class whose state is the launch's (bootstrap state, the loader, the hardware). It keeps its real signatures, but its initializer and every body abort and count |
+| `singleton <class>` | an island class that must be the JVM's one copy (S2's registry rule: an interned key must be `==` to the world's). A private island loader can't give that, so the island stays CLOSED |
+
+Names are exact (no prefixes), so nothing is defined from the jar by accident. `tests/island.rs`
+checks every name against `data/server-26.3-entries.txt` and the pin against the index's jar. The
+format covers both measured families: shapes (93 classes, island 1) and S2's NBT closure (249
+classes, its game edges `Language`, `CrashReport`, `SharedConstants`, the `Util` slice, and the
+key-layer singletons `Identifier`, `ResourceKey`, `Registries`).
+
+## Where the classes live
+
+**Not in the mod loader.** The shims sit on the JVM class path, and the host loads `Direction`,
+`AABB`, `Vec3` and `VoxelShape` there before any mod. A second class with one of those names in the
+mod loader breaks the JVM's loader constraints (JVMS §5.3.4) the first time a mod links against a
+shim signature that names it. Measured on JDK 25.0.5: a mod calling `BlockShim.take(Dir)` gets
+`LinkageError: loader constraint violation when resolving method`, and a mod overriding a method that
+returns `Dir` gets `loader … wants to load class Dir. A different class with the same name was
+previously loaded by 'app'`. S1 never hit this because its neighbours were hollow, member-less classes.
+
+So `IslandLoader` is a sibling of the mod loader with the same parent. It defines, one class per name:
+
+| Source | What |
+|---|---|
+| JAR | an island class: tweaked, woven, and with any handler edges replaced |
+| SLICE | `ClassShapes.slice` |
+| EDGE-GAME | a declared game edge: real signatures, aborting bodies |
+| MOD | a mod class island code reaches, woven (it must link against island types) |
+| EDGE | a mod class the edge scan marked: real signatures, aborting bodies |
+| GENERATED | a class Mixin generates |
+| HOLLOW | harness only: a link-only stand-in for a game class outside the island (a launch has the shim) |
+
+Everything else is parent-first. Mixin's own bytes, ownership answers and resources come from the
+launch's weaver. Woven or mod bytes that name Decaf's runtime are refused, as `ModClassLoader` refuses them.
+
+## Building an island
+
+```java
+Island island = Island.prepare(set, gameJar, cacheDir, resolverClassPath, tweakers);
+island.bind(modBytes, parentLoader, hollow);
+Weaving weaving = Weaving.open(loader, owners, side, rows, island.names(), island.tweakedBytes());
+weaving.start();
+island.build(weaving, auditRows, declared);
+island.status(); island.reasons(); island.key(); island.loader();
+```
+
+- `prepare` locates the jar (a bundler is opened through `META-INF/versions.list` and its inner jar
+  copied once into the cache dir, by hash). It also reads every class tweaker with **Fabric
+  Loader's own classtweaker**, which is loaded in isolation from the pinned resolver class path
+  (fabric-loader 0.20.1, SHA-256 checked), so the tweaks are exact by construction.
+- `Weaving.open(…, names, bytes)` opens the launch's one Mixin weaver in island mode. `Configs`
+  keeps game-target Mixins whose target is an island class, as it keeps mod targets. Mixin's
+  service reads the island's tweaked bytes for those names. `readSelection` treats island
+  classes as mod-owned. Without an island nothing changes: the four-argument `open` is the old path.
+- `build` weaves every island class, checks the rules, runs the edge scan and decides the status.
+  `declared` is what the launch declares (below). A null `declared` closes the island.
+
+## Health
+
+One status per launch. **OPEN** only when every rule holds:
+
+1. The jar's SHA-256 is the pinned one.
+2. Every declared class tweaker was read (the full set, in Fabric's mod order).
+3. The weaver opened in island mode, and every island class wove. Any failure to weave closes the
+   island, never the launch: the weaver reports a failed transformation as `Refused`, an `Error`.
+4. Every selected Mixin on an island class **was applied**. This is read from
+   `AppliedTrail`, a Mixin extension: the target context's mixins minus the ones it suppressed.
+   Mixin's own records can't answer this. `ClassInfo#getAppliedMixins` is filled on the
+   *mixin's* `ClassInfo`, the audit trail's `onApply` fires before anything is applied, and a
+   non-`required` Mixin that fails is suppressed silently. Mixin drops a Mixin that fails while the
+   target context is made (a missing shadow) from the context itself. One that fails in a later
+   pass (an `@Inject` refused in the pre-inject pass) stays in the context's mixins, with its main-pass
+   members already merged, so only the subtraction of the suppressed failures shows it. None was left out of the weave, no
+   island class is in the weaver's uncertain set, and selection itself made no counted call.
+5. **The weave is Decaf's declared selection** (S2 rule 1). `Island.Declared.selection` gives, per
+   island class, the Mixins Decaf's own selected-Mixin computation weaves into it
+   (`selected_mixins_targeting`, linked Mixins included). The applied set must equal it, class by
+   class, in both directions. S2 found a hand-made set that missed a Mixin while every value
+   still matched, so the set is never written by hand.
+6. **Plugin state is declared** (S2 rule 2). If an island Mixin's config has a plugin, its
+   `onLoad` may read config files that change what the Mixins do (packetfixer's quota). The
+   declared config files' hashes go into the key. Undeclared inputs close the island.
+7. No island class is a `singleton` (a private loader can't be the JVM's one copy).
+8. No island class's own initializer reaches an edge (it could never initialize).
+9. **Neighbour rule:** no selected Mixin may change a slice member, an identity member, or a
+   member of a neighbour class (outside the island, not a game edge) that island code
+   references. The island runs the slice's copied body, the identity model, or the
+   neighbour's unwoven answer for them.
+
+Edges don't close the island: reaching one aborts the call and counts it, which is never a wrong
+answer.
+
+## Edges
+
+`EdgeScan` runs before anything executes:
+
+- **Class pass** (S1 rule 4c). The roots are the mod classes that woven island classes reference
+  (game code never names a mod class, so every such reference comes from a Mixin). A mod class
+  is clean when its `<clinit>`, followed through its own methods and lambdas, references only
+  the JDK, island classes, libraries and clean mod classes, and makes no effectful call. This is
+  computed as a least fixed point over the whole initializer-reference closure, so a cycle with
+  an outside reference is unclean all the way round. The reached classes that aren't clean are
+  EDGE classes.
+- **Handler pass** (S2's extension). Every method Mixin merged into a woven island class
+  (`@MixinMerged`) is walked at method level through the mod methods it calls and the lambdas it
+  creates. A handler whose reach leaves the island becomes a **handler edge**, and its body
+  aborts and counts. Leaving means any of:
+  - an effectful JDK call (files, network, processes, threads, the environment);
+  - a library call that is handed a URI, URL, File or Path;
+  - the loader;
+  - a game class outside the island;
+  - a mod class's **mutable static**. The island defines its own copy of a mod class, so a static
+    the mod sets at run time (a plugin's `onLoad`, mcwifipnp's `UUIDFixer.enabled`) only has its
+    default value there.
+
+On the 198 pack (shapes island):
+
+- EDGE classes: `CreativeCore` (the only one the oracle reaches), `CarpetSettings`, and three
+  creativecore classes whose initializers reach client or world classes.
+- Handler edges:
+  - carpet's `DirectionMixin` `getYaw`/`getPitch` redirects;
+  - mcwifipnp's `detour_createOfflinePlayerUUID` (files and a URL);
+  - packetfixer's two `NbtAccounterMixin` handlers (the plugin-filled `Config` statics);
+  - modernfix's `decoratedId` overwrite (which reaches `Identifier`).
+
+The scan over-approximates: marking more aborts more calls, and never makes an answer wrong.
+
+## The launch key
+
+`Island.key()` is the SHA-256 of `keyText()`, which has one fact per line:
+
+- the declaration digest and the jar hash;
+- the tweaker set and Fabric Loader's hashes;
+- the weaver's libraries;
+- the selected Mixins per island class, with their compatibility levels;
+- the edges and handler edges;
+- the launch's own key (`Declared.launchKey`: mod jars, flags, environment);
+- the plugins (with class hashes) and the declared config inputs;
+- the status.
+
+By the declared-launch principle it extends the launch's cache key. Change any part and you get
+another key, and nothing cached under one key is ever served under another. Woven bytes aren't
+hashed into the key: Mixin's session id makes them differ between identical launches.
+
+## Tests
+
+`tests/island/` (README there) runs the island on the 198-jar pack through these production
+classes, on the player's machine only. Its game JVMs run under `unshare -rn` with an empty
+environment, Decaf's lowmem flags and the same tmpdir. Results on the 198 pack:
+
+- The real-Fabric reference is `ref.sh`, with the same oracle, JDK, flags and declared config
+  files. Two launches gave byte-identical output.
+- Island vs reference:
+  - values: 4225 identical, 26 COUNTED (CreativeCore), 0 different;
+  - structural fingerprint of all 93 island classes: identical;
+  - Mixins merged per island class, read from Mixin's export on both sides: 93 of 93 identical.
+- Status **CLOSED**, by the neighbour rule only. Nine Mixins on eight neighbour classes that
+  island code references: ListTag, CompoundTag$1, VarInt, VarLong, ByteBufCodecs$37,
+  Identifier, RegistryFriendlyByteBuf and Entity. Every other rule holds.
+- `controls.sh`: eleven negative controls:
+  - no Mixins, no lithium shapes, no creativecore;
+  - one tweaker unread, a bad jar, undeclared config inputs;
+  - a Mixin suppressed while its context is made, the same Mixin failing a required config
+    (the weaver throws `Refused`), a Mixin suppressed in the pre-inject pass after a partial weave;
+  - a singleton, and an edge an initializer needs.
+
+  Each closes the island for its own reason, under its own key. Each rule was revert-proved: with
+  the rule's code reverted, `controls.sh` (or `IslandSelfTest`, for the rules the pack never
+  exercises) fails.
+
+`tests/island.rs` (no jar needed) checks the declaration against the jar index, compiles the
+island package with the runtime, and runs `IslandSelfTest` on synthetic classes: the declaration
+parser, the edge passes (the cycle case, initializer effects, the handler pass's statics, effects,
+mod calls and game classes) and the edge shapes.
+
+## The I2 seam
+
+What I2 needs from I1, and what it still has to build:
+
+- **Status and key.** `Island.status()`, `reasons()` and `key()`. I2 answers from the island only
+  while it is OPEN, and appends the key to the launch's cache key.
+- **The island's classes are not the mods'.** Island classes live in `Island.loader()`, a private
+  loader. A mod passes shim instances (`VoxelShape` from the shim surface), and island code works
+  on island instances. So I2 answers *host calls* from the island: a shim native that P9's gate
+  routes to the island converts its arguments into island values, calls island code, and converts
+  the result back. The other way would be to define the island-name shims themselves in a
+  custom shim-level loader (so that one class per name holds JVM-wide). That's also what S2's
+  registry rule needs for the key layer (`singleton`). It is a shim-loading change, not an
+  island one.
+- **Per-call counting at the boundary.** A call that reaches an edge throws `IslandEdge` (or,
+  once its class is erroneous, `NoClassDefFoundError: Could not initialize class` with the
+  `IslandEdge` in the cause chain). A slice's counted stub throws `IslandCounted`. A `LinkageError`
+  from island code reaching a neighbour it can't link is also an abort. Each of these must abort
+  the mod's call and count it, never fall back to a guess.
+- **The sandbox.** In a launch, mod classes the island defines and woven island code must go
+  through the H6 rewrites as `ModClassLoader`'s classes do. I1 defines them unrewritten (no live
+  call reaches them).
+- **The declared selection.** In a launch, `Declared.selection` comes from the host's
+  `selected_mixins_targeting` (P9's branch) for every island class. `plugins` comes from the
+  weaver's config documents, `configInputs` from the launch's declared `--fabric-config` files,
+  and `launchKey` from the launch's own key.
+- **Mutable statics in handlers.** Calls that go through a handler edge abort. A finer I2 could read
+  the mod's live static at call time (S2: `UUIDFixer.enabled` flips at run time).
+- **The neighbour rule on the 198 pack.** Island 1 alone stays CLOSED there. Growing the island
+  by S2's NBT closure absorbs ListTag, CompoundTag$1, VarInt, VarLong and ByteBufCodecs$37.
+  Declaring the registry value layer (`RegistryFriendlyByteBuf`) a game edge takes care of
+  that one. That leaves Identifier (a `singleton` key class, so it needs the shim-level
+  placement above) and Entity (cardinal-components' `MixinEntity`, which may touch any member).
+- **TOCTOU.** From a bundler, the inner jar is copied into the cache dir, and that copy is hashed and
+  read. A directly given inner jar is hashed and then opened in place, so a file swapped between the
+  two would be read unverified. I2 should copy it into the cache as for a bundler (I1 serves no
+  answer from it).

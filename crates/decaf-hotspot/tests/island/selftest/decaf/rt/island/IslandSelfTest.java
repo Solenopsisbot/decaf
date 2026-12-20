@@ -1,0 +1,261 @@
+package decaf.rt.island;
+
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationElement;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Consumer;
+
+/**
+ * The island's rules on synthetic classes, with no game jar and no Mixin (tests/island.rs runs it;
+ * docs/hotspot/island.md, "Tests"). Prints {@code ISLAND-SELFTEST OK} or the first failure and
+ * exits 1. Each block pins one rule:
+ *
+ * <ul>
+ *   <li>the declaration parser: every line kind, and the errors that must refuse a declaration;</li>
+ *   <li>the class pass: an initializer with an effect (the environment) is unclean; a mod class
+ *       whose initializer initializes an unclean class is unclean too,
+ *       in a cycle as well (a greatest fixed point with early caching got this wrong), and a
+ *       cycle with no outside reference is clean;</li>
+ *   <li>the handler pass: a merged method that reads a mod's mutable static, makes a file call
+ *       directly or through a mod method, or names a game class outside the island is an edge; one
+ *       that only builds a {@code RuntimeException} is not (a prefix bug once said it was);</li>
+ *   <li>the edge shape: it drops supertypes its loader cannot resolve and aborts with
+ *       {@link IslandEdge}; {@code abortMethods} replaces exactly the named bodies.</li>
+ * </ul>
+ */
+public final class IslandSelfTest {
+    private static final ClassFile CF = ClassFile.of();
+    private static final String SHA = "0".repeat(64);
+    private static int checks;
+
+    private IslandSelfTest() {}
+
+    public static void main(String[] args) throws Exception {
+        try {
+            declaration();
+            edges();
+            shapes();
+        } catch (Throwable e) {
+            System.out.println("ISLAND-SELFTEST FAILED after " + checks + " checks: " + e);
+            e.printStackTrace(System.out);
+            System.exit(1);
+        }
+        System.out.println("ISLAND-SELFTEST OK " + checks + " checks");
+    }
+
+    static void check(boolean ok, String what) {
+        checks++;
+        if (!ok) throw new AssertionError(what);
+    }
+
+    static void refused(String text, String what) {
+        try {
+            IslandSet.parse(text);
+        } catch (IllegalArgumentException expected) {
+            checks++;
+            return;
+        }
+        throw new AssertionError("declaration accepted: " + what);
+    }
+
+    static String head() {
+        return "# decaf island 1\nisland t\nversion 1\ngame-jar-sha256 " + SHA + "\nbundler-entry META-INF/versions/1/s.jar\n";
+    }
+
+    static void declaration() {
+        IslandSet set = IslandSet.parse(head() + "class g.A\nclass g.B\nslice g.S m n\nidentity g.S id(Ljava/lang/Object;)Ljava/lang/Object;\n"
+                + "edge g.E\nsingleton g.B\n");
+        check(set.classes.equals(Set.of("g.A", "g.B")), "classes");
+        check(set.slices.get("g.S").equals(Set.of("m", "n")), "slice members");
+        check(set.isGameEdge("g.E") && set.definesFromJar("g.E") && !set.isJarClass("g.E"), "game edge");
+        check(set.singletons.equals(Set.of("g.B")), "singleton");
+        refused(head() + "class g.A\nfrobnicate g.A\n", "unknown line kind");
+        refused(head() + "class g.A\nsingleton g.Z\n", "singleton that is not an island class");
+        refused(head() + "class g.A\nedge g.A\n", "edge that is also an island class");
+        refused(head() + "class g.A\nidentity g.Q id(I)I\n", "identity of a class that is not a slice");
+        refused(head().replace(SHA, "xyz") + "class g.A\n", "bad SHA-256");
+        refused("# decaf island 2\n" + head().substring(head().indexOf('\n') + 1) + "class g.A\n", "wrong header");
+    }
+
+    // ---- edges ----
+
+    static final ClassDesc MERGED = ClassDesc.of("org.spongepowered.asm.mixin.transformer.meta.MixinMerged");
+
+    static byte[] cls(String name, Consumer<ClassBuilder> body) {
+        return CF.build(ClassDesc.of(name), b -> {
+            b.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            body.accept(b);
+        });
+    }
+
+    static void method(ClassBuilder b, String name, boolean merged, Consumer<CodeBuilder> code) {
+        b.withMethod(name, MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, mb -> {
+            if (merged) {
+                mb.with(RuntimeVisibleAnnotationsAttribute.of(Annotation.of(MERGED, AnnotationElement.ofString("mixin", "m.Mix"))));
+            }
+            mb.withCode(c -> {
+                code.accept(c);
+                c.return_();
+            });
+        });
+    }
+
+    static void clinit(ClassBuilder b, Consumer<CodeBuilder> code) {
+        b.withMethod("<clinit>", MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_STATIC, mb -> mb.withCode(c -> {
+            code.accept(c);
+            c.return_();
+        }));
+    }
+
+    static void callStatic(CodeBuilder c, String owner, String name) {
+        c.invokestatic(ClassDesc.of(owner), name, MethodTypeDesc.of(ConstantDescs.CD_void));
+    }
+
+    static void edges() throws Exception {
+        Map<String, byte[]> mods = new HashMap<>();
+        // m.A names a game class outside the island in its initializer and initializes m.B;
+        // m.B's initializer initializes m.A back. Both are unclean.
+        mods.put("m.A", cls("m.A", b -> {
+            clinit(b, c -> {
+                c.getstatic(ClassDesc.of("g.Out"), "Y", ConstantDescs.CD_int).pop();
+                callStatic(c, "m.B", "b");
+            });
+            method(b, "a", false, c -> {});
+        }));
+        mods.put("m.B", cls("m.B", b -> {
+            clinit(b, c -> callStatic(c, "m.A", "a"));
+            method(b, "b", false, c -> {});
+        }));
+        // m.E and m.F initialize each other and nothing else: both clean.
+        mods.put("m.E", cls("m.E", b -> {
+            clinit(b, c -> callStatic(c, "m.F", "f"));
+            method(b, "e", false, c -> {});
+        }));
+        mods.put("m.F", cls("m.F", b -> {
+            clinit(b, c -> callStatic(c, "m.E", "e"));
+            method(b, "f", false, c -> {});
+        }));
+        // m.G's initializer reads the environment (an effect, nothing outside named): unclean.
+        mods.put("m.G", cls("m.G", b -> {
+            clinit(b, c -> {
+                c.ldc("HOME");
+                c.invokestatic(ClassDesc.of("java.lang.System"), "getenv", MethodTypeDesc.of(ConstantDescs.CD_String, ConstantDescs.CD_String));
+                c.pop();
+            });
+            method(b, "g", false, c -> {});
+        }));
+        // m.C holds a mutable static; m.D's method reads the environment.
+        mods.put("m.C", cls("m.C", b -> b.withField("flag", ConstantDescs.CD_boolean, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC)));
+        mods.put("m.D", cls("m.D", b -> method(b, "go", false, c -> {
+            c.ldc("HOME");
+            c.invokestatic(ClassDesc.of("java.lang.System"), "getenv", MethodTypeDesc.of(ConstantDescs.CD_String, ConstantDescs.CD_String));
+            c.pop();
+        })));
+        ClassDesc file = ClassDesc.of("java.io.File");
+        ClassDesc rte = ClassDesc.of("java.lang.RuntimeException");
+        byte[] island = cls("g.I", b -> {
+            method(b, "own", false, c -> {
+                callStatic(c, "m.A", "a");
+                callStatic(c, "m.B", "b");
+                callStatic(c, "m.E", "e");
+                callStatic(c, "m.G", "g");
+            });
+            method(b, "handlerStatic", true, c -> c.getstatic(ClassDesc.of("m.C"), "flag", ConstantDescs.CD_boolean).pop());
+            method(b, "handlerFile", true, c -> c.new_(file).dup().ldc("x")
+                    .invokespecial(file, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String)).pop());
+            method(b, "handlerThrowable", true, c -> c.new_(rte).dup()
+                    .invokespecial(rte, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).pop());
+            method(b, "handlerThroughMod", true, c -> callStatic(c, "m.D", "go"));
+            method(b, "handlerGame", true, c -> c.getstatic(ClassDesc.of("g.Out"), "Y", ConstantDescs.CD_int).pop());
+        });
+        EdgeScan.Result r = EdgeScan.scan(Map.of("g.I", island), new EdgeScan.Names() {
+            @Override public boolean island(String binary) { return binary.equals("g.I"); }
+            @Override public boolean outsideGame(String binary) { return binary.startsWith("g."); }
+            @Override public byte[] mod(String binary) { return mods.get(binary); }
+            @Override public boolean library(String binary) { return false; }
+        });
+        check(r.edges().contains("m.A"), "m.A names an outside class in its initializer: edge");
+        check(r.edges().contains("m.B"), "m.B initializes the unclean m.A (a cycle): edge, got " + r.edges());
+        check(!r.edges().contains("m.E") && !r.edges().contains("m.F"), "a cycle with no outside reference is clean");
+        check(r.edges().contains("m.G") && r.edgeReasons().get("m.G").toString().contains("effect java.lang.System.getenv"),
+                "an initializer with an effect is an edge: " + r.edgeReasons().get("m.G"));
+        Set<String> handlers = new TreeSet<>();
+        for (var h : r.handlerEdges()) handlers.add(h.method().substring(0, h.method().indexOf('(')) + " " + h.reasons());
+        check(handlers.stream().anyMatch(h -> h.startsWith("handlerStatic ") && h.contains("mutable static m.C.flag")),
+                "a handler reading a mod's mutable static is an edge: " + handlers);
+        check(handlers.stream().anyMatch(h -> h.startsWith("handlerFile ") && h.contains("effect java.io.File")),
+                "a handler making a file call is an edge: " + handlers);
+        check(handlers.stream().anyMatch(h -> h.startsWith("handlerThroughMod ") && h.contains("effect java.lang.System.getenv")),
+                "a handler reaching the environment through a mod method is an edge: " + handlers);
+        check(handlers.stream().anyMatch(h -> h.startsWith("handlerGame ") && h.contains("game class g.Out")),
+                "a handler naming a game class outside the island is an edge: " + handlers);
+        check(handlers.stream().noneMatch(h -> h.startsWith("handlerThrowable ")), "building a RuntimeException is no effect: " + handlers);
+        check(handlers.stream().noneMatch(h -> h.startsWith("own ")), "the island class's own methods are not handlers");
+    }
+
+    // ---- shapes ----
+
+    static void shapes() throws Exception {
+        byte[] raw = CF.build(ClassDesc.of("m.Init"), b -> {
+            b.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_SUPER);
+            b.withInterfaceSymbols(ClassDesc.of("x.Missing"), ClassDesc.of("java.lang.Runnable"));
+            b.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_PUBLIC,
+                    c -> c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", MethodTypeDesc.of(ConstantDescs.CD_void)).return_());
+            b.withMethodBody("run", MethodTypeDesc.of(ConstantDescs.CD_void), ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            b.withMethodBody("value", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                    c -> c.iconst_1().ireturn());
+        });
+        byte[] edge = ClassShapes.edge(raw, internal -> internal.startsWith("java/"));
+        var model = CF.parse(edge);
+        List<String> interfaces = model.interfaces().stream().map(i -> i.asInternalName()).toList();
+        check(interfaces.equals(List.of("java/lang/Runnable")), "edge keeps resolvable supertypes only: " + interfaces);
+        Class<?> c = new ClassLoader(IslandSelfTest.class.getClassLoader()) {
+            Class<?> define() { return defineClass("m.Init", edge, 0, edge.length); }
+        }.define();
+        Throwable reached = null;
+        try {
+            c.getMethod("value").invoke(null);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            reached = e.getCause();
+        } catch (IslandEdge e) {
+            reached = e; // thrown by <clinit> as initialization starts: an Error is not wrapped
+        }
+        check(reached instanceof IslandEdge && reached.getMessage().equals("island edge: m.Init"),
+                "reaching an edge aborts with IslandEdge: " + reached);
+        byte[] aborted = ClassShapes.abortMethods(raw, Map.of("value()I", "m.Init.value (m.Mix)"));
+        check(CF.parse(aborted).methods().size() == CF.parse(raw).methods().size(), "abortMethods keeps every method");
+        check(CF.parse(aborted).interfaces().size() == 2, "abortMethods keeps the supertypes");
+        // Load it where x.Missing resolves to nothing: only value() is touched, so the class
+        // still needs x.Missing; give the loader a stand-in interface for it.
+        byte[] missing = CF.build(ClassDesc.of("x.Missing"), b -> b.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT));
+        ClassLoader l = new ClassLoader(IslandSelfTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = name.equals("m.Init") ? aborted : name.equals("x.Missing") ? missing : null;
+                if (b == null) throw new ClassNotFoundException(name);
+                return defineClass(name, b, 0, b.length);
+            }
+        };
+        Class<?> a = l.loadClass("m.Init");
+        ((Runnable) a.getConstructor().newInstance()).run(); // untouched methods still run
+        checks++;
+        try {
+            a.getMethod("value").invoke(null);
+            throw new AssertionError("an aborted method ran its body");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            check(e.getCause() instanceof IslandEdge && e.getCause().getMessage().equals("island edge: m.Init.value (m.Mix)"),
+                    "an aborted method reports its label: " + e.getCause());
+        }
+    }
+}
