@@ -1475,6 +1475,11 @@ public final class Carriers {
                 if (api.equals(ATTACHMENT_BUILDER) || api.equals(ATTACHMENT_TYPE)) {
                     cb.withField("decaf$attachmentCodec", CD_Object, privateField);
                     cb.withField("decaf$attachmentInitializer", CD_Object, privateField);
+                    // BuilderImpl's copyOnDeath and syncWith (decaf.rt.Attachments' COPY_ON_DEATH
+                    // and SYNCED bits), and syncWith's stream codec and predicate, which Fabric's
+                    // builder and AttachmentTypeImpl keep reachable as fields.
+                    cb.withField("decaf$attachmentFlags", CD_int, privateField);
+                    cb.withField("decaf$attachmentSync", CD_Object, privateField);
                     if (api.equals(ATTACHMENT_BUILDER)) {
                         cb.withField("decaf$attachmentFactory", CD_boolean, privateField);
                         cb.withField("decaf$attachmentUncertain", CD_boolean, privateField);
