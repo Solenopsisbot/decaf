@@ -186,14 +186,6 @@ public final class Probe {
         .filter_map(|row| row.strip_prefix('!')?.split_once('\t'))
         .map(|(class, sha)| (class.to_owned(), sha.to_owned()))
         .collect();
-    for class in [
-        "lib/Pure",
-        "java/lang/Runnable",
-        "java/lang/invoke/LambdaMetafactory",
-        "java/lang/invoke/StringConcatFactory",
-    ] {
-        assert!(pins.contains_key(class), "{class} is pinned");
-    }
     let proofs = Proofs::parse(text.as_bytes(), &sha).unwrap();
     Fixture { proofs, pins }
 }
@@ -303,6 +295,16 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
                 "{name}, veto={change}, host_only={host_only}"
             );
         }
+    }
+    // The pins the rows above depend on. Checked after them, so a generator revert that stops
+    // pinning a JDK class (blocking every lambda or concatenation) fails on its own row first.
+    for class in [
+        "lib/Pure",
+        "java/lang/Runnable",
+        "java/lang/invoke/LambdaMetafactory",
+        "java/lang/invoke/StringConcatFactory",
+    ] {
+        assert!(pins.contains_key(class), "{class} is pinned");
     }
     // A pinned class whose bytes the launch does not have, or has two different copies of
     // (GameClassPins answers ""), vetoes every member that runs it. Revert: ignoring the
