@@ -369,7 +369,11 @@ Before the host dispatch, on the boxed path and both scalar lanes, a call routed
   host `AABB` as six doubles (the island builds its own); a vanilla `Direction`,
   `Direction$Axis`, `Direction$AxisDirection` or `BooleanOp` constant by name. Each must fit its
   parameter's kind. A host `VoxelShape`, an array (the varargs `Shapes.or`), a string, a mod
-  object or anything else counts the call.
+  object or anything else counts the call. **`Vec3` does not convert**: the host has no exact
+  general `Vec3` model (only the client's text-keyed values), so an island `Vec3` stays an island
+  object (family `v3`) and a host `Vec3` operand counts the call. (`Island.CONVERTED` still lists
+  `Vec3` as instantiable from outside, which only widens the per-entry rule's dispatch: the safe
+  direction.)
 - **Answers**: a primitive by the declared type; an exact island `AABB` as a host `AABB` with the
   same field bits; a vanilla constant (checked by identity against the island's own constants;
   a constant a Mixin added stays an island object) as the host constant; anything else as an
