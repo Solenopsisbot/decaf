@@ -127,6 +127,7 @@ pub use fabric_mods::fabric_load_late_rank;
 mod fabric_registry;
 mod fabric_resource_conditions;
 mod fabric_version;
+mod facade_abilities;
 mod facade_saved_data;
 mod facade_server;
 mod facade_text;
@@ -4452,6 +4453,55 @@ const BLOCK_PROPERTIES_CLASS: &str =
 const ITEM_CLASS: &str = "net/minecraft/world/item/Item";
 /// The class `new Block(properties)` constructs.
 const BLOCK_CLASS: &str = "net/minecraft/world/level/block/Block";
+/// Vanilla `Item` subclasses whose 26.3 constructor (`javap -c` of the pinned
+/// `server-26.3.jar`) begins `aload_0; aload_<n>; invokespecial Item.<init>(Item$Properties)`
+/// with its `Item$Properties` parameter `n` (the index here), and otherwise only stores its own
+/// private fields: `SpawnEggItem(Properties)` and `ArrowItem(Properties)` (offsets 0..5, no
+/// fields), and `FoodOnAStickItem(EntityType, int, Properties)` (then `canInteractWith` and
+/// `consumeItemDamage`, offsets 5..15, read only by its own `use`, which the host counts). So
+/// the declaration is `Item.<init>`'s. The class's own behaviour (`useOn` spawning from
+/// `ENTITY_DATA`, the arrow's `createArrow`, steering) is vanilla code the inferred
+/// `minecraft:stick` declaration does not carry, so the constructed row also records
+/// `uncarried::VANILLA_CLASS`.
+const ITEM_SUPER_ONLY_SUBCLASSES: [(&str, &str, usize); 3] = [
+    (
+        "net/minecraft/world/item/SpawnEggItem",
+        "(Lnet/minecraft/world/item/Item$Properties;)V",
+        0,
+    ),
+    (
+        "net/minecraft/world/item/ArrowItem",
+        "(Lnet/minecraft/world/item/Item$Properties;)V",
+        0,
+    ),
+    (
+        "net/minecraft/world/item/FoodOnAStickItem",
+        "(Lnet/minecraft/world/entity/EntityType;ILnet/minecraft/world/item/Item$Properties;)V",
+        2,
+    ),
+];
+
+impl StdHost {
+    /// Count, unanswered, one of the [`ITEM_SUPER_ONLY_SUBCLASSES`] constructors: for an
+    /// embedder that knows a selected game-target mixin names the class, so its 26.3 body is not
+    /// the one that runs. `None` (nothing counted) for any other member.
+    pub fn count_super_only_item_constructor(
+        &mut self,
+        r: &MethodRef,
+    ) -> Option<Result<Value, NativeError>> {
+        (r.name == "<init>" && super_only_item_properties(&r.owner, &r.descriptor).is_some())
+            .then(|| self.unknown_host_call(r))
+    }
+}
+
+/// The `Item$Properties` argument index of `owner`'s constructor `descriptor`, if it is one of
+/// [`ITEM_SUPER_ONLY_SUBCLASSES`].
+fn super_only_item_properties(owner: &str, descriptor: &str) -> Option<usize> {
+    ITEM_SUPER_ONLY_SUBCLASSES
+        .iter()
+        .find(|&&(class, desc, _)| class == owner && desc == descriptor)
+        .map(|&(_, _, index)| index)
+}
 const ITEM_PROPERTIES_DESC: &str = "Lnet/minecraft/world/item/Item$Properties;";
 const BLOCK_PROPERTIES_DESC: &str =
     "Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
@@ -6799,6 +6849,12 @@ impl StdHost {
                     {
                         self.block_items.insert(block.to_owned(), receiver.clone());
                     }
+                }
+                // `SpawnEggItem` / `ArrowItem` / `FoodOnAStickItem` construct as `Item.<init>`
+                // (`ITEM_SUPER_ONLY_SUBCLASSES`): `asItem()` is `Item.asItem`, `this`, on them as
+                // on any item.
+                owner if super_only_item_properties(owner, &r.descriptor).is_some() => {
+                    self.constructed_items.insert(marker.clone());
                 }
                 // `Block` or one of its vanilla subclasses (`FenceBlock`),
                 // which a mod's own block reaches through `super(...)`.
@@ -10397,6 +10453,46 @@ impl StdHost {
                     .insert(marker.to_owned(), properties);
                 Ok(Some(Value::Void))
             }
+            owner
+                if r.name == "<init>"
+                    && super_only_item_properties(owner, &r.descriptor).is_some() =>
+            {
+                // The constructor is `Item.<init>(properties)` (see the constant): answer it as
+                // that call, then note the vanilla class behaviour the declaration cannot carry.
+                // What `Item.<init>` would count (a builder with no row or no id, no row room) is
+                // counted here under this constructor's own key, and records nothing. The
+                // subclass's own fields are not kept: only its own (counted) methods read them.
+                let index = super_only_item_properties(owner, &r.descriptor).unwrap_or(0);
+                if args.len() != index + 1 {
+                    return Ok(None);
+                }
+                // (A counted placeholder among the dropped arguments is refused by the HotSpot
+                // bridge after this answer, as for any host call.)
+                let args = &args[index..];
+                let Some(builder) = args.first().and_then(expect_ref) else {
+                    return Ok(None);
+                };
+                if self
+                    .item_property_builders
+                    .get(builder)
+                    .is_none_or(|row| row.id().is_none())
+                    || !has_builder_row_room(&self.item_property_builders, marker)
+                {
+                    return self.unknown_host_call(r).map(Some);
+                }
+                let item_init = MethodRef {
+                    owner: ITEM_CLASS.into(),
+                    name: "<init>".into(),
+                    descriptor: format!("({ITEM_PROPERTIES_DESC})V"),
+                };
+                let answer = self.property_builder_call(&item_init, receiver, args)?;
+                if matches!(answer, Some(Value::Void))
+                    && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
+                {
+                    row.mark_uncarried(uncarried::VANILLA_CLASS);
+                }
+                Ok(answer)
+            }
             ITEM_CLASS | BLOCK_CLASS if r.name == "<init>" => {
                 let Some(builder) = args.first().and_then(expect_ref) else {
                     return Ok(None);
@@ -11008,6 +11104,10 @@ impl Host for StdHost {
         }
         if let Some(value) = voxel_shape::get_field(receiver, r) {
             return value;
+        }
+        // A player life's `Abilities` (`facade_abilities.rs`): answered or refused, never neutral.
+        if let Some(answer) = self.abilities_field(receiver, r) {
+            return answer;
         }
         // A façade object's own field (`facade_server.rs`).
         if let Some(value) = self.facade_field(receiver, r) {
@@ -71980,6 +72080,157 @@ mandatory = true
         assert_eq!(
             r17_int_component(&host, "built", "minecraft:max_stack_size"),
             Some(Some(16))
+        );
+    }
+
+    /// Wave 1220 P4: `SpawnEggItem(Item$Properties)` and `ArrowItem(Item$Properties)` are
+    /// `aload_0; aload_1; invokespecial Item.<init>; return` in 26.3 (`javap -c` of the pinned
+    /// server jar), with no instance fields; `FoodOnAStickItem(EntityType, int, Properties)` is
+    /// `Item.<init>(properties)` and then two private stores only its own `use` reads. They
+    /// declare the builder's chain as `Item.<init>` does, with no count at construction (the tip
+    /// counted all 30 of adventurez's spawn eggs). `asItem()` is the item itself. The
+    /// registration counts the vanilla class behaviour the stick template does not carry once
+    /// per item, under its own key. A builder with no id is counted under the subclass's own
+    /// constructor key, and records nothing.
+    #[test]
+    fn w1220_super_only_item_subclasses_declare_their_builder() {
+        let mut host = StdHost::new();
+        let desc = format!("({R17_ITEM_PROPS_DESC})V");
+        let rod_desc = format!("(Lnet/minecraft/world/entity/EntityType;I{R17_ITEM_PROPS_DESC})V");
+        // `FoodOnAStickItem`'s own two arguments are stored only for its own `use`.
+        let rod_prefix = vec![
+            Value::Host(HostRef::new(
+                HostKind::JarObject,
+                "net/minecraft/world/entity/EntityType#9",
+            )),
+            Value::Int(7),
+        ];
+        for (serial, owner, id, ctor, prefix) in [
+            (
+                1,
+                "net/minecraft/world/item/SpawnEggItem",
+                "egg",
+                &desc,
+                vec![],
+            ),
+            (
+                2,
+                "net/minecraft/world/item/ArrowItem",
+                "dart",
+                &desc,
+                vec![],
+            ),
+            (
+                3,
+                "net/minecraft/world/item/FoodOnAStickItem",
+                "rod",
+                &rod_desc,
+                rod_prefix.clone(),
+            ),
+        ] {
+            let builder = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{R17_ITEM_PROPS}#{serial}"),
+            ));
+            host.invoke_instance(&r14_call(R17_ITEM_PROPS, "<init>", "()V"), &builder, &[])
+                .unwrap();
+            for (name, params, args) in [
+                (
+                    "setId",
+                    "Lnet/minecraft/resources/ResourceKey;",
+                    vec![host_ids::resource_key_named(
+                        "minecraft:item",
+                        &format!("demo:{id}"),
+                    )],
+                ),
+                ("stacksTo", "I", vec![Value::Int(16)]),
+            ] {
+                host.invoke_instance(
+                    &r14_call(
+                        R17_ITEM_PROPS,
+                        name,
+                        &format!("({params}){R17_ITEM_PROPS_DESC}"),
+                    ),
+                    &builder,
+                    &args,
+                )
+                .unwrap();
+            }
+            let item = Value::Host(HostRef::new(
+                HostKind::JarObject,
+                format!("{owner}#{serial}"),
+            ));
+            let mut args = prefix;
+            args.push(builder.clone());
+            let answer = host
+                .invoke_instance(&r14_call(owner, "<init>", ctor), &item, &args)
+                .unwrap();
+            assert_eq!(answer, Value::Void, "{owner}");
+            // Nothing counted at construction (the previous item's registration counted its
+            // vanilla class behaviour: one per item before this one).
+            assert_eq!(host.unknown_host_call_count(), serial - 1, "{owner}");
+            let as_item = host
+                .invoke_instance(
+                    &r14_call(owner, "asItem", "()Lnet/minecraft/world/item/Item;"),
+                    &item,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(as_item, item, "{owner}");
+            r17_register(&mut host, "ITEM", id, &item);
+            assert!(
+                r17_declaration(&host, "minecraft:item", id).is_some(),
+                "{id}"
+            );
+            assert_eq!(
+                r17_int_component(&host, id, "minecraft:max_stack_size"),
+                Some(Some(16))
+            );
+        }
+        let class_key = uncarried::KEYS
+            .iter()
+            .find(|(kind, _)| *kind == uncarried::VANILLA_CLASS)
+            .map(|(_, key)| key.to_string())
+            .unwrap();
+        assert_eq!(host.unknown_host_calls(), vec![(class_key.clone(), 3)]);
+
+        // `Item.<init>` throws "Item id not set" without `setId`: counted under the subclass's
+        // own key, nothing recorded, and the registration declares nothing for it.
+        let builder = Value::Host(HostRef::new(
+            HostKind::JarObject,
+            format!("{R17_ITEM_PROPS}#4"),
+        ));
+        host.invoke_instance(&r14_call(R17_ITEM_PROPS, "<init>", "()V"), &builder, &[])
+            .unwrap();
+        let egg = "net/minecraft/world/item/SpawnEggItem";
+        let item = Value::Host(HostRef::new(HostKind::JarObject, format!("{egg}#4")));
+        host.invoke_instance(
+            &r14_call(egg, "<init>", &desc),
+            &item,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![(class_key.clone(), 3), (format!("{egg}#<init>{desc}"), 1),]
+        );
+        // An embedder that knows a selected mixin targets the class counts the constructor;
+        // nothing else is counted through this door.
+        let ctor = r14_call(egg, "<init>", &desc);
+        assert!(matches!(
+            host.count_super_only_item_constructor(&ctor),
+            Some(Ok(_))
+        ));
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![(class_key, 3), (format!("{egg}#<init>{desc}"), 2),]
+        );
+        let item_init = r14_call("net/minecraft/world/item/Item", "<init>", &desc);
+        assert!(host.count_super_only_item_constructor(&item_init).is_none());
+        assert!(
+            !host
+                .item_property_builders
+                .contains_key(&format!("{egg}#4"))
         );
     }
 

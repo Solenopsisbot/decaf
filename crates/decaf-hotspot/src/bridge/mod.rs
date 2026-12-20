@@ -14,6 +14,7 @@
 //!   object. A value with no Java form the bridge can build exactly (a host value declared as a
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
+mod attachment_targets;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
@@ -23,11 +24,13 @@ mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod entity_data;
 mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
 mod island;
+mod item_values;
 mod lanes;
 pub mod owner_shutdown;
 mod root_stream;
@@ -39,7 +42,8 @@ mod transfer;
 mod vanilla_statics;
 mod voxel_shapes;
 mod worker_files;
-use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
+pub use attachment_targets::player_cloned;
+use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -147,6 +151,9 @@ pub struct State {
     /// Fabric's attachment map owns the first Identifier and latest registered type.
     /// Only retain a map key observed through the verified factory path.
     fabric_attachments: HashMap<String, (Option<GlobalRef>, GlobalRef)>,
+    /// Each server player life's Fabric attachments (`attachment_targets`), until the server
+    /// goes.
+    attachment_lives: attachment_targets::Lives,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
@@ -169,6 +176,9 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
+    /// `ItemAttributeModifiers.Display.Default` instance of the session.
+    item_values: item_values::Session,
     /// A counted public static final Holder has one root per verified field
     /// offset, released at session end. This grants no model or DFU access.
     counted_holder_fields: BTreeMap<i32, GlobalRef>,
@@ -794,6 +804,9 @@ enum Fast {
     MapOrDefault,
     /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
     ListTag(ListOp),
+    /// A Fabric attachment holder member or `AttachmentRegistry.create*`, which run a mod's
+    /// lambdas (`attachment_targets`).
+    Attachment(attachment_targets::FastAttachment),
 }
 
 /// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
@@ -901,7 +914,13 @@ fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
         )
         .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
         .map(|id| (id, Fast::MapOrDefault));
-    make.chain(list_tag).chain(map_or_default).collect()
+    let attachments = attachment_targets::fast_rows(routes)
+        .into_iter()
+        .map(|(id, op)| (id, Fast::Attachment(op)));
+    make.chain(list_tag)
+        .chain(map_or_default)
+        .chain(attachments)
+        .collect()
 }
 
 fn fast_route(id: i32) -> Option<Fast> {
@@ -2268,6 +2287,7 @@ impl State {
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
             fabric_attachments: HashMap::new(),
+            attachment_lives: attachment_targets::Lives::default(),
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
@@ -2275,6 +2295,7 @@ impl State {
             root_walk: root_stream::Walk::Unknown,
             server_class: None,
             session_pins: BTreeMap::new(),
+            item_values: item_values::Session::default(),
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
@@ -3032,12 +3053,16 @@ impl State {
         // Release the server's root. A mod retaining the old Java listener
         // keeps its handle, never a reference into the next login.
         let prefix = format!("game/server-owned/play/{uuid:032x}/");
+        // Each of the player's lives' `Abilities` (one per `ServerPlayer`) goes with them too.
+        let abilities = format!("game/server-owned/abilities/{uuid:032x}/");
         for id in self.handles.ids_where(|value| {
             matches!(value, Value::Host(h)
-                if h.kind() == HostKind::GameSingleton && h.key().starts_with(&prefix))
+                if h.kind() == HostKind::GameSingleton
+                    && (h.key().starts_with(&prefix) || h.key().starts_with(&abilities)))
         }) {
             self.session_pins.remove(&id);
         }
+        self.attachments_player_left(uuid);
         self.player_pins
             .get_mut(&uuid)
             .and_then(|pin| pin.object.take())
@@ -3087,6 +3112,7 @@ impl State {
         );
         self.release_server_handles(&ids);
         self.player_pins.clear();
+        self.drop_attachment_lives();
         ids.len()
     }
 
@@ -3107,6 +3133,7 @@ impl State {
             }
         });
         self.release_server_handles(&ids);
+        self.drop_attachment_lives();
     }
 
     fn release_server_handles(&mut self, ids: &[i64]) {
@@ -4382,7 +4409,10 @@ impl State {
         }
         // Only exact_game_class may authorize these producer-specific
         // identities. A class name on a different host handle never does.
-        if matches!(exact, OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE) {
+        if matches!(
+            exact,
+            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES
+        ) {
             return None;
         }
         if matches!(exact, STYLE | TEXT_COLOR)
@@ -5617,15 +5647,17 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
-            if matches!(carrier, LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER)
-                && !env
-                    .call_static_method(
-                        "decaf/rt/Carriers",
-                        "isServerObjectShim",
-                        "(Ljava/lang/Class;)Z",
-                        &[JValue::Object(class.jclass.as_obj())],
-                    )?
-                    .z()?
+            if matches!(
+                carrier,
+                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES
+            ) && !env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "isServerObjectShim",
+                    "(Ljava/lang/Class;)Z",
+                    &[JValue::Object(class.jclass.as_obj())],
+                )?
+                .z()?
             {
                 return Err(Fail::Refuse(format!(
                     "unaudited server object shim {carrier}"
@@ -6903,6 +6935,12 @@ impl State {
             }
         }
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.item_value_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
         if let Some(answer) = self.island_boxes(env, &route, receiver.as_ref(), args)? {
@@ -8545,6 +8583,10 @@ pub(crate) enum Produced<'l> {
     EnumProperty(block_states::EnumProperty<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    /// JVM-owned item values (`item_values.rs`), run with the state released.
+    ItemValue(item_values::Call<'l>),
+    /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
+    EntityData(entity_data::Call<'l>),
     /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
     VoxelShape(voxel_shapes::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
@@ -9682,6 +9724,24 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::ItemValue(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::EntityData(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::VoxelShape(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
@@ -10451,6 +10511,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "one per login, released on player_left or server stop",
         ),
         why: "26.3 ServerGamePacketListenerImpl -> ServerCommonPacketListenerImpl -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: ABILITIES,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "one per player life (Player.abilities is private final), released on player_left or server stop",
+        ),
+        why: "26.3 Abilities -> Object, no interfaces, no Object overrides, fdcd7c055 bytes checked by Carriers.isServerObjectShim",
     },
     ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,
@@ -11381,6 +11448,13 @@ extern "system" fn call<'l>(
             // shim's own list, unless it hands the call back to the route.
             Some(Fast::ListTag(op)) => {
                 if let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            Some(Fast::Attachment(op)) => {
+                if let attachment_targets::FastAnswer::Answered(answer) =
+                    attachment_targets::fast(&mut env, id, op, &recv, &args)
+                {
                     return answer;
                 }
             }

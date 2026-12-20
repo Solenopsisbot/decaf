@@ -668,6 +668,10 @@ mod stale_surface_tests {
             collect_per_firing: false,
             gc_between: false,
             use_block: false,
+            player: false,
+            respawns: Vec::new(),
+            leave: None,
+            join: None,
             n: 1,
             jars: vec![dir.join("absent-mod.jar").display().to_string()],
             links: Vec::new(),
@@ -679,6 +683,9 @@ mod stale_surface_tests {
     #[test]
     fn a_fabric_or_servux_run_on_the_stale_70d9b323f_surface_is_refused_before_the_pack() {
         let dir = tempfile::tempdir().unwrap();
+        // Its own facts cache: the facts files here are written by this test, and a shared cache
+        // once answered another test's digest for them (wave 1220 stale-surface flake).
+        let _cache = crate::facts::PrivateFactsCache::under(&dir.path().join("cache"));
         for (stale, release) in [
             (
                 "a38186c5b7f1b00e3ddecb61dd7ab89ddba1a742c1daade72d90b2c68ef4a436",

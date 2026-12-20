@@ -320,11 +320,21 @@ final class Configs {
     final List<GameMixins.Missing> missing = new ArrayList<>();
 
     void gameTarget(String modId, String name, String target) {
+        // Every target is recorded before anything below can fail, except an accessor-only
+        // mixin's (onlyAddsAccessors): an unreadable mixin class counts as changing its target.
+        boolean accessorOnly;
+        try {
+            accessorOnly = onlyAddsAccessors(CLASS_FILE.parse(Service.classBytes(name)));
+        } catch (IOException | ClassNotFoundException | IllegalArgumentException e) {
+            accessorOnly = false;
+        }
+        if (!accessorOnly) GameMixins.markTargeted(target);
         if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
                 .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
         Set<String> interfaces = new LinkedHashSet<>();
         try {
             ClassModel model = CLASS_FILE.parse(Service.classBytes(name));
+            if (touchesSyncedData(model)) GameMixins.markSyncedData(target);
             // An accessor/invoker mixin is itself an interface added to its targets.
             if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0) interfaces.add(name.replace('.', '/'));
             for (var iface : model.interfaces()) interfaces.add(iface.asInternalName());
@@ -335,6 +345,192 @@ final class Configs {
             throw new IllegalStateException("Cannot inspect filtered mixin " + modId + " " + name + " " + target, e);
         }
         if (!interfaces.isEmpty()) missing.add(new GameMixins.Missing(modId, name, target, Set.copyOf(interfaces)));
+    }
+
+    private static final String ACCESSOR = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
+    private static final String INVOKER = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
+
+    /**
+     * Whether a game-target mixin only adds accessor and invoker members to its targets, so it
+     * cannot change what any member the target already has does (wave 1220 P4: such a target
+     * stays out of {@code GameMixins.targeted}). Strict: the mixin is an interface with no
+     * superinterfaces (a default inherited through one could take over a dispatch) and no
+     * fields, and each method is abstract or static (no default bodies) and annotated
+     * {@code @Accessor} or {@code @Invoker}, with no other Mixin annotation. A setter accessor
+     * (one returning {@code void}) marks its target, {@code @Mutable} or not: it writes a field
+     * the real game's later answers read (a {@code @Mutable} one even a {@code static final}
+     * such as {@code Display$Default.INSTANCE}), while HotSpot leaves it unapplied (review
+     * P3-2). An empty interface (friendsandfoes' {@code SpawnEggItemAccessor}) only adds itself.
+     * Anything else, or a class that can't be read, counts as a mixin that changes its targets.
+     */
+    static boolean onlyAddsAccessors(ClassModel model) {
+        if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) == 0) return false;
+        if (!model.interfaces().isEmpty() || !model.fields().isEmpty()) return false;
+        for (var method : model.methods()) {
+            int flags = method.flags().flagsMask();
+            if ((flags & (ClassFile.ACC_ABSTRACT | ClassFile.ACC_STATIC)) == 0) return false;
+            if (method.methodName().equalsString("<clinit>")) return false;
+            boolean generated = false;
+            List<Annotation> annotations = new ArrayList<>();
+            for (var element : method) {
+                if (element instanceof java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute a) annotations.addAll(a.annotations());
+                if (element instanceof java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute a) annotations.addAll(a.annotations());
+            }
+            for (var annotation : annotations) {
+                String type = annotation.className().stringValue();
+                if (type.equals(ACCESSOR)) {
+                    if (method.methodTypeSymbol().returnType().descriptorString().equals("V")) return false;
+                    generated = true;
+                } else if (type.equals(INVOKER)) generated = true;
+                else if (type.startsWith("Lorg/spongepowered/") || type.startsWith("Lcom/llamalad7/")) return false;
+            }
+            if (!generated) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether a game-target mixin can change its targets' synchronized-data id pool
+     * (SynchedEntityData.defineId numbers ids per class through the private
+     * ClassTreeIdRegistry, from the nearest superclass that defined one). It can if it names
+     * {@code SynchedEntityData.defineId} or {@code ClassTreeIdRegistry}, if an annotation
+     * selects the target's static initializer ({@code "<clinit>"}), or if its own static
+     * initializer, which Mixin appends to the target's ({@code MixinApplicatorStandard}), may
+     * run code other than the JDK's, the game's or its own ({@link #clinitLeavesPlainCode}):
+     * a helper method or another class's initializer can call {@code defineId(Target.class,
+     * ...)} without the mixin naming it (review P1-1). Never applied on HotSpot, such a mixin
+     * would leave the game's pool differing from the captured 26.3 table.
+     */
+    static boolean touchesSyncedData(ClassModel model) {
+        if (clinitLeavesPlainCode(model)) return true;
+        for (var entry : model.constantPool()) {
+            if (entry instanceof java.lang.classfile.constantpool.MemberRefEntry ref
+                    && ref.owner().asInternalName().equals("net/minecraft/network/syncher/SynchedEntityData")
+                    && ref.name().equalsString("defineId")) return true;
+            if (entry instanceof java.lang.classfile.constantpool.ClassEntry type
+                    && type.asInternalName().equals("net/minecraft/util/ClassTreeIdRegistry")) return true;
+        }
+        for (var method : model.methods()) {
+            for (var element : method) {
+                if (element instanceof java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute a
+                        && selectsClinit(a.annotations())) return true;
+                if (element instanceof java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute a
+                        && selectsClinit(a.annotations())) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the mixin's static initializer, or a method of its own it reaches (a direct call or
+     * a {@code LambdaMetafactory} implementation handle), uses a class other than the JDK's,
+     * the game's ({@code net/minecraft}, {@code com/mojang}) or the mixin itself: an invoke, a
+     * field access, a {@code new} or a class constant; or reflection or method handles
+     * ({@code java/lang/reflect}, {@code java/lang/invoke}, {@code Class}, {@code ClassLoader},
+     * {@code ServiceLoader}, a method-handle, method-type or dynamic constant, an
+     * {@code invokedynamic} bootstrap other than {@code LambdaMetafactory} /
+     * {@code StringConcatFactory}); or a call to a method the mixin doesn't declare. Such code
+     * may reach {@code defineId} for the target, so the target's pool is unknown. Deliberately
+     * coarse: the settled 198's ten entity-chain mixins with a static initializer use only JDK,
+     * DFU and game members, so none is marked (review P1-1 scan).
+     */
+    static boolean clinitLeavesPlainCode(ClassModel model) {
+        String self = model.thisClass().asInternalName();
+        Map<String, java.lang.classfile.MethodModel> own = new LinkedHashMap<>();
+        for (var method : model.methods()) {
+            own.put(method.methodName().stringValue() + method.methodType().stringValue(), method);
+        }
+        java.util.ArrayDeque<String> work = new java.util.ArrayDeque<>();
+        Set<String> seen = new LinkedHashSet<>();
+        if (own.containsKey("<clinit>()V")) {
+            work.add("<clinit>()V");
+            seen.add("<clinit>()V");
+        }
+        while (!work.isEmpty()) {
+            var method = own.get(work.pop());
+            if (method == null) return true;
+            var code = method.code();
+            if (code.isEmpty()) continue;
+            for (var element : code.get()) {
+                if (element instanceof java.lang.classfile.instruction.InvokeInstruction call) {
+                    String owner = call.owner().asInternalName();
+                    if (owner.equals(self)) {
+                        String key = call.name().stringValue() + call.type().stringValue();
+                        if (seen.add(key)) work.add(key);
+                    } else if (!plainClass(owner)) return true;
+                } else if (element instanceof java.lang.classfile.instruction.FieldInstruction field) {
+                    String owner = field.owner().asInternalName();
+                    if (!owner.equals(self) && !plainClass(owner)) return true;
+                } else if (element instanceof java.lang.classfile.instruction.NewObjectInstruction made) {
+                    String type = made.className().asInternalName();
+                    if (!type.equals(self) && !plainClass(type)) return true;
+                } else if (element instanceof java.lang.classfile.instruction.InvokeDynamicInstruction indy) {
+                    var bootstrap = indy.invokedynamic().bootstrap();
+                    String factory = bootstrap.bootstrapMethod().reference().owner().asInternalName();
+                    if (factory.equals("java/lang/invoke/StringConcatFactory")) continue;
+                    if (!factory.equals("java/lang/invoke/LambdaMetafactory")) return true;
+                    for (var argument : bootstrap.arguments()) {
+                        if (!(argument instanceof java.lang.classfile.constantpool.MethodHandleEntry handle)) continue;
+                        var target = handle.reference();
+                        String owner = target.owner().asInternalName();
+                        if (owner.equals(self)) {
+                            String key = target.name().stringValue() + target.type().stringValue();
+                            if (seen.add(key)) work.add(key);
+                        } else if (!plainClass(owner)) return true;
+                    }
+                } else if (element instanceof java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction load) {
+                    var entry = load.constantEntry();
+                    if (entry instanceof java.lang.classfile.constantpool.ClassEntry type) {
+                        String name = type.asInternalName();
+                        if (!name.equals(self) && !plainClass(name)) return true;
+                    } else if (entry instanceof java.lang.classfile.constantpool.MethodHandleEntry
+                            || entry instanceof java.lang.classfile.constantpool.MethodTypeEntry
+                            || entry instanceof java.lang.classfile.constantpool.ConstantDynamicEntry) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** A JDK or game class that is not a reflection or method-handle entry point; arrays by element. */
+    private static boolean plainClass(String name) {
+        int dims = 0;
+        while (dims < name.length() && name.charAt(dims) == '[') dims++;
+        if (dims > 0) {
+            String element = name.substring(dims);
+            if (!element.startsWith("L")) return true;
+            name = element.substring(1, element.length() - 1);
+        }
+        if (name.startsWith("java/lang/reflect/") || name.startsWith("java/lang/invoke/")
+                || name.equals("java/lang/Class") || name.equals("java/lang/ClassLoader")
+                || name.equals("java/util/ServiceLoader") || name.startsWith("sun/misc/")
+                || name.startsWith("jdk/internal/")) return false;
+        return name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/")
+                || name.startsWith("sun/") || name.startsWith("net/minecraft/")
+                || name.startsWith("com/mojang/");
+    }
+
+    private static boolean selectsClinit(List<Annotation> annotations) {
+        for (var annotation : annotations) {
+            for (var pair : annotation.elements()) {
+                if (selectsClinit(pair.value())) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean selectsClinit(AnnotationValue value) {
+        return switch (value) {
+            case AnnotationValue.OfString text -> text.stringValue().contains("<clinit>");
+            case AnnotationValue.OfArray array -> {
+                for (var item : array.values()) if (selectsClinit(item)) yield true;
+                yield false;
+            }
+            case AnnotationValue.OfAnnotation nested -> selectsClinit(List.of(nested.annotation()));
+            default -> false;
+        };
     }
 
     private static void soft(List<Annotation> annotations, Set<String> interfaces) {

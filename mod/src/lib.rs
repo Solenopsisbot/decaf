@@ -2401,6 +2401,12 @@ impl HorizonJava {
         facade.dedicated = dedicated;
         if let Some(host) = server.as_deref().or(sound_server.as_deref()) {
             sound::populate_context_sound_facts(host, &facade, &mut context);
+            // The players' `Abilities` as they stand at this firing, for `getAbilities()`
+            // (`server_facts::player_abilities`). Not at a clone: whether Sunrise then reads the
+            // old body or the new one is not pinned, so the façade refuses those reads (counted).
+            if !matches!(lifecycle, Lifecycle::Cloned(..)) {
+                facade.player_abilities = server_facts::player_abilities(host);
+            }
         }
         let defer_seeds = server.is_some() || sound_server.is_some() || hit_host.is_some();
         let mut firing = EventFiring::new(event, Arc::new(facade), context);
@@ -2481,6 +2487,17 @@ impl HorizonJava {
             &sound_streams,
         );
         let (mut ran, mut failed, mut unknown) = (0, 0, 0);
+        // A clone's lives for Fabric's attachment transfer on HotSpot (below): the clone already
+        // counted the new life (`cloned_life`), so the old one is the life before it.
+        #[cfg(decaf_hotspot)]
+        let cloned = match lifecycle {
+            Lifecycle::Cloned(uuid, death, _) => state
+                .lives
+                .get(&uuid)
+                .filter(|(_, life)| *life > 0)
+                .map(|&(session, life)| (uuid, (session, life - 1), (session, life), death)),
+            _ => None,
+        };
         for (((loaded, opened), before), (jar_ran, jar_failed)) in
             state.jars.iter_mut().zip(opened).zip(before).zip(counts)
         {
@@ -2509,6 +2526,22 @@ impl HorizonJava {
                 engine_hotspot::server_boundary(
                     loaded,
                     crate::hotspot::embed::ServerBoundary::PlayerLeft(uuid),
+                );
+            }
+            // Fabric's attachment transfer at `AFTER_RESPAWN` (`AttachmentEntrypoint`), for
+            // which HotSpot runs no player event.
+            #[cfg(decaf_hotspot)]
+            if let Some((uuid, from, to, death)) = cloned
+                && !engine::runs_on_interpreter(&loaded.row.file)
+            {
+                engine_hotspot::server_boundary(
+                    loaded,
+                    crate::hotspot::embed::ServerBoundary::PlayerCloned {
+                        uuid,
+                        from,
+                        to,
+                        death,
+                    },
                 );
             }
             let jar_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);

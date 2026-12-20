@@ -1590,6 +1590,20 @@ pub struct FacadePlayer {
     pub life: u32,
 }
 
+/// A player's `Abilities` as the game read them for one firing (`facade_abilities.rs`): the
+/// five public flags and the two private speeds of 26.3's `net.minecraft.world.entity.player.Abilities`,
+/// by their Java names. The speeds are Java `float`s, as Sunrise's `PlayerAbilities` keeps them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FacadeAbilities {
+    pub invulnerable: bool,
+    pub flying: bool,
+    pub mayfly: bool,
+    pub instabuild: bool,
+    pub may_build: bool,
+    pub flying_speed: f32,
+    pub walking_speed: f32,
+}
+
 /// A level as the façade shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FacadeLevel {
@@ -1651,6 +1665,11 @@ pub struct EventFacade {
     /// entity reusing the same numeric id receives a fresh `game/entity/<id>/<inc>`
     /// key and never inherits a despawned entity's Mixin fields.
     pub entity_incarnations: BTreeMap<i32, u64>,
+    /// Per player UUID, that player's `Abilities` as the game read them for this firing
+    /// (`facade_abilities.rs`). Filled only where the firing has a server host to read them
+    /// from; a player with no entry refuses `getAbilities()` and every read of their
+    /// `Abilities` (counted), never a default that looks like survival mode.
+    pub player_abilities: BTreeMap<u128, FacadeAbilities>,
 }
 
 /// What this one firing is about.
@@ -2264,6 +2283,10 @@ impl StdHost {
                 None => self.unknown_host_call(r),
             });
         }
+        // A player life's `Abilities` (`facade_abilities.rs`).
+        if text.starts_with(crate::facade_abilities::PREFIX) {
+            return Some(self.abilities_call(receiver, text, r, args));
+        }
         if text.starts_with("game/server-owned/play/") {
             let answer = self.game_event.as_deref().and_then(|firing| {
                 if self.stale_server(receiver)
@@ -2502,6 +2525,15 @@ impl StdHost {
                     ("getUUID", _) => return uuid_value(&uuid_text(*uuid)).ok(),
                     ("getStringUUID", _) => return Some(marker(uuid_text(*uuid))),
                     _ => {}
+                }
+                // `Player.getAbilities()`: this life's one object (`facade_abilities.rs`).
+                if crate::facade_abilities::is_getter(r) {
+                    return crate::facade_abilities::abilities_value(
+                        &facade,
+                        receiver_marker,
+                        *uuid,
+                    )
+                    .map(|value| self.scope_server_level(value));
                 }
                 if let Some(answer) = crate::facade_world::player_member(
                     context.player,

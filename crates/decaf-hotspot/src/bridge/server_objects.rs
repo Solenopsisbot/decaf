@@ -6,6 +6,9 @@ pub(super) const OPS: &str = "net/minecraft/server/players/ServerOpList";
 pub(super) const SCOREBOARD: &str = "net/minecraft/server/ServerScoreboard";
 pub(super) const PLAY_LISTENER: &str = "net/minecraft/server/network/ServerGamePacketListenerImpl";
 pub(super) const LEVEL_RESOURCE: &str = "net/minecraft/world/level/storage/LevelResource";
+/// A player life's `Player.abilities` (`horizon_native_java` `facade_abilities.rs`): 26.3's
+/// `private final` field, so one object per `ServerPlayer`.
+pub(super) const ABILITIES: &str = "net/minecraft/world/entity/player/Abilities";
 
 pub(super) fn is_root(handle: &HostRef) -> bool {
     handle.kind() == HostKind::GameValue && handle.key() == "level-resource/."
@@ -15,6 +18,7 @@ pub(super) fn owned_class(key: &str) -> Option<&'static str> {
     match key {
         "game/server-owned/ops" => Some(OPS),
         "game/server-owned/scoreboard" => Some(SCOREBOARD),
+        _ if key.starts_with("game/server-owned/abilities/") => abilities_key(key),
         _ => {
             let (uuid, session) = key
                 .strip_prefix("game/server-owned/play/")?
@@ -27,13 +31,28 @@ pub(super) fn owned_class(key: &str) -> Option<&'static str> {
     }
 }
 
+/// `game/server-owned/abilities/<uuid>/<session>.<life>`, spelled exactly as the host spells it
+/// (a lower-case 32-digit UUID, a login of 1 or more, a life): one player life's `Abilities`.
+/// Any other spelling names no object.
+fn abilities_key(key: &str) -> Option<&'static str> {
+    let (uuid, life) = key
+        .strip_prefix("game/server-owned/abilities/")?
+        .split_once('/')?;
+    let id = u128::from_str_radix(uuid, 16).ok()?;
+    let (session, generation) = life.split_once('.')?;
+    let login = session.parse::<u32>().ok()?;
+    let born = generation.parse::<u32>().ok()?;
+    (login != 0 && uuid == format!("{id:032x}") && life == format!("{login}.{born}"))
+        .then_some(ABILITIES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bridge::{Facts, State, install, retrying, scope, with};
     use crate::vm::{Vm, VmConfig};
     use horizon_native_java::events::{
-        EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
+        EventContext, EventFacade, EventFiring, FacadeAbilities, FacadePlayer, GameEvent,
     };
     use horizon_native_java::{Host, MethodRef, StdHost, Value};
     use std::process::Command;
@@ -62,6 +81,35 @@ mod tests {
             GameEvent::ServerStarted,
             facade.into(),
             EventContext::default(),
+        )
+    }
+
+    /// [`firing`] with the player's abilities read for it: creative mode's flags as 26.3's
+    /// `GameType.updatePlayerAbilities` sets them, flying, and vanilla's default speeds.
+    fn firing_with_abilities(session: u32, life: u32, instabuild: bool) -> EventFiring {
+        let mut event = firing(session, life);
+        std::sync::Arc::make_mut(&mut event.facade)
+            .player_abilities
+            .insert(
+                42,
+                FacadeAbilities {
+                    invulnerable: instabuild,
+                    flying: instabuild,
+                    mayfly: instabuild,
+                    instabuild,
+                    may_build: true,
+                    flying_speed: 0.05,
+                    walking_speed: 0.1,
+                },
+            );
+        event
+    }
+
+    fn get_abilities() -> MethodRef {
+        member(
+            "net/minecraft/world/entity/player/Player",
+            "getAbilities",
+            &format!("()L{ABILITIES};"),
         )
     }
 
@@ -120,6 +168,62 @@ mod tests {
         );
         host.start_server_views();
         assert!(host.stale_server(&first));
+    }
+
+    /// 26.3 (javap -c -p): `Player.getAbilities()` is `getfield abilities` of a `private final`
+    /// field, and `PlayerList.respawn` builds a new `ServerPlayer`. So one object per player
+    /// life, whose public fields read the live values.
+    #[test]
+    fn abilities_are_one_object_per_life_and_read_each_firing() {
+        let mut host = StdHost::with_counted_history();
+        host.start_server_views();
+        let instabuild = member(ABILITIES, "instabuild", "Z");
+        host.set_game_event_firing(Some(firing_with_abilities(1, 0, true)));
+        let first = host
+            .invoke_instance(&get_abilities(), &player(1, 0), &[])
+            .unwrap();
+        assert!(
+            matches!(&first, Value::Host(h) if h.canonical() && owned_class(h.key()) == Some(ABILITIES))
+        );
+        assert_eq!(
+            host.invoke_instance(&get_abilities(), &player(1, 0), &[])
+                .unwrap(),
+            first
+        );
+        assert_eq!(host.get_field(&first, &instabuild).unwrap(), Value::Int(1));
+        assert_eq!(
+            host.invoke_instance(&member(ABILITIES, "getFlyingSpeed", "()F"), &first, &[])
+                .unwrap(),
+            Value::Float(f64::from(0.05f32))
+        );
+        // The next firing reads the same object's new values (a game mode change).
+        host.set_game_event_firing(Some(firing_with_abilities(1, 0, false)));
+        assert_eq!(host.get_field(&first, &instabuild).unwrap(), Value::Int(0));
+        // A firing that read no abilities refuses both the getter and the read (counted), and
+        // never answers survival mode's defaults.
+        host.set_game_event_firing(Some(firing(1, 0)));
+        assert!(
+            host.invoke_instance(&get_abilities(), &player(1, 0), &[])
+                .is_err()
+        );
+        assert!(host.get_field(&first, &instabuild).is_err());
+        // A respawn: a new object, and the old one no longer reads.
+        host.set_game_event_firing(Some(firing_with_abilities(1, 1, true)));
+        let next = host
+            .invoke_instance(&get_abilities(), &player(1, 1), &[])
+            .unwrap();
+        assert_ne!(first, next);
+        assert!(host.get_field(&first, &instabuild).is_err());
+        assert_eq!(host.get_field(&next, &instabuild).unwrap(), Value::Int(1));
+        // The old life's player handle never reaches the new life's object.
+        assert!(
+            host.invoke_instance(&get_abilities(), &player(1, 0), &[])
+                .is_err()
+        );
+        // The next server: the object is stale and its reads refuse.
+        host.start_server_views();
+        assert!(host.stale_server(&next));
+        assert!(host.get_field(&next, &instabuild).is_err());
     }
 
     #[test]
@@ -255,6 +359,10 @@ mod tests {
                     "game/server-owned/play/0000000000000000000000000000002a/1",
                     PLAY_LISTENER,
                 ),
+                (
+                    "game/server-owned/abilities/0000000000000000000000000000002a/1.0",
+                    ABILITIES,
+                ),
                 ("level-resource/.", LEVEL_RESOURCE),
             ] {
                 let value = if class == LEVEL_RESOURCE {
@@ -275,7 +383,27 @@ mod tests {
                     .handles
                     .id(&value)
                     .is_some_and(|id| s.session_pins.contains_key(&id))));
-                if class == PLAY_LISTENER {
+                if class == ABILITIES {
+                    // The shim's own getter crosses to the host and answers the firing's
+                    // value, as 26.3's `getfield flyingSpeed; freturn` does; without a firing it
+                    // refuses rather than answer 0.
+                    with(|s| {
+                        s.backend
+                            .host()
+                            .set_game_event_firing(Some(firing_with_abilities(1, 0, true)))
+                    });
+                    let speed = env.call_method(&first, "getFlyingSpeed", "()F", &[]);
+                    assert_eq!(speed.unwrap().f().unwrap(), 0.05f32);
+                    with(|s| s.backend.host().set_game_event_firing(None));
+                    assert!(
+                        env.call_method(&first, "getFlyingSpeed", "()F", &[])
+                            .is_err()
+                    );
+                    if env.exception_check().unwrap() {
+                        env.exception_clear().unwrap();
+                    }
+                }
+                if class == PLAY_LISTENER || class == ABILITIES {
                     crate::embed::server_boundary(
                         env,
                         crate::embed::ServerBoundary::PlayerLeft(42),
