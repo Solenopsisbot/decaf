@@ -1244,3 +1244,91 @@ public class TwoLaunches {
         "one two closed closed\n"
     );
 }
+
+/// Integration 1220a (review P3-1): the built-in `minecraft` names root answers only while the
+/// whole proof of the pinned 26.3 server holds, the shim class bytes included
+/// (`FabricClassLoader.pinnedServerShims`), not on the facts' surface alone. One probe mod asks
+/// that root for `version.json` in two launches with the same pinned facts:
+///
+/// * over the release's class path, the root answers: nothing is counted;
+/// * with a jar ahead of it whose `net/minecraft/client/Minecraft.class` is the shim's bytes
+///   plus one byte (the class is never loaded on this side, so only its hash differs),
+///   `Plan::open` withdraws the root and the same call is counted.
+///
+/// Deleting the withdrawal in `Plan::open` turns the second launch's count into an answer, so
+/// this test pins that layer of the tie (`builtin_roots.rs` "Only for that game jar").
+#[test]
+fn the_minecraft_names_root_needs_the_pinned_shim_bytes() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    fs::write(
+        root.join("NamesProbe.java"),
+        r#"package probe;
+public class NamesProbe implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        net.fabricmc.loader.api.FabricLoader.getInstance()
+                .getModContainer("minecraft").get().findPath("version.json");
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = root.join("classes");
+    javac(
+        &["-cp", inputs.loader.to_str().unwrap()],
+        &[root.join("NamesProbe.java")],
+        &classes,
+    );
+    let probe = root.join("names-probe.jar");
+    fs::write(
+        &probe,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"names_probe","version":"1.0.0","entrypoints":{"main":["probe.NamesProbe"]}}"#
+                    .to_vec(),
+            ),
+            (
+                "probe/NamesProbe.class",
+                fs::read(classes.join("probe/NamesProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let find_path = |report: &Value| -> u64 {
+        counted(report)
+            .iter()
+            .filter(|(key, _)| key.ends_with("#findPath(Ljava/lang/String;)Ljava/util/Optional;"))
+            .map(|(_, n)| n)
+            .sum()
+    };
+
+    let pinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(pinned["verdict"], "ran-clean", "{pinned}");
+    assert_eq!(find_path(&pinned), 0, "{pinned}");
+
+    let shims = inputs.facts.with_file_name("shims.jar");
+    let mut minecraft = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip::ZipArchive::new(fs::File::open(&shims).unwrap())
+            .unwrap()
+            .by_name("net/minecraft/client/Minecraft.class")
+            .unwrap(),
+        &mut minecraft,
+    )
+    .unwrap();
+    minecraft.push(0);
+    let tampered = root.join("tampered-client-shim.jar");
+    fs::write(
+        &tampered,
+        jar(&[("net/minecraft/client/Minecraft.class", minecraft)]),
+    )
+    .unwrap();
+    let inputs = Inputs {
+        loader: inputs.loader.clone(),
+        facts: inputs.facts.clone(),
+        cp: format!("{}:{}", tampered.display(), inputs.cp),
+    };
+    let unpinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(find_path(&unpinned), 1, "{unpinned}");
+}
