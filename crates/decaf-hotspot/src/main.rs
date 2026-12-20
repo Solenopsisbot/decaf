@@ -30,6 +30,7 @@ pub mod vm;
 
 mod bridge;
 /// Realpack-r20: the audited Fabric API entrypoints (docs/hotspot/fabric-api-audit.md).
+mod declared_launch;
 mod fabric_api_audit;
 mod facts;
 mod loader;
@@ -147,6 +148,18 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.declared_tmpdir = true;
             }
+            "--fabric-epoch-ladder" => {
+                if a.fabric_config.epoch_ladder {
+                    a.config_error = Some("duplicate --fabric-epoch-ladder".into());
+                }
+                a.fabric_config.epoch_ladder = true;
+            }
+            "--fabric-undeclared" => {
+                if a.fabric_config.undeclared {
+                    a.config_error = Some("duplicate --fabric-undeclared".into());
+                }
+                a.fabric_config.undeclared = true;
+            }
             "--fabric-production-client" => {
                 if a.fabric_config.production_client {
                     a.config_error = Some("duplicate --fabric-production-client".into());
@@ -210,18 +223,35 @@ fn parse_args() -> Args {
         a.config_error =
             Some("--fabric-game-file-effects requires run --kind fabric with a real JVM".into());
     }
-    if a.fabric_config.declared_tmpdir
-        && (!cfg!(target_os = "linux")
-            || a.cmd != "run"
-            || a.kind != "fabric"
-            || !a.fabric_config.use_server_arguments
-            || std::env::var_os("DECAF_RESOLVE_ONLY").is_some()
-            || std::env::var_os("TMPDIR").is_some())
-    {
-        a.config_error = Some(
-            "--fabric-tmpdir requires Linux run --kind fabric with a real JVM and TMPDIR unset"
-                .into(),
-        );
+    if a.fabric_config.epoch_ladder && (a.cmd != "run" || a.kind != "fabric" || a.facts_json) {
+        a.config_error =
+            Some("--fabric-epoch-ladder requires run --kind fabric without --facts-json".into());
+    }
+    // w1220 P5 stage 1.1: a configured launch is declared unless it cannot be or asks not to
+    // be (`declared_launch.rs`). `--fabric-tmpdir /tmp` insists on it.
+    let ineligible = declared_launch::ineligible(
+        cfg!(target_os = "linux"),
+        &a.cmd,
+        &a.kind,
+        a.fabric_config.use_server_arguments,
+        std::env::var_os("DECAF_RESOLVE_ONLY").is_some(),
+        std::env::var_os("TMPDIR").is_some(),
+    );
+    if a.fabric_config.declared_tmpdir {
+        if ineligible.is_some() {
+            a.config_error = Some(
+                "--fabric-tmpdir requires Linux run --kind fabric with a real JVM and TMPDIR unset"
+                    .into(),
+            );
+        } else if a.fabric_config.undeclared {
+            a.config_error = Some("--fabric-tmpdir and --fabric-undeclared conflict".into());
+        }
+    } else if a.fabric_config.undeclared {
+        a.fabric_config.undeclared_reason = Some("--fabric-undeclared");
+    } else if let Some(reason) = ineligible {
+        a.fabric_config.undeclared_reason = a.fabric_config.use_server_arguments.then_some(reason);
+    } else {
+        a.fabric_config.declared_tmpdir = true;
     }
     a
 }
@@ -249,7 +279,7 @@ fn create_vm_with_tmpdir<'a>(
     if declared {
         // Verify the effective properties inside the VM as well. A later option
         // overriding this one must cause a refusal before any plugin is run.
-        config.options.insert(0, "-Djava.io.tmpdir=/tmp".into());
+        declared_launch::declare_options(&mut config.options);
     }
     let t = Instant::now();
     let vm = owner.insert(Vm::create(&config).map_err(|e| e.to_string())?);

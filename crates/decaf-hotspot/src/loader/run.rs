@@ -22,13 +22,50 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
     })
 }
 
-fn verify_tmpdir(env: &mut jni::JNIEnv) -> Result<(), String> {
+/// w1220 P5 stage 1.3: the report's `fabric_epoch_ladder`. Slots are `open`, the entrypoint
+/// index (as in `entrypoint_results`) and `end` (after the last entrypoint).
+fn epoch_ladder_json(
+    ladder: Option<horizon_native_java::epoch_ladder::Ladder>,
+) -> serde_json::Value {
+    use horizon_native_java::epoch_ladder::{ROWS, Row, TRANSITIONS};
+    let Some(ladder) = ladder else {
+        return serde_json::Value::Null;
+    };
+    let row = |row: &Row| {
+        json!({"seq": row.seq, "slot": row.slot, "member": row.member, "tier": row.tier,
+            "already_unknown": row.already})
+    };
+    json!({
+        "first_transition": ladder.transitions.first().map(row),
+        "transitions": ladder.transitions.iter().map(row).collect::<Vec<_>>(),
+        "transitions_kept": TRANSITIONS,
+        "attempts": ladder.next,
+        "rows": ladder.rows.iter().map(row).collect::<Vec<_>>(),
+        "rows_kept": ROWS,
+        "by_slot": ladder.by_slot.iter().map(|(slot, members)| json!({
+            "slot": slot,
+            "members": members.iter().map(|(member, n)| json!({"member": member, "attempts": n}))
+                .collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The declared launch's checks before and after opening: the temporary directory's identity
+/// (`NettyTemp.verify`) and every input `recorded` right after the JVM was created
+/// (`declared_launch.rs`), unchanged.
+fn verify_tmpdir(
+    env: &mut jni::JNIEnv,
+    recorded: Option<&serde_json::Value>,
+) -> Result<(), String> {
     let valid = env
         .call_static_method("decaf/rt/sandbox/NettyTemp", "verify", "()Z", &[])
         .and_then(|v| v.z())
         .map_err(|_| crate::java_error(env))?;
     if !valid {
         return Err("refused: --fabric-tmpdir launch inputs or directory identity differ".into());
+    }
+    if recorded != Some(&crate::declared_launch::snapshot(env)?) {
+        return Err("refused: declared launch (--fabric-tmpdir /tmp) inputs changed".into());
     }
     Ok(())
 }
@@ -79,6 +116,16 @@ pub(crate) fn run<'vm>(
             args.fabric_config.declared_tmpdir,
         )?;
         let rss_after_vm = rss();
+        // w1220 P5 stage 1.1: the declared launch's inputs, asserted before the real Fabric
+        // Loader selects anything and recorded for the report and the cache key.
+        if args.fabric_config.declared_tmpdir {
+            let inputs = crate::attached(vm, |env| {
+                let inputs = crate::declared_launch::snapshot(env)?;
+                crate::declared_launch::check(&inputs, crate::declared_launch::options())?;
+                Ok(inputs)
+            })?;
+            let _ = args.fabric_config.launch.set(inputs);
+        }
         // A missing or unpinned loader jar refuses the launch like Fabric's own refusal; a
         // failed attach or detach is an error of the run. `select_in_vm` checks the pins as it
         // copies the jars, so the value is read and hashed once.
@@ -253,12 +300,15 @@ pub(crate) fn run<'vm>(
             };
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
             if args.fabric_config.declared_tmpdir {
-                verify_tmpdir(env)?;
+                verify_tmpdir(env, args.fabric_config.launch.get())?;
                 bridge::try_with(|s| s.tmpdir_counts = Some(0)).map_err(|e| format!("{e:?}"))?;
+            }
+            if args.fabric_config.epoch_ladder {
+                horizon_native_java::epoch_ladder::enable("open");
             }
             plan.open(env, &jfacts)?;
             if args.fabric_config.declared_tmpdir {
-                verify_tmpdir(env)?;
+                verify_tmpdir(env, args.fabric_config.launch.get())?;
             }
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
@@ -306,6 +356,9 @@ pub(crate) fn run<'vm>(
         // Repeated declarations can have the same stage and class.
         let mut returned = vec![false; if booted { entrypoints.len() } else { 0 }];
         for (index, (kind, entry)) in entrypoints.iter().enumerate().filter(|_| booted) {
+            if args.fabric_config.epoch_ladder {
+                horizon_native_java::epoch_ladder::slot(&index.to_string());
+            }
             if let Some(reason) = fabric
                 .as_ref()
                 .and_then(|plan| plan.entry_failures.get(&index))
@@ -341,6 +394,9 @@ pub(crate) fn run<'vm>(
             }
         }
         let t_ep_end = Instant::now();
+        if args.fabric_config.epoch_ladder {
+            horizon_native_java::epoch_ladder::slot("end");
+        }
         if let Some(boot) = &mut fabric_boot {
             boot["after_entrypoints"] = bridge::try_with(file_epoch).ok().into();
         }
@@ -488,6 +544,10 @@ pub(crate) fn run<'vm>(
         if let Some(plan) = &fabric {
             if plan.empty_server_arguments {
                 report["fabric_argument_source"] = json!("resolver");
+            }
+            if args.fabric_config.epoch_ladder {
+                report["fabric_epoch_ladder"] =
+                    epoch_ladder_json(horizon_native_java::epoch_ladder::take());
             }
             if args.fabric_config.declared_tmpdir {
                 report["fabric_tmpdir_counts"] = bridge::try_with(|s| s.tmpdir_counts)
@@ -715,5 +775,49 @@ mod stale_surface_tests {
             );
             assert!(owner.is_none(), "a VM was created");
         }
+    }
+}
+
+#[cfg(test)]
+mod epoch_ladder_tests {
+    use super::epoch_ladder_json;
+    use horizon_native_java::epoch_ladder::{Ladder, Row};
+    use serde_json::json;
+
+    /// The report field names the first transition, keeps every row and groups by slot.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // `Ladder` has a private field.
+    fn the_report_names_the_first_transition() {
+        assert_eq!(epoch_ladder_json(None), serde_json::Value::Null);
+        let row = |seq, slot: &str, member: &str, already| Row {
+            seq,
+            slot: slot.into(),
+            member: member.into(),
+            tier: "Other".into(),
+            already,
+        };
+        let mut ladder = Ladder::default();
+        ladder.next = 2;
+        ladder.rows = vec![
+            row(0, "3", "demo/A#a()V", false),
+            row(1, "end", "demo/B#b()V", true),
+        ];
+        ladder.transitions = vec![ladder.rows[0].clone()];
+        ladder.by_slot = vec![
+            ("3".into(), vec![("demo/A#a()V".into(), 1)]),
+            ("end".into(), vec![("demo/B#b()V".into(), 1)]),
+        ];
+        let report = epoch_ladder_json(Some(ladder));
+        assert_eq!(
+            report["first_transition"],
+            json!({"seq": 0, "slot": "3", "member": "demo/A#a()V", "tier": "Other",
+                "already_unknown": false})
+        );
+        assert_eq!(report["attempts"], 2);
+        assert_eq!(report["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            report["by_slot"][1],
+            json!({"slot": "end", "members": [{"member": "demo/B#b()V", "attempts": 1}]})
+        );
     }
 }
