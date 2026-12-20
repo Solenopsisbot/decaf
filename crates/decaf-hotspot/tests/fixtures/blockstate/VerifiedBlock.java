@@ -66,6 +66,23 @@ public final class VerifiedBlock extends Block {
         }
     }
 
+    /** A shared holder: no block construction initializes it; the test does. */
+    public static final class Holder {
+        public static final BooleanProperty LIT = Inputs.lit;
+    }
+
+    /** Declares a property held by an unrelated class. */
+    public static final class Shared extends Block {
+        public Shared(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(Holder.LIT);
+        }
+    }
+
     public static final class Impure extends Block {
         private static boolean called;
 

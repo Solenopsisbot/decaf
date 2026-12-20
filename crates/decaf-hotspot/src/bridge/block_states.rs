@@ -12,6 +12,90 @@ const DEF_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;"
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const LIST: &str = "com/google/common/collect/ImmutableList";
 
+/// The class `owner` as the receiver's defining loader already loaded it, if
+/// that class has completed initialization; otherwise `None`. Never loads or
+/// initializes anything: `ClassLoader.findLoadedClass` (protected; JNI calls
+/// ignore access) only answers classes this loader recorded, and the status
+/// comes from JVMTI.
+fn initialized_holder<'l>(
+    env: &mut JNIEnv<'l>,
+    recv: &JObject,
+    owner: &str,
+) -> Result<Option<JClass<'l>>, Fail> {
+    let class = env.get_object_class(recv)?;
+    let loader = env
+        .call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    env.delete_local_ref(class)?;
+    if loader.is_null() {
+        return Ok(None);
+    }
+    let name = env.new_string(owner.replace('/', "."))?;
+    let found = env
+        .call_method(
+            &loader,
+            "findLoadedClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    env.delete_local_ref(name)?;
+    env.delete_local_ref(loader)?;
+    if found.is_null() {
+        return Ok(None);
+    }
+    let found = JClass::from(found);
+    if !class_initialized(env, &found)? {
+        env.delete_local_ref(found)?;
+        return Ok(None);
+    }
+    Ok(Some(found))
+}
+
+/// JVMTI `GetClassStatus` & `JVMTI_CLASS_STATUS_INITIALIZED` (4). JDK 25's
+/// jvmti.h: `GetClassStatus` is function 49 of `jvmtiInterface_1`, slot 48
+/// after `reserved1`; it needs no capability. One environment per process,
+/// since every `GetEnv` creates a new one. No environment: not initialized.
+fn class_initialized(env: &JNIEnv, class: &JClass) -> Result<bool, Fail> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    const JVMTI_VERSION_1_2: i32 = 0x3001_0200;
+    static JVMTI: OnceLock<usize> = OnceLock::new();
+    let jvmti = *JVMTI.get_or_init(|| {
+        let Ok(vm) = env.get_java_vm() else {
+            return 0;
+        };
+        let raw = vm.get_java_vm_pointer();
+        let mut jvmti: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is this process's live JavaVM; GetEnv only writes
+        // the out pointer.
+        let rc = unsafe {
+            match (**raw).GetEnv {
+                Some(get_env) => get_env(raw, &mut jvmti, JVMTI_VERSION_1_2),
+                None => -1,
+            }
+        };
+        if rc == 0 { jvmti as usize } else { 0 }
+    });
+    if jvmti == 0 {
+        return Ok(false);
+    }
+    type GetClassStatus = unsafe extern "system" fn(*mut c_void, jni::sys::jclass, *mut i32) -> i32;
+    let mut status = 0i32;
+    // SAFETY: a jvmtiEnv points at its function table; slot 48 is
+    // GetClassStatus(env, klass, status_ptr) in every JVMTI 1.x table.
+    let error = unsafe {
+        let table = *(jvmti as *const *const *const c_void);
+        let function = *table.add(48);
+        if function.is_null() {
+            return Ok(false);
+        }
+        let get: GetClassStatus = std::mem::transmute(function);
+        get(jvmti as *mut c_void, class.as_raw(), &mut status)
+    };
+    Ok(error == 0 && status & 4 != 0)
+}
+
 pub(super) fn state_handle(handle: &HostRef) -> bool {
     matches!(
         handle.kind(),
@@ -168,7 +252,7 @@ impl State {
         {
             return Ok(());
         }
-        if args.len() == 2 {
+        if hotspot_api::blocks::chest_constructor(&route.member) {
             let Some(raw) = raw else { return Ok(()) };
             if env.get_array_length(raw)? != 2 {
                 return Ok(());
@@ -216,6 +300,18 @@ impl State {
                     let object = env
                         .get_static_field(cls, &field.name, &field.descriptor)?
                         .l()?;
+                    let value = self.decode_value(env, &object, &field.descriptor)?;
+                    env.delete_local_ref(object)?;
+                    value
+                }
+                PropertySource::Foreign { field } => {
+                    let Some(holder) = initialized_holder(env, recv, &field.owner)? else {
+                        return Ok(());
+                    };
+                    let object = env
+                        .get_static_field(&holder, &field.name, &field.descriptor)?
+                        .l()?;
+                    env.delete_local_ref(holder)?;
                     let value = self.decode_value(env, &object, &field.descriptor)?;
                     env.delete_local_ref(object)?;
                     value
@@ -309,6 +405,11 @@ impl State {
         {
             self.backend.host_calls += 1;
             return Ok(Some(answer));
+        }
+        if route.member.name == "registerDefaultState" {
+            // The ordinary route takes it from here; whatever it stores is
+            // not a state this owner's answers can name.
+            self.backend.host().forget_default(value);
         }
         Ok(None)
     }

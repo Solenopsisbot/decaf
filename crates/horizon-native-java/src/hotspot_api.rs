@@ -551,7 +551,7 @@ impl Runtime<'_, StdHost> {
         let class_clear = |cls: &str| {
             !self.classes.contains_key(cls)
                 && !self.linked.contains_key(cls)
-                && !self.has_mixin_for_target(cls)
+                && !self.mixin_woven_into(cls)
                 && !self.is_unloadable_reference(site, cls)
         };
         if !class_clear("java/lang/Object") {
