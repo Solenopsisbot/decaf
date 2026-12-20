@@ -4342,6 +4342,14 @@ pub trait Host {
         false
     }
 
+    /// w1220 P5: whether a registration recorded since the last call has effects the host did
+    /// not run and nobody proved file-inert (`fabric_registry.rs`, "Registration effects").
+    /// Each recorded registration is answered once. The runtime then sets the file epoch
+    /// (`Runtime::account_registration_effects`). Every other host: never.
+    fn take_unproven_registration_effects(&mut self) -> bool {
+        false
+    }
+
     /// The latest reference-producing counted call after `before` total calls,
     /// for a runtime model that builds its own neutral reference result.
     #[doc(hidden)]
@@ -4968,6 +4976,12 @@ pub struct StdHost {
     /// w1220 P5: the last recorded registration's `(counted before, counted after,
     /// declaration omissions in between)`, for [`Host::declaration_omissions_only`].
     last_registration_counts: Option<(usize, usize, u64)>,
+    /// w1220 P5: how many of `registrations` the file epoch has answered for
+    /// (`StdHost::unproven_registration_effects`). A plain counter.
+    accounted_registrations: usize,
+    /// w1220 P5: the values of the call running now that the embedder's JVM proved are not a
+    /// `BlockItem` (`StdHost::prove_non_block_items`). Roots while held; cleared after the call.
+    non_block_items: Vec<Value>,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5473,6 +5487,8 @@ impl StdHost {
             declaration_omissions: 0,
             registration_effects_enforced: false,
             last_registration_counts: None,
+            accounted_registrations: 0,
+            non_block_items: Vec::new(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -10913,6 +10929,10 @@ impl Host for StdHost {
                         && end > start
                         && u64::try_from(end - start).is_ok_and(|added| added == omitted)
                 })
+    }
+
+    fn take_unproven_registration_effects(&mut self) -> bool {
+        self.unproven_registration_effects()
     }
 
     fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
@@ -47787,6 +47807,8 @@ impl<H: Host> Runtime<'_, H> {
                 &Value::Void,
             );
         }
+        // w1220 P5: what the call registered before it threw ran its listeners too.
+        self.account_registration_effects(r);
         self.invalidate_static_graph_after_known_call(unknown_before, args);
     }
 
@@ -47828,6 +47850,9 @@ impl<H: Host> Runtime<'_, H> {
                 declaration_only,
             );
         }
+        // w1220 P5: a registration's own Fabric effects, before any later instruction can
+        // observe a file (`fabric_registry.rs`, "Registration effects").
+        self.account_registration_effects(r);
         self.invalidate_static_graph_after_known_call(unknown_before, args);
         // A previous putfield must not outlive a captured fluent store.
         if !jar_body
@@ -72225,6 +72250,142 @@ mandatory = true
         host.expose_registry_hooks(&sounds);
         assert!(host.registry_add_hooks_exposed("minecraft:sound_event"));
         assert!(!host.registry_add_hooks_exposed("minecraft:item"));
+        // Revert proof: the root's own flag is what a registration into the root asks.
+        assert!(!host.registry_add_hooks_exposed("minecraft:root"));
+        host.expose_registry_hooks(&host_registry::root_registry());
+        assert!(host.registry_add_hooks_exposed("minecraft:root"));
+        assert!(!host.registry_add_hooks_exposed("minecraft:item"));
+    }
+
+    /// w1220 P5 (`fabric_registry.rs`, "Registration effects"): which recorded registrations
+    /// have Fabric listener effects nobody proved file-inert. Each assertion fails on its own
+    /// when the arm it covers is reverted.
+    #[test]
+    fn p5_registration_effects_follow_the_listener_table() {
+        fn host() -> StdHost {
+            let mut host = StdHost::new().with_real_fabric_selection();
+            host.enforce_registration_effects();
+            host
+        }
+        fn record(host: &mut StdHost, registry: &str, value: &Value) -> bool {
+            host.registrations.push(RegistryEntry {
+                registry: registry.into(),
+                id: "demo:entry".into(),
+                value: value.clone(),
+                declaration: None,
+            });
+            host.unproven_registration_effects()
+        }
+        let object = |name: &str| Value::Host(HostRef::new(HostKind::JarObject, name));
+        let sound = object("demo/Sound#1");
+        let item = object("demo/Item#2");
+        let mut fabric = host();
+        assert!(!record(&mut fabric, "minecraft:sound_event", &sound));
+        assert!(!record(&mut fabric, "minecraft:root", &sound));
+        for registry in ["minecraft:block", "minecraft:fluid"] {
+            assert!(record(&mut fabric, registry, &sound), "{registry}");
+        }
+        assert!(
+            record(&mut fabric, "minecraft:item", &item),
+            "an item the JVM did not check may be a BlockItem"
+        );
+        fabric.prove_non_block_items(vec![item.clone()]);
+        assert!(!record(&mut fabric, "minecraft:item", &item));
+        assert!(
+            record(&mut fabric, "minecraft:item", &object("demo/Item#3")),
+            "the proof names its own object only"
+        );
+        fabric.clear_non_block_items();
+        assert!(
+            record(&mut fabric, "minecraft:item", &item),
+            "the proof ends with its call"
+        );
+        assert!(
+            !fabric.unproven_registration_effects(),
+            "each registration is answered once"
+        );
+        fabric
+            .registry_add_hooks
+            .insert("minecraft:sound_event".into());
+        assert!(record(&mut fabric, "minecraft:sound_event", &sound));
+        fabric.root_add_hooks_exposed = true;
+        assert!(record(&mut fabric, "minecraft:root", &sound));
+        let mut neoforge = StdHost::new();
+        neoforge.enforce_registration_effects();
+        assert!(
+            record(&mut neoforge, "minecraft:sound_event", &sound),
+            "a launch real Fabric did not select runs other callbacks"
+        );
+        let mut interpreter = StdHost::new().with_real_fabric_selection();
+        assert!(
+            !record(&mut interpreter, "minecraft:block", &sound),
+            "no embedder rule, no answer"
+        );
+        // Two registrations in one call: one unproven row answers for both.
+        let mut both = host();
+        both.registrations.push(RegistryEntry {
+            registry: "minecraft:block".into(),
+            id: "demo:a".into(),
+            value: sound.clone(),
+            declaration: None,
+        });
+        assert!(record(&mut both, "minecraft:sound_event", &sound));
+    }
+
+    /// w1220 P5: the embedder's door. An unproven registration sets the epoch once, with the
+    /// answered call as its cause; an inert one leaves it.
+    #[test]
+    fn p5_registration_effects_set_the_epoch_through_the_context() {
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.enforce_registration_effects();
+        let mut session = crate::runtime::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::runtime::hotspot_api::Routes::default()),
+        );
+        let register = r14_call("net/minecraft/core/Registry", "register", R17_REGISTER);
+        let entry = |registry: &str| RegistryEntry {
+            registry: registry.into(),
+            id: "demo:entry".into(),
+            value: Value::Host(HostRef::new(HostKind::JarObject, "demo/Entry#1")),
+            declaration: None,
+        };
+        session
+            .host_mut()
+            .registrations
+            .push(entry("minecraft:sound_event"));
+        session.enter().account_registration_effects(&register);
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        session
+            .host_mut()
+            .registrations
+            .push(entry("minecraft:block"));
+        session.enter().account_registration_effects(&register);
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(register.clone(), OperandTier::Other)))
+        );
+        // Where no call is at hand the cause says so.
+        let mut host = StdHost::new().with_real_fabric_selection();
+        host.enforce_registration_effects();
+        host.registrations.push(entry("minecraft:fluid"));
+        let mut session = crate::runtime::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::runtime::hotspot_api::Routes::default()),
+        );
+        assert_eq!(session.enter().file_epoch(), (false, None));
+        session.enter().account_pending_registration_effects();
+        let (owner, name, descriptor) = crate::runtime::hotspot_api::PENDING_REGISTRATION_EFFECTS;
+        let pending = MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(pending, OperandTier::Other)))
+        );
     }
 }
 

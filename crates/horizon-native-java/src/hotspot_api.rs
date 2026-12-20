@@ -781,6 +781,12 @@ pub enum StreamVerdict {
     },
 }
 
+/// w1220 P5: the file epoch's cause for registration effects accounted where no answered call
+/// is at hand ([`HostContext::account_pending_registration_effects`]). Not a Java member: no
+/// class of that name exists, so no counted call or allow-list entry can share it.
+pub const PENDING_REGISTRATION_EFFECTS: (&str, &str, &str) =
+    ("decaf/RegistrationEffects", "pending", "()V");
+
 /// The UTF-8 charset marker `FileStreams` sends (`charset/<name>`).
 const UTF8_MARKER: &str = "charset/UTF-8";
 
@@ -1233,13 +1239,30 @@ impl HostContext<'_, '_> {
         }
     }
 
-    /// w1220 P5: an answered call whose real counterpart runs code this session did not run,
-    /// and whose file effects nobody proved, sets the epoch with `call` as its cause. Nothing
-    /// is counted: the call's answer stays what it was. decaf-hotspot calls this for an
-    /// answered `Registry.register` whose Fabric entry-added listeners are not proven
-    /// file-inert (`bridge/registration_effects.rs`).
-    pub fn note_unproven_effect(&mut self, call: &MethodRef) {
-        self.runtime.io_set_epoch(call, crate::OperandTier::Other);
+    /// w1220 P5: after `call` was answered outside the interpreter (the host door, a
+    /// registration the embedder answered itself), set the epoch with `call` as its cause if
+    /// a registration recorded since the last answer has Fabric listener effects nobody proved
+    /// file-inert (`fabric_registry.rs`, "Registration effects"). The interpreter asks the
+    /// same after each of its own dispatches. Nothing is counted.
+    pub fn account_registration_effects(&mut self, call: &MethodRef) {
+        self.runtime.account_registration_effects(call);
+    }
+
+    /// w1220 P5: [`Self::account_registration_effects`] where no answered call is at hand, for
+    /// a registration recorded on a path no dispatch accounted (an embedder's own answer).
+    /// The embedder calls this before it lets anything observe the session's files; the cause
+    /// is [`PENDING_REGISTRATION_EFFECTS`].
+    pub fn account_pending_registration_effects(&mut self) {
+        if self.runtime.host.unproven_registration_effects() {
+            self.runtime.io_set_epoch(
+                &MethodRef {
+                    owner: PENDING_REGISTRATION_EFFECTS.0.into(),
+                    name: PENDING_REGISTRATION_EFFECTS.1.into(),
+                    descriptor: PENDING_REGISTRATION_EFFECTS.2.into(),
+                },
+                crate::OperandTier::Other,
+            );
+        }
     }
 
     /// [`Self::note_counted_call`] for a call whose receiver and operands are already the
