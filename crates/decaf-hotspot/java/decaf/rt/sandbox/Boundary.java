@@ -1380,15 +1380,13 @@ public final class Boundary {
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);
-                    // Rewrite.discardRun consumes the POP. Keep the declared result (and
-                    // its refusal) unless this is the exact open model pool and a real
-                    // task. Neither the executor nor the task is invoked by this count.
-                    Class<?> answer = result;
+                    // Rewrite.discardRun consumes the POP (see discardedRunCount).
                     if (result == void.class && memberType.returnType() != void.class
-                            && !(isStatic && Rewrite.explicitRun(owner, name, desc) && args.length == 2
-                                && args[0] instanceof Runnable && !decaf.rt.Placeholders.isPlaceholder(args[0])
-                                && args[1] != null && args[1].getClass() == InlineExecutor.class
-                                && ((InlineExecutor) args[1]).discard())) {
+                            && isStatic && Rewrite.explicitRun(owner, name, desc)) {
+                        yield discardedRunCount(owner, name, desc, args);
+                    }
+                    Class<?> answer = result;
+                    if (result == void.class && memberType.returnType() != void.class) {
                         answer = memberType.returnType();
                     }
                     yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
@@ -3006,6 +3004,25 @@ public final class Boundary {
 
     private static String internal(Class<?> type) {
         return type.getName().replace('.', '/');
+    }
+
+    /**
+     * The count of an immediately discarded explicit-executor
+     * {@code CompletableFuture.runAsync(Runnable, Executor)} (Rewrite.discardRun consumed the
+     * POP) on an executor that is not a real supervised pool: neither the executor nor the task
+     * is invoked. The answer is void (the omitted work counted, nothing left to refuse on use)
+     * only for a real task on the exact open model pool ({@link InlineExecutor#discard}, which
+     * then refuses that service's later work). Otherwise the declared CompletableFuture, which
+     * has no placeholder, so the call refuses. A real supervised pool runs the task instead
+     * ({@link ModThreads#futureCall}).
+     */
+    static Object discardedRunCount(String owner, String name, String desc, Object[] args) {
+        Class<?> answer = args.length == 2 && args[0] instanceof Runnable
+                && !decaf.rt.Placeholders.isPlaceholder(args[0])
+                && args[1] != null && args[1].getClass() == InlineExecutor.class
+                && ((InlineExecutor) args[1]).discard()
+                ? void.class : java.util.concurrent.CompletableFuture.class;
+        return counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
     }
 
     static Object counted(String owner, String name, String desc, Class<?> result) {

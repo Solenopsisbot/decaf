@@ -2970,6 +2970,19 @@ public final class ModThreads {
         if (name.equals("runAsync") || name.equals("supplyAsync")) {
             Executor executor = args.length == 1 ? null : (Executor) java.util.Objects.requireNonNull(args[1]);
             java.util.Objects.requireNonNull(args[0]);
+            if (result == void.class && Rewrite.explicitRun(owner, name, desc)) {
+                // Rewrite.discardRun consumed an adjacent POP: nobody holds the future.
+                // On a real supervised pool the task is real work, owned and attributed,
+                // and runs; the future is dropped as the mod drops it. Anything else
+                // keeps the counted omission (and its refusal).
+                if (executor != null && supervised(executor) && args[0] instanceof Runnable task
+                        && !decaf.rt.Placeholders.isPlaceholder(task)
+                        && !resolveOrigin(null).modIds().isEmpty()) {
+                    discardedRun(task, executor);
+                    return null;
+                }
+                return Boundary.discardedRunCount(owner, name, desc, args);
+            }
             if ((executor != null && !supervised(executor)) || resolveOrigin(null).modIds().isEmpty())
                 return Boundary.counted(owner, name, desc, result);
             return name.equals("runAsync") ? async(null, (Runnable) args[0], executor, null)
@@ -3253,6 +3266,32 @@ public final class ModThreads {
             CompletableFuture<T> cf = CompletableFuture.supplyAsync(
                     () -> supplyInTaskWindow(task, supplier), actual);
             return exposeStage(cf, task);
+        } catch (RuntimeException | Error failure) {
+            rollbackSubmission(task);
+            throw failure;
+        } finally {
+            endSubmission(task);
+        }
+    }
+
+    /**
+     * {@code CompletableFuture.runAsync(runnable, executor)} whose future the caller discards
+     * (Rewrite.discardRun), on a real supervised pool: the same submission as {@link #async},
+     * marked fire-and-forget, because no join can ever observe it. It shares the bounded detached
+     * drain with execute submissions, and the boundary counts it as not joined unless it is
+     * observed some other way (finishWindow).
+     */
+    private static void discardedRun(Runnable runnable, Executor executor) {
+        Origin origin = requireOrigin(resolveOrigin(null));
+        SupervisedPool sp;
+        synchronized (STATE_LOCK) {
+            sp = POOL_RECORDS.get(executor);
+        }
+        if (sp != null) sp.submission("runAsync");
+        TrackedTask task = beginSubmission(taskOrigin(origin, runnable), sp);
+        task.fireAndForget = true;
+        try {
+            exposeStage(CompletableFuture.runAsync(() -> runInTaskWindow(task, runnable), executor), task);
         } catch (RuntimeException | Error failure) {
             rollbackSubmission(task);
             throw failure;

@@ -1482,7 +1482,7 @@ sandbox (`--snapshot decaf-dev`) under `unshare -rn`, `DECAF_JVM_PROFILE=lowmem`
 |---|---:|---:|---:|---:|---|---|
 | `java/lang/Thread#start()V` | 3 | 3 | 3 | 0 | `c2me-fabric` (Mixin selection) | Start count cleared (file epoch stays clean); replaced by deterministic `outlived session` count at window end (**pack permanently non-clean — M7**) |
 | `java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V` | 2 | 2 | 2 | 0 | `distanthorizons` (Mixin selection) | Start count cleared alongside `setPriority` (file epoch stays clean, unblocking Kiwi); replaced by deterministic `outlived session` count at window end (**pack permanently non-clean — M7**) |
-| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; both refuse on placeholder today) | `CompletableFuture` count replaced by deterministic `not joined` count (B1′); **both mods remain failed** via §4.3 dispatch-context off-thread attribution (`cicada` → `FabricLoader.getEntrypoints`; `prickle` → `DetectedVersion` + `URL#openConnection`) |
+| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; both refuse on placeholder today) | `CompletableFuture` count replaced by deterministic `not joined` count (B1′); **both mods remain failed** via §4.3 dispatch-context off-thread attribution (`cicada` → `FabricLoader.getEntrypoints`; `prickle` → `DetectedVersion` + `URL#openConnection`). Both call sites drop the future (`runAsync(..)` then `pop`). Since wave 1220 (P7) a discarded submission to a real supervised pool runs the task with no `runAsync` count (bridge.md, "No placeholder"). Before that, production linked the discarded site as COUNT and refused, because the inline proof exists only with test hooks. Both tasks then reach a worker `Bridge` crossing and `URL#openConnection` (cicada through `JsonSource.fromUrl`), so both still fail, now on their real cause. |
 | `java/util/concurrent/CompletableFuture#supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;` | 1 | 1 | 0 | 1 | `better-stats` (1) (entrypoint; refuses on placeholder today) | `CompletableFuture` count cleared via `launchCommonPool()` (replaced by deterministic `not joined` count, and pre-blocking `state()` poll counts once per future, file-inert, returning real `State` per **B1‴, M19**); worker hits `DatagramSocket` / `NetworkInterface` counts attributed to `better-stats` |
 | *(Game-model key, not JDK threads)* `net/minecraft/util/Util#backgroundExecutor()Lnet/minecraft/TracingExecutor;` | 1 | 1 | 0 | 1 | `base192` entrypoint | Owned by game-models lane |
 
@@ -1975,6 +1975,10 @@ with multi-session reuse tests.
     in the calls lane).
   - `cicada` and `prickle`: `CompletableFuture#runAsync` count drops to 0 (replaced by `not joined`),
     **and both mods remain refused/failed** via attribution-set off-thread attribution (**B3, M2, M13**).
+    Both drop the returned future. Production reached that only from wave 1220 (P7): earlier,
+    `Rewrite.discardRun` turned the discarded GUARD site into COUNT, and the only exemption was the
+    test-hook `InlineExecutor`, so the submission counted and refused. Now a discarded submission to a
+    supervised pool runs as an owned, attributed task (bridge.md, "No placeholder").
   - `better-stats`: `CompletableFuture#supplyAsync` count drops to 0 (replaced by `not joined` +
     once-per-future pre-blocking `state()` poll count per **B1‴**, file-inert, returning real
     `State` per **M19**); worker counts attributed to `better-stats`.
