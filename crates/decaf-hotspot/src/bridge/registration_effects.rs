@@ -225,6 +225,31 @@ impl State {
     }
 }
 
+/// w1220 P5 re-check 2 (R2-P2-1): the owner a firing's note names. Every firing is game code
+/// the server runs (a tick, a join, a block break: whatever Fabric API's own Mixin fires the
+/// event from), and the host hands its listeners objects it built without that code.
+const FIRING_OWNER: &str = "net/minecraft/server/MinecraftServer";
+
+impl State {
+    /// w1220 P5 re-check 2 (R2-P2-1): the hooked-answer note for one firing of `event` whose
+    /// listeners run (`embed.rs`, `run_batch`). Real Fabric reaches a firing through game code
+    /// the selected Mixins may have woven (`PlayerList.placeNewPlayer` and the `ServerPlayer`
+    /// constructor before a join), and the host runs none of it: the server, levels and
+    /// players a listener gets are the host's. Stage 2 (a)'s first step made a field read of
+    /// such an object no hooked answer, which left a listener that only reads fields and then
+    /// touches a file unmarked; this note closes that. The cause is a synthetic member of
+    /// [`FIRING_OWNER`] naming the event. That stands for every game member only while the
+    /// hooked rule is per launch (`game_mixin_hooks.rs`: any game target hooks every game
+    /// member). A narrower rule must name the members that really fire `event`.
+    pub(crate) fn note_firing_hooks(&mut self, event: horizon_native_java::events::GameEvent) {
+        self.backend.note_hooked_member(&MethodRef {
+            owner: FIRING_OWNER.into(),
+            name: format!("<firing {event:?}>"),
+            descriptor: "()V".into(),
+        });
+    }
+}
+
 /// w1220 P5 re-check 2 (R1-P2-1): what `pack_component` answers, `WorldVersion.packVersion`
 /// (the 26.3 server's version is a `WorldVersion$Simple`) and the `PackFormat` component it
 /// reads. Each is noted when the native answers ([`Backend::note_hooked_members`]).

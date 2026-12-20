@@ -977,6 +977,7 @@ fn run_batch<'a>(
     let mut listeners = listeners.into_iter().peekable();
     let server = server_class(firing, listeners.peek().is_some());
     let mut stopped = false;
+    let mut noted = false;
     listeners
         .map(|listener| {
             if stopped {
@@ -990,6 +991,13 @@ fn run_batch<'a>(
                     "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
                     listener.source
                 )));
+            }
+            // w1220 P5 re-check 2 (R2-P2-1): once per firing, before its first listener runs,
+            // the firing is a hooked answer: the game code that reaches it on a real server
+            // may be woven, and the host built the listener's objects without it.
+            if !std::mem::replace(&mut noted, true) {
+                let event = firing.event;
+                let _ = bridge::try_with(|state| state.note_firing_hooks(event));
             }
             // A panic in one listener's crossing fails that listener, counted, and the batch
             // goes on: the listeners before it keep what they answered (H10 in-game r4 review
@@ -1640,6 +1648,56 @@ mod tests {
             [(format!("bridge: hotspot: {why}"), 1)],
             "{counted:?}"
         );
+    }
+
+    /// w1220 P5 re-check 2 (R2-P2-1): a firing whose listener runs sets the file epoch, the
+    /// firing as its cause, when some selected Mixin may hook game code (`changes` `None`:
+    /// never settled), and leaves the root known when the selection targets no game class.
+    /// A firing that runs no listener notes nothing. Revert: dropping the note in `run_batch`
+    /// leaves the first case's root known.
+    #[test]
+    fn a_firing_that_runs_a_listener_is_a_hooked_answer() {
+        let cause = |changes: Option<Vec<String>>, listeners: usize| {
+            let _installing = bridge::installing();
+            let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+            let mut state =
+                bridge::State::try_new(StdHost::default().with_real_fabric_selection(), facts)
+                    .unwrap();
+            state
+                .backend
+                .model_context()
+                .settle_game_mixin_hooks(changes);
+            let _installation = bridge::install(state);
+            let event = GameEvent::ServerTickStart;
+            let listeners: Vec<_> = (0..listeners)
+                .map(|_| {
+                    GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap()
+                })
+                .collect();
+            let mut firing = EventFiring::new(
+                event,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            );
+            bridge::admitted(|| {
+                let outcomes = run_batch(&listeners, &mut firing, |_, _| Ok(Decided::Nothing));
+                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+                bridge::try_with(|state| match state.backend.model_context().file_epoch() {
+                    (false, _) => None,
+                    (true, cause) => Some(
+                        cause.map_or_else(String::new, |(m, _)| format!("{}#{}", m.owner, m.name)),
+                    ),
+                })
+                .unwrap()
+            })
+        };
+        assert_eq!(
+            cause(None, 2).as_deref(),
+            Some("net/minecraft/server/MinecraftServer#<firing ServerTickStart>"),
+            "a firing under unsettled hooks"
+        );
+        assert_eq!(cause(Some(Vec::new()), 2), None, "no game target at all");
+        assert_eq!(cause(None, 0), None, "no listener ran");
     }
 
     /// H10 in-game round 2: a class initializer refused in one entrypoint fails every later
