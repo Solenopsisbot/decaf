@@ -112,37 +112,65 @@ default setting or explicit `true` stop at `LogManager.getContext(false)`.
 The full 198 hit Kiwi's filtered listing earlier in selection. Keep configured
 measurements separate from default results.
 
-## Declaring the server temporary directory
+## The declared launch (default)
 
-A standalone Linux Fabric server can declare the temporary directory used by
-its target launch. For example, run the configured server with these inputs.
+A standalone Linux Fabric server launch is declared by default (w1220 P5): Decaf pins and checks
+the inputs that make the [honesty reference](README.md#declared-launch) a concrete launch. Run
+the configured server with `TMPDIR` unset and no extra option.
 
 ```bash
-env -u TMPDIR unshare -rn "$BIN" run --kind fabric --fabric-tmpdir /tmp \
+env -u TMPDIR unshare -rn "$BIN" run --kind fabric \
   --facts "$FACTS" --cp "$CP" --report-file configured.json "${JARS[@]}"
 ```
 
+A launch is eligible on Linux, for `run --kind fabric` with the standalone server arguments, with a
+real JVM (no `DECAF_RESOLVE_ONLY`) and `TMPDIR` unset (an empty value counts as set). Clients, stage
+probes, `ticks`, `--facts-json` and embedded launches are never declared. An eligible launch:
+
+- starts HotSpot with `-Djava.io.tmpdir=/tmp` first among its options, and with
+  `-XX:ActiveProcessorCount=<n>` unless the options name one already, `n` being the processors
+  this process may use (the last such option wins, as in HotSpot);
+- reads the JVM's own answers right after creating it, before the real Fabric Loader selects any
+  mod (`decaf/rt/sandbox/DeclaredLaunch`): the JDK build properties, `os.*`, the encodings and
+  separators, `java.io.tmpdir`, `io.netty.tmpdir`, `io.netty.native.workdir`, `user.dir`,
+  `user.home`, the variables `TMPDIR`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS`,
+  `Runtime.maxMemory()` and `Runtime.availableProcessors()`, with JSON null for absence;
+- refuses unless `os.name` is `Linux`, `java.io.tmpdir` is `/tmp`, both Netty properties and
+  `TMPDIR` are absent, the maximum heap is known and the processor count is the pinned one;
+- checks again before and after plugin opening (Mixin selection): `NettyTemp.verify` (below) and a
+  fresh reading equal to the first. Any difference refuses the launch.
+
 The corresponding stock JVM starts with `env -u TMPDIR java -Djava.io.tmpdir=/tmp
--jar fabric-server-launch.jar` on Linux. Neither launch sets `io.netty.tmpdir`
-or `io.netty.native.workdir`. The CLI requires the caller to unset `TMPDIR`,
-including an empty value. It passes the JDK property to HotSpot. Before JVM
-plugin opening and again before dispatch, Decaf verifies all four inputs
-and `os.name=Linux` in that JVM. A mismatch refuses the launch.
+-XX:ActiveProcessorCount=<n> <the same JVM options> -jar fabric-server-launch.jar` on Linux.
 
-Only the literal `/tmp` is supported. It must be an existing directory with
-that exact real path and no symlink. The virtual game directory is
-`/horizon/game`. The guard also requires that the host has no `/horizon`
-entry. Relative paths, dot segments, case variants and ancestors or
-descendants of the game directory cannot qualify. The declaration assumes
-a stable filesystem namespace for the launch.
+The report's `fabric_declared_launch` holds `declared`, the JVM options and the inputs. The rewrite
+cache key holds the same minus `-Xlog:` options (diagnostics only) and minus `user.dir`, `user.home`
+and `java.home`: a mod reads `user.dir` as `/horizon/game`, the rewrite cache lives under
+`user.home`, and the runtime version properties name the JDK build. An ineligible configured launch
+reports `{"declared": false, "reason": ...}` and runs with the old cache context and file effects.
 
-The report's `fabric_tmpdir` object records the inputs, with JSON null for
-absence. The same object enters the rewrite cache key. `fabric_tmpdir_counts`
-counts calls that marked the temporary subtree unknown. See the
+`--fabric-undeclared` runs an eligible launch undeclared. `--fabric-tmpdir /tmp` insists on the
+declared launch and is an error where it cannot be had. Only the literal `/tmp` is supported. It must
+be an existing directory with that exact real path and no symlink. The virtual game directory is
+`/horizon/game`. The guard also requires that the host has no `/horizon` entry. Relative paths, dot
+segments, case variants and ancestors or descendants of the game directory cannot qualify. The
+declaration assumes a stable filesystem namespace for the launch.
+
+The report's `fabric_tmpdir` object records the temporary-directory inputs as before, and
+`fabric_tmpdir_counts` counts calls that marked the temporary subtree unknown. See the
 [Netty rule](sandbox.md#runtime-memory-and-background-threads-c2me-fabric).
-Without this option the old cache context and file effects apply. The
-option does not apply to clients, stage probes, `ticks`, resolution-only
-runs, `--facts-json` or embedded launches.
+
+With the root known at opening, an answered `Registry.register` must account for what real Fabric
+runs inside it: registry-sync's entry-added listeners. The bridge marks the root for every
+registration whose listener effects are not proven file-inert
+(`crates/decaf-hotspot/src/bridge/registration_effects.rs`): every block and fluid, every
+`BlockItem`, every registry whose entry-added event escaped to Java, every item a model registered,
+and every registration on a launch the real Fabric Loader did not select. What a registration's
+typed declaration cannot carry (a counted omission) no longer marks the root by itself.
+
+`--fabric-epoch-ladder` adds `fabric_epoch_ladder` to the report: every attempt to mark the file
+root, by slot (`open`, the entrypoint index as in `entrypoint_results`, `end`), the first transition,
+and per-slot member counts. It changes no answer and no cache key.
 
 ## Game method file effects
 
@@ -154,7 +182,7 @@ blockers for review.
 ```bash
 python3 tools/game_file_effects.py --server "$SERVER" \
   --out "$SHIMS/game-effects.tsv" --explain "$SHIMS/game-effects-review.tsv"
-env -u TMPDIR unshare -rn "$BIN" run --kind fabric --fabric-tmpdir /tmp \
+env -u TMPDIR unshare -rn "$BIN" run --kind fabric \
   --fabric-game-file-effects "$SHIMS/game-effects.tsv" \
   --facts "$SHIMS/facts.txt" --cp "$CP" --report-file configured.json "${JARS[@]}"
 ```
