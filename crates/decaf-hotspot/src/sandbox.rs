@@ -4395,13 +4395,38 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
+        // A discarded site keeps its GUARD, so a null task or executor gets JDK 25's own
+        // answer: `runAsync` runs `asyncRunStage(Objects.requireNonNull(executor), runnable)`,
+        // which calls `Objects.requireNonNull(runnable)` first. Both throw a message-less
+        // NullPointerException before any submission effect, so nothing counts.
+        for method in ["nullRun", "nullExecutorRun"] {
+            let (before, refused) =
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let context = bridge::try_with_thread_counted().unwrap();
+            let actual = hotspot(&mut env, &class, method);
+            assert_eq!(
+                bridge::try_with_thread_counted().unwrap(),
+                context,
+                "{method}"
+            );
+            assert_eq!(
+                actual,
+                Err("java.lang.NullPointerException".into()),
+                "{method}"
+            );
+            bridge::with(|s| {
+                assert!(
+                    delta(&before, s.host().unknown_host_calls()).is_empty(),
+                    "{method}"
+                );
+                assert!(s.refusals[refused..].is_empty(), "{method}");
+            });
+        }
         for (method, key, count) in [
             ("discardedRun", EXPLICIT_RUN, 2),
             ("keptRun", EXPLICIT_RUN, 1),
             ("customRun", EXPLICIT_RUN, 1),
             ("closedRun", EXPLICIT_RUN, 1),
-            ("nullRun", EXPLICIT_RUN, 1),
-            ("nullExecutorRun", EXPLICIT_RUN, 1),
             ("scheduledRun", EXPLICIT_RUN, 1),
             ("constructedRun", EXPLICIT_RUN, 1),
             ("unknownTaskRun", EXPLICIT_RUN, 1),

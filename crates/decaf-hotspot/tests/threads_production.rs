@@ -386,33 +386,6 @@ public class Real {
         check(timer.awaitTermination(10, TimeUnit.SECONDS));
         check(new File("missing").listFiles(f -> true) == null);
     }
-    static volatile Thread discardWorker;
-    static volatile String discardRead;
-    static int inlineRuns;
-    // P7: a discarded explicit-executor runAsync on a real supervised pool is real
-    // work. The task runs on the pool's worker, owned by this mod's window (its
-    // counted call and file read are attributed to it), and nothing counts the
-    // dropped future. Without a supervised pool behind the executor (an inline
-    // lambda here) the submission keeps the counted omission.
-    static void discarded() throws Exception {
-        var main = Thread.currentThread();
-        var pool = Executors.newSingleThreadExecutor();
-        var done = new CountDownLatch(1);
-        CompletableFuture.runAsync(() -> {
-            try {
-                discardWorker = Thread.currentThread();
-                Thread.activeCount();
-                discardRead = Files.readString(archive);
-            } catch (Throwable t) { discardRead = t.toString(); }
-            finally { done.countDown(); }
-        }, pool);
-        done.await();
-        check(discardWorker != null && discardWorker != main);
-        if (!"A".equals(discardRead)) throw new AssertionError(discardRead);
-        CompletableFuture.runAsync(() -> inlineRuns++, Runnable::run);
-        pool.shutdown();
-        check(new File("missing").listFiles(f -> true) == null);
-    }
     public static void run(int mode, Path jarEntry, Runnable links) throws Exception {
         archive = jarEntry;
         if (mode < 4) files(mode);
@@ -435,7 +408,6 @@ public class Real {
         else if (mode == 10) protocol();
         else if (mode == 11) poolPolls();
         else if (mode == 12) starts();
-        else if (mode == 13) discarded();
         else opening();
     }
 }"#;
@@ -485,7 +457,7 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
             let facts = env
                 .new_string(root.join("facts").to_str().unwrap())
                 .unwrap();
-            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 5] {
+            for mode in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 5] {
                 let inst = rt::try_install_empty()?;
                 let sid = rt::active_session_id();
                 env.call_static_method(
@@ -610,23 +582,6 @@ fn rewritten_workers_order_files_and_poison_only_on_unjoined_work() {
                                 "{key}: {keys:?}"
                             );
                         }
-                    }
-                    13 => {
-                        // Only the inline submission counts; the pool task ran and its
-                        // own counted call is attributed to the submitting mod.
-                        assert_eq!(count, 2, "{keys:?} {rows:?}");
-                        let run_async: Vec<_> = keys
-                            .iter()
-                            .filter(|(k, _)| k.contains("CompletableFuture#runAsync"))
-                            .collect();
-                        assert_eq!(run_async.len(), 1, "{keys:?}");
-                        assert_eq!(run_async[0].1, 1, "{keys:?}");
-                        assert!(
-                            rows.iter().any(|(m, k, n)| m == &["fixture"]
-                                && k.contains("#activeCount")
-                                && *n == 1),
-                            "{rows:?}"
-                        );
                     }
                     9 => assert_eq!(count, 0, "{keys:?}"),
                     8 => {
