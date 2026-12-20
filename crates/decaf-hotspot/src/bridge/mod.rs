@@ -14,6 +14,7 @@
 //!   object. A value with no Java form the bridge can build exactly (a host value declared as a
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
+mod attachment_targets;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
@@ -36,6 +37,7 @@ mod server_views;
 mod stream_captures;
 mod transfer;
 mod worker_files;
+pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -144,6 +146,9 @@ pub struct State {
     /// Fabric's attachment map owns the first Identifier and latest registered type.
     /// Only retain a map key observed through the verified factory path.
     fabric_attachments: HashMap<String, (Option<GlobalRef>, GlobalRef)>,
+    /// Each server player life's Fabric attachments (`attachment_targets`), until the server
+    /// goes.
+    attachment_lives: attachment_targets::Lives,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
@@ -791,6 +796,9 @@ enum Fast {
     MapOrDefault,
     /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
     ListTag(ListOp),
+    /// A Fabric attachment holder member or `AttachmentRegistry.create*`, which run a mod's
+    /// lambdas (`attachment_targets`).
+    Attachment(attachment_targets::FastAttachment),
 }
 
 /// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
@@ -898,7 +906,13 @@ fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
         )
         .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
         .map(|id| (id, Fast::MapOrDefault));
-    make.chain(list_tag).chain(map_or_default).collect()
+    let attachments = attachment_targets::fast_rows(routes)
+        .into_iter()
+        .map(|(id, op)| (id, Fast::Attachment(op)));
+    make.chain(list_tag)
+        .chain(map_or_default)
+        .chain(attachments)
+        .collect()
 }
 
 fn fast_route(id: i32) -> Option<Fast> {
@@ -2255,6 +2269,7 @@ impl State {
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
             fabric_attachments: HashMap::new(),
+            attachment_lives: attachment_targets::Lives::default(),
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
@@ -3028,6 +3043,7 @@ impl State {
         }) {
             self.session_pins.remove(&id);
         }
+        self.attachments_player_left(uuid);
         self.player_pins
             .get_mut(&uuid)
             .and_then(|pin| pin.object.take())
@@ -3077,6 +3093,7 @@ impl State {
         );
         self.release_server_handles(&ids);
         self.player_pins.clear();
+        self.drop_attachment_lives();
         ids.len()
     }
 
@@ -3097,6 +3114,7 @@ impl State {
             }
         });
         self.release_server_handles(&ids);
+        self.drop_attachment_lives();
     }
 
     fn release_server_handles(&mut self, ids: &[i64]) {
@@ -11355,6 +11373,13 @@ extern "system" fn call<'l>(
             // shim's own list, unless it hands the call back to the route.
             Some(Fast::ListTag(op)) => {
                 if let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            Some(Fast::Attachment(op)) => {
+                if let attachment_targets::FastAnswer::Answered(answer) =
+                    attachment_targets::fast(&mut env, id, op, &recv, &args)
+                {
                     return answer;
                 }
             }
