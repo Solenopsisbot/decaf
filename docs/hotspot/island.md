@@ -206,10 +206,90 @@ mod calls and game classes) and the edge shapes.
 
 ## The I2 seam
 
-What I2 needs from I1, and what it still has to build:
+### Against P9's gate (`hotspot-w1220-p9` at 9d86768a1)
 
-- **Status and key.** `Island.status()`, `reasons()` and `key()`. I2 answers from the island only
-  while it is OPEN, and appends the key to the launch's cache key.
+P9 counts every shape answer a selected Mixin may change. Its gate sits in
+`horizon-native-java/src/voxel_shape_gate.rs` and is asked at five places:
+
+| Place | Path | Asks |
+|---|---|---|
+| `HostSession::dispatch` (hotspot_api.rs) | every bridged host call | `is_shape_call(m) && shape_answer_blocked(m)` before the answer, then the backstop: a host `VoxelShape` handed out uncounted while `shape_geometry_blocked()` is counted |
+| `HostContext::shape_answer_open` / `shape_boxes` | bridge paths that skip `dispatch` (varargs `Shapes.or`, `forAllBoxes`) | `!shape_answer_blocked(m)` |
+| `Runtime::invoke_host_static`, `host_static_field`, `invoke_host_instance` (lib.rs) | host calls the runtime makes for bytecode it runs itself | `host_shape_call_blocked(r, receiver)`: `shape_answer_blocked` for a shape call, `block_shape_query_blocked` for an inherited `getShape` on a jar block |
+| the older `getShape` / `getCollisionShape` answers (lib.rs) | `BlockBehaviour` / `BlockStateBase` | `block_shape_query_blocked(starts)` |
+
+The gate's surface is the island's. `SHAPE_GEOMETRY_CLASSES` covers the 21 geometry classes of
+`world/phys/shapes` plus `AABB`, and all 22 are `class` lines here, as is `Direction$Axis`. The
+`Block` helpers `box`/`cube`/`column` are the `Block` slice. `Util.make` and `Util.pauseInIde`
+(`UTIL_CALLEES`) are the `Util` slice and its identity. The gate and the island read the same
+selection: the gate reads `selected_mixins_targeting`, and so must `Island.Declared.selection`
+(rule 5). So "blocked" means exactly "a Mixin the island weaves may change this answer", and an
+OPEN island has those Mixins applied, as real Fabric would.
+
+**The change I2 makes.** Turn the gate's yes/no into a route, decided in one place
+(`voxel_shape_gate`) and taken at all five sites:
+
+```
+enum ShapeRoute { Model, Island, Count }
+fn shape_route(&self, m, receiver) -> ShapeRoute
+  not blocked                                   -> Model  (P9's exact port, unchanged)
+  blocked, island OPEN, every class the rule
+    names is an island class or slice member    -> Island
+  otherwise                                     -> Count  (as today)
+```
+
+- `shape_answer_blocked` and `shape_geometry_blocked` can route to Island. Every class they ask
+  about is in the island.
+- `block_shape_query_blocked` can route to Island only when the geometry rule alone blocks it.
+  Then the answer is the island's `Shapes.block()` / `Shapes.empty()` (lithium's
+  `VoxelShapeSimpleCube`). A Mixin on the block's chain, `BlockStateBase` or `BlockState` (Kiwi's
+  `BlockStateMixin`) stays Count, because those classes are world-owning and never in an island.
+- The `dispatch` backstop exempts island values only. A host `VoxelShape` model handed out while
+  the geometry rule is closed is still counted.
+
+**Island values.** An Island answer is a JVM object defined by `Island.loader()`, not a host
+handle. The host keeps it as a new handle kind (a global ref to the island object), and every call
+with an island receiver or operand goes to the island, whatever the route says. The calls go
+through JNI in decaf-hotspot's bridge, which has the env. Two kinds of value cross:
+
+- **Plain values** (`AABB`, `Vec3`, the `Direction` enums) carry no identity and convert both
+  ways: six doubles, three doubles, an ordinal. A host `AABB` passed to an island call becomes an
+  island `AABB`, and the other way.
+- **`VoxelShape`s** don't convert. Their class is the answer: lithium's `VoxelShapeSimpleCube`
+  stands in for `Shapes.BLOCK`. While the geometry rule blocks, the backstop already counts every
+  host-model shape, so the only host shapes that can reach an island call come from before the
+  island reported. Such a call is Count.
+
+`AABB`'s own members route by their own question (`AABB`, `Direction$Axis`), so with only
+shape-package Mixins they stay Model. The island values they meet are converted, which is why the
+plain-value conversion is part of I2 and not an option.
+
+**Status into the host.** `Island.build` runs in the JVM after Mixin selection and before any mod
+entrypoint, from the launch's weaver (`Weaving.open(…, island, islandBytes)`). It reports the
+status, the key and the island's class names once, through a new `Boundary` native, into the
+`Runtime`. Until that report arrives, and in the interpreter (which has no island and refuses
+Mixin packs anyway), the route is never Island. The key joins the launch and rewrite-cache key
+(declared-launch principle).
+
+**Failures during an Island call are counts, never fallbacks.** These all abort the call and
+record `unknown_host_call(m)`, exactly as Count does: `IslandEdge` (or `NoClassDefFoundError`
+with it in the cause chain), `IslandCounted` from a slice stub, and a `LinkageError` from a
+neighbour the island can't link. The model is never asked instead, because under a blocking
+Mixin it is the wrong answer.
+
+**On the 198 pack this opens nothing yet.** lithium blocks the geometry rule there, and the island
+is CLOSED by the neighbour rule (section [Tests](#tests)). The nine neighbours are referenced from
+`ByteBufCodecs`, `CompoundTag`, `ExtraCodecs$TagOrElementLocation`, `LpVec3` and `Direction`. That
+is the NBT and network part of S1's closure, plus `Direction`'s `Entity` helpers, not the shape
+package. Whether a gated shape call can reach one is a method-level question that I1 doesn't
+answer: its neighbour rule is per island. An I2 rule evaluated per entry point would answer it,
+taking the method-level reach of the gated calls (walked as the handler pass walks) instead of
+the whole island. That could open shape answers on this pack without growing the island. It is a
+rule change and needs its own revert proof. The other route is to grow the island (below).
+
+### Generally
+
+- **Status and key.** `Island.status()`, `reasons()` and `key()` (reported into the host as above).
 - **The island's classes are not the mods'.** Island classes live in `Island.loader()`, a private
   loader. A mod passes shim instances (`VoxelShape` from the shim surface), and island code works
   on island instances. So I2 answers *host calls* from the island: a shim native that P9's gate
