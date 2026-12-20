@@ -1613,6 +1613,13 @@ const KINDS: &[KindInfo] = &[
         methods: &crate::voxel_shape::BOOLEAN_OP_METHODS,
     },
     KindInfo {
+        kind: HostKind::CollisionContext,
+        tag: "cctx",
+        class: ClassRule::FromKey(|_| crate::voxel_shape::EMPTY_COLLISION_CONTEXT),
+        canonical: always_canonical,
+        methods: &crate::voxel_shape::COLLISION_CONTEXT_METHODS,
+    },
+    KindInfo {
         kind: HostKind::IslandObject,
         tag: "isl",
         class: ClassRule::Unknown {
@@ -1620,13 +1627,6 @@ const KINDS: &[KindInfo] = &[
         },
         canonical: always_canonical,
         methods: &crate::voxel_shape_gate::ISLAND_OBJECT_METHODS,
-    },
-    KindInfo {
-        kind: HostKind::CollisionContext,
-        tag: "cctx",
-        class: ClassRule::FromKey(|_| crate::voxel_shape::EMPTY_COLLISION_CONTEXT),
-        canonical: always_canonical,
-        methods: &crate::voxel_shape::COLLISION_CONTEXT_METHODS,
     },
     KindInfo {
         kind: HostKind::BlockItemId,

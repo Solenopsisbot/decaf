@@ -325,24 +325,23 @@ fn plain_value(env: &mut JNIEnv, payload: &JObject, result: &str) -> Result<Opti
     if payload.is_null() {
         return Ok(result.starts_with('L').then_some(Value::Ref(None)));
     }
-    let boxed = is_box;
     Ok(match result {
-        "Z" if boxed(env, payload, "java/lang/Boolean")? => Some(Value::Int(i32::from(
+        "Z" if is_box(env, payload, "java/lang/Boolean")? => Some(Value::Int(i32::from(
             env.call_method(payload, "booleanValue", "()Z", &[])?.z()?,
         ))),
-        "C" if boxed(env, payload, "java/lang/Character")? => Some(Value::Int(i32::from(
+        "C" if is_box(env, payload, "java/lang/Character")? => Some(Value::Int(i32::from(
             env.call_method(payload, "charValue", "()C", &[])?.c()?,
         ))),
-        "B" | "S" | "I" if boxed(env, payload, "java/lang/Number")? => Some(Value::Int(
+        "B" | "S" | "I" if is_box(env, payload, "java/lang/Number")? => Some(Value::Int(
             env.call_method(payload, "intValue", "()I", &[])?.i()?,
         )),
-        "J" if boxed(env, payload, "java/lang/Long")? => Some(Value::Long(
+        "J" if is_box(env, payload, "java/lang/Long")? => Some(Value::Long(
             env.call_method(payload, "longValue", "()J", &[])?.j()?,
         )),
-        "F" if boxed(env, payload, "java/lang/Float")? => Some(Value::Float(f64::from(
+        "F" if is_box(env, payload, "java/lang/Float")? => Some(Value::Float(f64::from(
             env.call_method(payload, "floatValue", "()F", &[])?.f()?,
         ))),
-        "D" if boxed(env, payload, "java/lang/Double")? => Some(Value::Float(
+        "D" if is_box(env, payload, "java/lang/Double")? => Some(Value::Float(
             env.call_method(payload, "doubleValue", "()D", &[])?.d()?,
         )),
         // A string, a box for a reference type or any other object has no exact host form here.
