@@ -2487,6 +2487,17 @@ impl HorizonJava {
             &sound_streams,
         );
         let (mut ran, mut failed, mut unknown) = (0, 0, 0);
+        // A clone's lives for Fabric's attachment transfer on HotSpot (below): the clone already
+        // counted the new life (`cloned_life`), so the old one is the life before it.
+        #[cfg(decaf_hotspot)]
+        let cloned = match lifecycle {
+            Lifecycle::Cloned(uuid, death, _) => state
+                .lives
+                .get(&uuid)
+                .filter(|(_, life)| *life > 0)
+                .map(|&(session, life)| (uuid, (session, life - 1), (session, life), death)),
+            _ => None,
+        };
         for (((loaded, opened), before), (jar_ran, jar_failed)) in
             state.jars.iter_mut().zip(opened).zip(before).zip(counts)
         {
@@ -2515,6 +2526,22 @@ impl HorizonJava {
                 engine_hotspot::server_boundary(
                     loaded,
                     crate::hotspot::embed::ServerBoundary::PlayerLeft(uuid),
+                );
+            }
+            // Fabric's attachment transfer at `AFTER_RESPAWN` (`AttachmentEntrypoint`), for
+            // which HotSpot runs no player event.
+            #[cfg(decaf_hotspot)]
+            if let Some((uuid, from, to, death)) = cloned
+                && !engine::runs_on_interpreter(&loaded.row.file)
+            {
+                engine_hotspot::server_boundary(
+                    loaded,
+                    crate::hotspot::embed::ServerBoundary::PlayerCloned {
+                        uuid,
+                        from,
+                        to,
+                        death,
+                    },
                 );
             }
             let jar_unknown = loaded.host.unknown_host_call_count().saturating_sub(before);
