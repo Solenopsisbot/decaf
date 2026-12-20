@@ -35,7 +35,8 @@
 //! the pass set across its selection ([`StdHost::defer_file_epoch_past_selection`]) and sets it
 //! again, cause and all, as soon as selection is done
 //! (`HostContext::apply_deferred_file_epoch`). The mark moves to where real Fabric makes it;
-//! it is never dropped.
+//! it is never dropped. The pass's registrations wait the same way: their listener verdicts
+//! (P1-2) are given once selection is done, not at the first answer selection asks for.
 use crate::runtime::interface_mixins::vanilla_class_names;
 use crate::runtime::io_epoch::{ladder, trace_epoch};
 use crate::runtime::{Host, MethodRef, OperandTier, Runtime, StdHost};
@@ -110,6 +111,8 @@ impl StdHost {
     /// again. Answers whether an epoch was held.
     pub fn defer_file_epoch_past_selection(&mut self, root_unknown_before: bool) -> bool {
         const ROOT: &str = "?unknown-path:/";
+        // The registrations recorded so far wait too (`unproven_registration_effects`).
+        self.awaiting_selection = true;
         if root_unknown_before
             || self.deferred_file_epoch.is_some()
             || !self.io_paths.contains_key(ROOT)
@@ -145,6 +148,7 @@ impl Runtime<'_, StdHost> {
     /// P1-1: set the epoch [`StdHost::defer_file_epoch_past_selection`] held, with its cause
     /// (`HostContext::apply_deferred_file_epoch`).
     pub(crate) fn apply_deferred_file_epoch(&mut self) {
+        self.host.awaiting_selection = false;
         if let Some((cause, tier)) = self.host.deferred_file_epoch.take() {
             self.io_set_epoch(&cause, tier);
         }
