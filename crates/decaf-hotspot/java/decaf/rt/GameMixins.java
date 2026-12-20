@@ -101,11 +101,23 @@ public final class GameMixins {
         return targeted.contains(name.replace('/', '.'));
     }
 
-    // Whether a targeted class's name starts with this one's (nested and anonymous classes
-    // included, as `EntityDataSerializers$1` for `EntityDataSerializers`).
-    public static boolean targetedUnder(String name) {
-        String prefix = name.replace('/', '.');
-        for (String target : targeted) if (target.startsWith(prefix)) return true;
+    // Whether a selected mixin targets the runtime class of `object`, one of its superclasses or
+    // any interface they implement: every class whose method an invokevirtual/invokeinterface
+    // on `object` can resolve to (a serializer's createAccessor, say). A class only named
+    // alongside (EntityDataSerializers, whose <clinit> and registerSerializer Fabric API hooks)
+    // is not one of them.
+    public static boolean targetedType(Object object) {
+        if (object == null || targeted.isEmpty()) return false;
+        java.util.ArrayDeque<Class<?>> todo = new java.util.ArrayDeque<>();
+        java.util.Set<Class<?>> seen = new java.util.HashSet<>();
+        todo.add(object.getClass());
+        while (!todo.isEmpty()) {
+            Class<?> type = todo.poll();
+            if (type == null || !seen.add(type)) continue;
+            if (targeted.contains(type.getName())) return true;
+            todo.add(type.getSuperclass());
+            for (Class<?> face : type.getInterfaces()) todo.add(face);
+        }
         return false;
     }
 

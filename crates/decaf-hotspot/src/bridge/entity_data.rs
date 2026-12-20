@@ -34,17 +34,16 @@ const DEFINE_ID: &str = "(Ljava/lang/Class;Lnet/minecraft/network/syncher/Entity
 const ACCESSOR_CTOR: &str = "(ILnet/minecraft/network/syncher/EntityDataSerializer;)V";
 const ID_REGISTRY: &str = "net/minecraft/util/ClassTreeIdRegistry";
 
-/// `GameMixins.targetedUnder`: a selected game-target mixin names `name` or a class whose name
-/// starts with it (`EntityDataSerializers` and its anonymous serializer classes, for
-/// `EntityDataSerializer`).
-fn targeted_under(env: &mut JNIEnv, name: &str) -> Result<bool, Fail> {
-    let name = env.new_string(name)?;
+/// `GameMixins.targetedType`: a selected game-target mixin names the runtime class of `object`,
+/// a superclass or an interface of either, so a method the JVM dispatches on `object` (the
+/// serializer's `createAccessor`) may not be its 26.3 body.
+fn targeted_type(env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
     Ok(env
         .call_static_method(
             "decaf/rt/GameMixins",
-            "targetedUnder",
-            "(Ljava/lang/String;)Z",
-            &[JValue::Object(&name)],
+            "targetedType",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(object)],
         )?
         .z()?)
 }
@@ -189,11 +188,16 @@ impl State {
             return Ok(None);
         }
         // A selected game-target mixin on any class whose 26.3 bytecode these answers stand for
-        // (or on a vanilla serializer, which could override `createAccessor`) leaves the call to
-        // the host, which counts it. For `defineId` that happens below, after the class's pool
-        // is marked unknown.
-        let targeted = self.mixin_targeted(env, &[SYNCHED, ACCESSOR, SERIALIZER, ID_REGISTRY])?
-            || targeted_under(env, SERIALIZER)?;
+        // leaves the call to the host, which counts it. For `defineId` that happens below, after
+        // the class's pool is marked unknown. `createAccessor` is an interface call resolved on
+        // the serializer object's own class chain: that chain is checked (`targeted_type`) where
+        // the serializer is known. `EntityDataSerializers` is none of these: its constants are
+        // objects the JVM handed the mod, and `defineId` never reaches the class.
+        let mut targeted =
+            self.mixin_targeted(env, &[SYNCHED, ACCESSOR, SERIALIZER, ID_REGISTRY])?;
+        if owner == SERIALIZER {
+            targeted |= targeted_type(env, recv)?;
+        }
         if targeted && owner != SYNCHED {
             return Ok(None);
         }
@@ -219,7 +223,7 @@ impl State {
             let name = String::from(env.get_string(&name)?).replace('.', "/");
             // From here the real registry takes an id for `class` whatever happens next, so a
             // call not answered leaves its pool unknown.
-            let answer = if targeted {
+            let answer = if targeted || targeted_type(env, &serializer)? {
                 Ok(None)
             } else {
                 self.define_data_id(env, &class, &serializer)

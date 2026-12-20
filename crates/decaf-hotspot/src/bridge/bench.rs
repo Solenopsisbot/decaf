@@ -2805,17 +2805,42 @@ mod tests {
                 assert!(!answered, "{class}#{method}");
             }
             with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
-            // A selected game-target mixin on EntityDataAccessor: its accessors go to the host.
-            let target = env
-                .new_string("net.minecraft.network.syncher.EntityDataAccessor")
+            fn mark(env: &mut JNIEnv, class: &str) {
+                let target = env.new_string(class).unwrap();
+                env.call_static_method(
+                    "decaf/rt/GameMixins",
+                    "markTargeted",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&target)],
+                )
                 .unwrap();
-            env.call_static_method(
-                "decaf/rt/GameMixins",
-                "markTargeted",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&target)],
-            )
-            .unwrap();
+            }
+            // Fabric API's EntityDataSerializersMixin hooks only that class's <clinit> and
+            // registerSerializer, which defineId never reaches: still answered.
+            let other = "fixture/entitydata/EntityDataProbe$Other";
+            mark(env, "net.minecraft.network.syncher.EntityDataSerializers");
+            let before = with(|s| s.unknown_count() + s.refusals.len());
+            let accessor = define(env, other, "define", &int).map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &accessor));
+            assert_eq!(id_of(env, &accessor), 0);
+            with(|s| assert_eq!(s.unknown_count() + s.refusals.len(), before));
+            // A mixin on the serializer's own class could change its createAccessor: counted,
+            // and Other's pool is unknown from then on.
+            let marked = env
+                .new_object("fixture/entitydata/EntityDataProbe$Marked", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            mark(env, "fixture.entitydata.EntityDataProbe$Marked");
+            for serializer in [&marked, &plain] {
+                let answer = define(env, other, "define", serializer);
+                let answered = answer.as_ref().is_ok_and(|a| !is_placeholder(env, a));
+                if answer.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                assert!(!answered);
+            }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            // A selected game-target mixin on EntityDataAccessor: its accessors go to the host.
+            mark(env, "net.minecraft.network.syncher.EntityDataAccessor");
             let before = with(|s| s.unknown_count() + s.refusals.len());
             let _ = env.call_method(&accessors[0], "id", "()I", &[]);
             if env.exception_check().unwrap() {

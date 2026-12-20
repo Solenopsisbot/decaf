@@ -30,6 +30,26 @@ public final class EntityDataProbe {
         }
     }
 
+    /** A holder outside Base's chain, with a pool of its own. */
+    public abstract static class Other implements net.minecraft.network.syncher.SyncedDataHolder {
+        public static EntityDataAccessor<?> define(EntityDataSerializer<?> serializer) {
+            return SynchedEntityData.defineId(Other.class, serializer);
+        }
+    }
+
+    /** A serializer whose class the test marks as a selected mixin target. */
+    public static final class Marked implements EntityDataSerializer<String> {
+        @Override
+        public net.minecraft.network.codec.StreamCodec<? super net.minecraft.network.RegistryFriendlyByteBuf, String> codec() {
+            return null;
+        }
+
+        @Override
+        public String copy(String value) {
+            return value;
+        }
+    }
+
     /** A mod serializer that keeps the interface's createAccessor default. */
     public static final class Plain implements EntityDataSerializer<String> {
         @Override
