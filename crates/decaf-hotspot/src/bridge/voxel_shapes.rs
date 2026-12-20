@@ -12,6 +12,10 @@
 //! Answered only when the host's shape answers are open for this call (selected Mixins:
 //! `horizon_native_java`'s `voxel_shape_gate`) and the consumer is not null (real code throws
 //! `NullPointerException` only once a box exists; the host counts that case instead).
+//!
+//! The varargs `Shapes.or(VoxelShape, VoxelShape...)` (`State::shape_union`) reaches the host's
+//! shape model without `HostSession::dispatch`, where the gate sits, so it asks the gate itself
+//! ([`State::shape_union_gate`], the P9 review's P1-2).
 
 use super::*;
 
@@ -77,5 +81,23 @@ impl State {
         };
         self.backend.host_calls += 1;
         Ok(Some(Produced::VoxelShape(Call { consumer, boxes })))
+    }
+}
+
+impl State {
+    /// Wave 1220 P9 review P1-2: count the varargs `Shapes.or` call `r` when the host's shape
+    /// answers are closed for it (`horizon_native_java`'s `voxel_shape_gate`), before any
+    /// operand is read: under lithium's or creativecore's `ShapesMixin` the real join runs their
+    /// code, not the vanilla port `StdHost::voxel_shape_or_array` answers with.
+    pub(super) fn shape_union_gate(&mut self, r: &MethodRef) -> Result<(), Fail> {
+        if self.backend.model_context().shape_answer_open(r) {
+            return Ok(());
+        }
+        self.backend.host_calls += 1;
+        self.backend
+            .model_context()
+            .record_unknown_host_call(r)
+            .map_err(native_fail)?;
+        Err(Fail::Counted)
     }
 }

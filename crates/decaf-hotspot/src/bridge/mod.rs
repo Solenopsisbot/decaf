@@ -7322,6 +7322,7 @@ impl State {
         first: &Value,
         array: JObject<'_>,
     ) -> Result<Value, Fail> {
+        self.shape_union_gate(&route.member)?;
         if array.is_null() {
             return Err(null_receiver());
         }
