@@ -295,6 +295,15 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
         fs::read_to_string(Path::new(CASES).join("expected.txt")).unwrap(),
         "the real loader no longer prints tests/modmeta/expected.txt"
     );
+    // wave-1220 P2: the version the probe's `modmeta_empty` check answers (its text, a
+    // `StringVersion`) is the real loader's.
+    for line in [
+        "emptyname version.class = net.fabricmc.loader.impl.util.version.StringVersion\n",
+        "emptyname version.friendly = abc\n",
+        "emptyname version.toString = abc\n",
+    ] {
+        assert!(oracle.contains(line), "{line}{oracle}");
+    }
 
     // The loader's own `fabricloader` mod, from the real jar's own `fabric.mod.json` (the
     // document `fabric_exact.rs` embeds): no expected file, the jar is the reference. Its
@@ -390,9 +399,6 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
             .collect(),
     );
     for line in [
-        "emptyname version.class = net.fabricmc.loader.impl.util.version.StringVersion\n",
-        "emptyname version.friendly = abc\n",
-        "emptyname version.toString = abc\n",
         "zeros container.toString = modmeta_zeros 2026.1.5\n",
         "dup meta.containsCustomValue(modmenu) = true\n",
         "dup meta.containsCustomValue(a) = true\n",
@@ -1258,14 +1264,11 @@ public class Cases {
             .contains("getEntrypoint() of server probe.HiddenAsker: IllegalAccessException"),
         "{report}"
     );
+    // wave-1220 P2: a method reference to `EntrypointContainer::getEntrypoint` links to the same
+    // exact answer as the written-out call (it was counted before): clean, nothing counted.
     let report = launch(&inputs, "case_methodReference", &jars);
-    assert_ne!(report["verdict"], "ran-clean", "{report}");
-    assert!(
-        report
-            .to_string()
-            .contains("getEntrypoint()Ljava/lang/Object;"),
-        "{report}"
-    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 }
 
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
