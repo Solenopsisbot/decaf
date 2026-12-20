@@ -4466,8 +4466,6 @@ const ITEM_SUPER_ONLY_SUBCLASSES: [(&str, &str, usize); 3] = [
     ),
 ];
 
-/// The `Item$Properties` argument index of `owner`'s constructor `descriptor`, if it is one of
-/// [`ITEM_SUPER_ONLY_SUBCLASSES`].
 impl StdHost {
     /// Count, unanswered, one of the [`ITEM_SUPER_ONLY_SUBCLASSES`] constructors: for an
     /// embedder that knows a selected game-target mixin names the class, so its 26.3 body is not
@@ -4481,6 +4479,8 @@ impl StdHost {
     }
 }
 
+/// The `Item$Properties` argument index of `owner`'s constructor `descriptor`, if it is one of
+/// [`ITEM_SUPER_ONLY_SUBCLASSES`].
 fn super_only_item_properties(owner: &str, descriptor: &str) -> Option<usize> {
     ITEM_SUPER_ONLY_SUBCLASSES
         .iter()
