@@ -926,7 +926,10 @@ mod tests {
                         })
             }));
         }
-        if test == "voxel_shape_for_all_boxes" {
+        if matches!(
+            test,
+            "voxel_shape_for_all_boxes" | "island_report_once_and_models_keep_open_calls"
+        ) {
             // The real `VoxelShape` declares a lambda over commons-lang3's `MutableObject`
             // (`closestPointTo`); carrier generation reflects over its declared methods, so the
             // jar must load, as it does in the game's library set. It sits beside the pinned
@@ -2495,7 +2498,9 @@ mod tests {
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn island_report_once_and_models_keep_open_calls() {
         let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
-        let Some((vm, out)) = bridge_fixture_with_shims("island_report_once", Some(&dir)) else {
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("island_report_once_and_models_keep_open_calls", Some(&dir))
+        else {
             return;
         };
         let mut attachment = vm.attach().unwrap();

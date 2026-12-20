@@ -167,15 +167,12 @@ impl State {
         }
         let flat = JDoubleArray::from(flat);
         let len = env.get_array_length(&flat)? as usize;
-        if len % 6 != 0 {
+        if !len.is_multiple_of(6) {
             return self.island_counted(r).map(|_| None);
         }
         let mut doubles = vec![0.0; len];
         env.get_double_array_region(&flat, 0, &mut doubles)?;
-        let boxes = doubles
-            .chunks_exact(6)
-            .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]])
-            .collect();
+        let boxes = doubles.as_chunks::<6>().0.to_vec();
         Ok(Some(Produced::VoxelShape(voxel_shapes::Call::new(
             consumer, boxes,
         ))))
