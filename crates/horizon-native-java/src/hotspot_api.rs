@@ -2934,6 +2934,33 @@ mod tests {
             .unwrap();
         assert_eq!(unknown_value_call(&value), Some(missing));
         assert_eq!(ctx.host().unknown_host_call_count(), 1);
+        // 26.3 `offsetType` is not a plain store (javap: `arg.ordinal()`, then a tableswitch), so
+        // a null argument throws a NullPointerException there. Never the builder: counted.
+        let offset = format!("L{};", bootstrap_constants::OFFSET_TYPE);
+        let method = block_properties_method("offsetType", &offset);
+        let answer = ctx
+            .call_member(
+                Access::Virtual,
+                method.clone(),
+                Some(&builder),
+                &[Value::Ref(None)],
+            )
+            .unwrap();
+        assert_ne!(answer, builder);
+        assert_eq!(unknown_value_call(&answer), Some(method));
+        assert_eq!(ctx.host().unknown_host_call_count(), 2);
+        // `pushReaction` is a plain store: null is stored and the builder returned, as in Java.
+        let push = format!("L{};", bootstrap_constants::PUSH_REACTION);
+        let answer = ctx
+            .call_member(
+                Access::Virtual,
+                block_properties_method("pushReaction", &push),
+                Some(&builder),
+                &[Value::Ref(None)],
+            )
+            .unwrap();
+        assert_eq!(answer, builder);
+        assert_eq!(ctx.host().unknown_host_call_count(), 2);
     }
 
     fn block_member(owner: &str, name: &str, descriptor: &str) -> MethodRef {

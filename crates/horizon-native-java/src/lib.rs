@@ -10243,6 +10243,13 @@ impl StdHost {
                         item_setter_uncarried(&r.name, &r.descriptor, &args),
                     )
                 } else {
+                    // 26.3 `offsetType` is not a plain store (javap: `arg.ordinal()`, then a
+                    // tableswitch over the three constants), so a null argument throws a
+                    // NullPointerException whose message the model does not build: counted,
+                    // never the builder (w1220-p1).
+                    if r.name == "offsetType" && matches!(args.first(), Some(Value::Ref(None))) {
+                        return self.unknown_host_call(r).map(Some);
+                    }
                     let effect = block_setter_effect(&r.name, &r.descriptor, &args);
                     let omitted = if effect == SetterEffect::none() {
                         uncarried::block_setting(&r.name)
