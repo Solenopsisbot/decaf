@@ -36,7 +36,6 @@ const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorMaterial";
 const ARMOR_TYPE: &str = "net/minecraft/world/item/equipment/ArmorType";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
-const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
 
 const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
@@ -207,6 +206,19 @@ pub(crate) enum Call<'l> {
 pub(super) fn counted_total(env: &mut JNIEnv) -> Result<usize, Fail> {
     retrying(env, |state, _| {
         Ok(state.backend.host().unknown_host_call_count())
+    })
+}
+
+/// `createAttributes` once one of its steps was counted: that step's value may stand in the
+/// record, so the answer is the counted call's placeholder, as for any host call that counted a
+/// reference-producing call while it ran (or a counted opaque result when none produced one).
+/// No later step runs on the counted value.
+fn counted_answer<'l>(env: &mut JNIEnv<'l>, before: usize) -> Result<JObject<'l>, Fail> {
+    retrying(env, |state, env| {
+        match state.backend.host().counted_reference_call_since(before) {
+            Some(call) => state.encode_value(env, placeholder_value(&call), &format!("L{IAM};")),
+            None => Err(Fail::Counted),
+        }
     })
 }
 
@@ -386,29 +398,35 @@ impl<'l> Call<'l> {
                 let builder = env
                     .call_static_method(IAM, "builder", format!("()L{IAM_BUILDER};"), &[])?
                     .l()?;
-                let slot = env
-                    .call_method(&armor_type, "getSlot", format!("()L{SLOT};"), &[])?
-                    .l()?;
-                let group = env
-                    .call_static_method(
-                        GROUP,
-                        "bySlot",
-                        format!("(L{SLOT};){GROUP_DESC}"),
-                        &[JValue::Object(&slot)],
-                    )?
-                    .l()?;
+                // `EquipmentSlotGroup.bySlot(type.getSlot())` and `type.getName()`, read from
+                // their 26.3 tables rather than through routes the host does not model:
+                // `ArmorType.<clinit>` gives each constant its slot and `ldc` name (HELMET HEAD
+                // "helmet", CHESTPLATE CHEST "chestplate", LEGGINGS LEGS "leggings", BOOTS FEET
+                // "boots", BODY BODY "body"), `getSlot`/`getName` return those fields, and
+                // `bySlot`'s switch (`EquipmentSlotGroup$1`'s map) answers the group of the same
+                // name. The constant is told by `Enum.name()`, final in `java.lang.Enum`.
+                let constant: JString = env
+                    .call_method(&armor_type, "name", "()Ljava/lang/String;", &[])?
+                    .l()?
+                    .into();
+                let constant = String::from(env.get_string(&constant)?);
+                let (group, literal) = match constant.as_str() {
+                    "HELMET" => ("HEAD", "helmet"),
+                    "CHESTPLATE" => ("CHEST", "chestplate"),
+                    "LEGGINGS" => ("LEGS", "leggings"),
+                    "BOOTS" => ("FEET", "boots"),
+                    "BODY" => ("BODY", "body"),
+                    _ => return Err(Fail::Refuse("unknown armor type".into())),
+                };
+                let group = env.get_static_field(GROUP, group, GROUP_DESC)?.l()?;
+                if group.is_null() {
+                    return Err(Fail::Refuse("equipment slot group not initialized".into()));
+                }
+                // The `ldc` literal is the interned string; `"armor." + name`
+                // (StringConcatFactory recipe "armor.\u0001") is a new string either way.
+                let name: JObject = env.new_string(literal)?.into();
                 let name = env
-                    .call_method(&armor_type, "getName", "()Ljava/lang/String;", &[])?
-                    .l()?;
-                // `"armor." + name` (StringConcatFactory recipe "armor.\u0001"): a new string with
-                // `String.valueOf(name)` appended.
-                let name = env
-                    .call_static_method(
-                        "java/lang/String",
-                        "valueOf",
-                        "(Ljava/lang/Object;)Ljava/lang/String;",
-                        &[JValue::Object(&name)],
-                    )?
+                    .call_method(&name, "intern", "()Ljava/lang/String;", &[])?
                     .l()?;
                 let prefix: JObject = env.new_string("armor.")?.into();
                 let text = env
@@ -427,6 +445,9 @@ impl<'l> Call<'l> {
                         &[JValue::Object(&text)],
                     )?
                     .l()?;
+                if counted_total(env)? != before {
+                    return counted_answer(env, before);
+                }
                 let add_value = env
                     .get_static_field(OPERATION, "ADD_VALUE", OPERATION_DESC)?
                     .l()?;
@@ -455,6 +476,9 @@ impl<'l> Call<'l> {
                             &[],
                         )?
                         .l()?;
+                    if counted_total(env)? != before {
+                        return counted_answer(env, before);
+                    }
                     let modifier = env.new_object(
                         MODIFIER,
                         MODIFIER_CTOR,
@@ -478,12 +502,8 @@ impl<'l> Call<'l> {
                 let built = env
                     .call_method(&builder, "build", format!("()L{IAM};"), &[])?
                     .l()?;
-                // Each step answered for itself; one that was counted made a value this record
-                // may now hold (a counted name's `null`): the whole call is then not exact.
                 if counted_total(env)? != before {
-                    return Err(Fail::Refuse(
-                        "armor attributes built from a counted value".into(),
-                    ));
+                    return counted_answer(env, before);
                 }
                 Ok(built)
             }
