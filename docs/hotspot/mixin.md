@@ -766,8 +766,14 @@ always continues. The previous mapping depends on the host's map, so it is a cou
 exists, and Sunrise's command sync would need it live. Every other operation refuses, as does a use of the
 previous mapping or a key that is not a `Class` (its `hashCode` and `equals` could run against unknown keys).
 CreativeCore's `onInitialize` discards the previous mapping. The client keeps the plain counted read, because no
-26.3 client jar was checked for the same initializer. Tested by
-`fabric_api_audit::server_accessor_proxy_counts_class_keyed_writes`, including the client run and changed bytes.
+26.3 client jar was checked for the same initializer. The answer rests on vanilla's initializer, so it is given
+only while no selected Mixin that may change `ArgumentTypeInfos` names it (`GameMixins.targeted`, which leaves
+accessor-only Mixins such as CreativeCore's and Fabric API's out). With one, HotSpot can't know what map the
+field holds (a redirected `Maps.newHashMap` could leave a `ConcurrentHashMap`, whose `put` of a null value
+throws), so the plain counted read is handed back and every use refuses (P8 review P2-1). In the 198 pack only
+those two accessors target the class. Tested by
+`fabric_api_audit::server_accessor_proxy_counts_class_keyed_writes`, including the client run, changed bytes
+and another Mixin on the class.
 
 Phase 1 weaves 101 mixin classes, 4% of the corpus, in 25 jars. Before the review round the code also handed Mixin the
 mixins that name a Fabric API class the shims lack (7 corpus mixins, by the review's count), taking those names for

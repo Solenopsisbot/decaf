@@ -1301,6 +1301,78 @@ public class Access {
             .to_string()
             .contains("BY_CLASS.put")
     );
+    // P8 review P2-1: another selected Mixin that may change `ArgumentTypeInfos` (here a HEAD
+    // `@Inject`, not an accessor) means HotSpot can't know the map `BY_CLASS` holds, so the
+    // server keeps the plain counted read: all four entrypoints refuse and no write is counted.
+    let mixin_src = write(
+        &w.path().join("other-src/fx/other/ArgumentTypesMixin.java"),
+        r#"package fx.other;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "net.minecraft.commands.synchronization.ArgumentTypeInfos", remap = false)
+public abstract class ArgumentTypesMixin {
+    @Inject(method = "isClassRecognized", at = @At("HEAD"))
+    private static void head(Class<?> type, CallbackInfoReturnable<Boolean> info) {}
+}"#,
+    );
+    let other_classes = w.path().join("other-classes");
+    javac(&i.cp, &[mixin_src], &other_classes);
+    let other_mixin = w.path().join("argtypes.jar");
+    fs::write(
+        &other_mixin,
+        zip(vec![
+            (
+                "fabric.mod.json".to_owned(),
+                json!({"schemaVersion":1, "id":"argtypesprobe", "version":"1",
+                    "mixins":["argtypesprobe.mixins.json"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "argtypesprobe.mixins.json".to_owned(),
+                json!({"package":"fx.other", "compatibilityLevel":"JAVA_21",
+                    "mixins":["ArgumentTypesMixin"]})
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                "fx/other/ArgumentTypesMixin.class".to_owned(),
+                fs::read(other_classes.join("fx/other/ArgumentTypesMixin.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let mixed = server_report(&i, w.path(), &[&creativecore, &other_mixin, &jar]);
+    assert_eq!(
+        mixed["mixin"]["failed_transformations"], 0,
+        "{}",
+        mixed["failed"]
+    );
+    let mixed_failed = mixed["failed"].as_array().unwrap();
+    assert_eq!(mixed_failed.len(), 4, "{}", mixed["failed"]);
+    assert!(
+        mixed["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([READ, 4])),
+        "{}",
+        mixed["unknown_host_calls"]
+    );
+    assert!(
+        !mixed["unknown_host_calls"]
+            .to_string()
+            .contains("BY_CLASS.put"),
+        "{}",
+        mixed["unknown_host_calls"]
+    );
+    let plain = format!("unknown value from counted host call {READ} was used");
+    assert!(
+        mixed_failed.iter().all(|e| text(e).contains(&plain)),
+        "{}",
+        mixed["failed"]
+    );
     // A different @Accessor field under the same binary name stays filtered on the server.
     let class = &mut files.last_mut().unwrap().1;
     let start = class.windows(8).position(|v| v == b"BY_CLASS").unwrap();

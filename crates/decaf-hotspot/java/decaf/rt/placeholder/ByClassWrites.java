@@ -1,5 +1,6 @@
 package decaf.rt.placeholder;
 
+import decaf.rt.GameMixins;
 import decaf.rt.Placeholder;
 import decaf.rt.Placeholders;
 import decaf.rt.Refused;
@@ -66,8 +67,18 @@ public final class ByClassWrites implements Map<Object, Object>, Placeholder {
      * Called by the rewritten accessor proxy on the result of its counted field read. Only
      * the placeholder of exactly that read is wrapped; any other answer of the counted read
      * (a late count's refusal, a different call) is handed back unchanged.
+     *
+     * <p>The put-only answer rests on vanilla's initializer: {@code BY_CLASS} is the
+     * {@code HashMap} that {@code <clinit>} stores. A selected Mixin that may change the class
+     * (an injector, a redirect of {@code Maps.newHashMap}, an overwrite) could leave a different
+     * map there, whose {@code put} may throw (a {@code ConcurrentHashMap} refuses a null value) or
+     * run mod code. HotSpot applies no game-target Mixin, so it can't know. When
+     * {@link GameMixins#targeted} says one names {@code ArgumentTypeInfos} (accessor-only Mixins,
+     * such as CreativeCore's and Fabric API's own, leave it unmarked), the plain counted read is
+     * handed back and every use refuses (P8 review P2-1).
      */
     public static Object wrap(Object counted) {
+        if (GameMixins.targeted(OWNER)) return counted;
         if (Placeholders.producedBy(counted, OWNER, FIELD, DESC)) {
             return new ByClassWrites(Placeholders.callKey(OWNER, FIELD, DESC), OWNER + "#" + FIELD + DESC);
         }
