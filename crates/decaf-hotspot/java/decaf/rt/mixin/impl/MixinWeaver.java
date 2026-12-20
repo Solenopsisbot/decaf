@@ -426,6 +426,12 @@ public final class MixinWeaver implements Weaving {
                         }
                     } else {
                         modTargets.add(name);
+                        // I1 review P2-1: the parent shim of an island class stays unwoven for
+                        // mods; keep its shim-side bookkeeping (Configs.read does the same).
+                        if (configs.island.test(name) && Configs.isGame(name)) {
+                            configs.gameTarget(configs.auditMixins.get(mixin.getClassName()).getKey(),
+                                    mixin.getClassName(), name);
+                        }
                     }
                 }
                 for (String target : modTargets) {

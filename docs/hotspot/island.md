@@ -9,7 +9,9 @@ from it (woven bytes) stays on the player's machine.
 
 I1 builds the infrastructure and decides the island's **health** for a launch. **I1 changes no answer
 a mod gets**: no mod call reaches the island yet. I2 switches P9's shape gate to answer from the island
-while it is OPEN ([I2 seam](#the-i2-seam)).
+while it is OPEN ([I2 seam](#the-i2-seam), [what I2 landed](#i2-shape-answers-from-the-island)). **No
+launch builds an island yet** (the launch does not declare the game jar's path), so every launch
+still counts what P9 counts.
 
 Code: `java/decaf/rt/island/` (`Island`, `IslandSet`, `IslandLoader`, `EdgeScan`, `ClassShapes`,
 `GameJar`, `IslandTweaks`), with island mode in `java/decaf/rt/mixin/` (`Weaving`, `impl/MixinWeaver`,
@@ -277,7 +279,8 @@ with it in the cause chain), `IslandCounted` from a slice stub, and a `LinkageEr
 neighbour the island can't link. The model is never asked instead, because under a blocking
 Mixin it is the wrong answer.
 
-**On the 198 pack this opens nothing yet.** lithium blocks the geometry rule there, and the island
+**On the 198 pack this opens nothing yet** (I1's view; superseded by the per-entry rule in
+[I2](#i2-shape-answers-from-the-island), which opens all 509 entries there). lithium blocks the geometry rule there, and the island
 is CLOSED by the neighbour rule (section [Tests](#tests)). The nine neighbours are referenced from
 `ByteBufCodecs`, `CompoundTag`, `ExtraCodecs$TagOrElementLocation`, `LpVec3` and `Direction`. That
 is the NBT and network part of S1's closure, plus `Direction`'s `Entity` helpers, not the shape
@@ -321,3 +324,102 @@ rule change and needs its own revert proof. The other route is to grow the islan
   read. A directly given inner jar is hashed and then opened in place, so a file swapped between the
   two would be read unverified. I2 should copy it into the cache as for a bundler (I1 serves no
   answer from it).
+
+## I2: shape answers from the island
+
+I2 makes the seam above real, on the host and bridge side, and replaces I1's per-island neighbour
+rule with a per-entry rule that opens the shape entries on the 198-jar pack. Code:
+`horizon-native-java/src/voxel_shape_gate.rs` (the route, the report, value conversion),
+`decaf-hotspot/src/bridge/island.rs` (the door), `java/decaf/rt/island/` (`EntryReach`,
+`ReadOnlyStatics`, `Confinement`, `IslandCalls`). Measurements and history:
+`hj-scratch/i2-island-shapes/REPORT.md`.
+
+### The route
+
+`Runtime::shape_route(m, receiver, args)` is the one decision, taken at all five sites:
+
+- a call with an island object among its operands that is not a shape call: **Count**;
+- a shape call P9's gate leaves open, with no island operand: **Model** (P9's port, unchanged);
+- otherwise **Island** only when the host holds a report with status OPEN or PARTIAL, the call's
+  entry (`owner.name descriptor`; `Block`'s helpers through a vanilla subclass name `Block`) is one
+  the per-entry rule opened, no selected Mixin touches the helpers on the chain between the
+  symbolic owner and `Block`, and every operand converts (below); else **Count**.
+
+Only the bridge can take the Island route. `HostSession::dispatch`, `shape_boxes`,
+`shape_answer_open`, the runtime's three host-call sites and the varargs `Shapes.or` all treat
+anything but Model as Count, so an Island route that reaches them counts. The older
+`getShape`/`getCollisionShape` answers (`block_shape_query_blocked`) never route to the island.
+
+### The report
+
+`IslandCalls.publish(island)` installs the island for the door and records its status, key,
+classes and open entries in the host once, through `Bridge.islandReport`
+(`StdHost::set_island_report` refuses a second report). Without a report every blocked shape call
+counts. **Nothing calls `publish` in a launch yet**: `Island.build` needs the player's game jar,
+and the declared launch never names its path (the presented install leaves it unplaced,
+`builtin_roots`). Making the launch declare it (and fold the island key into the launch key) is the
+remaining launch-integration step.
+
+### The door (`bridge/island.rs`)
+
+Before the host dispatch, on the boxed path and both scalar lanes, a call routed Island goes to
+`IslandCalls.call(owner, name, desc, kind, receiverSlot, args)` on the island's own classes:
+
+- **Operands** (`island_arg`): primitives as boxes; `null`; an island object as its slot; an exact
+  host `AABB` as six doubles (the island builds its own); a vanilla `Direction`,
+  `Direction$Axis`, `Direction$AxisDirection` or `BooleanOp` constant by name. Each must fit its
+  parameter's kind. A host `VoxelShape`, an array (the varargs `Shapes.or`), a string, a mod
+  object or anything else counts the call.
+- **Answers**: a primitive by the declared type; an exact island `AABB` as a host `AABB` with the
+  same field bits; a vanilla constant (checked by identity against the island's own constants;
+  a constant a Mixin added stays an island object) as the host constant; anything else as an
+  **`IslandObject`** handle `family|slot`. Slots are interned by identity, so
+  `Block.box(0,0,0,16,16,16) == Shapes.block()` holds. An island object's `getClass` counts,
+  `instanceof` answers only for its family's declared types (`VoxelShape`, `Vec3`,
+  `DiscreteVoxelShape`, `DoubleList`, `List`), `equals` only for the same handle, `toString` and
+  `hashCode` count.
+- **`forAllBoxes`** on an island shape: the island collects its boxes through its own
+  `forAllBoxes`, and the bridge hands them to the mod's consumer as P9 does for a host shape.
+- **Failures count, never fall back**: an edge, a slice stub, a link error, any throwable, an abort
+  a woven handler swallowed (the per-thread `IslandHits` count moved), an entry that is not open
+  (the door checks again), a refused operand. The call is recorded with
+  `record_unknown_host_call`, as P9's closed varargs join is.
+
+### The launch layout and the per-entry rule
+
+**Layout** (I1 review P2-10): in a launch every game-jar class outside the declaration is defined
+in the island loader as a NEIGHBOUR stub (real signatures, aborting bodies), so island code never
+links against a parent shim. The harness's HOLLOW layout is kept for comparison
+(`-Disland.layout=hollow`).
+
+**Per-entry rule** (`EntryReach`): an entry is open when nothing it can reach leaves the island or
+reads state the launch may not share. The walk:
+
+- runs to a fixed point over the instantiated classes; virtual calls dispatch by rapid type
+  analysis (an override counts only in a class something instantiates; interface defaults always);
+- prunes branches an `instanceof` guard proves dead for the instantiated set (never for
+  interfaces), and keeps exception handlers;
+- forbids an edge, a neighbour, a handler edge, a counted slice member, a library callback into a
+  mod, and a mod static unless it is **confined** (a reached mod class named only by island-only
+  code, with no string, package string or text resource naming it: its statics are island state),
+  **final and immutable** (primitives, `IMMUTABLE_JDK`, immutable island types), or a **final
+  primitive or `String` array proven read-only** (`ReadOnlyStatics`: a whole-pack slot-level
+  scan of array copies; created only in its own `<clinit>`).
+
+`decaf.island.explain=<entry key>` prints a path for every blocker. `decaf.island.entryRule=off`
+(revert proofs only) turns the rule off.
+
+### Tests
+
+- `tests/island/run.sh` (Java only, the player's machine, `unshare -rn`) now also replays the
+  pinned oracle lines through the door (`RouteReplay`): the steps go in and come out exactly as
+  the bridge sends and gets them. `ROUTE-REPLAY EXACT` means no line differs from real Fabric;
+  steps the bridge counts (array operands, `toString`, real throws, and the steps that use their
+  results) print `COUNTED`. A probe asks the door for a member that is not an open entry
+  (`Mth.floor`) and must be counted. A CLOSED island (bad jar hash, missing tweaker) installs
+  nothing and every line counts.
+- `voxel_shape_gate`'s tests: the route under no report, CLOSED, OPEN without the entry, OPEN and
+  PARTIAL with it, host-shape and island operands, and `dispatch` counting every non-Model route;
+  the value conversions.
+- `bridge::bench::tests::island_report_once_and_models_keep_open_calls`: the report native, once,
+  and Model answers unchanged with a report recorded.

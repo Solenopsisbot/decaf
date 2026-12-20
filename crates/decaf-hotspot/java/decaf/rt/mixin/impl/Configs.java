@@ -240,6 +240,13 @@ final class Configs {
                         if (targets != null) {
                             for (String target : targets) {
                                 keptBy.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(name);
+                                // I1 review P2-1: an island target is woven into the island's
+                                // copy, but mods still hold the parent shim, which this Mixin
+                                // never reaches. Keep the shim-side bookkeeping for it
+                                // (filteredGame, GameMixins.Missing, markTargeted), so a cast to
+                                // the Mixin's interface still counts. Never true without an island.
+                                String binary = target.replace('/', '.');
+                                if (isGame(binary) && island.test(binary)) gameTarget(modId, name, binary);
                             }
                         }
                     }

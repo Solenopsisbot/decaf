@@ -264,6 +264,8 @@ public final class IslandHarness {
             report.append("route-installed ").append(installed).append('\n');
             System.err.println(summary + " installed=" + installed);
         }
+        // I1 review P2-1: the shim side keeps its unwoven-interface rows for island targets.
+        report.append("shim-missing-island-targets ").append(shimMissingIslandTargets(set)).append('\n');
         report.append("edge-hits ").append(IslandEdge.hits()).append('\n');
         report.append("counted-hits ").append(IslandCounted.hits()).append('\n');
         report.append("weaver-counts ").append(weaving.counts().length).append('\n');
@@ -278,6 +280,20 @@ public final class IslandHarness {
         System.err.println("ISLAND-HARNESS-DONE status=" + island.status() + " key=" + island.key()
                 + " lines=" + text.lines().count() + " build-ms=" + buildMs);
         System.exit(0);
+    }
+
+    /** How many island classes GameMixins installed an unwoven-interface row for (reflection). */
+    static int shimMissingIslandTargets(decaf.rt.island.IslandSet set) throws ReflectiveOperationException {
+        java.lang.reflect.Field f = decaf.rt.GameMixins.class.getDeclaredField("index");
+        f.setAccessible(true);
+        Object index = f.get(null);
+        java.lang.reflect.Method direct = index.getClass().getDeclaredMethod("direct");
+        direct.setAccessible(true);
+        int n = 0;
+        for (Object target : ((Map<?, ?>) direct.invoke(index)).keySet()) {
+            if (set.classes.contains(String.valueOf(target))) n++;
+        }
+        return n;
     }
 
     /** {@code cls} with its field {@code from} and every reference to it named {@code to}. */

@@ -113,6 +113,10 @@ fn no_game_or_mod_code_is_committed_under_tests_island() {
                 "binary under tests/island: {}",
                 path.display()
             );
+            // I1 review P3-1: renamed or encoded class and archive bytes too.
+            if let Some(what) = binary_content(&fs::read(&path).unwrap()) {
+                panic!("{what} under tests/island: {}", path.display());
+            }
             if name.starts_with("fingerprint")
                 && path
                     .parent()
@@ -142,6 +146,51 @@ fn no_game_or_mod_code_is_committed_under_tests_island() {
         fingerprints >= 1,
         "an expected fingerprint hash is committed"
     );
+}
+
+/// What in `bytes` looks like class or archive bytes, raw or base64-encoded: the class magic
+/// `CA FE BA BE`, a zip local header `PK\x03\x04`, `yv66vg` (the class magic in base64), `UEsDB`
+/// (a zip header in base64), or a base64 run of 120 characters or more.
+fn binary_content(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.windows(4).any(|w| w == [0xCA, 0xFE, 0xBA, 0xBE]) {
+        return Some("class magic");
+    }
+    if bytes.windows(4).any(|w| w == b"PK\x03\x04") {
+        return Some("zip header");
+    }
+    for (needle, what) in [
+        (&b"yv66vg"[..], "base64 class magic"),
+        (&b"UEsDB"[..], "base64 zip header"),
+    ] {
+        if bytes.windows(needle.len()).any(|w| w == needle) {
+            return Some(what);
+        }
+    }
+    let base64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    let mut run = 0;
+    for b in bytes {
+        run = if base64(b) { run + 1 } else { 0 };
+        if run >= 120 {
+            return Some("a long base64 run");
+        }
+    }
+    None
+}
+
+#[test]
+fn binary_content_scan_finds_encoded_bytes() {
+    assert_eq!(binary_content(b"plain text 0123"), None);
+    assert_eq!(
+        binary_content(&[0, 0xCA, 0xFE, 0xBA, 0xBE]),
+        Some("class magic")
+    );
+    assert_eq!(binary_content(b"xxPK\x03\x04"), Some("zip header"));
+    assert_eq!(
+        binary_content(b"a yv66vgAAAA b"),
+        Some("base64 class magic")
+    );
+    assert_eq!(binary_content(&[b'A'; 120]), Some("a long base64 run"));
+    assert_eq!(binary_content(&[b'A'; 119]), None);
 }
 
 fn javac(cp: &str, sources: &[PathBuf], out: &Path) {
