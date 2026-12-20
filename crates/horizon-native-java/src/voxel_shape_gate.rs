@@ -265,12 +265,19 @@ impl<H: Host> Runtime<'_, H> {
     /// `BlockBehaviour.getShape` on a jar block (the host answers `Shapes.block()`) by
     /// [`Self::block_shape_query_blocked`]. A runtime with no Mixin class at all answers at
     /// once, so the interpreter's own runs (which refuse Mixin packs) pay one flag read.
-    pub(crate) fn host_shape_call_blocked(&self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+    ///
+    /// I2: a shape call asks [`Self::shape_route`], and anything but [`ShapeRoute::Model`] is
+    /// blocked here: this runtime has no island to call, so [`ShapeRoute::Island`] counts. An
+    /// island object among the operands of any call blocks it too.
+    pub(crate) fn host_shape_call_blocked(&self, r: &MethodRef, receiver: Option<&Value>, args: &[Value]) -> bool {
+        if receiver.into_iter().chain(args).any(is_island_object) {
+            return true;
+        }
         if !r.owner.starts_with("net/minecraft/") || !self.has_game_member_mixins() {
             return false;
         }
         if is_shape_call(r) {
-            return self.shape_answer_blocked(r);
+            return self.shape_route(r, receiver, args) != ShapeRoute::Model;
         }
         r.name == "getShape"
             && r.descriptor == crate::voxel_shape::GET_SHAPE_DESC
@@ -321,6 +328,177 @@ impl<H: Host> Runtime<'_, H> {
         self.any_mixin_touching(&classes, BLOCK_SHAPE_QUERIES)
     }
 }
+
+
+/// Wave 1220 I2: where a shape call's answer comes from ([`Runtime::shape_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeRoute {
+    /// The host's models: no selected Mixin may change this call's answer.
+    Model,
+    /// The game-class island (`decaf.rt.island`, run by the HotSpot bridge): a selected Mixin
+    /// changes the answer, and the island, which weaves the same Mixins into the real classes,
+    /// may answer it. Only the bridge can take this route; anywhere else it is [`Self::Count`].
+    Island,
+    /// Counted (`unknown_host_call`): neither the models nor the island may answer.
+    Count,
+}
+
+/// The island's status, as `decaf.rt.island.Island.Status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IslandStatus {
+    Open,
+    Partial,
+    Closed,
+}
+
+/// What the launch's island reported, once, before any entrypoint (`Island.build`, through the
+/// bridge's `Boundary.islandReport`). Until it arrives the route is never [`ShapeRoute::Island`].
+#[derive(Clone, Debug)]
+pub struct IslandReport {
+    pub status: IslandStatus,
+    /// The island key (it joins the launch's cache key).
+    pub key: String,
+    /// The island's classes (internal names): those defined from the game jar.
+    pub classes: std::collections::BTreeSet<String>,
+    /// The entries the per-entry rule (`EntryReach`) opened, as `owner.name descriptor` with
+    /// internal names (`net/minecraft/world/level/block/Block.box(DDDDDD)L…;`); a static field
+    /// entry's descriptor is its type.
+    pub open_entries: std::collections::BTreeSet<String>,
+}
+
+impl IslandReport {
+    /// Whether the island may answer anything at all.
+    pub fn answers(&self) -> bool {
+        matches!(self.status, IslandStatus::Open | IslandStatus::Partial)
+    }
+}
+
+/// The classes of the plain values an island call converts in and out (`decaf.rt.island
+/// .IslandCalls`): `AABB` by its six doubles, the `Direction` enums and `BooleanOp`'s constants
+/// by name. Everything else an island call returns stays an island object.
+const DIRECTION: &str = "net/minecraft/core/Direction";
+const AXIS_DIRECTION: &str = "net/minecraft/core/Direction$AxisDirection";
+
+/// Whether host value `v` may be handed to an island call: a primitive, `null`, an island object,
+/// or a plain value the island converts exactly (an exact host `AABB`, a vanilla `Direction`,
+/// `Direction$Axis` or `Direction$AxisDirection` constant, a vanilla `BooleanOp` constant). A host
+/// `VoxelShape`, a jar object, a string or anything else is not (I1 review P2-9: only exact
+/// classes convert; a mod's object never enters the island).
+pub(crate) fn island_operand(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Long(_) | Value::Float(_) | Value::Ref(None) => true,
+        Value::Host(h) => matches!(
+            h.kind(),
+            crate::host_ref::HostKind::IslandObject
+                | crate::host_ref::HostKind::Aabb
+                | crate::host_ref::HostKind::BooleanOp
+        ),
+        Value::Ref(Some(marker)) => [DIRECTION, DIRECTION_AXIS, AXIS_DIRECTION].iter().any(|class| {
+            marker
+                .strip_prefix("enum/")
+                .and_then(|rest| rest.strip_prefix(class))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|name| !name.contains('/'))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `v` is an island object (it can only be used by an island call).
+pub(crate) fn is_island_object(v: &Value) -> bool {
+    matches!(v, Value::Host(h) if h.kind() == crate::host_ref::HostKind::IslandObject)
+}
+
+/// The island entry a shape call names: `Block`'s helpers through a vanilla subclass resolve to
+/// `Block` (the island's slice declares them there); every other call names its own owner.
+pub(crate) fn island_entry(m: &MethodRef) -> String {
+    let owner = if block_helper_owner(m) { BLOCK } else { m.owner.as_str() };
+    format!("{owner}.{}{}", m.name, m.descriptor)
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// I2: the one decision for a shape call `m` with `receiver` and `args`, taken at every site
+    /// that answers one (`HostSession::dispatch`, the bridge's `shape_answer_open` /
+    /// `shape_boxes`, the runtime's `invoke_host_static` / `host_static_field` /
+    /// `invoke_host_instance` through [`Self::host_shape_call_blocked`]):
+    ///
+    /// * a call with an island object among its operands is [`ShapeRoute::Island`] when the
+    ///   island may answer it (below), else [`ShapeRoute::Count`]: an island object never meets a
+    ///   host model;
+    /// * a shape call P9's gate leaves open is [`ShapeRoute::Model`];
+    /// * a blocked shape call is [`ShapeRoute::Island`] only when the island reported `OPEN` (or
+    ///   `PARTIAL`), the call's entry ([`island_entry`]) is one the per-entry rule opened, no
+    ///   selected Mixin on a class between a `Block` helper's symbolic owner and `Block` may touch
+    ///   the helpers (the island holds only `Block`'s slice), and every operand is an
+    ///   [`island_operand`]; otherwise [`ShapeRoute::Count`]. The per-entry rule has already
+    ///   checked every Mixin the island weaves into what the entry can reach (which is how "every
+    ///   class the gate consults is an island class" is decided, member by member).
+    ///
+    /// Island failures (an edge, a slice stub, a link error) count at the bridge; nothing here
+    /// ever falls back to the model for a blocked call. Callers without the bridge treat
+    /// [`ShapeRoute::Island`] as [`ShapeRoute::Count`].
+    pub(crate) fn shape_route(&self, m: &MethodRef, receiver: Option<&Value>, args: &[Value]) -> ShapeRoute {
+        let operands = || receiver.into_iter().chain(args);
+        let island_operands = operands().any(is_island_object);
+        let shape = is_shape_call(m);
+        if !shape {
+            return if island_operands { ShapeRoute::Count } else { ShapeRoute::Model };
+        }
+        if !island_operands && !self.shape_answer_blocked(m) {
+            return ShapeRoute::Model;
+        }
+        let Some(island) = self.host.island_report() else {
+            return ShapeRoute::Count;
+        };
+        let chain_touched = block_helper_owner(m) && {
+            let chain = chain_to_block(&m.owner);
+            let below_block: Vec<&str> = chain.iter().copied().filter(|c| *c != BLOCK).collect();
+            self.any_mixin_touching(&below_block, BLOCK_HELPERS)
+        };
+        if island.answers()
+            && !chain_touched
+            && island.open_entries.contains(&island_entry(m))
+            && operands().all(island_operand)
+        {
+            ShapeRoute::Island
+        } else {
+            ShapeRoute::Count
+        }
+    }
+}
+
+/// The declared types of an island object ([`crate::host_ref::ClassRule::Unknown`]): its key is
+/// `<family>|<slot>`, the family the type the bridge proved it is when it took it out of the
+/// island (the island class's nearest vanilla type a mod can name). `getClass()` on one is
+/// counted (its real class may be a mod's, lithium's `VoxelShapeSimpleCube`); `instanceof` is
+/// answered for the declared type's supertypes and counted where it cannot be proven.
+pub(crate) fn island_declared_types(key: &str) -> &'static [&'static str] {
+    match key.split('|').next().unwrap_or("") {
+        "vs" => &["net/minecraft/world/phys/shapes/VoxelShape", "java/lang/Object"],
+        "v3" => &["net/minecraft/world/phys/Vec3", "java/lang/Object"],
+        "dvs" => &["net/minecraft/world/phys/shapes/DiscreteVoxelShape", "java/lang/Object"],
+        "dl" => &["it/unimi/dsi/fastutil/doubles/DoubleList", "java/util/List", "java/lang/Object"],
+        "list" => &["java/util/List", "java/lang/Object"],
+        "op" => &["net/minecraft/world/phys/shapes/BooleanOp", "java/lang/Object"],
+        _ => &["java/lang/Object"],
+    }
+}
+
+/// An island object's methods: no host model answers for one. `equals` is answered only for the
+/// same object (an island class may override it); `toString` and `hashCode` are counted.
+pub(crate) const ISLAND_OBJECT_METHODS: crate::host_ref::Methods = crate::host_ref::Methods {
+    to_string: |_, _| Ok(None),
+    hash_code: |_, _| Ok(None),
+    equals: |handle, other, _| {
+        Ok(match other {
+            Value::Host(other) if other == handle => Some(true),
+            _ => None,
+        })
+    },
+    instance_of: crate::host_ref::instance_of_class,
+    crosses_jars: |_, _| true,
+    compare_to: None,
+};
 
 #[cfg(test)]
 mod tests {

@@ -413,6 +413,7 @@ mod vanilla_values;
 pub mod verdict;
 mod voxel_shape;
 mod voxel_shape_gate;
+pub use voxel_shape_gate::{IslandReport, IslandStatus, ShapeRoute};
 #[doc(hidden)]
 pub use voxel_shape::voxel_shape_view;
 mod watch_service;
@@ -4332,6 +4333,12 @@ pub trait Host {
         0
     }
 
+    /// Wave 1220 I2: what the launch's game-class island reported (`voxel_shape_gate`), or `None`
+    /// before the report or without an island: no shape call is then routed to it.
+    fn island_report(&self) -> Option<&voxel_shape_gate::IslandReport> {
+        None
+    }
+
     /// The latest reference-producing counted call after `before` total calls,
     /// for a runtime model that builds its own neutral reference result.
     #[doc(hidden)]
@@ -5201,6 +5208,8 @@ pub struct StdHost {
     /// Random source handles forked from a level stream whose position wasn't vanilla's, and
     /// what they handed out (`random_source.rs`): their calls count.
     random_derived_unknown: BTreeSet<String>,
+    /// Wave 1220 I2: the game-class island's report ([`StdHost::set_island_report`]).
+    island: Option<voxel_shape_gate::IslandReport>,
 }
 
 /// Who placed the block for a [`BlockPlaceContextData`] snapshot.
@@ -5320,6 +5329,16 @@ impl Default for StdHost {
 }
 
 impl StdHost {
+    /// Wave 1220 I2: records the launch's island report, once (`voxel_shape_gate`). A second
+    /// report is refused (the route must not change under a running launch).
+    pub fn set_island_report(&mut self, report: voxel_shape_gate::IslandReport) -> bool {
+        if self.island.is_some() {
+            return false;
+        }
+        self.island = Some(report);
+        true
+    }
+
     pub(crate) fn registry_lifecycle_stable(&self, id: &str) -> bool {
         self.registry_lifecycles
             .get(id)
@@ -5565,6 +5584,7 @@ impl StdHost {
             level_random_lend: None,
             level_random_unknown: BTreeSet::new(),
             random_derived_unknown: BTreeSet::new(),
+            island: None,
         }
     }
 
@@ -10860,6 +10880,10 @@ impl Host for StdHost {
 
     fn counted_unknown_calls(&self) -> usize {
         self.unknown_host_call_count()
+    }
+
+    fn island_report(&self) -> Option<&voxel_shape_gate::IslandReport> {
+        self.island.as_ref()
     }
 
     fn counted_reference_call_since(&self, before: usize) -> Option<MethodRef> {
@@ -35662,7 +35686,7 @@ impl<H: Host> Runtime<'_, H> {
     fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
         // Wave 1220 P9: the shape models' gate for bytecode this runtime runs (`voxel_shape_gate`).
-        if self.host_shape_call_blocked(r, None) {
+        if self.host_shape_call_blocked(r, None, args) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, args, counted);
         }
@@ -35682,7 +35706,7 @@ impl<H: Host> Runtime<'_, H> {
     fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
         // Wave 1220 P9: `Shapes.BLOCK` and the like are shape answers too (`voxel_shape_gate`).
-        if self.host_shape_call_blocked(r, None) {
+        if self.host_shape_call_blocked(r, None, &[]) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, &[], counted);
         }
@@ -43606,7 +43630,7 @@ impl<H: Host> Runtime<'_, H> {
         // Wave 1220 P9 and its review's P1-3: the host's shape models (and its inherited
         // `BlockBehaviour.getShape` answer) cannot see the selected Mixins; bytecode this
         // runtime runs reaches them here, past `HostSession::dispatch`'s gate.
-        if self.host_shape_call_blocked(r, Some(receiver)) {
+        if self.host_shape_call_blocked(r, Some(receiver), args) {
             let counted = self.host.unknown_operand_call(r);
             return self.finish_host_call(r, before, args, counted);
         }

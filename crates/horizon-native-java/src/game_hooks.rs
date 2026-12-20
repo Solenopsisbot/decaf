@@ -2291,6 +2291,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.changed_array_views()
     }
 
+    fn island_report(&self) -> Option<&crate::voxel_shape_gate::IslandReport> {
+        self.inner.island_report()
+    }
+
     fn counted_unknown_calls(&self) -> usize {
         self.inner.counted_unknown_calls()
     }
