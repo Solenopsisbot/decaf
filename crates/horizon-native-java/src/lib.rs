@@ -8365,7 +8365,6 @@ impl StdHost {
         if r.owner == "net/minecraft/world/level/block/FenceBlock" {
             if self.linked_classes.contains_key(&r.owner)
                 || !self.pack_mixin_configs(&r.owner).is_empty()
-                || !self.game_class_statics_exact(&r.owner)
             {
                 return None;
             }
@@ -8392,7 +8391,6 @@ impl StdHost {
                 let pipe = "net/minecraft/world/level/block/PipeBlock";
                 if self.linked_classes.contains_key(pipe)
                     || !self.pack_mixin_configs(pipe).is_empty()
-                    || !self.game_class_statics_exact(pipe)
                 {
                     return None;
                 }
@@ -8411,7 +8409,6 @@ impl StdHost {
             || [r.owner.as_str(), SOURCE].iter().any(|&owner| {
                 self.linked_classes.contains_key(owner)
                     || !self.pack_mixin_configs(owner).is_empty()
-                    || !self.game_class_statics_exact(owner)
             })
         {
             return None;
@@ -12340,10 +12337,9 @@ impl Host for StdHost {
                 r.name
             ))));
         }
-        if let Some(value) = self.block_property_alias(r) {
-            return Ok(value);
-        }
-        // w1220-p1b: the base aliases w1220-p3 pinned (`ChainBlock.WATERLOGGED`, ...).
+        // The vanilla static aliases ([`Self::block_property_alias`] and the base aliases
+        // w1220-p3 pinned, `ChainBlock.WATERLOGGED`, ...), each also under the launch's
+        // selected game Mixins since w1220-p1b.
         if let Some(value) = hotspot_api::blocks::vanilla_static_alias(self, r) {
             return Ok(value);
         }

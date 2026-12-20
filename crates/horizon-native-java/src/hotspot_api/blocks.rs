@@ -544,6 +544,12 @@ pub(crate) fn vanilla_static_alias(host: &StdHost, field: &MethodRef) -> Option<
     bases::alias(host, &mixed, field)
 }
 
+/// w1220-p1b: [`bases`]' javap-pinned `ClinitReach` for a game class, for the host's
+/// selected-Mixin gate (`game_mixin_gate`).
+pub(crate) fn game_clinit_reach(class: &str) -> Option<crate::mixin_handlers::ClinitReach> {
+    bases::clinit_reach(class)
+}
+
 impl HostContext<'_, '_> {
     /// Called after the original constructor route. This never replaces
     /// it, nor on its own promotes a counted vanilla subclass constructor

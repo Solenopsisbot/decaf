@@ -17,11 +17,11 @@
 //!   also lists woven Mixins Decaf cannot run): a Mixin either one selects is gated on.
 //! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
 //!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any
-//!   other owner is class-level ([`statics_class_safe`]): any selected Mixin on it that does
-//!   more than shadow, read fields through getter accessors, add `@Unique` members or
-//!   initialize its own fields, or that adds an interface, makes the answer count. (P3's
-//!   `keeps_declared_statics` would keep duck Mixins, but its 43c4dc133 form is unsound:
-//!   P3 review P1-2.)
+//!   other owner gets [`statics_kept`]: P3's `keeps_declared_statics` against the class's
+//!   pinned `ClinitReach` (a duck Mixin keeps the statics), or class-level for a class with
+//!   none: any selected Mixin on it that does more than shadow, read fields through getter
+//!   accessors, add `@Unique` members or initialize its own fields, or that adds an
+//!   interface, makes the answer count.
 //! * [`StdHost::game_method_exact`]: may a selected handler run in, replace or reshape
 //!   `owner.name(descriptor)` (the builder setters, `TagKey#hashCode`)?
 //!
@@ -54,7 +54,9 @@
 //! The proof covers the owner's own classes: what the value's *factory* class does (`TagKey`,
 //! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
 //! (report residual R2).
-use crate::runtime::mixin_handlers::{self, MemberSummary, MixinSummary, Owner, Point, Role, Selector};
+use crate::runtime::mixin_handlers::{
+    self, ClinitReach, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
+};
 use crate::runtime::{Annotation, AnnotationValue, ClassFile, MethodRef, NativeError, StdHost, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +123,9 @@ pub struct SelectedMixin {
     expressions: BTreeMap<(String, String), Option<Vec<Target>>>,
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
+    /// Per target with a pinned [`ClinitReach`] ([`clinit_reach`]): P3's
+    /// [`MixinSummary::keeps_declared_statics`] against it.
+    statics_kept: BTreeMap<String, bool>,
 }
 
 /// A method or field a point or a definition names, with the owner and descriptor it gives.
@@ -397,11 +402,22 @@ impl Selection {
         for (mixin, (mod_id, targets)) in merged {
             let summary = mixin_handlers::summarize(mixin, lookup);
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
+            let statics_kept = targets
+                .iter()
+                .filter_map(|&target| {
+                    let reach = clinit_reach(target)?;
+                    Some((
+                        target.to_owned(),
+                        summary.keeps_declared_statics(lookup, &reach),
+                    ))
+                })
+                .collect();
             let selected = Arc::new(SelectedMixin {
                 mod_id: mod_id.to_owned(),
                 summary,
                 expressions,
                 unique,
+                statics_kept,
             });
             for target in targets {
                 by_target
@@ -498,16 +514,39 @@ fn class_safe(m: &SelectedMixin) -> bool {
         })
 }
 
-/// Class-level for a class's statics: [`class_safe`], and no added interface (an interface's
-/// field is found before a superclass's, JVMS 5.4.3.2, so it could shadow an inherited static).
-///
-/// Not P3's `MixinSummary::keeps_declared_statics`: at w1220-p3 43c4dc133 it passes a Mixin
-/// whose plain method replaces a method the target's `<clinit>` calls (a lambda passed to
-/// `EnumProperty.create`) without `@Overwrite` (P3 review P1-2). [`class_safe`] admits only
-/// `@Unique` merged methods, which never replace a target method. Hook up the fixed
-/// `keeps_declared_statics` here once P3 lands it.
-fn statics_class_safe(m: &SelectedMixin) -> bool {
-    class_safe(m) && m.summary.interfaces.is_empty()
+/// Whether `m` keeps `class`'s declared statics: P3's
+/// [`MixinSummary::keeps_declared_statics`] (w1220-p3 e841fbafb, the fix for its review P1-2)
+/// against the class's pinned [`ClinitReach`], or class-level: [`class_safe`] (only `@Unique`
+/// merged methods, which never replace a target method) and no added interface (an
+/// interface's field is found before a superclass's, JVMS 5.4.3.2, so it could shadow an
+/// inherited static). A class with no pinned reach gets only the class-level rule: P3's rule
+/// must not be asked without one.
+fn statics_kept(m: &SelectedMixin, class: &str) -> bool {
+    m.statics_kept.get(class).copied().unwrap_or(false)
+        || (class_safe(m) && m.summary.interfaces.is_empty())
+}
+
+/// Every method (name, descriptor) the 26.3 server's classes declare, for the captured
+/// statics' owners w1220-p3 pinned no reach for (tag classes, worldgen key holders,
+/// `MapColor`, `SoundType`): javap `-p -s` (`hj-scratch/w1220-p1b/capture/reach.py`).
+const DECLARED_METHODS: &str = crate::runtime::vendored_declared_methods_26_3_tsv::VENDORED_DATA;
+
+/// What `class`'s `<clinit>` may run of itself: w1220-p3's javap-pinned fact for the block
+/// classes property sources name, else every method the class declares and construction (a
+/// superset, [`DECLARED_METHODS`]), else nothing known.
+fn clinit_reach(class: &str) -> Option<ClinitReach> {
+    if let Some(reach) = crate::runtime::hotspot_api::blocks::game_clinit_reach(class) {
+        return Some(reach);
+    }
+    let methods: Vec<(&str, &str)> = DECLARED_METHODS
+        .lines()
+        .filter_map(|line| {
+            let mut row = line.split('\t');
+            (row.next()? == class).then_some(())?;
+            Some((row.next()?, row.next()?))
+        })
+        .collect();
+    (!methods.is_empty()).then(|| ClinitReach::pinned(&methods, true))
 }
 
 /// Whether a value-altering handler's point in `<clinit>` provably misses `field`'s dataflow.
@@ -580,7 +619,13 @@ fn injector_static_safe(
             .all(|p| point_misses(m, member, p, field, fact))
 }
 
-fn static_safe(m: &SelectedMixin, field: &str, descriptor: &str, fact: Option<&FieldFact>) -> bool {
+fn static_safe(
+    m: &SelectedMixin,
+    owner: &str,
+    field: &str,
+    descriptor: &str,
+    fact: Option<&FieldFact>,
+) -> bool {
     let s = &*m.summary;
     if s.opaque.is_some()
         || s.mutable
@@ -589,9 +634,9 @@ fn static_safe(m: &SelectedMixin, field: &str, descriptor: &str, fact: Option<&F
     {
         return false;
     }
-    // No pinned dataflow: class-level ([`statics_class_safe`]).
+    // No pinned dataflow: P3's rule against the class's pinned reach, else class-level.
     let Some(fact) = fact else {
-        return statics_class_safe(m);
+        return statics_kept(m, owner);
     };
     s.members.iter().all(|member| {
         if member.effects.may_write(field, descriptor) {
@@ -716,7 +761,7 @@ impl StdHost {
         selection
             .on(owner)
             .iter()
-            .all(|m| static_safe(m, field, descriptor, fact))
+            .all(|m| static_safe(m, owner, field, descriptor, fact))
             && fact.is_none_or(|fact| {
                 fact.super_producers.iter().all(|(class, method)| {
                     selection
@@ -727,15 +772,15 @@ impl StdHost {
             })
     }
 
-    /// Class-level [`Self::game_static_exact`] for a class with no pinned facts: whether every
-    /// selected game Mixin on `class` passes [`statics_class_safe`]. `Absent`: true;
+    /// [`Self::game_static_exact`] for a class with no pinned dataflow facts: whether every
+    /// selected game Mixin on `class` passes [`statics_kept`]. `Absent`: true;
     /// `Pending`: false.
     pub fn game_class_statics_exact(&self, class: &str) -> bool {
         match &*self.game_mixins {
             GameMixins::Absent => true,
             GameMixins::Pending => false,
             GameMixins::Selected(selection) => {
-                selection.on(class).iter().all(|m| statics_class_safe(m))
+                selection.on(class).iter().all(|m| statics_kept(m, class))
             }
         }
     }
@@ -1027,6 +1072,21 @@ mod tests {
              public interface Duck { Object decafDuck(); }\n",
         ),
         (
+            "net/minecraft/resources/ResourceKey.java",
+            "package net.minecraft.resources;\n\
+             public class ResourceKey {}\n",
+        ),
+        (
+            "demo/BiomesRegister.java",
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.Mixin;\n\
+             import net.minecraft.resources.ResourceKey;\n\
+             @Mixin(targets = \"net.minecraft.world.level.biome.Biomes\")\n\
+             public class BiomesRegister {\n\
+               private static ResourceKey register(String name) { return null; }\n\
+             }\n",
+        ),
+        (
             "demo/BiomesUnique.java",
             "package demo;\n\
              import org.spongepowered.asm.mixin.*;\n\
@@ -1285,9 +1345,10 @@ mod tests {
     }
 
     /// The runtime's own selection (P3's `selected_game_mixins`) gates as the weaver's does.
-    /// Class-level: a Mixin of `@Shadow` and `@Unique` members keeps a class's statics; a duck
-    /// Mixin (a plain method and an interface) does not, since a plain method may replace one
-    /// the class's `<clinit>` calls.
+    /// A Mixin of `@Shadow` and `@Unique` members keeps a class's statics, and so does a duck
+    /// Mixin (a new method and a fieldless leaf interface: P3's `keeps_declared_statics`
+    /// against `Biomes`' pinned reach); a plain method with the signature of one `<clinit>`
+    /// runs (`register`, merged as an implicit overwrite) does not.
     #[test]
     fn the_runtime_selection_gates_like_the_weavers() {
         let Some(classes) = classes(&[]) else {
@@ -1311,17 +1372,21 @@ mod tests {
         let mut unique = runtime_host("demo/BiomesUnique");
         assert_eq!(get(&mut unique, biomes, "PLAINS", key).1, 0);
         let mut duck = runtime_host("demo/BiomesDuck");
-        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 1);
+        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 0);
+        let mut register = runtime_host("demo/BiomesRegister");
+        assert_eq!(get(&mut register, biomes, "PLAINS", key).1, 1);
         // The same from the weaver's list.
         let mut weaver = host(&classes, &[("demo/BiomesUnique", biomes)]);
         assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
         let mut weaver = host(&classes, &[("demo/BiomesDuck", biomes)]);
+        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
+        let mut weaver = host(&classes, &[("demo/BiomesRegister", biomes)]);
         assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 1);
     }
 
     /// w1220-p3's stops: a base's static alias is the captured `BlockStateProperties` value,
-    /// counted under a Mixin that may change the alias class's statics, a duck Mixin included
-    /// (class-level); `Direction$Plane`'s constants are its enum markers, counted under any Mixin
+    /// counted under a Mixin that may change the alias class's statics and kept under a duck
+    /// Mixin (w1220-p3's pinned reach: carpet's on `ChainBlock`, slot 17); `Direction$Plane`'s constants are its enum markers, counted under any Mixin
     /// on the enum that does more than [`class_safe`] allows.
     #[test]
     fn base_aliases_and_plane_constants_follow_the_selection() {
@@ -1360,7 +1425,10 @@ mod tests {
         let mut cancel = host(&classes, &[("demo/ChainCancel", &chain)]);
         assert_eq!(get(&mut cancel, &chain, "WATERLOGGED", &boolean).1, 1);
         let mut duck = host(&classes, &[("demo/ChainDuck", &chain)]);
-        assert_eq!(get(&mut duck, &chain, "WATERLOGGED", &boolean).1, 1);
+        assert_eq!(
+            get(&mut duck, &chain, "WATERLOGGED", &boolean),
+            (property("WATERLOGGED"), 0)
+        );
 
         let plane_desc = format!("L{DIRECTION_PLANE};");
         let marker = Value::Ref(Some(format!("enum/{DIRECTION_PLANE}/HORIZONTAL")));
