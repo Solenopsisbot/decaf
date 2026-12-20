@@ -9,8 +9,11 @@ import decaf.rt.mixin.Weaving;
 import java.io.IOException;
 import java.net.URL;
 import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.util.HashMap;
 import java.util.List;
@@ -570,14 +573,48 @@ final class FabricClassLoader extends ModClassLoader {
                 : call.opcode() == Opcode.INVOKEVIRTUAL
                         && owner.equals("net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl");
         if (!shape) return null;
-        String name = call.name().stringValue();
-        String type = call.type().stringValue();
+        return containerMethod(call.name().stringValue(), call.type().stringValue());
+    }
+
+    /** {@link #containerCall}'s {@code Entrypoints} method for a container method's name and type. */
+    private static String containerMethod(String name, String type) {
         return switch (name) {
             case "getEntrypoint" -> type.equals("()Ljava/lang/Object;") ? "containerGetEntrypoint" : null;
             case "getProvider" -> type.equals("()Lnet/fabricmc/loader/api/ModContainer;") ? "containerGetProvider" : null;
             case "getDefinition" -> type.equals("()Ljava/lang/String;") ? "containerGetDefinition" : null;
             default -> null;
         };
+    }
+
+    /**
+     * wave-1220 P2: a method reference to one of a container's three methods
+     * ({@code EntrypointContainer::getEntrypoint}, as Simple Voice Chat maps its plugin
+     * containers with {@code stream().map(...)}) links to the same {@code Entrypoints} method as
+     * the call written out ({@link #containerCall}), so its containers answer the instance
+     * Fabric's {@code getEntrypoint()} builds instead of the host's counted answer. Only a plain
+     * {@code LambdaMetafactory.metafactory} site: an {@code altMetafactory} one may be
+     * serializable, and its serialized form names the implementation. The static method takes
+     * the receiver as {@code Object}, which {@code LambdaMetafactory} accepts for the site's
+     * {@code EntrypointContainer} parameter, and its result is cast back by the site's own
+     * erased return type, as the call written out's is.
+     */
+    @Override
+    protected DirectMethodHandleDesc lambdaImplementation(InvokeDynamicInstruction idi) {
+        if (!idi.bootstrapMethod().methodName().equals("metafactory") || idi.bootstrapArgs().size() != 3
+                || !(idi.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)) {
+            return null;
+        }
+        String owner = target.owner().descriptorString();
+        boolean shape = target.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL
+                ? owner.equals("Lnet/fabricmc/loader/api/entrypoint/EntrypointContainer;")
+                : target.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                        && owner.equals("Lnet/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl;");
+        if (!shape) return null;
+        String container = containerMethod(target.methodName(), target.lookupDescriptor());
+        if (container == null) return null;
+        return MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC, ENTRYPOINTS, container,
+                MethodTypeDesc.ofDescriptor(container.equals("containerGetDefinition")
+                        ? "(Ljava/lang/Object;)Ljava/lang/String;" : "(Ljava/lang/Object;)Ljava/lang/Object;"));
     }
 
     @Override

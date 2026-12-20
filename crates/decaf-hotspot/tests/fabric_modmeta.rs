@@ -491,6 +491,19 @@ public class Probe implements ModInitializer {{
         if (!c.equals(c) || c.equals(again.get(0)) || c.hashCode() != System.identityHashCode(c))
             throw new AssertionError("container identity");
         if (cs.get(1).getEntrypoint() == e || Custom.made != 2) throw new AssertionError("a repeated declaration");
+        // wave-1220 P2: the same three methods as method references (Simple Voice Chat maps its
+        // plugin containers with `map(EntrypointContainer::getEntrypoint)`): the same instances,
+        // provider and definition, nothing built again, nothing counted.
+        var byRef = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getEntrypoint).toList();
+        var providers = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getProvider).toList();
+        var definitions = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getDefinition).toList();
+        java.util.function.Function<net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl<?>, Object> implRef =
+                net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl::getEntrypoint;
+        if (byRef.size() != 2 || byRef.get(0) != e || byRef.get(1) != cs.get(1).getEntrypoint()
+                || providers.get(0) != c.getProvider() || !definitions.get(0).equals(c.getDefinition())
+                || implRef.apply((net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl<?>) (Object) c) != e
+                || Custom.made != 2)
+            throw new AssertionError("method references to a container's methods");
         // realpack-r6 NB3: `getEntrypoints` of a key that is no stage answers the same
         // `getOrCreate(type)` instances as the containers, in a new list per call; and a type
         // `getEntrypoints` asks first is the one the containers then answer.
