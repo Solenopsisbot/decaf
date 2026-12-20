@@ -1255,6 +1255,13 @@ impl HostContext<'_, '_> {
         crate::runtime::game_mixin_hooks::settle(self.runtime, changes);
     }
 
+    /// w1220 P5 review (P1-1): once the embedder's Mixin selection is done, set the file epoch
+    /// the bootstrap pass set and `StdHost::defer_file_epoch_past_selection` held, with its
+    /// cause; real Fabric runs that code after selection (`game_mixin_hooks.rs`).
+    pub fn apply_deferred_file_epoch(&mut self) {
+        self.runtime.apply_deferred_file_epoch();
+    }
+
     /// w1220 P5 review (P2-1): the embedder answered `r` itself; set the file epoch, with `r` as
     /// its cause, when a selected game-target Mixin may hook it (`game_mixin_hooks.rs`).
     pub fn note_game_mixin_hooked_answer(&mut self, r: &MethodRef) {
