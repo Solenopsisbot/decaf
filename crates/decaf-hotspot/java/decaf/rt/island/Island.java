@@ -231,18 +231,94 @@ public final class Island implements Closeable {
             if (declared == null || declared.launchKey() == null) reasons.add("the launch key is unknown");
             if (auditRows == null) reasons.add("the weaver's Mixin audit rows are unknown");
             else checkNeighbours(auditRows);
+            // I2 round 3: a reason found so far closes the island whatever follows (only the
+            // neighbour rule's reasons, kept apart, may leave it PARTIAL), so the edge scan, the
+            // pack pass and the per-entry rule are skipped then: they would only add reasons to
+            // an island that is CLOSED already, at about 15 s per server start on the 198.
             long t0 = System.nanoTime();
-            scanEdges();
+            if (reasons.isEmpty()) scanEdges();
             long t1 = System.nanoTime();
-            // After the edge scan: the pack pass also decides which reached mod classes are confined.
-            if (auditRows != null) checkOutsideWrites(weaving, auditRows);
+            if (reasons.isEmpty() && auditRows != null && edges != null) passAndEntries(weaving, auditRows);
             long t2 = System.nanoTime();
-            if (reasons.isEmpty() && auditRows != null && edges != null) evaluateEntries();
-            long t3 = System.nanoTime();
-            timing = "edge-scan " + (t1 - t0) / 1_000_000 + " ms, pack " + (t2 - t1) / 1_000_000 + " ms, entries " + (t3 - t2) / 1_000_000 + " ms";
+            timing = "edge-scan " + (t1 - t0) / 1_000_000 + " ms, pack+entries " + (t2 - t1) / 1_000_000 + " ms"
+                    + (restored != null ? " (from the entry cache)" : "");
         }
         reasons.addAll(neighbourReasons);
         decide(weaving);
+    }
+
+    /**
+     * I2 round 3: what the pack pass and the per-entry rule decided, cached on the player's
+     * machine by {@link #entryKey}: the reasons the pack pass added (it closes the island on
+     * them), how many entries the rule judged and which it opened. Names only, no class bytes.
+     */
+    public record Cached(List<String> reasons, int entries, List<String> open) {}
+
+    /** I2 round 3: where {@link Cached} results live (LaunchIsland's directory in a launch); none in the harness. */
+    public interface EntryCache {
+        Cached get(String key);
+        void put(String key, Cached value);
+    }
+
+    private EntryCache entryCache;
+    /** The cached result this build used in place of the pack pass and the per-entry rule, or null. */
+    private Cached restored;
+
+    /** Use {@code cache} for the pack pass and the per-entry rule (call before {@link #build}). */
+    public void entryCache(EntryCache cache) {
+        this.entryCache = cache;
+    }
+
+    /**
+     * The pack pass (writes to island state, confinement) and then the per-entry rule, or their
+     * cached result when {@link #entryKey} matches one. The pack pass runs after the edge scan:
+     * it also decides which reached mod classes are confined.
+     */
+    private void passAndEntries(Weaving weaving, String[] auditRows) {
+        String k = entryCache == null ? null : entryKey(weaving, auditRows);
+        Cached hit = k == null ? null : entryCache.get(k);
+        if (hit != null) {
+            restored = hit;
+            reasons.addAll(hit.reasons());
+            return;
+        }
+        // build() calls this only while no reason is recorded, so every reason now is the pack pass's.
+        checkOutsideWrites(weaving, auditRows);
+        List<String> added = List.copyOf(reasons);
+        if (reasons.isEmpty()) evaluateEntries();
+        if (k != null) {
+            List<String> open = new java.util.ArrayList<>();
+            for (var v : verdicts.values()) if (v.open()) open.add(v.entry().key());
+            entryCache.put(k, new Cached(added, verdicts.size(), open));
+        }
+    }
+
+    /**
+     * The key of {@link Cached}: everything the pack pass and the per-entry rule read. The launch
+     * key (every class-path jar by content, so every mod file the pack pass scans; the config key
+     * with the game jar and config files; Decaf's own runtime and host; the JVM), the declaration,
+     * the game jar, the tweaks, the layout, the selection, every woven island class by content,
+     * the audit rows (the neighbour rule's flagged members), the edge scan's answer, and the
+     * plugins and config inputs. Null (no caching) without a launch key.
+     */
+    private String entryKey(Weaving weaving, String[] auditRows) {
+        if (declared == null || declared.launchKey() == null) return null;
+        StringBuilder t = new StringBuilder("decaf island entries 1\n");
+        t.append("launch ").append(declared.launchKey()).append('\n');
+        t.append("island ").append(set.name).append(' ').append(set.digest).append('\n');
+        t.append("jar ").append(jar.sha256).append('\n');
+        if (tweaks != null) t.append("tweaks ").append(tweaks.digest()).append('\n');
+        t.append("layout ").append(layoutName()).append(" rule ").append(ENTRY_RULE_OFF ? "off" : "on").append('\n');
+        t.append("weaver ").append(weaving.libraries()).append('\n');
+        selected.forEach((target, mixins) -> t.append("selected ").append(target).append(' ').append(String.join(",", mixins)).append('\n'));
+        new TreeMap<>(wovenIsland).forEach((name, bytes) -> t.append("woven ").append(name).append(' ').append(Hashes.sha256(bytes)).append('\n'));
+        for (String row : auditRows) t.append("audit ").append(row).append('\n');
+        t.append("edges ").append(String.join(",", new TreeSet<>(edges.edges()))).append('\n');
+        t.append("reached ").append(String.join(",", new TreeSet<>(edges.reached()))).append('\n');
+        for (var h : edges.handlerEdges()) t.append("handler-edge ").append(h.label()).append(' ').append(h.method()).append('\n');
+        if (declared.plugins() != null) new TreeMap<>(declared.plugins()).forEach((m, plugin) -> t.append("plugin ").append(m).append(' ').append(plugin).append('\n'));
+        if (declared.configInputs() != null) new TreeMap<>(declared.configInputs()).forEach((path, sha) -> t.append("config-input ").append(path).append(' ').append(sha).append('\n'));
+        return Hashes.sha256(t.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private void weaveAll(Weaving weaving) {
@@ -565,9 +641,11 @@ public final class Island implements Closeable {
     }
 
     private void decide(Weaving weaving) {
-        boolean anyOpen = verdicts.values().stream().anyMatch(EntryReach.Verdict::open);
+        boolean anyOpen = restored != null ? !restored.open().isEmpty()
+                : verdicts.values().stream().anyMatch(EntryReach.Verdict::open);
+        boolean judged = restored != null ? restored.entries() > 0 : !verdicts.isEmpty();
         if (reasons.isEmpty()) status = Status.OPEN;
-        else if (reasons.size() == neighbourReasons.size() && !verdicts.isEmpty() && anyOpen) status = Status.PARTIAL;
+        else if (reasons.size() == neighbourReasons.size() && judged && anyOpen) status = Status.PARTIAL;
         else status = Status.CLOSED;
         StringBuilder text = new StringBuilder("decaf island key 1\n");
         text.append("island ").append(set.name).append(' ').append(set.digest).append('\n');
@@ -602,10 +680,11 @@ public final class Island implements Closeable {
         if (declared != null && declared.configInputs() != null) {
             new TreeMap<>(declared.configInputs()).forEach((path, sha) -> text.append("config-input ").append(path).append(' ').append(sha).append('\n'));
         }
-        if (!verdicts.isEmpty()) {
+        if (judged) {
             StringBuilder open = new StringBuilder();
-            for (var v : verdicts.values()) if (v.open()) open.append(v.entry().key()).append('\n');
-            text.append("entries ").append(verdicts.size()).append(" open ").append(openEntries().size()).append(' ')
+            for (String e : judgedOpen()) open.append(e).append('\n');
+            text.append("entries ").append(restored != null ? restored.entries() : verdicts.size()).append(" open ")
+                    .append(judgedOpen().size()).append(' ')
                     .append(Hashes.sha256(open.toString().getBytes(StandardCharsets.UTF_8))).append('\n');
         }
         text.append("status ").append(status).append('\n');
@@ -636,10 +715,21 @@ public final class Island implements Closeable {
      * empty unless the status is OPEN or PARTIAL; then the entries {@link EntryReach} found open.
      */
     public Set<String> openEntries() {
-        Set<String> out = new TreeSet<>();
-        if (status == Status.CLOSED) return out;
+        if (status == Status.CLOSED) return new TreeSet<>();
+        return new TreeSet<>(judgedOpen());
+    }
+
+    /** The entries the per-entry rule opened (or the cached result says it did), in key order. */
+    private List<String> judgedOpen() {
+        if (restored != null) return restored.open();
+        List<String> out = new java.util.ArrayList<>();
         for (var v : verdicts.values()) if (v.open()) out.add(v.entry().key());
         return out;
+    }
+
+    /** Whether the pack pass and the per-entry rule came from the entry cache. */
+    public boolean entriesCached() {
+        return restored != null;
     }
 
     /** Every entry's verdict, by key (empty when the rules other than the neighbour rule did not all hold). */
@@ -745,6 +835,9 @@ public final class Island implements Closeable {
                 if (why != null) b.append(" why ").append(why);
                 b.append('\n');
             }
+        }
+        if (restored != null) {
+            b.append("entries-from-cache ").append(restored.entries()).append(" open ").append(restored.open().size()).append('\n');
         }
         for (var v : verdicts.values()) {
             b.append("entry ").append(v.open() ? "open " : "closed ").append(v.entry().key()).append(" methods ").append(v.methods());

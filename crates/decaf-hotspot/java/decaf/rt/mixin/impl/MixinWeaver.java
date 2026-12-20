@@ -315,7 +315,7 @@ public final class MixinWeaver implements Weaving {
             // so every class any of them targets is. Loads made before now are counted once.
             selectionCounted = true;
             for (String target : candidates) {
-                if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
+                if (uncertain.add(target) && !shimOfIsland(target) && Service.owners.isLoaded(target)) count(target);
             }
         }
         // A game library class a left-out mixin targets: the parent loader may use it
@@ -436,7 +436,7 @@ public final class MixinWeaver implements Weaving {
                 }
                 for (String target : modTargets) {
                     kept.computeIfAbsent(target, t -> new java.util.TreeSet<>()).add(mixin.getClassName());
-                    if (partial && uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
+                    if (partial && uncertain.add(target) && !shimOfIsland(target) && Service.owners.isLoaded(target)) count(target);
                 }
             }
         }
@@ -498,7 +498,8 @@ public final class MixinWeaver implements Weaving {
                 throw new IllegalStateException(e);
             }
             for (String target : configs.keptBy.keySet()) {
-                if (!keptBefore.contains(target) && uncertain.add(target) && Service.owners.isLoaded(target)) {
+                if (!keptBefore.contains(target) && uncertain.add(target) && !shimOfIsland(target)
+                        && Service.owners.isLoaded(target)) {
                     count(target);
                 }
             }
@@ -625,10 +626,28 @@ public final class MixinWeaver implements Weaving {
     @Override
     public synchronized Map<String, String> keptTargets() {
         Map<String, String> out = new HashMap<>();
-        configs.keptBy.forEach((target, mixins) -> out.put(target,
-                decaf.rt.sandbox.ClassInputs.digest(String.join("\n", mixins)
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        configs.keptBy.forEach((target, mixins) -> {
+            // I2: an island class's Mixins weave only the island's copy. The launch's class of
+            // that name (the parent shim) is never woven (I1 review P2-1), so H6 reads its plain
+            // bytes: it is no weave target for the launch's rewrite or its cache.
+            if (shimOfIsland(target)) return;
+            out.put(target, decaf.rt.sandbox.ClassInputs.digest(String.join("\n", mixins)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        });
         return out;
+    }
+
+    /**
+     * I2: whether {@code name} is a game class the island weaves. Island mode keys {@link
+     * #uncertain} and the kept targets by binary name, which the island's copy and the launch's
+     * parent shim share. Everything the launch's own loader sees is about the shim, which no
+     * Mixin weaves in either mode (I1 review P2-1; outside island mode those Mixins are filtered
+     * and the shim is just as unwoven). So the shim's loads never count for the island copy's
+     * uncertainty, and the shim is no weave target for H6. The island still reads
+     * {@link #uncertain(String)} for its copy, and closes on it.
+     */
+    private boolean shimOfIsland(String name) {
+        return configs.island.test(name) && Configs.isGame(name);
     }
 
     @Override
@@ -644,7 +663,8 @@ public final class MixinWeaver implements Weaving {
 
     @Override
     public void loaded(String name) {
-        if (uncertain.contains(name)) count(name);
+        // Only the launch's loader calls this (FabricClassLoader): an island name here is the shim.
+        if (uncertain.contains(name) && !shimOfIsland(name)) count(name);
     }
 
     @Override

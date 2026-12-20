@@ -269,6 +269,9 @@ public final class IslandHarness {
         report.append("edge-hits ").append(IslandEdge.hits()).append('\n');
         report.append("counted-hits ").append(IslandCounted.hits()).append('\n');
         report.append("weaver-counts ").append(weaving.counts().length).append('\n');
+        // I2 round 3: the launch's own class of an island name is the unwoven parent shim, so it
+        // is no weave target for H6 and its loads do not count for the island copy's Mixins.
+        report.append(shimProbe(weaving, selection)).append('\n');
         Files.writeString(Path.of(outPrefix + ".island"), report.toString());
         Files.writeString(Path.of(outPrefix + ".txt"), text);
         Files.writeString(Path.of(outPrefix + ".key"), island.keyText());
@@ -280,6 +283,42 @@ public final class IslandHarness {
         System.err.println("ISLAND-HARNESS-DONE status=" + island.status() + " key=" + island.key()
                 + " lines=" + text.lines().count() + " build-ms=" + buildMs);
         System.exit(0);
+    }
+
+    /**
+     * I2 round 3 ({@code MixinWeaver.shimOfIsland}): {@code shim-probe kept K of N} counts the
+     * island classes with a selected Mixin (N) that {@code keptTargets()} still names (K, must
+     * be 0); {@code island-load L other-load O} is how many counts a launch-loader load of an
+     * uncertain island class (L, must be 0) and of an uncertain other class (O, must be 1) adds.
+     * The uncertain marks are put in by reflection, after the build, as a counted selection
+     * would put them.
+     */
+    static String shimProbe(Weaving weaving, Map<String, Set<String>> selection) throws ReflectiveOperationException {
+        Map<String, String> kept = weaving.keptTargets();
+        int n = 0, k = 0;
+        String island = null;
+        for (var e : selection.entrySet()) {
+            if (e.getValue().isEmpty() || !e.getKey().startsWith("net.minecraft.")) continue;
+            n++;
+            if (kept.containsKey(e.getKey())) k++;
+            if (island == null) island = e.getKey();
+        }
+        java.lang.reflect.Field f = weaving.getClass().getDeclaredField("uncertain");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> uncertain = (Set<String>) f.get(weaving);
+        String other = "islandharness.NotAnIslandClass";
+        int before = weaving.counts().length;
+        if (island != null) {
+            uncertain.add(island);
+            weaving.loaded(island);
+        }
+        int afterIsland = weaving.counts().length;
+        uncertain.add(other);
+        weaving.loaded(other);
+        int afterOther = weaving.counts().length;
+        return "shim-probe kept " + k + " of " + n + " island-load " + (afterIsland - before)
+                + " other-load " + (afterOther - afterIsland);
     }
 
     /** How many island classes GameMixins installed an unwoven-interface row for (reflection). */

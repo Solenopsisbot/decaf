@@ -9,6 +9,8 @@ import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.constant.MethodTypeDesc;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,7 +33,13 @@ import java.util.function.Consumer;
  *       directly or through a mod method, or names a game class outside the island is an edge; one
  *       that only builds a {@code RuntimeException} is not (a prefix bug once said it was);</li>
  *   <li>the edge shape: it drops supertypes its loader cannot resolve and aborts with
- *       {@link IslandEdge}; {@code abortMethods} replaces exactly the named bodies.</li>
+ *       {@link IslandEdge}; {@code abortMethods} replaces exactly the named bodies;</li>
+ *   <li>the launch's file-hash memo (I2 round 3, {@link FileHashes}): a large file's hash is
+ *       reused only while its stamp and both ends match, a small file is never remembered, and a
+ *       gone file's entry is dropped;</li>
+ *   <li>the launch caches ({@link LaunchIsland}, "Caches"): only a CLOSED outcome is trusted,
+ *       and an entry-cache record reads back as written (escapes included), a damaged one as a
+ *       miss.</li>
  * </ul>
  */
 public final class IslandSelfTest {
@@ -46,6 +54,8 @@ public final class IslandSelfTest {
             declaration();
             edges();
             shapes();
+            fileHashes();
+            caches();
         } catch (Throwable e) {
             System.out.println("ISLAND-SELFTEST FAILED after " + checks + " checks: " + e);
             e.printStackTrace(System.out);
@@ -258,5 +268,76 @@ public final class IslandSelfTest {
             check(e.getCause() instanceof IslandEdge && e.getCause().getMessage().equals("island edge: m.Init.value (m.Mix)"),
                     "an aborted method reports its label: " + e.getCause());
         }
+    }
+
+    /** A file of {@code len} bytes, all 7 but byte {@code at} (when in range), which is 8. */
+    static Path file(Path dir, String name, int len, int at) throws Exception {
+        byte[] b = new byte[len];
+        java.util.Arrays.fill(b, (byte) 7);
+        if (at >= 0 && at < len) b[at] = 8;
+        return Files.write(dir.resolve(name), b);
+    }
+
+    static int memoLines(Path cache) throws Exception {
+        Path tsv = cache.resolve("file-sha256.tsv");
+        return Files.exists(tsv) ? Files.readAllLines(tsv).size() : 0;
+    }
+
+    static void fileHashes() throws Exception {
+        Path dir = Files.createTempDirectory("decaf-island-hashes");
+        Path cache = Files.createDirectories(dir.resolve("cache"));
+        int big = (int) FileHashes.DIRECT_HASH_LIMIT * 2;
+        Path a = file(dir, "a.jar", big, -1);
+        Path small = file(dir, "s.jar", 4096, -1);
+        FileHashes h = FileHashes.open(cache);
+        check(h.sha256(a).equals(Hashes.sha256(a)), "a large file's hash is its own");
+        check(h.sha256(small).equals(Hashes.sha256(small)), "a small file's hash is its own");
+        h.save();
+        check(memoLines(cache) == 1, "only the large file is remembered");
+        // Rewrite the large file's middle byte in place (past both end samples) and put its old
+        // modification time back: the status-change time still moves, so the hash is redone.
+        // The sleep moves past one coarse timestamp tick: within a tick the stamp may repeat,
+        // which is the case file_digest.rs documents and the memo cannot see (nor can the host's).
+        Thread.sleep(50);
+        var mtime = Files.getLastModifiedTime(a);
+        byte[] bytes = Files.readAllBytes(a);
+        bytes[big / 2] = 9;
+        Files.write(a, bytes);
+        Files.setLastModifiedTime(a, mtime);
+        check(FileHashes.open(cache).sha256(a).equals(Hashes.sha256(a)), "a rewritten file is hashed again");
+        // Change the last byte: the ends sample alone tells it apart.
+        Path b = file(dir, "b.jar", big, big - 1);
+        FileHashes h2 = FileHashes.open(cache);
+        check(h2.sha256(b).equals(Hashes.sha256(b)), "a second large file's hash is its own");
+        h2.sha256(a);
+        h2.save();
+        check(memoLines(cache) == 2, "both large files remembered");
+        Files.delete(b);
+        FileHashes h3 = FileHashes.open(cache);
+        check(h3.sha256(a).equals(Hashes.sha256(a)), "a remembered hash is the file's hash");
+        h3.save();
+        check(memoLines(cache) == 1, "a gone file's entry is dropped on save");
+    }
+
+    static void caches() throws Exception {
+        Path cache = Files.createTempDirectory("decaf-island-caches");
+        String key = "k".repeat(64);
+        check(LaunchIsland.cachedClosed(cache, key) == null, "no outcome yet");
+        LaunchIsland.storeOutcome(cache, key, "{\"status\":\"OPEN\",\"reasons\":[]}");
+        check(LaunchIsland.cachedClosed(cache, key) == null, "an OPEN outcome is not trusted");
+        String closed = "{\"status\":\"CLOSED\",\"reasons\":[\"r\"]}";
+        LaunchIsland.storeOutcome(cache, key, closed);
+        check(closed.equals(LaunchIsland.cachedClosed(cache, key)), "a CLOSED outcome reads back");
+
+        var entries = new LaunchIsland.EntryFiles(cache.resolve("entries"));
+        check(entries.get(key) == null, "no entry record yet");
+        var written = new Island.Cached(List.of("a reason\nover two lines \\ with a backslash"), 7,
+                List.of("net.example.A#m()V", "net.example.B#n(I)Z"));
+        entries.put(key, written);
+        check(written.equals(entries.get(key)), "an entry record reads back as written");
+        Files.writeString(cache.resolve("entries").resolve(key + ".txt"), "decaf island entries 1\nentries x\n");
+        check(entries.get(key) == null, "a damaged entry record is a miss");
+        Files.writeString(cache.resolve("entries").resolve(key + ".txt"), "decaf island entries 1\nopen e\n");
+        check(entries.get(key) == null, "an entry record without its count is a miss");
     }
 }

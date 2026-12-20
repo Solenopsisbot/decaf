@@ -67,12 +67,16 @@ pub(crate) fn declare(
     let resolver = jstring(env, std::env::var(super::real::CLASS_PATH).ok().as_deref())?;
     let configs = crate::jstrings(env, &inputs.config_inputs)?;
     let key = jstring(env, Some(config_key.unwrap_or("")))?;
+    // The running host joins the island's launch key by content, so a Decaf update misses the
+    // island's caches (`LaunchIsland`, "Caches"). Unknown: nothing is cached.
+    let host = std::env::current_exe().ok();
+    let host = jstring(env, host.as_deref().and_then(std::path::Path::to_str))?;
     env.call_static_method(
         LAUNCH_ISLAND,
         "declare",
         concat!(
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
-            "[Ljava/lang/String;Ljava/lang/String;)V"
+            "[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
         ),
         &[
             JValue::Object(&declaration),
@@ -81,6 +85,7 @@ pub(crate) fn declare(
             JValue::Object(&resolver),
             JValue::Object(&configs),
             JValue::Object(&key),
+            JValue::Object(&host),
         ],
     )
     .map(drop)

@@ -398,8 +398,9 @@ The steps (`decaf-hotspot/src/loader/island.rs`, `java/decaf/rt/island/LaunchIsl
 
 Nothing here refuses a launch. A missing cache directory, an unreadable or wrong jar, a missing
 tweaker, a build failure: each closes the island with its reason, and every shape call counts as
-P9 counts it. The woven island classes are not cached. Each server launch builds them again from
-the player's jar, on the player's machine.
+P9 counts it. The woven island classes themselves are never cached: an island that may open is
+woven again from the player's jar on every server start, on the player's machine ("Caches"
+below says what is cached and why the weave is not skipped).
 
 **On the 198-jar pack in a real launch the island is CLOSED** (I2 round 2, cytonic CLI launch).
 The build runs (about 17 s per server start), but the weaver reports that Mixin selection ran a
@@ -409,12 +410,71 @@ others). Mod code also calls Mixin internals during selection (`MixinService.get
 `MixinEnvironment.getActiveTransformer`, `Mixins.registerErrorHandlerClass`), and those calls
 count. `MixinWeaver.start` then marks every target of every kept Mixin uncertain, and the island
 closes on that reason and on each island class in the uncertain set. The Java-only harness
-(`tests/island/run.sh`) has no counting host, so it opens there. A closed island also costs the
-launch something: keeping the island-targeting Mixins adds their game targets to the uncertain
-set, so the shim's copies of `Direction`, `Vec3i`, `AABB` and other island classes count on load
-(10 more counted loads per server start). Opening the island in a real launch needs the
-selection rule narrowed to the plugins whose state is uncertain. `docs/hotspot/mixin.md`'s
-plugin-state rule already attributes state by jar.
+(`tests/island/run.sh`) has no counting host, so it opens there. Opening the island in a real
+launch needs the selection rule narrowed to the plugins whose state is uncertain (lane M1;
+`docs/hotspot/mixin.md`'s plugin-state rule already attributes state by jar).
+
+### What a closed island costs (I2 round 3)
+
+Round 2 measured three costs of a CLOSED island against a launch without one: about 17 s of build
+per server start, about 590 fewer warm rewrite-cache hits, and 10 more counted loads. Round 3
+removes them as follows.
+
+**The shim is no island target** (`MixinWeaver.shimOfIsland`). Island mode keys the weaver's
+uncertain set and its kept targets by binary name. The island's copy of a class and the launch's
+parent shim share that name. Nothing in the launch's own loader ever sees the island's copy:
+`FabricClassLoader` loads only the shim, which no Mixin weaves in either mode (I1 review P2-1;
+without an island those Mixins are left out, and the shim is just as unwoven). So:
+
+- `keptTargets()` leaves island game classes out. H6 reads the shim's plain bytes, so a mod class
+  that names `Direction` was never weave-dependent through it, and its rewrite may be cached
+  again. No real dependency is hidden: island weaves never publish woven bytes to `ClassInputs`
+  (only the launch's `ModClassLoader` does), so no rewrite ever read them.
+- A shim load (`loaded`), and a shim already loaded when selection marks targets uncertain, no
+  longer counts for an island class. That count was about the island copy's Mixins, and the
+  shim's own missing weave still has the bookkeeping it has without an island (`gameTarget`:
+  `filteredGame`, `GameMixins.Missing`, `markTargeted`). The island still reads
+  `uncertain(name)` for its own copy and closes on it.
+
+**A build stops at its first closing reason.** `Island.build` runs the edge scan, the pack pass
+and the per-entry rule only while no reason is recorded. Any reason other than the neighbour rule's
+closes the island whatever follows, so those passes (about 15 s on the 198) only added reasons to
+an island that was closed already. A closed island's report now lists only the reasons found
+before the passes were skipped.
+
+**Caches** (`LaunchIsland`, "Caches"; in the player's island cache only, names and hashes only):
+
+- **The outcome cache** (`outcomes/<key>.json`). Its key is known before Mixin opens: the launch
+  key (config key, side, Decaf's runtime jar and host binary by content, the JVM, and every
+  class-path jar by content, in order), the declaration and the resolver class path. When the
+  last build with that key closed, the launch opens Mixin **without island mode**, exactly as a
+  launch without an island, and builds nothing. A warm start of a closed island is then the base
+  launch plus one small file read and the key's file hashes. A stale CLOSED can only keep the
+  island shut, which is always honest, and any changed input is another key. An OPEN or PARTIAL
+  outcome is never trusted.
+- **The entry cache** (`entries/<key>.txt`, `Island.entryCache`). It holds what the pack pass and
+  the per-entry rule decided, by a key over everything they read (`Island.entryKey`): the launch
+  key, the declaration, the game jar, tweaks, layout, the selection, every woven island class by
+  content, the audit rows, the edge scan's answer, plugins and config inputs. A warm open start
+  skips both passes.
+- **The file-hash memo** (`file-sha256.tsv`, `FileHashes`). The launch key hashes about 550 MB of
+  jars on the 198. A remembered hash follows the host's rule for its own digests
+  (`src/file_digest.rs`): files of 1 MiB or less are hashed every time; a larger file's hash is
+  reused only while its identity stamp (device, inode, size, mtime, ctime, birth time) and a hash
+  of its two 64 KiB ends both match. Entries for files that are gone (Fabric's per-launch
+  nested-jar copies, which are hashed every time) are dropped on save.
+
+**Not cached: the weave of an island that may open.** The weave is the check that every selected
+Mixin applied, and running it through the launch's Mixin also leaves Mixin's own class state as a
+weave leaves it, which later mod weaves may read. Skipping it would trade a second of start time
+for a guess about both.
+
+**Not removable: the cold first start of a closed island.** Mixin's selection runs once, before
+the build, and in island mode it differs from a launch without one: the island-targeting Mixins
+stay selected, so plugins see more `shouldApplyMixin` calls and fewer Mixins are left to H5a.
+Whether the island closes is known only after that selection. So the first start with a given
+launch key still runs island mode (with the shim fixes above, and stopping at the first reason).
+Every later start with the same key is the base launch.
 
 ### The door (`bridge/island.rs`)
 

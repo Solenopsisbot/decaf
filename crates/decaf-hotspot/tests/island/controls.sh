@@ -49,6 +49,14 @@ if grep -q 'ROUTE-REPLAY EXACT' <<<"$out" && grep -q 'ROUTE-PROBE not-an-entry .
 else
   echo "FAIL none: routing replay [$(grep -o 'ROUTE-REPLAY [^;]*' <<<"$out")] probe [$(grep -o 'ROUTE-PROBE.*' <<<"$out")]"; fail=1
 fi
+# I2 round 3: the launch's own class of an island name (the parent shim) is no weave target and
+# its loads do not count for the island copy's Mixins; another uncertain class's load still does.
+probe=$(grep '^shim-probe ' "$base.island")
+if [[ "$probe" =~ ^shim-probe\ kept\ 0\ of\ [1-9][0-9]*\ island-load\ 0\ other-load\ 1$ ]]; then
+  echo "EXACT: $probe"
+else
+  echo "FAIL none: [$probe]"; fail=1
+fi
 echo "none: $(grep -o 'status=[A-Z]*' <<<"$out") key ${key:0:16}, $(grep -c '^reason' "$base.island") reasons"
 
 check() { # control, a regular expression its own reason must match
