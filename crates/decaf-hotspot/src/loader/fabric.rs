@@ -1182,6 +1182,10 @@ fn exact_fabric_mods(
     exact
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prepare_staged's inputs plus the archive guard it owns"
+)]
 fn resolve(
     paths: &[String],
     kind: &str,
