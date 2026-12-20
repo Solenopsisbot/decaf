@@ -80,6 +80,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+pub mod clinit_hooks;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -4943,6 +4944,9 @@ pub struct StdHost {
     root_add_hooks_exposed: bool,
     /// When a built-in registry's miss is exact (`registry_epoch.rs`).
     registry_epoch: registry_epoch::RegistryEpoch,
+    /// What the selected Mixin plan may have changed in game classes' static
+    /// initialization (`clinit_hooks.rs`).
+    clinit_hooks: clinit_hooks::ClinitHooks,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5448,6 +5452,7 @@ impl StdHost {
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
             registry_epoch: Default::default(),
+            clinit_hooks: Default::default(),
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -12159,6 +12164,12 @@ impl Host for StdHost {
             return value;
         }
         self.record(r, None, &[]);
+        // A codec constant of a class the selected Mixin plan targets may not
+        // be vanilla's: counted, with a placeholder that names nothing
+        // (`clinit_hooks.rs`). Ahead of every codec model below.
+        if clinit_hooks::is_codec_descriptor(&r.descriptor) && self.clinit_hooks.hides(&r.owner) {
+            return self.unknown_host_call(r);
+        }
         if let Some(value) = self.rule_category_field(r) {
             return Ok(value);
         }

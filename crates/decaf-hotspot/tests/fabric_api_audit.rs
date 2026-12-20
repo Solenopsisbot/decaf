@@ -2212,6 +2212,63 @@ public class Epoch {
     }
 }
 
+/// F1-A: Fabric API 0.168.0's `IngredientMixin` (fabric-recipe-api-v1)
+/// hooks `Ingredient.<clinit>`: `injectCodec` at TAIL replaces `CODEC` with a
+/// codec that also reads custom ingredients, and two
+/// `@ModifyExpressionValue`s wrap both stream codecs. Game Mixins are never
+/// woven on HotSpot, so the vanilla codec the host used to build for
+/// `Ingredient.CODEC` (`DfuCodecs.buildIngredientCodec`) was a wrong answer
+/// in every Fabric API launch. With the selected plan read after Mixin's
+/// selection (`clinit_hooks.rs`) the read is counted, while a codec constant
+/// of a class no selected Mixin targets (`Identifier.CODEC`) is still
+/// answered. Disabling the gate turns the first count into an answer.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_codec_constant_of_a_hooked_class_is_counted() {
+    if minimal() {
+        return;
+    }
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+public class Codecs {
+    public static void probe() {
+        Object ingredient = net.minecraft.world.item.crafting.Ingredient.CODEC;
+        Object identifier = net.minecraft.resources.Identifier.CODEC;
+        if (ingredient == null || identifier == null) throw new AssertionError("null codec");
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "codecprobe",
+        None,
+        Some(("fx/Codecs.java", source)),
+        json!({"main":["fx.Codecs::probe"]}),
+    );
+    let main = launch_report(&i, w.path(), "codecs", &i.api, &jar, "main");
+    let counted = |needle: &str| -> u64 {
+        main.report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
+            .map(|row| row[1].as_u64().unwrap())
+            .sum()
+    };
+    assert!(
+        counted("net/minecraft/world/item/crafting/Ingredient#CODEC") > 0,
+        "{}",
+        main.report
+    );
+    assert_eq!(
+        counted("net/minecraft/resources/Identifier#CODEC"),
+        0,
+        "{}",
+        main.report
+    );
+}
+
 /// The other side of the loader's plan gate (P6 review P2-1). One more
 /// selected Mixin, here an empty one into a Fabric API class that touches no
 /// registry, changes the plan's hash away from Fabric API 0.168.0's own, and

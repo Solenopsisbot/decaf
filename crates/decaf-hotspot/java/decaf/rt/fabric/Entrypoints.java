@@ -735,6 +735,14 @@ public final class Entrypoints {
         return fabric.weaving.auditRows();
     }
 
+    // F1: JNI reads it once after selection (loader::fabric::Plan::open). A late selection
+    // revokes it through Bridge.gameFileReselected.
+    private static String[] selectedGameHooks() {
+        if (!(Driver.loader instanceof FabricClassLoader fabric)
+                || (auditNeedsWeaver && fabric.weaving == null)) return new String[]{"?"};
+        return fabric.selectedGameHooks();
+    }
+
     // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.
     private static String[] gameFileChanges() {
         if (!(Driver.loader instanceof FabricClassLoader fabric)

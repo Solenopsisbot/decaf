@@ -4567,6 +4567,11 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
+        // A class the selected Mixin plan targets may not store vanilla's
+        // codec (horizon-native-java clinit_hooks.rs): never build it.
+        if self.backend.host().clinit_hooked(owner) {
+            return Ok(false);
+        }
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
@@ -5958,6 +5963,11 @@ impl State {
         if field.desc != "Lcom/mojang/serialization/Codec;" {
             return Ok(());
         }
+        // A counted codec of a class the selected Mixin plan targets may not
+        // carry vanilla's name or shape (clinit_hooks.rs): admit nothing.
+        if self.backend.host().clinit_hooked(field.owner) {
+            return Ok(());
+        }
         // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these four
         // fields are non-null, distinct Codec$2 instances with no overrides.
         let oracle = matches!(
@@ -6603,6 +6613,9 @@ impl State {
                 let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
                     return Ok(None);
                 };
+                if self.backend.host().clinit_hooked(&owner) {
+                    return Ok(None);
+                }
                 if let Some(cached) = self.dfu_static_codecs.get(&(owner.clone(), name.clone())) {
                     return Ok(Some(env.new_local_ref(cached.as_obj())?));
                 }

@@ -345,7 +345,10 @@ final class FabricClassLoader extends ModClassLoader {
             }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
             @Override public void reselecting() {
-                if (checkGameFiles && !reselected) {
+                // Every launch, not only the game-file-effects opt-in: the host's
+                // codec-constant gate (clinit_hooks.rs) read the first selection
+                // and must stop trusting it.
+                if (!reselected) {
                     reselected = true;
                     decaf.rt.Bridge.gameFileReselected();
                 }
@@ -383,6 +386,23 @@ final class FabricClassLoader extends ModClassLoader {
 
     String[] gameFileChanges() {
         return reselected ? new String[]{"?"} : gameFileChanges;
+    }
+
+    /**
+     * F1 (horizon-native-java clinit_hooks.rs): every game class the selected plan may have
+     * changed, read once after selection: the selected Mixins' targets as
+     * {@code Configs.gameFileHooks} selectors ({@code owner} or {@code owner#member}) and the
+     * owners of class-tweaker enum extensions, which add constants to an enum's static
+     * initialization. {@code "?"} when not known. A late reselection revokes it on the Rust side
+     * ({@code Bridge.gameFileReselected}); this answers {@code "?"} after one too.
+     */
+    String[] selectedGameHooks() {
+        if (reselected) return new String[]{"?"};
+        String[] hooks = weaving == null ? new String[0] : weaving.gameFileHooks();
+        if (hooks.length == 1 && "?".equals(hooks[0])) return hooks;
+        var all = new java.util.TreeSet<>(java.util.Arrays.asList(hooks));
+        all.addAll(gameFileTweaks.enums().keySet());
+        return all.toArray(String[]::new);
     }
 
     /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */

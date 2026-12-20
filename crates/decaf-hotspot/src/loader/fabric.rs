@@ -282,6 +282,11 @@ impl Plan {
             .map_err(Clone::clone)
             .and_then(|plan| plan.checked(&self.paths));
         let pinned_facts = crate::bridge::try_with(|s| {
+            // Plugins run mod code while Mixin selects: until the selection is
+            // read below, no codec constant is vanilla's for sure.
+            s.backend
+                .host()
+                .set_clinit_hooks(horizon_native_java::clinit_hooks::ClinitHooks::Unknown);
             s.fabric_api_audit.install(audit);
             s.install_registry_sync(false);
             s.install_root_walk(None);
@@ -388,6 +393,15 @@ impl Plan {
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
+        // The selected plan's game targets, now that every config selected
+        // (clinit_hooks.rs). An unreadable answer leaves the gate unknown.
+        if self.bootstrap_failures.is_empty()
+            && let Ok(selectors) = crate::mixin::strings(env, "selectedGameHooks")
+        {
+            let hooks = horizon_native_java::clinit_hooks::ClinitHooks::from_selectors(&selectors);
+            crate::bridge::try_with(|s| s.backend.host().set_clinit_hooks(hooks))
+                .map_err(|e| format!("installing the selected game hooks: {e:?}"))?;
+        }
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
@@ -1509,6 +1523,11 @@ fn resolve(
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
+    // The bootstrap injectors and the interpreted config plugins below run
+    // before Mixin's selection is known: no codec constant of a game class is
+    // vanilla's for sure (horizon-native-java clinit_hooks.rs). Plan::open
+    // installs the selection once Mixin made it.
+    host.set_clinit_hooks(horizon_native_java::clinit_hooks::ClinitHooks::Unknown);
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
