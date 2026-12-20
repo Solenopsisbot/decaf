@@ -1233,6 +1233,15 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// w1220 P5: an answered call whose real counterpart runs code this session did not run,
+    /// and whose file effects nobody proved, sets the epoch with `call` as its cause. Nothing
+    /// is counted: the call's answer stays what it was. decaf-hotspot calls this for an
+    /// answered `Registry.register` whose Fabric entry-added listeners are not proven
+    /// file-inert (`bridge/registration_effects.rs`).
+    pub fn note_unproven_effect(&mut self, call: &MethodRef) {
+        self.runtime.io_set_epoch(call, crate::runtime::OperandTier::Other);
+    }
+
     /// [`Self::note_counted_call`] for a call whose receiver and operands are already the
     /// interpreter's values (a stream member through the `io` native): the interpreter's own
     /// classification gives the tier, as it would for its own counted call.
@@ -2512,6 +2521,73 @@ mod tests {
         assert_eq!(
             open(host).enter().file_epoch(),
             (true, Some(&(first, OperandTier::Pure)))
+        );
+    }
+
+    /// w1220 P5 stage 1.3: the first-mark ladder records every epoch attempt with its slot,
+    /// the one transition, per-slot member counts, and a direct root mark as such; off, it
+    /// records nothing. One test: the ladder is process-wide (this thread's attempts only).
+    #[test]
+    fn p5_the_epoch_ladder_records_attempts_and_transitions() {
+        use crate::runtime::io_epoch::ladder;
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let first = MethodRef {
+            owner: "demo/P5Ladder".into(),
+            name: "first".into(),
+            descriptor: "()V".into(),
+        };
+        let later = MethodRef {
+            name: "later".into(),
+            ..first.clone()
+        };
+        // Off: nothing is recorded and nothing is handed back.
+        let mut session = open(StdHost::new());
+        session.enter().note_counted_call(&first, OperandTier::Pure);
+        assert!(ladder::take().is_none());
+        ladder::enable_for_this_thread("open");
+        let mut session = open(StdHost::new());
+        {
+            let mut ctx = session.enter();
+            ctx.note_counted_call(&first, OperandTier::Pure);
+            ladder::slot("0");
+            ctx.note_counted_call(&later, OperandTier::Other);
+            ctx.note_counted_call(&later, OperandTier::Other);
+        }
+        let mut direct = open(StdHost::new());
+        ladder::slot("1");
+        direct.enter().mark_path_unknown("/");
+        direct.enter().mark_path_unknown("/");
+        let recorded = ladder::take().expect("enabled");
+        assert!(ladder::take().is_none(), "take stops recording");
+        let first_text = "demo/P5Ladder#first()V".to_owned();
+        let later_text = "demo/P5Ladder#later()V".to_owned();
+        assert_eq!(
+            recorded
+                .transitions
+                .iter()
+                .map(|row| (row.slot.as_str(), row.member.as_str(), row.tier.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("open", first_text.as_str(), "Pure"),
+                ("1", ladder::DIRECT, ""),
+            ]
+        );
+        assert_eq!(recorded.rows.len(), 4, "{:?}", recorded.rows);
+        assert_eq!(
+            recorded
+                .rows
+                .iter()
+                .map(|row| row.already)
+                .collect::<Vec<_>>(),
+            vec![false, true, true, false]
+        );
+        assert_eq!(
+            recorded.by_slot,
+            vec![
+                ("open".to_owned(), vec![(first_text, 1)]),
+                ("0".to_owned(), vec![(later_text, 2)]),
+                ("1".to_owned(), vec![(ladder::DIRECT.to_owned(), 1)]),
+            ]
         );
     }
 

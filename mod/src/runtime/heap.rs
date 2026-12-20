@@ -3796,6 +3796,11 @@ mod tests {
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // w1220 P5: registry ids whose entry-added event escaped, and a counter.
+            "registry_add_hooks",
+            "declaration_omissions",
+            "registration_effects_enforced",
+            "last_registration_counts",
             "game_file_proof",
             // The collection-store generation already covered by saturation.
             "saturated_generation",

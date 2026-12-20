@@ -17,6 +17,9 @@
 use super::*;
 
 pub(crate) const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
+/// w1220 P5: the `registry_add_hooks` entry for a registry whose id could not be read.
+/// Not a valid registry id (no `:`), so no real registry can collide with it.
+const ANY_REGISTRY_HOOKS: &str = "*";
 
 /// A fresh non-defaulted MappedRegistry, the key it stores and the
 /// RegistryBootstrap captured by BuiltInRegistries.LOADERS. The pinned
@@ -58,13 +61,60 @@ impl StdHost {
     pub(crate) fn expose_registry_hooks(&mut self, registry: &Value) {
         if host_registry::is_root_registry(registry) {
             self.root_add_hooks_exposed = true;
-        } else if let Some(row) = self
+            return;
+        }
+        // w1220 P5: by id, for every non-root registry, simple or built in. Two registries
+        // that share an id share the entry: more registrations are treated as listened to,
+        // never fewer. A registry with no readable id exposes the hooks of every registry.
+        self.registry_add_hooks.insert(
+            host_registry::registry_id(registry)
+                .unwrap_or(ANY_REGISTRY_HOOKS)
+                .to_owned(),
+        );
+        if let Some(row) = self
             .simple_registries
             .iter_mut()
             .find(|r| r.registry == *registry)
         {
             row.add_hooks_exposed = true;
         }
+    }
+
+    /// w1220 P5: whether a Fabric entry-added listener may be registered on the registry with
+    /// id `registry`: its event (or one of a registry whose id could not be read) escaped to
+    /// Java. Real Fabric calls every such listener inside `Registry.register`, and the host
+    /// never runs them, so an answered registration there has effects nobody proved.
+    pub fn registry_add_hooks_exposed(&self, registry: &str) -> bool {
+        self.registry_add_hooks.contains(registry)
+            || self.registry_add_hooks.contains(ANY_REGISTRY_HOOKS)
+    }
+
+    /// w1220 P5: [`Self::registry_register`]'s declaration omissions so far
+    /// ([`Self::count_declaration_omission`]).
+    pub fn declaration_omission_count(&self) -> u64 {
+        self.declaration_omissions
+    }
+
+    /// w1220 P5: the embedder marks the file root for every registration whose Fabric effects
+    /// it cannot prove (decaf-hotspot's `bridge/registration_effects.rs`). From now on a
+    /// registration that counted only declaration omissions leaves the epoch to it
+    /// ([`Host::declaration_omissions_only`]).
+    pub fn enforce_registration_effects(&mut self) {
+        self.registration_effects_enforced = true;
+    }
+
+    /// Whether the real Fabric Loader selected this launch's mods
+    /// ([`Self::with_real_fabric_selection`]).
+    pub fn real_fabric_selection_active(&self) -> bool {
+        self.real_fabric_selection
+    }
+
+    /// w1220 P5: count `key` as a declaration omission. `registry_register` calls this only
+    /// once the registration is modelled and recorded: what is missing is part of the typed
+    /// declaration exported to the loader, never Java that did not run in this session.
+    pub(crate) fn count_declaration_omission(&mut self, key: &str) {
+        self.unknown_host_calls.count(key);
+        self.declaration_omissions += 1;
     }
 
     #[cfg(test)]
