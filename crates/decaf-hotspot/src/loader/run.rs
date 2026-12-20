@@ -311,26 +311,32 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 horizon_native_java::epoch_ladder::enable("open");
             }
-            let opened = plan.open(env, &jfacts);
-            // w1220 P5 review (P1-1): selection is done (or failed); the file epoch the
-            // bootstrap pass set before it is set now, where real Fabric's
-            // `Bootstrap.bootStrap()` sets it (`loader/fabric.rs`).
-            bridge::try_with(|s| s.backend.model_context().apply_deferred_file_epoch())
-                .map_err(|e| format!("{e:?}"))?;
-            opened?;
-            if args.fabric_config.declared_tmpdir {
-                verify_tmpdir(env, args.fabric_config.launch.get())?;
-            }
-            // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for the
-            // host's answers and registration verdicts. `?` (not computed, or unknown) hooks
-            // every game member.
-            let hooks = crate::mixin::strings(env, "gameFileChanges")?;
+            let opened = plan.open(env, &jfacts).and_then(|()| {
+                if args.fabric_config.declared_tmpdir {
+                    verify_tmpdir(env, args.fabric_config.launch.get())?;
+                }
+                // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
+                // the host's answers and registration verdicts. `?` (not computed, or unknown)
+                // hooks every game member.
+                let hooks = crate::mixin::strings(env, "gameFileChanges")?;
+                bridge::try_with(|s| {
+                    s.backend
+                        .model_context()
+                        .settle_game_mixin_hooks(Some(hooks))
+                })
+                .map_err(|e| format!("{e:?}"))
+            });
+            // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
+            // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
+            // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
+            // and its registrations' listener verdicts, against the hooks just settled.
             bridge::try_with(|s| {
-                s.backend
-                    .model_context()
-                    .settle_game_mixin_hooks(Some(hooks))
+                let mut context = s.backend.model_context();
+                context.apply_deferred_file_epoch();
+                context.account_pending_registration_effects();
             })
             .map_err(|e| format!("{e:?}"))?;
+            opened?;
             if let Some(proofs) = &args.fabric_config.game_effects {
                 let selection = crate::game_file_effects::selection();
                 let changes = crate::mixin::strings(env, "gameFileChanges")?;

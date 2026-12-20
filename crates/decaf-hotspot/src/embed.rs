@@ -471,10 +471,15 @@ pub fn start_prepared(
     let body = (|| -> Result<_, String> {
         let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
         let opened = plan.open(env, &jfacts);
-        // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch, held across
-        // selection, is set now.
-        bridge::try_with(|s| s.backend.model_context().apply_deferred_file_epoch())
-            .map_err(|e| format!("{e:?}"))?;
+        // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
+        // registrations, held across selection, are accounted now (this path settles no Mixin
+        // hooks, so every game member stays hooked).
+        bridge::try_with(|s| {
+            let mut context = s.backend.model_context();
+            context.apply_deferred_file_epoch();
+            context.account_pending_registration_effects();
+        })
+        .map_err(|e| format!("{e:?}"))?;
         opened?;
 
         let mut ran = 0;
