@@ -4471,6 +4471,19 @@ const ITEM_SUPER_ONLY_SUBCLASSES: [(&str, &str, usize); 3] = [
 
 /// The `Item$Properties` argument index of `owner`'s constructor `descriptor`, if it is one of
 /// [`ITEM_SUPER_ONLY_SUBCLASSES`].
+impl StdHost {
+    /// Count, unanswered, one of the [`ITEM_SUPER_ONLY_SUBCLASSES`] constructors: for an
+    /// embedder that knows a selected game-target mixin names the class, so its 26.3 body is not
+    /// the one that runs. `None` (nothing counted) for any other member.
+    pub fn count_super_only_item_constructor(
+        &mut self,
+        r: &MethodRef,
+    ) -> Option<Result<Value, NativeError>> {
+        (r.name == "<init>" && super_only_item_properties(&r.owner, &r.descriptor).is_some())
+            .then(|| self.unknown_host_call(r))
+    }
+}
+
 fn super_only_item_properties(owner: &str, descriptor: &str) -> Option<usize> {
     ITEM_SUPER_ONLY_SUBCLASSES
         .iter()
@@ -72103,8 +72116,21 @@ mandatory = true
         .unwrap();
         assert_eq!(
             host.unknown_host_calls(),
-            vec![(class_key, 3), (format!("{egg}#<init>{desc}"), 1),]
+            vec![(class_key.clone(), 3), (format!("{egg}#<init>{desc}"), 1),]
         );
+        // An embedder that knows a selected mixin targets the class counts the constructor;
+        // nothing else is counted through this door.
+        let ctor = r14_call(egg, "<init>", &desc);
+        assert!(matches!(
+            host.count_super_only_item_constructor(&ctor),
+            Some(Ok(_))
+        ));
+        assert_eq!(
+            host.unknown_host_calls(),
+            vec![(class_key, 3), (format!("{egg}#<init>{desc}"), 2),]
+        );
+        let item_init = r14_call("net/minecraft/world/item/Item", "<init>", &desc);
+        assert!(host.count_super_only_item_constructor(&item_init).is_none());
         assert!(
             !host
                 .item_property_builders

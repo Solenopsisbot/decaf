@@ -301,6 +301,7 @@ final class Configs {
     final List<GameMixins.Missing> missing = new ArrayList<>();
 
     void gameTarget(String modId, String name, String target) {
+        GameMixins.markTargeted(target);
         if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
                 .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
         Set<String> interfaces = new LinkedHashSet<>();

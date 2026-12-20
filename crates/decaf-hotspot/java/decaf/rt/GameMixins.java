@@ -86,6 +86,29 @@ public final class GameMixins {
         return syncedData.contains(name.replace('/', '.'));
     }
 
+    // Every game class (dotted name) a selected game-target mixin names (Configs.gameTarget, fed
+    // by MixinWeaver.readSelection from Mixin's own selection and by the unwoven config lists).
+    // HotSpot applies none of them, so a value the bridge answers from a class's 26.3 bytecode
+    // is exact only for a class no such mixin targets: wave 1220 P4's models count otherwise.
+    // Only ever grows.
+    private static final Set<String> targeted = ConcurrentHashMap.newKeySet();
+
+    public static void markTargeted(String target) {
+        targeted.add(target.replace('/', '.'));
+    }
+
+    public static boolean targeted(String name) {
+        return targeted.contains(name.replace('/', '.'));
+    }
+
+    // Whether a targeted class's name starts with this one's (nested and anonymous classes
+    // included, as `EntityDataSerializers$1` for `EntityDataSerializers`).
+    public static boolean targetedUnder(String name) {
+        String prefix = name.replace('/', '.');
+        for (String target : targeted) if (target.startsWith(prefix)) return true;
+        return false;
+    }
+
     private static final StackWalker SYNCED_DATA_WALK =
             StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 

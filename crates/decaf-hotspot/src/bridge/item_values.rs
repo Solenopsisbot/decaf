@@ -526,7 +526,49 @@ impl<'l> Call<'l> {
     }
 }
 
+/// Game classes whose 26.3 bytecode `createAttributes`' replay reads directly, besides the
+/// records it builds through their own routes: `ArmorType`'s slot/name table and
+/// `EquipmentSlotGroup.bySlot`'s switch.
+const CREATE_ATTRIBUTES_TABLES: [&str; 3] = [
+    ARMOR_TYPE,
+    GROUP,
+    "net/minecraft/world/entity/EquipmentSlotGroup$1",
+];
+
+/// The vanilla `Item` subclasses whose constructors the host declares as `Item.<init>`
+/// (`horizon_native_java`'s `ITEM_SUPER_ONLY_SUBCLASSES`).
+const SUPER_ONLY_ITEMS: [&str; 3] = [
+    "net/minecraft/world/item/SpawnEggItem",
+    "net/minecraft/world/item/ArrowItem",
+    "net/minecraft/world/item/FoodOnAStickItem",
+];
+
 impl State {
+    /// Whether a selected game-target mixin names any of `classes` (`GameMixins.targeted`, the
+    /// HotSpot launch's own record of Mixin's selection). HotSpot applies none of them, so a
+    /// value answered from such a class's 26.3 bytecode might not be the game's: it is counted.
+    pub(super) fn mixin_targeted(
+        &mut self,
+        env: &mut JNIEnv,
+        classes: &[&str],
+    ) -> Result<bool, Fail> {
+        for class in classes {
+            let name = env.new_string(class)?;
+            let hit = env
+                .call_static_method(
+                    "decaf/rt/GameMixins",
+                    "targeted",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&name)],
+                )?
+                .z()?;
+            if hit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The pinned shim classes, checked once per session (`Carriers.isItemValueSurface`).
     fn item_value_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
         if let Some(known) = self.item_values.surface {
@@ -582,6 +624,18 @@ impl State {
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let owner = r.owner.as_str();
+        // The host declares these constructors from their 26.3 bodies; with a selected mixin on
+        // the class that body is not known to be the one that runs, so the call is counted.
+        if route.is_constructor
+            && SUPER_ONLY_ITEMS.contains(&owner)
+            && self.mixin_targeted(env, &[owner])?
+        {
+            return match self.backend.host().count_super_only_item_constructor(r) {
+                Some(Ok(value)) => Ok(Some(Produced::Value(value, Arc::clone(&route.result)))),
+                Some(Err(error)) => Err(native_fail(error)),
+                None => Ok(None),
+            };
+        }
         if !matches!(
             owner,
             MODIFIER
@@ -604,6 +658,20 @@ impl State {
             return Ok(None);
         }
         if !self.item_value_surface(env)? {
+            return Ok(None);
+        }
+        // Every class whose bytecode this answer stands for: the owner, the default display
+        // that `attributeModifiers()` and the 3-argument entry make, and createAttributes'
+        // tables. A selected game-target mixin on any of them leaves the call to the host,
+        // which counts it.
+        let mut classes = vec![owner];
+        if matches!(owner, DISPLAY | ENTRY) {
+            classes.extend([DISPLAY, DISPLAY_DEFAULT]);
+        }
+        if owner == ARMOR {
+            classes.extend(CREATE_ATTRIBUTES_TABLES);
+        }
+        if self.mixin_targeted(env, &classes)? {
             return Ok(None);
         }
         let args = args.filter(|a| !a.is_null());

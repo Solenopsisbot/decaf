@@ -32,6 +32,22 @@ const SERIALIZER: &str = "net/minecraft/network/syncher/EntityDataSerializer";
 const SERIALIZER_DESC: &str = "Lnet/minecraft/network/syncher/EntityDataSerializer;";
 const DEFINE_ID: &str = "(Ljava/lang/Class;Lnet/minecraft/network/syncher/EntityDataSerializer;)Lnet/minecraft/network/syncher/EntityDataAccessor;";
 const ACCESSOR_CTOR: &str = "(ILnet/minecraft/network/syncher/EntityDataSerializer;)V";
+const ID_REGISTRY: &str = "net/minecraft/util/ClassTreeIdRegistry";
+
+/// `GameMixins.targetedUnder`: a selected game-target mixin names `name` or a class whose name
+/// starts with it (`EntityDataSerializers` and its anonymous serializer classes, for
+/// `EntityDataSerializer`).
+fn targeted_under(env: &mut JNIEnv, name: &str) -> Result<bool, Fail> {
+    let name = env.new_string(name)?;
+    Ok(env
+        .call_static_method(
+            "decaf/rt/GameMixins",
+            "targetedUnder",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&name)],
+        )?
+        .z()?)
+}
 
 pub(crate) enum Call<'l> {
     /// `serializer.createAccessor(id)`, dispatched by the JVM on the mod's own serializer object.
@@ -173,6 +189,15 @@ impl State {
         if !self.entity_data_surface(env)? {
             return Ok(None);
         }
+        // A selected game-target mixin on any class whose 26.3 bytecode these answers stand for
+        // (or on a vanilla serializer, which could override `createAccessor`) leaves the call to
+        // the host, which counts it. For `defineId` that happens below, after the class's pool
+        // is marked unknown.
+        let targeted = self.mixin_targeted(env, &[SYNCHED, ACCESSOR, SERIALIZER, ID_REGISTRY])?
+            || targeted_under(env, SERIALIZER)?;
+        if targeted && owner != SYNCHED {
+            return Ok(None);
+        }
         let args = args.filter(|a| !a.is_null());
         let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
         let desc = r.descriptor.as_str();
@@ -195,7 +220,12 @@ impl State {
             let name = String::from(env.get_string(&name)?).replace('.', "/");
             // From here the real registry takes an id for `class` whatever happens next, so a
             // call not answered leaves its pool unknown.
-            let id = match self.define_data_id(env, &class, &serializer) {
+            let answer = if targeted {
+                Ok(None)
+            } else {
+                self.define_data_id(env, &class, &serializer)
+            };
+            let id = match answer {
                 Ok(Some(id)) => id,
                 other => {
                     self.backend.host().forget_entity_data_ids(&name);

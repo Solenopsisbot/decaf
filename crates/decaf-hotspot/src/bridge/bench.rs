@@ -2678,6 +2678,27 @@ mod tests {
             let tags = read(env, &tool, "repairItems", "net/minecraft/tags/TagKey");
             assert!(tags.is_null());
             with(|s| assert_eq!(s.unknown_count(), 0));
+            // A selected game-target mixin on Filterable: its 26.3 body is no longer known to be
+            // the one that runs, so passThrough is counted (a placeholder), not answered.
+            let target = env.new_string("net.minecraft.server.network.Filterable").unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .unwrap();
+            let counted = env
+                .call_static_method(
+                    filterable,
+                    "passThrough",
+                    format!("(Ljava/lang/Object;)L{filterable};"),
+                    &[JValue::Object(&page)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &counted));
+            with(|s| assert_eq!(s.unknown_count(), 1));
             Ok(())
         })
         .unwrap();
@@ -2782,6 +2803,23 @@ mod tests {
                     let _ = crate::java_error(env);
                 }
                 assert!(!answered, "{class}#{method}");
+            }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            // A selected game-target mixin on EntityDataAccessor: its accessors go to the host.
+            let target = env
+                .new_string("net.minecraft.network.syncher.EntityDataAccessor")
+                .unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .unwrap();
+            let before = with(|s| s.unknown_count() + s.refusals.len());
+            let _ = env.call_method(&accessors[0], "id", "()I", &[]);
+            if env.exception_check().unwrap() {
+                let _ = crate::java_error(env);
             }
             with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
             Ok(())
