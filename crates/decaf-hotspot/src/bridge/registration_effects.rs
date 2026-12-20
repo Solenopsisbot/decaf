@@ -30,7 +30,9 @@
 use super::{
     Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, State, Value, string_value,
 };
-use horizon_native_java::HostKind;
+use crate::bridge::routes::RouteKind;
+use horizon_native_java::{HostKind, MethodRef};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BLOCK_ITEM: &str = "net/minecraft/world/item/BlockItem";
@@ -141,18 +143,36 @@ impl Backend {
     /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
+        self.note_hooked_member(&route.member);
+    }
+
+    /// The hooked-answer note for one game member a native answers outside the routed calls
+    /// (re-check 2, R1-P2-1: `pack_component`, `vanilla_item_key`), or the member a route
+    /// enters ([`Self::note_hooked_route_entry`]). An active game-file proof permits it.
+    pub(super) fn note_hooked_member(&mut self, member: &MethodRef) {
         use horizon_native_java::Host;
         let Some(session) = self.session.as_mut() else {
             return;
         };
         // The cheap test first: most calls of a launch are of game members, but a Mixin-free
         // launch hooks none of them, and a proof lookup formats the member.
-        if !session.host_mut().game_mixin_hooked(&route.member.owner)
-            || self.game_effects.permits(&route.member)
+        if !session.host_mut().game_mixin_hooked(&member.owner) || self.game_effects.permits(member)
         {
             return;
         }
-        session.enter().note_game_mixin_hooked_answer(&route.member);
+        session.enter().note_game_mixin_hooked_answer(member);
+    }
+
+    /// [`Self::note_hooked_member`] for every game member a native's answer stands for, each
+    /// as `owner#name` with its descriptor (a woven handler may sit in any of them).
+    pub(super) fn note_hooked_members(&mut self, members: &[(&str, &str, &str)]) {
+        for (owner, name, descriptor) in members {
+            self.note_hooked_member(&MethodRef {
+                owner: (*owner).into(),
+                name: (*name).into(),
+                descriptor: (*descriptor).into(),
+            });
+        }
     }
 
     /// Before anything can observe the session's files: the file epoch for a registration
@@ -163,6 +183,100 @@ impl Backend {
         }
     }
 }
+
+impl State {
+    /// The entry of every boxed call (`boxed_answer`: `call`, `get_static`, `get_field`): the
+    /// models are bound, the route's kind matches the shim's, and the hooked-answer note runs
+    /// before any answer path (w1220 P5 re-check, R-P1-2). Re-check 2 (R1-P2-2) moved it here
+    /// from `boxed_answer` so its note has a revert proof without a JVM.
+    pub(super) fn enter_boxed_route(
+        &mut self,
+        id: i32,
+        kind: Option<RouteKind>,
+    ) -> Result<Arc<Route>, Fail> {
+        self.ensure_models_bound()?;
+        let route = Arc::clone(self.route(id)?);
+        if kind.is_some_and(|kind| kind != route.kind)
+            || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
+        {
+            return Err(Fail::Refuse("route kind does not match the shim".into()));
+        }
+        self.backend.note_hooked_route_entry(&route);
+        Ok(route)
+    }
+
+    /// The entry of every object-lane call (`lanes.rs`'s `$object`): the models are bound, the
+    /// route has a reference result, and the hooked-answer note runs before any answer path.
+    /// [`Self::enter_boxed_route`]'s twin, for the same reason.
+    pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Arc<Route>, Fail> {
+        self.ensure_models_bound()?;
+        let route = Arc::clone(self.route(id)?);
+        if !route.reference_result() {
+            return Err(Fail::Refuse(
+                "scalar route through reference result entry point".into(),
+            ));
+        }
+        self.backend.note_hooked_route_entry(&route);
+        Ok(route)
+    }
+}
+
+/// w1220 P5 re-check 2 (R1-P2-1): what `pack_component` answers, `WorldVersion.packVersion`
+/// (the 26.3 server's version is a `WorldVersion$Simple`) and the `PackFormat` component it
+/// reads. Each is noted when the native answers ([`Backend::note_hooked_members`]).
+pub(super) const PACK_COMPONENT_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/WorldVersion",
+        "packVersion",
+        "(Lnet/minecraft/server/packs/PackType;)Lnet/minecraft/server/packs/metadata/pack/PackFormat;",
+    ),
+    (
+        "net/minecraft/WorldVersion$Simple",
+        "packVersion",
+        "(Lnet/minecraft/server/packs/PackType;)Lnet/minecraft/server/packs/metadata/pack/PackFormat;",
+    ),
+    (
+        "net/minecraft/server/packs/metadata/pack/PackFormat",
+        "major",
+        "()I",
+    ),
+    (
+        "net/minecraft/server/packs/metadata/pack/PackFormat",
+        "minor",
+        "()I",
+    ),
+];
+
+/// w1220 P5 re-check 2 (R1-P2-1): what `root_stream::vanilla_item_key` answers, the item
+/// registry's `byNameCodec` encode: `wrapAsHolder` (declared by `Registry`, implemented by
+/// `MappedRegistry`), the reference's `key()` and the key's `identifier()`.
+pub(super) const VANILLA_ITEM_KEY_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/core/Registry",
+        "byNameCodec",
+        "()Lcom/mojang/serialization/Codec;",
+    ),
+    (
+        "net/minecraft/core/Registry",
+        "wrapAsHolder",
+        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+    ),
+    (
+        "net/minecraft/core/MappedRegistry",
+        "wrapAsHolder",
+        "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;",
+    ),
+    (
+        "net/minecraft/core/Holder$Reference",
+        "key",
+        "()Lnet/minecraft/resources/ResourceKey;",
+    ),
+    (
+        "net/minecraft/resources/ResourceKey",
+        "identifier",
+        "()Lnet/minecraft/resources/Identifier;",
+    ),
+];
 
 /// w1220 P5 re-check (R-P1-2): whether the `call` native's Java fast paths (`Util.make`,
 /// `ListTag`'s one-call members, `mapOrDefault`), which answer with no bridge state borrowed,
@@ -526,6 +640,22 @@ mod tests {
         const CAUSE: Option<&str> = Some("net/minecraft/resources/ResourceKey#create");
         assert_eq!(lane(None).as_deref(), CAUSE, "unknown changes");
         assert_eq!(lane(Some(Vec::new())), None, "no target at all");
+        // Re-check 2 (R1-P2-2), revert proofs each on its own: dropping the note from
+        // `enter_boxed_route` or `enter_object_lane` leaves that entry's root known.
+        let boxed = |changes: Option<Vec<String>>| {
+            let mut state = state(changes);
+            state.enter_boxed_route(0, None).unwrap();
+            epoch_cause(&mut state)
+        };
+        assert_eq!(boxed(None).as_deref(), CAUSE, "a boxed call");
+        assert_eq!(boxed(Some(Vec::new())), None, "a boxed call, no target");
+        let object = |changes: Option<Vec<String>>| {
+            let mut state = state(changes);
+            state.enter_object_lane(0).unwrap();
+            epoch_cause(&mut state)
+        };
+        assert_eq!(object(None).as_deref(), CAUSE, "an object lane");
+        assert_eq!(object(Some(Vec::new())), None, "an object lane, no target");
         let mut fast = state(None);
         FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
         fast.note_fast_route_entry(0);

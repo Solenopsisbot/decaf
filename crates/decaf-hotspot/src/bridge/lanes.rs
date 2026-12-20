@@ -197,13 +197,8 @@ macro_rules! lane {
 
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
             native_object(&mut env, |s| s.member_text(id), |s, env| {
-                s.ensure_models_bound()?;
-                let route = Arc::clone(s.route(id)?);
-                if !route.reference_result() {
-                    return Err(Fail::Refuse("scalar route through reference result entry point".into()));
-                }
-                // w1220 P5 re-check (R-P1-2): before any answer path.
-                s.backend.note_hooked_route_entry(&route);
+                // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
+                let route = s.enter_object_lane(id)?;
                 let args = [$($arg),*];
                 if route.member.owner == super::FILE_TO_ID {
                     s.check_converter_route(id)?;

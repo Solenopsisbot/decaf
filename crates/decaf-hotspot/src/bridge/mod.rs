@@ -6795,15 +6795,8 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
-        self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
-        if kind.is_some_and(|kind| kind != route.kind)
-            || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
-        {
-            return Err(Fail::Refuse("route kind does not match the shim".into()));
-        }
-        // w1220 P5 re-check (R-P1-2): before any answer path.
-        self.backend.note_hooked_route_entry(&route);
+        // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
+        let route = self.enter_boxed_route(id, kind)?;
         if route.member.owner == STRING_REPRESENTABLE
             && route.member.name == "fromEnum"
             && (!recv.is_null()
@@ -12074,6 +12067,8 @@ extern "system" fn pack_component<'l>(
             };
             // Both packVersion and its component accessor were modelled.
             s.backend.host_calls += 2;
+            s.backend
+                .note_hooked_members(registration_effects::PACK_COMPONENT_MEMBERS);
             Ok(if minor != 0 { sub } else { major })
         },
     )
