@@ -547,7 +547,7 @@ fn clinit_reach(class: &str) -> Option<ClinitReach> {
     if let Some(reach) = crate::runtime::hotspot_api::blocks::game_clinit_reach(class) {
         return Some(reach);
     }
-    let methods: Vec<(&str, &str)> = DECLARED_METHODS
+    let rows: Vec<(&str, &str)> = DECLARED_METHODS
         .lines()
         .filter_map(|line| {
             let mut row = line.split('\t');
@@ -555,7 +555,19 @@ fn clinit_reach(class: &str) -> Option<ClinitReach> {
             Some((row.next()?, row.next()?))
         })
         .collect();
-    (!methods.is_empty()).then(|| ClinitReach::pinned(&methods, SELF_CONSTRUCTING.contains(&class)))
+    if rows.is_empty() {
+        return None;
+    }
+    // `<clinit>` is refused by the rule itself and construction is `instantiates`: a
+    // constructor row would make every Mixin's own (javac) constructor select it.
+    let methods: Vec<(&str, &str)> = rows
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with('<'))
+        .collect();
+    Some(ClinitReach::pinned(
+        &methods,
+        SELF_CONSTRUCTING.contains(&class),
+    ))
 }
 
 /// Whether a value-altering handler's point in `<clinit>` provably misses `field`'s dataflow.
