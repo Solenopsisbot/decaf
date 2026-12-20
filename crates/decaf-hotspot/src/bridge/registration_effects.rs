@@ -444,7 +444,7 @@ mod tests {
     /// registration's only count. `proven`: the item is proven no `BlockItem` for the call, as
     /// [`State::prove_registered_items`] proves it on the boxed path. Answers the counts and
     /// the file epoch's cause, if any. The selected Mixins are settled to none
-    /// (`HostContext::settle_game_mixin_hooks`), so only the registration rules answer.
+    /// (`HostContext::settle_selected_mixins`), so only the registration rules answer.
     fn register_worn(host: StdHost, proven: bool) -> (Vec<(String, usize)>, Option<String>) {
         use horizon_native_java::Host;
         const PROPS: &str = "net/minecraft/world/item/Item$Properties";
@@ -457,10 +457,10 @@ mod tests {
             }])
             .unwrap();
         state.ensure_models_bound().unwrap();
-        state
-            .backend
-            .model_context()
-            .settle_game_mixin_hooks(Some(Vec::new()));
+        state.backend.model_context().settle_selected_mixins(
+            Some(Vec::new()),
+            horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+        );
         let route = Arc::clone(state.route(0).unwrap());
         let item = state.java_object("demo/Item").unwrap();
         let props = state.java_object(PROPS).unwrap();
@@ -574,10 +574,10 @@ mod tests {
         .unwrap();
         state.ensure_models_bound().unwrap();
         if let Some(changes) = changes {
-            state
-                .backend
-                .model_context()
-                .settle_game_mixin_hooks(changes);
+            state.backend.model_context().settle_selected_mixins(
+                changes,
+                horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+            );
         }
         let route = Arc::clone(state.route(0).unwrap());
         let args = if field {
@@ -659,10 +659,10 @@ mod tests {
             }])
             .unwrap();
             state.ensure_models_bound().unwrap();
-            state
-                .backend
-                .model_context()
-                .settle_game_mixin_hooks(changes);
+            state.backend.model_context().settle_selected_mixins(
+                changes,
+                horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+            );
             state
         };
         let lane = |changes: Option<Vec<String>>| {
@@ -727,13 +727,16 @@ mod tests {
         state.ensure_models_bound().unwrap();
         let [zero, x, one] = [0, 1, 2].map(|id| Arc::clone(state.route(id).unwrap()));
         // The receiver, made while no selected Mixin hooks anything.
-        state
-            .backend
-            .model_context()
-            .settle_game_mixin_hooks(Some(Vec::new()));
+        state.backend.model_context().settle_selected_mixins(
+            Some(Vec::new()),
+            horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+        );
         let vector = state.backend.dispatch(&zero, None, &[], &[]).unwrap();
         assert_eq!(epoch_cause(&mut state), None);
-        state.backend.model_context().settle_game_mixin_hooks(None);
+        state.backend.model_context().settle_selected_mixins(
+            None,
+            horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+        );
         state.backend.note_hooked_route_entry(&x);
         let answer = state.backend.dispatch(&x, Some(&vector), &[], &[]).unwrap();
         assert_eq!(answer, Value::Float(0.0));

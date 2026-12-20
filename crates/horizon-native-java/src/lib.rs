@@ -72895,13 +72895,13 @@ mandatory = true
     /// which the registration verdicts and the omission exemption still answer
     /// (`game_mixin_hooks.rs`).
     fn p5_mixin_free(host: &mut StdHost) {
-        host.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::Known(Default::default());
+        host.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::known(Default::default());
     }
 
     /// w1220 P5 review: a selected Mixin targets game class `class`.
     fn p5_hooked(host: &mut StdHost, class: &str) {
         host.game_mixin_hooks =
-            crate::game_mixin_hooks::GameMixinHooks::Known([class.to_owned()].into());
+            crate::game_mixin_hooks::GameMixinHooks::known([class.to_owned()].into());
     }
 
     /// Reviewer test (P1-2): a registration recorded before the embedder enforces still gets
@@ -73052,11 +73052,11 @@ mandatory = true
         );
         let block = [String::from("net/minecraft/world/level/block/Block")];
         assert!(
-            answer(true, GameMixinHooks::Known(block.into())).io_file_unknown("/"),
+            answer(true, GameMixinHooks::known(block.into())).io_file_unknown("/"),
             "any game target hooks every game member"
         );
         assert!(
-            !answer(true, GameMixinHooks::Known(Default::default())).io_file_unknown("/"),
+            !answer(true, GameMixinHooks::known(Default::default())).io_file_unknown("/"),
             "no game target"
         );
         assert!(

@@ -320,20 +320,18 @@ pub(crate) fn run<'vm>(
                 // w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, for
                 // the host's answers and registration verdicts. `?` (not computed, or unknown)
                 // hooks every game member.
-                let hooks = crate::mixin::strings(env, "gameFileChanges")?;
-                bridge::try_with(|s| {
-                    s.backend
-                        .model_context()
-                        .settle_game_mixin_hooks(Some(hooks))
-                })
-                .map_err(|e| format!("{e:?}"))
+                crate::mixin::strings(env, "gameFileChanges")
             });
+            // The selected plan's one install (F1 review P2-3): both views settle together.
+            let selected = crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
+            let changes = opened.as_ref().ok().cloned();
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
             // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
             // accounted now, before slot 0: the file epoch it set (`loader/fabric.rs` held it)
             // and its registrations' listener verdicts, against the hooks just settled.
             bridge::try_with(|s| {
                 let mut context = s.backend.model_context();
+                context.settle_selected_mixins(changes, selected);
                 context.apply_deferred_file_epoch();
                 context.account_pending_registration_effects();
             })

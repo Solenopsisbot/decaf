@@ -88,21 +88,49 @@
 //! with a Mixin) answers as before; what it remembers is never read.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Bumped by every late Mixin reselection: a [`ClinitHooks::Known`] from an
-/// older generation is stale.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// Mixin selected again after the plan's selection was read (a mod class
-/// loaded a config late). Every installed selection becomes unknown.
-pub fn revoke() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+/// The selection generation, bumped by every late Mixin reselection: a
+/// selection read at an older generation is stale. One counter for every view
+/// of the selected plan: [`ClinitHooks::Known`] here and
+/// `game_mixin_hooks::GameMixinHooks::Known` (F1 review P2-3: one install, one
+/// revocation). Process-wide, because the reselection native has no host to
+/// reach; per test thread in unit tests, so a test that revokes can't turn
+/// another test's selection stale.
+#[cfg(not(test))]
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Tests that assert a [`ClinitHooks::Known`] hides nothing hold this, and so
-/// does the test that calls [`revoke`]: the generation is process-wide and the
-/// test harness runs tests in parallel.
+/// The current selection generation (see [`GENERATION`]).
+#[cfg(not(test))]
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The current selection generation (see [`GENERATION`]).
+#[cfg(test)]
+pub(crate) fn generation() -> u64 {
+    GENERATION.with(std::cell::Cell::get)
+}
+
+/// Mixin selected again after the plan's selection was read (a mod class
+/// loaded a config late). Every installed selection becomes unknown: the
+/// codec gate's and the host's game-Mixin hooks alike.
+#[cfg(not(test))]
+pub fn revoke() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`revoke`] for this test thread (see [`GENERATION`]).
+#[cfg(test)]
+pub fn revoke() {
+    GENERATION.with(|g| g.set(g.get() + 1));
+}
+
+/// Kept for the tests that held it while the generation was process-wide in
+/// tests too; harmless now that it is per thread.
 #[cfg(test)]
 pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -145,7 +173,7 @@ impl ClinitHooks {
         }
         Self::Known {
             owners,
-            generation: GENERATION.load(Ordering::SeqCst),
+            generation: generation(),
         }
     }
 
@@ -155,7 +183,7 @@ impl ClinitHooks {
             Self::NotApplicable => false,
             Self::Unknown => true,
             Self::Known { owners, generation } => {
-                *generation != GENERATION.load(Ordering::SeqCst) || owners.contains(owner)
+                *generation != self::generation() || owners.contains(owner)
             }
         }
     }

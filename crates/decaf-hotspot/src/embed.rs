@@ -471,11 +471,15 @@ pub fn start_prepared(
     let body = (|| -> Result<_, String> {
         let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
         let opened = plan.open(env, &jfacts);
+        // The selected plan's one install, as `loader::run` (F1 review P2-3). This path
+        // computes no Mixin-changed member set, so every game member stays hooked (`None`);
+        // the codec gate still reads the selection.
+        let selected = crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
         // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
-        // registrations, held across selection, are accounted now (this path settles no Mixin
-        // hooks, so every game member stays hooked).
+        // registrations, held across selection, are accounted now.
         bridge::try_with(|s| {
             let mut context = s.backend.model_context();
+            context.settle_selected_mixins(None, selected);
             context.apply_deferred_file_epoch();
             context.account_pending_registration_effects();
         })
@@ -1663,10 +1667,10 @@ mod tests {
             let mut state =
                 bridge::State::try_new(StdHost::default().with_real_fabric_selection(), facts)
                     .unwrap();
-            state
-                .backend
-                .model_context()
-                .settle_game_mixin_hooks(changes);
+            state.backend.model_context().settle_selected_mixins(
+                changes,
+                horizon_native_java::clinit_hooks::ClinitHooks::NotApplicable,
+            );
             let _installation = bridge::install(state);
             let event = GameEvent::ServerTickStart;
             let listeners: Vec<_> = (0..listeners)

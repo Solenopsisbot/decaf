@@ -190,6 +190,28 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
+/// The codec gate's view of the selected plan (`clinit_hooks.rs`), read once Mixin selected
+/// every config: the selected Mixins' targets and the class tweaker's enum extensions
+/// (`FabricClassLoader.selectedGameHooks`). Unknown when the launch didn't open, when a
+/// bootstrap failed (the selection may be partial), or when the answer can't be read. The
+/// launchers hand it to `HostContext::settle_selected_mixins`, the plan's one install, next to
+/// the host's game-Mixin hooks (F1 review P2-3).
+pub(crate) fn selected_clinit_hooks(
+    env: &mut JNIEnv,
+    plan: &Plan,
+    opened: bool,
+) -> horizon_native_java::clinit_hooks::ClinitHooks {
+    use horizon_native_java::clinit_hooks::ClinitHooks;
+    let selectors = if opened && plan.bootstrap_failures.is_empty() {
+        crate::mixin::strings(env, "selectedGameHooks").ok()
+    } else {
+        None
+    };
+    selectors.map_or(ClinitHooks::Unknown, |selectors| {
+        ClinitHooks::from_selectors(&selectors)
+    })
+}
+
 impl Plan {
     pub(crate) fn matches_production_client(
         &self,
@@ -393,22 +415,6 @@ impl Plan {
         .map_err(|_| crate::java_error(env))?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
-        // The selected plan's game targets, now that every config selected
-        // (clinit_hooks.rs). A failed selection or an unreadable answer
-        // settles the gate unknown. Settling also counts each codec constant
-        // the resolve-time pass answered for a class the selection hides
-        // (F1 review P2-2).
-        use horizon_native_java::clinit_hooks::ClinitHooks;
-        let selectors = if self.bootstrap_failures.is_empty() {
-            crate::mixin::strings(env, "selectedGameHooks").ok()
-        } else {
-            None
-        };
-        let hooks = selectors.map_or(ClinitHooks::Unknown, |selectors| {
-            ClinitHooks::from_selectors(&selectors)
-        });
-        crate::bridge::try_with(|s| s.backend.host().settle_clinit_hooks(hooks))
-            .map_err(|e| format!("installing the selected game hooks: {e:?}"))?;
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
