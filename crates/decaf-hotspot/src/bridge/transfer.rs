@@ -292,7 +292,9 @@ impl State {
                 return Ok(Some(Produced::GlobalObject(record)));
             }
             return Ok(Some(Produced::Transfer(Call::Colors(colors::Call::Dyed(
-                value, items,
+                value,
+                items,
+                "Lnet/minecraft/world/item/Item;",
             )))));
         }
         Ok(Some(Produced::Value(value, Arc::clone(&route.result))))

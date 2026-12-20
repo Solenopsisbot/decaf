@@ -210,6 +210,16 @@ pub(crate) fn server_value(marker: String) -> Value {
     Value::Ref(Some(marker))
 }
 
+/// [`server_value`] for the object a game `public static final` field holds (`root` names it,
+/// `BlockPos.ZERO`): the same value, plus the provenance that makes every read of that field one
+/// Java object ([`HostRef::with_static_root`]). A marker that is no handle stays text.
+pub(crate) fn static_server_value(marker: String, root: &'static str) -> Value {
+    match server_value(marker) {
+        Value::Host(handle) => Value::Host(handle.with_static_root(root)),
+        other => other,
+    }
+}
+
 /// Whether every object of `class` the runtime hands out is a game handle
 /// (#156 P16d: the client's classes), so a `String` is never one: a cast of
 /// one throws Java's CCE.

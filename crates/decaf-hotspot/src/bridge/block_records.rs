@@ -1,6 +1,6 @@
 //! Static record graph captured in a JDK 25 run of vanilla 26.3 after bootstrap.
 //! Each edge names a public static final field found by **identity**, including
-//! WoodType.setType. The names are interned string constants. Only the four
+//! WoodType.setType. The names are interned string constants. Only the five
 //! canonical constructors (plain field stores in javap) may restore components.
 //! No registry enumeration, custom type registration or codec is inferred.
 use super::*;
@@ -41,6 +41,13 @@ const SET_FIELDS: Fields = &[
     ("buttonClickOff", EVENT),
     ("buttonClickOn", EVENT),
 ];
+// w1220-p1: 26.3 `BlockItemTagId` (javap: canonical constructor `block`, `item` plain stores;
+// accessors plain getfield). `BlockItemTags.<NAME>` is `BlockItemTagId.create(...)` of two
+// interned `TagKey`s (offline capture), so a restored record holds the host's pinned keys.
+const TAG_ID: &str = "net/minecraft/tags/BlockItemTagId";
+const TAG_IDS: &str = "net/minecraft/tags/BlockItemTags";
+const TAG_KEY: &str = "net/minecraft/tags/TagKey";
+const TAG_FIELDS: Fields = &[("block", TAG_KEY), ("item", TAG_KEY)];
 const WOOD_FIELDS: Fields = &[
     ("name", STRING),
     ("setType", SET),
@@ -142,12 +149,70 @@ impl Wood {
 
 pub(crate) enum Read {
     Wood(Wood),
-    Copper { blocks: Vec<Value>, session: u64 },
+    Copper {
+        blocks: Vec<Value>,
+        session: u64,
+    },
+    /// `BlockItemTags.<name>`: its two interned keys in component order.
+    TagId {
+        name: &'static str,
+        keys: [Value; 2],
+        session: u64,
+    },
 }
+
+/// Restore one `BlockItemTags` record: encode the two pinned keys, run the canonical
+/// constructor (whose route stores them, below) and pin the record as the field's only value.
+fn tag_id<'l>(
+    env: &mut JNIEnv<'l>,
+    name: &'static str,
+    keys: [Value; 2],
+    session: u64,
+) -> Result<JObject<'l>, Fail> {
+    let mut components = Vec::with_capacity(2);
+    for key in keys {
+        components.push(retrying(env, |state, env| {
+            if state.session_id != session {
+                return Err(Fail::Refuse("tag record changed session".into()));
+            }
+            let object = state.encode_value(env, key.clone(), &descriptor(TAG_KEY))?;
+            if !state.is_instance_of(env, &object, TAG_KEY)? {
+                return Err(Fail::Refuse("wrong tag record component class".into()));
+            }
+            Ok(object)
+        })?);
+    }
+    let args: Vec<_> = components.iter().map(JValue::Object).collect();
+    let record = env.new_object(TAG_ID, constructor(TAG_FIELDS), &args)?;
+    retrying(env, |state, env| {
+        if state.session_id != session {
+            return Err(Fail::Refuse("tag record changed session".into()));
+        }
+        let key = (TAG_IDS, name);
+        if let Some(id) = state.block_record_roots.get(&key) {
+            return Ok(env.new_local_ref(state.session_pins[id].as_obj())?);
+        }
+        let object = state.decode_value(env, &record, "Ljava/lang/Object;")?;
+        let id = state
+            .handles
+            .id(&object)
+            .filter(|_| java_allocated(&object))
+            .ok_or_else(|| Fail::Refuse("unlinked tag record".into()))?;
+        state.pin_for_session(env, id, &record)?;
+        state.block_record_roots.insert(key, id);
+        Ok(env.new_local_ref(&record)?)
+    })
+}
+
 impl Read {
     pub(super) fn run<'l>(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         let (blocks, session) = match self {
             Self::Wood(wood) => return wood.run(env),
+            Self::TagId {
+                name,
+                keys,
+                session,
+            } => return tag_id(env, name, keys, session),
             Self::Copper { blocks, session } => (blocks, session),
         };
         let mut groups = Vec::new();
@@ -226,6 +291,8 @@ impl State {
             GROUP => (GROUP, GROUP_FIELDS),
             SET => (SET, SET_FIELDS),
             WOOD => (WOOD, WOOD_FIELDS),
+            TAG_ID => (TAG_ID, TAG_FIELDS),
+            TAG_IDS => (TAG_IDS, TAG_FIELDS),
             _ => return Ok(None),
         };
         if !self.facts.pinned_fabric_surface()
@@ -233,10 +300,10 @@ impl State {
             || !env
                 .call_static_method(
                     "decaf/rt/Carriers",
-                    if matches!(owner, SET | WOOD) {
-                        "isWoodSurface"
-                    } else {
-                        "isCopperSurface"
+                    match owner {
+                        SET | WOOD => "isWoodSurface",
+                        TAG_ID | TAG_IDS => "isBlockItemTagSurface",
+                        _ => "isCopperSurface",
                     },
                     "()Z",
                     &[],
@@ -267,6 +334,26 @@ impl State {
             self.backend.host_calls += 1;
             return Ok(Some(Produced::BlockRecord(Read::Copper {
                 blocks,
+                session: self.session_id,
+            })));
+        }
+        if route.kind == RouteKind::StaticField
+            && owner == TAG_IDS
+            && recv.is_null()
+            && arity == 0
+            && r.descriptor == descriptor(TAG_ID)
+            && self.routes.fact_static_field(owner, &r.name, &r.descriptor)
+            && let Some((name, block, item)) = StdHost::block_item_tag(&r.name)
+        {
+            self.backend.host_calls += 1;
+            if let Some(id) = self.block_record_roots.get(&(owner, name)) {
+                return Ok(Some(Produced::GlobalObject(
+                    env.new_local_ref(self.session_pins[id].as_obj())?,
+                )));
+            }
+            return Ok(Some(Produced::BlockRecord(Read::TagId {
+                name,
+                keys: [block, item],
                 session: self.session_id,
             })));
         }
@@ -307,7 +394,7 @@ impl State {
         let Some(object) = receiver else {
             return Ok(None);
         };
-        if owner == BLOCKS
+        if matches!(owner, BLOCKS | TAG_IDS)
             || route.kind != RouteKind::Virtual
             || !java_allocated(object)
             || !self.is_instance_of(env, recv, owner)?

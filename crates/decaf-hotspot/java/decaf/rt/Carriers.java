@@ -386,6 +386,21 @@ public final class Carriers {
         }
     }
 
+    // w1220-p1: the 26.3 BlockItemTags statics and their BlockItemTagId record, from the
+    // pinned fdcd7c055 shims. The record's canonical constructor is plain field stores
+    // (javap of the 26.3 class), so block_records.rs may restore its two components.
+    static boolean isBlockItemTagSurface() {
+        try {
+            var tags = load("net/minecraft/tags/BlockItemTags");
+            var id = load("net/minecraft/tags/BlockItemTagId");
+            return isShim(tags) && isShim(id) && id.isRecord()
+                    && pinnedClass(tags, "317a8b7c4a95c187939db3c4a650930415cd6355a645ec1331847f2f3fdb16d3")
+                    && pinnedClass(id, "6846591fd3fefbb1433833aa80d0dc9810ccd90081b0c2f044a6c38015dd7882");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Match the class the host inspected to the defining loader and
     // resource. A plain classpath launch has no mod loader.
     static boolean isPropertyEnum(Class<?> type, String digest) {

@@ -35,6 +35,9 @@ struct Slot {
 enum Identity {
     Key(HostRef),
     Origin(HostKind, u64),
+    /// A game static's own object (`BlockPos.ZERO`, [`HostRef::static_root`]): one per root,
+    /// never shadowed by an equal value from another producer.
+    Static(HostKind, &'static str),
 }
 
 /// [`Identity`] borrowed from a handle, so a lookup clones nothing.
@@ -42,10 +45,14 @@ enum Identity {
 enum View<'a> {
     Key(&'a HostRef),
     Origin(HostKind, u64),
+    Static(HostKind, &'static str),
 }
 
 impl<'a> View<'a> {
     fn of(handle: &'a HostRef) -> Self {
+        if let Some(root) = handle.static_root() {
+            return Self::Static(handle.kind(), root);
+        }
         if !handle.canonical()
             && (matches!(
                 handle.kind(),
@@ -71,6 +78,7 @@ impl From<&HostRef> for Identity {
         match View::of(handle) {
             View::Key(handle) => Self::Key(handle.clone()),
             View::Origin(kind, origin) => Self::Origin(kind, origin),
+            View::Static(kind, root) => Self::Static(kind, root),
         }
     }
 }
@@ -86,6 +94,7 @@ impl Lookup for Identity {
         match self {
             Self::Key(handle) => View::Key(handle),
             Self::Origin(kind, origin) => View::Origin(*kind, *origin),
+            Self::Static(kind, root) => View::Static(*kind, root),
         }
     }
 }
@@ -293,6 +302,51 @@ impl Handles {
             _ => {}
         }
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod static_root_tests {
+    use super::*;
+    use horizon_native_java::{Host, MethodRef, StdHost};
+
+    fn zero(host: &mut StdHost) -> Value {
+        host.get_static(&MethodRef {
+            owner: "net/minecraft/core/BlockPos".into(),
+            name: "ZERO".into(),
+            descriptor: "Lnet/minecraft/core/BlockPos;".into(),
+        })
+        .unwrap()
+    }
+
+    /// w1220-p1: every `BlockPos.ZERO` read finds the slot of the first one, and an equal
+    /// position from another producer neither finds it nor replaces it.
+    #[test]
+    fn a_static_root_has_its_own_slot() {
+        let mut host = StdHost::new();
+        let (first, second) = (zero(&mut host), zero(&mut host));
+        let (Value::Host(a), Value::Host(b)) = (&first, &second) else {
+            panic!("{first:?}");
+        };
+        assert_eq!(a.static_root(), Some("BlockPos.ZERO"));
+        assert_eq!(a.same_object(b), Some(true));
+        assert!(host.is_strongly_reachable_handle(a));
+        let fresh = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/0,0,0"));
+        let Value::Host(f) = &fresh else {
+            unreachable!()
+        };
+        // Equal by fields, `==` unknown: never claimed as ZERO, never as a fresh object.
+        assert_eq!(first, fresh);
+        assert_eq!(a.same_object(f), None);
+        let mut handles = Handles::default();
+        handles.insert(5, first.clone(), false);
+        assert_eq!(handles.id(&second), Some(5));
+        assert_eq!(handles.id(&fresh), None);
+        handles.insert(6, fresh.clone(), false);
+        assert_eq!(handles.id(&second), Some(5));
+        assert_eq!(handles.id(&fresh), Some(6));
+        assert_eq!(handles.remove(6), Some(fresh));
+        assert_eq!(handles.id(&second), Some(5));
     }
 }
 
