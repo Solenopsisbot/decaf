@@ -113,9 +113,11 @@ public final class GameMixins {
         todo.add(object.getClass());
         while (!todo.isEmpty()) {
             Class<?> type = todo.poll();
-            if (type == null || !seen.add(type)) continue;
+            if (!seen.add(type)) continue;
             if (targeted.contains(type.getName())) return true;
-            todo.add(type.getSuperclass());
+            // ArrayDeque refuses null: Object and interfaces have no superclass.
+            Class<?> parent = type.getSuperclass();
+            if (parent != null) todo.add(parent);
             for (Class<?> face : type.getInterfaces()) todo.add(face);
         }
         return false;

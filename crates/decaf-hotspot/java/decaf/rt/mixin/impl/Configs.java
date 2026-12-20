@@ -330,6 +330,8 @@ final class Configs {
 
     private static final String ACCESSOR = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
     private static final String INVOKER = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
+    // Only drops the accessed field's `final` for a setter accessor: no existing member changes.
+    private static final String MUTABLE = "Lorg/spongepowered/asm/mixin/Mutable;";
 
     /**
      * Whether a game-target mixin only adds accessor and invoker members to its targets, so it
@@ -337,7 +339,8 @@ final class Configs {
      * stays out of {@code GameMixins.targeted}). Strict: the mixin is an interface with no
      * superinterfaces (a default inherited through one could take over a dispatch) and no
      * fields, and each method is abstract or static (no default bodies) and annotated
-     * {@code @Accessor} or {@code @Invoker}, with no other Mixin annotation. An empty interface
+     * {@code @Accessor} or {@code @Invoker}, with no other Mixin annotation than {@code @Mutable}
+     * (which only drops the accessed field's {@code final}). An empty interface
      * (friendsandfoes' {@code SpawnEggItemAccessor}) only adds itself. Anything else, or
      * a class that can't be read, counts as a mixin that changes its targets.
      */
@@ -357,6 +360,7 @@ final class Configs {
             for (var annotation : annotations) {
                 String type = annotation.className().stringValue();
                 if (type.equals(ACCESSOR) || type.equals(INVOKER)) generated = true;
+                else if (type.equals(MUTABLE)) continue;
                 else if (type.startsWith("Lorg/spongepowered/") || type.startsWith("Lcom/llamalad7/")) return false;
             }
             if (!generated) return false;
