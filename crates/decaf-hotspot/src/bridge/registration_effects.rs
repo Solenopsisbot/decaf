@@ -342,20 +342,31 @@ mod tests {
         }
     }
 
-    /// w1220 P5 review (P2-1): `ResourceKey.create`, answered by the model through a static
-    /// route with nothing counted, after the selected Mixins were settled to `changes`
-    /// (`None`: never settled). Answers the file epoch's cause.
-    fn create_key(changes: Option<Option<Vec<String>>>) -> Option<String> {
+    /// w1220 P5 review (P2-1): one game answer with nothing counted, after the selected Mixins
+    /// were settled to `changes` (`None`: never settled): `ResourceKey.create` through a static
+    /// route (the model session's runtime answers it), or, with `field`, `Registries.ITEM`
+    /// through a static-field route (the host door: no runtime frame). Answers the file epoch's
+    /// cause.
+    fn answer(field: bool, changes: Option<Option<Vec<String>>>) -> Option<String> {
         use horizon_native_java::Host;
         const CREATE: &str = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;";
+        const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+        let spec = if field {
+            RouteSpec {
+                kind: RouteKind::StaticField,
+                member: member("net/minecraft/core/registries/Registries", "ITEM", KEY),
+            }
+        } else {
+            RouteSpec {
+                kind: RouteKind::Static,
+                member: member("net/minecraft/resources/ResourceKey", "create", CREATE),
+            }
+        };
         let mut state = State::new(
             StdHost::new().with_real_fabric_selection(),
             Facts::default(),
         )
-        .with_routes([RouteSpec {
-            kind: RouteKind::Static,
-            member: member("net/minecraft/resources/ResourceKey", "create", CREATE),
-        }])
+        .with_routes([spec])
         .unwrap();
         state.ensure_models_bound().unwrap();
         if let Some(changes) = changes {
@@ -365,19 +376,23 @@ mod tests {
                 .settle_game_mixin_hooks(changes);
         }
         let route = Arc::clone(state.route(0).unwrap());
-        let items = state
-            .host()
-            .get_static(&member(
-                "net/minecraft/core/registries/Registries",
-                "ITEM",
-                "Lnet/minecraft/resources/ResourceKey;",
-            ))
-            .unwrap();
-        let id = Value::Host(HostRef::new(HostKind::Identifier, "demo:key"));
-        state
-            .backend
-            .dispatch(&route, None, &[items, id], &[])
-            .unwrap();
+        let args = if field {
+            vec![]
+        } else {
+            let items = state
+                .host()
+                .get_static(&member(
+                    "net/minecraft/core/registries/Registries",
+                    "ITEM",
+                    KEY,
+                ))
+                .unwrap();
+            vec![
+                items,
+                Value::Host(HostRef::new(HostKind::Identifier, "demo:key")),
+            ]
+        };
+        state.backend.dispatch(&route, None, &args, &[]).unwrap();
         assert_eq!(state.host().unknown_host_call_count(), 0);
         epoch_cause(&mut state)
     }
@@ -387,12 +402,14 @@ mod tests {
     /// assertion fails on its own when the arm it covers is reverted.
     #[test]
     fn a_hooked_answer_marks_the_root() {
-        const CAUSE: Option<&str> = Some("net/minecraft/resources/ResourceKey#create");
-        assert_eq!(create_key(None).as_deref(), CAUSE, "never settled");
-        assert_eq!(create_key(Some(None)).as_deref(), CAUSE, "unknown changes");
+        const CREATE: Option<&str> = Some("net/minecraft/resources/ResourceKey#create");
+        const ITEM: Option<&str> = Some("net/minecraft/core/registries/Registries#ITEM");
+        let create_key = |changes| answer(false, changes);
+        assert_eq!(create_key(None).as_deref(), CREATE, "never settled");
+        assert_eq!(create_key(Some(None)).as_deref(), CREATE, "unknown changes");
         assert_eq!(
             create_key(Some(Some(vec!["?".into()]))).as_deref(),
-            CAUSE,
+            CREATE,
             "an unresolved target"
         );
         assert_eq!(
@@ -400,7 +417,7 @@ mod tests {
                 "net/minecraft/world/level/block/Block#<init>".into()
             ])))
             .as_deref(),
-            CAUSE,
+            CREATE,
             "any game target"
         );
         assert_eq!(create_key(Some(Some(Vec::new()))), None, "no target at all");
@@ -408,6 +425,13 @@ mod tests {
             create_key(Some(Some(vec!["demo/ModClass#tick".into()]))),
             None,
             "a mod target only"
+        );
+        // The host door answers without a runtime frame: the bridge's own note marks it.
+        assert_eq!(answer(true, None).as_deref(), ITEM, "a host-door answer");
+        assert_eq!(
+            answer(true, Some(Some(Vec::new()))),
+            None,
+            "no target at all"
         );
     }
 
