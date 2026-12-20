@@ -1432,6 +1432,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = fast_routes(&state.routes);
+    registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
@@ -6731,6 +6732,8 @@ impl State {
         {
             return Err(Fail::Refuse("route kind does not match the shim".into()));
         }
+        // w1220 P5 re-check (R-P1-2): before any answer path.
+        self.backend.note_hooked_route_entry(&route);
         if route.member.owner == STRING_REPRESENTABLE
             && route.member.name == "fromEnum"
             && (!recv.is_null()
@@ -11326,7 +11329,17 @@ extern "system" fn call<'l>(
         && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
         && !SESSION_POISONED.load(Ordering::Acquire)
     {
-        match fast_route(id) {
+        // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
+        // borrow the state, the call takes its route and meets what any other native meets.
+        let fast = fast_route(id).filter(|_| {
+            !registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire)
+                || access(|s| {
+                    s.note_fast_route_entry(id);
+                    Ok(())
+                })
+                .is_ok()
+        });
+        match fast {
             Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
             Some(Fast::MapOrDefault) => {
                 return decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {

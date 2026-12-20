@@ -134,6 +134,10 @@ fn game_file_effects_follow_dispatch_and_keep_the_count() {
                 },
                 crate::game_file_effects::selection(),
             );
+            // w1220 P5 re-check (R-P1-2): the call enters through the route-entry note first,
+            // as every boxed, scalar and fast call does. An active proof leaves it to the
+            // counted rule (revert: dropping `permits` there marks `clean`).
+            state.backend.note_hooked_route_entry(route);
             state.backend.dispatch(route, None, &[], &[]).unwrap();
             assert_eq!(state.host().unknown_host_call_count(), 1, "{name}");
             assert_eq!(

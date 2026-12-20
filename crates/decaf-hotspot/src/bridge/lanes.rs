@@ -94,6 +94,10 @@ pub(super) fn invoke<const N: usize>(
     // A route linked since the model session was built binds now, before the
     // route is read.
     state.ensure_models_bound()?;
+    // w1220 P5 re-check (R-P1-2): before any answer path.
+    if let Some(route) = state.routes.get(id) {
+        state.backend.note_hooked_route_entry(route);
+    }
     if let Some(route) = state.routes.get(id)
         && matches!(
             route.member.owner.as_str(),
@@ -198,6 +202,8 @@ macro_rules! lane {
                 if !route.reference_result() {
                     return Err(Fail::Refuse("scalar route through reference result entry point".into()));
                 }
+                // w1220 P5 re-check (R-P1-2): before any answer path.
+                s.backend.note_hooked_route_entry(&route);
                 let args = [$($arg),*];
                 if route.member.owner == super::FILE_TO_ID {
                     s.check_converter_route(id)?;
