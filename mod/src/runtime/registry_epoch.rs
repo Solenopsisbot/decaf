@@ -13,15 +13,25 @@
 //! The key set is known only while all of these hold, and the epoch closes
 //! for the rest of the run the moment any one fails:
 //!
-//! * The registry's vanilla contents are a complete capture. Only
-//!   `minecraft:block` (`vanilla_blocks.rs`, every `Blocks` field) and
-//!   `minecraft:item` (`vanilla_items.rs`) qualify.
+//! * The registry's vanilla key set is a complete capture: a real
+//!   `BuiltInRegistries.<REGISTRY>.keySet()` taken after `Bootstrap.bootStrap()`
+//!   on Java 25 from the pinned 26.3 server jar. Only `minecraft:block`
+//!   (`vanilla_blocks::is_registered_id`, 1,286 ids) and `minecraft:item`
+//!   (`vanilla_items::is_vanilla_item_id`, 1,658 ids) qualify. A list of a
+//!   content class's fields is *not* a capture: 26.3's `Blocks` registers 408
+//!   blocks through its `ColorCollection` and `WeatheringCopperCollection`
+//!   fields (`minecraft:white_wool`, the beds, the copper chests) that no
+//!   `Block` field names, so absence is read only off the key-set capture
+//!   ([`StdHost::registry_lacks`]), never off the field list.
 //! * The run is a real Fabric selection on the pinned surface. The HotSpot
 //!   bridge opens the epoch ([`StdHost::open_registry_epoch`]) with its
 //!   registry window, and the window closes on any bridge refusal, off-thread
 //!   dispatch or second identity (`SessionLedger::close_registry_window`).
 //!   The interpreter never opens it.
-//! * No call has been counted since the run began. Any counted call may have
+//! * No call has been counted since the run began. This is a latch, not a
+//!   level: [`StdHost::rewind_unknown_calls`] can lower the count again (a
+//!   discarded tooltip probe), so the first counted call it rewinds closes the
+//!   epoch for good ([`StdHost::latch_registry_epoch_counted`]). Any counted call may have
 //!   had registration effects the host did not see: a counted
 //!   `Registry.register`, a Fabric API counted shim, a counted builder's
 //!   `build`, or a game method that would have run a jar callback. This is
@@ -31,12 +41,29 @@
 //! * No `RegistryEntryAddedCallback` event or alias table has escaped
 //!   ([`StdHost::expose_registry_hooks`]) for any registry. A listener on one
 //!   registry can register into another, and the host does not run listeners.
-//! * No selected Mixin targets the registry classes, `BuiltInRegistries`,
-//!   `Bootstrap` or the registry's content class (`Blocks`, `Items`). Such a
-//!   Mixin can change what bootstrap registered or how lookups read the map.
-//!   The check reads the pack's selected targets
-//!   ([`StdHost::pack_mixin_configs`]), so it gates nothing until that map is
-//!   filled on a path.
+//! * The selected Mixin plan cannot have changed what bootstrap registered
+//!   or how a lookup reads the map. On HotSpot this is the loader's gate, not
+//!   this module's: `decaf-hotspot`'s `Plan::open` opens the epoch only when
+//!   the pack's whole selected plan hashes to Fabric API 0.168.0's own
+//!   (`root_plan`, pinned by a launch test there). Fabric API's own plan *does*
+//!   target these classes, and each target is sound for its own reason:
+//!   - `fabric-registry-sync-v0` 8.0.7 `MappedRegistryMixin` redirects the
+//!     id passed to `get`/`getValue`/`containsKey` (and the `ResourceKey`
+//!     forms) through its alias table. The table is empty unless something
+//!     calls `addAlias`: across all of Fabric API's nested jars only
+//!     `FabricRegistry` and the Mixin itself name it. A mod's `addAlias`
+//!     call closes the epoch ([`StdHost::expose_registry_hooks`] from
+//!     `invoke_instance`), and if it ever reached the host some other way it
+//!     would be an unmodelled call, which counts. If a future pack could fill
+//!     the table without either, its plan must not open the epoch.
+//!   - `BlocksMixin`, `BootstrapMixin`, `BuiltInRegistriesMixin` and the
+//!     registry-sync freeze hooks: the bootstrap pass counts them today, and
+//!     a count closes the epoch. Work that runs or proves any of them instead
+//!     must show it registers nothing the host does not observe.
+//!
+//!   The interpreter-fed check here ([`StdHost::pack_mixin_configs`] on the
+//!   registry classes, `BuiltInRegistries`, `Bootstrap`, `Blocks`, `Items`) is
+//!   defence in depth: that map is empty on the HotSpot launch.
 //! * The run is not on NeoForge's game classes.
 //!
 //! Presence never needs the epoch. An observed row or a captured vanilla
@@ -48,10 +75,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::runtime::{Host, StdHost};
 
-/// The registries whose complete vanilla key set the host captured.
-const COMPLETE: &[(&str, &str)] = &[
-    ("minecraft:block", "net/minecraft/world/level/block/Blocks"),
-    ("minecraft:item", "net/minecraft/world/item/Items"),
+/// The registries whose complete vanilla key set the host captured: the
+/// registry id, its content class, and the captured `keySet()` membership.
+const COMPLETE: &[(&str, &str, fn(&str) -> bool)] = &[
+    (
+        "minecraft:block",
+        "net/minecraft/world/level/block/Blocks",
+        crate::runtime::vanilla_blocks::is_registered_id,
+    ),
+    (
+        "minecraft:item",
+        "net/minecraft/world/item/Items",
+        crate::runtime::vanilla_items::is_vanilla_item_id,
+    ),
 ];
 
 /// Classes a selected Mixin must not target while the epoch answers absence
@@ -75,6 +111,9 @@ pub(crate) struct RegistryEpoch {
     /// A `RegistryEntryAddedCallback` event or alias table escaped for some
     /// registry.
     hooks_exposed: bool,
+    /// A counted call was rewound away (module docs): the count may read zero
+    /// again, but the epoch stays closed.
+    counted: bool,
 }
 
 impl StdHost {
@@ -87,23 +126,45 @@ impl StdHost {
         }
     }
 
+    /// Whether the bridge offered this run the epoch. A diagnostic for the
+    /// HotSpot launch report (`fabric_boot.registry_epoch_offered`), which pins
+    /// the loader's plan gate; it says nothing about whether the epoch is
+    /// still open.
+    pub fn registry_epoch_offered(&self) -> bool {
+        self.registry_epoch.window.is_some()
+    }
+
     /// Some registry's add event or alias table escaped. Closes the epoch.
     pub(crate) fn close_registry_epoch_for_hooks(&mut self) {
         self.registry_epoch.hooks_exposed = true;
     }
 
-    /// Whether every key `registry` holds is either one of its captured
-    /// vanilla entries or a registration this run observed (module docs).
-    pub(crate) fn registry_keys_complete(&self, registry: &str) -> bool {
-        let Some(&(_, content)) = COMPLETE.iter().find(|(id, _)| *id == registry) else {
+    /// [`StdHost::rewind_unknown_calls`] is dropping counted calls. Closes
+    /// the epoch for the rest of the run.
+    pub(crate) fn latch_registry_epoch_counted(&mut self) {
+        self.registry_epoch.counted = true;
+    }
+
+    /// Whether `registry` exactly lacks `id`: the epoch is open for it and
+    /// `id` is not in its captured vanilla key set. The caller has already
+    /// found no observed registration of `id`; every other key the registry
+    /// can hold is one of those two (module docs).
+    pub(crate) fn registry_lacks(&self, registry: &str, id: &str) -> bool {
+        let Some(&(_, content, captured)) = COMPLETE.iter().find(|(r, ..)| *r == registry) else {
             return false;
         };
+        !captured(id) && self.registry_epoch_open(content)
+    }
+
+    /// The epoch's run-wide conditions, plus no selected Mixin on `content`.
+    fn registry_epoch_open(&self, content: &str) -> bool {
         let epoch = &self.registry_epoch;
         epoch
             .window
             .as_ref()
             .is_some_and(|window| window.load(Ordering::Acquire))
             && !epoch.hooks_exposed
+            && !epoch.counted
             && self.real_fabric_selection
             && !self.is_neoforge_game_classes()
             && self.unknown_host_call_count() == 0
@@ -196,6 +257,49 @@ mod tests {
         );
         // A registry without a complete capture stays counted.
         assert_eq!(lookup(&mut host, "minecraft:fluid", MISSING), None);
+    }
+
+    /// P6 review P1-1: 26.3 registers 408 blocks through `Blocks`'
+    /// `ColorCollection` and `WeatheringCopperCollection` fields, none of them
+    /// a `Block` field. Inside an open epoch none may be answered absent: they
+    /// are in the captured key set, so the lookup stays counted.
+    #[test]
+    fn a_collection_block_is_never_absent_inside_the_epoch() {
+        for id in [
+            "minecraft:white_wool",
+            "minecraft:red_bed",
+            "minecraft:copper_chest",
+            "minecraft:waxed_weathered_copper_door",
+        ] {
+            let (mut host, _window) = open_host();
+            assert!(!host.registry_lacks("minecraft:block", id), "{id}");
+            assert_eq!(contains_key(&mut host, "minecraft:block", id), None, "{id}");
+            let (mut host, _window) = open_host();
+            assert_eq!(lookup(&mut host, "minecraft:block", id), None, "{id}");
+        }
+        // The same host still answers a real miss absent.
+        let (host, _window) = open_host();
+        assert!(host.registry_lacks("minecraft:block", MISSING));
+        // An item with no `Items` field of its own is in the item capture too.
+        assert!(!host.registry_lacks("minecraft:item", "minecraft:copper_block"));
+    }
+
+    /// The count check is a latch: a rewind that drops the only counted call
+    /// leaves the epoch closed.
+    #[test]
+    fn a_rewound_count_keeps_the_epoch_closed() {
+        let (mut host, _window) = open_host();
+        let mark = host.unknown_calls_mark();
+        assert_eq!(lookup(&mut host, "minecraft:fluid", MISSING), None);
+        host.rewind_unknown_calls(mark);
+        assert_eq!(host.unknown_host_call_count(), 0);
+        assert!(!host.registry_lacks("minecraft:block", MISSING));
+        assert_eq!(lookup(&mut host, "minecraft:block", MISSING), None);
+        // A rewind that drops nothing closes nothing.
+        let (mut host, _window) = open_host();
+        let mark = host.unknown_calls_mark();
+        host.rewind_unknown_calls(mark);
+        assert_eq!(lookup(&mut host, "minecraft:block", MISSING), Some(false));
     }
 
     #[test]

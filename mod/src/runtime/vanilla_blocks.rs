@@ -21,12 +21,39 @@ pub(crate) fn field_id(field: &str) -> Option<String> {
     Some(format!("minecraft:{path}"))
 }
 
-/// Whether `id` is one of the complete 26.3 block registry entries captured
-/// from the `Blocks` fields.
+/// Whether `id` is the block one of the 878 `Block`-typed `Blocks` fields
+/// registers. This is **not** the whole block registry: 26.3's `Blocks` also
+/// registers the 408 blocks of its 18 `ColorCollection<Block>` and 15
+/// `WeatheringCopperCollection<Block>` fields (`minecraft:white_wool`, the
+/// beds, the copper chests), which have no field of their own. Only
+/// [`is_registered_id`] is the whole key set.
 pub(crate) fn is_vanilla_id(id: &str) -> bool {
     FIELDS
         .iter()
         .any(|field| field_id(field).as_deref() == Some(id))
+}
+
+/// The complete sorted `BuiltInRegistries.BLOCK.keySet()` of Minecraft 26.3
+/// (1,286 ids: the 878 field blocks and the 408 collection blocks), captured
+/// on Java 25 after `SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();`
+/// from the pinned server jar, offline, by
+/// `tests/fixtures/vanilla_blocks/oracle/CaptureVanillaBlockIds.java`. Ids
+/// only, no game code.
+const REGISTRY_IDS_TEXT: &str = crate::runtime::vendored_vanilla_block_ids_java25_txt::VENDORED_DATA;
+
+/// Whether `id` (`minecraft:...`) is in 26.3's vanilla block registry: the
+/// key set the registry epoch (`registry_epoch.rs`) needs before it may answer
+/// that the registry lacks an id. It answers membership only; it names no
+/// block value (a collection block has no field to read it from).
+pub(crate) fn is_registered_id(id: &str) -> bool {
+    static IDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        REGISTRY_IDS_TEXT
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect()
+    });
+    ids.binary_search(&id).is_ok()
 }
 
 /// Every `public static final Block` of 26.3's `Blocks`, sorted (bytewise) for
@@ -243,5 +270,34 @@ mod tests {
         // Removed before 26.3: no block.
         assert_eq!(field_id("CHAIN"), None);
         assert_eq!(field_id("stone"), None);
+    }
+
+    /// The registry capture is strictly sorted, holds every field block and
+    /// the collection blocks the fields lack (P6 review P1-1).
+    #[test]
+    fn the_registry_capture_is_the_whole_block_key_set() {
+        let ids: Vec<&str> = REGISTRY_IDS_TEXT
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(ids.len(), 1286);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        for field in FIELDS {
+            let id = field_id(field).unwrap();
+            assert!(is_registered_id(&id), "{id}");
+        }
+        let collection = ids.iter().filter(|id| !is_vanilla_id(id)).count();
+        assert_eq!(collection, 408);
+        for id in [
+            "minecraft:white_wool",
+            "minecraft:black_bed",
+            "minecraft:copper_chest",
+            "minecraft:waxed_oxidized_copper_chest",
+        ] {
+            assert!(is_registered_id(id), "{id}");
+            assert!(!is_vanilla_id(id), "{id}");
+        }
+        assert!(!is_registered_id("minecraft:chain"));
+        assert!(!is_registered_id("betterend:end_stone_smelter"));
     }
 }

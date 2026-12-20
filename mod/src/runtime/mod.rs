@@ -5802,6 +5802,11 @@ impl StdHost {
 
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
+        // A count the rewind drops still closed the registry epoch: it
+        // never reopens (`registry_epoch.rs`).
+        if self.unknown_host_calls.total() > mark.counted.total() {
+            self.latch_registry_epoch_counted();
+        }
         self.unknown_host_calls = mark.counted;
         debug_assert_eq!(
             self.unknown_host_calls.total(),
@@ -72114,6 +72119,8 @@ mod vendored_nested_jars_predicate_java25_txt;
 mod vendored_review579_nested_real_java25_txt;
 #[path = "sound_types_26_3.tsv.rs"]
 mod vendored_sound_types_26_3_tsv;
+#[path = "vanilla_block_ids_java25.txt.rs"]
+mod vendored_vanilla_block_ids_java25_txt;
 #[path = "vanilla_block_items_java25.tsv.rs"]
 mod vendored_vanilla_block_items_java25_tsv;
 #[path = "vanilla_can_fit_inside_container_items_java25.txt.rs"]

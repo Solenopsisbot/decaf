@@ -395,7 +395,9 @@ impl Plan {
             let plan = root_plan(&self.paths, &self.mixin_rows);
             // The selected plan is Fabric API 0.168.0's alone: no other Mixin
             // targets a registry class, BuiltInRegistries, Bootstrap, Blocks
-            // or Items, so the registry epoch may open (registry_epoch.rs).
+            // or Items, so the registry epoch may be offered. Fabric API's own
+            // targets are argued in bridge/registry_epoch.rs. Pinned both ways
+            // by tests/fabric_api_audit.rs (registry_epoch_*).
             let fabric_api_only = plan.as_deref()
                 == Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3");
             let additions: Option<&[&str]> = match plan.as_deref() {

@@ -5799,6 +5799,11 @@ impl StdHost {
 
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
+        // A count the rewind drops still closed the registry epoch: it
+        // never reopens (`registry_epoch.rs`).
+        if self.unknown_host_calls.total() > mark.counted.total() {
+            self.latch_registry_epoch_counted();
+        }
         self.unknown_host_calls = mark.counted;
         debug_assert_eq!(
             self.unknown_host_calls.total(),

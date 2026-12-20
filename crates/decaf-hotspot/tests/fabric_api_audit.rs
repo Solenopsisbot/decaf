@@ -2188,6 +2188,13 @@ public class Epoch {
         json!({"main":["fx.Epoch::probe"]}),
     );
     let main = launch_report(&i, w.path(), "epoch", &i.api, &jar, "main");
+    // The plan is Fabric API's own (the probe mod carries no Mixin), so
+    // Plan::open offered the epoch; the counts below are what closed it.
+    assert_eq!(
+        main.report["fabric_boot"]["registry_epoch_offered"], true,
+        "{}",
+        main.report
+    );
     let failed = main.report["failed"].as_array().unwrap();
     assert_eq!(failed.len(), 1, "{}", main.report);
     assert!(
@@ -2203,6 +2210,34 @@ public class Epoch {
     ] {
         assert!(main.counted(member) > 0, "{member}: {}", main.report);
     }
+}
+
+/// The other side of the loader's plan gate (P6 review P2-1). One more
+/// selected Mixin, here an empty one into a Fabric API class that touches no
+/// registry, changes the plan's hash away from Fabric API 0.168.0's own, and
+/// `Plan::open` must not offer the registry epoch: any other plan may carry a
+/// Mixin that changes what bootstrap registers or how a lookup reads the map.
+/// Deleting the `if fabric_api_only` gate in `Plan::open` offers it here and
+/// fails this test.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn registry_epoch_is_not_offered_to_another_plan() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochplan",
+        Some("mixin"),
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    let main = launch_report(&i, w.path(), "epochplan", &i.api, &jar, "main");
+    assert_eq!(
+        main.report["fabric_boot"]["registry_epoch_offered"], false,
+        "{}",
+        main.report
+    );
 }
 
 #[test]

@@ -29,6 +29,7 @@ mod file_to_id;
 mod handles;
 mod lanes;
 pub mod owner_shutdown;
+mod registry_epoch;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -2653,26 +2654,6 @@ impl State {
 
     pub(crate) fn install_registry_sync(&mut self, selected: bool) {
         self.registry_initialization = selected.then_some(false);
-    }
-
-    /// Open the host's registry epoch (`registry_epoch.rs`) with this
-    /// session's registry window. The loader calls it only when the pack's
-    /// whole selected Mixin plan is Fabric API 0.168.0's own (`root_plan`), so
-    /// no other Mixin reaches the registries, their bootstrap or `Blocks` and
-    /// `Items`. Before any entrypoint: nothing has been counted or refused.
-    pub(crate) fn open_registry_epoch(&mut self) {
-        if self.registry_initialization.is_none()
-            || !self.facts.pinned_fabric_surface()
-            || !self.routes.uses_facts(&self.facts)
-        {
-            return;
-        }
-        let window = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .registry_window();
-        self.backend.host().open_registry_epoch(window);
     }
 
     pub(crate) fn set_registry_initialization(&mut self, active: bool) {

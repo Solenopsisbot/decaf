@@ -282,6 +282,9 @@ pub(crate) fn run<'vm>(
                         "after_open": file_epoch(s),
                         "first_open_refusal": s.context_refusal_at(dispatch, index),
                         "selection_failure": plan.bootstrap_failures.get(prior_failures),
+                        // Whether Plan::open offered the registry epoch: only
+                        // for Fabric API's own plan (bridge/registry_epoch.rs).
+                        "registry_epoch_offered": s.backend.host().registry_epoch_offered(),
                     })
                 })
                 .ok();
