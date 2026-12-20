@@ -2194,7 +2194,13 @@ public class Epoch {
         Some(("fx/Epoch.java", source)),
         json!({"main":["fx.Epoch::probe"]}),
     );
-    let main = launch(&i, w.path(), "epoch", &i.api, &jar, "main");
+    let main = launch_report(&i, w.path(), "epoch", &i.api, &jar, "main");
+    assert_eq!(
+        main.report["failed"],
+        json!([]),
+        "counted before the probe: {}",
+        main.report["unknown_host_calls"]
+    );
     assert_eq!(main.counted(OPTIONAL), 0, "{}", main.report);
     let w = tempfile::tempdir().unwrap();
     let jar = fixture_mod(
