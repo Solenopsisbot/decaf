@@ -208,6 +208,60 @@ pub struct FabricExactJar {
     /// jar, `/horizon/game/.fabric/processedMods/<Fabric's file name>` for a nested one. The zip
     /// file system's `toString()`, every `toUri()` under it and a root's origin print this.
     pub shown: String,
+    /// wave-1220 P2: how much of the jar Decaf can show ([`FabricJarKind`]). Every mod jar is
+    /// [`FabricJarKind::Placed`]; the others are the loader's built-in containers.
+    pub kind: FabricJarKind,
+}
+
+/// wave-1220 P2: what a container root's answers may show. Real Fabric Loader 0.20.1 gives every
+/// container, the built-ins included, a `Collections.singletonList` of roots
+/// (`ModContainerImpl.obtainRootPath`: a read-only zip file system over each code source jar, the
+/// path itself for a folder). A probe mod on the real 26.3 server pinned the built-ins' roots
+/// (`docs/hotspot/fabric.md`, "Mod roots"). The bridge opens each in
+/// `decaf/rt/sandbox/JarRoots.java`, which counts what a kind cannot show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FabricJarKind {
+    /// A jar whose bytes and place in the presented install are both certain: every jar mod,
+    /// and the loader's nested `mixinextras`, which `copyToDir` extracts under a name its bytes
+    /// fix. Every answer is the JDK's own over the jar.
+    #[default]
+    Placed,
+    /// `fabricloader`: the pinned loader jar's own bytes, whose place in the install is the
+    /// launcher's layout (the installer's `fabric-server-launch.jar` reads it from
+    /// `libraries/...`, other launchers keep it elsewhere). Names and bytes are exact; whatever
+    /// prints the archive's path (`Path#toUri`, `Path#getFileSystem`) is counted.
+    Unplaced,
+    /// `minecraft` on a server launch: the game jar's entry names only (a committed index of the
+    /// 26.3 server jar, in central directory order). As [`Self::Unplaced`], and every member that
+    /// reads an entry's bytes or size is counted.
+    NamesOnly,
+    /// `java`: its one root is the `java.home` folder (`ModDiscoverer.createJavaMod`), a
+    /// default-file-system path. Only `findPath` of a plain relative name is answered:
+    /// `Optional.empty()` where the JDK install has no such file (refused where it has).
+    JavaHome,
+}
+
+impl FabricJarKind {
+    /// The kind's name, as a root handle and `JarRoots` carry it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Placed => "placed",
+            Self::Unplaced => "unplaced",
+            Self::NamesOnly => "names-only",
+            Self::JavaHome => "java-home",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [
+            Self::Placed,
+            Self::Unplaced,
+            Self::NamesOnly,
+            Self::JavaHome,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == text)
+    }
 }
 
 /// Fabric Loader 0.20.1's own `fabric.mod.json` (Apache-2.0), verbatim from
@@ -642,11 +696,17 @@ pub(crate) fn is_root_optional(value: &Value) -> bool {
 /// number no other answer of the run shares: each call is its own object, as each of Fabric's is
 /// (`Optional.of(path)` of a new `root.resolve(..)`). `getRootPaths` and `getRootPath` are the
 /// container's one list and its one element, which the bridge keeps per mod.
+///
+/// wave-1220 P2: a built-in's root ([`FabricJarKind`] other than `Placed`) carries its kind last;
+/// a jar mod's handle is as it was.
 fn root(member: &str, id: &str, jar: &FabricExactJar, lookup: Option<(&str, u64)>) -> Value {
     let mut values = vec![text(member), text(id), text(&jar.file), text(&jar.shown)];
     if let Some((name, serial)) = lookup {
         values.push(text(name));
         values.push(text(&serial.to_string()));
+    }
+    if jar.kind != FabricJarKind::Placed {
+        values.push(text(jar.kind.as_str()));
     }
     Value::Host(HostRef::of_values(HostKind::FabricExactRoot, &values))
 }
@@ -654,29 +714,37 @@ fn root(member: &str, id: &str, jar: &FabricExactJar, lookup: Option<(&str, u64)
 /// realpack-r7: what a root handle stands for, or `None` for any other handle.
 pub fn fabric_exact_root(handle: &HostRef) -> Option<FabricExactRoot> {
     let values = strings(&Value::Host(handle.clone()), HostKind::FabricExactRoot)?;
-    match values.as_slice() {
+    let lookup = |member: &str| member == "findPath" || member == "getPath";
+    // A built-in's kind is last (`root`); `Placed` is never written there.
+    let (values, kind) = match values.as_slice() {
+        [member, _, _, _, kind] | [member, _, _, _, _, _, kind]
+            if (values.len() == 7) == lookup(member) =>
+        {
+            let kind = FabricJarKind::parse(kind).filter(|k| *k != FabricJarKind::Placed)?;
+            (&values[..values.len() - 1], kind)
+        }
+        _ => (values.as_slice(), FabricJarKind::Placed),
+    };
+    let jar = |file: &String, shown: &String| FabricExactJar {
+        file: file.clone(),
+        shown: shown.clone(),
+        kind,
+    };
+    match values {
         [member, id, file, shown] if member == "getRootPaths" || member == "getRootPath" => {
             Some(FabricExactRoot {
                 member: member.clone(),
                 id: id.clone(),
-                jar: FabricExactJar {
-                    file: file.clone(),
-                    shown: shown.clone(),
-                },
+                jar: jar(file, shown),
                 name: None,
             })
         }
-        [member, id, file, shown, name, _serial] if member == "findPath" || member == "getPath" => {
-            Some(FabricExactRoot {
-                member: member.clone(),
-                id: id.clone(),
-                jar: FabricExactJar {
-                    file: file.clone(),
-                    shown: shown.clone(),
-                },
-                name: Some(name.clone()),
-            })
-        }
+        [member, id, file, shown, name, _serial] if lookup(member) => Some(FabricExactRoot {
+            member: member.clone(),
+            id: id.clone(),
+            jar: jar(file, shown),
+            name: Some(name.clone()),
+        }),
         _ => None,
     }
 }
@@ -687,6 +755,19 @@ pub(crate) const CUSTOM_VALUES_METHODS: Methods = Methods {
     equals: custom_values_equals,
     ..loader::OBJECT_METHODS
 };
+
+/// wave-1220 P2: a name whose `findPath` on the `java` container stays inside the JDK install
+/// and that the JDK can encode: relative, no `.` or `..` segment, no NUL or U+FFFD (which may
+/// stand for a lone surrogate). `java.home.resolve(name)` then names a path under the folder;
+/// `JarRoots` answers `Optional.empty()` where it does not exist. Any other name is counted.
+fn java_home_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains(['\0', '\u{FFFD}'])
+        && name
+            .split('/')
+            .all(|segment| segment != "." && segment != "..")
+}
 
 fn text(value: &str) -> Value {
     Value::Ref(Some(value.to_owned()))
@@ -817,6 +898,13 @@ impl StdHost {
     /// `FabricLoader#getRawGameVersion()` without touching game-side `game_version`.
     pub fn set_exact_fabric_builtins(&mut self, builtins: BTreeMap<String, String>) {
         self.fabric_exact_builtins = builtins;
+    }
+
+    /// wave-1220 P2: the root jars of the built-in containers that are not exact mods (`java`,
+    /// and `minecraft` on a server launch), keyed by id ([`FabricJarKind`]). `fabricloader` and
+    /// `mixinextras` carry theirs on their exact mod ([`FabricExactMod::with_jar`]).
+    pub fn set_fabric_builtin_roots(&mut self, roots: BTreeMap<String, FabricExactJar>) {
+        self.fabric_builtin_roots = roots;
     }
 
     /// realpack-r9: paths of the presented install that hold files the file model does not
@@ -1087,9 +1175,35 @@ impl StdHost {
     /// exact), `getCodeSourcePaths` (the jar's host path), another descriptor, or a `null` name
     /// (Fabric's `findPath` throws its own `NullPointerException`, whose helpful message names a
     /// local variable of the loader's).
+    ///
+    /// wave-1220 P2: the built-ins too. `fabricloader` and `mixinextras` carry their jar on their
+    /// exact mod; `java` and `minecraft` (whose metadata is the game provider's, not an exact mod)
+    /// on [`StdHost::set_fabric_builtin_roots`]. `java`'s root is a folder of the default file
+    /// system: only `findPath` of a plain relative name is answered ([`java_home_name`]).
     fn exact_root(&mut self, id: &str, r: &MethodRef, args: &[Value]) -> Option<Value> {
-        let jar = self.exact_mod(id)?.jar.clone()?;
+        let jar = match self.exact_mod(id) {
+            Some(exact) => exact.jar.clone()?,
+            None => self.fabric_builtin_roots.get(id)?.clone(),
+        };
         let member = r.name.as_str();
+        if jar.kind == FabricJarKind::JavaHome {
+            return match (member, r.descriptor.as_str(), args) {
+                (
+                    "findPath",
+                    "(Ljava/lang/String;)Ljava/util/Optional;",
+                    [Value::Ref(Some(name))],
+                ) if java_home_name(name) => {
+                    self.fabric_exact_paths += 1;
+                    Some(root(
+                        member,
+                        id,
+                        &jar,
+                        Some((name.as_str(), self.fabric_exact_paths)),
+                    ))
+                }
+                _ => None,
+            };
+        }
         match (member, r.descriptor.as_str(), args) {
             ("getRootPaths", "()Ljava/util/List;", [])
             | ("getRootPath", "()Ljava/nio/file/Path;", []) => Some(root(member, id, &jar, None)),
@@ -2457,6 +2571,7 @@ mod tests {
         FabricExactJar {
             file: "/srv/decaf/full.jar".into(),
             shown: "/horizon/game/mods/full.jar".into(),
+            kind: FabricJarKind::Placed,
         }
     }
 
@@ -2657,6 +2772,168 @@ mod tests {
                 member == "findPath",
                 "{member}"
             );
+        }
+    }
+
+    /// wave-1220 P2: the built-in containers' roots (`decaf-hotspot`'s `builtin_roots.rs`). The
+    /// loader's jar goes on its exact mod (`Unplaced`), `minecraft` and `java` come from
+    /// `set_fabric_builtin_roots`. Each handle carries its kind and reads back as it was written;
+    /// `java` answers only `findPath` of a relative name with no `.` or `..` segment.
+    #[test]
+    fn builtin_roots_answer_with_their_kind() {
+        let loader_jar = FabricExactJar {
+            file: "/srv/decaf/builtin-fabric-loader-0.20.1.jar".into(),
+            shown: "/horizon/unplaced/fabric-loader-0.20.1.jar".into(),
+            kind: FabricJarKind::Unplaced,
+        };
+        let game_jar = FabricExactJar {
+            file: "/srv/decaf/builtin-minecraft-26.3-names.zip".into(),
+            shown: "/horizon/unplaced/server-26.3.jar".into(),
+            kind: FabricJarKind::NamesOnly,
+        };
+        let java_home = FabricExactJar {
+            file: String::new(),
+            shown: String::new(),
+            kind: FabricJarKind::JavaHome,
+        };
+        let mut host = StdHost::default();
+        host.set_exact_fabric_mods(BTreeMap::from([(
+            "fabricloader".to_owned(),
+            FabricExactMod::fabric_loader().with_jar(loader_jar.clone()),
+        )]));
+        host.set_fabric_builtin_roots(BTreeMap::from([
+            ("minecraft".to_owned(), game_jar.clone()),
+            ("java".to_owned(), java_home.clone()),
+        ]));
+        let answer = |host: &mut StdHost, id: &str, name: &str, desc: &str, args: &[Value]| {
+            let before = host.unknown_host_call_count();
+            let value = host
+                .fabric_exact_instance(
+                    &call(CONTAINER_IMPL, name, desc),
+                    &loader::container(id, None),
+                    args,
+                )
+                .unwrap()
+                .unwrap();
+            let counted = host.unknown_host_call_count() - before;
+            match value {
+                Value::Host(handle) if counted == 0 => Some(fabric_exact_root(&handle).unwrap()),
+                _ => {
+                    assert_eq!(counted, 1, "{id} {name}");
+                    None
+                }
+            }
+        };
+        let expect = |member: &str, id: &str, jar: &FabricExactJar, name: Option<&str>| {
+            Some(FabricExactRoot {
+                member: member.into(),
+                id: id.into(),
+                jar: jar.clone(),
+                name: name.map(str::to_owned),
+            })
+        };
+        const FIND: &str = "(Ljava/lang/String;)Ljava/util/Optional;";
+        const GET: &str = "(Ljava/lang/String;)Ljava/nio/file/Path;";
+        let arg = |name: &str| [Value::Ref(Some(name.to_owned()))];
+        for (id, jar) in [("fabricloader", &loader_jar), ("minecraft", &game_jar)] {
+            assert_eq!(
+                answer(&mut host, id, "getRootPaths", "()Ljava/util/List;", &[]),
+                expect("getRootPaths", id, jar, None)
+            );
+            assert_eq!(
+                answer(&mut host, id, "getRootPath", "()Ljava/nio/file/Path;", &[]),
+                expect("getRootPath", id, jar, None)
+            );
+            // A zip root takes `..` and `//` as zipfs does (the bridge's JDK answers them).
+            for name in ["version.json", "../x", "a//b", "data/minecraft/"] {
+                assert_eq!(
+                    answer(&mut host, id, "findPath", FIND, &arg(name)),
+                    expect("findPath", id, jar, Some(name))
+                );
+                assert_eq!(
+                    answer(&mut host, id, "getPath", GET, &arg(name)),
+                    expect("getPath", id, jar, Some(name))
+                );
+            }
+            assert_eq!(
+                answer(&mut host, id, "findPath", FIND, &[Value::Ref(None)]),
+                None
+            );
+        }
+        for name in [
+            "release",
+            "lib/modules",
+            "data/x/moogs_structures/replace_vanilla.json",
+        ] {
+            assert_eq!(
+                answer(&mut host, "java", "findPath", FIND, &arg(name)),
+                expect("findPath", "java", &java_home, Some(name)),
+                "{name}"
+            );
+        }
+        // Counted: a name that leaves the JDK install or that the JDK cannot encode, a null
+        // name, and every other root member of `java`.
+        for name in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "./a",
+            "a/.",
+            "a\0b",
+            "a\u{FFFD}b",
+        ] {
+            assert_eq!(
+                answer(&mut host, "java", "findPath", FIND, &arg(name)),
+                None,
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            answer(&mut host, "java", "findPath", FIND, &[Value::Ref(None)]),
+            None
+        );
+        assert_eq!(
+            answer(&mut host, "java", "getPath", GET, &arg("release")),
+            None
+        );
+        assert_eq!(
+            answer(&mut host, "java", "getRootPaths", "()Ljava/util/List;", &[]),
+            None
+        );
+        assert_eq!(
+            answer(
+                &mut host,
+                "java",
+                "getRootPath",
+                "()Ljava/nio/file/Path;",
+                &[]
+            ),
+            None
+        );
+        // A `Placed` handle never names its kind, so a jar mod's handle is as before; a handle
+        // that writes `placed`, or a kind it does not know, is no root handle.
+        for kind in ["placed", "zipped"] {
+            let handle = HostRef::of_values(
+                HostKind::FabricExactRoot,
+                &[
+                    "getRootPaths",
+                    "m",
+                    "/f.jar",
+                    "/horizon/game/mods/f.jar",
+                    kind,
+                ]
+                .map(text),
+            );
+            assert_eq!(fabric_exact_root(&handle), None, "{kind}");
+        }
+        for kind in [
+            FabricJarKind::Placed,
+            FabricJarKind::Unplaced,
+            FabricJarKind::NamesOnly,
+            FabricJarKind::JavaHome,
+        ] {
+            assert_eq!(FabricJarKind::parse(kind.as_str()), Some(kind));
         }
     }
 

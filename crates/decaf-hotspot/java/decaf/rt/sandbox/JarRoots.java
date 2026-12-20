@@ -11,6 +11,7 @@ import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -51,6 +52,30 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>The bridge reaches {@link #answer} for a {@code FabricExactRoot} handle (horizon-native-java's
  * {@code fabric_exact.rs}), which the host answers only for an exact mod whose jar it holds and a
  * name that is not {@code null}.
+ *
+ * <p>wave-1220 P2: the loader's built-in containers too, each with a {@code kind} the host names
+ * ({@code FabricJarKind}). Real 0.20.1 gives every one a {@code Collections.singletonList} of roots
+ * (checked by a probe mod on the real server, {@code hj-scratch/w1220-p2/builtin-roots-oracle.out}):
+ * <ul>
+ * <li>{@code placed}: a jar mod, or the loader's nested {@code mixinextras} at the {@code processedMods}
+ *     name Fabric's own {@code copyToDir} gives it. Everything above holds.
+ * <li>{@code unplaced}: {@code fabricloader}, a zip file system over the pinned loader jar's own
+ *     bytes. Where the install keeps that jar is the launcher's layout ({@code libraries/...} for the
+ *     installer's {@code fabric-server-launch.jar}, elsewhere for others), so what prints the
+ *     archive's path ({@code Path#toUri}, and {@code Path#getFileSystem}, whose {@code toString} the
+ *     sandbox cannot intercept) is counted ({@link #permits}); every name, kind and byte is the
+ *     real jar's.
+ * <li>{@code names-only}: {@code minecraft} on a server launch, a zip file system over a zip that
+ *     holds exactly the real game jar's entry names, in its central directory's order, every entry
+ *     empty (built by the launcher from a committed index). The JDK's own zipfs then answers every
+ *     name question as it would over the game jar (existence, {@code ..} and {@code //}
+ *     normalisation, implicit folders, listing order; compared entry by entry against the real jar
+ *     on JDK 25.0.5). Content and size are not the game's: those members are counted too.
+ * <li>{@code java-home}: {@code java}, whose one root is {@code Paths.get(System.getProperty("java.home"))}
+ *     ({@code ModDiscoverer.createJavaMod}), a default-file-system directory. Only {@code findPath}
+ *     comes here: an absent name answers {@code Optional.empty()}, as Fabric's does; a name the
+ *     JDK install holds is refused, because the path would be one the file model cannot answer.
+ * </ul>
  */
 public final class JarRoots {
     private JarRoots() {}
@@ -65,6 +90,26 @@ public final class JarRoots {
     private static final Map<Key, List<Path>> ROOTS = new HashMap<>();
     /** The file systems this class opened: the only ones {@link #ours} answers for. */
     private static final Set<FileSystem> FILE_SYSTEMS = Collections.newSetFromMap(new IdentityHashMap<>());
+    /**
+     * wave-1220 P2: those of them whose archive the presented install does not place
+     * ({@code unplaced} and {@code names-only} roots): {@code toUri} and {@code getFileSystem} on
+     * their paths are counted ({@link #permits}).
+     */
+    private static final Set<FileSystem> UNPLACED = Collections.newSetFromMap(new IdentityHashMap<>());
+    /**
+     * wave-1220 P2: those whose archive holds only the real jar's entry names ({@code names-only}):
+     * every member that reads an entry's bytes or size is counted too ({@link #permits}).
+     */
+    private static final Set<FileSystem> NAMES_ONLY = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** The {@code Path} members that print or hand out the archive's own path. */
+    private static final Set<String> PLACING = Set.of("toUri", "getFileSystem");
+    /**
+     * The {@code Files} members of {@code Models.JAR_FILES} whose answer reads an entry's bytes or
+     * size (a copy or move reads the source's bytes before the read-only file system refuses).
+     */
+    private static final Set<String> CONTENT = Set.of(
+            "readAllBytes", "readString", "readAllLines", "lines", "newInputStream", "newBufferedReader",
+            "size", "copy", "move");
     /**
      * Directory streams the JDK opened over {@link #FILE_SYSTEMS} for a mod. Weak, so a stream the
      * mod dropped goes. Every key is a JDK zip directory stream, whose {@code equals} and {@code
@@ -97,6 +142,8 @@ public final class JarRoots {
             }
         }
         FILE_SYSTEMS.clear();
+        UNPLACED.clear();
+        NAMES_ONLY.clear();
         ROOTS.clear();
         STREAMS.clear();
         INPUT_STREAMS.clear();
@@ -104,10 +151,23 @@ public final class JarRoots {
 
     /**
      * The answer to {@code member} of mod {@code id} over the host file {@code jar}, which the
-     * presented install keeps at {@code shown} ({@link JarFiles}).
+     * presented install keeps at {@code shown} ({@link JarFiles}): a {@code placed} root.
      */
     public static Object answer(String member, String id, String jar, String shown, String name) {
-        List<Path> roots = roots(id, jar, shown);
+        return answer(member, id, jar, shown, name, "placed");
+    }
+
+    /**
+     * As {@link #answer(String, String, String, String, String)} for a root of the given
+     * {@code kind}, the host's {@code FabricJarKind}: {@code placed}, {@code unplaced},
+     * {@code names-only} or {@code java-home} (class comment). The bridge calls this one.
+     */
+    public static Object answer(String member, String id, String jar, String shown, String name, String kind) {
+        if (kind.equals("java-home")) return javaHome(member, name);
+        if (!kind.equals("placed") && !kind.equals("unplaced") && !kind.equals("names-only")) {
+            throw Bridge.refuse("JarRoots: root kind " + kind);
+        }
+        List<Path> roots = roots(id, jar, shown, kind);
         return switch (member) {
             case "getRootPaths" -> roots;
             case "getRootPath" -> roots.get(0);
@@ -137,7 +197,24 @@ public final class JarRoots {
         return root.resolve(file.replace("/", root.getFileSystem().getSeparator()));
     }
 
-    private static synchronized List<Path> roots(String id, String jar, String shown) {
+    /**
+     * wave-1220 P2: {@code findPath} of the built-in {@code java} container, 0.20.1: {@code
+     * ModContainer}'s default over its one root, {@code Paths.get(System.getProperty("java.home"))}
+     * ({@code ModDiscoverer.createJavaMod}, read before any mod runs). Mods cannot change this JVM's
+     * {@code java.home} ({@code SystemProperties} keeps intrinsic keys' writes in its overlay), so
+     * this reads the value Fabric read. The host sends only a relative name without {@code .} or
+     * {@code ..} segments, so the path stays inside the JDK install.
+     */
+    private static Object javaHome(String member, String name) {
+        if (!member.equals("findPath") || name == null) throw Bridge.refuse("JarRoots: java " + member);
+        Path root = Paths.get(System.getProperty("java.home"));
+        Path path = root.resolve(name.replace("/", root.getFileSystem().getSeparator()));
+        if (!Files.exists(path)) return Optional.empty();
+        // Fabric answers this default-file-system path; the file model holds no JDK install.
+        throw Bridge.refuse("JarRoots: the JDK install holds " + name + ", which the java container's findPath would hand out");
+    }
+
+    private static synchronized List<Path> roots(String id, String jar, String shown, String kind) {
         Key key = new Key(id, jar, shown);
         List<Path> roots = ROOTS.get(key);
         // `ModContainerImpl.getRootPaths` opens the roots again once a file system was closed
@@ -145,6 +222,8 @@ public final class JarRoots {
         if (roots != null && roots.get(0).getFileSystem().isOpen()) return roots;
         FileSystem fs = open(JarFiles.path(shown, Path.of(jar)));
         FILE_SYSTEMS.add(fs);
+        if (!kind.equals("placed")) UNPLACED.add(fs);
+        if (kind.equals("names-only")) NAMES_ONLY.add(fs);
         Path root = fs.getRootDirectories().iterator().next();
         zipPath = root.getClass();
         roots = Collections.singletonList(root);
@@ -223,6 +302,28 @@ public final class JarRoots {
             }
         }
         return any;
+    }
+
+    /**
+     * wave-1220 P2: whether {@code owner#name}, already allowed over paths that are all
+     * {@link #ours} ({@link #onlyOurs}), may run as the JDK's own here: not when it prints or hands
+     * out the archive's path and an operand lies on an {@code unplaced} or {@code names-only} file
+     * system, nor when it reads bytes or a size and an operand lies on a {@code names-only} one.
+     * {@code Models} counts the call then.
+     */
+    public static boolean permits(String owner, String name, Object[] args) {
+        boolean placing = owner.equals("java/nio/file/Path") && PLACING.contains(name);
+        boolean content = owner.equals("java/nio/file/Files") && CONTENT.contains(name);
+        if (!placing && !content) return true;
+        synchronized (JarRoots.class) {
+            for (Object arg : args) {
+                if (!ours(arg)) continue;
+                FileSystem fs = ((Path) arg).getFileSystem();
+                if (placing && UNPLACED.contains(fs)) return false;
+                if (content && NAMES_ONLY.contains(fs)) return false;
+            }
+        }
+        return true;
     }
 
     /** Whether any operand in {@code args} is a path {@link #ours}. */

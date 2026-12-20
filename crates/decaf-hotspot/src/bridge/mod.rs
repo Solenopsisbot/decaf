@@ -6526,6 +6526,8 @@ impl State {
                     Some(root.jar.file.as_str()),
                     Some(root.jar.shown.as_str()),
                     root.name.as_deref(),
+                    // wave-1220 P2: a built-in container's root kind (`FabricJarKind`).
+                    Some(root.jar.kind.as_str()),
                 ] {
                     texts.push(match text {
                         Some(text) => JObject::from(env.new_string(text)?),
@@ -7491,7 +7493,7 @@ impl Upcall {
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
                 "answer",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             ),
             Self::OptionalOf => (
                 "java/util/Optional",

@@ -437,7 +437,7 @@ Real-pack review round 3 (2026-12-09) made the real loader the authority. Two ha
 - **Where it runs.** `loader::run` creates the launch's JVM first, then `loader::real::select_in_vm` calls `decaf.rt.fabric.RealResolver.resolve` over JNI. The embedder (`embed::select_fabric`, the mod's HotSpot engine) does the same on its owner thread. `RealResolver` runs Fabric's own `ModDiscoverer` (its classpath finder, plus one finder over the launch's jars in launch order) and `ModResolver.resolve`, with the dedicated server or client environment of the launch and a game provider that answers `minecraft` 26.3 the way `MinecraftGameProvider.getBuiltinMods` does (name "Minecraft", `depends java >=25` from the server jar's class-file major 69). A launch whose game reports another Minecraft version refuses before the resolver runs (`embed::select_fabric`); the `run` launches have no game and select for 26.3.
 - **Isolation.** The loader and the five ASM 9.10.1 jars its constructor links run in a `URLClassLoader` of their own ("decaf-fabric-resolver") whose parent is the platform class loader. None of the real `net.fabricmc.loader.impl.*` classes is defined by the application loader or by the mods' `ModClassLoader`, so they never meet Decaf's shims of the same names, and no mod can reach them. `RealResolver` touches Fabric only by reflection. The thread's context class loader is swapped for the call and restored, every system property is snapshotted, every `fabric.*` one is cleared for the call (a `fabric.debug.disableModIds` or `fabric.debug.replaceVersion` on the launch's JVM would otherwise change the selection), and all of them are restored, Fabric's log goes to a silent handler, and any call on the launcher or game-provider proxies the run does not expect throws. The loader is dropped after the call. The jars are on `DECAF_FABRIC_RESOLVER_CP` (`scripts/fetch_loader.sh`; never `scratch/libs`, never committed), and `real::verified` refuses any entry whose SHA-256 is not the pinned one (loader `d0c5a082…`, the ASM jars `fetch_mixin.sh` pins). The bytes that were hashed are the bytes the resolver opens: each entry is read once, checked, and written to a private copy in the launch's own temporary folder, and that copy is what the class loader names. On unix the modes are given at creation, so no umask widens them: the folder and its `resolver-cp/` are `0700`, each copy `0600`, created new (review round 4; under umask 0 they were world-writable before).
 - **Without a JVM.** `DECAF_RESOLVE_ONLY` and the unit tests run the same class as a `java` process (`real::select_in_process`): the compiled class for the first, the source launcher (`java RealResolver.java`) for the tests. That process is the launch's JVM: `DECAF_JAVA_HOME` first, then `JAVA_HOME`, then `java` on the path, with `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS` removed from its environment. The answer must report `java` 25; a JVM below 25 cannot be tested here, so the `minecraft` builtin's own `depends java >=25` line is checked instead.
-- **The answer.** `ok` lists the selected roots (by launch index), the selected nested mods (Fabric's extracted copy, its origin, its selected parents, its entry name and whether that name is certain, below) and the builtins. Every field is escaped (`\\`, `\t`, `\n`, `\r`) and lines split on `\n` only, so a jar name, version or entry name with a tab or carriage return reads back whole. `error` is Fabric's refusal (`ModResolutionException` or `FormattedException`), with its message and cause chain: the launch refuses at `resolve` with it. `fail` is anything else thrown inside discovery or resolution (a proxy call `RealResolver` did not expect, an `IOException`, an `Error`): Decaf's own failure, never reported as Fabric's. `decaf` is a set Fabric would run and Decaf cannot: a `fabricloader` other than the pinned jar won, or a builtin other than `minecraft` 26.3, `fabricloader` 0.20.1, `java` or the loader's own MixinExtras 0.5.5 was selected (a mod that provides `mixinextras` 0.9.0 wins over the loader's copy). Decaf runs only the loader's MixinExtras, so that refuses too.
+- **The answer.** `ok` lists the selected roots (by launch index), the selected nested mods (Fabric's extracted copy, its origin, its selected parents, its entry name and whether that name is certain, below) and the builtins (since wave-1220 P2 also `builtin-file mixinextras <file>`, Fabric's own `copyToDir` copy of the loader's MixinExtras, kept for its root). Every field is escaped (`\\`, `\t`, `\n`, `\r`) and lines split on `\n` only, so a jar name, version or entry name with a tab or carriage return reads back whole. `error` is Fabric's refusal (`ModResolutionException` or `FormattedException`), with its message and cause chain: the launch refuses at `resolve` with it. `fail` is anything else thrown inside discovery or resolution (a proxy call `RealResolver` did not expect, an `IOException`, an `Error`): Decaf's own failure, never reported as Fabric's. `decaf` is a set Fabric would run and Decaf cannot: a `fabricloader` other than the pinned jar won, or a builtin other than `minecraft` 26.3, `fabricloader` 0.20.1, `java` or the loader's own MixinExtras 0.5.5 was selected (a mod that provides `mixinextras` 0.9.0 wins over the loader's copy). Decaf runs only the loader's MixinExtras, so that refuses too.
 - **What Decaf still decides.** It reads each selected jar again (`loader::fabric::resolve`) and refuses at `load` if its own reading names another id or version than Fabric's (`same_mod`). Fabric reports a semantic version's friendly string (`2026.04.01` reads back as `2026.4.1`); `same_mod` accepts the jar's text or exactly that normalization (`fabric_semantic_friendly`, checked against `VersionParser`), nothing looser. The seeded host answers only the selected set: a run's `required_mods` are not added as present under the real selection, and its `fabricloader` container reports 0.20.1. The interpreter's model keeps 0.19.5, the loader its models were ported from. The bootstrap-mixin and entrypoint plan, Mixin config rows and the mixinextras-provider refusal run over the selected set only. Nothing about selection, version ranges or `breaks` is Decaf's any more.
 
 The real loader's answers the hand models got wrong or never modelled, each now covered by a `loader::fabric::tests` case that asks `RealResolver`:
@@ -537,7 +537,8 @@ In short:
 | authors, contributors, contact, license, dependencies, icon path, `getPaths` | counted (each returns a loader class Decaf does not model) |
 | a member that throws on real Fabric for the origin's kind | counted |
 | `getRootPaths`, `getRootPath`, `findPath`, `getPath` of an exact jar mod | exact since realpack-r7 (root jars) and realpack-r8 (Jar-in-Jar mods): real JDK zip file system paths over the same jar, printing its path in the presented install; see "Mod roots" below |
-| those four on the loader's own mods and the built-ins (`fabricloader`, `mixinextras`, `java`, `minecraft`), on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (see "Mod roots": no certain install path for the built-ins; the code source paths are default-file-system paths) |
+| those four on the built-ins (`fabricloader`, `mixinextras`, `java`, server `minecraft`) | exact since wave-1220 P2 with the parts that do not depend on where the launcher keeps a jar: see "Mod roots", "The built-ins" |
+| those four on a client `minecraft`, on `java` other than `findPath` of a plain relative name, on a container that is not exact, and with a `null` name; `#getCodeSourcePaths` everywhere | counted (the code source paths are default-file-system paths) |
 
 The resolver records child IDs from the selected graph before sorting the separate parent report. Loader 0.20.1's `ModCandidateImpl` appends parents to an `ArrayList` during breadth-first discovery. If two launch roots share a nested candidate, the first surviving root in discovery order gets that child, regardless of their ID order. Within a root, `ModDiscoverer` iterates a `HashSet` of nested jar entries. Within a nested jar it scans the ZIP stream. The returned lists follow this resolution's actual encounter order, which can differ across launches. They preserve container identity and let the JDK evaluate streams under the existing sandbox rules.
 
@@ -705,13 +706,32 @@ with more than 64 format elements. Default conversions read each argument when
 the JDK appends it, so earlier callbacks see the current destination and can
 change a later argument.
 
-The built-ins stay counted:
-- `java`: the real loader's root is the `java.home` directory, a host path that would be honest only if Decaf's sandbox JVM
-  were the game's JVM. It is not: the host model answers `java.version` `21.0.0` and no `java.home`, so answering the root
-  with the sandbox's own `java.home` (a JDK 25) would contradict what the same mod reads elsewhere. Not exact, so counted.
-- `minecraft` and `fabricloader`: their roots are the game jars and the loader jar wherever the launcher keeps them
-  (`libraries/...`, `versions/<v>/<v>.jar`, or a launcher's own layout). Decaf presents no such files and no layout is
-  certain, so they stay counted rather than invent paths.
+The built-ins (wave-1220 P2, `loader/builtin_roots.rs`). A probe mod on the real 26.3 server (pinned JDK 25.0.5, no network)
+printed every built-in's roots: each is a `Collections$SingletonList`, as a jar mod's, and Moog's Structure Lib and Balm
+call `findPath` on every container of `getAllMods()` (or every primary mod id), so a counted built-in failed both. Each
+root now carries a kind (`FabricJarKind`, written last on the root handle) that `JarRoots` reads:
+- `mixinextras` (`placed`): Fabric's own `copyToDir` copy, which `RealResolver` keeps (`builtin-file`), shown at
+  `<game>/.fabric/processedMods/mixinextras-0.5.5-<hash>.jar` as Fabric names it. Everything above holds.
+- `fabricloader` (`unplaced`): a zip file system over the resolver's verified copy of the pinned loader jar, so every name,
+  kind and byte is the real jar's. Where the jar lies is the launcher's layout (`libraries/...` for the installer's
+  `fabric-server-launch.jar`, elsewhere for others), so the two members that print the archive path, `Path#toUri` and
+  `Path#getFileSystem` (whose `toString` the sandbox cannot intercept), are counted on its paths (`JarRoots.permits`).
+- `minecraft` on a server launch (`names-only`): the bundler's extracted game jar, `versions/26.3/server-26.3.jar`. Its
+  18,557 entry names, directory entries included and in its central directory's order, are committed
+  (`crates/decaf-hotspot/data/server-26.3-entries.txt`; the jar itself never is). The launcher writes a zip holding exactly
+  those entries, each empty, and `JarRoots` opens a JDK zip file system over it. zipfs then answers every name question
+  from the names alone: existence, `..` and `//` normalisation, implicit folders, each path's kind, listing order.
+  `tests/roots/NameWalk.java` walks it and prints a digest of every path and kind in walk order; `builtin_roots.rs` pins
+  the digest the same program printed over the real jar. Bytes and sizes are not the game's, so the `Files` members that
+  read them (`readAllBytes`, `readString`, `readAllLines`, `lines`, `newInputStream`, `newBufferedReader`, `size`, `copy`,
+  `move`) are counted on its paths, as are `toUri` and `getFileSystem`. A client launch has another game jar: its
+  `minecraft` roots stay counted.
+- `java` (`java-home`): the root is `Paths.get(System.getProperty("java.home"))` (`ModDiscoverer.createJavaMod`), a
+  default-file-system folder. Since the HotSpot launch answers `java.home` from the embedded JVM's own snapshot
+  (`SystemProperties`, intrinsic: a mod's write stays in its overlay), this is the folder Fabric read. Only `findPath` of a
+  relative name with no `.` or `..` segment comes to `JarRoots`: an absent name answers `Optional.empty()`, as Fabric's
+  does; a name the JDK install holds refuses, because the path would be one the file model cannot answer. `getRootPaths`,
+  `getRootPath`, `getPath` and any other name are counted.
 
 The sandbox lets the JDK's own code run on these paths and on nothing else:
 - every `Files` member is modelled (`Policy`). Since r9 an allow-list (`Models.JAR_FILES`, exact `java/nio/file/Files` plus
@@ -734,7 +754,8 @@ Everything else stays counted:
 - `Files.probeContentType`, even over a jar path: the JDK asks the host's installed type detectors (`/etc/mime.types`);
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
-- a built-in's, the loader's own nested `mixinextras`' roots, and those of a mod that is not exact;
+- a client launch's `minecraft` roots, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
+- `toUri` and `getFileSystem` on the `fabricloader` and server `minecraft` roots, and content and size reads on the latter (above);
 - `getClass()` called through a `Path`-typed receiver (`invokeinterface Path.getClass`), as on any path before realpack-r7:
   the `Path` policy passes only its lexical members. Called through `Object` it is the JVM's own and answers
   `jdk.nio.zipfs.ZipPath`;

@@ -113,7 +113,7 @@ mod fabric_exact;
 mod server_views;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
-    FabricExactOrigin, FabricExactRoot, fabric_exact_provides, fabric_exact_root,
+    FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
 };
 mod fabric_game_rules;
@@ -4764,6 +4764,9 @@ pub struct StdHost {
     fabric_exact_builtins: BTreeMap<String, String>,
     /// Unresolved child IDs from the selected Fabric 0.20.1 candidate graph.
     fabric_exact_children: BTreeMap<String, Vec<String>>,
+    /// wave-1220 P2: the root jars of the built-in containers that are not exact mods (`java`,
+    /// `minecraft`), set by `set_fabric_builtin_roots` (`fabric_exact.rs`).
+    fabric_builtin_roots: BTreeMap<String, FabricExactJar>,
     /// realpack-r7: a serial for each exact `findPath`/`getPath` answer, so that two calls are two
     /// handles, as Fabric's `Optional.of(path)` and `root.resolve(..)` are two objects.
     fabric_exact_paths: u64,
@@ -5380,6 +5383,7 @@ impl StdHost {
             fabric_exact: None,
             fabric_exact_builtins: BTreeMap::new(),
             fabric_exact_children: BTreeMap::new(),
+            fabric_builtin_roots: BTreeMap::new(),
             fabric_exact_paths: 0,
             environment_type: "CLIENT".into(),
             game_version: None,

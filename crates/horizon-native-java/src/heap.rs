@@ -3852,6 +3852,8 @@ mod tests {
             // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.
             "fabric_exact_builtins",
             "fabric_exact_children",
+            // wave-1220 P2: built-in root jars: host file paths and a kind, no heap keys.
+            "fabric_builtin_roots",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",
