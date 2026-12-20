@@ -39,6 +39,7 @@ mod server_views;
 mod stream_captures;
 mod transfer;
 mod vanilla_statics;
+mod voxel_shapes;
 mod worker_files;
 pub use attachment_targets::player_cloned;
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
@@ -6941,6 +6942,9 @@ impl State {
         if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
+            return Ok(answer);
+        }
         if let Some(answer) =
             self.block_record_answer(env, &route, receiver.as_ref(), recv, args)?
         {
@@ -7396,6 +7400,7 @@ impl State {
         first: &Value,
         array: JObject<'_>,
     ) -> Result<Value, Fail> {
+        self.shape_union_gate(&route.member)?;
         if array.is_null() {
             return Err(null_receiver());
         }
@@ -8575,6 +8580,8 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
     EntityData(entity_data::Call<'l>),
+    /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
+    VoxelShape(voxel_shapes::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -9720,6 +9727,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::EntityData(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::VoxelShape(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {

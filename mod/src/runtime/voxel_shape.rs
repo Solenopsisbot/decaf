@@ -1506,6 +1506,42 @@ pub(crate) fn shape_data(host: &StdHost, value: &Value) -> Option<VoxelShapeData
     }
 }
 
+/// What real 26.3 code can see of a host `VoxelShape`: its identity class (`EMPTY` / `BLOCK` /
+/// `INFINITY` for the `Shapes` singletons, else the simple class name of the fresh object), the
+/// boxes `VoxelShape.forAllBoxes` hands its consumer in call order, and the `toAabbs()` boxes
+/// (AABB min/max fields), both from the functions the host's own answers use. Test support for
+/// the wave 1220 P9 differential oracle (`tests/voxel_shape_oracle.rs`); `None` for anything
+/// that is not a host shape.
+#[doc(hidden)]
+pub fn voxel_shape_view(
+    host: &StdHost,
+    value: &Value,
+) -> Option<(String, Vec<[f64; 6]>, Vec<[f64; 6]>)> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    let shape = shape_data(host, value)?;
+    let class = match handle.key() {
+        EMPTY_KEY => "EMPTY".to_owned(),
+        BLOCK_KEY => "BLOCK".to_owned(),
+        INFINITY_KEY => "INFINITY".to_owned(),
+        key => voxel_shape_class(key)
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let boxes = shape.to_boxes();
+    let aabbs = boxes
+        .iter()
+        .map(|b| match aabb_value(*b) {
+            Value::Host(aabb) => aabb_bounds(aabb.key()).expect("aabb key"),
+            _ => unreachable!("aabb_value is a host AABB"),
+        })
+        .collect();
+    Some((class, boxes, aabbs))
+}
+
 pub(crate) fn static_field(
     _host: &mut StdHost,
     r: &MethodRef,
@@ -1564,6 +1600,11 @@ impl<H: crate::runtime::Host> crate::runtime::Runtime<'_, H> {
         r: &MethodRef,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // Wave 1220 P9: bytecode this runtime runs reaches the varargs join here, past
+        // `HostSession::dispatch`'s gate (`voxel_shape_gate`).
+        if self.shape_answer_blocked(r) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let first = args.first().unwrap_or(&Value::Ref(None));
         let rest = args.get(1).unwrap_or(&Value::Ref(None));
         if *rest == Value::Ref(None) {
@@ -1615,7 +1656,9 @@ pub(crate) fn static_call(
     {
         return Some(Ok(empty_collision_context()));
     }
-    if r.owner == BLOCK_CLASS {
+    // `X.box(...)` for a vanilla subclass `X` resolves to `Block.box` (JVMS 5.4.3.3; 26.3 declares
+    // these helpers on `Block` only, see `voxel_shape_gate::BLOCK_HELPERS`).
+    if r.owner == BLOCK_CLASS || crate::runtime::voxel_shape_gate::block_helper_owner(r) {
         match (r.name.as_str(), r.descriptor.as_str()) {
             ("box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;") => {
                 let coords = match six_doubles(r, args) {

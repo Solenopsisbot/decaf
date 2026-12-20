@@ -416,6 +416,9 @@ mod vanilla_static;
 mod vanilla_values;
 pub mod verdict;
 mod voxel_shape;
+mod voxel_shape_gate;
+#[doc(hidden)]
+pub use voxel_shape::voxel_shape_view;
 mod watch_service;
 pub mod weaver;
 
@@ -14701,6 +14704,8 @@ impl Host for StdHost {
             && vanilla_block_shapes::inherits_block_behaviour_get_shape(&r.owner)
             && jar_object::object_class(receiver).is_some()
         {
+            // The selected Mixins this host cannot see are asked first
+            // (`Runtime::invoke_host_instance`, wave 1220 P9 review P1-3).
             return Ok(voxel_shape::block_shape());
         }
         if let Some(result) = self.random_instance(r, receiver, args) {
@@ -35759,6 +35764,11 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn invoke_host_static(&mut self, r: &MethodRef, args: &[Value]) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
+        // Wave 1220 P9: the shape models' gate for bytecode this runtime runs (`voxel_shape_gate`).
+        if self.host_shape_call_blocked(r, None) {
+            let counted = self.host.unknown_operand_call(r);
+            return self.finish_host_call(r, before, args, counted);
+        }
         if let Some(answer) = self.with_host_allocator(|host, next_object| {
             host.allocating_call(r, None, args, next_object)
         }) {
@@ -35774,6 +35784,11 @@ impl<H: Host> Runtime<'_, H> {
     #[inline(never)]
     fn host_static_field(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         let before = self.host.counted_unknown_calls();
+        // Wave 1220 P9: `Shapes.BLOCK` and the like are shape answers too (`voxel_shape_gate`).
+        if self.host_shape_call_blocked(r, None) {
+            let counted = self.host.unknown_operand_call(r);
+            return self.finish_host_call(r, before, &[], counted);
+        }
         if let Some(answer) = self
             .with_host_allocator(|host, next_object| host.allocating_static_field(r, next_object))
         {
@@ -38226,6 +38241,11 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(block_val) = self.host.block_state_block(state_val)
             && let Some(block_class) = jar_object::object_class(&block_val)
         {
+            // Wave 1220 P9 review P1-3: a selected Mixin may wrap the block's `getShape` here
+            // (Kiwi's `customization.BlockStateMixin`) or replace `Shapes.block()`: counted.
+            if self.block_shape_query_blocked(&[block_class]) {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             let level = args.first().cloned().unwrap_or(Value::Ref(None));
             let pos = args.get(1).cloned().unwrap_or(Value::Ref(None));
             let ctx = if r.descriptor == voxel_shape::BLOCK_STATE_GET_SHAPE_3_DESC {
@@ -38274,6 +38294,11 @@ impl<H: Host> Runtime<'_, H> {
             && let Some(block_val) = receiver
             && let Some(has_collision) = self.host.block_has_collision(block_val)
         {
+            // Wave 1220 P9 review P1-3: counted when a selected Mixin may change the answer.
+            let receiver_class = jar_object::object_class(block_val).unwrap_or(r.owner.as_str());
+            if self.block_shape_query_blocked(&[receiver_class, r.owner.as_str()]) {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             if !has_collision {
                 return Ok(Some(voxel_shape::empty_shape()));
             }
@@ -43681,6 +43706,13 @@ impl<H: Host> Runtime<'_, H> {
     ) -> Result<Value, NativeError> {
         refuse_unknown_value(receiver)?;
         let before = self.host.counted_unknown_calls();
+        // Wave 1220 P9 and its review's P1-3: the host's shape models (and its inherited
+        // `BlockBehaviour.getShape` answer) cannot see the selected Mixins; bytecode this
+        // runtime runs reaches them here, past `HostSession::dispatch`'s gate.
+        if self.host_shape_call_blocked(r, Some(receiver)) {
+            let counted = self.host.unknown_operand_call(r);
+            return self.finish_host_call(r, before, args, counted);
+        }
         // A `Matcher` call that reaches the host unanswered may have moved the
         // matcher: its position is no longer known (`regex_matcher.rs`).
         regex_matcher::note_host_call(r, receiver);
