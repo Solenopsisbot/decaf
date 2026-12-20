@@ -10293,7 +10293,9 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     ) || (loader_exact
         && (crate::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
-            || kind == HostKind::FabricExactProvides))
+            || kind == HostKind::FabricExactProvides
+            // wave-1220 P2: `V1ModMetadata.version`, one final field per mod.
+            || kind == HostKind::FabricStringVersion))
 }
 
 fn is_entity_type_handle(handle: &HostRef) -> bool {

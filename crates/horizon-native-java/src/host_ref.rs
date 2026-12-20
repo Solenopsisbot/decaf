@@ -591,6 +591,9 @@ pub enum HostKind {
     Uuid,
     /// Fabric Loader's `SemanticVersion`: provider id or fresh allocation number, then version text.
     FabricVersion,
+    /// wave-1220 P2: Fabric Loader's `StringVersion`, a mod metadata's version where
+    /// `SemanticVersionImpl` surely refuses the text: key `[mod id, text]` (`fabric_version.rs`).
+    FabricStringVersion,
     /// `java.time.Duration`: key its nanoseconds (`host_jdk_value.rs`).
     Duration,
     /// `java.net.URI`: key its text (`host_jdk_value.rs`).
@@ -2783,6 +2786,16 @@ const KINDS: &[KindInfo] = &[
         // results have an allocation number in place of the provider id.
         canonical: always_canonical,
         methods: &crate::fabric_version::METHODS,
+    },
+    KindInfo {
+        kind: HostKind::FabricStringVersion,
+        tag: "fsver",
+        // Exact class in Fabric Loader 0.20.1 where `new SemanticVersionImpl(text, false)` throws
+        // (`VersionParser.parse` catches it and builds a `StringVersion`).
+        class: ClassRule::Fixed(crate::fabric_version::STRING_VERSION),
+        // Keyed by `(mod_id, version_text)`: one stored final `V1ModMetadata.version` per mod.
+        canonical: always_canonical,
+        methods: &crate::fabric_version::STRING_VERSION_METHODS,
     },
     KindInfo {
         kind: HostKind::Duration,

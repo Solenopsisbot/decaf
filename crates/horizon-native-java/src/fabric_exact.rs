@@ -441,8 +441,8 @@ pub(crate) fn metadata_class(key: &str) -> &'static str {
 ///   `.`, then `-prerelease`, then `+build`): one or more components of 1 to 9 digits without
 ///   a leading zero (so `parseInt` gives the text back; `"2026.01.05"` prints `2026.1.5` and is
 ///   left out), then optional `-` and `+` parts of dot-separated `[0-9A-Za-z-]` identifiers;
-/// - `StringVersion`, whose `toString` is the text: letters only (no digit, so no component
-///   parses), other than `x` (a wildcard component).
+/// - `StringVersion`, whose `toString` is the text: wave-1220 P2, every text the constructor
+///   surely refuses (`fabric_version::string_version_certain`; it was letters only before).
 pub fn fabric_version_display_class(text: &str) -> Option<&'static str> {
     fn identifiers(part: &str) -> bool {
         part.split('.')
@@ -464,8 +464,8 @@ pub fn fabric_version_display_class(text: &str) -> Option<&'static str> {
     if components && prerelease.is_none_or(identifiers) && build.is_none_or(identifiers) {
         return Some("net/fabricmc/loader/impl/util/version/SemanticVersionImpl");
     }
-    if !text.is_empty() && text != "x" && text.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Some("net/fabricmc/loader/impl/util/version/StringVersion");
+    if crate::fabric_version::string_version_certain(text) {
+        return Some(crate::fabric_version::STRING_VERSION);
     }
     None
 }
@@ -1774,9 +1774,12 @@ impl StdHost {
 
 /// `getVersion()`'s object, only where it crosses as the class Fabric builds for `text`: the
 /// version handle's class rule must name it exactly (`SemanticVersionImpl`, canonical per mod id).
-/// For every text `fabric_version.rs` does not parse (`StringVersion`), the call is counted.
+/// wave-1220 P2: a text `SemanticVersionImpl` surely refuses is a `StringVersion`
+/// (`fabric_version::mod_string_version`). Any other text the semantic allow-list leaves out
+/// (`2026.01.05`, which Fabric re-spells) stays counted.
 fn exact_version(id: &str, text: &str) -> Option<Value> {
-    let value = crate::fabric_version::mod_version(id, text)?;
+    let value = crate::fabric_version::mod_version(id, text)
+        .or_else(|| crate::fabric_version::mod_string_version(id, text))?;
     match &value {
         Value::Host(handle) if handle.class().is_some() => Some(value),
         _ => None,
@@ -3172,25 +3175,35 @@ mod tests {
         ] {
             assert_eq!(fabric_version_display_class(text), semantic, "{text}");
         }
-        assert_eq!(fabric_version_display_class("abc"), string);
+        // wave-1220 P2: every text `SemanticVersionImpl(text, false)` surely refuses.
         for text in [
-            "",
+            "abc",
             "x",
-            "2026.01.05",
-            "01",
             "1..0",
             "1.0.",
             ".1",
-            "1.0.0-",
-            "1.0.0+",
             "1.0.0-a..b",
-            "1.0.0+b+c",
             "v1.0.0",
             "1.x",
-            "1234567890",
             "1.0 ",
             "1.0.0-be_ta",
+            "4.2.2a",
+            "release-3.4.14-7",
+        ] {
+            assert_eq!(fabric_version_display_class(text), string, "{text:?}");
+        }
+        // Fabric accepts these (re-spelled, or with an empty part), refuses the empty text, or
+        // may read a non-ASCII digit: counted.
+        for text in [
+            "",
+            "2026.01.05",
+            "01",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0+b+c",
+            "1234567890",
             "é",
+            "1.\u{0663}",
         ] {
             assert_eq!(fabric_version_display_class(text), None, "{text:?}");
         }

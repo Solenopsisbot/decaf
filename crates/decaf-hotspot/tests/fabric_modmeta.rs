@@ -390,6 +390,9 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
             .collect(),
     );
     for line in [
+        "emptyname version.class = net.fabricmc.loader.impl.util.version.StringVersion\n",
+        "emptyname version.friendly = abc\n",
+        "emptyname version.toString = abc\n",
         "zeros container.toString = modmeta_zeros 2026.1.5\n",
         "dup meta.containsCustomValue(modmenu) = true\n",
         "dup meta.containsCustomValue(a) = true\n",
@@ -558,6 +561,15 @@ public class Probe implements ModInitializer {{
         actual.append(Lines.render("loader", FabricLoader.getInstance().getModContainer("fabricloader").get(), false, false));
         actual.append(Lines.render("mixinextras", FabricLoader.getInstance().getModContainer("mixinextras").get(), false, false));
         if (!actual.toString().equals(EXPECTED)) throw new AssertionError(actual.toString());
+        // wave-1220 P2: a version `SemanticVersionImpl` refuses is a `StringVersion` (the oracle's
+        // `emptyname version.*` lines, pinned below): its text, one object per mod (a final
+        // field), a `Version` and `Comparable` but no `SemanticVersion`.
+        var abc = FabricLoader.getInstance().getModContainer("modmeta_empty").get().getMetadata().getVersion();
+        if (!abc.getFriendlyString().equals("abc") || !abc.toString().equals("abc")
+                || abc != FabricLoader.getInstance().getModContainer("modmeta_empty").get().getMetadata().getVersion()
+                || abc instanceof net.fabricmc.loader.api.SemanticVersion
+                || !(abc instanceof Comparable<?>))
+            throw new AssertionError("StringVersion " + abc);
         // Every container answers its metadata's class and id, as Servux's
         // `StringUtils.getModVersion` needs when it loops `getAllMods()`. `java` and
         // `minecraft` are `ModCandidateImpl.createBuiltin`'s, the loader's own is its jar's
@@ -1348,6 +1360,22 @@ fn the_version_classifier_agrees_with_fabrics_parser() {
         "1.0.0-rc..1",
         "1.0.0-r_c",
         "1.0.0+a+b",
+        // wave-1220 P2: texts `SemanticVersionImpl` surely refuses (`string_version_certain`),
+        // the pack's among them (ctov 4.2.2a, Controlify's nested SDL jars).
+        "4.2.2a",
+        "release-3.4.14-7",
+        "1.0 ",
+        " 1",
+        "1.0.",
+        ".1",
+        "-1",
+        "+1",
+        "1.2147483648",
+        "1.0-a_b+x",
+        "1.0-a..b",
+        "1.\t0",
+        "\u{e9}",
+        "1.\u{0663}",
         "",
     ];
     let work = work("version");
