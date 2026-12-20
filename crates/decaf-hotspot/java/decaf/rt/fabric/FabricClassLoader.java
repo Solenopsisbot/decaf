@@ -604,6 +604,13 @@ final class FabricClassLoader extends ModClassLoader {
                 || !(idi.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)) {
             return null;
         }
+        // Only an unbound reference (`EntrypointContainer::getEntrypoint`, no captured
+        // arguments) can be relinked. A bound one (`c::getEntrypoint`) captures the receiver,
+        // and LambdaMetafactory requires a captured argument's type to match the
+        // implementation's parameter exactly, so the static `(Object)` method would fail to
+        // link with LambdaConversionException where real Fabric links. Leave it on the
+        // ordinary path, which counts the call.
+        if (idi.typeSymbol().parameterCount() != 0) return null;
         String owner = target.owner().descriptorString();
         boolean shape = target.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL
                 ? owner.equals("Lnet/fabricmc/loader/api/entrypoint/EntrypointContainer;")

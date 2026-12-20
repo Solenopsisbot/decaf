@@ -1122,6 +1122,14 @@ public class Cases {
         FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
         kept = loader.getEntrypointContainers("ep_ok", Runnable.class);
     }
+    // A bound method reference (libjf `FabricEntrypointStorage.convert`, shulkerboxtooltip
+    // `PluginManagerImpl`): real Fabric links it and returns the instance.
+    public static void boundReference() {
+        EntrypointContainer<Runnable> c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
+        java.util.function.Supplier<Runnable> get = c::getEntrypoint;
+        kept = get.get();
+        if (!(kept instanceof Ok)) throw new AssertionError("bound reference");
+    }
     public static void control() {
         var c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
         if (!(c.getEntrypoint() instanceof Ok) || c.getEntrypoint() != c.getEntrypoint()) throw new AssertionError("control");
@@ -1195,6 +1203,7 @@ public class Cases {
         "ep_kotlin": [{"adapter": "kotlin", "value": "probe.Ok"}],
         "ep_ok": ["probe.Ok"],
         "case_methodReference": ["probe.Cases::methodReference"],
+        "case_boundReference": ["probe.Cases::boundReference"],
         "case_control": ["probe.Cases::control"],
     });
     for (case, _) in cases {
@@ -1246,6 +1255,24 @@ public class Cases {
     let report = launch(&inputs, "case_control", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    // A bound method reference must link as on real Fabric. It is not relinked to the static
+    // container method (LambdaMetafactory would reject the captured receiver), so its call
+    // stays on the ordinary path and counts.
+    let report = launch(&inputs, "case_boundReference", &jars);
+    assert!(
+        !report.to_string().contains("LambdaConversionException")
+            && !report.to_string().contains("BootstrapMethodError"),
+        "bound method reference failed to link: {report}"
+    );
+    assert_eq!(
+        counted(&report),
+        BTreeMap::from([(
+            "net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl#getEntrypoint()Ljava/lang/Object;"
+                .to_owned(),
+            1
+        )]),
+        "{report}"
+    );
     for (case, why) in cases {
         let report = launch(&inputs, &format!("case_{case}"), &jars);
         assert_eq!(report["verdict"], "refused", "{case}: {report}");
