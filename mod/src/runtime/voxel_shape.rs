@@ -1506,6 +1506,42 @@ pub(crate) fn shape_data(host: &StdHost, value: &Value) -> Option<VoxelShapeData
     }
 }
 
+/// What real 26.3 code can see of a host `VoxelShape`: its identity class (`EMPTY` / `BLOCK` /
+/// `INFINITY` for the `Shapes` singletons, else the simple class name of the fresh object), the
+/// boxes `VoxelShape.forAllBoxes` hands its consumer in call order, and the `toAabbs()` boxes
+/// (AABB min/max fields), both from the functions the host's own answers use. Test support for
+/// the wave 1220 P9 differential oracle (`tests/voxel_shape_oracle.rs`); `None` for anything
+/// that is not a host shape.
+#[doc(hidden)]
+pub fn voxel_shape_view(
+    host: &StdHost,
+    value: &Value,
+) -> Option<(String, Vec<[f64; 6]>, Vec<[f64; 6]>)> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    let shape = shape_data(host, value)?;
+    let class = match handle.key() {
+        EMPTY_KEY => "EMPTY".to_owned(),
+        BLOCK_KEY => "BLOCK".to_owned(),
+        INFINITY_KEY => "INFINITY".to_owned(),
+        key => voxel_shape_class(key)
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+    };
+    let boxes = shape.to_boxes();
+    let aabbs = boxes
+        .iter()
+        .map(|b| match aabb_value(*b) {
+            Value::Host(aabb) => aabb_bounds(aabb.key()).expect("aabb key"),
+            _ => unreachable!("aabb_value is a host AABB"),
+        })
+        .collect();
+    Some((class, boxes, aabbs))
+}
+
 pub(crate) fn static_field(
     _host: &mut StdHost,
     r: &MethodRef,
