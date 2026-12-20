@@ -32,6 +32,7 @@
 //!     replaced, which the game no longer gives);
 //!   - for a player the firing has no abilities for;
 //!   - for any member or field of `Abilities` that is not listed here.
+//!
 //!   No answer is a default that merely looks like survival mode.
 
 use crate::runtime::events::{EventFacade, FacadeAbilities};
