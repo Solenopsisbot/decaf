@@ -1967,6 +1967,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.initial_line_separator()
     }
 
+    fn initial_file_separator(&self) -> Option<&str> {
+        self.inner.initial_file_separator()
+    }
+
     fn sandbox_paths(&self) -> bool {
         self.inner.sandbox_paths()
     }

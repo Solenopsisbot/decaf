@@ -233,7 +233,7 @@ impl<'a> Server<'a> {
     fn start(fixture: &'a Fixture) -> Self {
         let jar = &fixture.jar;
         let entry = jar.discover_entrypoint("main").expect("an entrypoint");
-        let mut host = StdHost::new().with_property("line.separator", "\n");
+        let mut host = StdHost::new().with_declared_launch();
         jar.execute(&entry.class, entry.method.as_deref(), "main", &mut host)
             .expect("the entrypoint ran");
         let listener = host

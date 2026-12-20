@@ -1103,12 +1103,24 @@ fallback diagnostics instead of opaque entrypoint errors.
 Neither the game adapter nor the CLI supplies a JVM property table, process environment, clock
 reading, dispatch thread name or VM thread id. A missing input does not establish absence.
 
+**Declared launch.** The honesty reference is real Fabric Loader 0.20.1 (or FML for a NeoForge jar)
+on the same JDK 25, flags and properties as Decaf's own launch, the rule `docs/hotspot/README.md`
+states for HotSpot ("Declared launch"). Decaf passes no `-D` for the three separators, so every
+production host (the game's server and client jars, through `launch_seed` in the mod, and the CLI)
+is built with `StdHost::with_declared_launch`, which seeds what JDK 25 reports on the machine:
+`line.separator=\n`, `file.separator=/` and `path.separator=:` on Linux and macOS (checked on
+Temurin 25.0.5+8 for Linux, no flags). The mod's report records them under `launch`. On another platform nothing
+is declared and the reads below count, because the `File` model is JDK 25's `UnixFileSystem`. A
+key seeded with `with_property` (a `-D` override) keeps its value, and a complete
+`with_system_properties` snapshot is the whole table: a separator it lacks counts. The fixtures
+that stand for a production host use the same builder, so tests run the production launch.
+
 | Member | Java 25 on a stock dedicated launch | Interpreter |
 |---|---|---|
 | `System.currentTimeMillis()` | Wall-clock milliseconds since the Unix epoch, as a signed long | Counted unless `with_current_time_millis` supplies the real reading. The seed is constant and is suitable for a single reading or a fixed-clock test. Explicit zero means the epoch. |
 | `System.nanoTime()` | Elapsed nanoseconds from an arbitrary origin shared by the whole VM | A real monotonic clock with one process-wide origin shared by all mod hosts. Only differences have meaning. |
 | `System.getenv(key)`, `getenv()` | Process value or null, and the entire unmodifiable environment | `with_environment_variable` establishes just one key. Unknown keys and the full map count. Only `with_environment` supplies a complete snapshot. A null key counts. |
-| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 is known. The launch can override `file.separator`, `line.separator` and `path.separator`. They count unless supplied, as do `System.lineSeparator()`, formatter `%n`, writer `println` and `newLine`, and the string and character separator fields on `File`. The default Unix filesystem's own separator stays `/`. VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
+| `System.getProperty`, `getProperties`, `Boolean.getBoolean` | Current JVM properties, including launch flags. A missing property can select a default. | Java specification version 25 is known. The launch can override `file.separator`, `line.separator` and `path.separator`. The declared launch supplies them; a host without them counts them, as it does `System.lineSeparator()`, formatter `%n`, writer `println` and `newLine`, and the string and character separator fields on `File`. The default Unix filesystem's own separator stays `/`. `println` on `System.out` or `System.err` never counts: the console is not readable from Java, so the line prints (ended with `\n` for the host's log when no separator is declared). VM name, patch version, OS name, home, working directory and other unknowns count, including reads with defaults. `with_property` supplies one key. `with_system_properties` supplies a complete initial snapshot, including absence. Its map retains writes. |
 | `System.identityHashCode`, identity-based `Object.hashCode` | A VM identity hash | `identityHashCode(null)` is zero. Other identity hashes count and refuse observation. |
 | Netty `isLinux`, `isOsx`, `isWindows` | Cached platform predicates | Counted because the launch OS is unknown. |
 | `Thread.currentThread()` | A non-daemon launch or server thread with the Knot context loader | Startup on `main` and dedicated dispatch on `Server thread` have distinct handles. Server callbacks share the handle returned by `getRunningThread()`. Name, VM-assigned ids (including constructed threads), and changing the running thread's daemon status count. |

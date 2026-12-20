@@ -3860,6 +3860,29 @@ pub(crate) fn bootstrap_jars(prepared: &mut [PreparedJar]) -> Option<String> {
     }
 }
 
+/// The host every jar of the game starts from, on `side` (`"SERVER"` or `"CLIENT"`): Decaf's
+/// declared launch ([`StdHost::with_declared_launch`]), so `System.lineSeparator()`, `println`
+/// and the `File` separators answer what a JDK 25 on this machine gives a launch with no `-D`
+/// for them, and a jar's `System.out` lines print without counting. [`report_json`] records the
+/// same inputs. Tests build their hosts here too, so they run the production launch.
+pub(crate) fn launch_seed(side: &str) -> StdHost {
+    StdHost::with_counted_history()
+        .with_environment_type(side)
+        .with_declared_launch()
+}
+
+/// The launch inputs the jars' hosts answer from ([`launch_seed`]), for the report: each
+/// separator property and its value. An absent key is unknown, and every read of it counts.
+fn launch_json() -> serde_json::Value {
+    serde_json::Value::Object(
+        launch_seed("SERVER")
+            .launch_inputs()
+            .into_iter()
+            .map(|(key, value)| (key, serde_json::Value::String(value)))
+            .collect(),
+    )
+}
+
 /// Seeds one jar's host (its game version, its nested jars, the IMC bus) and links its
 /// dependencies, refusing the jar when it has no server entrypoint or cannot be seeded.
 #[allow(clippy::result_large_err)]
@@ -3882,12 +3905,7 @@ pub(crate) fn prepare_jar(
     }
     // The game's own version, when it gave one, answers `minecraft`'s container and
     // `DetectedVersion` (`State::ensure_loaded`).
-    let mut seed = StdHost::with_counted_history().with_environment_type("SERVER");
-    // The test jars report event order to stdout using the oracle JVM's LF.
-    #[cfg(test)]
-    {
-        seed = seed.with_property("line.separator", "\n");
-    }
+    let mut seed = launch_seed("SERVER");
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
@@ -4090,6 +4108,7 @@ fn report_json(state: &State, client: &client::State) -> serde_json::Value {
         "jars": rows,
         "client_jars": client_rows,
         "game_hook_sites": game_hooks::sites_json(),
+        "launch": launch_json(),
     })
 }
 
@@ -4683,11 +4702,7 @@ mod tests {
             .into_iter()
             .map(|id| {
                 let jar = Arc::new(NativeJar::from_bytes(fixture_jar_bytes()).unwrap());
-                let mut host = jar.seed_host(
-                    StdHost::new()
-                        .with_property("line.separator", "\n")
-                        .with_environment_type("SERVER"),
-                );
+                let mut host = jar.seed_host(launch_seed("SERVER"));
                 jar.invoke_persistent(
                     &MethodRef {
                         owner: "demo/BusDemo".into(),
@@ -4734,6 +4749,43 @@ mod tests {
         assert_eq!(lines(&mut jars[1]), ["skipped", "uncancels", "runs-again"]);
         assert_eq!(counts, [(4, 0), (3, 0)]);
         assert!(firing.cancelled);
+    }
+
+    /// PR #749 N1: the production seed is Decaf's declared launch, so a jar's
+    /// `System.lineSeparator()` and the separator properties answer what JDK 25 gives on this
+    /// machine with no `-D` for them (Temurin 25.0.5+8 on Linux: `\n`, `/`, `:`), nothing counts,
+    /// and the report records the same inputs under `launch`.
+    #[cfg(unix)]
+    #[test]
+    fn the_production_launch_declares_the_platform_separators() {
+        use runtime::{Host, MethodRef, Value};
+        let mut host = launch_seed("SERVER").with_strict_unknown_host_calls();
+        let line = MethodRef {
+            owner: "java/lang/System".into(),
+            name: "lineSeparator".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        };
+        assert_eq!(
+            host.invoke(&line, &[]).unwrap(),
+            Value::Ref(Some("\n".into()))
+        );
+        let get = MethodRef {
+            owner: "java/lang/System".into(),
+            name: "getProperty".into(),
+            descriptor: "(Ljava/lang/String;)Ljava/lang/String;".into(),
+        };
+        for (key, value) in [("file.separator", "/"), ("path.separator", ":")] {
+            assert_eq!(
+                host.invoke(&get, &[Value::Ref(Some(key.into()))]).unwrap(),
+                Value::Ref(Some(value.into()))
+            );
+        }
+        assert_eq!(host.unknown_host_call_count(), 0);
+        let report = report_json(&State::default(), &client::State::default());
+        assert_eq!(
+            report["launch"],
+            json!({"line.separator": "\n", "file.separator": "/", "path.separator": ":"})
+        );
     }
 
     /// The verdict and reason `load_jar` gives a jar, whether it loaded or was refused.

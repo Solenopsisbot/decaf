@@ -1166,9 +1166,7 @@ fn general_recipe_codec_matching_transmute_and_menu_match_mc263_oracle() {
         r#"{"id":"demo","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         extra,
     );
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_property("line.separator", "\n"));
+    let mut host = fixture.jar.seed_host(StdHost::new().with_declared_launch());
     fixture
         .jar
         .execute("demo.Probe", None, "main", &mut host)

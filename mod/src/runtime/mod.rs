@@ -405,7 +405,7 @@ pub(crate) use host_optional::{
     optional_int, optional_int_value, optional_long, optional_long_value, optional_payload,
     optional_present, optional_wrap,
 };
-pub(crate) use host_path::{path_text, path_value, unix_normal};
+pub(crate) use host_path::{file_name_and_parent, path_text, path_value, unix_normal};
 pub use host_ref::{HostKind, HostRef};
 pub use java_nbt::{MAX_DEPTH as NBT_MAX_DEPTH, Nbt, NbtCompound};
 pub use level_sound::{
@@ -3674,6 +3674,13 @@ pub trait Host {
         None
     }
 
+    /// The startup `file.separator`, which `File.separatorChar` holds for the
+    /// whole run: `File.getName`, `getParent` and `getParentFile` split on its
+    /// first char. `None` when the launch did not declare it.
+    fn initial_file_separator(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether this invocation explicitly models the virtual sandbox layout.
     fn sandbox_paths(&self) -> bool {
         false
@@ -4487,6 +4494,11 @@ pub struct StdHost {
     /// classes, for class precedence (`class_precedence.rs`).
     run_loader: class_precedence::RunLoader,
     own_loader_classes: BTreeSet<String>,
+    /// The running jar's named module on a NeoForge run (`seed_host`), which
+    /// `Class.getResource*` on one of its classes reads alone
+    /// (`own_module_resource`). `None` on a Fabric run, for an unseeded host,
+    /// and for a jar without `META-INF/neoforge.mods.toml`.
+    own_module: Option<Arc<OwnModule>>,
     /// Only the running jar, before dependencies extend the classpath.
     sandbox_jar_entries: Option<BTreeSet<String>>,
     /// The running jar's own mod id (its `fabric.mod.json`'s or `neoforge.mods.toml`'s): the one
@@ -4971,6 +4983,43 @@ fn opposite(direction: &str) -> &'static str {
     }
 }
 
+/// Resource names nearly every jar carries. Knot's first copy of one can come
+/// from any mod in the pack, so a lookup counts unless the class path is
+/// declared complete (`StdHost::resource_query`), except where a NeoForge
+/// mod's own module answers it (`StdHost::own_module_resource`).
+const COMMON_RESOURCE_NAMES: &[&str] = &[
+    "fabric.mod.json",
+    "META-INF/MANIFEST.MF",
+    "META-INF/neoforge.mods.toml",
+    "META-INF/mods.toml",
+    "pack.mcmeta",
+];
+
+/// A NeoForge mod jar's named module: its classes and its entry names
+/// (`StdHost::own_module_resource`).
+#[derive(Debug, Default)]
+struct OwnModule {
+    classes: BTreeSet<String>,
+    entries: BTreeSet<String>,
+}
+
+/// The separator properties of Decaf's declared launch
+/// ([`StdHost::with_declared_launch`]): what a stock JDK 25 reports on this
+/// platform when the launch passes no `-D` for them. JDK 25 on Linux and macOS
+/// gives `line.separator=\n`, `file.separator=/` and `path.separator=:`
+/// (checked on Temurin 25.0.5+8). The runtime's `File` model is JDK 25's
+/// `UnixFileSystem`, so other platforms declare none: Windows' `\r\n`, `\`
+/// and `;` would come with `WinNTFileSystem` path rules nothing here models.
+pub const DECLARED_LAUNCH_SEPARATORS: &[(&str, &str)] = if cfg!(unix) {
+    &[
+        ("line.separator", "\n"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+    ]
+} else {
+    &[]
+};
+
 impl Default for StdHost {
     fn default() -> Self {
         Self::new()
@@ -5022,6 +5071,7 @@ impl StdHost {
             neoforge_mod_files: BTreeMap::new(),
             run_loader: class_precedence::RunLoader::default(),
             own_loader_classes: BTreeSet::new(),
+            own_module: None,
             sandbox_jar_entries: None,
             own_mod_id: None,
             fabric_metadata: BTreeMap::new(),
@@ -5930,6 +5980,45 @@ impl StdHost {
         self
     }
 
+    /// Declare Decaf's own launch: the separators a stock JDK 25 reports on
+    /// the machine this runtime runs on ([`DECLARED_LAUNCH_SEPARATORS`]).
+    ///
+    /// The honesty reference is real Fabric on the same JDK, flags and
+    /// properties as Decaf's launch (`docs/java-mod-compat.md`, "Launch values
+    /// and class loaders"). Decaf passes no `-D` for these keys, so the
+    /// reference JVM holds its platform defaults, and `System.lineSeparator()`,
+    /// `println`, `%n`, the `File` separator constants and `File.getName` answer
+    /// from them exactly. Every production host (the game's server and client
+    /// jars, and the CLI) is built with this, and so is every fixture that
+    /// stands for one, so tests run the production launch.
+    ///
+    /// A key that is already seeded (a `-D` override, through
+    /// [`Self::with_property`]) keeps its value, and a complete snapshot
+    /// ([`Self::with_system_properties`]) is the whole declared table, so this
+    /// adds nothing to it: a key that snapshot lacks stays counted. On a
+    /// platform whose defaults the runtime does not model, nothing is declared
+    /// and every separator read stays counted.
+    pub fn with_declared_launch(mut self) -> Self {
+        if !self.properties_complete {
+            for (key, value) in DECLARED_LAUNCH_SEPARATORS {
+                self.properties
+                    .entry((*key).to_owned())
+                    .or_insert_with(|| (*value).to_owned());
+            }
+        }
+        self
+    }
+
+    /// The launch inputs this host answers from, for the run report: each
+    /// separator key with the value it holds, or absent when it is unknown
+    /// (and every read of it counts).
+    pub fn launch_inputs(&self) -> BTreeMap<String, String> {
+        ["line.separator", "file.separator", "path.separator"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), self.properties.get(key)?.clone())))
+            .collect()
+    }
+
     /// Seed the synthetic instance-callback bridges `woven` added so each
     /// bridge's `getstatic` finds its callback owner's instance.
     ///
@@ -6065,14 +6154,66 @@ impl StdHost {
         }
     }
 
+    /// `Class.getResource*` of a [`COMMON_RESOURCE_NAMES`] name on one of the
+    /// running jar's classes, on a NeoForge run. `None` leaves the call to
+    /// [`Self::resource_query`], which counts these names.
+    ///
+    /// FML 12.0.12 (NeoForge 26.3.0.101) gives every mod jar a named module in
+    /// its `ModuleClassLoader`. JDK 25's `Class.getResourceAsStream` on a class
+    /// in a named module skips the loader's search order: a name it cannot
+    /// encapsulate (no valid package: these names' directories are empty or
+    /// `META-INF`) goes to `ClassLoader.findResource(moduleName, name)`, and
+    /// FML's override reads that module's `JarContents` alone
+    /// (`JarFileContents.findFile`, `JarFile.getEntry`). So the answer is the
+    /// jar's own copy, or `null` when the jar has none, whatever other mods
+    /// ship (javap of `java.lang.Class` on Temurin 25.0.5+8 and of
+    /// `loader-12.0.12.jar`). Knot, on Fabric, searches every mod first, so a
+    /// Fabric run still counts.
+    ///
+    /// FML opens the jar with `JarFile.runtimeVersion()`, so a multi-release
+    /// jar's `META-INF/versions/<n>/<name>` can stand for the name: any such
+    /// entry counts. A class the run also links from another jar, an entry the
+    /// jar's bytes were not kept for, and every other name count as before.
+    fn own_module_resource(
+        &mut self,
+        r: &MethodRef,
+        class: &str,
+        name: &str,
+    ) -> Option<Result<Value, NativeError>> {
+        if !COMMON_RESOURCE_NAMES.contains(&name) {
+            return None;
+        }
+        let module = self.own_module.as_ref()?;
+        if !module.classes.contains(class) || self.linked_classes.contains_key(class) {
+            return None;
+        }
+        let versioned = module.entries.iter().any(|entry| {
+            entry
+                .strip_prefix("META-INF/versions/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, rest)| rest == name)
+        });
+        if versioned {
+            return None;
+        }
+        if !module.entries.contains(name) {
+            return Some(Ok(Value::Ref(None)));
+        }
+        let marker = self.resources.get(name)?.clone();
+        if r.name.ends_with("AsStream") {
+            let bytes = self.resource_bytes.get(name)?.clone();
+            self.resource_streams.insert(marker.clone(), (bytes, 0));
+        }
+        Some(Ok(Value::Ref(Some(marker))))
+    }
+
     fn resource_query(&mut self, r: &MethodRef, name: &str) -> Result<Value, NativeError> {
         // The system class loader is not Knot. Nor can a first-hit table
         // establish an exhaustive enumeration or an absent classpath name.
         if !self.resources_complete
             // The interpreter links dependencies. Knot also searches unrelated
             // mods and game libraries, which routinely share these names.
-            && (matches!(name, "fabric.mod.json" | "META-INF/MANIFEST.MF"
-                | "META-INF/neoforge.mods.toml" | "META-INF/mods.toml" | "pack.mcmeta")
+            && (COMMON_RESOURCE_NAMES.contains(&name)
                 || self.linked_classes.uncertain_resources.contains(name)
                 || (self.resources.contains_key(name)
                     && self.linked_classes.resources.contains_key(name)))
@@ -10611,6 +10752,10 @@ impl Host for StdHost {
 
     fn initial_line_separator(&self) -> Option<&str> {
         self.properties.get("line.separator").map(String::as_str)
+    }
+
+    fn initial_file_separator(&self) -> Option<&str> {
+        self.properties.get("file.separator").map(String::as_str)
     }
 
     fn sandbox_paths(&self) -> bool {
@@ -15476,6 +15621,9 @@ impl Host for StdHost {
                     return self.unknown_host_call(r);
                 }
                 if let Some(absolute) = name.strip_prefix('/') {
+                    if let Some(answer) = self.own_module_resource(r, class, absolute) {
+                        return answer;
+                    }
                     self.resource_query(r, absolute)
                 } else if let Some((package, _)) = class.rsplit_once('/') {
                     self.resource_query(r, &format!("{package}/{name}"))
@@ -26523,6 +26671,16 @@ impl NativeJar {
         }
         host = host.with_run_loader(self.run_loader());
         host.own_loader_classes = self.loader_namespace_classes();
+        // FML 12 (NeoForge 26.3) loads a jar with `neoforge.mods.toml` as a
+        // mod, in its own named module (`own_module_resource`).
+        host.own_module = (self.run_loader() == class_precedence::RunLoader::NeoForge
+            && self.resources.contains_key("META-INF/neoforge.mods.toml"))
+        .then(|| {
+            Arc::new(OwnModule {
+                classes: self.classes.keys().cloned().collect(),
+                entries: self.resources.keys().cloned().collect(),
+            })
+        });
         host.sandbox_jar_entries = host
             .sandbox_paths
             .then(|| self.resources.keys().cloned().collect());
@@ -34935,6 +35093,50 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// The charset `PrintWriter(String|File, String csn)` writes in, from
+    /// JDK 25's `toCharset(csn)`: `Objects.requireNonNull(csn, "charsetName")`,
+    /// then `Charset.forName(csn)`, whose `IllegalCharsetNameException` or
+    /// `UnsupportedCharsetException` becomes `UnsupportedEncodingException(csn)`.
+    /// A name the model resolves answers its canonical charset. A name that
+    /// breaks `Charset.checkName`'s syntax names no charset on any JVM, so it
+    /// throws. `Ok(None)` (the caller counts) for every other name: JDK 25
+    /// supports many more charsets than the model knows (`windows-1252`
+    /// opens), so a legal unknown name may or may not open, and an opaque
+    /// name is unknown text.
+    fn print_writer_charset_name(
+        &self,
+        csn: Option<&Value>,
+    ) -> Result<Option<&'static str>, NativeError> {
+        let name = match csn {
+            Some(Value::Ref(None)) => {
+                return Err(NativeError::UncaughtException {
+                    class: "java/lang/NullPointerException".into(),
+                    message: Some("charsetName".into()),
+                    frame: None,
+                });
+            }
+            Some(value @ Value::Ref(Some(name))) if !self.is_counted_string(value) => name,
+            _ => return Ok(None),
+        };
+        if let Some(canonical) = jdk_model::canonical_charset(name) {
+            return Ok(Some(canonical));
+        }
+        // `Charset.checkName`: ASCII letters and digits anywhere, and `-`,
+        // `+`, `:`, `_` and `.` after the first char; never empty.
+        let legal = !name.is_empty()
+            && name.chars().enumerate().all(|(i, c)| {
+                c.is_ascii_alphanumeric() || (i > 0 && matches!(c, '-' | '+' | ':' | '_' | '.'))
+            });
+        if legal {
+            return Ok(None);
+        }
+        Err(NativeError::UncaughtException {
+            class: "java/io/UnsupportedEncodingException".into(),
+            message: Some(name.clone()),
+            frame: None,
+        })
+    }
+
     fn encode_io_text(text: &str, charset: &str) -> Option<Vec<u8>> {
         match charset {
             "UTF-8" => Some(text.as_bytes().to_vec()),
@@ -35488,29 +35690,33 @@ impl<H: Host> Runtime<'_, H> {
                         || self.io_files.get(&path).map_or(0, String::len) as i64,
                         |bytes| bytes.len() as i64,
                     )),
-                    ("getName", "()Ljava/lang/String;") => Value::Ref(Some(
-                        display_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&display_path)
-                            .to_owned(),
-                    )),
-                    ("getParent", "()Ljava/lang/String;") => Value::Ref(
-                        display_path
-                            .rsplit_once('/')
-                            .map(|(parent, _)| parent.to_owned())
-                            .filter(|parent| !parent.is_empty()),
-                    ),
-                    ("getParentFile", "()Ljava/io/File;") => {
-                        match display_path.rsplit_once('/').map(|(parent, _)| parent) {
-                            Some(parent) if !parent.is_empty() => {
-                                let value = self.new_object("java/io/File");
-                                if let Some(marker) = expect_ref(&value) {
-                                    self.io_paths.insert(marker.to_owned(), parent.to_owned());
+                    // JDK 25 splits these three on `File.separatorChar`, the
+                    // launch's `file.separator`; an undeclared one counts.
+                    ("getName", "()Ljava/lang/String;")
+                    | ("getParent", "()Ljava/lang/String;")
+                    | ("getParentFile", "()Ljava/io/File;") => {
+                        let Some(separator) = self
+                            .host
+                            .initial_file_separator()
+                            .and_then(|s| s.chars().next())
+                            .filter(|c| c.len_utf16() == 1)
+                        else {
+                            return self.counted_unknown(r).map(Some);
+                        };
+                        let (name, parent) = file_name_and_parent(&display_path, separator);
+                        match r.name.as_str() {
+                            "getName" => Value::Ref(Some(name.to_owned())),
+                            "getParent" => Value::Ref(parent.map(str::to_owned)),
+                            _ => match parent {
+                                Some(parent) => {
+                                    let value = self.new_object("java/io/File");
+                                    if let Some(marker) = expect_ref(&value) {
+                                        self.io_paths.insert(marker.to_owned(), parent.to_owned());
+                                    }
+                                    value
                                 }
-                                value
-                            }
-                            _ => Value::Ref(None),
+                                None => Value::Ref(None),
+                            },
                         }
                     }
                     ("toPath", "()Ljava/nio/file/Path;") => {
@@ -35942,6 +36148,18 @@ impl<H: Host> Runtime<'_, H> {
                     {
                         return self.host.unknown_operand_call(r).map(Some);
                     }
+                    // `PrintWriter(String|File, String csn)` resolves the name
+                    // (`toCharset(csn)`) before it opens the file.
+                    let named = if r.owner == "java/io/PrintWriter"
+                        && r.descriptor.ends_with(";Ljava/lang/String;)V")
+                    {
+                        match self.print_writer_charset_name(args.get(1))? {
+                            Some(canonical) => Some(canonical),
+                            None => return self.host.unknown_operand_call(r).map(Some),
+                        }
+                    } else {
+                        None
+                    };
                     let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
                         return self.host.unknown_operand_call(r).map(Some);
                     };
@@ -35949,6 +36167,14 @@ impl<H: Host> Runtime<'_, H> {
                         return self.host.unknown_operand_call(r).map(Some);
                     }
                     self.io_open_writer(&marker, Some(path), !appending)?;
+                    if let Some(canonical) = named {
+                        // The name was the charset; a `Charset` scan of the
+                        // arguments would only find the file name.
+                        if let Some(key) = self.io_sink_key(&marker) {
+                            self.io_writer_charsets.insert(key, canonical.to_owned());
+                        }
+                        return Ok(Some(Value::Void));
+                    }
                 }
                 self.io_set_writer_charset(&marker, args);
                 Ok(Some(Value::Void))
@@ -36345,11 +36571,25 @@ impl<H: Host> Runtime<'_, H> {
                             None => String::new(),
                         };
                         if r.name != "print" {
-                            let Some(separator) = self.host.initial_line_separator() else {
-                                self.mark_counted_io_sink(&marker);
-                                return self.counted_unknown(r).map(Some);
-                            };
-                            text.push_str(separator);
+                            match self.host.initial_line_separator() {
+                                Some(separator) => text.push_str(separator),
+                                // `System.out` and `System.err` reach only the
+                                // process console, which no Java code reads
+                                // back: the line still prints (ended with `\n`
+                                // for the host's log) and nothing the jar can
+                                // observe depends on the separator, so it does
+                                // not count.
+                                None if self.io_sink_key(&marker).is_some_and(|key| {
+                                    key == "mem:system-out" || key == "mem:system-err"
+                                }) =>
+                                {
+                                    text.push('\n');
+                                }
+                                None => {
+                                    self.mark_counted_io_sink(&marker);
+                                    return self.counted_unknown(r).map(Some);
+                                }
+                            }
                         }
                         self.io_write(&marker, &text)?;
                         Value::Void

@@ -409,7 +409,7 @@ fn real_runes_jar_decodes_altar_recipes_and_runs_create_result() {
 
     // Link the real Runes jar directly (without seed_host): recipes and item tags load from
     // the linked jar layer automatically alongside its bytecode classes.
-    let mut host = StdHost::new().with_property("line.separator", "\n");
+    let mut host = StdHost::new().with_declared_launch();
     host.link_jar("runes", &runes_jar).expect("link Runes jar");
     fixture
         .jar

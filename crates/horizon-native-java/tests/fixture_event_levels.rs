@@ -176,7 +176,7 @@ impl Fixture {
         let jar = &self.jar;
         let mut host = jar.seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_environment_type("SERVER"),
         );
         let entries = jar.discover_entrypoints_on("main", "SERVER");

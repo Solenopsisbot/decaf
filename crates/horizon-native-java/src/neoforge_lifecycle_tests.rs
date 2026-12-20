@@ -98,7 +98,7 @@ fn load(side: &str) -> (Vec<String>, Vec<String>, NativeJar, StdHost) {
     let jar = NativeJar::from_bytes(fixture_jar_bytes()).unwrap();
     let mut host = jar.seed_host(
         StdHost::new()
-            .with_property("line.separator", "\n")
+            .with_declared_launch()
             .with_environment_type(side),
     );
     let budget = ExecutionBudget::within(Duration::from_secs(20));

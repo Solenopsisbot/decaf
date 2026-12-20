@@ -612,3 +612,119 @@ fn file_opening_constructors_require_a_filesystem_and_writers_require_a_parent()
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// PR #749 N1. Decaf's declared launch passes no `-D` for the separators, so a
+/// JDK 25 on Linux (Temurin 25.0.5+8, `java -jar`, no flags) gives
+/// `line.separator="\n"`, `file.separator="/"` and `path.separator=":"`, and the
+/// `File` constants follow them. A `-D` override seeded before or after the
+/// declaration is the launch's value. A complete snapshot is the whole table, so
+/// the declaration adds nothing to it and a key it lacks stays counted.
+#[cfg(unix)]
+#[test]
+fn the_declared_launch_answers_the_platform_separators_and_keeps_overrides() {
+    let mut host = StdHost::new()
+        .with_declared_launch()
+        .with_strict_unknown_host_calls();
+    let separator = method("java/lang/System", "lineSeparator", "()Ljava/lang/String;");
+    let get = method(
+        "java/lang/System",
+        "getProperty",
+        "(Ljava/lang/String;)Ljava/lang/String;",
+    );
+    assert_eq!(host.invoke(&separator, &[]).unwrap(), string("\n"));
+    for (key, value) in [
+        ("line.separator", "\n"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+    ] {
+        assert_eq!(host.invoke(&get, &[string(key)]).unwrap(), string(value));
+    }
+    for (name, desc, expected) in [
+        ("separator", "Ljava/lang/String;", string("/")),
+        ("separatorChar", "C", Value::Int('/' as i32)),
+        ("pathSeparator", "Ljava/lang/String;", string(":")),
+        ("pathSeparatorChar", "C", Value::Int(':' as i32)),
+    ] {
+        assert_eq!(
+            host.get_static(&method("java/io/File", name, desc))
+                .unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+    assert_eq!(host.unknown_host_call_count(), 0);
+    assert_eq!(
+        host.launch_inputs(),
+        [
+            ("file.separator", "/"),
+            ("line.separator", "\n"),
+            ("path.separator", ":"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    );
+
+    // `-Dline.separator=XY` (JDK 25: `println("a")` writes `aXY`), on either side.
+    for mut overridden in [
+        StdHost::new()
+            .with_property("line.separator", "XY")
+            .with_declared_launch(),
+        StdHost::new()
+            .with_declared_launch()
+            .with_property("line.separator", "XY"),
+    ] {
+        assert_eq!(overridden.invoke(&separator, &[]).unwrap(), string("XY"));
+        assert_eq!(overridden.launch_inputs()["line.separator"], "XY");
+    }
+
+    let mut snapshot = StdHost::new()
+        .with_system_properties(Default::default())
+        .with_declared_launch()
+        .with_strict_unknown_host_calls();
+    assert!(matches!(
+        snapshot.invoke(&separator, &[]),
+        Err(NativeError::UnknownHostCall(_))
+    ));
+    assert!(snapshot.launch_inputs().is_empty());
+}
+
+/// PR #749 N1. `System.out`/`System.err.println` reach only the process
+/// console, which no Java code reads back, so they print and never count: on
+/// the declared launch with its separator, and on a host that declares none
+/// (where only the host's log needs the line break). A `PrintWriter` over a
+/// `StringWriter` is readable, so there an undeclared separator still counts
+/// (`writer_lines_use_launch_properties`).
+#[test]
+fn standard_stream_lines_print_without_counting() {
+    let fixture = javac_fixture::Fixture::build(
+        "console-lines",
+        &[(
+            "demo/Probe.java",
+            r#"package demo;
+public class Probe {
+    public static String run() {
+        System.out.println("out");
+        System.err.println("err");
+        System.out.print("x");
+        System.out.println();
+        return "done";
+    }
+}"#,
+        )],
+    );
+    for declared in [true, false] {
+        let mut seed = StdHost::new().with_strict_unknown_host_calls();
+        if declared {
+            seed = seed.with_declared_launch();
+        }
+        let mut host = fixture.jar.seed_host(seed);
+        let result =
+            fixture
+                .jar
+                .invoke_method("demo/Probe", "run", "()Ljava/lang/String;", None, &mut host);
+        assert_eq!(result.unwrap(), string("done"), "declared={declared}");
+        assert_eq!(host.unknown_host_call_count(), 0, "declared={declared}");
+        assert_eq!(host.take_stdout(), "out\nx\n", "declared={declared}");
+    }
+}

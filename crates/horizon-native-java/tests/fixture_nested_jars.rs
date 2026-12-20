@@ -222,7 +222,7 @@ impl Fixture {
     fn printed(&self) -> String {
         let mut host = self.jar.seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_environment_type("SERVER"),
         );
         let entries = self.jar.discover_entrypoints_on("main", "SERVER");
@@ -245,7 +245,7 @@ impl Fixture {
     fn printed_jarjar(&self) -> String {
         let mut host = self.jar.seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_environment_type("SERVER"),
         );
         self.jar

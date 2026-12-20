@@ -156,7 +156,7 @@ fn load() -> (Vec<String>, Vec<String>, StdHost, StdHost) {
     for (index, (key, jar)) in jars.iter().enumerate() {
         let mut host = jar.seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_environment_type("SERVER"),
         );
         bus.join(key, jar, &mut host);

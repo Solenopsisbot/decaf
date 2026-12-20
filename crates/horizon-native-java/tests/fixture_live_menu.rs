@@ -570,7 +570,7 @@ fn run_script_with(script: &str, item_click: bool) -> Vec<String> {
     } else {
         javac_fixture::Fixture::build("live_menu", &sources())
     };
-    let mut host = StdHost::new().with_property("line.separator", "\n");
+    let mut host = StdHost::new().with_declared_launch();
     fixture
         .jar
         .execute("demo.Probe", None, "main", &mut host)
@@ -788,7 +788,7 @@ fn a_vanilla_bundle_click_in_a_live_menu_counts() {
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             let fixture = javac_fixture::Fixture::build("live_menu_bundle", &sources());
-            let mut host = StdHost::new().with_property("line.separator", "\n");
+            let mut host = StdHost::new().with_declared_launch();
             fixture
                 .jar
                 .execute("demo.Probe", None, "main", &mut host)
@@ -857,7 +857,7 @@ fn drag_over_both_inputs_counts_the_unknowable_order() {
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             let fixture = javac_fixture::Fixture::build("live_menu_drag", &sources());
-            let mut host = StdHost::new().with_property("line.separator", "\n");
+            let mut host = StdHost::new().with_declared_launch();
             fixture
                 .jar
                 .execute("demo.Probe", None, "main", &mut host)
@@ -1143,7 +1143,7 @@ fn bridge_host(name: &str) -> (javac_fixture::Fixture, StdHost) {
     let mut sources = sources();
     sources.extend_from_slice(BRIDGE_SOURCES);
     let fixture = javac_fixture::Fixture::build(name, &sources);
-    let mut host = StdHost::new().with_property("line.separator", "\n");
+    let mut host = StdHost::new().with_declared_launch();
     for entry in ["demo.Probe", "demo.BridgeProbe"] {
         fixture.jar.execute(entry, None, "main", &mut host).unwrap();
     }

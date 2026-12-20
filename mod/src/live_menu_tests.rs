@@ -1513,7 +1513,7 @@ fn java_with(jar: Arc<NativeJar>) -> Arc<HorizonJava> {
     let host = jar
         .try_seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_game_version("26.3"),
         )
         .expect("seed host");
@@ -1526,7 +1526,7 @@ fn java_booted(jar: Arc<NativeJar>) -> Arc<HorizonJava> {
     let mut host = jar
         .try_seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_game_version("26.3")
                 .with_environment_type("SERVER"),
         )
@@ -1628,7 +1628,7 @@ fn attach_client_jar(java: &HorizonJava, jar: Arc<NativeJar>, bootstrap: bool) {
     let mut host = jar
         .try_seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_game_version("26.3")
                 .with_environment_type("CLIENT"),
         )

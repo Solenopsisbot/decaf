@@ -4968,6 +4968,23 @@ fn opposite(direction: &str) -> &'static str {
     }
 }
 
+/// The separator properties of Decaf's declared launch
+/// ([`StdHost::with_declared_launch`]): what a stock JDK 25 reports on this
+/// platform when the launch passes no `-D` for them. JDK 25 on Linux and macOS
+/// gives `line.separator=\n`, `file.separator=/` and `path.separator=:`
+/// (checked on Temurin 25.0.5+8). The runtime's `File` model is JDK 25's
+/// `UnixFileSystem`, so other platforms declare none: Windows' `\r\n`, `\`
+/// and `;` would come with `WinNTFileSystem` path rules nothing here models.
+pub const DECLARED_LAUNCH_SEPARATORS: &[(&str, &str)] = if cfg!(unix) {
+    &[
+        ("line.separator", "\n"),
+        ("file.separator", "/"),
+        ("path.separator", ":"),
+    ]
+} else {
+    &[]
+};
+
 impl Default for StdHost {
     fn default() -> Self {
         Self::new()
@@ -5925,6 +5942,45 @@ impl StdHost {
     pub fn with_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
+    }
+
+    /// Declare Decaf's own launch: the separators a stock JDK 25 reports on
+    /// the machine this runtime runs on ([`DECLARED_LAUNCH_SEPARATORS`]).
+    ///
+    /// The honesty reference is real Fabric on the same JDK, flags and
+    /// properties as Decaf's launch (`docs/java-mod-compat.md`, "Launch values
+    /// and class loaders"). Decaf passes no `-D` for these keys, so the
+    /// reference JVM holds its platform defaults, and `System.lineSeparator()`,
+    /// `println`, `%n`, the `File` separator constants and `File.getName` answer
+    /// from them exactly. Every production host (the game's server and client
+    /// jars, and the CLI) is built with this, and so is every fixture that
+    /// stands for one, so tests run the production launch.
+    ///
+    /// A key that is already seeded (a `-D` override, through
+    /// [`Self::with_property`]) keeps its value, and a complete snapshot
+    /// ([`Self::with_system_properties`]) is the whole declared table, so this
+    /// adds nothing to it: a key that snapshot lacks stays counted. On a
+    /// platform whose defaults the runtime does not model, nothing is declared
+    /// and every separator read stays counted.
+    pub fn with_declared_launch(mut self) -> Self {
+        if !self.properties_complete {
+            for (key, value) in DECLARED_LAUNCH_SEPARATORS {
+                self.properties
+                    .entry((*key).to_owned())
+                    .or_insert_with(|| (*value).to_owned());
+            }
+        }
+        self
+    }
+
+    /// The launch inputs this host answers from, for the run report: each
+    /// separator key with the value it holds, or absent when it is unknown
+    /// (and every read of it counts).
+    pub fn launch_inputs(&self) -> BTreeMap<String, String> {
+        ["line.separator", "file.separator", "path.separator"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), self.properties.get(key)?.clone())))
+            .collect()
     }
 
     /// Seed the synthetic instance-callback bridges `woven` added so each
@@ -36342,11 +36398,25 @@ impl<H: Host> Runtime<'_, H> {
                             None => String::new(),
                         };
                         if r.name != "print" {
-                            let Some(separator) = self.host.initial_line_separator() else {
-                                self.mark_counted_io_sink(&marker);
-                                return self.counted_unknown(r).map(Some);
-                            };
-                            text.push_str(separator);
+                            match self.host.initial_line_separator() {
+                                Some(separator) => text.push_str(separator),
+                                // `System.out` and `System.err` reach only the
+                                // process console, which no Java code reads
+                                // back: the line still prints (ended with `\n`
+                                // for the host's log) and nothing the jar can
+                                // observe depends on the separator, so it does
+                                // not count.
+                                None if self.io_sink_key(&marker).is_some_and(|key| {
+                                    key == "mem:system-out" || key == "mem:system-err"
+                                }) =>
+                                {
+                                    text.push('\n');
+                                }
+                                None => {
+                                    self.mark_counted_io_sink(&marker);
+                                    return self.counted_unknown(r).map(Some);
+                                }
+                            }
                         }
                         self.io_write(&marker, &text)?;
                         Value::Void

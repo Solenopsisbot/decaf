@@ -125,9 +125,7 @@ struct Run {
 }
 
 fn run(fixture: &Fixture, method: &str) -> Run {
-    let mut host = fixture
-        .jar
-        .seed_host(StdHost::new().with_property("line.separator", "\n"));
+    let mut host = fixture.jar.seed_host(StdHost::new().with_declared_launch());
     let value = fixture
         .jar
         .invoke_method_with_args(

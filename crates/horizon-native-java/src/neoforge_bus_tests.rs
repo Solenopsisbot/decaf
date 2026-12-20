@@ -115,7 +115,7 @@ impl Fixture {
         let jar = NativeJar::from_bytes(fixture_jar_bytes()).unwrap();
         let host = jar.seed_host(
             StdHost::new()
-                .with_property("line.separator", "\n")
+                .with_declared_launch()
                 .with_environment_type("SERVER"),
         );
         Self {

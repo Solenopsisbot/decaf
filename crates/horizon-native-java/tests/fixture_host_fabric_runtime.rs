@@ -96,7 +96,7 @@ fn run_with_output(test: &str, method: &str) -> (String, Vec<(String, usize)>, S
     let fixture = javac_fixture::Fixture::build(test, &sources);
     let mut host = fixture.jar.seed_host(
         StdHost::new()
-            .with_property("line.separator", "\n")
+            .with_declared_launch()
             .with_environment_type("SERVER"),
     );
     fixture
@@ -500,7 +500,7 @@ fn constructor_failures_keep_the_loader_exception_chain() {
     );
     let mut host = fixture.jar.seed_host(
         StdHost::new()
-            .with_property("line.separator", "\n")
+            .with_declared_launch()
             .with_environment_type("SERVER"),
     );
     assert!(
@@ -533,7 +533,7 @@ fn later_entrypoint_failures_are_suppressed_in_order() {
     );
     let mut host = fixture.jar.seed_host(
         StdHost::new()
-            .with_property("line.separator", "\n")
+            .with_declared_launch()
             .with_environment_type("SERVER"),
     );
     // Every declaration runs, each on an instance of its own, as an embedder runs them.
@@ -566,7 +566,7 @@ fn duplicate_entrypoint_rows_are_invoked_and_failures_continue() {
     );
     let mut host = fixture.jar.seed_host(
         StdHost::new()
-            .with_property("line.separator", "\n")
+            .with_declared_launch()
             .with_environment_type("SERVER"),
     );
     // As an embedder does (and the loader's own `invokeEntrypoints`): every declaration runs,

@@ -1015,7 +1015,10 @@ fn main() -> ExitCode {
     } else {
         "SERVER"
     };
-    let mut seed = StdHost::with_counted_history().with_environment_type(side);
+    // Decaf's declared launch, as the game's own jar hosts use it.
+    let mut seed = StdHost::with_counted_history()
+        .with_environment_type(side)
+        .with_declared_launch();
     if let Some(version) = game_version {
         seed = seed.with_game_version(version);
     }
