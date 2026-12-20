@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const SERVER: &str = "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
-const PROOFS: &str = "39660052c2be452fb049e9318cd62d45ac4b13ff5a4f8e358aa6df42729d1fba";
+const PROOFS: &str = "ca42504c35085e6b4c056bd5c85b42c17cd09d9e7f9dd24d4b109bd7562a4f3d";
 
 pub fn identity() -> Value {
     json!({"game_sha256": SERVER, "effects_sha256": PROOFS})

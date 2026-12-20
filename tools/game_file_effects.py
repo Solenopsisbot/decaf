@@ -3,6 +3,17 @@
 
 The compact output contains only positive proofs and their transitive method dependencies. All
 missing entries mean may-touch. --explain writes the first blocker for each method.
+
+Two rules follow the JVM specification rather than the bytecode's symbolic names (w1220 P5 stage 2):
+
+- A method a symbolic reference names but its class does not declare resolves as JVMS 5.4.3.3 /
+  5.4.3.4 say: the class, its superclasses, then exactly one superinterface declaration. A
+  resolution that leaves the jar, or finds more than one interface candidate, blocks.
+- An instance method (not a constructor) depends on no initializer of its own class: a receiver
+  exists only once its class and every superclass are initialized, and an interface whose
+  instance method has a body is initialized with every class that implements it (JVMS 5.5).
+  Constructors and static methods keep their class's initializer: the `new` or `invokestatic`
+  that reaches them is what initializes it.
 """
 import argparse
 from collections import defaultdict, deque
@@ -13,7 +24,7 @@ import zipfile
 
 from fabric_api_audit import read_class
 
-PRIVATE, STATIC, FINAL = 2, 8, 16
+PRIVATE, STATIC, FINAL, INTERFACE = 2, 8, 16, 0x200
 OBJECT = 'java/lang/Object'
 INIT = '<clinit>()V'
 
@@ -69,6 +80,37 @@ def graph(classes):
             else:
                 work.extend(parents(classes[sub]))
 
+    def resolve(target, signature):
+        """JVMS 5.4.3.3 / 5.4.3.4 for a symbolic reference to `signature` in `target`: answers
+        (declaring class, None), or (None, why) when resolution leaves the jar or is ambiguous."""
+        chain = target
+        while chain != OBJECT:
+            if chain not in classes:
+                return None, 'external supertype ' + chain
+            if signature in classes[chain]['methods']:
+                return chain, None
+            chain = classes[chain]['super'] or OBJECT
+        # Superinterfaces of the class and of every superclass, transitively. Only instance
+        # declarations are inherited (static and private interface methods are not). Exactly one
+        # candidate is used; maximally-specific selection among several is not modelled.
+        found, work, visited = set(), [target], set()
+        while work:
+            c = work.pop()
+            if c in visited or c == OBJECT:
+                continue
+            visited.add(c)
+            if c not in classes:
+                return None, 'external supertype ' + c
+            m = classes[c]['methods'].get(signature)
+            if (c != target and classes[c]['access'] & INTERFACE and m is not None
+                    and not m['access'] & (STATIC | PRIVATE)):
+                found.add(c)
+            work.extend(parents(classes[c]))
+        if len(found) == 1:
+            return found.pop(), None
+        why = 'ambiguous' if found else 'unresolved'
+        return None, f'{why} inherited member {target}#{signature}'
+
     edges, blocked = {}, {}
     for owner, c in classes.items():
         init = owner, INIT
@@ -84,7 +126,8 @@ def graph(classes):
         for sig, m in c['methods'].items():
             node = owner, sig
             deps = edges.setdefault(node, set())
-            if node != init:
+            # An instance method's own class is initialized before it can run (module docs).
+            if node != init and (m['access'] & STATIC or m['name'] == '<init>'):
                 deps.add(init)
             if not m['refs']:
                 blocked[node] = 'native, abstract or missing code'
@@ -114,11 +157,17 @@ def graph(classes):
                 if target not in classes:
                     blocked[node] = 'external call ' + key
                     continue
-                declared = classes[target]['methods'].get(nd)
-                if declared is None:
-                    blocked[node] = 'unresolved inherited member ' + key
-                    continue
-                deps.add((target, nd))
+                resolved = target
+                if nd not in classes[target]['methods']:
+                    if name == '<init>':
+                        blocked[node] = 'unresolved inherited member ' + key
+                        continue
+                    resolved, why = resolve(target, nd)
+                    if resolved is None:
+                        blocked[node] = why
+                        continue
+                declared = classes[resolved]['methods'][nd]
+                deps.add((resolved, nd))
                 if kind in ('virtual', 'interface'):
                     # Every declaration in the subtype cone, including bridge
                     # methods. Interfaces and non-final virtual dispatch also

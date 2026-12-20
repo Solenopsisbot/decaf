@@ -145,10 +145,8 @@ impl State {
 
     fn count_block_call(&mut self, member: &MethodRef) -> Result<(), Fail> {
         self.backend.host_calls += 1;
-        self.backend
-            .model_context()
-            .record_unknown_host_call(member)
-            .map_err(native_fail)
+        // w1220 P5 stage 2: under the game file-effect proofs (`effect_proofs.rs`).
+        self.backend.record_counted_member(member)
     }
 
     /// Called after the ordinary constructor route, including its counts.
