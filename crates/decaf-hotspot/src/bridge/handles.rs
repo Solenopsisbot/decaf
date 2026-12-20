@@ -94,7 +94,7 @@ impl Lookup for Identity {
         match self {
             Self::Key(handle) => View::Key(handle),
             Self::Origin(kind, origin) => View::Origin(*kind, *origin),
-            Self::Static(kind, root) => View::Static(*kind, *root),
+            Self::Static(kind, root) => View::Static(*kind, root),
         }
     }
 }
