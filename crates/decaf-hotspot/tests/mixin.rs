@@ -858,6 +858,9 @@ public class Main {
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(libs.iter().map(PathBuf::as_path));
+    // An inherited TMPDIR Decaf can use for its own files, so the undeclared launch runs.
+    let inherited_tmp = work.0.join("inherited-tmp");
+    std::fs::create_dir_all(&inherited_tmp).unwrap();
     let launch = |method: &str, tmp: Option<&str>, opts: &str, inherited: bool| {
         let jar = rt.jar(
             "temp.jar",
@@ -875,11 +878,23 @@ public class Main {
             .arg(class_path(&parent))
             .arg("--facts")
             .arg(&rt.facts);
-        if let Some(tmp) = tmp {
-            cmd.args(["--fabric-tmpdir", tmp]);
+        match tmp {
+            // w1220 P5: the declared launch is the default; the undeclared control asks for
+            // the old launch by name.
+            Some("undeclared") => {
+                cmd.arg("--fabric-undeclared");
+            }
+            // The default launch, with the first-mark ladder.
+            Some("ladder") => {
+                cmd.arg("--fabric-epoch-ladder");
+            }
+            Some(tmp) => {
+                cmd.args(["--fabric-tmpdir", tmp]);
+            }
+            None => {}
         }
         if inherited {
-            cmd.env("TMPDIR", "config");
+            cmd.env("TMPDIR", &inherited_tmp);
         }
         let out = cmd.arg(jar).output().unwrap();
         let report: Value = serde_json::from_slice(&out.stdout)
@@ -938,12 +953,57 @@ public class Main {
             "{good}"
         );
     }
-    let stock = launch("run", None, "", false);
+    let stock = launch("run", Some("undeclared"), "", false);
     assert!(stock.get("fabric_tmpdir").is_none());
+    assert_eq!(
+        stock["fabric_declared_launch"],
+        json!({"declared": false, "reason": "--fabric-undeclared"}),
+        "{stock}"
+    );
     assert_eq!(
         stock["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
         "{stock}"
     );
+    // w1220 P5 stage 1.1: with no flag the configured launch is declared, records its inputs
+    // and opens with the root known.
+    let default = launch("run", Some("ladder"), "", false);
+    assert_eq!(default["fabric_tmpdir_counts"], 3, "{default}");
+    assert_eq!(
+        default["fabric_boot"]["after_open"]["root_unknown"], false,
+        "{default}"
+    );
+    // Nothing marked the root: the ladder is there and names no transition.
+    let ladder = &default["fabric_epoch_ladder"];
+    assert!(ladder.is_object(), "{default}");
+    assert_eq!(ladder["first_transition"], Value::Null, "{default}");
+    assert_eq!(ladder["transitions"], json!([]), "{default}");
+    let declared = &default["fabric_declared_launch"];
+    assert_eq!(declared["declared"], true, "{default}");
+    assert_eq!(
+        declared["inputs"]["property:java.io.tmpdir"], "/tmp",
+        "{default}"
+    );
+    assert_eq!(declared["inputs"]["env:TMPDIR"], Value::Null, "{default}");
+    assert!(
+        declared["inputs"]["runtime:maxMemory"]
+            .as_str()
+            .is_some_and(|bytes| bytes.parse::<u64>().is_ok_and(|b| b > 0)),
+        "{default}"
+    );
+    assert!(
+        declared["jvm_options"].as_array().unwrap().iter().any(|o| o
+            .as_str()
+            .is_some_and(|o| o.starts_with("-XX:ActiveProcessorCount="))),
+        "{default}"
+    );
+    // A launch that inherits TMPDIR cannot be declared and says so.
+    let inherited = launch("run", None, "", true);
+    assert_eq!(
+        inherited["fabric_declared_launch"],
+        json!({"declared": false, "reason": "TMPDIR is set"}),
+        "{inherited}"
+    );
+
     for method in ["changed", "jdk", "alias", "reset", "overload"] {
         let report = launch(method, tmp, "", false);
         assert_eq!(report["fabric_tmpdir_counts"], 0, "{method}: {report}");
