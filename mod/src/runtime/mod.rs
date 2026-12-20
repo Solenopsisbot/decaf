@@ -9145,15 +9145,16 @@ impl StdHost {
             self.count_unencoded_lore(&value, declaration.as_ref());
             self.count_uncarried_item_components(&value, declaration.as_ref());
         } else if let Some(RegistryDeclaration::Block { .. }) = declaration.as_ref()
-            && let Some(row) =
-                expect_ref(&value).and_then(|marker| self.block_property_builders.get(marker))
+            && let Some(uncarried) = expect_ref(&value)
+                .and_then(|marker| self.block_property_builders.get(marker))
+                .map(|row| row.uncarried())
         {
             // The native SDK inherits omitted values from the template. Count
             // each affected setting once per inferred declaration, separately
             // from the original field reads. An explicit adapter or a refused
             // inference has no inferred block here.
             for (index, &(_, key)) in uncarried::BLOCK_KEYS.iter().enumerate() {
-                if row.uncarried() & (1 << index) != 0 {
+                if uncarried & (1 << index) != 0 {
                     self.count_declaration_omission(key);
                 }
             }
