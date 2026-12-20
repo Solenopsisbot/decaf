@@ -305,6 +305,52 @@ public final class Carriers {
         }
     }
 
+    // Wave 1220 P4 (bridge/item_values.rs): the item value records keep the mod's references in
+    // their real fields, so each class's shape is pinned exactly; ArmorMaterial because
+    // createAttributes reads its fields.
+    static boolean isItemValueSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/item/component/ItemAttributeModifiers", "0c4d27563a6ddb5825ba52e0c79466ec002e0bf2104af86f1acb04b521a618a7"},
+                {"net/minecraft/world/item/component/ItemAttributeModifiers$Builder", "c1ca8d02556710078580c54244983ce3fb50a92ef1d5aec125fff8091a6701a3"},
+                {"net/minecraft/world/item/component/ItemAttributeModifiers$Entry", "99d1200e2b8cdb2222f92129f4bf81b2c75de23805ccec2c251e27f1ee426344"},
+                {"net/minecraft/world/item/component/ItemAttributeModifiers$Display", "5acf353b30702d49434a7dbb4ddf14fec7863e40e85ab77e963ca919159484f4"},
+                {"net/minecraft/world/item/component/ItemAttributeModifiers$Display$Default", "7db0d7624a4b6030feaf22663cfdfe6d000c38e6d8b58b991fb56dd8222b4a97"},
+                {"net/minecraft/world/entity/ai/attributes/AttributeModifier", "8851d1f8a8d42ca6026d28a68040421b11f322aaaf91f13f8c7b6bb5b498a36e"},
+                {"net/minecraft/server/network/Filterable", "d45963d250cad8ba756a60602ca1d409aed8559f8d3eedec95e20e02e2070e42"},
+                {"net/minecraft/world/item/component/WrittenBookContent", "55a0da7fabbf716135c3fe9800ee6b9495b60c9d15d2664ffe7f16b6686aa798"},
+                {"net/minecraft/world/item/equipment/ArmorMaterial", "700a208f80a47c49faa5fbc7abdac7910a93813413358bf0e59ab2e6d4987ac6"},
+                {"net/minecraft/world/item/ToolMaterial", "63336fba6d392e33d78c78d459313deffb1f2878957b32d3603bf313a2122f59"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    // Wave 1220 P4 (bridge/entity_data.rs): defineId, the serializer's createAccessor default and
+    // the accessor record.
+    static boolean isEntityDataSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/network/syncher/SynchedEntityData", "13b67825f818a1c77f078d0c55bc8403a45628113883920ebbc17f1779246c77"},
+                {"net/minecraft/network/syncher/EntityDataAccessor", "f3c663d5485cbec45bcac30c6d68085335deb9d8f8d0779e7f23bf7da665b72a"},
+                {"net/minecraft/network/syncher/EntityDataSerializer", "7b9d6f51496b2fba4c7532958aa11482fcae8ba3e4982a9a2ed50b3131a2ce92"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean pinnedSurface(String[][] pins) throws Exception {
+        for (String[] pin : pins) {
+            var cls = load(pin[0]);
+            if (cls == null || !isShim(cls) || !pinnedClass(cls, pin[1])) return false;
+        }
+        return true;
+    }
+
     // Every superclass and transitive interface is a 26.3 Fabric shim.
     // Pin the complete inheritance closure without resolving unrelated
     // signatures whose dependencies are absent from the server classpath.
@@ -1063,6 +1109,10 @@ public final class Carriers {
                     && pinnedClass(load("net/minecraft/network/protocol/ping/ServerPingPacketListener"), "30927891616d3b9cbec7e539fe011f24f6dae736ed64d5e3aed16aac723d8727")
                     && pinnedClass(load("net/minecraft/server/network/ServerPlayerConnection"), "8f1858ac0d3e0dc9dd195d68cfc4bffd0502c931fb93ef6ed44d619a6be4482e")
                     && pinnedClass(load("net/minecraft/network/TickablePacketListener"), "ab38214818d7b72e88fb571bfc2e8425a94f9ff1532812457e5139039c152501");
+                // One player life's Player.abilities (server_objects::ABILITIES): extends Object,
+                // no interfaces, no Object overrides in 26.3, so its own bytes are the whole surface.
+                case "net/minecraft/world/entity/player/Abilities" ->
+                    pinnedClass(load("net/minecraft/world/entity/player/Abilities"), "b122b55c03c944ecd937dd384260ab1f17e07bcd8df0efec3673eefbb8db41ac");
                 default -> false;
             };
         } catch (Throwable unavailable) {
@@ -1486,6 +1536,11 @@ public final class Carriers {
                 if (api.equals(ATTACHMENT_BUILDER) || api.equals(ATTACHMENT_TYPE)) {
                     cb.withField("decaf$attachmentCodec", CD_Object, privateField);
                     cb.withField("decaf$attachmentInitializer", CD_Object, privateField);
+                    // BuilderImpl's copyOnDeath and syncWith (decaf.rt.Attachments' COPY_ON_DEATH
+                    // and SYNCED bits), and syncWith's stream codec and predicate, which Fabric's
+                    // builder and AttachmentTypeImpl keep reachable as fields.
+                    cb.withField("decaf$attachmentFlags", CD_int, privateField);
+                    cb.withField("decaf$attachmentSync", CD_Object, privateField);
                     if (api.equals(ATTACHMENT_BUILDER)) {
                         cb.withField("decaf$attachmentFactory", CD_boolean, privateField);
                         cb.withField("decaf$attachmentUncertain", CD_boolean, privateField);

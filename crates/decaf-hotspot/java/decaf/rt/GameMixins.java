@@ -72,6 +72,73 @@ public final class GameMixins {
         }
     }
 
+    // Game classes (dotted names) whose static initializer a selected game-target mixin may
+    // change the synchronized-data id pool of (Configs.touchesSyncedData). HotSpot never applies
+    // a game-target mixin, so the bridge's SynchedEntityData.defineId model refuses any class
+    // whose superclass chain reaches one (wave 1220 P4). Only ever grows.
+    private static final Set<String> syncedData = ConcurrentHashMap.newKeySet();
+
+    public static void markSyncedData(String target) {
+        syncedData.add(target.replace('/', '.'));
+    }
+
+    public static boolean syncedData(String name) {
+        return syncedData.contains(name.replace('/', '.'));
+    }
+
+    // Every game class (dotted name) a selected game-target mixin names (Configs.gameTarget, fed
+    // by MixinWeaver.readSelection from Mixin's own selection and by the unwoven config lists).
+    // HotSpot applies none of them, so a value the bridge answers from a class's 26.3 bytecode
+    // is exact only for a class no such mixin targets: wave 1220 P4's models count otherwise.
+    // Only ever grows.
+    private static final Set<String> targeted = ConcurrentHashMap.newKeySet();
+
+    public static void markTargeted(String target) {
+        targeted.add(target.replace('/', '.'));
+    }
+
+    public static boolean targeted(String name) {
+        return targeted.contains(name.replace('/', '.'));
+    }
+
+    // Whether a selected mixin targets the runtime class of `object`, one of its superclasses or
+    // any interface they implement: every class whose method an invokevirtual/invokeinterface
+    // on `object` can resolve to (a serializer's createAccessor, say). A class only named
+    // alongside (EntityDataSerializers, whose <clinit> and registerSerializer Fabric API hooks)
+    // is not one of them.
+    public static boolean targetedType(Object object) {
+        if (object == null || targeted.isEmpty()) return false;
+        java.util.ArrayDeque<Class<?>> todo = new java.util.ArrayDeque<>();
+        java.util.Set<Class<?>> seen = new java.util.HashSet<>();
+        todo.add(object.getClass());
+        while (!todo.isEmpty()) {
+            Class<?> type = todo.poll();
+            if (!seen.add(type)) continue;
+            if (targeted.contains(type.getName())) return true;
+            // ArrayDeque refuses null: Object and interfaces have no superclass.
+            Class<?> parent = type.getSuperclass();
+            if (parent != null) todo.add(parent);
+            for (Class<?> face : type.getInterfaces()) todo.add(face);
+        }
+        return false;
+    }
+
+    private static final StackWalker SYNCED_DATA_WALK =
+            StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    // The class whose code called SynchedEntityData.defineId on this thread: the frame right
+    // after the shim's own, or null. Called by the bridge (bridge/entity_data.rs) while it
+    // answers that call, so the shim frame is on this stack; never calls a native.
+    public static Class<?> syncedDataCaller() {
+        return SYNCED_DATA_WALK.walk(frames -> frames
+                .dropWhile(f -> !f.getClassName().equals("net.minecraft.network.syncher.SynchedEntityData")
+                        || !f.getMethodName().equals("defineId"))
+                .skip(1)
+                .findFirst()
+                .<Class<?>>map(StackWalker.StackFrame::getDeclaringClass)
+                .orElse(null));
+    }
+
     public static boolean added(String iface) {
         return index.byInterface.containsKey(iface);
     }

@@ -1164,6 +1164,7 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
             GameEvent::ServerStarting
         }
         embed::ServerBoundary::PlayerLeft(_) => GameEvent::PlayerLeave,
+        embed::ServerBoundary::PlayerCloned { .. } => GameEvent::PlayerCopy,
         _ => GameEvent::ServerStopped,
     };
     let mut firing = EventFiring::new(
@@ -3147,6 +3148,12 @@ mod tests {
                                 embed::ServerBoundary::PlayerLeft(uuid) => {
                                     format!("PlayerLeft {uuid}")
                                 }
+                                embed::ServerBoundary::PlayerCloned {
+                                    uuid,
+                                    from,
+                                    to,
+                                    death,
+                                } => format!("PlayerCloned {uuid} {from:?}->{to:?} {death}"),
                                 embed::ServerBoundary::EndIntegrated => "EndIntegrated".to_owned(),
                             };
                             seen.lock().unwrap().push(label);
@@ -3328,6 +3335,58 @@ mod tests {
         );
         shutdown();
         assert_eq!(*log.lock().unwrap(), ["PlayerLeft 42", "shutdown"]);
+    }
+
+    /// Wave 1220 P11: a clone hands each HotSpot jar Fabric's attachment transfer
+    /// (`AttachmentTargetImpl.transfer` at `AFTER_RESPAWN`), from the life before the clone to
+    /// the new one `cloned_life` already counted, and whether it was a death. A player with no
+    /// earlier life in this session (life 0) has nothing to hand over, so no boundary.
+    #[test]
+    fn a_clone_hands_the_attachment_transfer_to_hotspot() {
+        struct NoOriginal;
+        impl crate::attachments::OriginalEntries for NoOriginal {
+            fn entries(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> Result<BTreeMap<String, runtime::neoforge_attachments::StoreEntry>, String>
+            {
+                Ok(BTreeMap::new())
+            }
+        }
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("cloning.jar", Vec::new()));
+            state.lives.insert(42, (2, 0));
+        }
+        let clone = |death| {
+            java.fire_bridged(
+                None,
+                crate::Lifecycle::Cloned(42, death, &NoOriginal),
+                GameEvent::PlayerCopy,
+                false,
+                runtime::events::EventContext::default(),
+                |_| true,
+            );
+        };
+        clone(true);
+        java.state.lock().unwrap().lives.insert(42, (2, 1));
+        clone(false);
+        java.state.lock().unwrap().lives.insert(42, (2, 2));
+        clone(true);
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "PlayerCloned 42 (2, 0)->(2, 1) false",
+                "PlayerCloned 42 (2, 1)->(2, 2) true",
+                "shutdown"
+            ]
+        );
     }
 
     /// A firing's listeners run on the owner thread with the pack's host, which comes back with

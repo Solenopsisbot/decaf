@@ -119,10 +119,15 @@ archiving. Archive controls and indirect flag files in those variables cause a c
 
 Set `DECAF_ARCHIVE_MODE` to `cds`, `aot` or `selective` and `DECAF_ARCHIVE_DIR` to a host-owned directory.
 The archive key binds the JDK release file, canonical JDK home, profile and effective flags,
-ordered classpath, canonical jar paths, timestamps and SHA-256 of every jar. On local Unix
-filesystems, digest records match device, inode, size, nanosecond mtime and nanosecond ctime.
-On Windows the equivalent fields are volume serial, file ID, size, last-write time and change
-time. If the filesystem cannot supply that identity, the selector hashes the bytes.
+ordered classpath, canonical jar paths, timestamps and SHA-256 of every jar. A file of at most
+1 MiB is hashed in full every time and never looked up. A larger file's digest record matches,
+on local Unix filesystems, device, inode, size, nanosecond mtime, nanosecond ctime and birth
+time where the filesystem records one, plus a SHA-256 of the file's first and last 64 KiB (read
+again after hashing). On Windows the identity fields are volume serial, file ID, size,
+last-write time and change time, with the same end sample. The sample is there because the
+identity alone repeats when an inode is reused for a same-size file within one timestamp tick
+(`file_digest.rs` module docs). The facts cache keys its digests the same way. If the
+filesystem cannot supply that identity, the selector hashes the bytes.
 A changed identity triggers a fresh hash, including when a replacement preserves size and
 mtime. The same check applies to archive bytes. Deterministic manifest Class-Path refusals
 are cached by the complete key. Transient I/O and training failures can retry. A new

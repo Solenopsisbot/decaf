@@ -7829,6 +7829,197 @@ public final class RefuseDecafFuzzTest {
     );
 }
 
+/// Wave 1220 P4: `Configs.onlyAddsAccessors` keeps a selected mixin's target out of
+/// `GameMixins.targeted` only for an interface of `@Accessor`/`@Invoker` members (abstract or
+/// static, no superinterface, no field; an empty one only adds itself). A default body, a
+/// superinterface, an injector, another Mixin annotation on a member, or a setter accessor
+/// (`@Mutable` or not: it writes state the real game reads, review P3-2) makes it a mixin that
+/// can change its target.
+#[test]
+fn w1220_accessor_only_mixins_leave_their_target_unmarked() {
+    let work = work("w1220-accessor-only");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let src = work.0.join("accessor-src");
+    let sources = [
+        (
+            "acc/Target.java",
+            "package acc;\npublic class Target { private int count; private static int twice(int x) { return 2 * x; } public int count() { return count; } }",
+        ),
+        (
+            "acc/Pure.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface Pure {\n  @Accessor(\"count\") int getCount();\n  @Invoker(\"twice\") static int callTwice(int x) { throw new AssertionError(); }\n}",
+        ),
+        (
+            "acc/Setter.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface Setter {\n  @Accessor(\"count\") void setCount(int value);\n}",
+        ),
+        (
+            "acc/MutableSetter.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface MutableSetter {\n  @Accessor(\"count\") @Mutable void setCount(int value);\n}",
+        ),
+        (
+            "acc/Empty.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Target.class)\npublic interface Empty {}",
+        ),
+        (
+            "acc/WithDefault.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface WithDefault {\n  @Accessor(\"count\") int getCount();\n  default int count() { return 7; }\n}",
+        ),
+        (
+            "acc/Extending.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface Extending extends java.util.function.IntSupplier {\n  @Accessor(\"count\") int getCount();\n}",
+        ),
+        (
+            "acc/Unique.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.gen.*;\n@Mixin(Target.class)\npublic interface Unique {\n  @Accessor(\"count\") @org.spongepowered.asm.mixin.Unique int getCount();\n}",
+        ),
+        (
+            "acc/Plain.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Target.class)\npublic interface Plain {\n  int count();\n}",
+        ),
+        (
+            "acc/Injecting.java",
+            "package acc;\nimport org.spongepowered.asm.mixin.*;\nimport org.spongepowered.asm.mixin.injection.*;\nimport org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;\n@Mixin(Target.class)\npublic abstract class Injecting {\n  @Inject(method = \"count\", at = @At(\"HEAD\"), cancellable = true) private void seven(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(7); }\n}",
+        ),
+        (
+            "decaf/rt/mixin/impl/AccessorOnlyProbe.java",
+            "package decaf.rt.mixin.impl;\nimport java.lang.classfile.ClassFile;\npublic final class AccessorOnlyProbe {\n  public static void main(String[] args) throws Exception {\n    StringBuilder out = new StringBuilder();\n    for (String name : new String[] {\"Pure\", \"Setter\", \"MutableSetter\", \"Empty\", \"WithDefault\", \"Extending\", \"Unique\", \"Plain\", \"Injecting\"}) {\n      byte[] bytes = AccessorOnlyProbe.class.getClassLoader().getResourceAsStream(\"acc/\" + name + \".class\").readAllBytes();\n      out.append(name).append('=').append(Configs.onlyAddsAccessors(ClassFile.of().parse(bytes))).append(' ');\n    }\n    System.out.print(out.toString().trim());\n  }\n}",
+        ),
+    ];
+    let files: Vec<PathBuf> = sources
+        .iter()
+        .map(|(path, body)| write(&src.join(path), body))
+        .collect();
+    let out_dir = work.0.join("accessor-classes");
+    fs::create_dir_all(&out_dir).unwrap();
+    let cp_entries: Vec<&Path> = std::iter::once(rt.classes.as_path())
+        .chain(rt.libs.iter().map(PathBuf::as_path))
+        .collect();
+    let cp = class_path(&cp_entries);
+    let compiled = Command::new("javac")
+        .args(["-cp", &cp, "-d"])
+        .arg(&out_dir)
+        .args(&files)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run_cp = format!("{}:{cp}", out_dir.display());
+    let out = Command::new("java")
+        .args(["-cp", &run_cp, "decaf.rt.mixin.impl.AccessorOnlyProbe"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Pure=true Setter=false MutableSetter=false Empty=true WithDefault=false Extending=false Unique=false Plain=false Injecting=false"
+    );
+}
+
+/// Wave 1220 P4 review P1-1 (the reviewer's test, plus the two lambda cases): Mixin merges a mixin class's static initializer
+/// into its target's `<clinit>`. One that reaches `SynchedEntityData.defineId(Target.class, ...)`
+/// through a helper method or another class's initializer moves the target's data-id pool in the
+/// real game exactly as a direct call does, so `Configs.touchesSyncedData` must report it (the
+/// defineId model otherwise numbers a subclass from the captured vanilla table). `Quiet` (a
+/// static initializer that reaches no mod code) is the control.
+#[test]
+fn review_w1220_p4_mixin_static_initializers_that_reach_define_id_touch_synced_data() {
+    let work = work("review-w1220-p4-synced");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let src = work.0.join("synced-src");
+    let sources = [
+        ("tgt/Tgt.java", "package tgt;\npublic class Tgt {}"),
+        (
+            "net/minecraft/network/syncher/SynchedEntityData.java",
+            "package net.minecraft.network.syncher;\npublic final class SynchedEntityData { public static Object defineId(Class<?> c, Object s) { return null; } }",
+        ),
+        (
+            "tgt/Helper.java",
+            "package tgt;\npublic final class Helper { public static Object track(Class<?> c) { return net.minecraft.network.syncher.SynchedEntityData.defineId(c, null); } }",
+        ),
+        (
+            "tgt/Holder.java",
+            "package tgt;\npublic final class Holder { public static final Object X = net.minecraft.network.syncher.SynchedEntityData.defineId(Tgt.class, null); }",
+        ),
+        (
+            "tgt/Direct.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class Direct { private static final Object X = net.minecraft.network.syncher.SynchedEntityData.defineId(Tgt.class, null); }",
+        ),
+        (
+            "tgt/ViaHelper.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class ViaHelper { private static final Object X = Helper.track(Tgt.class); }",
+        ),
+        (
+            "tgt/ViaHolder.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class ViaHolder { private static final Object X = Holder.X; }",
+        ),
+        (
+            "tgt/Lambda.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class Lambda { private static final Object X = ((java.util.function.Supplier<Object>) () -> Helper.track(Tgt.class)).get(); }",
+        ),
+        (
+            "tgt/QuietLambda.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class QuietLambda { private static final Object X = ((java.util.function.Supplier<Object>) () -> java.util.List.of(1)).get(); }",
+        ),
+        (
+            "tgt/Quiet.java",
+            "package tgt;\nimport org.spongepowered.asm.mixin.*;\n@Mixin(Tgt.class)\npublic abstract class Quiet { private static final java.util.Set<String> S = java.util.Set.of(\"a\"); }",
+        ),
+        (
+            "decaf/rt/mixin/impl/SyncedDataProbe.java",
+            "package decaf.rt.mixin.impl;\nimport java.lang.classfile.ClassFile;\npublic final class SyncedDataProbe {\n  public static void main(String[] args) throws Exception {\n    StringBuilder out = new StringBuilder();\n    for (String name : new String[] {\"Direct\", \"ViaHelper\", \"ViaHolder\", \"Lambda\", \"QuietLambda\", \"Quiet\"}) {\n      byte[] bytes = SyncedDataProbe.class.getClassLoader().getResourceAsStream(\"tgt/\" + name + \".class\").readAllBytes();\n      out.append(name).append('=').append(Configs.touchesSyncedData(ClassFile.of().parse(bytes))).append(' ');\n    }\n    System.out.print(out.toString().trim());\n  }\n}",
+        ),
+    ];
+    let files: Vec<PathBuf> = sources
+        .iter()
+        .map(|(path, body)| write(&src.join(path), body))
+        .collect();
+    let out_dir = work.0.join("synced-classes");
+    fs::create_dir_all(&out_dir).unwrap();
+    let cp_entries: Vec<&Path> = std::iter::once(rt.classes.as_path())
+        .chain(rt.libs.iter().map(PathBuf::as_path))
+        .collect();
+    let cp = class_path(&cp_entries);
+    let compiled = Command::new("javac")
+        .args(["-cp", &cp, "-d"])
+        .arg(&out_dir)
+        .args(&files)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run_cp = format!("{}:{cp}", out_dir.display());
+    let out = Command::new("java")
+        .args(["-cp", &run_cp, "decaf.rt.mixin.impl.SyncedDataProbe"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The real game: Direct, ViaHelper, ViaHolder and Lambda each take an id in Tgt's pool
+    // when Tgt initializes; QuietLambda and Quiet take none.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Direct=true ViaHelper=true ViaHolder=true Lambda=true QuietLambda=false Quiet=false"
+    );
+}
+
 /// Guava's `public final ThreadFactoryBuilder` passes its exact 7 builder methods without creating
 /// threads (allowing `Executors.new*` / `new ScheduledThreadPoolExecutor` construction with zero
 /// counts), while calling `ThreadFactory#newThread` directly on the built factory stays counted.

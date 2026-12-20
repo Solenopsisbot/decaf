@@ -19,6 +19,9 @@
 //!   list with a key the host cannot name is incomplete and left out.
 //! - **Held items.** The use-item hook's own stack for the clicked hand, the
 //!   other hand from `LivingRef::with_hand_item`, and `PlayerRef::is_creative`.
+//! - **Abilities.** `PlayerRef::abilities` of every online player (Sunrise's `player_abilities`,
+//!   the server player's own `Abilities`), read at each firing that has a server host, for
+//!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
 //! - **Game rules.** `level.game_rules(host)` of an open level: every rule
 //!   the world has with its current value (rules are the server's, so any
 //!   level reads the same ones). Read again when a level loads and whenever
@@ -31,7 +34,7 @@ use std::sync::Arc;
 
 use mod_api::{Hand, Host, ItemKey, ItemStack, PlayerRef, ServerHost};
 
-use crate::runtime::events::{FacadeStack, GameRuleValue, HeldItems, ServerFacts};
+use crate::runtime::events::{FacadeAbilities, FacadeStack, GameRuleValue, HeldItems, ServerFacts};
 
 /// The interpreter's virtual game folder (`FabricLoader.getGameDir()`).
 const GAME_DIR: &str = "/horizon/game";
@@ -106,6 +109,48 @@ pub(crate) fn server_facts(host: &dyn ServerHost) -> ServerFacts {
             .insert(registry.to_owned(), Arc::new(ids));
     }
     facts
+}
+
+/// Every online player's `Abilities` now (`PlayerRef::abilities`, Sunrise's `player_abilities`:
+/// the server player's own five flags and two speeds), by UUID, for the façade's
+/// `getAbilities()` (`runtime/facade_abilities.rs`). A player the host gives none for (stale,
+/// or unavailable inside another player's turn) is left out, so the façade refuses their reads.
+///
+/// Both reads are best-effort, as in `sound::try_read_entity_facts`: a host that doesn't
+/// provide the player list or the abilities read (the SDK's test `FakeHost` and the minimal
+/// test hosts, whose defaults panic "not implemented") gives no entry, and the façade refuses
+/// (counted) rather than answering. Sunrise implements both, so a real server always reads.
+/// Every server firing calls this (wave 1220 P10), so an unprovided read must not abort the
+/// firing: integration 1220b's mod tests caught exactly that (a death event and seven sound
+/// firings ran no listener).
+pub(crate) fn player_abilities(host: &dyn ServerHost) -> BTreeMap<u128, FacadeAbilities> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let Ok(players) = catch_unwind(AssertUnwindSafe(|| host.players().server_players())) else {
+        return BTreeMap::new();
+    };
+    players
+        .into_iter()
+        .filter_map(|player| {
+            let abilities = catch_unwind(AssertUnwindSafe(|| player.abilities(host)))
+                .ok()
+                .flatten()?;
+            Some((player.uuid(), abilities_fact(abilities)))
+        })
+        .collect()
+}
+
+/// Sunrise's `PlayerAbilities` by 26.3's `Abilities` field names: `may_fly` is `mayfly`,
+/// `fly_speed` is `flyingSpeed` and `walk_speed` is `walkingSpeed`; the speeds stay `f32`.
+fn abilities_fact(a: mod_api::PlayerAbilities) -> FacadeAbilities {
+    FacadeAbilities {
+        invulnerable: a.invulnerable,
+        flying: a.flying,
+        mayfly: a.may_fly,
+        instabuild: a.instabuild,
+        may_build: a.may_build,
+        flying_speed: a.fly_speed,
+        walking_speed: a.walk_speed,
+    }
 }
 
 /// Every game rule the world has now, by vanilla's id without the namespace
@@ -294,6 +339,64 @@ mod tests {
                 ("keep_inventory".to_owned(), GameRuleValue::Bool(true)),
                 ("random_tick_speed".to_owned(), GameRuleValue::Int(7)),
             ])
+        );
+    }
+
+    /// Each of Sunrise's ability fields lands on the 26.3 field of the same meaning: every flag
+    /// is set alone in turn, so a swapped pair fails, and the speeds keep their `f32` bits.
+    #[test]
+    fn abilities_keep_each_field_of_the_game_s_abilities() {
+        // The built form is not `Copy`: each case builds its own.
+        let none = || mod_api::__private::built::PlayerAbilities {
+            invulnerable: false,
+            flying: false,
+            may_fly: false,
+            instabuild: false,
+            may_build: false,
+            fly_speed: 0.05,
+            walk_speed: 0.1,
+        };
+        let base = FacadeAbilities {
+            flying_speed: 0.05,
+            walking_speed: 0.1,
+            ..FacadeAbilities::default()
+        };
+        assert_eq!(abilities_fact(none().into()), base);
+        type Set = fn(&mut mod_api::__private::built::PlayerAbilities);
+        type Get = fn(&FacadeAbilities) -> bool;
+        let cases: [(Set, Get); 5] = [
+            (|a| a.invulnerable = true, |f| f.invulnerable),
+            (|a| a.flying = true, |f| f.flying),
+            (|a| a.may_fly = true, |f| f.mayfly),
+            (|a| a.instabuild = true, |f| f.instabuild),
+            (|a| a.may_build = true, |f| f.may_build),
+        ];
+        for (set, get) in cases {
+            let mut one = none();
+            set(&mut one);
+            let fact = abilities_fact(one.into());
+            assert!(get(&fact));
+            let count = [
+                fact.invulnerable,
+                fact.flying,
+                fact.mayfly,
+                fact.instabuild,
+                fact.may_build,
+            ]
+            .into_iter()
+            .filter(|flag| *flag)
+            .count();
+            assert_eq!(count, 1);
+        }
+        let fast = mod_api::__private::built::PlayerAbilities {
+            fly_speed: 0.2,
+            walk_speed: 0.3,
+            ..none()
+        };
+        let fact = abilities_fact(fast.into());
+        assert_eq!(
+            (fact.flying_speed.to_bits(), fact.walking_speed.to_bits()),
+            (0.2f32.to_bits(), 0.3f32.to_bits())
         );
     }
 
