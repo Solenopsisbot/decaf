@@ -458,3 +458,100 @@ public final class Main {
     assert_eq!(result, Value::Ref(Some("invoked".into())));
     assert_eq!(invoker_host.unknown_host_calls(), vec![("net/minecraft/commands/synchronization/ArgumentTypeInfos#bootstrap(Ljava/lang/Object;)Ljava/lang/Object;".into(), 1)]);
 }
+
+/// w1220 P5 re-check (R-P1-2): two host answers that do not go through the runtime's host-call
+/// tail, a static `@Invoker` whose game target the host answers and a method reference to a
+/// host-answered game static, still follow the hooked-answer rule: on a host that enforces it,
+/// with the selected Mixins unsettled, each marks the file root with its target as the cause,
+/// and nothing is counted. A host without the rule keeps the root known. Revert: answering
+/// either through `self.host.invoke` again leaves its row known.
+#[test]
+fn host_answers_outside_the_call_tail_follow_the_hooked_rule() {
+    let mut sources = annotation_sources();
+    sources.insert(
+        "net/minecraft/resources/Identifier.java",
+        r#"package net.minecraft.resources;
+public final class Identifier {
+    public static Identifier fromNamespaceAndPath(String namespace, String path) { return null; }
+}
+"#,
+    );
+    sources.insert(
+        "demo/IdentifierInvoker.java",
+        r#"package demo;
+import net.minecraft.resources.Identifier;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Invoker;
+
+@Mixin(Identifier.class)
+public interface IdentifierInvoker {
+    @Invoker("fromNamespaceAndPath")
+    static Identifier callMake(String namespace, String path) { throw new AssertionError(); }
+}
+"#,
+    );
+    sources.insert(
+        "demoprobe/Main.java",
+        r#"package demoprobe;
+import demo.IdentifierInvoker;
+import java.util.function.BiFunction;
+import net.minecraft.resources.Identifier;
+public final class Main {
+    public static String viaInvoker() { IdentifierInvoker.callMake("demo", "x"); return "done"; }
+    public static String viaReference() {
+        BiFunction<String, String, Identifier> make = Identifier::fromNamespaceAndPath;
+        make.apply("demo", "x");
+        return "done";
+    }
+}
+"#,
+    );
+    let jar_path = build_jar(
+        "hooked-host-answers",
+        sources,
+        &[(
+            "demo.mixins.json",
+            r#"{"required":true,"package":"demo","mixins":["IdentifierInvoker"]}"#,
+        )],
+        &[
+            "net/minecraft/resources/Identifier.class",
+            "org/spongepowered/asm/mixin/Mixin.class",
+            "org/spongepowered/asm/mixin/gen/Accessor.class",
+            "org/spongepowered/asm/mixin/gen/Invoker.class",
+        ],
+    );
+    let jar = NativeJar::from_path(&jar_path).unwrap();
+    for method in ["viaInvoker", "viaReference"] {
+        let run = |enforced: bool| {
+            let mut host = StdHost::new();
+            if enforced {
+                host.enforce_game_mixin_hooks();
+            }
+            let result = jar
+                .invoke_method(
+                    "demoprobe/Main",
+                    method,
+                    "()Ljava/lang/String;",
+                    None,
+                    &mut host,
+                )
+                .unwrap();
+            assert_eq!(result, Value::Ref(Some("done".into())), "{method}");
+            assert_eq!(host.unknown_host_call_count(), 0, "{method}");
+            host
+        };
+        let mut hooked = run(true);
+        assert!(hooked.io_file_unknown("/"), "{method}");
+        assert!(hooked.defer_file_epoch_past_selection(false), "{method}");
+        let (cause, _) = hooked.deferred_file_epoch().unwrap();
+        assert_eq!(
+            (cause.owner.as_str(), cause.name.as_str()),
+            ("net/minecraft/resources/Identifier", "fromNamespaceAndPath"),
+            "{method}"
+        );
+        assert!(
+            !run(false).io_file_unknown("/"),
+            "{method}: no embedder rule"
+        );
+    }
+}
