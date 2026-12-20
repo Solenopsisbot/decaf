@@ -437,10 +437,22 @@ pub fn run_bootstrap_injectors(
 }
 
 /// Bootstrap a complete list of already selected Fabric providers.
+///
+/// w1220 P5 re-check (R-P1-1): this is the HotSpot embedder's pass, over the mods real Fabric
+/// selected. Real Fabric runs these callbacks in `Bootstrap.bootStrap()`, after Knot's Mixin
+/// selection, so every game member a callback reaches is the woven one: a host answer for it
+/// skipped whatever handlers a selected Mixin put there. Each unit's host therefore enforces
+/// the hooked-answer rule from here on ([`StdHost::enforce_game_mixin_hooks`];
+/// `game_mixin_hooks.rs`). Until the embedder settles the hooks they are unknown, so an
+/// uncounted game answer in the pass sets the file epoch, which the embedder then holds past
+/// its own selection (`StdHost::defer_file_epoch_past_selection`) like a counted callback's.
 pub fn run_selected_bootstrap_injectors(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
 ) -> Vec<String> {
+    for unit in units.iter_mut() {
+        unit.host.enforce_game_mixin_hooks();
+    }
     run_bootstrap(units, budget, false)
 }
 
