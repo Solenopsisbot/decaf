@@ -2153,6 +2153,71 @@ public class Reg {
     );
 }
 
+/// The registry epoch (`registry_epoch.rs`): with Fabric API 0.168.0's plan
+/// alone selected and nothing counted yet, a miss in the block and item
+/// registries is exact. 26.3's `getOptional(Identifier)` is
+/// `Optional.ofNullable(byLocation.get(id))` and `containsKey` reads the same
+/// map. Once any call is counted, the same miss counts.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn registry_epoch_answers_absence_until_a_count() {
+    // The minimal class path stops Fabric API's own initializers on counted
+    // calls before the probe runs, and any count closes the epoch.
+    if minimal() {
+        return;
+    }
+    const OPTIONAL: &str = "net/minecraft/core/DefaultedMappedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public class Epoch {
+    static final Identifier MISSING = Identifier.fromNamespaceAndPath("epochprobe", "missing");
+    public static void probe() {
+        if (BuiltInRegistries.BLOCK.getOptional(MISSING).isPresent()
+                || BuiltInRegistries.ITEM.containsKey(MISSING))
+            throw new AssertionError("absent entry");
+        if (BuiltInRegistries.BLOCK.getOptional(Identifier.withDefaultNamespace("stone")).isEmpty())
+            throw new AssertionError("vanilla entry");
+    }
+    // The fluid registry has no complete capture: its miss counts.
+    public static void spoil() {
+        BuiltInRegistries.FLUID.getOptional(MISSING);
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochprobe",
+        None,
+        Some(("fx/Epoch.java", source)),
+        json!({"main":["fx.Epoch::probe"]}),
+    );
+    let main = launch(&i, w.path(), "epoch", &i.api, &jar, "main");
+    assert_eq!(main.counted(OPTIONAL), 0, "{}", main.report);
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochprobe",
+        None,
+        Some(("fx/Epoch.java", source)),
+        json!({"main":["fx.Epoch::spoil", "fx.Epoch::probe"]}),
+    );
+    let late = launch_report(&i, w.path(), "epochlate", &i.api, &jar, "main");
+    let failed = late.report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{}", late.report);
+    assert!(
+        failed
+            .iter()
+            .all(|row| row.as_str().unwrap().contains(OPTIONAL)),
+        "{}",
+        late.report
+    );
+    assert_eq!(late.counted(OPTIONAL), 2, "{}", late.report);
+}
+
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn root_registry_stream() {

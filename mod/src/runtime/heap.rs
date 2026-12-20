@@ -3796,6 +3796,8 @@ mod tests {
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // A window flag and a bool (`registry_epoch.rs`).
+            "registry_epoch",
             "game_file_proof",
             // The collection-store generation already covered by saturation.
             "saturated_generation",

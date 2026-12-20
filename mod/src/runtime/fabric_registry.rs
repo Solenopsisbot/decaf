@@ -56,6 +56,8 @@ impl StdHost {
     /// aliases might exist, neither that check nor listener effects are
     /// proven. This is per instance and independent of the call log.
     pub(crate) fn expose_registry_hooks(&mut self, registry: &Value) {
+        // A listener on any registry can register into the built-ins.
+        self.close_registry_epoch_for_hooks();
         if host_registry::is_root_registry(registry) {
             self.root_add_hooks_exposed = true;
         } else if let Some(row) = self
