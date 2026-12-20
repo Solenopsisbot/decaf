@@ -1510,6 +1510,14 @@ impl HostContext<'_, '_> {
         self.runtime.host.set_island_report(report)
     }
 
+    /// Wave 1220 I2: every `@Mixin` class (internal name) real Mixin weaves into `class`
+    /// (internal name) under the launch's config and plugin gates, linked jars included: the
+    /// island's declared selection (`Island.Declared`), compared class by class with what its
+    /// weaver applied.
+    pub fn selected_mixins_targeting(&self, class: &str) -> Vec<String> {
+        self.runtime.selected_mixins_targeting(class)
+    }
+
     /// Wave 1220 I2: the launch's island report, if any.
     pub fn island_report(&self) -> Option<&crate::runtime::IslandReport> {
         crate::runtime::Host::island_report(&*self.runtime.host)

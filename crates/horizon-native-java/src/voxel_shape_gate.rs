@@ -1265,6 +1265,51 @@ class HookBase { }
             ctx.shape_route(&move_call, Some(&island_shape), &text),
             Count
         );
+        drop(ctx);
+        drop(session);
+
+        // `BaseEntityBlock.box` resolves to `Block.box`: its entry is `Block`'s
+        // (`island_call_owner`), so an open `Block.box` entry takes it.
+        let block_entry = format!("{BLOCK}.box{BOX}");
+        let inherited = shape_call(BASE_ENTITY, "box", BOX);
+        let Some(jar) = mixin_jar("route-inherited", "ShapesHook", SHAPES_HOOK) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new();
+        assert!(host.set_island_report(island_report(IslandStatus::Open, &[&block_entry])));
+        let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+        let ctx = session.enter();
+        assert_eq!(
+            ctx.shape_route(&inherited, None, &args),
+            Island,
+            "inherited box"
+        );
+        drop(ctx);
+        drop(session);
+
+        // A Mixin on the block chain below `Block` (a static `box` added to `BaseEntityBlock`)
+        // changes which method `BaseEntityBlock.box` runs: the island's `Block.box` is not it,
+        // so the call counts even with the entry open.
+        let Some(jar) = mixin_jar(
+            "route-chain",
+            "BaseBox",
+            "package demo.mx; import org.spongepowered.asm.mixin.*;
+@Mixin(targets = \"net.minecraft.world.level.block.BaseEntityBlock\") public abstract class BaseBox {
+  public static net.minecraft.world.phys.shapes.VoxelShape box(double a, double b, double c, double d, double e, double f) { return null; } }",
+        ) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new();
+        assert!(host.set_island_report(island_report(IslandStatus::Open, &[&block_entry])));
+        let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+        let ctx = session.enter();
+        assert_eq!(
+            ctx.shape_route(&inherited, None, &args),
+            Count,
+            "chain Mixin"
+        );
     }
 
     /// I2: the operand and answer conversions the bridge uses (`bridge/island.rs`): exact, and

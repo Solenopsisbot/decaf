@@ -100,6 +100,13 @@ public final class Bridge {
      */
     public static native boolean islandReport(String status, String key, String[] classes, String[] openEntries);
 
+    /**
+     * I2: Decaf's own selected-Mixin computation for each island class (binary names), one row
+     * per class: the class, a tab, then the Mixins (binary names) joined by commas. Null when the
+     * host cannot answer ({@code decaf.rt.island.LaunchIsland}, {@code Island.Declared}).
+     */
+    public static native String[] islandSelection(String[] classes);
+
     // Lanes are described in docs/hotspot/bridge.md. The caller keeps every
     // object whose handle it passes strongly reachable across the native.
     public static native long invoke0(int route, long receiver);

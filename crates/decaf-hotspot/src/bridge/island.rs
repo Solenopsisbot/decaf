@@ -405,6 +405,61 @@ pub(super) extern "system" fn island_report<'l>(
     )
 }
 
+/// `Bridge.islandSelection(String[] classes)`: Decaf's own selected-Mixin computation for each
+/// island class (binary names), as `Island.Declared.selection` takes it. One row per class,
+/// `class` then a tab then the Mixins (binary names) joined by commas, in the order given:
+/// `selected_mixins_targeting`, the Mixins real Mixin weaves into the class under the same config
+/// and plugin gates, linked jars included. The island compares it with what its weaver applied,
+/// class by class, and closes on any difference. Called once the weaver's config selection ran
+/// (`LaunchIsland.build`), so plugin decisions are in. Null when the bridge cannot answer.
+pub(super) extern "system" fn island_selection<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    classes: JObjectArray<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "decaf/rt/Bridge#islandSelection".into(),
+        |s, env| {
+            let mut rows = Vec::new();
+            for class in ordered_strings(env, &classes)? {
+                let internal = class.replace('.', "/");
+                let mixins: Vec<String> = s
+                    .backend
+                    .model_context()
+                    .selected_mixins_targeting(&internal)
+                    .into_iter()
+                    .map(|m| m.replace('/', "."))
+                    .collect();
+                rows.push(format!("{class}\t{}", mixins.join(",")));
+            }
+            let out =
+                env.new_object_array(rows.len() as i32, "java/lang/String", JObject::null())?;
+            for (i, row) in rows.iter().enumerate() {
+                let row = env.new_string(row)?;
+                env.set_object_array_element(&out, i as i32, row)?;
+            }
+            Ok(out.into_raw())
+        },
+    )
+}
+
+/// The strings of `array` in order (nulls skipped).
+fn ordered_strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, Fail> {
+    let mut out = Vec::new();
+    if array.is_null() {
+        return Ok(out);
+    }
+    for i in 0..env.get_array_length(array)? {
+        let element = env.get_object_array_element(array, i)?;
+        if !element.is_null() {
+            out.push(env.get_string(&JString::from(element))?.into());
+        }
+    }
+    Ok(out)
+}
+
 fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<BTreeSet<String>, Fail> {
     let mut out = BTreeSet::new();
     if array.is_null() {

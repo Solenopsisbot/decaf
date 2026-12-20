@@ -13020,6 +13020,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             island::island_report as *mut std::ffi::c_void,
         ),
         native(
+            "islandSelection",
+            "([Ljava/lang/String;)[Ljava/lang/String;",
+            island::island_selection as *mut std::ffi::c_void,
+        ),
+        native(
             "vanillaItemKey",
             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
             root_stream::vanilla_item_key as *mut std::ffi::c_void,

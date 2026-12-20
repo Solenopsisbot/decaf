@@ -510,6 +510,10 @@ pub(crate) fn run<'vm>(
                         .into();
             }
             report["fabric_boot"] = fabric_boot.into();
+            // I2: the game-class island, when the launch declared a game jar (`loader::island`).
+            if let Some(island) = &plan.island {
+                report["island"] = island.clone();
+            }
             report["nested_entrypoints"] = json!(plan.nested_entrypoints);
             report["mixin_configs"] = json!(plan.configs);
             // H7: what the real Mixin wove, or null when it did not run.

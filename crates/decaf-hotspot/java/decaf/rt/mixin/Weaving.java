@@ -139,6 +139,14 @@ public interface Weaving {
     }
 
     /**
+     * I2: each selected Mixin (binary name) whose config names a plugin, with that plugin's
+     * class name, or null when not known (which keeps the island CLOSED).
+     */
+    default Map<String, String> plugins() {
+        return null;
+    }
+
+    /**
      * The mixins Mixin selected for every target {@code targets} accepts (binary names), or null
      * when unknown. Read after {@link #start}.
      */

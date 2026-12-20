@@ -101,6 +101,10 @@ pub struct Plan {
     config_key: Option<String>,
     production_client: bool,
     load_late: Option<String>,
+    /// I2: the island's declared inputs (`--fabric-game-jar`), or `None` (`loader::island`).
+    island_inputs: Option<super::island::Inputs>,
+    /// I2: the island's outcome after [`Plan::open`] (the report's `island`).
+    pub island: Option<Value>,
     pub(super) empty_server_arguments: bool,
     side: &'static str,
     query_entries: Vec<String>,
@@ -224,6 +228,8 @@ impl Plan {
             config_key: self.config_key.clone(),
             production_client: self.production_client,
             load_late: self.load_late.clone(),
+            island_inputs: self.island_inputs.clone(),
+            island: self.island.clone(),
             empty_server_arguments: self.empty_server_arguments,
             side: self.side,
             query_entries: self.query_entries.to_vec(),
@@ -355,6 +361,13 @@ impl Plan {
                 .object_builder_module
                 .is_some_and(|i| pinned_api_module(&self.paths, OBJECT_BUILDER, i));
         let sources = crate::jstrings(env, &self.source_paths)?;
+        // I2: the island's inputs, before the loader opens Mixin (`loader::island`).
+        super::island::declare(
+            env,
+            self.island_inputs.as_ref(),
+            self.side,
+            self.config_key.as_deref(),
+        )?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
@@ -386,6 +399,7 @@ impl Plan {
             ],
         )
         .map_err(|_| crate::java_error(env))?;
+        self.island = super::island::summary(env, self.island_inputs.as_ref(), self.side)?;
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
         if self.bootstrap_failures.is_empty()
@@ -1711,6 +1725,14 @@ fn resolve(
             config_key: config.cache_key(),
             production_client: config.production_client,
             load_late: config.load_late.clone(),
+            island_inputs: config
+                .game_jar
+                .clone()
+                .map(|game_jar| super::island::Inputs {
+                    game_jar,
+                    config_inputs: config.config_inputs(),
+                }),
+            island: None,
             empty_server_arguments,
             side: if client { "CLIENT" } else { "SERVER" },
             query_entries,

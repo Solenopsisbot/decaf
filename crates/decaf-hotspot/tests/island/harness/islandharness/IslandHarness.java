@@ -380,19 +380,7 @@ public final class IslandHarness {
      * everything but images, sounds, models' binary data and other binary formats.
      */
     static void packFiles(String where, InputStream in, java.util.function.Consumer<Island.PackFile> out) throws IOException {
-        java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(in);
-        for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-            if (e.isDirectory()) continue;
-            String name = e.getName();
-            String path = where + "!" + name;
-            if (name.endsWith(".jar")) {
-                packFiles(path, new java.io.ByteArrayInputStream(z.readAllBytes()), out);
-            } else if (name.endsWith(".class")) {
-                out.accept(new Island.PackFile(path, z.readAllBytes()));
-            } else if (!name.matches("(?i).*\\.(png|jpe?g|gif|ogg|wav|mp3|nbt|bin|dat|ttf|otf|so|dll|dylib|jnilib|zip|gz|xz|bz2|lzma|zst|webp|ico|icns|psd|blend|bbmodel|fsh|vsh|glsl|lang\\.bin)$")) {
-                out.accept(new Island.PackFile(path, z.readAllBytes()));
-            }
-        }
+        decaf.rt.island.PackFiles.read(where, in, true, out);
     }
 
     /** {@code outer.jar}, or {@code outer.jar!inner.jar[!deeper.jar...]} (each under META-INF/jars/), extracted once. */

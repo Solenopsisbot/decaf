@@ -147,6 +147,8 @@ final class FabricClassLoader extends ModClassLoader {
     private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
+    /** I2: this launch's game-class island (LaunchIsland), or null. */
+    final decaf.rt.island.Island island;
     private final boolean checkGameFiles;
     private volatile String[] gameFileChanges = {"?"};
     private volatile boolean reselected;
@@ -318,7 +320,11 @@ final class FabricClassLoader extends ModClassLoader {
         // H9 (docs/hotspot/scale.md): reading the configs is the MIXIN_OPEN phase.
         Scale.begin();
         try {
-        weaving = mixinRows.length == 0 ? null : Weaving.open(this, new Weaving.Owners() {
+        // I2: the launch's game-class island, when it declares a game jar (LaunchIsland):
+        // prepared before Mixin opens, so the weaver keeps the selected Mixins on island classes
+        // and reads their tweaked jar bytes. Without one, Weaving.open runs exactly as before.
+        island = decaf.rt.island.LaunchIsland.prepare(this, jars, side);
+        Weaving.Owners owners = new Weaving.Owners() {
             @Override public int owner(String name) { return FabricClassLoader.this.owner(name); }
             @Override public boolean isLoaded(String name) { return findLoadedClass(name) != null; }
             @Override public boolean shimAccessor(String mod, String path, String name) {
@@ -351,7 +357,10 @@ final class FabricClassLoader extends ModClassLoader {
                 }
             }
             @Override public void reselected(java.util.Map<String, String> kept) { weaveReselected(kept); }
-        }, side, mixinRows);
+        };
+        weaving = mixinRows.length == 0 ? null
+                : island == null ? Weaving.open(this, owners, side, mixinRows)
+                : Weaving.open(this, owners, side, mixinRows, island.names(), island.tweakedBytes());
         } finally {
             Scale.end(Scale.MIXIN_OPEN);
         }

@@ -4,6 +4,8 @@ pub mod exact;
 pub mod fabric;
 /// H10 in-game r4 B5: a dual-loader jar on a Fabric launch, as Fabric reads its Mixin configs.
 pub mod fabric_view;
+/// Wave 1220 I2: the game-class island in a launch (`--fabric-game-jar`).
+pub(crate) mod island;
 pub mod neoforge;
 pub mod real;
 mod run;

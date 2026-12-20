@@ -776,6 +776,11 @@ public final class MixinWeaver implements Weaving {
     }
 
     @Override
+    public synchronized Map<String, String> plugins() {
+        return Map.copyOf(configs.plugins);
+    }
+
+    @Override
     public synchronized Map<String, Set<String>> selectedOn(java.util.function.Predicate<String> targets) {
         if (!started || failure != null) return null;
         Map<String, Set<String>> out = new java.util.TreeMap<>();

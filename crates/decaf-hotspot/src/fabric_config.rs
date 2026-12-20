@@ -12,6 +12,58 @@ pub(crate) struct FabricConfig {
     pub declared_tmpdir: bool,
     pub game_effects: Option<crate::game_file_effects::Proofs>,
     pub production_client: bool,
+    /// Wave 1220 I2: the player's game jar, declared for the game-class island
+    /// (`--fabric-game-jar`, docs/hotspot/island.md "Launch integration").
+    pub game_jar: Option<GameJar>,
+}
+
+/// The game jar a launch declares (`--fabric-game-jar PATH`): the vanilla 26.3 server bundler or
+/// its inner jar, as `decaf.rt.island.GameJar` accepts it. Only the island reads it, on the
+/// player's machine; nothing of it is shipped or answered to a mod.
+///
+/// It is part of the launch's facts (the report's `fabric_game_jar`: path, size, SHA-256) and of
+/// its cache key (size and SHA-256). The path is not in the key: no answer depends on where the
+/// file lies, and the bytes the island reads are checked again when it opens the jar
+/// (`GameJar.open` hashes the inner jar after copying it out, against the declaration's pin).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GameJar {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+impl GameJar {
+    /// Read and hash the file at `path` once, as the launch declares it.
+    pub fn read(path: &str) -> Result<Self, String> {
+        use std::io::Read;
+        if path.is_empty() {
+            return Err("--fabric-game-jar expects one file".into());
+        }
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("--fabric-game-jar {path}: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 16];
+        let mut bytes = 0u64;
+        loop {
+            let n = file
+                .read(&mut buffer)
+                .map_err(|e| format!("--fabric-game-jar {path}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            bytes += n as u64;
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            bytes,
+            sha256: format!("{:x}", hasher.finalize()),
+        })
+    }
+
+    fn identity(&self) -> Value {
+        json!({"bytes": self.bytes, "sha256": self.sha256})
+    }
 }
 
 impl FabricConfig {
@@ -42,6 +94,7 @@ impl FabricConfig {
             && !self.declared_tmpdir
             && self.game_effects.is_none()
             && !self.production_client
+            && self.game_jar.is_none()
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -79,6 +132,24 @@ impl FabricConfig {
         if !self.files.is_empty() {
             report["fabric_config"] = self.manifest();
         }
+        if let Some(jar) = &self.game_jar {
+            report["fabric_game_jar"] =
+                json!({"path": jar.path, "bytes": jar.bytes, "sha256": jar.sha256});
+        }
+    }
+
+    /// The declared config files as the island's `Declared.configInputs` takes them: the path a
+    /// plugin reads (`config/NAME`) and the SHA-256 of its text, in name order.
+    pub fn config_inputs(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .flat_map(|(name, text)| {
+                [
+                    format!("config/{name}"),
+                    format!("{:x}", Sha256::digest(text.as_bytes())),
+                ]
+            })
+            .collect()
     }
 
     /// A plugin can change woven methods without changing the selected mixin names.
@@ -102,6 +173,12 @@ impl FabricConfig {
                 json!({"game_file_effects": crate::game_file_effects::identity(), "config": manifest})
             } else {
                 manifest
+            };
+            // I2: the island's classes come from this jar, and the weaver keeps the Mixins on
+            // them, so a launch with an island never shares a cache with one without.
+            let manifest = match &self.game_jar {
+                Some(jar) => json!({"game_jar": jar.identity(), "config": manifest}),
+                None => manifest,
             };
             let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
             if self.game_effects.is_some() {
@@ -140,6 +217,42 @@ mod tests {
             json!({"os.name": "Linux", "java.io.tmpdir": "/tmp",
             "io.netty.tmpdir": null, "io.netty.native.workdir": null, "TMPDIR": null})
         );
+    }
+
+    /// I2: a declared game jar is in the launch's facts (path, size, hash) and keys it by its
+    /// bytes alone: another jar is another key, the same jar elsewhere is the same key.
+    #[test]
+    fn a_declared_game_jar_keys_the_launch_by_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            dir.path().join("a.jar"),
+            dir.path().join("b.jar"),
+            dir.path().join("c.jar"),
+        );
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"one").unwrap();
+        std::fs::write(&c, b"two").unwrap();
+        let read = |p: &std::path::Path| GameJar::read(p.to_str().unwrap()).unwrap();
+        let mut config = FabricConfig::default();
+        assert!(config.cache_key().is_none());
+        config.game_jar = Some(read(&a));
+        assert!(!config.is_empty());
+        let key_a = config.cache_key();
+        assert!(key_a.is_some());
+        config.game_jar = Some(read(&b));
+        assert_eq!(config.cache_key(), key_a, "the path is not in the key");
+        config.game_jar = Some(read(&c));
+        assert_ne!(config.cache_key(), key_a, "the bytes are");
+        let mut report = json!({});
+        config.annotate(&mut report);
+        assert_eq!(report["fabric_game_jar"]["bytes"], 3);
+        assert_eq!(
+            report["fabric_game_jar"]["sha256"],
+            "3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"
+        );
+        assert_eq!(report["fabric_game_jar"]["path"], c.to_str().unwrap());
+        assert!(GameJar::read(dir.path().join("absent").to_str().unwrap()).is_err());
+        assert!(GameJar::read("").is_err());
     }
 
     #[test]

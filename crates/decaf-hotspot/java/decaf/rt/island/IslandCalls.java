@@ -68,6 +68,14 @@ public final class IslandCalls {
      * and only for an island that may answer (OPEN or PARTIAL). The bridge reports the same
      * island's status, key and open entries to the host, which routes nothing here otherwise.
      */
+    /** A new launch in this JVM: nothing installed, no slots (LaunchIsland.reset). */
+    static synchronized void reset() {
+        island = null;
+        open = Set.of();
+        objects.clear();
+        slots.clear();
+    }
+
     public static synchronized boolean install(Island built) {
         if (island != null || built == null || built.status() == Island.Status.CLOSED) return false;
         island = built;

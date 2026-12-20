@@ -105,6 +105,8 @@ final class Configs {
     // Game targets filtered before shouldApplyMixin have no exact plugin decision.
     final Set<String> opaqueMixins = new LinkedHashSet<>();
     private final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
+    /** I2: each Mixin on this side whose config names a plugin, with that plugin (Weaving.plugins). */
+    final Map<String, String> plugins = new java.util.TreeMap<>();
     private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
     private boolean incomplete;
     int woven;
@@ -219,6 +221,9 @@ final class Configs {
                 if (applies) {
                     declaringConfigs.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(path);
                     if (config.has("plugin")) opaqueMixins.add(name);
+                    if (config.get("plugin") instanceof JsonElement p && p.isJsonPrimitive() && !p.getAsString().isEmpty()) {
+                        plugins.put(name, p.getAsString());
+                    }
                 }
                 if (applies && !auditMixins.containsKey(name)) {
                     List<String> listed = targets(name);

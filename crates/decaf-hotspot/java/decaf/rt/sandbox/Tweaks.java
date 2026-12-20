@@ -138,6 +138,41 @@ public final class Tweaks {
         return builder.build();
     }
 
+    /**
+     * I2 ({@code decaf.rt.island.LaunchIsland}): every tweaker the mods of {@code jars} declare,
+     * in jar order (the order {@link #read} merges them in): the mod id (or the jar's path when
+     * {@code fabric.mod.json} has none), the file's path in the jar, and its text, or null when
+     * the file is missing or unreadable (the island then closes; {@link #read} refuses the
+     * launch for the same reason).
+     */
+    public static java.util.List<String[]> declared(String[] jars) {
+        var out = new java.util.ArrayList<String[]>();
+        for (String jar : jars) {
+            try (var file = new JarFile(jar)) {
+                ZipEntry meta = file.getEntry("fabric.mod.json");
+                if (meta == null) continue;
+                String json;
+                try (InputStream in = file.getInputStream(meta)) {
+                    json = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                }
+                String path = topLevelString(json, "accessWidener");
+                if (path == null) continue;
+                String id = topLevelString(json, "id");
+                ZipEntry entry = file.getEntry(path);
+                String text = null;
+                if (entry != null) {
+                    try (InputStream in = file.getInputStream(entry)) {
+                        text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                    }
+                }
+                out.add(new String[] {id == null ? jar : id, path, text});
+            } catch (IOException e) {
+                out.add(new String[] {jar, "fabric.mod.json", null});
+            }
+        }
+        return out;
+    }
+
     /** {@link #read} for tests and nested reads: one tweaker file's text. */
     static Table parse(String text) {
         var builder = new Builder();

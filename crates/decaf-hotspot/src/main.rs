@@ -161,6 +161,17 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.declared_tmpdir = true;
             }
+            "--fabric-game-jar" => {
+                let path = it.next_if(|v| !v.starts_with("--"));
+                if a.fabric_config.game_jar.is_some() || path.is_none() {
+                    a.config_error = Some("--fabric-game-jar expects one file".into());
+                } else {
+                    match fabric_config::GameJar::read(path.as_deref().unwrap_or_default()) {
+                        Ok(jar) => a.fabric_config.game_jar = Some(jar),
+                        Err(error) => a.config_error = Some(error),
+                    }
+                }
+            }
             "--fabric-production-client" => {
                 if a.fabric_config.production_client {
                     a.config_error = Some("duplicate --fabric-production-client".into());
