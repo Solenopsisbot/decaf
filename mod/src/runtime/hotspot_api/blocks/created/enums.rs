@@ -361,6 +361,7 @@ mod tests {
                 inherits_getter: false,
                 register_hook: false,
                 conditional_property: None,
+                guarded_unknown: false,
                 fields: fields
                     .iter()
                     .cloned()
@@ -451,6 +452,7 @@ mod tests {
             inherits_getter: false,
             register_hook: false,
             conditional_property: None,
+            guarded_unknown: false,
             fields: vec![PropertySource::Captured(property.clone())],
         };
         assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));

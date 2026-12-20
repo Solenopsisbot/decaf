@@ -1268,7 +1268,9 @@ mod tests {
             let inputs = "fixture/blocks/VerifiedBlock$Inputs";
             let impure = "fixture/blocks/VerifiedBlock$Impure";
             let chest = "fixture/blocks/VerifiedBlock$Chest";
-            let classes = [sample, impure, inputs, chest].map(|name| {
+            let holder = "fixture/blocks/VerifiedBlock$Holder";
+            let shared = "fixture/blocks/VerifiedBlock$Shared";
+            let classes = [sample, impure, inputs, chest, holder, shared].map(|name| {
                 horizon_native_java::ClassFile::parse(
                     &std::fs::read(out.join(format!("{name}.class"))).unwrap(),
                 )
@@ -1521,13 +1523,14 @@ mod tests {
                     .is_err()
                 );
                 env.exception_clear().unwrap();
-                for (target, expected) in [(&block, &dark), (&chest_object, &chest_default)] {
-                    let current = env
-                        .call_method(target, "defaultBlockState", format!("()L{STATE};"), &[])
-                        .and_then(|v| v.l())
-                        .map_err(|_| crate::java_error(env))?;
-                    assert!(env.is_same_object(&current, expected).unwrap());
-                }
+                // The donor keeps its default. The receiver's real default is
+                // now whatever the counted write stored (real Java's
+                // registerDefaultState stores without checking): no answer.
+                let current = env
+                    .call_method(&block, "defaultBlockState", format!("()L{STATE};"), &[])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&current, &dark).unwrap());
                 assert_eq!(
                     with(|state| state.backend.host().unknown_host_call_count()),
                     count
@@ -1580,6 +1583,70 @@ mod tests {
             );
             env.exception_clear().unwrap();
             assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 6);
+            // A property on a holder class nothing has initialized: the real
+            // game would initialize it at Block.<init> 29, so the definition
+            // stays unknown: the construction counts and the getter answers
+            // with that call's placeholder.
+            fn read_definition<'l>(env: &mut JNIEnv<'l>, block: &JObject) -> Option<JObject<'l>> {
+                let block_class = "net/minecraft/world/level/block/Block";
+                let def = env
+                    .call_static_method(
+                        block_class,
+                        "$decaf$get$stateDefinition",
+                        format!("(L{block_class};)L{DEFINITION};"),
+                        &[JValue::Object(block)],
+                    )
+                    .and_then(|v| v.l());
+                if env.exception_check().unwrap() {
+                    env.exception_clear().unwrap();
+                }
+                def.ok().filter(|d| !d.is_null())
+            }
+            let early = env
+                .new_object(shared, format!("(L{props};)V"), &[JValue::Object(&builder)])
+                .map_err(|_| crate::java_error(env))?;
+            let unknown = read_definition(env, &early).expect("counted definition read");
+            assert!(is_placeholder(env, &unknown));
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 7);
+            // Once the holder is initialized, its final field is the value the
+            // mod's createBlockStateDefinition reads.
+            let held = env
+                .get_static_field(holder, "LIT", format!("L{package}/BooleanProperty;"))
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&held, &loaded[1]).unwrap());
+            let late = env
+                .new_object(shared, format!("(L{props};)V"), &[JValue::Object(&builder)])
+                .map_err(|_| crate::java_error(env))?;
+            let def = read_definition(env, &late).expect("holder-backed definition");
+            assert!(!is_placeholder(env, &def));
+            let states = env
+                .get_field(&def, "states", "Lcom/google/common/collect/ImmutableList;")
+                .unwrap()
+                .l()
+                .unwrap();
+            assert_eq!(
+                env.call_method(&states, "size", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap(),
+                2
+            );
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 7);
+            // The chest answered its default before the cross-owner writes
+            // and counts it after them.
+            assert!(!chest_default.is_null());
+            assert!(
+                env.call_method(
+                    &chest_object,
+                    "defaultBlockState",
+                    format!("()L{STATE};"),
+                    &[]
+                )
+                .is_err()
+            );
+            env.exception_clear().unwrap();
+            assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 8);
             Ok(())
         })
         .unwrap();
