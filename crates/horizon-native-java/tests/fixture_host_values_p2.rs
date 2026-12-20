@@ -133,7 +133,9 @@ fn p2_handles_answer_as_java_25_or_count() {
     );
     let mut failures = Vec::new();
     for (method, outcome) in CASES {
-        let mut host = fixture.jar.seed_host(StdHost::new().with_sandbox_paths());
+        let mut host = fixture
+            .jar
+            .seed_host(StdHost::new().with_declared_launch().with_sandbox_paths());
         let answer = fixture.jar.invoke_method_with_args(
             "demo/P2",
             method,

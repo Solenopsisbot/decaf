@@ -106,6 +106,24 @@ pub(crate) fn unix_normal(path: &str) -> String {
     normal
 }
 
+/// `File.getName()` and `File.getParent()` of a normalized `File` path, as
+/// JDK 25 computes them: both split at the last `separator` (the launch's
+/// `File.separatorChar`), while the prefix that marks an absolute path is
+/// `UnixFileSystem.prefixLength`, which is 1 for a leading `/` whatever the
+/// separator. A split inside the prefix keeps the prefix: `/x`'s parent is
+/// `/`, while `/` alone has none. With `-Dfile.separator=X` on JDK 25.0.5,
+/// `a/b` has name `a/b` and no parent, and `Xa` has name `a` and parent `""`.
+pub(crate) fn file_name_and_parent(path: &str, separator: char) -> (&str, Option<&str>) {
+    let prefix = usize::from(path.starts_with('/'));
+    match path.rfind(separator).filter(|&index| index >= prefix) {
+        Some(index) => (&path[index + separator.len_utf8()..], Some(&path[..index])),
+        None => (
+            &path[prefix..],
+            (prefix > 0 && path.len() > prefix).then(|| &path[..prefix]),
+        ),
+    }
+}
+
 /// Whether text a `Path` is made of encodes the same on every machine.
 /// `UnixPath` encodes it in `sun.jnu.encoding`, the machine's locale: Java 25
 /// threw `InvalidPathException` for `Path.of("/é")` under the POSIX locale and

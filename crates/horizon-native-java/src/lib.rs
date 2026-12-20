@@ -402,7 +402,7 @@ pub(crate) use host_optional::{
     optional_int, optional_int_value, optional_long, optional_long_value, optional_payload,
     optional_present, optional_wrap,
 };
-pub(crate) use host_path::{path_text, path_value, unix_normal};
+pub(crate) use host_path::{file_name_and_parent, path_text, path_value, unix_normal};
 pub use host_ref::{HostKind, HostRef};
 pub use java_nbt::{MAX_DEPTH as NBT_MAX_DEPTH, Nbt, NbtCompound};
 pub use level_sound::{
@@ -3668,6 +3668,13 @@ pub trait Host {
 
     /// The startup value, independent of subsequent Properties writes.
     fn initial_line_separator(&self) -> Option<&str> {
+        None
+    }
+
+    /// The startup `file.separator`, which `File.separatorChar` holds for the
+    /// whole run: `File.getName`, `getParent` and `getParentFile` split on its
+    /// first char. `None` when the launch did not declare it.
+    fn initial_file_separator(&self) -> Option<&str> {
         None
     }
 
@@ -10664,6 +10671,10 @@ impl Host for StdHost {
 
     fn initial_line_separator(&self) -> Option<&str> {
         self.properties.get("line.separator").map(String::as_str)
+    }
+
+    fn initial_file_separator(&self) -> Option<&str> {
+        self.properties.get("file.separator").map(String::as_str)
     }
 
     fn sandbox_paths(&self) -> bool {
@@ -35541,29 +35552,33 @@ impl<H: Host> Runtime<'_, H> {
                         || self.io_files.get(&path).map_or(0, String::len) as i64,
                         |bytes| bytes.len() as i64,
                     )),
-                    ("getName", "()Ljava/lang/String;") => Value::Ref(Some(
-                        display_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&display_path)
-                            .to_owned(),
-                    )),
-                    ("getParent", "()Ljava/lang/String;") => Value::Ref(
-                        display_path
-                            .rsplit_once('/')
-                            .map(|(parent, _)| parent.to_owned())
-                            .filter(|parent| !parent.is_empty()),
-                    ),
-                    ("getParentFile", "()Ljava/io/File;") => {
-                        match display_path.rsplit_once('/').map(|(parent, _)| parent) {
-                            Some(parent) if !parent.is_empty() => {
-                                let value = self.new_object("java/io/File");
-                                if let Some(marker) = expect_ref(&value) {
-                                    self.io_paths.insert(marker.to_owned(), parent.to_owned());
+                    // JDK 25 splits these three on `File.separatorChar`, the
+                    // launch's `file.separator`; an undeclared one counts.
+                    ("getName", "()Ljava/lang/String;")
+                    | ("getParent", "()Ljava/lang/String;")
+                    | ("getParentFile", "()Ljava/io/File;") => {
+                        let Some(separator) = self
+                            .host
+                            .initial_file_separator()
+                            .and_then(|s| s.chars().next())
+                            .filter(|c| c.len_utf16() == 1)
+                        else {
+                            return self.counted_unknown(r).map(Some);
+                        };
+                        let (name, parent) = file_name_and_parent(&display_path, separator);
+                        match r.name.as_str() {
+                            "getName" => Value::Ref(Some(name.to_owned())),
+                            "getParent" => Value::Ref(parent.map(str::to_owned)),
+                            _ => match parent {
+                                Some(parent) => {
+                                    let value = self.new_object("java/io/File");
+                                    if let Some(marker) = expect_ref(&value) {
+                                        self.io_paths.insert(marker.to_owned(), parent.to_owned());
+                                    }
+                                    value
                                 }
-                                value
-                            }
-                            _ => Value::Ref(None),
+                                None => Value::Ref(None),
+                            },
                         }
                     }
                     ("toPath", "()Ljava/nio/file/Path;") => {

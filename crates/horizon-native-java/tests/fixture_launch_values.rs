@@ -728,3 +728,82 @@ public class Probe {
         assert_eq!(host.take_stdout(), "out\nx\n", "declared={declared}");
     }
 }
+
+/// PR #749 P3-3b. JDK 25's `File.getName`, `getParent` and `getParentFile`
+/// split on `File.separatorChar`, while the absolute prefix stays
+/// `UnixFileSystem`'s leading `/`. Every expected row is Temurin 25.0.5+8's
+/// output: the stock launch, then `java -Dfile.separator=X -jar`. Without a
+/// declared `file.separator` the three count.
+#[test]
+fn file_names_and_parents_split_on_the_launch_file_separator() {
+    let fixture = javac_fixture::Fixture::build(
+        "file-parts",
+        &[(
+            "demo/Probe.java",
+            r#"package demo;
+import java.io.File;
+public class Probe {
+    public static String parts(String path) {
+        File f = new File(path);
+        File p = f.getParentFile();
+        return f.getName() + "|" + f.getParent() + "|" + (p == null ? "null" : p.getPath());
+    }
+}"#,
+        )],
+    );
+    let parts = |host: &mut StdHost, path: &str| {
+        fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            "parts",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            None,
+            &[string(path)],
+            host,
+        )
+    };
+    let slash = [
+        ("a/b", "b|a|a"),
+        ("/x", "x|/|/"),
+        ("/", "|null|null"),
+        ("x", "x|null|null"),
+        ("a/b/c", "c|a/b|a/b"),
+        ("/a/b", "b|/a|/a"),
+        ("", "|null|null"),
+        ("a//b", "b|a|a"),
+        ("a/b/", "b|a|a"),
+        ("//x", "x|/|/"),
+    ];
+    let x = [
+        ("a/b", "a/b|null|null"),
+        ("/x", "x|/|/"),
+        ("/", "|null|null"),
+        ("/a/b", "a/b|/|/"),
+        ("aXb", "b|a|a"),
+        ("/aXb", "b|/a|/a"),
+        ("XaXb", "b|Xa|Xa"),
+        ("Xa", "a||"),
+    ];
+    let mut failures = vec![];
+    for (separator, rows) in [("/", &slash[..]), ("X", &x[..])] {
+        let mut host = fixture.jar.seed_host(
+            StdHost::new()
+                .with_property("file.separator", separator)
+                .with_strict_unknown_host_calls(),
+        );
+        for (path, expected) in rows {
+            let result = parts(&mut host, path);
+            if result.as_ref().ok() != Some(&string(expected)) {
+                failures.push(format!(
+                    "sep {separator} {path:?}: {result:?}, want {expected}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let mut unknown = fixture
+        .jar
+        .seed_host(StdHost::new().with_strict_unknown_host_calls());
+    assert!(
+        matches!(parts(&mut unknown, "a/b"), Err(NativeError::UnknownHostCall(call)) if call.owner == "java/io/File" && call.name == "getParentFile"),
+    );
+}
