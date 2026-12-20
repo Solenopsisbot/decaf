@@ -29,7 +29,13 @@
 //!
 //! P1-1 is the other half: a bootstrap callback the pass counts instead of running, or a
 //! host-answered top-level frame that counted, ran nothing real Fabric ran. Those set the
-//! epoch too ([`StdHost::set_file_epoch`], `invoke_persistent`).
+//! epoch too ([`StdHost::set_file_epoch`], `invoke_persistent`). Real Fabric runs that code in
+//! `Bootstrap.bootStrap()`, after Knot's Mixin selection and before the first entrypoint, while
+//! Decaf's pass runs before the embedder's selection; so the HotSpot embedder holds the epoch
+//! the pass set across its selection ([`StdHost::defer_file_epoch_past_selection`]) and sets it
+//! again, cause and all, as soon as selection is done
+//! (`HostContext::apply_deferred_file_epoch`). The mark moves to where real Fabric makes it;
+//! it is never dropped.
 use crate::interface_mixins::vanilla_class_names;
 use crate::io_epoch::{ladder, trace_epoch};
 use crate::{Host, MethodRef, OperandTier, Runtime, StdHost};
@@ -92,6 +98,56 @@ impl StdHost {
         }
         self.io_paths
             .insert("?unknown-path:/".to_owned(), "/".to_owned());
+    }
+}
+
+impl StdHost {
+    /// P1-1, the HotSpot embedder's order (module docs): right after the bootstrap pass,
+    /// before the config plugins and Mixin selection run, hold the file epoch the pass set
+    /// (`root_unknown_before`: whether the root was already unknown before the pass, in which
+    /// case nothing moves). The mark at `/` and its cause leave the files and wait in
+    /// [`Self::deferred_file_epoch`] until `HostContext::apply_deferred_file_epoch` sets them
+    /// again. Answers whether an epoch was held.
+    pub fn defer_file_epoch_past_selection(&mut self, root_unknown_before: bool) -> bool {
+        const ROOT: &str = "?unknown-path:/";
+        if root_unknown_before
+            || self.deferred_file_epoch.is_some()
+            || !self.io_paths.contains_key(ROOT)
+            || self.io_paths.contains_key("?unknown-file:/")
+        {
+            return false;
+        }
+        self.io_paths.remove(ROOT);
+        let cause = self.io_epoch_cause.take().map_or_else(
+            || {
+                (
+                    MethodRef {
+                        owner: "net/minecraft/server/Bootstrap".into(),
+                        name: "bootStrap".into(),
+                        descriptor: "()V".into(),
+                    },
+                    OperandTier::Other,
+                )
+            },
+            |cause| (*cause).clone(),
+        );
+        self.deferred_file_epoch = Some(cause);
+        true
+    }
+
+    /// The epoch [`Self::defer_file_epoch_past_selection`] holds, if any.
+    pub fn deferred_file_epoch(&self) -> Option<&(MethodRef, OperandTier)> {
+        self.deferred_file_epoch.as_ref()
+    }
+}
+
+impl Runtime<'_, StdHost> {
+    /// P1-1: set the epoch [`StdHost::defer_file_epoch_past_selection`] held, with its cause
+    /// (`HostContext::apply_deferred_file_epoch`).
+    pub(crate) fn apply_deferred_file_epoch(&mut self) {
+        if let Some((cause, tier)) = self.host.deferred_file_epoch.take() {
+            self.io_set_epoch(&cause, tier);
+        }
     }
 }
 

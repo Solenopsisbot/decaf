@@ -4996,6 +4996,9 @@ pub struct StdHost {
     /// w1220 P5 review: whether a hooked member's host answer sets the file epoch
     /// (`StdHost::enforce_game_mixin_hooks`). Off for the interpreter's own launches.
     game_mixin_hooks_enforced: bool,
+    /// w1220 P5 review (P1-1): the file epoch the bootstrap pass set, held past the embedder's
+    /// Mixin selection, which real Fabric runs first (`StdHost::defer_file_epoch_past_selection`).
+    deferred_file_epoch: Option<(MethodRef, OperandTier)>,
     /// Built-in registry ids and whether every observed registration stayed stable.
     registry_lifecycles: BTreeMap<String, bool>,
     /// The id each `new LevelResource(id)` a jar built carries
@@ -5505,6 +5508,7 @@ impl StdHost {
             non_block_items: Vec::new(),
             game_mixin_hooks: Default::default(),
             game_mixin_hooks_enforced: false,
+            deferred_file_epoch: None,
             registry_lifecycles: BTreeMap::new(),
             level_resources: BTreeMap::new(),
             saved_data: facade_saved_data::SavedDataState::default(),
@@ -72647,6 +72651,47 @@ mandatory = true
             !host.mixin_hooked_owner("demo/ModClass"),
             "a mod's own class is no host answer for a game member"
         );
+    }
+
+    /// w1220 P5 review (P1-1): the HotSpot embedder holds the bootstrap pass's epoch across its
+    /// Mixin selection and sets it again, cause and all, once selection is done; an epoch from
+    /// before the pass never moves. Each assertion fails on its own when its arm is reverted.
+    #[test]
+    fn p5_the_bootstrap_epoch_waits_for_selection_and_is_set_after_it() {
+        let callback = r14_call(
+            "demo/mixin/M",
+            "tail",
+            "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+        );
+        let mut host = StdHost::new();
+        host.set_file_epoch(&callback, OperandTier::Other);
+        let mut before = host.clone();
+        assert!(host.defer_file_epoch_past_selection(false));
+        assert!(
+            !host.io_file_unknown("/"),
+            "selection sees the files before bootstrap"
+        );
+        assert_eq!(
+            host.deferred_file_epoch(),
+            Some(&(callback.clone(), OperandTier::Other))
+        );
+        let mut session = crate::runtime::hotspot_api::HostSession::new(
+            NativeJar::default(),
+            host,
+            Arc::new(crate::runtime::hotspot_api::Routes::default()),
+        );
+        session.enter().apply_deferred_file_epoch();
+        assert_eq!(
+            session.enter().file_epoch(),
+            (true, Some(&(callback.clone(), OperandTier::Other))),
+            "set again after selection"
+        );
+        assert!(session.host_mut().deferred_file_epoch().is_none());
+        assert!(
+            !before.defer_file_epoch_past_selection(true),
+            "an epoch from before the pass stays"
+        );
+        assert!(before.io_file_unknown("/"));
     }
 
     /// w1220 P5 review (P1-1): a bootstrap callback counted instead of run sets the epoch on
