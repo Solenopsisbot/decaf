@@ -301,7 +301,15 @@ final class Configs {
     final List<GameMixins.Missing> missing = new ArrayList<>();
 
     void gameTarget(String modId, String name, String target) {
-        GameMixins.markTargeted(target);
+        // Every target is recorded before anything below can fail, except an accessor-only
+        // mixin's (onlyAddsAccessors): an unreadable mixin class counts as changing its target.
+        boolean accessorOnly;
+        try {
+            accessorOnly = onlyAddsAccessors(CLASS_FILE.parse(Service.classBytes(name)));
+        } catch (IOException | ClassNotFoundException | IllegalArgumentException e) {
+            accessorOnly = false;
+        }
+        if (!accessorOnly) GameMixins.markTargeted(target);
         if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
                 .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
         Set<String> interfaces = new LinkedHashSet<>();
@@ -318,6 +326,42 @@ final class Configs {
             throw new IllegalStateException("Cannot inspect filtered mixin " + modId + " " + name + " " + target, e);
         }
         if (!interfaces.isEmpty()) missing.add(new GameMixins.Missing(modId, name, target, Set.copyOf(interfaces)));
+    }
+
+    private static final String ACCESSOR = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
+    private static final String INVOKER = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
+
+    /**
+     * Whether a game-target mixin only adds accessor and invoker members to its targets, so it
+     * cannot change what any member the target already has does (wave 1220 P4: such a target
+     * stays out of {@code GameMixins.targeted}). Strict: the mixin is an interface with no
+     * superinterfaces (a default inherited through one could take over a dispatch) and no
+     * fields, and each method is abstract or static (no default bodies) and annotated
+     * {@code @Accessor} or {@code @Invoker}, with no other Mixin annotation. An empty interface
+     * (friendsandfoes' {@code SpawnEggItemAccessor}) only adds itself. Anything else, or
+     * a class that can't be read, counts as a mixin that changes its targets.
+     */
+    static boolean onlyAddsAccessors(ClassModel model) {
+        if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) == 0) return false;
+        if (!model.interfaces().isEmpty() || !model.fields().isEmpty()) return false;
+        for (var method : model.methods()) {
+            int flags = method.flags().flagsMask();
+            if ((flags & (ClassFile.ACC_ABSTRACT | ClassFile.ACC_STATIC)) == 0) return false;
+            if (method.methodName().equalsString("<clinit>")) return false;
+            boolean generated = false;
+            List<Annotation> annotations = new ArrayList<>();
+            for (var element : method) {
+                if (element instanceof java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute a) annotations.addAll(a.annotations());
+                if (element instanceof java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute a) annotations.addAll(a.annotations());
+            }
+            for (var annotation : annotations) {
+                String type = annotation.className().stringValue();
+                if (type.equals(ACCESSOR) || type.equals(INVOKER)) generated = true;
+                else if (type.startsWith("Lorg/spongepowered/") || type.startsWith("Lcom/llamalad7/")) return false;
+            }
+            if (!generated) return false;
+        }
+        return true;
     }
 
     /**
