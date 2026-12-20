@@ -1652,6 +1652,11 @@ fn resolve(
     // until selection is done (`loader/run.rs` sets it again, cause and all).
     host.defer_file_epoch_past_selection(root_unknown_before_bootstrap);
     steps.mark("bootstrap");
+    // w1220 P5 re-check 2 (R2-P3-1): what the entrypoint checks' config plugins attempt below
+    // is theirs, not the pass's: the ladder records it under slot `checks`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::slot("checks");
+    }
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Fileio round 11 (docs/hotspot/sandbox.md, "Config plugins and the file model"): the

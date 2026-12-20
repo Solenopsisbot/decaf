@@ -22,8 +22,10 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
     })
 }
 
-/// w1220 P5 stage 1.3: the report's `fabric_epoch_ladder`. Slots are `open`, the entrypoint
-/// index (as in `entrypoint_results`) and `end` (after the last entrypoint).
+/// w1220 P5 stage 1.3: the report's `fabric_epoch_ladder`. Slots are `bootstrap` (the bootstrap
+/// pass) and `checks` (the entrypoint checks' config plugins), both from `fabric.rs`, then
+/// `open`, the entrypoint index (as in `entrypoint_results`) and `end` (after the last
+/// entrypoint).
 fn epoch_ladder_json(
     ladder: Option<horizon_native_java::epoch_ladder::Ladder>,
 ) -> serde_json::Value {
