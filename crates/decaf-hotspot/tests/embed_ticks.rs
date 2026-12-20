@@ -2422,8 +2422,37 @@ public class Att implements ModInitializer {
                 players++;
                 onPlayer(p);
             }
+            if (ticks == 2) notThePlayersStore(server);
             check(players == 1, "players " + players);
             System.out.println("att: tick " + ticks + " ok");
+        }
+    }
+
+    /**
+     * Receivers and types the bridge must not answer from a player's store (wave 1220 P11 review,
+     * P2-1): the overworld (a Level is an AttachmentTarget too) and a type this mod implements
+     * itself, which no registration verified. Each must stay the counted call it was (or be
+     * refused); never answered from a store. Prints what happened, for the Rust side to pin.
+     */
+    static void notThePlayersStore(MinecraftServer server) {
+        try {
+            Object answer = server.overworld().getAttached(DEFAULTED);
+            System.out.println("att: level answered " + (answer == null ? "null" : "a value"));
+        } catch (Throwable refused) {
+            System.out.println("att: level refused " + refused.getClass().getName());
+        }
+        try {
+            AttachmentType<String> own = new AttachmentType<>() {
+                public Identifier identifier() { return id("own"); }
+                public Codec<String> persistenceCodec() { return null; }
+                public Supplier<String> initializer() { return null; }
+                public boolean isSynced() { return false; }
+                public boolean copyOnDeath() { return false; }
+            };
+            Object answer = first.getAttached(own);
+            System.out.println("att: own type answered " + (answer == null ? "null" : "a value"));
+        } catch (Throwable refused) {
+            System.out.println("att: own type refused " + refused.getClass().getName());
         }
     }
 
@@ -2540,6 +2569,7 @@ public final class Leave implements ModInitializer {
             int players = 0;
             for (ServerPlayer p : server.getPlayerList().getPlayers()) {
                 players++;
+                System.out.println("attleave: tick " + ticks + " read " + p.getAttached(PERSIST));
                 p.setAttached(PERSIST, ticks);
             }
             System.out.println("attleave: tick " + ticks + " players " + players);
@@ -2641,6 +2671,48 @@ fn a_player_s_fabric_attachments_answer_as_fabric_does() {
         0,
         "{report}"
     );
+    // Review P1-2: a persistent type's first value on a life owes a save HotSpot can't hear
+    // (autosave, /save-all): tick 1's set on life 0, tick 3's transfer onto life 1, tick 6's set
+    // on life 2 (the death at tick 5 dropped it). The later sets of the same life count nothing.
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment save (no save boundary)"),
+        3,
+        "{report}"
+    );
+    // Review P1-1: the login life's first persistent access (tick 1) counts the load Fabric would
+    // have read from the player's data; the respawned lives load nothing, as in Fabric.
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment load (codec not run)"),
+        1,
+        "{report}"
+    );
+    assert_answered_only_counted(&report);
+}
+
+/// Review P2-1: the probe's `notThePlayersStore` reads on the overworld and with a type the mod
+/// implements itself. Each is refused, or answered as a counted call (its key in the gaps), never
+/// from a store: a store's answer would print "answered" with no count behind it.
+fn assert_answered_only_counted(report: &Value) {
+    let lines = console_lines(report, "att: level ")
+        .into_iter()
+        .chain(console_lines(report, "att: own type "))
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{report}");
+    let answered = lines.iter().filter(|l| l.contains(" answered ")).count() as u64;
+    let counted: u64 = report["gaps"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| {
+            !key.starts_with("bridge: ")
+                && key.ends_with(
+                    "#getAttached(Lnet/fabricmc/fabric/api/attachment/v1/AttachmentType;)\
+                     Ljava/lang/Object;",
+                )
+        })
+        .map(|(_, n)| n.as_u64().unwrap())
+        .sum();
+    assert_eq!(counted, answered, "{lines:?} {report}");
 }
 
 /// Wave 1220 P11: a logout is a save point. The online life's one persistent value is counted
@@ -2668,7 +2740,9 @@ fn a_logout_counts_the_attachment_save_it_could_not_make() {
     assert_eq!(
         console_lines(&report, "attleave: tick "),
         [
+            "attleave: tick 1 read null",
             "attleave: tick 1 players 1",
+            "attleave: tick 2 read 1",
             "attleave: tick 2 players 1",
             "attleave: tick 3 players 0",
         ],
@@ -2681,4 +2755,67 @@ fn a_logout_counts_the_attachment_save_it_could_not_make() {
         1,
         "{report}"
     );
+    // One login life, one persistent type: one load and one owed save (review P1-1, P1-2).
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment load (codec not run)"),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        bridge_gap(&report, "fabric attachment save (no save boundary)"),
+        1,
+        "{report}"
+    );
+}
+
+/// Review P2-1: a rejoin is a new session, so a new `ServerPlayer` with its own store. The new
+/// login reads nothing of the last session's value (Fabric would have loaded it from the saved
+/// data, which is the load counted again), and each session's life counts its own owed save; the
+/// logout and the stop each count the save of the life they drop.
+#[test]
+fn a_rejoin_starts_its_own_store_and_counts_its_load() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let jar = shim_compiled(
+        work.path(),
+        &inputs,
+        "attleave/Leave",
+        ATTACHMENTS_LEAVE,
+        "attleave",
+    );
+    let report = ticks(
+        &inputs,
+        &[jar],
+        5,
+        &["--player", "--leave", "3", "--join", "4"],
+    );
+    assert_eq!(report["start"]["failures"], 0, "{report}");
+    assert_eq!(
+        report["ticks"]["by_event"]["server_tick_end"],
+        json!({"dispatched": 5, "ok": 5, "failed": 0}),
+        "{report}"
+    );
+    assert_eq!(
+        console_lines(&report, "attleave: tick "),
+        [
+            "attleave: tick 1 read null",
+            "attleave: tick 1 players 1",
+            "attleave: tick 2 read 1",
+            "attleave: tick 2 players 1",
+            "attleave: tick 3 players 0",
+            "attleave: tick 4 read null",
+            "attleave: tick 4 players 1",
+            "attleave: tick 5 read 4",
+            "attleave: tick 5 players 1",
+        ],
+        "{report}"
+    );
+    assert_eq!(report["player"]["online_at_end"], true, "{report}");
+    for (tag, n) in [
+        ("fabric attachment load (codec not run)", 2),
+        ("fabric attachment save (no save boundary)", 2),
+        ("fabric attachment save (codec not run)", 2),
+    ] {
+        assert_eq!(bridge_gap(&report, tag), n, "{tag}: {report}");
+    }
 }
