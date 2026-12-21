@@ -72,7 +72,15 @@ const ACCESSOR: &str = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
 const INVOKER: &str = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
 const AT: &str = "Lorg/spongepowered/asm/mixin/injection/At;";
 /// The most methods one summary's closure may visit before it is incomplete.
-const MAX_CLOSURE: usize = 512;
+/// Stopping leaves code unread that could be read, so it also counts as
+/// reflective. The largest handler in the 198-mod pack that must be read to its
+/// end is wover's on `onExplosionHit`, about 1,700 methods.
+const MAX_CLOSURE: usize = 8192;
+
+/// How far a closure that is already reflective is followed: its sets do not
+/// bound what it reaches ([`Effects::reflective`]) however much more is read.
+/// A consumer that asks a set anyway must refuse one that was [`Effects::cut`].
+const MAX_REFLECTIVE_CLOSURE: usize = 512;
 
 /// A field or method owner as the woven target sees it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -173,6 +181,9 @@ pub struct Effects {
     pub calls: BTreeSet<CallKey>,
     /// Any `*astore` instruction.
     pub array_stores: bool,
+    /// The walk stopped at its cap: the sets hold only what it had read. The
+    /// closure is then reflective and incomplete too.
+    pub cut: bool,
     /// Mod classes whose static initializer the closure may run.
     pub initializes: BTreeSet<String>,
     /// Mod classes the closure instantiates. Their constructors are followed;
@@ -210,10 +221,13 @@ impl Effects {
     /// Whether the closure may store to a field named `name` with `descriptor`,
     /// under any owner. Owner-insensitive on purpose: a consumer asking about a
     /// field it protects should not depend on how a reference spelled its owner.
+    /// A closure that was [`Self::cut`] may store to any.
     pub fn may_write(&self, name: &str, descriptor: &str) -> bool {
-        self.writes
-            .iter()
-            .any(|f| f.name == name && f.descriptor == descriptor)
+        self.cut
+            || self
+                .writes
+                .iter()
+                .any(|f| f.name == name && f.descriptor == descriptor)
     }
 
     /// Whether the closure names a method `name` (any owner or descriptor).
@@ -226,6 +240,7 @@ impl Effects {
         self.reads.extend(other.reads.iter().cloned());
         self.calls.extend(other.calls.iter().cloned());
         self.array_stores |= other.array_stores;
+        self.cut |= other.cut;
         self.initializes.extend(other.initializes.iter().cloned());
         self.instances.extend(other.instances.iter().cloned());
         self.reflection.extend(other.reflection.iter().cloned());
@@ -310,6 +325,7 @@ impl MixinSummary {
     ///   field initializers included);
     /// * its own static initializer, merged into the target's, when it
     ///   stores a target field or is not fully known;
+    /// * any member whose closure was not read to its end;
     /// * any member storing a target field, however the owner is spelled
     ///   (a non-final static is writable), or storing into an array while
     ///   reading a target field (a static array's contents).
@@ -338,7 +354,9 @@ impl MixinSummary {
         };
         let members = self.members.iter().all(|member| {
             let effects = &member.effects;
-            if effects.writes.iter().any(target_field)
+            // A store past the cap is one it did not see.
+            if effects.cut
+                || effects.writes.iter().any(target_field)
                 || (effects.array_stores && effects.reads.iter().any(target_field))
             {
                 return false;
@@ -1019,10 +1037,16 @@ impl Walk<'_, '_> {
             if !seen.insert(work.clone()) {
                 continue;
             }
-            if seen.len() > MAX_CLOSURE {
-                effects
-                    .opaque
-                    .insert(format!("closure of {mixin} exceeds {MAX_CLOSURE} methods"));
+            let cap = if effects.reflective() {
+                MAX_REFLECTIVE_CLOSURE
+            } else {
+                MAX_CLOSURE
+            };
+            if seen.len() > cap {
+                let why = format!("closure of {mixin} exceeds {cap} methods");
+                effects.reflection.insert(why.clone());
+                effects.opaque.insert(why);
+                effects.cut = true;
                 break;
             }
             self.method(mixin, &work, &mut effects, &mut queue);
@@ -2515,6 +2539,89 @@ mod tests {
             assert!(!e.may_write("graph", "Ljava/lang/Object;"), "{name}");
         }
         assert!(member(&s, "pokesInClinit").effects.reflective());
+    }
+
+    /// A closure is not called harmless on the part of it that was read: a long
+    /// one is followed to its end, and one past the cap is reflective.
+    #[test]
+    fn an_unread_rest_of_a_closure_is_reflective() {
+        // `m0` calls `m1`, and so on: `length` methods, then `end`.
+        let chain = |class: &str, length: usize, end: &str| {
+            let mut source = format!("package demo; public class {class} {{\n");
+            for i in 0..length - 1 {
+                source += &format!("static void m{i}() {{ m{}(); }}\n", i + 1);
+            }
+            source + &format!("static void m{}() {{ {end} }}\n}}\n", length - 1)
+        };
+        let poke = "try { Object.class.getDeclaredField(\"graph\"); } catch (Exception e) { }";
+        // Reflective from its first method on: not worth following to the end.
+        let early = chain("Early", 2000, "").replacen("m1();", &format!("m1(); {poke}"), 1);
+        let brief = chain("Brief", 100, "").replacen("m1();", &format!("m1(); {poke}"), 1);
+        let (clean, pokes, past) = (
+            chain("Clean", 2000, ""),
+            chain("Pokes", 2000, poke),
+            chain("Past", MAX_CLOSURE + 1, ""),
+        );
+        let Some(classes) = compile(
+            "long-closures",
+            &[
+                ("demo/Clean.java", &clean),
+                ("demo/Pokes.java", &pokes),
+                ("demo/Past.java", &past),
+                ("demo/Early.java", &early),
+                ("demo/Brief.java", &brief),
+                (
+                    "demo/EarlyMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class EarlyMixin { void early() { Early.m0(); } }\n",
+                ),
+                (
+                    "demo/BriefMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class BriefMixin { void brief() { Brief.m0(); } }\n",
+                ),
+                (
+                    "demo/LongMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class LongMixin { void clean() { Clean.m0(); } void pokes() { Pokes.m0(); } void past() { Past.m0(); } }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let s = summary(&classes, "demo/LongMixin");
+        let clean = &member(&s, "clean").effects;
+        assert!(clean.complete() && !clean.reflective(), "{clean:?}");
+        let pokes = &member(&s, "pokes").effects;
+        assert!(pokes.complete());
+        assert_eq!(
+            pokes.reflection.iter().collect::<Vec<_>>(),
+            ["java/lang/Class#getDeclaredField"]
+        );
+        let past = &member(&s, "past").effects;
+        assert!(past.reflective() && !past.complete() && past.cut);
+        assert!(past.may_write("any", "I") && !clean.may_write("any", "I"));
+        assert!(!clean.cut && !pokes.cut);
+        // The stores a cut closure names are not all it makes, so it keeps no
+        // static; one read to its end is judged by the stores it names.
+        let lookup = |name: &str| classes.get(name).filter(|f| !game(&f.name));
+        let reach = ClinitReach::pinned(&[], false);
+        for (mixin, name, cut) in [
+            ("demo/EarlyMixin", "early", true),
+            ("demo/BriefMixin", "brief", false),
+        ] {
+            let s = summary(&classes, mixin);
+            let e = &member(&s, name).effects;
+            assert!(e.reflective(), "{name}");
+            assert_eq!(e.cut, cut, "{name}");
+            assert_eq!(s.keeps_declared_statics(&lookup, &reach), !cut, "{name}");
+        }
     }
 
     /// A dynamic constant runs an unknown bootstrap: javac writes one for a
