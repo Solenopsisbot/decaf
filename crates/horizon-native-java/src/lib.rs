@@ -66,7 +66,7 @@ pub use block_use::{
 };
 mod bootstrap_mixins;
 pub use bootstrap_mixins::{
-    BootstrapUnit, run_bootstrap_injectors, run_selected_bootstrap_injectors,
+    BootstrapUnit, UnobservableCallback, run_bootstrap_injectors, run_selected_bootstrap_injectors,
 };
 mod boxed;
 pub mod brigadier;
@@ -80,6 +80,7 @@ pub mod client_frame;
 mod client_reload;
 pub mod client_surface;
 mod client_values;
+pub mod clinit_hooks;
 mod collection_base;
 mod collection_callback;
 mod collection_store;
@@ -381,6 +382,7 @@ mod reflect_override;
 mod regex_calls;
 mod regex_matcher;
 mod registry_contents;
+mod registry_epoch;
 mod registry_lookup;
 mod render_math;
 mod sequenced;
@@ -3267,6 +3269,14 @@ pub trait Host {
         Err(NativeError::UnknownHostCall(r.clone()))
     }
 
+    /// Whether a top-level `Identifier.toString()` must be counted rather
+    /// than answered with a fresh String, because a selected Mixin may change
+    /// what it returns (`clinit_hooks.rs`, F1 review P1-1). A host with no
+    /// Mixin plan answers it.
+    fn identifier_text_hooked(&mut self) -> bool {
+        false
+    }
+
     /// The chat components this host changed in place (`host_component.rs`
     /// `States`), `None` for a host that keeps none: its components are as
     /// they were made, and a change to one is counted.
@@ -5021,6 +5031,11 @@ pub struct StdHost {
     simple_registries: Vec<fabric_registry::SimpleRegistry>,
     block_entity_holders: Vec<host_registry_holder::BlockEntityHolder>,
     root_add_hooks_exposed: bool,
+    /// When a built-in registry's miss is exact (`registry_epoch.rs`).
+    registry_epoch: registry_epoch::RegistryEpoch,
+    /// What the selected Mixin plan may have changed in game classes' static
+    /// initialization (`clinit_hooks.rs`).
+    clinit_hooks: clinit_hooks::ClinitGate,
     /// w1220 P5: the ids of the non-root registries whose Fabric entry-added event has been
     /// handed to Java (`RegistryEntryAddedCallback.event` / `allEntries`). Any listener may
     /// have been registered on it since, and real Fabric runs those listeners inside every
@@ -5561,6 +5576,8 @@ impl StdHost {
             simple_registries: Vec::new(),
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
+            registry_epoch: Default::default(),
+            clinit_hooks: Default::default(),
             registry_add_hooks: BTreeSet::new(),
             declaration_omissions: 0,
             registration_effects_enforced: false,
@@ -5922,6 +5939,11 @@ impl StdHost {
 
     /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
+        // A count the rewind drops still closed the registry epoch: it
+        // never reopens (`registry_epoch.rs`).
+        if self.unknown_host_calls.total() > mark.counted.total() {
+            self.latch_registry_epoch_counted();
+        }
         self.unknown_host_calls = mark.counted;
         debug_assert_eq!(
             self.unknown_host_calls.total(),
@@ -11016,6 +11038,10 @@ impl Host for StdHost {
         self.unknown_host_call(r)
     }
 
+    fn identifier_text_hooked(&mut self) -> bool {
+        self.identifier_text_hooked_impl()
+    }
+
     fn component_states(&self) -> Option<&host_component::States> {
         Some(&self.component_states)
     }
@@ -12367,6 +12393,17 @@ impl Host for StdHost {
             return value;
         }
         self.record(r, None, &[]);
+        // A codec constant of a class the selected Mixin plan targets may not
+        // be vanilla's: counted, with a placeholder that names nothing
+        // (`clinit_hooks.rs`). Ahead of every codec model below.
+        // Before any plan applies, the read is remembered and counted when the
+        // selection settles, if it hides the owner (F1 review P2-2).
+        if clinit_hooks::is_codec_descriptor(&r.descriptor) {
+            if self.clinit_hooks.hides(&r.owner) {
+                return self.unknown_host_call(r);
+            }
+            self.clinit_hooks.note_answer(r);
+        }
         if let Some(value) = self.rule_category_field(r) {
             return Ok(value);
         }
@@ -21774,6 +21811,15 @@ impl StdHost {
                 Some(answer) => Ok(answer),
                 None => self.unknown_host_call(r),
             };
+        }
+        // A selected Mixin on `Identifier` may change what `toString` returns
+        // (c2me caches it per instance): counted (`clinit_hooks.rs`).
+        if r.name == "toString"
+            && r.descriptor == "()Ljava/lang/String;"
+            && clinit_hooks::is_identifier_kind(handle.kind())
+            && self.identifier_text_hooked_impl()
+        {
+            return self.unknown_host_call(&clinit_hooks::identifier_to_string());
         }
         let answer = match r.name.as_str() {
             // A callback's text: counted, a text answered, never its key.
@@ -72849,13 +72895,13 @@ mandatory = true
     /// which the registration verdicts and the omission exemption still answer
     /// (`game_mixin_hooks.rs`).
     fn p5_mixin_free(host: &mut StdHost) {
-        host.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::Known(Default::default());
+        host.game_mixin_hooks = crate::game_mixin_hooks::GameMixinHooks::known(Default::default());
     }
 
     /// w1220 P5 review: a selected Mixin targets game class `class`.
     fn p5_hooked(host: &mut StdHost, class: &str) {
         host.game_mixin_hooks =
-            crate::game_mixin_hooks::GameMixinHooks::Known([class.to_owned()].into());
+            crate::game_mixin_hooks::GameMixinHooks::known([class.to_owned()].into());
     }
 
     /// Reviewer test (P1-2): a registration recorded before the embedder enforces still gets
@@ -73006,11 +73052,11 @@ mandatory = true
         );
         let block = [String::from("net/minecraft/world/level/block/Block")];
         assert!(
-            answer(true, GameMixinHooks::Known(block.into())).io_file_unknown("/"),
+            answer(true, GameMixinHooks::known(block.into())).io_file_unknown("/"),
             "any game target hooks every game member"
         );
         assert!(
-            !answer(true, GameMixinHooks::Known(Default::default())).io_file_unknown("/"),
+            !answer(true, GameMixinHooks::known(Default::default())).io_file_unknown("/"),
             "no game target"
         );
         assert!(

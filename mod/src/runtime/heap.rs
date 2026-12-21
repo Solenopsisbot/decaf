@@ -3807,6 +3807,11 @@ mod tests {
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // A window flag and a bool (`registry_epoch.rs`).
+            "registry_epoch",
+            // Class names, a generation and remembered field keys
+            // (`clinit_hooks.rs`), no objects.
+            "clinit_hooks",
             // w1220 P5: registry ids whose entry-added event escaped, and a counter.
             "registry_add_hooks",
             "declaration_omissions",

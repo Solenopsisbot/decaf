@@ -190,6 +190,38 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
+/// The codec gate's view of the selected plan (`clinit_hooks.rs`), read once Mixin selected
+/// every config: the selected Mixins' targets and the class tweaker's enum extensions
+/// (`FabricClassLoader.selectedGameHooks`). Unknown when the launch didn't open, when a
+/// bootstrap failed (the selection may be partial), or when the answer can't be read. The
+/// launchers hand it to `HostContext::settle_selected_mixins`, the plan's one install, next to
+/// the host's game-Mixin hooks (F1 review P2-3).
+///
+/// The second answer says whether c2me's `Identifier.toString` cache is proven to be the plan's
+/// whole effect on `Identifier` (`cached`), or why not (`IdentifierText.java`). It is the
+/// report's `fabric_boot.identifier_text`.
+pub(crate) fn selected_clinit_hooks(
+    env: &mut JNIEnv,
+    plan: &Plan,
+    opened: bool,
+) -> (horizon_native_java::clinit_hooks::ClinitHooks, String) {
+    use horizon_native_java::clinit_hooks::ClinitHooks;
+    let selectors = if opened && plan.bootstrap_failures.is_empty() {
+        crate::mixin::strings(env, "selectedGameHooks").ok()
+    } else {
+        None
+    };
+    let Some(selectors) = selectors else {
+        return (ClinitHooks::Unknown, "no selection".into());
+    };
+    let hooks = ClinitHooks::from_selectors(&selectors);
+    match crate::mixin::strings(env, "identifierText").as_deref() {
+        Ok([]) => (hooks.with_identifier_cache(), "cached".into()),
+        Ok([why, ..]) => (hooks, why.clone()),
+        Err(why) => (hooks, why.clone()),
+    }
+}
+
 impl Plan {
     pub(crate) fn matches_production_client(
         &self,
@@ -282,6 +314,11 @@ impl Plan {
             .map_err(Clone::clone)
             .and_then(|plan| plan.checked(&self.paths));
         let pinned_facts = crate::bridge::try_with(|s| {
+            // Plugins run mod code while Mixin selects: until the selection is
+            // read below, no codec constant is vanilla's for sure.
+            s.backend
+                .host()
+                .set_clinit_hooks(horizon_native_java::clinit_hooks::ClinitHooks::Unknown);
             s.fabric_api_audit.install(audit);
             s.install_registry_sync(false);
             s.install_root_walk(None);
@@ -392,22 +429,32 @@ impl Plan {
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
         {
-            let additions: Option<&[&str]> =
-                match root_plan(&self.paths, &self.mixin_rows).as_deref() {
-                    // Fabric API 0.168.0, server.
-                    Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
-                        Some(&[])
-                    }
-                    // 26.3 settled server. Repurposed Structures 7.8.5 injects at
-                    // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
-                    Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
-                        Some(&["repurposed_structures:json_conditions"])
-                    }
-                    _ => None,
-                };
+            let plan = root_plan(&self.paths, &self.mixin_rows);
+            // The selected plan is Fabric API 0.168.0's alone: no other Mixin
+            // targets a registry class, BuiltInRegistries, Bootstrap, Blocks
+            // or Items, so the registry epoch may be offered. Fabric API's own
+            // targets are argued in bridge/registry_epoch.rs. Pinned both ways
+            // by tests/fabric_api_audit.rs (registry_epoch_*).
+            let fabric_api_only = plan.as_deref()
+                == Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3");
+            let additions: Option<&[&str]> = match plan.as_deref() {
+                // Fabric API 0.168.0, server.
+                Some("71fd585285fc9847916ff5a703d25cec7065e5a6bb97c4e70a8a01ba931220d3") => {
+                    Some(&[])
+                }
+                // 26.3 settled server. Repurposed Structures 7.8.5 injects at
+                // BuiltInRegistries.<clinit> RETURN and runs RSConditionsRegistry.
+                Some("7eb51614b94345e8f3c8a482feb85f66a7c2846d87883eb74869cca03c56dd2e") => {
+                    Some(&["repurposed_structures:json_conditions"])
+                }
+                _ => None,
+            };
             crate::bridge::try_with(|s| {
                 s.install_registry_sync(true);
-                s.install_root_walk(additions)
+                s.install_root_walk(additions);
+                if fabric_api_only {
+                    s.open_registry_epoch();
+                }
             })
             .map_err(|e| format!("installing registry sync: {e:?}"))?;
         }
@@ -1499,6 +1546,13 @@ fn resolve(
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
+    // The bootstrap injectors and the interpreted config plugins below run
+    // before Mixin's selection is known, and they still read the vanilla codec
+    // models: hiding every codec constant here refuses the 198 pack at its one
+    // running bootstrap callback (bettercombat's DataComponents TAIL reads
+    // Identifier.CODEC). The host remembers each such read; Plan::open sets
+    // the gate unknown for the JVM's selection, then settles the selection
+    // and counts every remembered read it hides (clinit_hooks.rs).
     steps.mark("seed");
     let mut refused_classes = BTreeSet::new();
     let mut counted_classes = BTreeSet::new();
@@ -1642,6 +1696,7 @@ fn resolve(
             sources: providers.iter().collect(),
         }],
         &ExecutionBudget::UNBOUNDED,
+        &super::bootstrap_unobservable::callbacks(&providers, &urls),
     );
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
     // the checks add came from interpreted config plugins, which the real Mixin reruns in

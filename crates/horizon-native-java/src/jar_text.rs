@@ -241,6 +241,16 @@ impl<H: Host> Runtime<'_, H> {
         if let Value::Host(handle) = value
             && !crate::jar_object::is_object_handle(handle)
         {
+            // `String.valueOf` returns `toString()`'s own String: counted
+            // while a selected Mixin may change it (`clinit_hooks.rs`).
+            if crate::clinit_hooks::is_identifier_kind(handle.kind())
+                && self.host.identifier_text_hooked()
+            {
+                return self
+                    .host
+                    .unknown_operand_call(&crate::clinit_hooks::identifier_to_string())
+                    .map(Some);
+            }
             return match self.host_ref_text(handle, class, method)? {
                 Some(text) => Ok(Some(Value::Ref(Some(text)))),
                 None => self

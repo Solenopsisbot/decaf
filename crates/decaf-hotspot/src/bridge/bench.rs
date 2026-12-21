@@ -854,7 +854,8 @@ mod tests {
             "vanilla_entity_type_identity"
             | "w1220_item_value_records"
             | "w1220_entity_data_accessor_identity"
-            | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
+            | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
+            | "identifier_text_cache" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
@@ -870,6 +871,7 @@ mod tests {
                 | "w1220_entity_data_accessor_identity"
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
+                | "identifier_text_cache"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -889,6 +891,8 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             } else if test == "voxel_shape_for_all_boxes" {
                 javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
+            } else if test == "identifier_text_cache" {
+                javac.arg(crate_dir.join("tests/fixtures/identifier/IdentifierTexts.java"));
             }
         }
         assert!(javac.status().unwrap().success());
@@ -5242,6 +5246,110 @@ mod tests {
             .unwrap();
         }
         drop(previous);
+        attachment.detach().unwrap();
+        // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// F1 item 1: c2me's `Identifier.toString` cache (`identifier_text.rs`), through the real
+    /// shims. The probe checks the identities (`IdentifierTexts.java`): one String per instance and
+    /// another per equal instance (`Identifier.CODEC` is checked in a launch:
+    /// `c2me_identifier_cache_is_proven_or_counted`). Then what can't share it is counted: an Identifier the host hands out itself, and a
+    /// vanilla method that returns the cached String. Reverts: `Instances::reads` answering
+    /// false counts every `toString` here; an empty `EXPOSURES`/`exposes` leaves
+    /// `toShortString` uncounted; recording every encoded Identifier leaves the host's own
+    /// uncounted.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn identifier_text_cache() {
+        use horizon_native_java::clinit_hooks::ClinitHooks;
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("identifier_text_cache", Some(&dir)) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            const TO_STRING: &str =
+                "net/minecraft/resources/Identifier#toString()Ljava/lang/String;";
+            const ARG: &str =
+                "net/minecraft/resources/Identifier#toShortString()Ljava/lang/String;";
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let settle = |hooks| {
+                with(|s| {
+                    s.backend
+                        .model_context()
+                        .settle_selected_mixins(None, hooks);
+                });
+            };
+            let run = |env: &mut JNIEnv, method: &str| {
+                env.call_static_method("IdentifierTexts", method, "()V", &[])
+                    .map(|_| ())
+                    .map_err(|_| crate::java_error(env))
+            };
+            let counted = |key: &str| {
+                with(|s| {
+                    s.backend
+                        .host()
+                        .unknown_host_calls()
+                        .into_iter()
+                        .find(|(k, _)| k == key)
+                        .map_or(0, |(_, n)| n)
+                })
+            };
+            // An Identifier no factory route made: a `ResourceKey`'s, a registry's.
+            let foreign = |env: &mut JNIEnv| {
+                let value = Value::Host(HostRef::new(HostKind::Identifier, "decaf:foreign"));
+                let id = super::super::java_for_or_why(
+                    env,
+                    value,
+                    "Lnet/minecraft/resources/Identifier;",
+                )
+                .unwrap();
+                // Counted, it answers a placeholder String, which JNI may see refused.
+                let _ = env.call_method(&id, "toString", "()Ljava/lang/String;", &[]);
+                let _ = env.exception_clear();
+            };
+
+            // No Mixin on Identifier: vanilla's fresh Strings, all answered.
+            let none: [&str; 0] = [];
+            settle(ClinitHooks::from_selectors(&none));
+            run(env, "fresh")?;
+            run(env, "exposed")?;
+            foreign(env);
+            assert_eq!(counted(TO_STRING) + counted(ARG), 0);
+
+            let c2me = ["net/minecraft/resources/Identifier#toString()Ljava/lang/String;"];
+            settle(ClinitHooks::from_selectors(&c2me).with_identifier_cache());
+            run(env, "cached")?;
+            assert_eq!(counted(TO_STRING), 0, "a cached text was counted");
+            // The kept Strings and the records leave with their Identifiers.
+            let start = Instant::now();
+            while with(|s| s.identifier_instances.len() + s.stored_string_receivers() != 0) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "released Identifiers kept their Strings"
+                );
+                env.call_static_method("java/lang/System", "gc", "()V", &[])
+                    .unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            foreign(env);
+            assert_eq!(counted(TO_STRING), 1, "a host-made Identifier has no cache");
+            let _ = run(env, "exposed");
+            assert_eq!(counted(ARG), 1, "the cached String left uncounted");
+
+            // The same selection without the proof: every text is counted.
+            settle(ClinitHooks::from_selectors(&c2me));
+            let _ = run(env, "cached");
+            assert!(counted(TO_STRING) > 1, "an unproven Mixin was not counted");
+            Ok(())
+        })
+        .unwrap();
         attachment.detach().unwrap();
         // SAFETY: the last scope joined its reaper and the owner detached.
         unsafe { vm.destroy() }.unwrap();

@@ -214,6 +214,9 @@ pub fn selection() -> u64 {
 
 pub extern "system" fn reselected(_: jni::JNIEnv, _: jni::objects::JClass) {
     SELECTION.fetch_add(1, Ordering::SeqCst);
+    // Every launch: both views of the plan the host settled read the first
+    // selection (`HostContext::settle_selected_mixins`, one revocation).
+    horizon_native_java::clinit_hooks::revoke();
 }
 
 #[derive(Default)]

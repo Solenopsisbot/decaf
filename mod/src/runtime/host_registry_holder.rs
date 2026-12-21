@@ -638,10 +638,11 @@ fn registry_membership(host: &StdHost, registry: &str, id: &str) -> Option<bool>
     {
         return Some(true);
     }
-    match host.deferred_register_state(registry, id)? {
-        crate::runtime::host_registry::DeferredState::Registered(_) => Some(true),
-        crate::runtime::host_registry::DeferredState::Unregistered => Some(false),
-        crate::runtime::host_registry::DeferredState::Unknown => None,
+    match host.deferred_register_state(registry, id) {
+        Some(crate::runtime::host_registry::DeferredState::Registered(_)) => Some(true),
+        Some(crate::runtime::host_registry::DeferredState::Unregistered) => Some(false),
+        Some(crate::runtime::host_registry::DeferredState::Unknown) => None,
+        None => host.registry_lacks(registry, id).then_some(false),
     }
 }
 
@@ -681,6 +682,13 @@ fn registry_entry(host: &StdHost, registry: &str, id: &str) -> Entry {
             crate::runtime::host_registry::DeferredState::Unregistered => Entry::Absent,
             crate::runtime::host_registry::DeferredState::Unknown => Entry::Unknown,
         };
+    }
+    // Every key is in the captured vanilla key set or an observed row, and
+    // neither holds `id` (`registry_epoch.rs`). A vanilla block with no
+    // `Blocks` field of its own (`minecraft:white_wool`) is in the key set, so
+    // it stays `Unknown` here: present, but no value to answer with.
+    if host.registry_lacks(registry, id) {
+        return Entry::Absent;
     }
     Entry::Unknown
 }

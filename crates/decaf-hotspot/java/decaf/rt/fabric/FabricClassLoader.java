@@ -149,6 +149,10 @@ final class FabricClassLoader extends ModClassLoader {
     final Weaving weaving;
     private final boolean checkGameFiles;
     private volatile String[] gameFileChanges = {"?"};
+    // The selected Mixins' targets, read once when selection is done ({@link #startWeaving}):
+    // the one source of both views of the plan, {@link #gameFileChanges} and
+    // {@link #selectedGameHooks} (F1 review P2-3). Unknown until then.
+    private volatile String[] selectedHooks = {"?"};
     private volatile boolean reselected;
     private final Tweaks.Table gameFileTweaks;
     final boolean emptyServerArguments;
@@ -349,7 +353,10 @@ final class FabricClassLoader extends ModClassLoader {
             }
             @Override public long countedLoads() { return COUNTED_LOADS.get()[0]; }
             @Override public void reselecting() {
-                if (checkGameFiles && !reselected) {
+                // Every launch, not only the game-file-effects opt-in: both views
+                // of the plan the host settled (clinit_hooks.rs, game_mixin_hooks.rs)
+                // read the first selection and must stop trusting it.
+                if (!reselected) {
                     reselected = true;
                     decaf.rt.Bridge.gameFileReselected();
                 }
@@ -361,7 +368,10 @@ final class FabricClassLoader extends ModClassLoader {
         }
         // H7: until startWeaving, plugins may still choose which mixins apply.
         if (weaving != null) weaveSelecting();
-        else if (checkGameFiles) gameFileChanges = changes(new String[0]);
+        else {
+            selectedHooks = new String[0];
+            if (checkGameFiles) gameFileChanges = changes(selectedHooks);
+        }
         int[] start = new int[lists.length];
         for (int l = 0, at = 0; l < lists.length; at += lists[l].length, l++) start[l] = at;
         pluginStart = start[4];
@@ -387,6 +397,25 @@ final class FabricClassLoader extends ModClassLoader {
 
     String[] gameFileChanges() {
         return reselected ? new String[]{"?"} : gameFileChanges;
+    }
+
+    /**
+     * F1 (horizon-native-java clinit_hooks.rs): every game class the selected plan may have
+     * changed, read once after selection: the selected Mixins' targets as
+     * {@code Configs.gameFileHooks} selectors ({@code owner} or {@code owner#member}) and the
+     * owners of class-tweaker enum extensions, which add constants to an enum's static
+     * initialization. {@code "?"} when not known. A late reselection revokes it on the Rust side
+     * ({@code Bridge.gameFileReselected}); this answers {@code "?"} after one too. Read from the
+     * same selection as {@link #gameFileChanges}, which adds the other class tweaks and is
+     * unknown wherever the launch can't compute it; none of those change a static initializer.
+     */
+    String[] selectedGameHooks() {
+        if (reselected) return new String[]{"?"};
+        String[] hooks = selectedHooks;
+        if (hooks.length == 1 && "?".equals(hooks[0])) return hooks;
+        var all = new java.util.TreeSet<>(java.util.Arrays.asList(hooks));
+        all.addAll(gameFileTweaks.enums().keySet());
+        return all.toArray(String[]::new);
     }
 
     /** H7: where this loader takes a class from, as {@link #loadClass} decides it. */
@@ -801,7 +830,8 @@ final class FabricClassLoader extends ModClassLoader {
         Scale.begin();
         try {
             weaving.start();
-            if (checkGameFiles) gameFileChanges = changes(weaving.gameFileHooks());
+            selectedHooks = weaving.gameFileHooks();
+            if (checkGameFiles) gameFileChanges = changes(selectedHooks);
         } finally {
             weaveTargets(weaving.keptTargets(), checkGameFiles ? gameFileChanges() : null);
             Scale.end(Scale.MIXIN_SELECT);

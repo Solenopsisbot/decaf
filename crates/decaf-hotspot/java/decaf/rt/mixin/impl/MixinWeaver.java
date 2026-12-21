@@ -24,7 +24,6 @@ import org.spongepowered.asm.mixin.FabricUtil;
 import org.spongepowered.asm.mixin.MixinEnvironment;
 import org.spongepowered.asm.mixin.Mixins;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfig;
-import org.spongepowered.asm.mixin.refmap.IReferenceMapper;
 import org.spongepowered.asm.mixin.transformer.Config;
 import org.spongepowered.asm.mixin.transformer.ext.Extensions;
 import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
@@ -321,33 +320,9 @@ public final class MixinWeaver implements Weaving {
     }
 
     private boolean hasNonBuiltinExtension() {
-        if (!(Service.transformer instanceof org.spongepowered.asm.mixin.transformer.IMixinTransformer mt)) {
-            return false;
-        }
-        Object extRegistry = mt.getExtensions();
-        if (extRegistry == null) return false;
-        ClassLoader builtinLoader = MixinBootstrap.class.getClassLoader();
-        for (String fieldName : new String[] {"extensions", "activeExtensions"}) {
-            try {
-                Field f = extRegistry.getClass().getDeclaredField(fieldName);
-                f.setAccessible(true);
-                Object raw = f.get(extRegistry);
-                if (!(raw instanceof List<?> list)) continue;
-                for (Object ext : list) {
-                    if (ext == null) continue;
-                    Class<?> cls = ext.getClass();
-                    String name = cls.getName();
-                    boolean builtin = cls.getClassLoader() == builtinLoader
-                            && (name.startsWith("org.spongepowered.asm.mixin.")
-                                    || name.startsWith("com.llamalad7.mixinextras."));
-                    if (!builtin) return true;
-                }
-            } catch (ReflectiveOperationException e) {
-                // Fail closed: if we cannot inspect Extensions, assume non-builtin may be active.
-                return true;
-            }
-        }
-        return false;
+        // Fail closed: if we cannot inspect Extensions, assume non-builtin may be active.
+        List<Object> live = IdentifierText.live();
+        return live == null || !live.isEmpty();
     }
 
     /**
@@ -563,16 +538,41 @@ public final class MixinWeaver implements Weaving {
     public synchronized String[] gameFileHooks() {
         if (!started || failure != null) return new String[]{"?"};
         try {
-            Map<String, IReferenceMapper> mappers = new HashMap<>();
-            for (Object config : selectedConfigs()) {
-                Method getter = config.getClass().getDeclaredMethod("getReferenceMapper");
-                getter.setAccessible(true);
-                mappers.put(((IMixinConfig) config).getName(), (IReferenceMapper) getter.invoke(config));
-            }
-            return configs.gameFileHooks(h5aExtensionCounted, mappers);
+            return configs.gameFileHooks(h5aExtensionCounted, Configs.mappers(selectedConfigs()));
         } catch (ReflectiveOperationException | RuntimeException unknown) {
             return new String[]{"?"};
         }
+    }
+
+    /** Whether {@link #identifierText} last proved c2me's cache: answers were given from it. */
+    private boolean identifierCached;
+
+    @Override
+    public synchronized String identifierText() {
+        String why = identifierRefuted();
+        identifierCached = why == null;
+        return why;
+    }
+
+    private String identifierRefuted() {
+        if (!started || failure != null) return "no selection";
+        try {
+            Map<String, Object> selected = new java.util.LinkedHashMap<>();
+            for (Object config : selectedConfigs()) selected.put(((IMixinConfig) config).getName(), config);
+            return IdentifierText.refuted(configs, selected);
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            return "unreadable: " + Weaving.describe(unknown);
+        }
+    }
+
+    @Override
+    public synchronized boolean recheckIdentifierText() {
+        if (!identifierCached || identifierRefuted() == null) return true;
+        identifierCached = false;
+        // Texts were already answered from the cache, during preLaunch.
+        counts.add("net/minecraft/resources/Identifier#toString"
+                + "(cached before a preLaunch entrypoint changed Mixin's extensions)Ljava/lang/String;");
+        return false;
     }
 
     private String[] auditRows;

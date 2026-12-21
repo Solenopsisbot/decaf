@@ -1248,11 +1248,30 @@ impl HostContext<'_, '_> {
         self.runtime.account_registration_effects(call);
     }
 
-    /// w1220 P5 review (P1-3, P2-1): settle what the selected game-target Mixins hook, from the
-    /// embedder's Mixin-changed member set (`None` when unknown) and the runtime's own
-    /// selection (`game_mixin_hooks.rs`). Until this is called every game member is hooked.
-    pub fn settle_game_mixin_hooks(&mut self, changes: Option<Vec<String>>) {
+    /// The one install of the selected Mixin plan, once the embedder's selection is done
+    /// (F1 review P2-3). Both views of it are settled together, from one read of Java's
+    /// selection, and are revoked together by a late reselection
+    /// (`clinit_hooks::revoke`):
+    ///
+    /// * w1220 P5 review (P1-3, P2-1): what the selected game-target Mixins hook, from the
+    ///   embedder's Mixin-changed member set `changes` (`None` when unknown) and the runtime's
+    ///   own selection (`game_mixin_hooks.rs`). Until this is called every game member is
+    ///   hooked.
+    /// * F1: which classes' codec constants (and `Identifier.toString`) may differ from
+    ///   vanilla's, `selected` (`clinit_hooks.rs`), which also counts what the resolve-time
+    ///   pass answered for a class it hides. Answers how many such answers were counted.
+    ///
+    /// The two differ on purpose. `changes` adds class-tweaker owners and is unknown whenever
+    /// the launch can't compute it (no declared launch, non-empty server arguments); none of
+    /// that changes what a `<clinit>` stores, so the codec gate reads the selected Mixins'
+    /// targets and the enum extensions alone.
+    pub fn settle_selected_mixins(
+        &mut self,
+        changes: Option<Vec<String>>,
+        selected: crate::clinit_hooks::ClinitHooks,
+    ) -> usize {
         crate::game_mixin_hooks::settle(self.runtime, changes);
+        self.runtime.host.settle_clinit_hooks(selected)
     }
 
     /// w1220 P5 review (P1-1): once the embedder's Mixin selection is done, set the file epoch

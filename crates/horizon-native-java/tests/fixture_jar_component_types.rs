@@ -1112,6 +1112,7 @@ fn the_selected_pass_marks_a_hooked_answer_its_callbacks_got() {
             horizon_native_java::run_selected_bootstrap_injectors(
                 &mut units,
                 &ExecutionBudget::UNBOUNDED,
+                &[],
             )
         } else {
             horizon_native_java::run_bootstrap_injectors(&mut units, &ExecutionBudget::UNBOUNDED)
@@ -1129,6 +1130,67 @@ fn the_selected_pass_marks_a_hooked_answer_its_callbacks_got() {
         ("net/minecraft/resources/Identifier", "fromNamespaceAndPath")
     );
     assert!(!pass(false).io_file_unknown("/"), "the interpreter's pass");
+}
+
+/// F1-B: the selected pass leaves out a callback the embedder proved unobservable: it doesn't
+/// run, counts nothing, and sets the file epoch only when it reaches game members. The proof
+/// names one mod's handler, and a second mod's callback into the same class voids it. The
+/// interpreter's own pass takes none. Reverts: dropping the `owners_by_target` test leaves the
+/// shared one uncounted; dropping `reaches_game` leaves the root known.
+#[test]
+fn the_selected_pass_leaves_out_a_proven_callback() {
+    const TARGET: &str = "net.minecraft.core.component.predicates.DataComponentPredicates";
+    let jar = |test: &str, id: &str, name: &str| {
+        mod_jar(
+            test,
+            id,
+            &[(
+                name,
+                tail_mixin(
+                    name,
+                    TARGET,
+                    "if (true) throw new IllegalStateException(\"ran\");",
+                ),
+            )],
+        )
+    };
+    let alpha = jar("bootstrap_proven_a", "alpha", "AlphaPredicates");
+    let beta = jar("bootstrap_proven_b", "beta", "BetaPredicates");
+    let proof = |mod_id, handler, reaches_game| horizon_native_java::UnobservableCallback {
+        mod_id,
+        mixin: "demo/mixin/AlphaPredicates",
+        handler,
+        reaches_game,
+    };
+    let pass = |sources: Vec<&horizon_native_java::NativeJar>, proof| {
+        let mut host = server_host(&alpha);
+        let failures = horizon_native_java::run_selected_bootstrap_injectors(
+            &mut [horizon_native_java::BootstrapUnit {
+                runner: &alpha.jar,
+                host: &mut host,
+                sources,
+            }],
+            &ExecutionBudget::UNBOUNDED,
+            &[proof],
+        );
+        let counted: usize = unknown(&host).values().sum();
+        (failures, counted, host.io_file_unknown("/"))
+    };
+    let alone = || vec![&alpha.jar];
+    assert_eq!(
+        pass(alone(), proof("alpha", "tail", false)),
+        (vec![], 0, false)
+    );
+    assert_eq!(
+        pass(alone(), proof("alpha", "tail", true)),
+        (vec![], 0, true)
+    );
+    // Another mod's or another handler's proof: the callback runs, and throws.
+    assert_eq!(pass(alone(), proof("beta", "tail", false)).0.len(), 1);
+    assert_eq!(pass(alone(), proof("alpha", "other", false)).0.len(), 1);
+    // Two mods in one initializer: both are counted, as without a proof.
+    let shared = pass(vec![&alpha.jar, &beta.jar], proof("alpha", "tail", false));
+    assert_eq!(shared, (vec![], 2, true));
 }
 
 /// Callbacks of two mods into different classes run in the order the server's bootstrap finishes

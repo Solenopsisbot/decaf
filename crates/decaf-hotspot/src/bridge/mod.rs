@@ -30,10 +30,12 @@ mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
+mod identifier_text;
 mod item_values;
 mod lanes;
 pub mod owner_shutdown;
 mod registration_effects;
+mod registry_epoch;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -257,6 +259,8 @@ pub struct State {
     /// leave with its handle (`handle_released`), so the table stays as large as the live
     /// receivers that were read.
     stored_strings: HashMap<i64, Vec<(i32, String, GlobalRef)>>,
+    /// The Identifiers whose `toString` c2me's cache can answer (`identifier_text.rs`).
+    identifier_instances: identifier_text::Instances,
     /// The Java `Double` each stored-double route last answered (`CustomValueImpl#getAsNumber()`),
     /// by receiver handle and route: `(route, bits, double)`.
     stored_doubles: HashMap<i64, Vec<(i32, u64, GlobalRef)>>,
@@ -2326,6 +2330,7 @@ impl State {
             poison_counts_total: 0,
             report_refused: None,
             stored_strings: HashMap::new(),
+            identifier_instances: Default::default(),
             stored_doubles: HashMap::new(),
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
@@ -4313,6 +4318,8 @@ impl State {
         {
             self.backend.raw_component_builders.remove(h.key());
         }
+        self.identifier_instances
+            .released(value, self.handles.get(id));
         self.backend.host().release(value);
     }
 
@@ -4604,6 +4611,11 @@ impl State {
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
+        // A class the selected Mixin plan targets may not store vanilla's
+        // codec (horizon-native-java clinit_hooks.rs): never build it.
+        if self.backend.host().clinit_hooked(owner) {
+            return Ok(false);
+        }
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
@@ -5997,6 +6009,11 @@ impl State {
         if field.desc != "Lcom/mojang/serialization/Codec;" {
             return Ok(());
         }
+        // A counted codec of a class the selected Mixin plan targets may not
+        // carry vanilla's name or shape (clinit_hooks.rs): admit nothing.
+        if self.backend.host().clinit_hooked(field.owner) {
+            return Ok(());
+        }
         // 26.3 OracleCodecs/OracleExact (game_codecs.rs) show these four
         // fields are non-null, distinct Codec$2 instances with no overrides.
         let oracle = matches!(
@@ -6642,6 +6659,9 @@ impl State {
                 let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
                     return Ok(None);
                 };
+                if self.backend.host().clinit_hooked(&owner) {
+                    return Ok(None);
+                }
                 if let Some(cached) = self.dfu_static_codecs.get(&(owner.clone(), name.clone())) {
                     return Ok(Some(env.new_local_ref(cached.as_obj())?));
                 }
@@ -6898,6 +6918,16 @@ impl State {
             }
             _ => None,
         };
+        if route.identifier_role != identifier_text::Role::None {
+            let of = receiver
+                .as_ref()
+                .and_then(|value| Some((self.handles.id(value)?, value)));
+            if (receiver.is_none() || of.is_some())
+                && let Some(answer) = self.identifier_text_answer(&route, of)?
+            {
+                return Ok(answer);
+            }
+        }
         if self.root_walk == root_stream::Walk::Issued
             && root_stream::delegating(&route)
             && let Some(answer) = self.root_forward(env, &route, recv, args)?
@@ -8672,6 +8702,7 @@ fn produced<'l>(
     receiver: Option<i64>,
     answer: Value,
 ) -> Produced<'l> {
+    state.note_identifier_factory(route, &answer);
     if state.loader_exact
         && route.kind == RouteKind::Virtual
         && matches!(

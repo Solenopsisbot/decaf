@@ -157,7 +157,58 @@ public final class Main implements net.fabricmc.api.ModInitializer {
     }
     if let Some(body) = plugin {
         meta["mixins"] = json!(["fx.mixins.json"]);
-        let config = if body == "mixin" {
+        let config = if let Some(tail) = body.strip_prefix("tail:") {
+            // A TAIL callback into `DataComponents.<clinit>`, which the
+            // resolve-time bootstrap pass runs (bootstrap_mixins.rs), as
+            // bettercombat's does on the 198 pack.
+            sources.push(write(
+                &src.join("fx/mixin/Tail.java"),
+                &r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.core.component.DataComponents", remap = false)
+public abstract class Tail {
+    @Inject(method = "<clinit>", at = @At("TAIL"))
+    private static void tail(CallbackInfo info) { BODY }
+}"#
+                .replace("BODY", tail),
+            ));
+            json!({"mixins":["Tail"]})
+        } else if body == "identifier" {
+            // A no-op HEAD inject into `Identifier.toString`, standing in
+            // for c2me's `MixinIdentifier` (an `@Overwrite` of it).
+            sources.push(write(
+                &src.join("fx/mixin/IdMixin.java"),
+                r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "net.minecraft.resources.Identifier", remap = false)
+public abstract class IdMixin {
+    @Inject(method = "toString", at = @At("HEAD"))
+    private void probe(CallbackInfoReturnable<String> info) {}
+}"#,
+            ));
+            json!({"mixins":["IdMixin"]})
+        } else if let Some(field) = body.strip_prefix("accessor:") {
+            // A static getter of a private game field: `<binary owner>#<field>`, a `Map`.
+            let (owner, field) = field.split_once('#').unwrap();
+            sources.push(write(
+                &src.join("fx/mixin/MapAccessor.java"),
+                &r#"package fx.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "OWNER", remap = false)
+public interface MapAccessor {
+    @org.spongepowered.asm.mixin.gen.Accessor("FIELD")
+    static java.util.Map<?, ?> map() { throw new AssertionError(); }
+}"#
+                .replace("OWNER", owner)
+                .replace("FIELD", field),
+            ));
+            json!({"mixins":["MapAccessor"]})
+        } else if body == "mixin" {
             sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
 @org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
 public abstract class LookupMixin {}"#));
@@ -2110,7 +2161,25 @@ fn without_weaver(kind: &str, why: &str) {
             .filter(|p| !p.contains("sponge-mixin-"))
             .collect::<Vec<_>>()
             .join(":");
-    veto(kind, &launch(&i, w.path(), kind, &i.api, &jar, kind), why);
+    let l = launch_report(&i, w.path(), kind, &i.api, &jar, kind);
+    // No weaver, so Mixin's selection is unknown and no codec constant is
+    // vanilla's for sure (`clinit_hooks.rs`): the two Fabric API initializers
+    // that build on `Identifier`'s codecs stop at their first use of the
+    // counted constant, as the minimal class path's runs do.
+    let failed = l.report["failed"].as_array().unwrap();
+    let text = |f: &Value| f.as_str().unwrap().to_owned();
+    assert_eq!(failed.len(), 2, "{kind}: {failed:?}");
+    assert!(
+        failed.iter().map(text).any(|f| f.contains("BiomeModifiersImpl")
+            && f.ends_with("counted host call net/minecraft/resources/Identifier#CODECLcom/mojang/serialization/Codec; was used")),
+        "{kind}: {failed:?}"
+    );
+    assert!(
+        failed.iter().map(text).any(|f| f.contains("ModProtocolInit")
+            && f.ends_with("counted host call net/minecraft/resources/Identifier#STREAM_CODECLnet/minecraft/network/codec/StreamCodec; was used")),
+        "{kind}: {failed:?}"
+    );
+    veto(kind, &l, why);
 }
 
 #[test]
@@ -2385,6 +2454,604 @@ public class Reg {
         1,
         "{}",
         refused.report
+    );
+}
+
+/// The registry epoch (`registry_epoch.rs`) on a real Fabric API 0.168.0
+/// launch. The loader opens it (the whole Mixin plan is Fabric API's own), but
+/// Fabric API's bootstrap is counted before any mod initializer runs:
+/// `Bootstrap#bootStrap`, `BuiltInRegistries#createContents`/`freeze`, its
+/// own initializers and its game-side Mixin hooks (`BlocksMixin`). Each of
+/// those could have registered entries the host never saw, so the epoch is
+/// closed by the time a mod asks, and a block-registry miss stays counted. The
+/// epoch's exact answer is pinned by the hnj unit tests.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn registry_epoch_is_closed_by_fabric_api_bootstrap_counts() {
+    // The minimal class path stops Fabric API's own initializers earlier.
+    if minimal() {
+        return;
+    }
+    const OPTIONAL: &str = "net/minecraft/core/DefaultedMappedRegistry#getOptional(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+public class Epoch {
+    public static void probe() {
+        BuiltInRegistries.BLOCK.getOptional(Identifier.fromNamespaceAndPath("epochprobe", "missing"));
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochprobe",
+        None,
+        Some(("fx/Epoch.java", source)),
+        json!({"main":["fx.Epoch::probe"]}),
+    );
+    let main = launch_report(&i, w.path(), "epoch", &i.api, &jar, "main");
+    // The plan is Fabric API's own (the probe mod carries no Mixin), so
+    // Plan::open offered the epoch; the counts below are what closed it.
+    assert_eq!(
+        main.report["fabric_boot"]["registry_epoch_offered"], true,
+        "{}",
+        main.report
+    );
+    let failed = main.report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{}", main.report);
+    assert!(
+        failed[0].as_str().unwrap().contains(OPTIONAL),
+        "{}",
+        main.report
+    );
+    assert_eq!(main.counted(OPTIONAL), 1, "{}", main.report);
+    // What closed it: counted bootstrap work ahead of every mod.
+    for member in [
+        "net/minecraft/server/Bootstrap#bootStrap",
+        "net/minecraft/core/registries/BuiltInRegistries#createContents",
+    ] {
+        assert!(main.counted(member) > 0, "{member}: {}", main.report);
+    }
+}
+
+/// F1-A: Fabric API 0.168.0's `IngredientMixin` (fabric-recipe-api-v1)
+/// hooks `Ingredient.<clinit>`: `injectCodec` at TAIL replaces `CODEC` with a
+/// codec that also reads custom ingredients, and two
+/// `@ModifyExpressionValue`s wrap both stream codecs. Game Mixins are never
+/// woven on HotSpot, so the vanilla codec the host used to build for
+/// `Ingredient.CODEC` (`DfuCodecs.buildIngredientCodec`) was a wrong answer
+/// in every Fabric API launch. With the selected plan read after Mixin's
+/// selection (`clinit_hooks.rs`) the read is counted, while a codec constant
+/// of a class no selected Mixin targets (`Identifier.CODEC`) is still
+/// answered. Disabling the gate turns the first count into an answer.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_codec_constant_of_a_hooked_class_is_counted() {
+    if minimal() {
+        return;
+    }
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+public class Codecs {
+    public static void probe() {
+        Object ingredient = net.minecraft.world.item.crafting.Ingredient.CODEC;
+        Object identifier = net.minecraft.resources.Identifier.CODEC;
+        if (ingredient == null || identifier == null) throw new AssertionError("null codec");
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "codecprobe",
+        None,
+        Some(("fx/Codecs.java", source)),
+        json!({"main":["fx.Codecs::probe"]}),
+    );
+    let main = launch_report(&i, w.path(), "codecs", &i.api, &jar, "main");
+    let counted = |needle: &str| -> u64 {
+        main.report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
+            .map(|row| row[1].as_u64().unwrap())
+            .sum()
+    };
+    assert!(
+        counted("net/minecraft/world/item/crafting/Ingredient#CODEC") > 0,
+        "{}",
+        main.report
+    );
+    assert_eq!(
+        counted("net/minecraft/resources/Identifier#CODEC"),
+        0,
+        "{}",
+        main.report
+    );
+}
+
+/// F1 review P2-2: the resolve-time bootstrap pass runs before Mixin's
+/// selection exists, so it reads the vanilla codec models. A callback that
+/// reads `Ingredient.CODEC` there got vanilla's codec while Fabric API's
+/// `IngredientMixin` is selected. Once `Plan::open` settles the selection,
+/// that read is counted under its own key, and a read of a class the
+/// selection leaves alone (`Identifier.CODEC`, with Fabric API alone) is not.
+/// The callback must really have run in the pass (not counted as
+/// `DataComponents#<clinit>`). Settling without counting fails this test
+/// (revert (f)).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_hooked_codec_the_bootstrap_pass_read_is_counted_at_open() {
+    if minimal() {
+        return;
+    }
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "passcodec",
+        Some(
+            r#"tail:Object ingredient = net.minecraft.world.item.crafting.Ingredient.CODEC;
+        Object identifier = net.minecraft.resources.Identifier.CODEC;
+        if (ingredient == null || identifier == null) throw new IllegalStateException("null codec");"#,
+        ),
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    let main = launch_report(&i, w.path(), "passcodec", &i.api, &jar, "main");
+    let counted = |needle: &str| -> u64 {
+        main.report["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
+            .map(|row| row[1].as_u64().unwrap())
+            .sum()
+    };
+    const PASS: &str = "(answered by the resolve-time pass before Mixin's selection)";
+    assert_eq!(main.report["booted"], true, "{}", main.report);
+    assert_eq!(
+        counted("net/minecraft/core/component/DataComponents#<clinit>"),
+        0,
+        "the callback was counted, not run: {}",
+        main.report
+    );
+    assert_eq!(
+        counted(&format!(
+            "net/minecraft/world/item/crafting/Ingredient#CODEC{PASS}"
+        )),
+        1,
+        "{}",
+        main.report
+    );
+    assert_eq!(
+        counted(&format!("net/minecraft/resources/Identifier#CODEC{PASS}")),
+        0,
+        "{}",
+        main.report
+    );
+}
+
+/// F1 review P1-1: the host answers `Identifier.toString()` with a fresh
+/// String, as vanilla does; c2me's applied `MixinIdentifier` caches it per
+/// instance, so with a selected Mixin on `Identifier` the call is counted.
+/// Fabric API alone targets no `Identifier` member: answered, uncounted.
+/// Disabling the host gate fails the second half (revert (g)).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn identifier_to_string_is_counted_under_an_identifier_mixin() {
+    if minimal() {
+        return;
+    }
+    const TO_STRING: &str = "net/minecraft/resources/Identifier#toString()Ljava/lang/String;";
+    let source = r#"package fx;
+public class Ids {
+    public static void probe() {
+        net.minecraft.resources.Identifier id =
+            net.minecraft.resources.Identifier.fromNamespaceAndPath("idprobe", "x");
+        String text = id.toString();
+    }
+}"#;
+    let i = inputs();
+    for (mixin, counted) in [(None, false), (Some("identifier"), true)] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "idprobe",
+            mixin,
+            Some(("fx/Ids.java", source)),
+            json!({"main":["fx.Ids::probe"]}),
+        );
+        let main = launch_report(&i, w.path(), "ids", &i.api, &jar, "main");
+        assert_eq!(main.report["booted"], true, "{}", main.report);
+        // Fabric API's own entrypoints may call it too: at least the probe's.
+        assert_eq!(
+            main.counted(TO_STRING) > 0,
+            counted,
+            "mixin {mixin:?}: {}",
+            main.report
+        );
+    }
+}
+
+/// `jar` with every class named `*/{class}.class` in it, or in a jar nested in it, renaming its
+/// member `from` to the equally long `to`.
+fn renamed_member(jar: &[u8], class: &str, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    let mut files = Vec::new();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name.ends_with(".jar") {
+            bytes = renamed_member(&bytes, class, from, to);
+        } else if name.ends_with(&format!("/{class}.class")) {
+            let mut at = 0;
+            while let Some(found) = bytes[at..]
+                .windows(from.len())
+                .position(|w| w == from.as_bytes())
+            {
+                bytes[at + found..at + found + to.len()].copy_from_slice(to.as_bytes());
+                at += found + to.len();
+            }
+        }
+        files.push((name, bytes));
+    }
+    zip(files)
+}
+
+/// The entries of `jar`, with those of `drop`'s keys taken out of its `fabric.mod.json`.
+fn without_metadata(jar: &[u8], drop: &[&str]) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    let mut files = Vec::new();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "fabric.mod.json" {
+            let mut meta: Value = serde_json::from_slice(&bytes).unwrap();
+            for key in drop {
+                meta.as_object_mut().unwrap().remove(*key);
+            }
+            bytes = serde_json::to_vec(&meta).unwrap();
+        }
+        files.push((name, bytes));
+    }
+    zip(files)
+}
+
+/// The jar nested in `jar` whose path contains `name`.
+fn nested_jar(jar: &[u8], name: &str) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        if entry.name().unwrap().contains(name) {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            return bytes;
+        }
+    }
+    panic!("no nested {name}");
+}
+
+/// F1 item 1: the proof behind the modelled c2me cache (`IdentifierText.java`), on two modules
+/// of the real c2me 0.4.2-alpha.0.126 jar: `opts.allocs` as it is, and `base` for the classes
+/// its plugin extends, without `base`'s own Mixins and entrypoint (whose plugin wants natives and
+/// the game's netty). With c2me alone the probe sees one String per instance, and
+/// `Identifier.CODEC` encodes that same String. Each
+/// change to the plan the proof doesn't know puts the count back, and the probe's use of the
+/// placeholder is refused:
+///
+/// * another Mixin into `Identifier` (revert: answering null from `unpinned` for it);
+/// * other bytes in c2me's Mixin, here its cache field renamed (revert: no digest check);
+/// * a Mixin extension from a config plugin (revert: `extensions` answering null);
+/// * the same extension from a `preLaunch` entrypoint, after the first check. Texts were
+///   answered from the cache by then, so that is counted by name (revert: no recheck).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims, and DECAF_C2ME_JAR"]
+fn c2me_identifier_cache_is_proven_or_counted() {
+    const TO_STRING: &str = "net/minecraft/resources/Identifier#toString()Ljava/lang/String;";
+    const LATE: &str = "net/minecraft/resources/Identifier#toString(cached before a preLaunch entrypoint changed Mixin's extensions)Ljava/lang/String;";
+    const EXTENSION: &str = r#"
+        var transformer = (org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                org.spongepowered.asm.mixin.MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
+        ((org.spongepowered.asm.mixin.transformer.ext.Extensions) transformer.getExtensions()).add(
+                new org.spongepowered.asm.mixin.transformer.ext.IExtension() {
+            public boolean checkActive(org.spongepowered.asm.mixin.MixinEnvironment e) { return true; }
+            public void preApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void postApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void export(org.spongepowered.asm.mixin.MixinEnvironment e, String n, boolean f,
+                    org.objectweb.asm.tree.ClassNode c) {}
+        });"#;
+    let source = r#"package fx;
+import net.minecraft.resources.Identifier;
+public class Ids implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public void onPreLaunch() { PRE }
+    public static void probe() {
+        Identifier id = Identifier.fromNamespaceAndPath("idprobe", "x");
+        Identifier equal = Identifier.fromNamespaceAndPath("idprobe", "x");
+        String text = id.toString();
+        if (!text.equals("idprobe:x")) throw new AssertionError("text " + text);
+        if (id.toString() != text) throw new AssertionError("no cache");
+        if (equal.toString() == text) throw new AssertionError("a shared cache");
+        // The codec encodes through the same toString, before or after a direct call.
+        if (encoded(id) != text) throw new AssertionError("the codec encoded another String");
+        var json = Identifier.CODEC.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, id).getOrThrow();
+        if (json.getAsString() != text) throw new AssertionError("the codec's JSON holds another String");
+        Identifier first = Identifier.parse("idprobe:encoded");
+        Object kept = encoded(first);
+        if (first.toString() != kept) throw new AssertionError("no cache after an encode");
+        Identifier decoded = Identifier.CODEC
+                .parse(com.mojang.serialization.JavaOps.INSTANCE, text).getOrThrow();
+        if (decoded.toString() == text) throw new AssertionError("a decoded instance shares a cache");
+        if (decoded.toString() != decoded.toString()) throw new AssertionError("a decoded instance has no cache");
+    }
+    private static Object encoded(Identifier id) {
+        return Identifier.CODEC.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, id).getOrThrow();
+    }
+}"#;
+    let i = inputs();
+    let whole = fs::read(std::env::var_os("DECAF_C2ME_JAR").expect("set DECAF_C2ME_JAR")).unwrap();
+    let base = without_metadata(
+        &nested_jar(&whole, "c2me-fabric-base-"),
+        &["mixins", "entrypoints", "accessWidener"],
+    );
+    let c2me = nested_jar(&whole, "c2me-fabric-opts-allocs-");
+    let changed = renamed_member(&c2me, "MixinIdentifier", "cachedString", "cachedStrinG");
+    assert_ne!(c2me, changed);
+    for (label, mixin, early, jar, verdict) in [
+        ("cached", None, false, &c2me, "cached"),
+        (
+            "mixin",
+            Some("identifier"),
+            false,
+            &c2me,
+            "unpinned fx.mixin.IdMixin",
+        ),
+        (
+            "bytes",
+            None,
+            false,
+            &changed,
+            "changed com.ishland.c2me.opts.allocs.mixin.MixinIdentifier",
+        ),
+        (
+            "extension",
+            Some(EXTENSION),
+            false,
+            &c2me,
+            "extension fx.mixin.DumpPlugin$1",
+        ),
+        ("late", None, true, &c2me, "cached"),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "idprobe",
+            mixin,
+            Some((
+                "fx/Ids.java",
+                &source.replace("PRE", if early { EXTENSION } else { "" }),
+            )),
+            json!({"preLaunch":["fx.Ids"],"main":["fx.Ids::probe"]}),
+        );
+        let target = w.path().join("c2me-opts-allocs.jar");
+        fs::write(&target, jar).unwrap();
+        let base_jar = w.path().join("c2me-base.jar");
+        fs::write(&base_jar, &base).unwrap();
+        let report = w.path().join("report.json");
+        let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(w.path())
+            .args(["run", "--kind", "preLaunch,main,server", "--facts"])
+            .arg(&i.facts)
+            .args(["--cp", &i.cp, "--report-file"])
+            .arg(&report)
+            .args([&i.api, &base_jar, &target, &probe])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let r: Value = serde_json::from_slice(
+            &fs::read(&report).unwrap_or_else(|e| panic!("{label}: {e}: {stderr}")),
+        )
+        .unwrap();
+        assert_eq!(
+            r["fabric_boot"]["identifier_text"], verdict,
+            "{label}: {}: {stderr}",
+            r["failed"]
+        );
+        let failed = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().contains("fx.Ids"));
+        let counted = |key: &str| {
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == key)
+        };
+        let proven = label == "cached";
+        assert_eq!(failed, !proven, "{label}: {}", r["failed"]);
+        if !proven {
+            assert!(counted(TO_STRING), "{label}: {}", r["unknown_host_calls"]);
+        }
+        assert_eq!(
+            counted(LATE),
+            label == "late",
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
+/// F1-B: five of Fabric API's bootstrap callbacks change only what a mod can't read without a
+/// count (`loader/bootstrap_unobservable.rs`), so a launch counts none of them. Two halves:
+///
+/// * they are left out for the pinned modules only. With one byte changed in each module all
+///   five are counted again (revert: `callbacks` ignoring the digest);
+/// * the reads the proofs name are counted, each on its own. If one of them gets a model, the
+///   model has to know what the callback did, and this fails.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn fabric_api_bootstrap_callbacks_are_counted_at_the_read() {
+    if minimal() {
+        return;
+    }
+    const CALLBACKS: [&str; 5] = [
+        "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#<clinit>",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#<clinit>*",
+        "net/fabricmc/fabric/mixin/object/builder/EntityDataSerializersMixin#storeVanillaHandlers(",
+        "net/fabricmc/fabric/mixin/recipe/ingredient/IngredientMixin#injectCodec(",
+        "net/fabricmc/fabric/mixin/biome/TheEndBiomeSourceMixin#modifyCodec(",
+    ];
+    const READS: [&str; 12] = [
+        "net/minecraft/world/item/crafting/Ingredient#CODEC",
+        "net/minecraft/world/item/crafting/Ingredient#CONTENTS_STREAM_CODEC",
+        "net/minecraft/world/level/biome/TheEndBiomeSource#CODEC",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#getSupplier(",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#hasSupplier(",
+        "net/minecraft/network/syncher/EntityDataSerializers#registerSerializer(",
+        "net/minecraft/network/syncher/EntityDataSerializers#getSerializer(",
+        "net/fabricmc/fabric/api/registry/VillagerInteractionRegistries#registerGiftLootTable(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricDefaultAttributeRegistry#register(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#register(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#get(",
+        "net/fabricmc/fabric/api/recipe/v1/ingredient/CustomIngredientSerializer#get(",
+    ];
+    let source = r#"package fx;
+import net.fabricmc.fabric.api.object.builder.v1.entity.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.ai.attributes.*;
+public class Reads {
+    static Object kept;
+    public static void probe() {
+        Identifier id = Identifier.fromNamespaceAndPath("reads", "x");
+        for (Runnable read : new Runnable[] {
+                () -> kept = net.minecraft.world.item.crafting.Ingredient.CODEC,
+                () -> kept = net.minecraft.world.item.crafting.Ingredient.CONTENTS_STREAM_CODEC,
+                () -> kept = net.minecraft.world.level.biome.TheEndBiomeSource.CODEC,
+                () -> kept = DefaultAttributes.getSupplier(null),
+                () -> DefaultAttributes.hasSupplier(null),
+                () -> net.minecraft.network.syncher.EntityDataSerializers.registerSerializer(null),
+                () -> kept = net.minecraft.network.syncher.EntityDataSerializers.getSerializer(0),
+                () -> net.fabricmc.fabric.api.registry.VillagerInteractionRegistries
+                        .registerGiftLootTable(null, null),
+                () -> FabricDefaultAttributeRegistry.register(null, (AttributeSupplier) null),
+                () -> FabricEntityDataRegistry.register(id, null),
+                () -> kept = FabricEntityDataRegistry.get(id),
+                () -> kept = net.fabricmc.fabric.api.recipe.v1.ingredient.CustomIngredientSerializer.get(id)}) {
+            // Each on its own: a placeholder may refuse its use.
+            try { read.run(); } catch (Throwable refused) { }
+        }
+    }
+}"#;
+    let i = inputs();
+    let mut changed = fs::read(&i.api).unwrap();
+    for (class, from, to) in [
+        (
+            "GiveGiftToHeroAccessor",
+            "fabric_getGifts",
+            "fabric_getGiftz",
+        ),
+        ("DefaultAttributesAccessor", "getRegistry", "getRegistrz"),
+        ("IngredientMixin", "onHeadEquals", "onHeadEqualz"),
+        ("TheEndBiomeSourceMixin", "clearLookup", "clearLookuq"),
+    ] {
+        let next = renamed_member(&changed, class, from, to);
+        assert_ne!(next, changed, "{class}");
+        changed = next;
+    }
+    let w = tempfile::tempdir().unwrap();
+    let other = w.path().join("fabric-api-changed.jar");
+    fs::write(&other, &changed).unwrap();
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "reads",
+        None,
+        Some(("fx/Reads.java", source)),
+        json!({"main":["fx.Reads::probe"]}),
+    );
+    for (label, api, left_out) in [("pinned", &i.api, true), ("changed", &other, false)] {
+        let main = launch_report(&i, w.path(), label, api, &probe, "main");
+        let counted = |key: &str| {
+            main.report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0].as_str().unwrap().starts_with(key))
+        };
+        for key in CALLBACKS {
+            assert_eq!(counted(key), !left_out, "{label} {key}: {}", main.report);
+        }
+        let missed: Vec<_> = READS.iter().filter(|key| !counted(key)).collect();
+        assert!(missed.is_empty(), "{label} {missed:?}: {}", main.report);
+    }
+    // A mod's own accessor to either replaced map is refused before it hands the map out.
+    for field in [
+        "net.minecraft.world.entity.ai.behavior.GiveGiftToHero#GIFTS",
+        "net.minecraft.world.entity.ai.attributes.DefaultAttributes#SUPPLIERS",
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "reads",
+            Some(&format!("accessor:{field}")),
+            Some((
+                "fx/Own.java",
+                "package fx; public class Own { public static void probe() { fx.mixin.MapAccessor.map(); } }",
+            )),
+            json!({"main":["fx.Own::probe"]}),
+        );
+        let main = launch_report(&i, w.path(), "accessor", &i.api, &probe, "main");
+        let failed = main.report["failed"].to_string();
+        eprintln!("{field}: {failed}");
+        assert!(failed.contains("main fx.Own: "), "{field}: {}", main.report);
+    }
+}
+
+/// The other side of the loader's plan gate (P6 review P2-1). One more
+/// selected Mixin, here an empty one into a Fabric API class that touches no
+/// registry, changes the plan's hash away from Fabric API 0.168.0's own, and
+/// `Plan::open` must not offer the registry epoch: any other plan may carry a
+/// Mixin that changes what bootstrap registers or how a lookup reads the map.
+/// Deleting the `if fabric_api_only` gate in `Plan::open` offers it here and
+/// fails this test.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn registry_epoch_is_not_offered_to_another_plan() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "epochplan",
+        Some("mixin"),
+        None,
+        json!({"main":["fx.Main"]}),
+    );
+    let main = launch_report(&i, w.path(), "epochplan", &i.api, &jar, "main");
+    assert_eq!(
+        main.report["fabric_boot"]["registry_epoch_offered"], false,
+        "{}",
+        main.report
     );
 }
 

@@ -17,7 +17,7 @@
 //! `MappedRegistry.register`, `ResourceKey.create`, `Holder$Reference.bindValue` and whatever
 //! they call, and a Mixin on any of those runs inside it. So the settled set
 //! ([`GameMixinHooks`]) is the game classes any selected Mixin targets: the changes the
-//! embedder settled (`HostContext::settle_game_mixin_hooks`: decaf-hotspot's `gameFileChanges`,
+//! embedder settled (`HostContext::settle_selected_mixins`: decaf-hotspot's `gameFileChanges`,
 //! every target of every selected Mixin, by class or member, plus the class tweaks), joined
 //! with the runtime's own selection over the vanilla table
 //! ([`Runtime::selected_mixins_targeting`], which includes linked Mixins and those Decaf cannot
@@ -56,8 +56,11 @@ pub(crate) enum GameMixinHooks {
     /// Not settled, `?` or `""`: every game member.
     #[default]
     Unknown,
-    /// The game classes some selected Mixin targets; any one hooks every game member.
-    Known(BTreeSet<String>),
+    /// The game classes some selected Mixin targets; any one hooks every game member. Read at
+    /// the given selection generation (`clinit_hooks::generation`): a late reselection makes it
+    /// stale, and a stale one hooks every game member (F1 review P2-3: the same revocation as
+    /// the codec gate's).
+    Known(BTreeSet<String>, u64),
 }
 
 /// Whether `owner` names a game class: the server jar's packages.
@@ -66,11 +69,18 @@ fn game_class(owner: &str) -> bool {
 }
 
 impl GameMixinHooks {
+    /// A selection read now.
+    pub(crate) fn known(targets: BTreeSet<String>) -> Self {
+        Self::Known(targets, crate::clinit_hooks::generation())
+    }
+
     /// Whether some selected Mixin may run inside a host-answered game member.
     fn any(&self) -> bool {
         match self {
             Self::Unknown => true,
-            Self::Known(targets) => !targets.is_empty(),
+            Self::Known(targets, generation) => {
+                !targets.is_empty() || *generation != crate::clinit_hooks::generation()
+            }
         }
     }
 }
@@ -345,7 +355,7 @@ impl<H: Host> Runtime<'_, H> {
 
 /// Settle what the selected game-target Mixins hook (module docs): `changes` is the embedder's
 /// Mixin-changed member set (`None` when unknown), joined with the runtime's own selection over
-/// every vanilla class. `HostContext::settle_game_mixin_hooks`.
+/// every vanilla class. `HostContext::settle_selected_mixins`.
 pub(crate) fn settle(runtime: &mut Runtime<'_, StdHost>, changes: Option<Vec<String>>) {
     let hooks = match changes {
         Some(changes) if !changes.iter().any(|c| c.is_empty() || c == "?") => {
@@ -360,9 +370,32 @@ pub(crate) fn settle(runtime: &mut Runtime<'_, StdHost>, changes: Option<Vec<Str
                     targets.insert(class.to_owned());
                 }
             }
-            GameMixinHooks::Known(targets)
+            GameMixinHooks::known(targets)
         }
         _ => GameMixinHooks::Unknown,
     };
     runtime.host.game_mixin_hooks = hooks;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GameMixinHooks;
+    use crate::clinit_hooks::{ClinitHooks, revoke};
+
+    /// F1 review P2-3: one late reselection makes both views of the selected plan unknown,
+    /// the host's game-Mixin hooks and the codec gate alike. Revert: dropping the generation
+    /// test from `GameMixinHooks::any` keeps the first view known.
+    #[test]
+    fn a_late_reselection_makes_both_views_unknown() {
+        let none: [&str; 0] = [];
+        let hooks = GameMixinHooks::known(Default::default());
+        let gate = ClinitHooks::from_selectors(&none);
+        assert!(!hooks.any());
+        assert!(!gate.hides("net/minecraft/resources/Identifier"));
+        revoke();
+        assert!(hooks.any());
+        assert!(gate.hides("net/minecraft/resources/Identifier"));
+        // Selections read after it are current again.
+        assert!(!GameMixinHooks::known(Default::default()).any());
+    }
 }

@@ -616,30 +616,54 @@ final class Configs {
                 + "\t" + String.join(",", selectors(mixin, false));
     }
 
+    /** Each selected config's refmap, by config name. */
+    static Map<String, IReferenceMapper> mappers(java.util.Collection<?> selected) throws ReflectiveOperationException {
+        Map<String, IReferenceMapper> mappers = new java.util.HashMap<>();
+        for (Object config : selected) {
+            var getter = config.getClass().getDeclaredMethod("getReferenceMapper");
+            getter.setAccessible(true);
+            mappers.put(((org.spongepowered.asm.mixin.extensibility.IMixinConfig) config).getName(),
+                    (IReferenceMapper) getter.invoke(config));
+        }
+        return mappers;
+    }
+
+    /** The configs that list {@code mixin} on this side; none for one a plugin added. */
+    Set<String> declaring(String mixin) {
+        return declaringConfigs.getOrDefault(mixin, Set.of());
+    }
+
+    /** Every class {@code mixin} may target, before and after its refmaps, or null when unknown. */
+    Set<String> possibleTargets(String mixin, Map<String, IReferenceMapper> mappers) {
+        List<String> targets = auditMixins.get(mixin).getValue();
+        if (targets.isEmpty() || targets.contains("?")) return null;
+        var possible = new LinkedHashSet<>(targets);
+        for (String path : declaring(mixin)) {
+            // MixinInfo.DeclaredTarget.of remaps string targets, even for an
+            // excluded mixin. The prepared config also knows plugin/default refmaps.
+            IReferenceMapper mapper = mappers.get(path);
+            if (mapper == null) return null;
+            if (mapper.isDefault()) continue;
+            String ref = mixin.replace('.', '/');
+            for (String raw : softTargets.getOrDefault(mixin, Set.of())) {
+                String mapped = mapper instanceof IClassReferenceMapper classes
+                        ? classes.remapClassName(ref, raw) : mapper.remap(ref, raw);
+                if (mapped != null) possible.add(mapped);
+            }
+        }
+        return possible;
+    }
+
     /** Include game targets removed by weaves(), and plugin additions from readSelection. */
     String[] gameFileHooks(boolean extension, Map<String, IReferenceMapper> mappers) {
         if (incomplete) return new String[]{"?"};
         Set<String> changes = new java.util.TreeSet<>();
         for (var entry : auditMixins.entrySet()) {
             String mixin = entry.getKey();
-            List<String> targets = entry.getValue().getValue();
-            if (targets.isEmpty() || targets.contains("?")) return new String[]{"?"};
-            boolean opaque = extension || opaqueMixins.contains(mixin);
-            var possible = new LinkedHashSet<>(targets);
-            for (String path : declaringConfigs.getOrDefault(mixin, Set.of())) {
-                // MixinInfo.DeclaredTarget.of remaps string targets, even for an
-                // excluded mixin. The prepared config also knows plugin/default refmaps.
-                IReferenceMapper mapper = mappers.get(path);
-                if (mapper == null) return new String[]{"?"};
-                if (mapper.isDefault()) continue;
-                opaque = true;
-                String ref = mixin.replace('.', '/');
-                for (String raw : softTargets.getOrDefault(mixin, Set.of())) {
-                    String mapped = mapper instanceof IClassReferenceMapper classes
-                            ? classes.remapClassName(ref, raw) : mapper.remap(ref, raw);
-                    if (mapped != null) possible.add(mapped);
-                }
-            }
+            Set<String> possible = possibleTargets(mixin, mappers);
+            if (possible == null) return new String[]{"?"};
+            boolean opaque = extension || opaqueMixins.contains(mixin)
+                    || declaring(mixin).stream().anyMatch(path -> !mappers.get(path).isDefault());
             Set<String> names = opaque ? Set.of("*") : selectors(mixin, true);
             for (String raw : possible) {
                 String owner = raw.replace('.', '/');
