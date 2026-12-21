@@ -54,6 +54,7 @@
 //! The proof covers the owner's own classes: what the value's *factory* class does (`TagKey`,
 //! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
 //! (report residual R2).
+use crate::array_alias::{ArrayAccessor, PackScan};
 use crate::mixin_handlers::{
     self, CallKey, ClinitReach, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
 };
@@ -71,6 +72,8 @@ use std::sync::{Arc, OnceLock};
 const FACTS: &str = include_str!("clinit_inputs_26_3.tsv");
 
 const CLINIT: &str = "<clinit>";
+/// The package of the block state graph classes ([`Selection::array_accessors`]).
+const STATE_CLASSES: &str = "net/minecraft/world/level/block/state/";
 /// w1220-p1b: the enum whose constants `game_enum_constants` lists from javap of 26.3.
 pub(crate) const DIRECTION_PLANE: &str = "net/minecraft/core/Direction$Plane";
 const EXPRESSION_POINT: &str = "MIXINEXTRAS:EXPRESSION";
@@ -111,6 +114,8 @@ pub struct Selection {
     rows: BTreeSet<SelectedRow>,
     /// The weaver's list changed after this selection was read (a late config): counted once.
     late: AtomicBool,
+    /// Accessor getters whose array nothing in the pack stores into ([`Self::prove_arrays`]).
+    arrays_kept: BTreeSet<ArrayAccessor>,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
     refused: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -453,8 +458,50 @@ impl Selection {
             by_target,
             rows: rows.into_iter().collect(),
             late: AtomicBool::new(false),
+            arrays_kept: BTreeSet::new(),
             refused: Default::default(),
         }
+    }
+
+    /// The selected accessor getters on a state-graph class that hand out an array
+    /// [`PackScan`] can follow. Empty in most packs: then no scan is needed.
+    pub fn array_accessors(&self) -> Vec<ArrayAccessor> {
+        let mut out = BTreeSet::new();
+        for (_, mixins) in self
+            .by_target
+            .iter()
+            .filter(|(target, _)| target.starts_with(STATE_CLASSES))
+        {
+            for m in mixins {
+                for member in &m.summary.members {
+                    let accessor = ArrayAccessor {
+                        mixin: m.summary.mixin.clone(),
+                        name: member.name.clone(),
+                        descriptor: member.descriptor.clone(),
+                    };
+                    if member.role == Role::Accessor && accessor.array().is_some() {
+                        out.insert(accessor);
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Record which of [`Self::array_accessors`] nothing in the pack stores through, from a
+    /// scan of every class the launch can load ([`crate::array_alias`]). Answers why each
+    /// other one is not proved.
+    pub fn prove_arrays(&mut self, scan: &PackScan) -> Vec<(ArrayAccessor, String)> {
+        let mut unproved = Vec::new();
+        for accessor in self.array_accessors() {
+            match scan.never_stored(&accessor) {
+                Ok(()) => {
+                    self.arrays_kept.insert(accessor);
+                }
+                Err(why) => unproved.push((accessor, why)),
+            }
+        }
+        unproved
     }
 
     /// How many distinct Mixins were summarized.
@@ -1098,6 +1145,19 @@ impl StdHost {
                 selection.on(class).iter().all(|m| statics_kept(m, class))
             }
         }
+    }
+
+    /// Whether nothing in the pack stores into the array the accessor getter
+    /// `mixin.name(descriptor)` hands out ([`crate::array_alias`], P3's F-1). Only a launch that
+    /// scanned the whole pack knows: false without a selection, even for `Absent`.
+    pub(crate) fn game_array_kept(&self, mixin: &str, name: &str, descriptor: &str) -> bool {
+        let GameMixins::Selected(selection) = &*self.game_mixins else {
+            return false;
+        };
+        selection
+            .arrays_kept
+            .iter()
+            .any(|a| a.mixin == mixin && a.name == name && a.descriptor == descriptor)
     }
 
     /// Whether no selected game Mixin on `owner` may run in, replace or reshape

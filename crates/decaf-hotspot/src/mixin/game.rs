@@ -16,13 +16,17 @@
 //!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from the mods' own jar
 //!   bytes, never from Decaf's shim rewrite of a Fabric API class ([`class_file`]).
 //!
+//! A selected accessor that hands out a state graph's array (ferritecore's `StateHolderAccess`)
+//! also needs a proof over every class of the launch, not only the Mixins: [`scan_arrays`] reads
+//! them all once, and only when such an accessor is selected.
+//!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
 //! earlier answers were given without it.
 //!
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
-use horizon_native_java::{ClassFile, GameMixins, SelectedRow, Selection};
+use horizon_native_java::{ClassFile, GameMixins, PackScan, SelectedRow, Selection};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
 use serde_json::Value;
@@ -39,8 +43,8 @@ pub(crate) fn pend() -> Result<(), String> {
 }
 
 /// Read the weaver's selection and install it in the host. On any error the host stays
-/// `Pending` and the reason goes to stderr.
-pub(crate) fn install(env: &mut JNIEnv) {
+/// `Pending` and the reason goes to stderr. `paths` are the launch's jars, nested ones included.
+pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
     let selection = (|| -> Result<Selection, String> {
         let rows = match super::summary_value(env)? {
             Some(summary) => rows(&summary)?,
@@ -49,7 +53,9 @@ pub(crate) fn install(env: &mut JNIEnv) {
         };
         let runtime = crate::bridge::try_with(|s| s.backend.model_context().selected_game_mixins())
             .map_err(|e| format!("runtime selection: {e:?}"))?;
-        build(env, rows, &runtime)
+        let mut selection = build(env, rows, &runtime)?;
+        scan_arrays(&mut selection, paths);
+        Ok(selection)
     })();
     let result = selection.and_then(|selection| {
         crate::bridge::try_with(|s| {
@@ -187,6 +193,80 @@ fn build(
         classes.read_time.get().as_millis()
     );
     Ok(selection)
+}
+
+/// Prove that nothing in the launch stores into the arrays the selected state-graph accessors
+/// hand out (`horizon_native_java::array_alias`), from every class of every jar in `paths`: the
+/// jars the loader reads mod classes from, Fabric API's and the libraries' included, so no
+/// package is left out. An accessor it cannot prove keeps every block's graph counted. One line
+/// reports the work, and why each unproved accessor is.
+fn scan_arrays(selection: &mut Selection, paths: &[String]) {
+    let accessors = selection.array_accessors();
+    if accessors.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let arrays: BTreeSet<String> = accessors
+        .iter()
+        .filter_map(|a| a.array().map(str::to_owned))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let whole = std::sync::Mutex::new(PackScan::new(arrays.iter().cloned()));
+    let worker = || {
+        let mut scan = PackScan::new(arrays.iter().cloned());
+        while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            if let Err(error) = scan_jar(&mut scan, path) {
+                scan.fail(format!("{path}: {error}"));
+            }
+        }
+        whole.lock().unwrap_or_else(|p| p.into_inner()).merge(scan);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..crate::loader::fabric::resolve_worker_count(paths.len()) {
+            // As the loader's parse workers: class parsing recurses through annotation values.
+            // A worker that cannot start leaves its share to the others.
+            let _ = std::thread::Builder::new()
+                .name("decaf-arrays".into())
+                .stack_size(32 << 20)
+                .spawn_scoped(scope, worker);
+        }
+        worker();
+    });
+    let whole = whole.into_inner().unwrap_or_else(|p| p.into_inner());
+    let unproved = selection.prove_arrays(&whole);
+    eprintln!(
+        "decaf: game mixin gate: {} of {} state arrays accessors hand out are never stored into \
+         ({} classes, {} ms)",
+        accessors.len() - unproved.len(),
+        accessors.len(),
+        whole.classes_seen(),
+        started.elapsed().as_millis()
+    );
+    for (accessor, why) in unproved {
+        eprintln!(
+            "decaf: game mixin gate: {}.{} may be stored into: {why}",
+            accessor.mixin, accessor.name
+        );
+    }
+}
+
+/// Add every class of the jar at `path` to `scan`.
+fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    for index in 0..jar.len() {
+        let mut entry = jar.by_index(index).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if !name.ends_with(".class") {
+            continue;
+        }
+        bytes.clear();
+        entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        scan.add(&name, &bytes);
+    }
+    Ok(())
 }
 
 /// The bytes of `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.

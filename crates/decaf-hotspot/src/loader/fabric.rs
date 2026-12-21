@@ -390,7 +390,7 @@ impl Plan {
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
         // w1220-p1b: Mixin's selection is final here (`mixin::game`).
-        crate::mixin::game::install(env);
+        crate::mixin::game::install(env, &self.paths);
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
@@ -507,7 +507,7 @@ fn real_metadata(
     Ok(host)
 }
 
-fn resolve_worker_count(items: usize) -> usize {
+pub(crate) fn resolve_worker_count(items: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::env::var("DECAF_RESOLVE_THREADS")
         .ok()

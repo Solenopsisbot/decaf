@@ -357,8 +357,10 @@ const PROPERTY_CLASSES: [&str; 4] = [
 /// merged bytecode and every Mixin-made way in:
 ///
 /// * No `@Mutable` field or accessor, and no accessor setter. No accessor
-///   getter that hands out an array or a `java.util` object: mod code
-///   could store through it into `propertyValues` or `neighbors`.
+///   getter that hands out a `java.util` object, and none that hands out an
+///   array unless nothing in the pack stores into it (`crate::array_alias`,
+///   w1220-p1b): mod code could store through it into `propertyKeys`,
+///   `propertyValues` or `neighbors`.
 /// * On a property class nothing else: any handler, overwrite or merged
 ///   method may replace one of the methods the graph calls (Mixin merges
 ///   an unannotated method with a target method's signature as an
@@ -411,7 +413,15 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
         Role::Shadow => true,
         Role::Accessor => {
             let returns = member.descriptor.rsplit(')').next().unwrap_or_default();
-            returns != "V" && !returns.starts_with('[') && !returns.starts_with("Ljava/util/")
+            match returns.as_bytes().first() {
+                Some(b'V') => false,
+                Some(b'[') => ctx.runtime.host.game_array_kept(
+                    &summary.mixin,
+                    &member.name,
+                    &member.descriptor,
+                ),
+                _ => !returns.starts_with("Ljava/util/"),
+            }
         }
         // The Mixin's own constructor, a plain super call (`inspect`), adds
         // nothing to the target's; its body is still read.
@@ -1347,6 +1357,58 @@ mod tests {
             let merged = format!("public Object {name}(Object p) {{ return null; }}");
             assert_eq!(graph_for(&merged), Some(true), "overwrite {name}");
         }
+    }
+
+    /// w1220-p1b, F-1: an accessor getter that hands out a graph's array
+    /// (ferritecore's `StateHolderAccess.getPropertyKeys`) keeps the graph only
+    /// when the launch scanned the pack and nothing stores into the array.
+    #[test]
+    fn an_array_accessor_keeps_the_graph_only_with_the_packs_proof() {
+        use crate::{GameMixins, PackScan, Selection};
+        const KEYS: &str = "[Lnet/minecraft/world/level/block/state/properties/Property;";
+        // Whether the graph counts, with the selection the launcher makes from `scan`.
+        let graph = |scan: Option<PackScan>| -> Option<bool> {
+            let mut session = probe_session(
+                "StateHolder",
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"propertyKeys\") public abstract net.minecraft.world.level.block.state.properties.Property<?>[] keys();",
+            )?;
+            let mut ctx = session.enter();
+            if let Some(scan) = scan {
+                let runtime = std::collections::BTreeMap::from([(
+                    "demo/Probe".to_owned(),
+                    std::collections::BTreeSet::from([
+                        "net/minecraft/world/level/block/state/StateHolder".to_owned(),
+                    ]),
+                )]);
+                let mut selection =
+                    Selection::build(Vec::new(), &runtime, &|name| ctx.runtime.class(name));
+                let accessors = selection.array_accessors();
+                assert_eq!(accessors.len(), 1);
+                assert_eq!(accessors[0].array(), Some(KEYS));
+                let unproved = selection.prove_arrays(&scan);
+                assert_eq!(
+                    unproved.is_empty(),
+                    scan.never_stored(&accessors[0]).is_ok()
+                );
+                ctx.runtime
+                    .host
+                    .install_game_mixins(GameMixins::Selected(std::sync::Arc::new(selection)));
+            }
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let Some(unscanned) = graph(None) else {
+            return;
+        };
+        assert!(unscanned);
+        assert_eq!(graph(Some(PackScan::new([KEYS.to_owned()]))), Some(false));
+        let mut unread = PackScan::new([KEYS.to_owned()]);
+        unread.fail("a jar it could not open".into());
+        assert_eq!(graph(Some(unread)), Some(true));
     }
 
     /// Review R-P2-2: BlockStateProperties.<clinit> builds HORIZONTAL_FACING
