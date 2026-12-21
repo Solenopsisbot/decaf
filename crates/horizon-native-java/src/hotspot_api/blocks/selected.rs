@@ -45,10 +45,7 @@ impl HostContext<'_, '_> {
             self.runtime
                 .class(mixin)
                 .filter(|file| file.meta.reparsable && !file.raw.is_empty())
-                .is_some_and(|file| {
-                    let digest = <sha2::Sha256 as sha2::Digest>::digest(&file.raw[..]);
-                    equivalent::proven(target, mixin, &digest.into())
-                })
+                .is_some_and(|file| equivalent::proven(target, mixin, &sha256::sha256(&file.raw)))
         })
     }
 }

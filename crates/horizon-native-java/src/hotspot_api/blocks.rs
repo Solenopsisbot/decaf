@@ -11,6 +11,7 @@ mod equivalent;
 mod hooks;
 mod mixins;
 mod selected;
+mod sha256;
 pub use created::{EnumPlan, factory};
 pub use hooks::{BlockHooks, block_state_answer};
 
