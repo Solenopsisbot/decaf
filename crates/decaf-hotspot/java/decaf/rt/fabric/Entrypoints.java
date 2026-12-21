@@ -743,6 +743,29 @@ public final class Entrypoints {
         return fabric.selectedGameHooks();
     }
 
+    /**
+     * F1 item 1, read by JNI with {@link #selectedGameHooks}: empty when c2me's {@code toString}
+     * cache is the plan's whole effect on {@code Identifier}, else the reason it isn't proven.
+     */
+    private static String[] identifierText() {
+        String why = Driver.loader instanceof FabricClassLoader fabric && fabric.weaving != null
+                ? fabric.weaving.identifierText() : "no weaver";
+        return why == null ? new String[0] : new String[]{why};
+    }
+
+    /** The loader whose {@code preLaunch} stage is over (see {@link #afterPreLaunch}). */
+    private static FabricClassLoader launched;
+
+    /** The game loads {@code Identifier} once {@code preLaunch} is over: check its proof again. */
+    private static void afterPreLaunch(String kind) {
+        if ("preLaunch".equals(kind) || !(Driver.loader instanceof FabricClassLoader fabric)
+                || launched == fabric) return;
+        launched = fabric;
+        if (fabric.weaving != null && !fabric.weaving.recheckIdentifierText()) {
+            decaf.rt.Bridge.gameFileReselected();
+        }
+    }
+
     // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.
     private static String[] gameFileChanges() {
         if (!(Driver.loader instanceof FabricClassLoader fabric)
@@ -753,7 +776,10 @@ public final class Entrypoints {
     public static String invoke(String binaryName, String method, int slot) throws Throwable {
         Declaration decl = declarations != null && slot >= 0 && slot < declarations.length
                 ? declarations[slot] : null;
-        if (decl != null) decaf.rt.sandbox.ModThreads.enterFabricPhase(decl.kind());
+        if (decl != null) {
+            afterPreLaunch(decl.kind());
+            decaf.rt.sandbox.ModThreads.enterFabricPhase(decl.kind());
+        }
         if (decl != null && "server".equals(decl.kind()) && decl.className().equals(binaryName)
                 && decl.method().isEmpty() && defaultAdapter(decl.adapter())
                 && method.equals(stageMethod(decl.kind())) && !decl.provider().isEmpty()) {

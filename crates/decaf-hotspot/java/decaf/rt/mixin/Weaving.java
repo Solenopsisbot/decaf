@@ -108,6 +108,19 @@ public interface Weaving {
     default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
+     * F1 item 1: null when the plan's whole effect on {@code Identifier} is c2me's per-instance
+     * {@code toString} cache, which the bridge then keeps; otherwise why that isn't proven, and
+     * the call is counted when any Mixin targets {@code Identifier}.
+     */
+    default String identifierText() { return "no weaver"; }
+
+    /**
+     * Before the first entrypoint after {@code preLaunch}: false when {@link #identifierText}
+     * answered null and no longer would. That is counted here; the caller revokes the selection.
+     */
+    default boolean recheckIdentifierText() { return true; }
+
+    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another

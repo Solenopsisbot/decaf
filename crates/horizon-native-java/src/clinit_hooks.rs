@@ -54,13 +54,26 @@
 //! (`runtime_value_of`, which returns that same String) are counted while the plan hides
 //! `Identifier`, and remembered like a codec constant before any plan
 //! applies. A text nested in another object's `toString` (a list, a map) is
-//! not gated: that String is a fresh concatenation either way. Modelling
-//! c2me's cache exactly isn't sound today. c2me nests MixinSquared, so every
-//! pack carrying c2me has a counted non-builtin `IExtension`, whose
-//! cancellers may remove c2me's Mixin. Decaf can't tell "cached" from
-//! "cancelled" there. Known residual: a codec the host models that encodes
-//! through `Identifier::toString` inside its own model still builds a fresh
-//! String; `Identifier.CODEC` itself is counted under the same plan.
+//! not gated: that String is a fresh concatenation either way.
+//!
+//! c2me's cache, modelled ([`IdentifierText`]). When the loader proves that the
+//! only things real Fabric does to `Identifier` are c2me's pinned
+//! `MixinIdentifier` and Mixins that touch neither `toString` nor a static
+//! ([`ClinitHooks::with_identifier_cache`]; the proof is the HotSpot loader's
+//! `IdentifierText.java`), the first `toString` of each instance is kept and
+//! every later one answers that same String. Then:
+//!
+//! * `Identifier`'s codec constants are vanilla's again: no pinned Mixin
+//!   changes `<clinit>`, and the proof covers every live Mixin extension.
+//! * The cache itself is the HotSpot bridge's (`bridge/identifier_text.rs`),
+//!   because only there does a String have an identity. A `toString` that
+//!   reaches *this* host was not answered from the cache (the bridge could not
+//!   tell which Java object the handle is), so it stays counted.
+//! * An answer the resolve-time pass gave before selection stays uncounted:
+//!   the text is right, and the pass counts every String `==` itself.
+//!
+//! Known residual: a codec the host models that encodes through
+//! `Identifier::toString` inside its own model builds a fresh String.
 //!
 //! Reads made before the HotSpot loader's `Plan::open` (the resolve-time
 //! bootstrap pass, `bootstrap_mixins.rs`, and the interpreted config plugins)
@@ -150,7 +163,21 @@ pub enum ClinitHooks {
     Known {
         owners: BTreeSet<String>,
         generation: u64,
+        /// The plan's effect on `Identifier` is exactly c2me's per-instance
+        /// `toString` cache (module docs).
+        identifier_cached: bool,
     },
+}
+
+/// What `Identifier.toString()` answers under the selected plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifierText {
+    /// Vanilla's: a fresh String per call.
+    Vanilla,
+    /// c2me's: one String per instance, made by its first `toString`.
+    Cached,
+    /// Not known: a selected Mixin may do anything to it, so it is counted.
+    Counted,
 }
 
 impl ClinitHooks {
@@ -174,6 +201,42 @@ impl ClinitHooks {
         Self::Known {
             owners,
             generation: generation(),
+            identifier_cached: false,
+        }
+    }
+
+    /// The loader proved the plan's effect on `Identifier` to be exactly c2me's
+    /// per-instance `toString` cache (module docs). An unknown selection stays
+    /// unknown.
+    #[must_use]
+    pub fn with_identifier_cache(mut self) -> Self {
+        if let Self::Known {
+            identifier_cached, ..
+        } = &mut self
+        {
+            *identifier_cached = true;
+        }
+        self
+    }
+
+    /// What `Identifier.toString()` answers under this selection.
+    pub fn identifier_text(&self) -> IdentifierText {
+        match self {
+            Self::NotApplicable => IdentifierText::Vanilla,
+            Self::Known {
+                owners,
+                generation,
+                identifier_cached,
+            } if *generation == self::generation() => {
+                if !owners.contains(crate::host_ids::IDENTIFIER) {
+                    IdentifierText::Vanilla
+                } else if *identifier_cached {
+                    IdentifierText::Cached
+                } else {
+                    IdentifierText::Counted
+                }
+            }
+            Self::Unknown | Self::Known { .. } => IdentifierText::Counted,
         }
     }
 
@@ -182,9 +245,13 @@ impl ClinitHooks {
         match self {
             Self::NotApplicable => false,
             Self::Unknown => true,
-            Self::Known { owners, generation } => {
-                *generation != self::generation() || owners.contains(owner)
+            // c2me's proven cache changes no static.
+            Self::Known { .. } if owner == crate::host_ids::IDENTIFIER => {
+                self.identifier_text() == IdentifierText::Counted
             }
+            Self::Known {
+                owners, generation, ..
+            } => *generation != self::generation() || owners.contains(owner),
         }
     }
 }
@@ -258,6 +325,12 @@ impl crate::StdHost {
     pub fn clinit_hooked(&self, owner: &str) -> bool {
         self.clinit_hooks.hides(owner)
     }
+
+    /// What `Identifier.toString()` answers under the settled plan, for the
+    /// HotSpot bridge, which keeps c2me's cache (`bridge/identifier_text.rs`).
+    pub fn identifier_text(&self) -> IdentifierText {
+        self.clinit_hooks.hooks.identifier_text()
+    }
 }
 
 /// `Identifier.toString()`, the one instance answer this gate also covers
@@ -280,11 +353,12 @@ pub(crate) fn is_identifier_kind(kind: crate::host_ref::HostKind) -> bool {
 
 impl crate::StdHost {
     /// [`crate::Host::identifier_text_hooked`]: counted while the plan hides
-    /// `Identifier`; before any plan applies, answered and remembered, so
+    /// `Identifier`, or caches its text and the caller had no cache to answer
+    /// from; before any plan applies, answered and remembered, so
     /// [`Self::settle_clinit_hooks`] counts it if the selection hides
     /// `Identifier` (module docs).
     pub(crate) fn identifier_text_hooked_impl(&mut self) -> bool {
-        if self.clinit_hooks.hides(crate::host_ids::IDENTIFIER) {
+        if self.identifier_text() != IdentifierText::Vanilla {
             return true;
         }
         self.clinit_hooks.note_answer(&identifier_to_string());
@@ -492,6 +566,74 @@ mod tests {
                 )
             ),
             1
+        );
+    }
+
+    /// A plan proven to be c2me's `toString` cache: the codec constants are
+    /// vanilla's again and nothing answered earlier is counted, but a
+    /// `toString` that reaches the host was not answered from the bridge's
+    /// cache, so it is counted. A late reselection takes the proof back.
+    #[test]
+    fn a_proven_identifier_cache_frees_the_codecs_and_counts_host_text() {
+        use crate::Host;
+        let _guard = test_guard();
+        let id = crate::Value::Host(crate::host_ref::HostRef::new(
+            crate::host_ref::HostKind::Identifier,
+            "minecraft:stone",
+        ));
+        let codec = field(
+            crate::host_ids::IDENTIFIER,
+            "CODEC",
+            "Lcom/mojang/serialization/Codec;",
+        );
+        let r = identifier_to_string();
+        let selectors = [
+            format!(
+                "{}#toString()Ljava/lang/String;",
+                crate::host_ids::IDENTIFIER
+            ),
+            format!("{INGREDIENT}#<clinit>"),
+        ];
+        let mut host = crate::StdHost::new();
+        assert_eq!(host.identifier_text(), IdentifierText::Vanilla);
+        // The resolve-time pass reads both before any plan applies.
+        host.invoke_instance(&r, &id, &[]).unwrap();
+        read(&mut host, &codec);
+        host.set_clinit_hooks(ClinitHooks::Unknown);
+        assert_eq!(host.identifier_text(), IdentifierText::Counted);
+        let cached = ClinitHooks::from_selectors(&selectors).with_identifier_cache();
+        assert_eq!(host.settle_clinit_hooks(cached), 0);
+        assert_eq!(host.identifier_text(), IdentifierText::Cached);
+        assert!(!read(&mut host, &codec).1);
+        // Another hooked owner's constants stay counted.
+        assert!(
+            read(
+                &mut host,
+                &field(INGREDIENT, "CODEC", "Lcom/mojang/serialization/Codec;")
+            )
+            .1
+        );
+        let before = host.unknown_host_call_count();
+        host.invoke_instance(&r, &id, &[]).unwrap();
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        revoke();
+        assert_eq!(host.identifier_text(), IdentifierText::Counted);
+        assert!(read(&mut host, &codec).1);
+
+        // The proof says nothing where no Mixin targets Identifier, and cannot
+        // make an unknown selection known.
+        let none: [&str; 0] = [];
+        assert_eq!(
+            ClinitHooks::from_selectors(&none)
+                .with_identifier_cache()
+                .identifier_text(),
+            IdentifierText::Vanilla
+        );
+        assert_eq!(
+            ClinitHooks::Unknown
+                .with_identifier_cache()
+                .identifier_text(),
+            IdentifierText::Counted
         );
     }
 

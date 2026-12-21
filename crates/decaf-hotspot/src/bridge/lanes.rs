@@ -200,6 +200,16 @@ macro_rules! lane {
                 // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
                 let route = s.enter_object_lane(id)?;
                 let args = [$($arg),*];
+                if route.identifier_role != super::identifier_text::Role::None {
+                    let receiver = s.handles.get(recv).cloned();
+                    // A stale receiver goes on to the dispatch, which refuses it.
+                    if (recv == 0 || receiver.is_some())
+                        && let Some(answer) =
+                            s.identifier_text_answer(&route, receiver.as_ref().map(|v| (recv, v)))?
+                    {
+                        return Ok(answer);
+                    }
+                }
                 if route.member.owner == super::FILE_TO_ID {
                     s.check_converter_route(id)?;
                     if route.member.name == "json" && matches!(args.as_slice(), [0]) {

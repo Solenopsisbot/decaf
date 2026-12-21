@@ -88,6 +88,8 @@ pub(super) struct Route {
     /// every call, on every receiver, is the one interned object a mod's own `"..."` literal is
     /// too. The bridge encodes such an answer with `String#intern` (`Produced::Interned`).
     pub(super) interned_string: bool,
+    /// What this route has to do with an Identifier's text (`identifier_text.rs`).
+    pub(super) identifier_role: super::identifier_text::Role,
 }
 
 /// How a `HolderSetCodec` factory call handles an incoming `elementCodec` argument.
@@ -848,6 +850,7 @@ impl Route {
             stored_string: stored_string(spec.kind, &spec.member),
             stored_double: stored_double(spec.kind, &spec.member),
             interned_string: interned_string(spec.kind, &spec.member),
+            identifier_role: super::identifier_text::Role::of(spec.kind, &spec.member),
             kind: spec.kind,
             member: spec.member,
             result_code: result.as_bytes()[0],

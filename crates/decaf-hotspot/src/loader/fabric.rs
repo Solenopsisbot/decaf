@@ -196,20 +196,30 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
 /// bootstrap failed (the selection may be partial), or when the answer can't be read. The
 /// launchers hand it to `HostContext::settle_selected_mixins`, the plan's one install, next to
 /// the host's game-Mixin hooks (F1 review P2-3).
+///
+/// The second answer says whether c2me's `Identifier.toString` cache is proven to be the plan's
+/// whole effect on `Identifier` (`cached`), or why not (`IdentifierText.java`). It is the
+/// report's `fabric_boot.identifier_text`.
 pub(crate) fn selected_clinit_hooks(
     env: &mut JNIEnv,
     plan: &Plan,
     opened: bool,
-) -> horizon_native_java::clinit_hooks::ClinitHooks {
+) -> (horizon_native_java::clinit_hooks::ClinitHooks, String) {
     use horizon_native_java::clinit_hooks::ClinitHooks;
     let selectors = if opened && plan.bootstrap_failures.is_empty() {
         crate::mixin::strings(env, "selectedGameHooks").ok()
     } else {
         None
     };
-    selectors.map_or(ClinitHooks::Unknown, |selectors| {
-        ClinitHooks::from_selectors(&selectors)
-    })
+    let Some(selectors) = selectors else {
+        return (ClinitHooks::Unknown, "no selection".into());
+    };
+    let hooks = ClinitHooks::from_selectors(&selectors);
+    match crate::mixin::strings(env, "identifierText").as_deref() {
+        Ok([]) => (hooks.with_identifier_cache(), "cached".into()),
+        Ok([why, ..]) => (hooks, why.clone()),
+        Err(why) => (hooks, why.clone()),
+    }
 }
 
 impl Plan {

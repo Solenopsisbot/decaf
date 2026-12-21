@@ -323,7 +323,8 @@ pub(crate) fn run<'vm>(
                 crate::mixin::strings(env, "gameFileChanges")
             });
             // The selected plan's one install (F1 review P2-3): both views settle together.
-            let selected = crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
+            let (selected, identifier_text) =
+                crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
             let changes = opened.as_ref().ok().cloned();
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
             // pass did before it, which real Fabric's `Bootstrap.bootStrap()` does after it, is
@@ -358,6 +359,9 @@ pub(crate) fn run<'vm>(
                         // Whether Plan::open offered the registry epoch: only
                         // for Fabric API's own plan (bridge/registry_epoch.rs).
                         "registry_epoch_offered": s.backend.host().registry_epoch_offered(),
+                        // `cached` when c2me's `Identifier.toString` cache is modelled
+                        // (bridge/identifier_text.rs), else why it isn't.
+                        "identifier_text": identifier_text,
                     })
                 })
                 .ok();

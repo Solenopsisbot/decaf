@@ -2664,6 +2664,227 @@ public class Ids {
     }
 }
 
+/// `jar` with every class named `*/{class}.class` in it, or in a jar nested in it, renaming its
+/// member `from` to the equally long `to`.
+fn renamed_member(jar: &[u8], class: &str, from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    let mut files = Vec::new();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name.ends_with(".jar") {
+            bytes = renamed_member(&bytes, class, from, to);
+        } else if name.ends_with(&format!("/{class}.class")) {
+            let mut at = 0;
+            while let Some(found) = bytes[at..]
+                .windows(from.len())
+                .position(|w| w == from.as_bytes())
+            {
+                bytes[at + found..at + found + to.len()].copy_from_slice(to.as_bytes());
+                at += found + to.len();
+            }
+        }
+        files.push((name, bytes));
+    }
+    zip(files)
+}
+
+/// The entries of `jar`, with those of `drop`'s keys taken out of its `fabric.mod.json`.
+fn without_metadata(jar: &[u8], drop: &[&str]) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    let mut files = Vec::new();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "fabric.mod.json" {
+            let mut meta: Value = serde_json::from_slice(&bytes).unwrap();
+            for key in drop {
+                meta.as_object_mut().unwrap().remove(*key);
+            }
+            bytes = serde_json::to_vec(&meta).unwrap();
+        }
+        files.push((name, bytes));
+    }
+    zip(files)
+}
+
+/// The jar nested in `jar` whose path contains `name`.
+fn nested_jar(jar: &[u8], name: &str) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(jar)).unwrap();
+    for n in 0..archive.len() {
+        let mut entry = archive.by_index(n).unwrap();
+        if entry.name().unwrap().contains(name) {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            return bytes;
+        }
+    }
+    panic!("no nested {name}");
+}
+
+/// F1 item 1: the proof behind the modelled c2me cache (`IdentifierText.java`), on two modules
+/// of the real c2me 0.4.2-alpha.0.126 jar: `opts.allocs` as it is, and `base` for the classes
+/// its plugin extends, without `base`'s own Mixins and entrypoint (whose plugin wants natives and
+/// the game's netty). With c2me alone the probe sees one String per instance, and
+/// `Identifier.CODEC` encodes that same String. Each
+/// change to the plan the proof doesn't know puts the count back, and the probe's use of the
+/// placeholder is refused:
+///
+/// * another Mixin into `Identifier` (revert: answering null from `unpinned` for it);
+/// * other bytes in c2me's Mixin, here its cache field renamed (revert: no digest check);
+/// * a Mixin extension from a config plugin (revert: `extensions` answering null);
+/// * the same extension from a `preLaunch` entrypoint, after the first check. Texts were
+///   answered from the cache by then, so that is counted by name (revert: no recheck).
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims, and DECAF_C2ME_JAR"]
+fn c2me_identifier_cache_is_proven_or_counted() {
+    const TO_STRING: &str = "net/minecraft/resources/Identifier#toString()Ljava/lang/String;";
+    const LATE: &str = "net/minecraft/resources/Identifier#toString(cached before a preLaunch entrypoint changed Mixin's extensions)Ljava/lang/String;";
+    const EXTENSION: &str = r#"
+        var transformer = (org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                org.spongepowered.asm.mixin.MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
+        ((org.spongepowered.asm.mixin.transformer.ext.Extensions) transformer.getExtensions()).add(
+                new org.spongepowered.asm.mixin.transformer.ext.IExtension() {
+            public boolean checkActive(org.spongepowered.asm.mixin.MixinEnvironment e) { return true; }
+            public void preApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void postApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void export(org.spongepowered.asm.mixin.MixinEnvironment e, String n, boolean f,
+                    org.objectweb.asm.tree.ClassNode c) {}
+        });"#;
+    let source = r#"package fx;
+import net.minecraft.resources.Identifier;
+public class Ids implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public void onPreLaunch() { PRE }
+    public static void probe() {
+        Identifier id = Identifier.fromNamespaceAndPath("idprobe", "x");
+        Identifier equal = Identifier.fromNamespaceAndPath("idprobe", "x");
+        String text = id.toString();
+        if (!text.equals("idprobe:x")) throw new AssertionError("text " + text);
+        if (id.toString() != text) throw new AssertionError("no cache");
+        if (equal.toString() == text) throw new AssertionError("a shared cache");
+        // The codec encodes through the same toString, before or after a direct call.
+        if (encoded(id) != text) throw new AssertionError("the codec encoded another String");
+        var json = Identifier.CODEC.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, id).getOrThrow();
+        if (json.getAsString() != text) throw new AssertionError("the codec's JSON holds another String");
+        Identifier first = Identifier.parse("idprobe:encoded");
+        Object kept = encoded(first);
+        if (first.toString() != kept) throw new AssertionError("no cache after an encode");
+        Identifier decoded = Identifier.CODEC
+                .parse(com.mojang.serialization.JavaOps.INSTANCE, text).getOrThrow();
+        if (decoded.toString() == text) throw new AssertionError("a decoded instance shares a cache");
+        if (decoded.toString() != decoded.toString()) throw new AssertionError("a decoded instance has no cache");
+    }
+    private static Object encoded(Identifier id) {
+        return Identifier.CODEC.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, id).getOrThrow();
+    }
+}"#;
+    let i = inputs();
+    let whole = fs::read(std::env::var_os("DECAF_C2ME_JAR").expect("set DECAF_C2ME_JAR")).unwrap();
+    let base = without_metadata(
+        &nested_jar(&whole, "c2me-fabric-base-"),
+        &["mixins", "entrypoints", "accessWidener"],
+    );
+    let c2me = nested_jar(&whole, "c2me-fabric-opts-allocs-");
+    let changed = renamed_member(&c2me, "MixinIdentifier", "cachedString", "cachedStrinG");
+    assert_ne!(c2me, changed);
+    for (label, mixin, early, jar, verdict) in [
+        ("cached", None, false, &c2me, "cached"),
+        (
+            "mixin",
+            Some("identifier"),
+            false,
+            &c2me,
+            "unpinned fx.mixin.IdMixin",
+        ),
+        (
+            "bytes",
+            None,
+            false,
+            &changed,
+            "changed com.ishland.c2me.opts.allocs.mixin.MixinIdentifier",
+        ),
+        (
+            "extension",
+            Some(EXTENSION),
+            false,
+            &c2me,
+            "extension fx.mixin.DumpPlugin$1",
+        ),
+        ("late", None, true, &c2me, "cached"),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "idprobe",
+            mixin,
+            Some((
+                "fx/Ids.java",
+                &source.replace("PRE", if early { EXTENSION } else { "" }),
+            )),
+            json!({"preLaunch":["fx.Ids"],"main":["fx.Ids::probe"]}),
+        );
+        let target = w.path().join("c2me-opts-allocs.jar");
+        fs::write(&target, jar).unwrap();
+        let base_jar = w.path().join("c2me-base.jar");
+        fs::write(&base_jar, &base).unwrap();
+        let report = w.path().join("report.json");
+        let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(w.path())
+            .args(["run", "--kind", "preLaunch,main,server", "--facts"])
+            .arg(&i.facts)
+            .args(["--cp", &i.cp, "--report-file"])
+            .arg(&report)
+            .args([&i.api, &base_jar, &target, &probe])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let r: Value = serde_json::from_slice(
+            &fs::read(&report).unwrap_or_else(|e| panic!("{label}: {e}: {stderr}")),
+        )
+        .unwrap();
+        assert_eq!(
+            r["fabric_boot"]["identifier_text"], verdict,
+            "{label}: {}: {stderr}",
+            r["failed"]
+        );
+        let failed = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().contains("fx.Ids"));
+        let counted = |key: &str| {
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == key)
+        };
+        let proven = label == "cached";
+        assert_eq!(failed, !proven, "{label}: {}", r["failed"]);
+        if !proven {
+            assert!(counted(TO_STRING), "{label}: {}", r["unknown_host_calls"]);
+        }
+        assert_eq!(
+            counted(LATE),
+            label == "late",
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+    }
+}
+
 /// The other side of the loader's plan gate (P6 review P2-1). One more
 /// selected Mixin, here an empty one into a Fabric API class that touches no
 /// registry, changes the plan's hash away from Fabric API 0.168.0's own, and
