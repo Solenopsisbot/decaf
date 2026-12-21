@@ -30,7 +30,8 @@ net/minecraft/world/level/block/state/properties/TestBlockMode	4	4	4	verified na
 net/minecraft/world/level/block/state/properties/Tilt	4	4	4	verified names and order
 net/minecraft/world/level/block/state/properties/WallSide	3	3	3	verified names and order
 net/minecraft/world/phys/HitResult$Type	3	3	3	verified names and order
-net/minecraft/client/ParticleStatus	3	3	absent	excluded: class absent; real owner net/minecraft/server/level/ParticleStatus has 3
+net/minecraft/client/ParticleStatus	3	absent	absent	excluded: class absent; the model now names the real owner, below
+net/minecraft/server/level/ParticleStatus	absent	3	3	verified names and order; not in enum_universes_263.rs, so sets over it stay counted
 net/minecraft/core/Direction$Axis	3	3	3	verified names and order
 net/minecraft/core/Direction$AxisDirection	2	2	2	verified names and order
 net/minecraft/world/InteractionHand	2	2	2	verified names and order

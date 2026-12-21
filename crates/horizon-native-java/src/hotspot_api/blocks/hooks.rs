@@ -83,6 +83,11 @@ impl BlockHooks {
             self.graph = true;
             return;
         }
+        // The value getters are here because StdHost answers them from the stored
+        // graph: a cancellable handler or an overwrite there returns its own value.
+        // 26.3 javap `StateHolder`: `getValue`, `getOptionalValue` and
+        // `getValueOrElse` all call `getNullableValue`, so a hook on that one
+        // changes the other three.
         match name {
             "registerDefaultState" => {
                 self.register = true;
@@ -107,6 +112,10 @@ impl BlockHooks {
             | "getBlock"
             | "valueIndex"
             | "hasProperty"
+            | "getValue"
+            | "getNullableValue"
+            | "getOptionalValue"
+            | "getValueOrElse"
             | "setValue"
             | "trySetValue"
             | "setValueInternal"
@@ -687,6 +696,11 @@ mod tests {
         ),
     ];
 
+    const RETURNABLE: (&str, &str) = (
+        "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java",
+        "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<R> extends CallbackInfo { public void setReturnValue(R r) {} }",
+    );
+
     const HEADER: &str = "package demo;\n\
         import org.spongepowered.asm.mixin.*;\n\
         import org.spongepowered.asm.mixin.injection.*;\n\
@@ -742,6 +756,7 @@ mod tests {
         );
         let mut sources: Vec<(&str, &str)> = GAME.to_vec();
         sources.extend_from_slice(MOD);
+        sources.push(RETURNABLE);
         sources.push(("demo/Probe.java", &source));
         let classes = javac("block-hooks", &sources)?;
         use std::io::Write as _;
@@ -1266,6 +1281,48 @@ mod tests {
             ),
         ] {
             assert_eq!(graph_for(target, body), Some(graph), "{target}: {body}");
+        }
+    }
+
+    /// 1220c review P2-1: StdHost answers the value getters from the stored
+    /// graph, and `getNullableValue` is what the other three call (javap
+    /// 26.3). A handler that returns its own value, or a merged body, on any
+    /// of them makes that answer wrong while leaving the graph itself alone,
+    /// so only the selector can see it.
+    #[test]
+    fn verified_block_value_getter_mixins_count() {
+        let graph_for = |body: &str| -> Option<bool> {
+            let mut session = probe_session("StateHolder", body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let inject = |name: &str| {
+            format!(
+                "@Inject(method = \"{name}\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(Object p, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Object> cir) {{\n\
+                   cir.setReturnValue(Boolean.FALSE);\n\
+                 }}"
+            )
+        };
+        // The control: the same handler on a method no answer reads.
+        let Some(control) = graph_for(&inject("getValues")) else {
+            return;
+        };
+        assert!(!control);
+        for name in [
+            "getValue",
+            "getNullableValue",
+            "getOptionalValue",
+            "getValueOrElse",
+        ] {
+            assert_eq!(graph_for(&inject(name)), Some(true), "@Inject {name}");
+            let merged = format!("public Object {name}(Object p) {{ return null; }}");
+            assert_eq!(graph_for(&merged), Some(true), "overwrite {name}");
         }
     }
 

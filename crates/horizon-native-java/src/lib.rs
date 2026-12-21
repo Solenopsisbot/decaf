@@ -21305,7 +21305,7 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
         }
         "net/minecraft/world/level/block/state/properties/WallSide" => &["NONE", "LOW", "TALL"],
         "net/minecraft/world/phys/HitResult$Type" => &["MISS", "BLOCK", "ENTITY"],
-        "net/minecraft/client/ParticleStatus" => &["ALL", "DECREASED", "MINIMAL"],
+        "net/minecraft/server/level/ParticleStatus" => &["ALL", "DECREASED", "MINIMAL"],
         "net/minecraft/core/Direction$Axis" => &["X", "Y", "Z"],
         "net/minecraft/core/Direction$AxisDirection" => &["POSITIVE", "NEGATIVE"],
         "net/minecraft/world/InteractionHand" => &["MAIN_HAND", "OFF_HAND"],
