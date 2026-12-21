@@ -14,6 +14,7 @@
 //!   object. A value with no Java form the bridge can build exactly (a host value declared as a
 //!   JDK class, an enum value matching none of the enum's constants) is a counted refusal.
 
+mod attachment_targets;
 pub(crate) mod bench;
 mod block_entities;
 mod block_enums;
@@ -23,11 +24,16 @@ mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod effect_proofs;
+mod entity_data;
 mod equipment;
 mod fabric_attachment;
 mod file_to_id;
 mod handles;
+mod item_values;
 mod lanes;
+pub mod owner_shutdown;
+mod registration_effects;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -35,8 +41,10 @@ mod server_views;
 mod stream_captures;
 mod transfer;
 mod vanilla_statics;
+mod voxel_shapes;
 mod worker_files;
-use server_objects::{LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
+pub use attachment_targets::player_cloned;
+use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
@@ -144,6 +152,9 @@ pub struct State {
     /// Fabric's attachment map owns the first Identifier and latest registered type.
     /// Only retain a map key observed through the verified factory path.
     fabric_attachments: HashMap<String, (Option<GlobalRef>, GlobalRef)>,
+    /// Each server player life's Fabric attachments (`attachment_targets`), until the server
+    /// goes.
+    attachment_lives: attachment_targets::Lives,
     /// Java objects a host model holds: a strong root and a host retain, until
     /// [`State::release_for_model`].
     model_pins: BTreeMap<i64, ModelPin>,
@@ -166,6 +177,9 @@ pub struct State {
     /// and Fabric's exact per-run container/metadata/origin objects), keyed by bridge handle ID.
     /// Released automatically when `State` drops at session end.
     session_pins: BTreeMap<i64, GlobalRef>,
+    /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
+    /// `ItemAttributeModifiers.Display.Default` instance of the session.
+    item_values: item_values::Session,
     /// A counted public static final Holder has one root per verified field
     /// offset, released at session end. This grants no model or DFU access.
     counted_holder_fields: BTreeMap<i32, GlobalRef>,
@@ -305,6 +319,9 @@ pub struct SessionLedger {
     retired: bool,
     installation_cleanup_started: bool,
     supervision_error: Option<String>,
+    /// What an embedded session's shutdown counted as outliving it, or why it failed
+    /// (`owner_shutdown`). `None` until then, and after a clean shutdown.
+    shutdown_note: Option<String>,
     pub teardown_in_progress: bool,
     // None covers the entire multi-session interval. CLI targets only workers
     // of the quiescent pools it is shutting down, even inside a task window.
@@ -367,6 +384,7 @@ impl SessionLedger {
             retired: false,
             installation_cleanup_started: false,
             supervision_error: None,
+            shutdown_note: None,
             teardown_in_progress: false,
             teardown_targets: None,
             context_refusals: HashMap::new(),
@@ -787,6 +805,9 @@ enum Fast {
     MapOrDefault,
     /// A `ListTag` member run on the shim's own Java list ([`list_tag`]).
     ListTag(ListOp),
+    /// A Fabric attachment holder member or `AttachmentRegistry.create*`, which run a mod's
+    /// lambdas (`attachment_targets`).
+    Attachment(attachment_targets::FastAttachment),
 }
 
 /// The routes the `call` native answers in Java ([`Fast`]): the declared rows [`install`]
@@ -894,7 +915,13 @@ fn fast_routes(routes: &Routes) -> Vec<(i32, Fast)> {
         )
         .filter(|&id| routes.get(id).is_some_and(|r| r.kind == RouteKind::Static))
         .map(|id| (id, Fast::MapOrDefault));
-    make.chain(list_tag).chain(map_or_default).collect()
+    let attachments = attachment_targets::fast_rows(routes)
+        .into_iter()
+        .map(|(id, op)| (id, Fast::Attachment(op)));
+    make.chain(list_tag)
+        .chain(map_or_default)
+        .chain(attachments)
+        .collect()
 }
 
 fn fast_route(id: i32) -> Option<Fast> {
@@ -1408,6 +1435,9 @@ fn check_active() -> Result<(), Fail> {
 pub struct Installation {
     session_id: u64,
     single_launch: bool,
+    /// An embedded installation (`open_embedded`) is its process's only session: its workers
+    /// are stopped with `owner_shutdown`'s JVM rule when it closes, not certified for reuse.
+    embedded: bool,
     /// Only a bare installation owns admission. A scope or embedded guard
     /// retains its reservation until Java has joined the handle reaper.
     owns_admission: bool,
@@ -1432,6 +1462,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = fast_routes(&state.routes);
+    registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
@@ -1450,6 +1481,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
         session_id,
         owns_admission,
         single_launch: false,
+        embedded: false,
         _owner: std::marker::PhantomData,
     };
     if let Err(why) = sync_dispatch_thread(Some(session_id)) {
@@ -1519,9 +1551,13 @@ impl Drop for Installation {
             state.backend.finish();
         }
         let already_poisoned = jvm_poisoned().is_some();
-        if let Err(why) =
-            with_installed_env(|env| teardown_threads(env, self.session_id, self.single_launch))
-        {
+        if let Err(why) = with_installed_env(|env| {
+            if self.embedded {
+                owner_shutdown::shutdown_threads(env, self.session_id)
+            } else {
+                teardown_threads(env, self.session_id, self.single_launch)
+            }
+        }) {
             // A timeout after a known survivor already has a counted reason.
             // An otherwise clean report must never hide a failed teardown.
             if !already_poisoned {
@@ -2118,8 +2154,19 @@ pub fn session_late_events(session_id: u64) -> Vec<AttributedEvent> {
         .clone()
 }
 
+/// The host key a late event lands under (the CLI's `fold_late_events` and the embedded
+/// `Session::drain_counts`): its owners are in the key, so the game's host, which keeps only
+/// keys, still attributes it per mod (review P2-2). An event with no owners keeps the bare form.
 pub fn late_event_hook(event: &AttributedEvent) -> String {
-    format!("hotspot: late mod-thread event: {}", event.reason)
+    if event.mod_ids.is_empty() {
+        format!("hotspot: late mod-thread event: {}", event.reason)
+    } else {
+        format!(
+            "hotspot: late mod-thread event ({}): {}",
+            event.mod_ids.join(", "),
+            event.reason
+        )
+    }
 }
 
 /// End the session's model side and hand its host to an embedder that keeps it
@@ -2197,6 +2244,16 @@ impl State {
         self.facts.pinned_fabric_surface() && self.routes.uses_facts(&self.facts)
     }
 
+    /// Integration 1220a: drop the built-in `minecraft` names root (`loader/builtin_roots.rs`) from
+    /// the session's host, for a launch where the full proof of the pinned 26.3 server game fails
+    /// (`Plan::open`). Every root member on `minecraft` is then counted, never answered from the
+    /// 26.3 index.
+    pub(crate) fn withdraw_unpinned_game_names(&mut self) {
+        self.backend
+            .host()
+            .withdraw_fabric_builtin_root("minecraft");
+    }
+
     /// A session and its route table, or why a row of the table is not a member.
     ///
     /// Every row is checked here; the route a row builds, and its model route,
@@ -2215,6 +2272,10 @@ impl State {
             raw_component_builders: HashSet::new(),
             facts: Arc::clone(&facts),
         };
+        // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
+        // (`registration_effects.rs`), so the host may leave declaration omissions to it.
+        let mut host = host;
+        host.enforce_registration_effects();
         backend.open_session(host, Arc::default(), routes.len());
         let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -2232,6 +2293,7 @@ impl State {
             live_lambdas: HashMap::new(),
             attachment_handlers: HashMap::new(),
             fabric_attachments: HashMap::new(),
+            attachment_lives: attachment_targets::Lives::default(),
             model_pins: BTreeMap::new(),
             loader_exact,
             empty_server_arguments: false,
@@ -2239,6 +2301,7 @@ impl State {
             root_walk: root_stream::Walk::Unknown,
             server_class: None,
             session_pins: BTreeMap::new(),
+            item_values: item_values::Session::default(),
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
@@ -2996,12 +3059,16 @@ impl State {
         // Release the server's root. A mod retaining the old Java listener
         // keeps its handle, never a reference into the next login.
         let prefix = format!("game/server-owned/play/{uuid:032x}/");
+        // Each of the player's lives' `Abilities` (one per `ServerPlayer`) goes with them too.
+        let abilities = format!("game/server-owned/abilities/{uuid:032x}/");
         for id in self.handles.ids_where(|value| {
             matches!(value, Value::Host(h)
-                if h.kind() == HostKind::GameSingleton && h.key().starts_with(&prefix))
+                if h.kind() == HostKind::GameSingleton
+                    && (h.key().starts_with(&prefix) || h.key().starts_with(&abilities)))
         }) {
             self.session_pins.remove(&id);
         }
+        self.attachments_player_left(uuid);
         self.player_pins
             .get_mut(&uuid)
             .and_then(|pin| pin.object.take())
@@ -3051,6 +3118,7 @@ impl State {
         );
         self.release_server_handles(&ids);
         self.player_pins.clear();
+        self.drop_attachment_lives();
         ids.len()
     }
 
@@ -3071,6 +3139,7 @@ impl State {
             }
         });
         self.release_server_handles(&ids);
+        self.drop_attachment_lives();
     }
 
     fn release_server_handles(&mut self, ids: &[i64]) {
@@ -4346,7 +4415,10 @@ impl State {
         }
         // Only exact_game_class may authorize these producer-specific
         // identities. A class name on a different host handle never does.
-        if matches!(exact, OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE) {
+        if matches!(
+            exact,
+            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES
+        ) {
             return None;
         }
         if matches!(exact, STYLE | TEXT_COLOR)
@@ -5581,15 +5653,17 @@ impl State {
                 "bare alloc_object on unverified class {}",
                 class.class
             );
-            if matches!(carrier, LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER)
-                && !env
-                    .call_static_method(
-                        "decaf/rt/Carriers",
-                        "isServerObjectShim",
-                        "(Ljava/lang/Class;)Z",
-                        &[JValue::Object(class.jclass.as_obj())],
-                    )?
-                    .z()?
+            if matches!(
+                carrier,
+                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES
+            ) && !env
+                .call_static_method(
+                    "decaf/rt/Carriers",
+                    "isServerObjectShim",
+                    "(Ljava/lang/Class;)Z",
+                    &[JValue::Object(class.jclass.as_obj())],
+                )?
+                .z()?
             {
                 return Err(Fail::Refuse(format!(
                     "unaudited server object shim {carrier}"
@@ -6527,6 +6601,8 @@ impl State {
                     Some(root.jar.file.as_str()),
                     Some(root.jar.shown.as_str()),
                     root.name.as_deref(),
+                    // wave-1220 P2: a built-in container's root kind (`FabricJarKind`).
+                    Some(root.jar.kind.as_str()),
                 ] {
                     texts.push(match text {
                         Some(text) => JObject::from(env.new_string(text)?),
@@ -6720,13 +6796,8 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
-        self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
-        if kind.is_some_and(|kind| kind != route.kind)
-            || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
-        {
-            return Err(Fail::Refuse("route kind does not match the shim".into()));
-        }
+        // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
+        let route = self.enter_boxed_route(id, kind)?;
         if route.member.owner == STRING_REPRESENTABLE
             && route.member.name == "fromEnum"
             && (!recv.is_null()
@@ -6865,6 +6936,15 @@ impl State {
             }
         }
         if let Some(answer) = self.equipment_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.item_value_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
             return Ok(answer);
         }
         if let Some(answer) =
@@ -7079,19 +7159,23 @@ impl State {
             None
         };
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let answer = if route.simple_registry_factory()
-            && let Some(value) = self.register_simple(env, &args)?
-        {
-            value
-        } else {
-            self.backend.dispatch_checked(
-                &route,
-                receiver.as_ref(),
-                &args,
-                &arrays,
-                literal_rule,
-            )?
+        // w1220 P5: which arguments the JVM proves are no `BlockItem`, for this call only.
+        self.prove_registered_items(env, &route, raw_arguments, &args)?;
+        // Either answer, `Err` included, reaches the clear below before `?` leaves.
+        let answer: Result<Value, Fail> = 'answer: {
+            if route.simple_registry_factory() {
+                match self.register_simple(env, &args) {
+                    Ok(Some(value)) => break 'answer Ok(value),
+                    Ok(None) => {}
+                    Err(error) => break 'answer Err(error),
+                }
+            }
+            self.backend
+                .dispatch_checked(&route, receiver.as_ref(), &args, &arrays, literal_rule)
         };
+        self.backend.host().clear_non_block_items();
+        self.backend.account_registration_effects(&route);
+        let answer = answer?;
         if block_entities::constructor(&route)
             && let Some(product) = &receiver
             && let Some(array) = boxed
@@ -7324,6 +7408,7 @@ impl State {
         first: &Value,
         array: JObject<'_>,
     ) -> Result<Value, Fail> {
+        self.shape_union_gate(&route.member)?;
         if array.is_null() {
             return Err(null_receiver());
         }
@@ -7497,7 +7582,7 @@ impl Upcall {
             Self::JarRoots => (
                 "decaf/rt/sandbox/JarRoots",
                 "answer",
-                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
             ),
             Self::OptionalOf => (
                 "java/util/Optional",
@@ -7685,12 +7770,16 @@ impl Backend {
     /// H6 (docs/hotspot/sandbox.md, "File streams"): the session's model context, for the
     /// sandbox's JDK file streams, whose state lives in the session's runtime.
     pub fn model_context(&mut self) -> hotspot_api::HostContext<'_, 'static> {
+        // w1220 P5: a registration no dispatch accounted sets the epoch before the sandbox
+        // can observe a file through this context (`registration_effects.rs`).
+        self.settle_registration_effects();
         self.session().enter()
     }
 
     /// H6: the host with the session's virtual files published to it, for the sandbox's
     /// whole-file `Files`/`File` models, which run in a runtime of their own.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
+        self.settle_registration_effects();
         self.session().with_host_io(f)
     }
 
@@ -7733,6 +7822,8 @@ impl Backend {
         arrays: &[(usize, String, Vec<Value>)],
         literal_rule: bool,
     ) -> Result<Value, Fail> {
+        // w1220 P5: what an earlier path recorded is accounted before this call can observe.
+        self.settle_registration_effects();
         // #705: a placeholder receiver is a use. Every instruction that uses a receiver
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.
@@ -7891,9 +7982,8 @@ impl Backend {
             ) && receiver.is_some_and(|v| self.host().owns_jvm_definition(v)))
         {
             self.host_calls += 1;
-            self.model_context()
-                .record_unknown_host_call(r)
-                .map_err(native_fail)?;
+            // w1220 P5 stage 2: under the game file-effect proofs (`effect_proofs.rs`).
+            self.record_counted_member(r)?;
             return Err(Fail::Counted);
         }
         // Only FluidStorage's real initializer may publish this field.
@@ -7945,6 +8035,7 @@ impl Backend {
             return Err(Fail::Counted);
         }
         let counted_before = self.host().unknown_host_call_count();
+        let omissions_before = self.host().declaration_omission_count();
         // Loader's erased bridge casts to Version. The generated shim forwards directly.
         // If the host counted an unproven operand, refuse its neutral primitive result
         // on both transports. A counted raw call must never look like a false test.
@@ -8008,6 +8099,10 @@ impl Backend {
             }
             _ => self.invoke(route, receiver, args, arrays),
         };
+        // w1220 P5: Fabric's entry-added listeners for what this call registered.
+        self.account_registration_effects(route);
+        // w1220 P5 review: Mixin handlers the answer skipped.
+        self.note_game_mixin_hooked_answer(route, &result, counted_before);
         // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
@@ -8023,6 +8118,13 @@ impl Backend {
                 self.host().unknown_host_call_count() == counted_before + 1
                     && self.host().counted_unknown_method_calls(r) == n + 1
             })
+            && !self.omission_only_registration(
+                route,
+                args,
+                &result,
+                counted_before,
+                omissions_before,
+            )
         {
             self.session()
                 .enter()
@@ -8499,6 +8601,12 @@ pub(crate) enum Produced<'l> {
     EnumProperty(block_states::EnumProperty<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
+    /// JVM-owned item values (`item_values.rs`), run with the state released.
+    ItemValue(item_values::Call<'l>),
+    /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
+    EntityData(entity_data::Call<'l>),
+    /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
+    VoxelShape(voxel_shapes::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
     /// with the state released, calls `builder.build()`, and returns `Pair.of(left, spec)`.
     ConfigureSpec(ConfigureSpec<'l>),
@@ -9634,6 +9742,33 @@ fn native_object<'l>(
                     }
                 };
             }
+            Ok(Produced::ItemValue(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::EntityData(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::VoxelShape(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::BlockRecord(read)) => {
                 return match read.run(env) {
                     Ok(record) => record.into_raw(),
@@ -10297,7 +10432,9 @@ fn session_pinned_kind(loader_exact: bool, kind: HostKind) -> bool {
     ) || (loader_exact
         && (crate::loader::exact::is_loader_singleton_kind(kind)
             || kind == HostKind::FabricExactCustomValues
-            || kind == HostKind::FabricExactProvides))
+            || kind == HostKind::FabricExactProvides
+            // wave-1220 P2: `V1ModMetadata.version`, one final field per mod.
+            || kind == HostKind::FabricStringVersion))
 }
 
 fn is_entity_type_handle(handle: &HostRef) -> bool {
@@ -10392,6 +10529,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "one per login, released on player_left or server stop",
         ),
         why: "26.3 ServerGamePacketListenerImpl -> ServerCommonPacketListenerImpl -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: ABILITIES,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "one per player life (Player.abilities is private final), released on player_left or server stop",
+        ),
+        why: "26.3 Abilities -> Object, no interfaces, no Object overrides, fdcd7c055 bytes checked by Carriers.isServerObjectShim",
     },
     ExactShimEntry {
         class: FABRIC_BOOLEAN_BUILDER,
@@ -11305,7 +11449,17 @@ extern "system" fn call<'l>(
         && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
         && !SESSION_POISONED.load(Ordering::Acquire)
     {
-        match fast_route(id) {
+        // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
+        // borrow the state, the call takes its route and meets what any other native meets.
+        let fast = fast_route(id).filter(|_| {
+            !registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire)
+                || access(|s| {
+                    s.note_fast_route_entry(id);
+                    Ok(())
+                })
+                .is_ok()
+        });
+        match fast {
             Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
             Some(Fast::MapOrDefault) => {
                 return decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
@@ -11322,6 +11476,13 @@ extern "system" fn call<'l>(
             // shim's own list, unless it hands the call back to the route.
             Some(Fast::ListTag(op)) => {
                 if let ListTagAnswer::Answered(answer) = list_tag(&mut env, op, &recv, &args) {
+                    return answer;
+                }
+            }
+            Some(Fast::Attachment(op)) => {
+                if let attachment_targets::FastAnswer::Answered(answer) =
+                    attachment_targets::fast(&mut env, id, op, &recv, &args)
+                {
                     return answer;
                 }
             }
@@ -11908,6 +12069,8 @@ extern "system" fn pack_component<'l>(
             };
             // Both packVersion and its component accessor were modelled.
             s.backend.host_calls += 2;
+            s.backend
+                .note_hooked_members(registration_effects::PACK_COMPONENT_MEMBERS);
             Ok(if minor != 0 { sub } else { major })
         },
     )
@@ -12572,7 +12735,8 @@ pub(crate) fn open_embedded(
         _context: RestoreContext(THREAD_CONTEXT.get()),
     };
     register(env)?;
-    let installation = try_install(state)?;
+    let mut installation = try_install(state)?;
+    installation.embedded = true;
     if let Some(deadline) = deadline {
         installation.set_start_deadline(deadline);
     }
@@ -12631,6 +12795,7 @@ pub fn scope<'l, T>(
         drop(Installation {
             session_id,
             single_launch: false,
+            embedded: false,
             owns_admission: false,
             _owner: std::marker::PhantomData,
         });

@@ -467,6 +467,9 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         (false, "server-owned") if key.starts_with("game/server-owned/play/") => {
             &["net/minecraft/server/network/ServerGamePacketListenerImpl"]
         }
+        (false, "server-owned") if key.starts_with(crate::runtime::facade_abilities::PREFIX) => {
+            &[crate::runtime::facade_abilities::ABILITIES]
+        }
         (false, "commands") => &["net/minecraft/commands/Commands"],
         (false, "world-border") => &["net/minecraft/world/level/border/WorldBorder"],
         (false, "fluid") if key == "game/fluid/minecraft:empty" => {

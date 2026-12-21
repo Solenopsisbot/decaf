@@ -131,6 +131,22 @@ impl mod_api::prelude::ServicesServerHost for TestHost {
     fn levels(&self) -> &dyn mod_api::Levels {
         self
     }
+    /// No player is online in these server lifetimes. Every server firing reads the online
+    /// players (`server_facts::player_abilities`, wave 1220 P10), and the SDK's default
+    /// `players` is unimplemented.
+    fn players(&self) -> &dyn mod_api::Players {
+        &NoPlayers
+    }
+}
+/// An empty player list ([`TestHost`]'s `players`).
+struct NoPlayers;
+impl mod_api::Players for NoPlayers {
+    fn server_players(&self) -> Vec<mod_api::PlayerRef> {
+        Vec::new()
+    }
+    fn acting_player(&self) -> Option<mod_api::PlayerRef> {
+        None
+    }
 }
 impl mod_api::prelude::ModStateServerHost for TestHost {
     fn transaction_lifecycle(&self) -> mod_api::TransactionLifecycle {
@@ -931,6 +947,9 @@ fn check_failed_member(class: &'static str, name: &'static str, desc: &'static s
                 }
                 Some(ServerBoundary::PlayerLeft(_)) => {
                     panic!("unexpected logout in server lifetime test")
+                }
+                Some(ServerBoundary::PlayerCloned { .. }) => {
+                    panic!("unexpected respawn in server lifetime test")
                 }
                 Some(ServerBoundary::EndIntegrated) => return host.end_server(),
                 None => {}

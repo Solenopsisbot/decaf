@@ -455,6 +455,11 @@ impl StdHost {
         for entry in &self.registrations {
             value(&entry.value, out);
         }
+        // w1220 P5: the items the embedder's JVM proved are no `BlockItem`, for the call
+        // running now (`StdHost::prove_non_block_items`).
+        for item in &self.non_block_items {
+            value(item, out);
+        }
         for entry in &self.simple_registries {
             value(&entry.key, out);
             value(&entry.registry, out);
@@ -540,6 +545,10 @@ impl StdHost {
         }
         // Fabric creative tab builders' and tabs' recorded arguments (`host_creative_tab.rs`).
         for held in self.creative_tab.values() {
+            value(held, out);
+        }
+        // Blocks a mod wrote to `Blocks.FIRE`'s flammable registry (`fabric_flammable.rs`).
+        for held in self.fabric_flammable.values() {
             value(held, out);
         }
         // Fabric biome modifications' ids, selectors and modifiers (`fabric_biome_modifications.rs`).
@@ -3680,6 +3689,7 @@ mod tests {
             "menu_states",
             "posted_events",
             "registrations",
+            "non_block_items",
             "registered_locations",
             "simple_registries",
             "block_entity_holders",
@@ -3784,6 +3794,7 @@ mod tests {
             "entity_registration",
             "tool_material",
             "fabric_block_api",
+            "fabric_flammable",
             "fabric_resource_conditions",
             "creative_tab",
             "fabric_biome_modifications",
@@ -3796,7 +3807,18 @@ mod tests {
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // w1220 P5: registry ids whose entry-added event escaped, and a counter.
+            "registry_add_hooks",
+            "declaration_omissions",
+            "registration_effects_enforced",
+            "last_registration_counts",
+            "accounted_registrations",
             "game_file_proof",
+            // w1220 P5 review: Mixin target names, a flag, and a method plus tier.
+            "game_mixin_hooks",
+            "game_mixin_hooks_enforced",
+            "deferred_file_epoch",
+            "awaiting_selection",
             // The collection-store generation already covered by saturation.
             "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).
@@ -3852,6 +3874,8 @@ mod tests {
             // Exact built-in mod versions (`minecraft`, `java`), plain strings with no heap keys.
             "fabric_exact_builtins",
             "fabric_exact_children",
+            // wave-1220 P2: built-in root jars: host file paths and a kind, no heap keys.
+            "fabric_builtin_roots",
             "fabric_resolution_errors",
             "real_fabric_selection",
             "loaded_nested_hashes",

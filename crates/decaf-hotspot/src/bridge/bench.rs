@@ -851,7 +851,10 @@ mod tests {
             "chat_value_identity" => {
                 sources.push(crate_dir.join("tests/fixtures/chat/ChatValues.java"))
             }
-            "vanilla_entity_type_identity" => {}
+            "vanilla_entity_type_identity"
+            | "w1220_item_value_records"
+            | "w1220_entity_data_accessor_identity"
+            | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
         for path in &sources {
@@ -864,6 +867,9 @@ mod tests {
                 | "verified_block_graph_matches_live_shim_reads"
                 | "verified_custom_property_factory_graph"
                 | "chat_value_identity"
+                | "w1220_entity_data_accessor_identity"
+                | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
+                | "voxel_shape_for_all_boxes"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -877,6 +883,12 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
+            } else if test == "w1220_entity_data_accessor_identity"
+                || test == "review_w1220_p4_define_id_on_an_interface_is_not_answered"
+            {
+                javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
+            } else if test == "voxel_shape_for_all_boxes" {
+                javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
             }
         }
         assert!(javac.status().unwrap().success());
@@ -922,6 +934,31 @@ mod tests {
                                 .any(|prefix| name.starts_with(prefix))
                         })
             }));
+        }
+        if test == "voxel_shape_for_all_boxes" {
+            // The real `VoxelShape` declares a lambda over commons-lang3's `MutableObject`
+            // (`closestPointTo`); carrier generation reflects over its declared methods, so the
+            // jar must load, as it does in the game's library set. It sits beside the pinned
+            // libraries in the same directory.
+            let libs = std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap();
+            let dir = std::env::split_paths(&libs)
+                .next()
+                .and_then(|path| path.parent().map(Path::to_owned))
+                .unwrap();
+            let lang3 = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("commons-lang3-") && name.ends_with(".jar")
+                        })
+                })
+                .unwrap_or_else(|| {
+                    panic!("no commons-lang3 jar beside the pinned libraries in {dir:?}")
+                });
+            cp.push(lang3);
         }
         let cp = std::env::join_paths(cp).unwrap();
         let mut config = VmConfig::from_env(cp.to_str().unwrap()).unwrap();
@@ -1224,6 +1261,7 @@ mod tests {
             super::super::PLAY_LISTENER,
             super::super::OPS,
             super::super::SCOREBOARD,
+            super::super::ABILITIES,
         ] {
             facts.insert_class(class, Shim::default());
         }
@@ -1240,6 +1278,10 @@ mod tests {
             (
                 HostKind::GameSingleton,
                 "game/server-owned/play/0000000000000000000000000000002a/1",
+            ),
+            (
+                HostKind::GameSingleton,
+                "game/server-owned/abilities/0000000000000000000000000000002a/1.0",
             ),
         ] {
             let h = HostRef::new(kind, key);
@@ -2407,6 +2449,684 @@ mod tests {
                     assert!(env.is_same_object(actual, &asset).unwrap());
                 }
             }
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 (`item_values.rs`): every record keeps the exact references it was given,
+    /// the builder runs the real Guava list, `createAttributes` follows 26.3's offsets 0..139,
+    /// and `WrittenBookContent` throws the game's own generation message. Nothing is counted.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn w1220_item_value_records() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("w1220_item_value_records", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ident = "net/minecraft/resources/Identifier";
+            let op = "net/minecraft/world/entity/ai/attributes/AttributeModifier$Operation";
+            let modifier_class = "net/minecraft/world/entity/ai/attributes/AttributeModifier";
+            let attributes = "net/minecraft/world/entity/ai/attributes/Attributes";
+            let iam = "net/minecraft/world/item/component/ItemAttributeModifiers";
+            let builder = "net/minecraft/world/item/component/ItemAttributeModifiers$Builder";
+            let display = "net/minecraft/world/item/component/ItemAttributeModifiers$Display";
+            let group = "net/minecraft/world/entity/EquipmentSlotGroup";
+            let holder = "net/minecraft/core/Holder";
+            let armor_type = "net/minecraft/world/item/equipment/ArmorType";
+            let key = "net/minecraft/resources/ResourceKey";
+            let filterable = "net/minecraft/server/network/Filterable";
+            let book = "net/minecraft/world/item/component/WrittenBookContent";
+            let add3 = format!("(L{holder};L{modifier_class};L{group};)L{builder};");
+
+            fn same(env: &mut JNIEnv, a: &JObject, b: &JObject) -> bool {
+                env.is_same_object(a, b).unwrap()
+            }
+            fn read<'l>(env: &mut JNIEnv<'l>, obj: &JObject, name: &str, ty: &str) -> JObject<'l> {
+                env.call_method(obj, name, format!("()L{ty};"), &[]).unwrap().l().unwrap()
+            }
+            fn entries<'l>(env: &mut JNIEnv<'l>, record: &JObject) -> Vec<JObject<'l>> {
+                let list = read(env, record, "modifiers", "java/util/List");
+                assert!(env.is_instance_of(&list, "com/google/common/collect/ImmutableList").unwrap());
+                let n = env.call_method(&list, "size", "()I", &[]).unwrap().i().unwrap();
+                (0..n)
+                    .map(|i| {
+                        env.call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)])
+                            .unwrap()
+                            .l()
+                            .unwrap()
+                    })
+                    .collect()
+            }
+            let text = env.new_string("armor.test").unwrap();
+            let id = env
+                .call_static_method(
+                    ident,
+                    "withDefaultNamespace",
+                    format!("(Ljava/lang/String;)L{ident};"),
+                    &[JValue::Object(&text)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let add_value = env.get_static_field(op, "ADD_VALUE", format!("L{op};")).unwrap().l().unwrap();
+            let modifier = env
+                .new_object(
+                    modifier_class,
+                    format!("(L{ident};DL{op};)V"),
+                    &[JValue::Object(&id), JValue::Double(2.5), JValue::Object(&add_value)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let held = read(env, &modifier, "id", ident);
+            assert!(same(env, &held, &id));
+            let held = read(env, &modifier, "operation", op);
+            assert!(same(env, &held, &add_value));
+            assert_eq!(env.call_method(&modifier, "amount", "()D", &[]).unwrap().d().unwrap(), 2.5);
+
+            let armor_holder = env
+                .call_static_method(attributes, "$decaf$get$ARMOR", format!("()L{holder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let head = env.get_static_field(group, "HEAD", format!("L{group};")).unwrap().l().unwrap();
+            let b = env
+                .call_static_method(iam, "builder", format!("()L{builder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &b));
+            let chained = env
+                .call_method(
+                    &b,
+                    "add",
+                    &add3,
+                    &[JValue::Object(&armor_holder), JValue::Object(&modifier), JValue::Object(&head)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(same(env, &chained, &b));
+            let built = env
+                .call_method(&b, "build", format!("()L{iam};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let list = entries(env, &built);
+            assert_eq!(list.len(), 1);
+            let shared = env
+                .call_static_method(display, "attributeModifiers", format!("()L{display};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let again = env
+                .call_static_method(display, "attributeModifiers", format!("()L{display};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(same(env, &shared, &again));
+            for (name, ty, want) in [
+                ("attribute", holder, &armor_holder),
+                ("modifier", modifier_class, &modifier),
+                ("slot", group, &head),
+                ("display", display, &shared),
+            ] {
+                let held = read(env, &list[0], name, ty);
+                assert!(same(env, &held, want), "{name}");
+            }
+
+            // ArmorMaterial.createAttributes: defense from the map (0 when absent), toughness,
+            // and knockback only when > 0 (NaN skips it too).
+            let iron = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$ARMOR_EQUIP_IRON",
+                    format!("()L{holder};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let asset = env
+                .call_static_method(
+                    "net/minecraft/world/item/equipment/EquipmentAssets",
+                    "$decaf$get$ROOT_ID",
+                    format!("()L{key};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let helmet = env.get_static_field(armor_type, "HELMET", format!("L{armor_type};")).unwrap().l().unwrap();
+            let chest = env.get_static_field(armor_type, "CHESTPLATE", format!("L{armor_type};")).unwrap().l().unwrap();
+            let map = env.new_object("java/util/HashMap", "()V", &[]).unwrap();
+            let three = env
+                .call_static_method("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[JValue::Int(3)])
+                .unwrap()
+                .l()
+                .unwrap();
+            env.call_method(
+                &map,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Object(&helmet), JValue::Object(&three)],
+            )
+            .unwrap();
+            /// `new ArmorMaterial(15, defense, 9, sound, 2.0F, knockback, null, asset)`.
+            fn material<'l>(
+                env: &mut JNIEnv<'l>,
+                defense: &JObject,
+                sound: &JObject,
+                asset: &JObject,
+                knockback: f32,
+            ) -> JObject<'l> {
+                let armor = "net/minecraft/world/item/equipment/ArmorMaterial";
+                env.new_object(
+                    armor,
+                    "(ILjava/util/Map;ILnet/minecraft/core/Holder;FFLnet/minecraft/tags/TagKey;Lnet/minecraft/resources/ResourceKey;)V",
+                    &[
+                        JValue::Int(15),
+                        JValue::Object(defense),
+                        JValue::Int(9),
+                        JValue::Object(sound),
+                        JValue::Float(2.0),
+                        JValue::Float(knockback),
+                        JValue::Object(&JObject::null()),
+                        JValue::Object(asset),
+                    ],
+                )
+                .unwrap()
+            }
+            let toughness = env
+                .call_static_method(attributes, "$decaf$get$ARMOR_TOUGHNESS", format!("()L{holder};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            let knockback = env
+                .call_static_method(attributes, "$decaf$get$KNOCKBACK_RESISTANCE", format!("()L{holder};"), &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            for (resistance, slot, want) in [
+                (0.0f32, &helmet, vec![(&armor_holder, 3.0), (&toughness, 2.0)]),
+                (f32::NAN, &helmet, vec![(&armor_holder, 3.0), (&toughness, 2.0)]),
+                (0.0f32, &chest, vec![(&armor_holder, 0.0), (&toughness, 2.0)]),
+                (
+                    0.1f32,
+                    &helmet,
+                    vec![(&armor_holder, 3.0), (&toughness, 2.0), (&knockback, f64::from(0.1f32))],
+                ),
+            ] {
+                let m = material(env, &map, &iron, &asset, resistance);
+                let made = env
+                    .call_method(&m, "createAttributes", format!("(L{armor_type};)L{iam};"), &[JValue::Object(slot)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                let list = entries(env, &made);
+                assert_eq!(list.len(), want.len());
+                for (entry, (attribute, amount)) in list.iter().zip(want) {
+                    let held = read(env, entry, "attribute", holder);
+                    assert!(same(env, &held, attribute));
+                    let modifier = read(env, entry, "modifier", modifier_class);
+                    assert_eq!(env.call_method(&modifier, "amount", "()D", &[]).unwrap().d().unwrap(), amount);
+                    let held = read(env, &modifier, "operation", op);
+                    assert!(same(env, &held, &add_value));
+                    let held = read(env, entry, "display", display);
+                    assert!(same(env, &held, &shared));
+                    let name = read(env, &modifier, "id", ident);
+                    let name: JString = env
+                        .call_method(&name, "toString", "()Ljava/lang/String;", &[])
+                        .unwrap()
+                        .l()
+                        .unwrap()
+                        .into();
+                    let name: String = env.get_string(&name).unwrap().into();
+                    let want = if same(env, slot, &helmet) { "minecraft:armor.helmet" } else { "minecraft:armor.chestplate" };
+                    assert_eq!(name, want);
+                }
+            }
+
+            // Filterable.passThrough and WrittenBookContent.
+            let page = env.new_string("page").unwrap();
+            let title = env
+                .call_static_method(
+                    filterable,
+                    "passThrough",
+                    format!("(Ljava/lang/Object;)L{filterable};"),
+                    &[JValue::Object(&page)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let raw = read(env, &title, "raw", "java/lang/Object");
+            assert!(same(env, &raw, &page));
+            let filtered = read(env, &title, "filtered", "java/util/Optional");
+            let empty = env
+                .call_static_method("java/util/Optional", "empty", "()Ljava/util/Optional;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            assert!(same(env, &filtered, &empty));
+            let author = env.new_string("author").unwrap();
+            let pages = env.new_object("java/util/ArrayList", "()V", &[]).unwrap();
+            let ctor = format!("(L{filterable};Ljava/lang/String;ILjava/util/List;Z)V");
+            for generation in [4, -1] {
+                let thrown = env.new_object(
+                    book,
+                    &ctor,
+                    &[
+                        JValue::Object(&title),
+                        JValue::Object(&author),
+                        JValue::Int(generation),
+                        JValue::Object(&pages),
+                        JValue::Bool(1),
+                    ],
+                );
+                assert!(thrown.is_err());
+                assert_eq!(
+                    crate::java_error(env),
+                    format!(
+                        "java.lang.IllegalArgumentException: Generation was {generation}, but must be between 0 and 3"
+                    )
+                );
+            }
+            let written = env
+                .new_object(
+                    book,
+                    &ctor,
+                    &[
+                        JValue::Object(&title),
+                        JValue::Object(&author),
+                        JValue::Int(2),
+                        JValue::Object(&pages),
+                        JValue::Bool(1),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            for (name, ty, want) in [
+                ("title", filterable, &title),
+                ("author", "java/lang/String", &author),
+                ("pages", "java/util/List", &pages),
+            ] {
+                let held = read(env, &written, name, ty);
+                assert!(same(env, &held, want), "{name}");
+            }
+            assert_eq!(env.call_method(&written, "generation", "()I", &[]).unwrap().i().unwrap(), 2);
+            assert!(env.call_method(&written, "resolved", "()Z", &[]).unwrap().z().unwrap());
+
+            // A mod's own ToolMaterial: the record keeps its arguments (null tags included).
+            let tool = env
+                .new_object(
+                    "net/minecraft/world/item/ToolMaterial",
+                    "(Lnet/minecraft/tags/TagKey;IFFILnet/minecraft/tags/TagKey;)V",
+                    &[
+                        JValue::Object(&JObject::null()),
+                        JValue::Int(2031),
+                        JValue::Float(9.5),
+                        JValue::Float(4.25),
+                        JValue::Int(15),
+                        JValue::Object(&JObject::null()),
+                    ],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(env.call_method(&tool, "durability", "()I", &[]).unwrap().i().unwrap(), 2031);
+            assert_eq!(env.call_method(&tool, "speed", "()F", &[]).unwrap().f().unwrap(), 9.5);
+            assert_eq!(
+                env.call_method(&tool, "attackDamageBonus", "()F", &[]).unwrap().f().unwrap(),
+                4.25
+            );
+            assert_eq!(env.call_method(&tool, "enchantmentValue", "()I", &[]).unwrap().i().unwrap(), 15);
+            let tags = read(env, &tool, "repairItems", "net/minecraft/tags/TagKey");
+            assert!(tags.is_null());
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            // A selected game-target mixin on Filterable: its 26.3 body is no longer known to be
+            // the one that runs, so passThrough is counted (a placeholder), not answered.
+            let target = env.new_string("net.minecraft.server.network.Filterable").unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .unwrap();
+            let counted = env
+                .call_static_method(
+                    filterable,
+                    "passThrough",
+                    format!("(Ljava/lang/Object;)L{filterable};"),
+                    &[JValue::Object(&page)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &counted));
+            with(|s| assert_eq!(s.unknown_count(), 1));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 (`entity_data.rs`): `defineId` from a class's own code numbers its pool as
+    /// 26.3's `ClassTreeIdRegistry` does, stores past 254 before throwing, and hands back a real
+    /// `EntityDataAccessor` that holds the exact serializer object (a mod's own, or a vanilla
+    /// constant's carrier). A call from another class is left to the host, and the pool it
+    /// touched is not answered again.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn w1220_entity_data_accessor_identity() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("w1220_entity_data_accessor_identity", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+            let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+            let base = "fixture/entitydata/EntityDataProbe$Base";
+            let child = "fixture/entitydata/EntityDataProbe$Child";
+            let plain = env
+                .new_object("fixture/entitydata/EntityDataProbe$Plain", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let int = env
+                .call_static_method(
+                    "net/minecraft/network/syncher/EntityDataSerializers",
+                    "$decaf$get$INT",
+                    format!("()L{ser};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            fn define<'l>(
+                env: &mut JNIEnv<'l>,
+                class: &str,
+                method: &str,
+                serializer: &JObject,
+            ) -> jni::errors::Result<JObject<'l>> {
+                let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+                let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+                env.call_static_method(class, method, format!("(L{ser};)L{acc};"), &[JValue::Object(serializer)])
+                    .and_then(|v| v.l())
+            }
+            fn id_of(env: &mut JNIEnv, accessor: &JObject) -> i32 {
+                env.call_method(accessor, "id", "()I", &[]).unwrap().i().unwrap()
+            }
+            let mut accessors = Vec::new();
+            for (class, serializer, want) in [(base, &plain, 0), (base, &int, 1), (child, &plain, 2), (child, &int, 3)] {
+                let accessor = define(env, class, "define", serializer).map_err(|_| crate::java_error(env))?;
+                assert!(!is_placeholder(env, &accessor));
+                assert_eq!(id_of(env, &accessor), want);
+                let held = env.call_method(&accessor, "serializer", format!("()L{ser};"), &[]).unwrap().l().unwrap();
+                assert!(env.is_same_object(&held, serializer).unwrap());
+                assert_eq!(env.call_method(&accessor, "hashCode", "()I", &[]).unwrap().i().unwrap(), want);
+                accessors.push(accessor);
+            }
+            fn equals(env: &mut JNIEnv, a: &JObject, b: &JObject) -> bool {
+                env.call_method(a, "equals", "(Ljava/lang/Object;)Z", &[JValue::Object(b)]).unwrap().z().unwrap()
+            }
+            let direct = env
+                .new_object(acc, format!("(IL{ser};)V"), &[JValue::Int(0), JValue::Object(&int)])
+                .map_err(|_| crate::java_error(env))?;
+            assert!(equals(env, &accessors[0], &direct));
+            assert!(!equals(env, &accessors[0], &accessors[1]));
+            assert!(!equals(env, &accessors[0], &JObject::null()));
+            assert!(!equals(env, &accessors[0], &plain));
+            assert!(equals(env, &accessors[1], &accessors[1]));
+            with(|s| assert_eq!(s.unknown_count(), 0));
+            // ClassTreeIdRegistry stores the id before defineId checks it.
+            for want in 4..=254 {
+                let accessor = define(env, child, "define", &plain).map_err(|_| crate::java_error(env))?;
+                assert_eq!(id_of(env, &accessor), want);
+            }
+            for too_big in [255, 256] {
+                assert!(define(env, child, "define", &plain).is_err());
+                assert_eq!(
+                    crate::java_error(env),
+                    format!("java.lang.IllegalArgumentException: Data value id is too big with {too_big}! (Max is 254)")
+                );
+            }
+            // Base's pool from Child's code: not this model's, and Base's pool (and Child's) is
+            // never answered again.
+            let before = with(|s| s.unknown_count());
+            for (class, method) in [(child, "foreign"), (base, "define"), (child, "define")] {
+                let answer = define(env, class, method, &plain);
+                let answered = answer.as_ref().is_ok_and(|a| !is_placeholder(env, a));
+                if answer.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                assert!(!answered, "{class}#{method}");
+            }
+            // Each decline is counted where it is made (review P2-1), not left to the host's
+            // uncounted `define_id` and an encoding refusal.
+            with(|s| assert!(s.unknown_count() >= before + 3, "{} < {before} + 3", s.unknown_count()));
+            fn mark(env: &mut JNIEnv, class: &str) {
+                let target = env.new_string(class).unwrap();
+                env.call_static_method(
+                    "decaf/rt/GameMixins",
+                    "markTargeted",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&target)],
+                )
+                .unwrap();
+            }
+            // Fabric API's EntityDataSerializersMixin hooks only that class's <clinit> and
+            // registerSerializer, which defineId never reaches: still answered.
+            let other = "fixture/entitydata/EntityDataProbe$Other";
+            mark(env, "net.minecraft.network.syncher.EntityDataSerializers");
+            let before = with(|s| s.unknown_count() + s.refusals.len());
+            let accessor = define(env, other, "define", &int).map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &accessor));
+            assert_eq!(id_of(env, &accessor), 0);
+            with(|s| assert_eq!(s.unknown_count() + s.refusals.len(), before));
+            // A mixin on the serializer's own class could change its createAccessor: counted,
+            // and Other's pool is unknown from then on.
+            let marked = env
+                .new_object("fixture/entitydata/EntityDataProbe$Marked", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            mark(env, "fixture.entitydata.EntityDataProbe$Marked");
+            for serializer in [&marked, &plain] {
+                let answer = define(env, other, "define", serializer);
+                let answered = answer.as_ref().is_ok_and(|a| !is_placeholder(env, a));
+                if answer.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                assert!(!answered);
+            }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            // A selected game-target mixin on EntityDataAccessor: its accessors go to the host.
+            mark(env, "net.minecraft.network.syncher.EntityDataAccessor");
+            let before = with(|s| s.unknown_count() + s.refusals.len());
+            let _ = env.call_method(&accessors[0], "id", "()I", &[]);
+            if env.exception_check().unwrap() {
+                let _ = crate::java_error(env);
+            }
+            with(|s| assert!(s.unknown_count() + s.refusals.len() > before));
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P4 review P1-2 (the reviewer's test): `defineId(Iface.class, s)` for an interface
+    /// holder. The real 26.3 `ClassTreeIdRegistry.define` (JDK 25 run) throws
+    /// `NullPointerException: Cannot invoke "java.lang.Class.getSuperclass()" because
+    /// "superclass" is null` and stores no id. Answering an accessor is a wrong answer; a refusal,
+    /// a count or that exact exception would all be honest.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn review_w1220_p4_define_id_on_an_interface_is_not_answered() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims(
+            "review_w1220_p4_define_id_on_an_interface_is_not_answered",
+            Some(&dir),
+        ) else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let ser = "net/minecraft/network/syncher/EntityDataSerializer";
+            let acc = "net/minecraft/network/syncher/EntityDataAccessor";
+            let plain = env
+                .new_object("fixture/entitydata/EntityDataProbe$Plain", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let answer = env
+                .call_static_method(
+                    "fixture/entitydata/EntityDataProbe$Iface",
+                    "define",
+                    format!("(L{ser};)L{acc};"),
+                    &[JValue::Object(&plain)],
+                )
+                .and_then(|v| v.l());
+            let answered = match &answer {
+                Ok(accessor) => !is_placeholder(env, accessor),
+                Err(_) => {
+                    let error = crate::java_error(env);
+                    eprintln!("review: interface defineId threw {error}");
+                    false
+                }
+            };
+            if let Ok(accessor) = &answer
+                && answered
+            {
+                let id = env
+                    .call_method(accessor, "id", "()I", &[])
+                    .unwrap()
+                    .i()
+                    .unwrap();
+                eprintln!("review: interface defineId answered id {id}");
+            }
+            assert!(
+                !answered,
+                "26.3 throws NullPointerException for an interface holder"
+            );
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Wave 1220 P9: `VoxelShape.forAllBoxes` on a host shape hands the mod's consumer the
+    /// boxes real 26.3 gives, in its order, through the JVM's own dispatch, and a consumer
+    /// exception ends the loop and reaches the caller unchanged. Expected boxes: real 26.3 on
+    /// JDK 25 (`horizon-native-java/tests/fixtures/voxel_shapes`) for
+    /// `Shapes.or(box(0,0,0,1,.5,1), box(.25,.5,.25,.75,1,.75))`, two boxes in that order.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn voxel_shape_for_all_boxes() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("voxel_shape_for_all_boxes", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let shapes = "net/minecraft/world/phys/shapes/Shapes";
+            let shape = "Lnet/minecraft/world/phys/shapes/VoxelShape;";
+            fn boxed<'l>(env: &mut JNIEnv<'l>, b: [f64; 6]) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    "net/minecraft/world/phys/shapes/Shapes",
+                    "box",
+                    "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                    &b.map(JValue::Double),
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            let base = boxed(env, [0.0, 0.0, 0.0, 1.0, 0.5, 1.0])?;
+            let post = boxed(env, [0.25, 0.5, 0.25, 0.75, 1.0, 0.75])?;
+            let both = env
+                .call_static_method(
+                    shapes,
+                    "or",
+                    format!("({shape}{shape}){shape}"),
+                    &[JValue::Object(&base), JValue::Object(&post)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &both));
+            fn collect<'l>(env: &mut JNIEnv<'l>, stop: i32) -> Result<JObject<'l>, String> {
+                env.new_object("BoxCollector", "(I)V", &[JValue::Int(stop)])
+                    .map_err(|_| crate::java_error(env))
+            }
+            fn flat(env: &mut JNIEnv, c: &JObject) -> Vec<f64> {
+                let array = env
+                    .call_method(c, "flat", "()[D", &[])
+                    .unwrap()
+                    .l()
+                    .unwrap();
+                let array = JDoubleArray::from(array);
+                let mut out = vec![0.0; env.get_array_length(&array).unwrap() as usize];
+                env.get_double_array_region(&array, 0, &mut out).unwrap();
+                out
+            }
+            let all = collect(env, -1)?;
+            env.call_method(
+                &both,
+                "forAllBoxes",
+                "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V",
+                &[JValue::Object(&all)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let want: [f64; 12] = [
+                0.0, 0.0, 0.0, 1.0, 0.5, 1.0, //
+                0.25, 0.5, 0.25, 0.75, 1.0, 0.75,
+            ];
+            let got = flat(env, &all);
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            // The consumer's exception ends the loop after the first box.
+            let stop = collect(env, 1)?;
+            let thrown = env.call_method(
+                &both,
+                "forAllBoxes",
+                "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V",
+                &[JValue::Object(&stop)],
+            );
+            assert!(thrown.is_err() && env.exception_check().unwrap());
+            let exception = env.exception_occurred().unwrap();
+            env.exception_clear().unwrap();
+            assert!(
+                env.is_instance_of(&exception, "java/lang/IllegalStateException")
+                    .unwrap()
+            );
+            let message = env
+                .call_method(&exception, "getMessage", "()Ljava/lang/String;", &[])
+                .unwrap()
+                .l()
+                .unwrap();
+            let message: String = env.get_string(&JString::from(message)).unwrap().into();
+            assert_eq!(message, "stop at 1");
+            assert_eq!(flat(env, &stop), want[..6].to_vec());
             with(|s| assert_eq!(s.unknown_count(), 0));
             Ok(())
         })

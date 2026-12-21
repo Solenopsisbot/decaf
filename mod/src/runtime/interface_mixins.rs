@@ -2593,7 +2593,10 @@ impl<H: Host> Runtime<'_, H> {
     pub(super) fn block_property_mixins_are_accessors(&self) -> bool {
         let target = crate::runtime::BLOCK_PROPERTIES_CLASS;
         let index = self.runtime_mixin_index();
-        let mixins = index.mixins_targeting(target);
+        // Every Mixin real Mixin weaves, including one Decaf cannot run: such a
+        // class has an instance field its constructor writes, so it is never an
+        // accessor and the answer is no.
+        let mixins = self.selected_mixins_targeting(target);
         !mixins.is_empty()
             && index
                 .interface_mixins_targeting(target)
@@ -2605,7 +2608,7 @@ impl<H: Host> Runtime<'_, H> {
                         && class.interfaces().iter().all(|name| {
                             // An injected interface must itself be a leaf with
                             // no competing declaration or initializer.
-                            !self.has_mixin_for_target(name)
+                            !self.mixin_woven_into(name)
                                 && !self.is_unloadable_by_name(name)
                                 && self.class(name).is_some_and(|iface| {
                                     class_access(iface).is_some_and(|a| a & ACC_INTERFACE != 0)
@@ -2629,11 +2632,26 @@ impl<H: Host> Runtime<'_, H> {
             && index.interface_mixins_targeting(target).is_empty()
     }
 
-    /// Whether any active `@Mixin` or interface-injection mixin targets `target`.
+    /// Whether any active `@Mixin` or interface-injection mixin targets `target`, in
+    /// Decaf's own index only. Every production check reads [`Self::mixin_woven_into`];
+    /// tests keep this view to pin what the index leaves out.
+    #[cfg(test)]
     pub(super) fn has_mixin_for_target(&self, target: &str) -> bool {
         let index = self.runtime_mixin_index();
         !index.mixins_targeting(target).is_empty()
             || !index.interface_mixins_targeting(target).is_empty()
+    }
+
+    /// Whether real Mixin weaves any `@Mixin` into `target` under the same config and
+    /// plugin gates: an active `@Mixin` or interface-injection Mixin in Decaf's own index,
+    /// or a selected Mixin that index leaves out only because Decaf cannot run its
+    /// initializer (`unrunnable_initializer`; [`Self::selected_mixins_targeting`]). A check that refuses or counts a class some
+    /// Mixin changes reads this, so a Mixin Decaf could not run still changes the class.
+    pub(crate) fn mixin_woven_into(&self, target: &str) -> bool {
+        let index = self.runtime_mixin_index();
+        !index.mixins_targeting(target).is_empty()
+            || !index.interface_mixins_targeting(target).is_empty()
+            || !index.unrunnable_mixins_targeting(target).is_empty()
     }
 
     /// Dispatch a method call on a game handle through an active interface-injection Mixin

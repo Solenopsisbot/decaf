@@ -140,6 +140,9 @@ pub(crate) mod uncarried {
     pub(crate) const FEATURES: u32 = 1 << 7;
     pub(crate) const FIRE_RESISTANT: u32 = 1 << 8;
     pub(crate) const OTHER: u32 = 1 << 9;
+    /// The item is a vanilla `Item` subclass (`SpawnEggItem`, `ArrowItem`) whose own methods are
+    /// vanilla behaviour the inferred `minecraft:stick` declaration does not carry.
+    pub(crate) const VANILLA_CLASS: u32 = 1 << 10;
 
     // Item and block builders have independent rows. An omission belongs
     // to the constructor snapshot even if a later setter changes its value.
@@ -264,7 +267,7 @@ pub(crate) mod uncarried {
     }
 
     /// Every item kind with the unknown-call key its declaration is counted under.
-    pub(crate) const KEYS: [(u32, &str); 10] = [
+    pub(crate) const KEYS: [(u32, &str); 11] = [
         (
             MAX_DAMAGE,
             "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry minecraft:max_damage",
@@ -304,6 +307,10 @@ pub(crate) mod uncarried {
         (
             OTHER,
             "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry a vanilla component the builder set",
+        ),
+        (
+            VANILLA_CLASS,
+            "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the vanilla item class's behaviour",
         ),
     ];
 

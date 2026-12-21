@@ -18,7 +18,7 @@ java -cp "scratch/enum-review-oracle/classes:$MC263_JAR:$FML_LOADER_JAR:$MC_LIBR
 
 Only the obsolete ParticleStatus owner needs a compile signature in the oracle
 command. `Main` never runs its method: that separate counted case checks that
-an existing historical model cannot establish completeness for an absent class.
+a class 26.3 does not have is never given a complete universe.
 The unknown-key and partial-universe cases are also explicitly counted, with
 each subsequent size read required to count. They have no golden answer row.
 
@@ -37,6 +37,9 @@ EquipmentSlot was the only present class with different constants: 6 modelled
 versus 8 real; BODY and SADDLE are now modelled. The old client/ParticleStatus
 class is absent. Its real 26.3 owner is server/level/ParticleStatus, with 3
 constants, so the historical owner is excluded from the completeness boundary.
+The `values()` model named the historical owner until wave 1220; it now names the
+real one, whose three constants were checked the same way. The boundary does not
+list the real owner, so `EnumSet` and `EnumMap` universes over it stay counted.
 
 FMLPaths was separately inspected from loader-12.0.12.jar. Its real order is
 GAMEDIR, JIJ_CACHEDIR, MODSDIR, CONFIGDIR, FMLCONFIG. The host supplies only

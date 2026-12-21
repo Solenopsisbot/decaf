@@ -253,7 +253,9 @@ final class Models {
         // (`/assets/x`) is no path of the presented install.
         if (owner.equals("java/nio/file/Files") || owner.equals("java/nio/file/Path")) {
             Set<String> allowed = owner.equals("java/nio/file/Files") ? JAR_FILES : JAR_PATH;
-            if (allowed.contains(name) && JarRoots.onlyOurs(args)) {
+            // wave-1220 P2: a built-in root's archive path, and a name-only root's bytes, stay
+            // counted (`JarRoots.permits`).
+            if (allowed.contains(name) && JarRoots.onlyOurs(args) && JarRoots.permits(owner, name, args)) {
                 return JarRoots.call(owner, name, desc, args);
             }
             if (JarRoots.anyOurs(args)) {

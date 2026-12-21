@@ -2,8 +2,8 @@
 //! archive is both a class path entry and an entrypoint provider.
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
-    Host, LinkedClassTable, MethodRef, MixinSide, MixinSkipReason, NativeJar, StdHost,
-    dependencies, is_platform_class, run_selected_bootstrap_injectors,
+    FabricJarKind, Host, LinkedClassTable, MethodRef, MixinSide, MixinSkipReason, NativeJar,
+    StdHost, dependencies, is_platform_class, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -329,6 +329,14 @@ impl Plan {
         self.empty_server_arguments &= pinned_server;
         crate::bridge::try_with(|s| s.empty_server_arguments = self.empty_server_arguments)
             .map_err(|e| format!("installing Fabric server arguments: {e:?}"))?;
+        // Integration 1220a: the built-in `minecraft` names root (`builtin_roots.rs`) was attached
+        // from the facts' pinned surface alone. It answers for the indexed 26.3 server jar only, so
+        // it stays only where the bridge's full proof of that game holds too (route table and shim
+        // bytes); otherwise it goes before any mod code runs, and its members are counted.
+        if !pinned_server {
+            crate::bridge::try_with(|s| s.withdraw_unpinned_game_names())
+                .map_err(|e| format!("withdrawing the minecraft names root: {e:?}"))?;
+        }
         // The side-exclusive shim lookup needs the verified pin even without config files.
         let transfer = self.side == "SERVER"
             && crate::bridge::try_with(|s| s.supports_transfer_api())
@@ -819,10 +827,20 @@ pub fn prepare(
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), String> {
-    prepare_staged(paths, kind, game_classes, loader_exact, selection, config).map_err(String::from)
+    prepare_staged(
+        paths,
+        kind,
+        game_classes,
+        loader_exact,
+        game_jar,
+        selection,
+        config,
+    )
+    .map_err(String::from)
 }
 
 /// The side `kind` launches, as the real resolver takes it (`loader::real`).
@@ -836,11 +854,16 @@ pub fn side(kind: &str) -> &'static str {
 /// `loader_exact` turns on HotSpot's exact loader surface (`StdHost::set_exact_fabric_mods`):
 /// pass `loader::exact::loader_exact_shims_present` of the launch's facts, so it is on only
 /// where every class it hands out has an exact shim.
+///
+/// `game_jar` is the SHA-256 of the server game jar the launch's facts were generated from
+/// (`builtin_roots::server_game_jar`; `None` when it is not proven). Only the indexed 26.3 jar
+/// gets the built-in `minecraft` names root (integration 1220a).
 pub fn prepare_staged(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
 ) -> Result<(NativeJar, StdHost, Plan), Refusal> {
@@ -859,6 +882,7 @@ pub fn prepare_staged(
                         kind,
                         game_classes,
                         loader_exact,
+                        game_jar,
                         archives.clone(),
                         selection,
                         config,
@@ -1029,6 +1053,7 @@ fn presented_root_jars(root_paths: &[&str]) -> Vec<Option<FabricExactJar>> {
             Some(FabricExactJar {
                 file,
                 shown: format!("{HORIZON_MODS}/{name}"),
+                kind: FabricJarKind::Placed,
             })
         })
         .collect()
@@ -1160,11 +1185,16 @@ fn exact_fabric_mods(
     exact
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prepare_staged's inputs plus the archive guard it owns"
+)]
 fn resolve(
     paths: &[String],
     kind: &str,
     game_classes: &[&str],
     loader_exact: bool,
+    game_jar: Option<&str>,
     archives: std::sync::Arc<Archives>,
     selection: super::real::Selection,
     config: &crate::fabric_config::FabricConfig,
@@ -1236,6 +1266,7 @@ fn resolve(
                 .map(|(name, copy)| FabricExactJar {
                     file: copy.to_owned(),
                     shown: format!("{HORIZON_PROCESSED_MODS}/{name}"),
+                    kind: FabricJarKind::Placed,
                 }),
         );
     }
@@ -1284,6 +1315,19 @@ fn resolve(
     let empty_server_arguments =
         config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
     let exact_children = selection.children.clone();
+    // wave-1220 P2: the built-in containers' roots (`builtin_roots.rs`), with the exact loader
+    // surface only (it alone answers container paths). Their files leave the selection's folder.
+    let builtin_roots = if loader_exact {
+        super::builtin_roots::builtin_roots(
+            selection.loader_jar.as_deref(),
+            selection.mixinextras_file.as_deref(),
+            archives_dir,
+            client,
+            game_jar,
+        )?
+    } else {
+        Default::default()
+    };
     drop(selection);
     drop_colliding_nested(&mut exact_jars, root_paths.len());
     steps.mark("nested");
@@ -1444,7 +1488,10 @@ fn resolve(
     // Only with an exact shim for every class it hands out (`loader/exact.rs`); without one
     // the run keeps the interpreter's loader model.
     if loader_exact {
-        host.set_exact_fabric_mods(exact_fabric_mods(&providers, &exact_origins, &exact_jars));
+        let mut exact = exact_fabric_mods(&providers, &exact_origins, &exact_jars);
+        builtin_roots.attach(&mut exact);
+        host.set_exact_fabric_mods(exact);
+        host.set_fabric_builtin_roots(builtin_roots.others);
         host.set_exact_fabric_builtins(exact_builtins);
         host.set_exact_fabric_children(exact_children);
     }
@@ -1584,6 +1631,13 @@ fn resolve(
         return Err(Refusal::at("discover", format!("no {kind} entrypoint")));
     }
     steps.mark("decisions");
+    let root_unknown_before_bootstrap = host.io_file_unknown("/");
+    // w1220 P5 stage 2: the first-mark ladder records the pass's attempts under slot
+    // `bootstrap` (each counted callback, by name). The epoch they set is held until open
+    // (below), where the ladder records it again under slot `open`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::enable("bootstrap");
+    }
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -1596,7 +1650,16 @@ fn resolve(
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
     // the JVM itself (see `plugin_counted`).
     let bootstrap_state = host.persistent_class_state_shared().1;
+    // w1220 P5 review (P1-1): real Fabric runs these callbacks in `Bootstrap.bootStrap()`,
+    // after the config plugins and Mixin selection below: the file epoch the pass set waits
+    // until selection is done (`loader/run.rs` sets it again, cause and all).
+    host.defer_file_epoch_past_selection(root_unknown_before_bootstrap);
     steps.mark("bootstrap");
+    // w1220 P5 re-check 2 (R2-P3-1): what the entrypoint checks' config plugins attempt below
+    // is theirs, not the pass's: the ladder records it under slot `checks`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::slot("checks");
+    }
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Fileio round 11 (docs/hotspot/sandbox.md, "Config plugins and the file model"): the
@@ -1864,6 +1927,7 @@ mod tests {
             kind,
             game_classes,
             false,
+            None,
             selection,
             &Default::default(),
         )
@@ -1933,6 +1997,7 @@ mod tests {
         let pa = FabricExactJar {
             file: "/srv/pa.jar".to_owned(),
             shown: "/horizon/game/mods/pa.jar".to_owned(),
+            kind: FabricJarKind::Placed,
         };
         let jars = [Some(pa.clone()), None, None, None, None];
         let exact = exact_fabric_mods(&providers, &origins, &jars);
@@ -1986,6 +2051,7 @@ mod tests {
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
                 shown: "/horizon/game/mods/a.jar".to_owned(),
+                kind: FabricJarKind::Placed,
             })
         );
         assert_eq!(jars[1], None);
@@ -1997,6 +2063,7 @@ mod tests {
             Some(FabricExactJar {
                 file: real_a.to_str().unwrap().to_owned(),
                 shown: "/horizon/game/mods/link.jar".to_owned(),
+                kind: FabricJarKind::Placed,
             })
         );
         assert_eq!(jars[4], None);
@@ -2028,6 +2095,7 @@ mod tests {
             Some(FabricExactJar {
                 file: format!("/tmp/{shown}"),
                 shown: shown.to_owned(),
+                kind: FabricJarKind::Placed,
             })
         };
         let mut jars = vec![

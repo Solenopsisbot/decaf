@@ -63,6 +63,15 @@ pub(crate) fn extends(class: &str, ancestor: &str) -> bool {
     false
 }
 
+/// The superclass of vanilla block class `class` by the table (`None` for a class it doesn't
+/// have, and for the root of the table's hierarchy).
+pub(crate) fn superclass(class: &str) -> Option<&'static str> {
+    let index = CLASSES
+        .binary_search_by(|(name, _, _)| name.cmp(&class))
+        .ok()?;
+    Some(CLASSES[index].1).filter(|superclass| !superclass.is_empty())
+}
+
 /// (class, superclass, declared bits), sorted bytewise by class for the binary search.
 #[rustfmt::skip]
 const CLASSES: &[(&str, &str, u8)] = &[

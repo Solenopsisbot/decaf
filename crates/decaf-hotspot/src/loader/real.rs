@@ -117,6 +117,15 @@ pub struct Selection {
     pub children: BTreeMap<String, Vec<String>>,
     /// Both raw and sanitized arrays were verified empty by the pinned server provider.
     pub empty_server_arguments: bool,
+    /// wave-1220 P2: the private copy of the pinned loader jar the resolver ran (its class path's
+    /// first entry, whose SHA-256 [`verified`] checked), under the selection's folder. The
+    /// builtin `fabricloader` container's one root is a zip file system over this jar's bytes.
+    /// `None` where the folder holds no class path (the parser's unit tests).
+    pub loader_jar: Option<PathBuf>,
+    /// wave-1220 P2: the loader's nested MixinExtras as Fabric's own `ModCandidateImpl.copyToDir`
+    /// extracted it (`builtin-file mixinextras FILE`), under the selection's folder: the file name
+    /// is the one 0.20.1 gives it in `<gameDir>/.fabric/processedMods`.
+    pub mixinextras_file: Option<PathBuf>,
     /// Holds the extracted nested jars until the selection is dropped (the plan copies them).
     _folder: tempfile::TempDir,
 }
@@ -439,6 +448,7 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     let mut children = BTreeMap::new();
     let mut minecraft_dependencies = Vec::new();
     let mut empty_server_arguments = false;
+    let mut mixinextras_file = None;
     for line in rest.split('\n').filter(|line| !line.is_empty()) {
         let fields = line
             .split('\t')
@@ -461,6 +471,15 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
                 }
             }
             ["builtin", id, version] => builtins.push((id.to_string(), version.to_string())),
+            // wave-1220 P2: the loader's nested MixinExtras, extracted by Fabric's own
+            // `copyToDir`. It is the only builtin with a parent, so the only one extracted.
+            ["builtin-file", "mixinextras", file] if mixinextras_file.is_none() => {
+                let file = PathBuf::from(file);
+                if !file.starts_with(folder.path()) {
+                    return Err(bad(line));
+                }
+                mixinextras_file = Some(file);
+            }
             ["dependency", "minecraft", kind, target, ranges] => {
                 minecraft_dependencies.push(format!("{kind} {target} {ranges}"));
             }
@@ -566,12 +585,28 @@ fn parse(text: &str, launch: usize, folder: tempfile::TempDir) -> Result<Selecti
     }
     roots.sort_by_key(|(index, _, _)| *index);
     roots.dedup_by_key(|(index, _, _)| *index);
+    // `private_class_path` names its copies `<index>-<file name>` in `resolver-cp`, and checked
+    // that index 0 is the pinned loader.
+    let loader_jar = std::fs::read_dir(folder.path().join("resolver-cp"))
+        .ok()
+        .and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("0-"))
+                })
+        });
     Ok(Selection {
         roots,
         nested,
         builtins,
         empty_server_arguments,
         children,
+        loader_jar,
+        mixinextras_file,
         _folder: folder,
     })
 }
@@ -770,6 +805,28 @@ pub(crate) mod tests {
             selection
                 .builtins
                 .contains(&("minecraft".to_owned(), MINECRAFT.to_owned()))
+        );
+        // wave-1220 P2: the built-in roots' files. Fabric's own `copyToDir` names the loader's
+        // MixinExtras as the real server's `processedMods` held it
+        // (`hj-scratch/w1220-p2/builtin-roots-oracle.out`), and the loader jar is the checked copy.
+        let extras = selection
+            .mixinextras_file
+            .as_ref()
+            .expect("Fabric's MixinExtras copy");
+        assert_eq!(
+            extras.file_name().unwrap(),
+            "mixinextras-0.5.5-cd81fe35163f5828.jar"
+        );
+        assert!(extras.is_file());
+        let loader = selection
+            .loader_jar
+            .as_ref()
+            .expect("the private loader copy");
+        let pinned = class_path().unwrap();
+        let pinned_loader = std::env::split_paths(&pinned).next().unwrap();
+        assert_eq!(
+            std::fs::read(loader).unwrap(),
+            std::fs::read(pinned_loader).unwrap()
         );
     }
 
@@ -1008,6 +1065,9 @@ public class Spy {
             "ok\nnested\t/elsewhere/x.jar\tid\t1\to\tp\tMETA-INF/jars/x.jar\tentry\n",
             // No entry field.
             "ok\nnested\t/elsewhere/x.jar\tid\t1\to\tp\n",
+            // wave-1220 P2: a built-in copy outside the folder, or of a built-in with no parent.
+            "ok\nbuiltin-file\tmixinextras\t/elsewhere/x.jar\n",
+            "ok\nbuiltin-file\tjava\t/elsewhere/x.jar\n",
             "ok\nsomething\n",
         ] {
             assert_eq!(

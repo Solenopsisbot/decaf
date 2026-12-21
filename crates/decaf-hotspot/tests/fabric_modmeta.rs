@@ -214,14 +214,40 @@ fn oracle_args(mods: &Path) -> Vec<String> {
 
 /// One `decaf-hotspot run` over the case jars: the parsed report.
 fn launch(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
         .args(["run", "--kind", kind, "--facts"])
         .arg(&inputs.facts)
         .arg("--cp")
         .arg(&inputs.cp)
-        .args(jars)
-        .output()
-        .unwrap();
+        .args(jars);
+    report_of(command)
+}
+
+/// w1220 P5's default for a configured server launch, the declared one
+/// (`declared_launch.rs`): `run --kind fabric` with `TMPDIR` unset, which the harness may set.
+/// Its Fabric loader computes what the selected Mixins hook (`gameFileChanges`), so the host's
+/// hooked-answer rule (horizon-native-java `game_mixin_hooks.rs`) sees the settled set.
+fn launch_declared(inputs: &Inputs, jars: &[PathBuf]) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    command
+        .env_remove("TMPDIR")
+        .args(["run", "--kind", "fabric", "--facts"])
+        .arg(&inputs.facts)
+        .arg("--cp")
+        .arg(&inputs.cp)
+        .args(jars);
+    let report = report_of(command);
+    assert_eq!(
+        report["fabric_declared_launch"]["declared"], true,
+        "{report}"
+    );
+    report
+}
+
+/// The last JSON line a `decaf-hotspot run` printed: its report.
+fn report_of(mut command: Command) -> Value {
+    let out = command.output().unwrap();
     out.stdout
         .split(|&b| b == b'\n')
         .rev()
@@ -295,6 +321,15 @@ fn a_mod_sees_the_real_loaders_metadata_and_origin_or_a_count() {
         fs::read_to_string(Path::new(CASES).join("expected.txt")).unwrap(),
         "the real loader no longer prints tests/modmeta/expected.txt"
     );
+    // wave-1220 P2: the version the probe's `modmeta_empty` check answers (its text, a
+    // `StringVersion`) is the real loader's.
+    for line in [
+        "emptyname version.class = net.fabricmc.loader.impl.util.version.StringVersion\n",
+        "emptyname version.friendly = abc\n",
+        "emptyname version.toString = abc\n",
+    ] {
+        assert!(oracle.contains(line), "{line}{oracle}");
+    }
 
     // The loader's own `fabricloader` mod, from the real jar's own `fabric.mod.json` (the
     // document `fabric_exact.rs` embeds): no expected file, the jar is the reference. Its
@@ -488,6 +523,19 @@ public class Probe implements ModInitializer {{
         if (!c.equals(c) || c.equals(again.get(0)) || c.hashCode() != System.identityHashCode(c))
             throw new AssertionError("container identity");
         if (cs.get(1).getEntrypoint() == e || Custom.made != 2) throw new AssertionError("a repeated declaration");
+        // wave-1220 P2: the same three methods as method references (Simple Voice Chat maps its
+        // plugin containers with `map(EntrypointContainer::getEntrypoint)`): the same instances,
+        // provider and definition, nothing built again, nothing counted.
+        var byRef = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getEntrypoint).toList();
+        var providers = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getProvider).toList();
+        var definitions = cs.stream().map(net.fabricmc.loader.api.entrypoint.EntrypointContainer::getDefinition).toList();
+        java.util.function.Function<net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl<?>, Object> implRef =
+                net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl::getEntrypoint;
+        if (byRef.size() != 2 || byRef.get(0) != e || byRef.get(1) != cs.get(1).getEntrypoint()
+                || providers.get(0) != c.getProvider() || !definitions.get(0).equals(c.getDefinition())
+                || implRef.apply((net.fabricmc.loader.impl.entrypoint.EntrypointContainerImpl<?>) (Object) c) != e
+                || Custom.made != 2)
+            throw new AssertionError("method references to a container's methods");
         // realpack-r6 NB3: `getEntrypoints` of a key that is no stage answers the same
         // `getOrCreate(type)` instances as the containers, in a new list per call; and a type
         // `getEntrypoints` asks first is the one the containers then answer.
@@ -558,6 +606,15 @@ public class Probe implements ModInitializer {{
         actual.append(Lines.render("loader", FabricLoader.getInstance().getModContainer("fabricloader").get(), false, false));
         actual.append(Lines.render("mixinextras", FabricLoader.getInstance().getModContainer("mixinextras").get(), false, false));
         if (!actual.toString().equals(EXPECTED)) throw new AssertionError(actual.toString());
+        // wave-1220 P2: a version `SemanticVersionImpl` refuses is a `StringVersion` (the oracle's
+        // `emptyname version.*` lines, pinned below): its text, one object per mod (a final
+        // field), a `Version` and `Comparable` but no `SemanticVersion`.
+        var abc = FabricLoader.getInstance().getModContainer("modmeta_empty").get().getMetadata().getVersion();
+        if (!abc.getFriendlyString().equals("abc") || !abc.toString().equals("abc")
+                || abc != FabricLoader.getInstance().getModContainer("modmeta_empty").get().getMetadata().getVersion()
+                || abc instanceof net.fabricmc.loader.api.SemanticVersion
+                || !(abc instanceof Comparable<?>))
+            throw new AssertionError("StringVersion " + abc);
         // Every container answers its metadata's class and id, as Servux's
         // `StringUtils.getModVersion` needs when it loops `getAllMods()`. `java` and
         // `minecraft` are `ModCandidateImpl.createBuiltin`'s, the loader's own is its jar's
@@ -688,9 +745,10 @@ public class Counted implements DedicatedServerModInitializer {
         var loader = FabricLoader.getInstance();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getVersion();
         kept = loader.getModContainer("minecraft").get().getMetadata().getContact();
-        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`); a built-in's
-        // are counted.
-        kept = loader.getModContainer("minecraft").get().getRootPaths();
+        // realpack-r7: a jar mod's roots are answered (`tests/fabric_roots.rs`). wave-1220 P2:
+        // so are the server's `minecraft` and `fabricloader` roots; `java`'s are still counted
+        // (only its `findPath` of a name absent from every JDK is answered).
+        kept = loader.getModContainer("java").get().getRootPaths();
         kept = loader.getModContainer("fabricloader").get().getOrigin();
         kept = loader.getModContainer("modmeta_full").get().getMetadata().getAuthors();
         // A counted `String` cannot be a placeholder: the call throws once counted.
@@ -1090,6 +1148,14 @@ public class Cases {
         FabricLoader loader = net.fabricmc.loader.impl.FabricLoaderImpl.INSTANCE;
         kept = loader.getEntrypointContainers("ep_ok", Runnable.class);
     }
+    // A bound method reference (libjf `FabricEntrypointStorage.convert`, shulkerboxtooltip
+    // `PluginManagerImpl`): real Fabric links it and returns the instance.
+    public static void boundReference() {
+        EntrypointContainer<Runnable> c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
+        java.util.function.Supplier<Runnable> get = c::getEntrypoint;
+        kept = get.get();
+        if (!(kept instanceof Ok)) throw new AssertionError("bound reference");
+    }
     public static void control() {
         var c = FabricLoader.getInstance().getEntrypointContainers("ep_ok", Runnable.class).get(0);
         if (!(c.getEntrypoint() instanceof Ok) || c.getEntrypoint() != c.getEntrypoint()) throw new AssertionError("control");
@@ -1163,6 +1229,7 @@ public class Cases {
         "ep_kotlin": [{"adapter": "kotlin", "value": "probe.Ok"}],
         "ep_ok": ["probe.Ok"],
         "case_methodReference": ["probe.Cases::methodReference"],
+        "case_boundReference": ["probe.Cases::boundReference"],
         "case_control": ["probe.Cases::control"],
     });
     for (case, _) in cases {
@@ -1214,6 +1281,24 @@ public class Cases {
     let report = launch(&inputs, "case_control", &jars);
     assert_eq!(report["verdict"], "ran-clean", "{report}");
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    // A bound method reference must link as on real Fabric. It is not relinked to the static
+    // container method (LambdaMetafactory would reject the captured receiver), so its call
+    // stays on the ordinary path and counts.
+    let report = launch(&inputs, "case_boundReference", &jars);
+    assert!(
+        !report.to_string().contains("LambdaConversionException")
+            && !report.to_string().contains("BootstrapMethodError"),
+        "bound method reference failed to link: {report}"
+    );
+    assert_eq!(
+        counted(&report),
+        BTreeMap::from([(
+            "net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl#getEntrypoint()Ljava/lang/Object;"
+                .to_owned(),
+            1
+        )]),
+        "{report}"
+    );
     for (case, why) in cases {
         let report = launch(&inputs, &format!("case_{case}"), &jars);
         assert_eq!(report["verdict"], "refused", "{case}: {report}");
@@ -1233,14 +1318,11 @@ public class Cases {
             .contains("getEntrypoint() of server probe.HiddenAsker: IllegalAccessException"),
         "{report}"
     );
+    // wave-1220 P2: a method reference to `EntrypointContainer::getEntrypoint` links to the same
+    // exact answer as the written-out call (it was counted before): clean, nothing counted.
     let report = launch(&inputs, "case_methodReference", &jars);
-    assert_ne!(report["verdict"], "ran-clean", "{report}");
-    assert!(
-        report
-            .to_string()
-            .contains("getEntrypoint()Ljava/lang/Object;"),
-        "{report}"
-    );
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 }
 
 /// realpack-r6: a resolve-only launch (`DECAF_RESOLVE_ONLY`) writes its report to
@@ -1348,6 +1430,22 @@ fn the_version_classifier_agrees_with_fabrics_parser() {
         "1.0.0-rc..1",
         "1.0.0-r_c",
         "1.0.0+a+b",
+        // wave-1220 P2: texts `SemanticVersionImpl` surely refuses (`string_version_certain`),
+        // the pack's among them (ctov 4.2.2a, Controlify's nested SDL jars).
+        "4.2.2a",
+        "release-3.4.14-7",
+        "1.0 ",
+        " 1",
+        "1.0.",
+        ".1",
+        "-1",
+        "+1",
+        "1.2147483648",
+        "1.0-a_b+x",
+        "1.0-a..b",
+        "1.\t0",
+        "\u{e9}",
+        "1.\u{0663}",
         "",
     ];
     let work = work("version");
@@ -3963,9 +4061,18 @@ public class HashProbe implements ModInitializer {
         ]),
     )
     .unwrap();
-    let rep = launch(&inputs, "main", &[block_jar]);
+    // A declared launch (w1220 P5's default for `run --kind fabric`): the loader settles what the
+    // selected Mixins hook, and this pack selects none, so the static `Blocks`/`Items` reads are
+    // not hooked answers. Only then can the identity answers' own effect on the file epoch be
+    // seen. On `run --kind main` the hooks stay unsettled (`?`) and the first `Blocks.CAMPFIRE`
+    // read marks the root before any `hashCode` runs, which would hide that.
+    let rep = launch_declared(&inputs, &[block_jar]);
     assert_eq!(rep["verdict"], "ran-clean", "{rep}");
     assert_eq!(counted(&rep), BTreeMap::new(), "{rep}");
+    assert_eq!(
+        rep["fabric_boot"]["after_entrypoints"]["root_unknown"], false,
+        "the identity hashCode answers must not advance the file epoch: {rep}"
+    );
 
     let state_jar = work.0.join("hash-state.jar");
     fs::write(

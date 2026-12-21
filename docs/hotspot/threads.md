@@ -659,6 +659,9 @@ N's threads remain alive:
    - Accordingly, **Sunrise never opens Session N+1 and never hits the poison gate**; no
      "one-JVM-per-world" or per-world subprocess architecture is needed. Stage 4's persistent bridge
      session spans the **game process** (§10).
+   - So the embedded owner does **not** tear its workers down at the end of the entrypoint phase:
+     nothing has to quiesce for a session that never comes. The boundary closes attribution windows
+     and the workers stop at game shutdown under the JVM's own daemon rule (§7.6).
 
 ### 4.3 Dispatch-context + attribution-set mod attribution, Mixin plugin hooks & per-thread/per-task refusal windows (B3, M2, M3, M8, M12′, M13′, M15, m1, m10, m17)
 
@@ -1321,7 +1324,8 @@ park and exit timing. **The drain cannot guarantee a complete event history.** A
 past the cutoff, a later tick, or a branch on a counted poll can still change per-mod results.
 A refusal published before close is attributed normally. After close, the old session's ledger
 records late events. The launcher's `fold_late_events` snapshot adds the failures it sees under
-the separate `bridge: hotspot: late mod-thread event: …` count key. Events arriving after that
+the separate `bridge: hotspot: late mod-thread event (<owners>): …` count key (the bare
+`… event: …` form when the event has no owner). Events arriving after that
 snapshot stay in the old ledger and never appear in the returned report. Consequently the
 affected stages, keys and frequencies can still vary across this boundary. The unjoined work
 remains counted and blocks JVM reuse.
@@ -1405,6 +1409,108 @@ mods:
   `PlatformDependent#{isWindows, isJ9Jvm, newMpscQueue}`, `Runtime#maxMemory` (`calls-r3`), and
   `System#setProperty` (`c2me-fabric-opts-natives-math`) also taint or refuse during Mixin selection.
 
+### 7.6 Embedded owner: the entrypoint boundary is not a session end
+
+Integration 1220's live gate refused all 198 jars at the 60 s start deadline. The embedded start
+(`embed::start_prepared`, the Sunrise owner) used to run the multi-session teardown right after the
+entrypoint report: `shutdownNow` on every pool, then certified termination before handing the host
+out. Distant Horizons' `DhLogger.runTickerLoop` catches `Exception` (so `InterruptedException` too)
+and loops, so that teardown never certified and the owner waited out the whole start budget. The
+teardown only exists to make the JVM reusable for Session N+1, and the embedded owner never opens one
+(§4.2 item 3; `Vm::create` also refuses a second JVM in the process).
+
+**Rule (coordinator ruling, wave 1220):**
+
+1. **The boundary closes attribution windows only.** `finish_window` runs as before: admission
+   closes, the bounded drain runs, and every unobserved worker is **counted** (`mod thread outlived
+   session`, `mod thread not joined`, delayed or periodic tasks), poisoning the JVM. `seal_report`
+   cuts the report there, the same cut the CLI makes. Nothing is shut down or interrupted at the
+   boundary.
+2. **Supervised work runs on for the game's lifetime**, as on real Fabric. Admission stays closed:
+   a new thread, pool, `Timer`, common pool or task after the boundary is **refused** (a counted,
+   attributed `Refused`, see "Admission after the boundary" below). Worker events after the
+   boundary go to the session's late ledger, stay attributed to their mods, and reach the game's
+   host at every `Session::hand_over` under `bridge: hotspot: late mod-thread event (<owners>): …`,
+   so the host, which keeps only keys, still attributes them per mod.
+3. **Shutdown happens when the session closes** (`Installation::drop` of an embedded installation →
+   `bridge::owner_shutdown::shutdown_threads` → `ModThreads.shutdownSession`), within the existing
+   close budget (`DEFAULT_DRAIN_NANOS`, 1 s; the native drain of at most 250 ms is taken from what
+   is left of that second, not added to it, so after a slow pool stop it can be 0 ms and a worker
+   still in a native fails the shutdown as a supervision error), ahead of
+   `Vm::destroy`'s unchanged five seconds:
+   - a logically daemon worker is **abandoned**, as `System.exit` and `DestroyJavaVM` abandon daemon
+     threads: its pool is neither shut down nor interrupted;
+   - a pool that was quiescent at the boundary is shut down and must certify, exactly as `teardown`
+     requires (its workers have had no task since, so they stop on the interrupt). A failure is a
+     supervision error and poisons the JVM. If any of its live workers is not logically daemon (an
+     idle core worker of a never-shut-down default-factory pool), the real JVM would wait for it at
+     exit, so it is also counted as a survivor (`outlived shutdown`, `idle pool worker` in the note);
+   - a pool with a non-daemon worker, or one whose daemon flag is unproven (§5.1), is shut down and
+     awaited;
+   - a raw thread is **never interrupted**;
+   - every non-daemon worker that outlives the budget is counted (`hotspot#mod thread outlived
+     shutdown()V`, attributed) and named in the note `Session::close` returns, which the Sunrise
+     owner logs and `decaf-hotspot ticks` reports as `mod_threads_at_shutdown`.
+
+   Each such survivor was already counted at the boundary (it was alive and unobserved there, or it
+   is an idle worker of a quiescent pool, which stops or fails certification). So the game's report,
+   written at `SERVER_STOPPING` before shutdown, already holds it.
+4. **The CLI and `bridge::scope` are unchanged.** `decaf-hotspot run` keeps `teardown(sid, true)`
+   (quiescent pools only), and multi-session test binaries keep the certified-reuse teardown.
+
+This is not the single-launch exception: the boundary still counts every unobserved worker, the JVM
+is still poisoned for reuse, nothing the CLI would count is reported clean, and neither the shutdown
+guard nor any budget changed.
+
+**Admission after the boundary (review P1-1).** Admission closes at the boundary and never reopens
+on that session. Afterwards, a `Thread#start`, a `ThreadPoolExecutor`/`Executors.new*`
+construction, a `Timer`, the first `ForkJoinPool.commonPool()` use, a `submit`/`execute`/`schedule*`,
+a `CompletableFuture.*Async`, a dependent stage on a tracked future, or a discarded `runAsync` is
+**refused**. This applies to a tick listener, a class initializer first reached in one, or a live
+worker. The refusal is `Refused("mod thread admission closed at the entrypoint boundary (<owners>):
+<member>")`: counted like every `Refused`, recorded in the dispatch window's refusals (or, on a bound
+worker, in the owner's late ledger), and moved into the game's host at the next `Session::hand_over`.
+Real JDK 25 accepts every one of these calls, and it cannot answer most of them with
+`RejectedExecutionException` at all. So Decaf never answers with that exception: a mod that catches
+it would run on, uncounted.
+
+How it works:
+* `ModThreads.admit` checks lock-free before any side effect, so no cap slot is taken and no pool or
+  thread object is made.
+* The in-lock `checkAccepting` only decides, by throwing a private marker. That matters only in the
+  race with `finishWindow` closing admission.
+* The method that took `STATE_LOCK` turns the marker into the `Refused` once the lock is released.
+  A `Refused` logs through JNI, which `STATE_LOCK` never covers (§7.3).
+
+Running the work as real Fabric would (new task windows on a closed ledger) is a later design
+question.
+
+**Documented follow-ups (review P2-1, P3-1, P3-3), unchanged on purpose:**
+* **Raw non-daemon threads get no grace at shutdown.** A live one is counted `outlived shutdown` at
+  once, where the real JVM would wait for it.
+* **`shutdownNow` interrupts running tasks of non-daemon pools.** The real JVM never interrupts. Those
+  pools were already counted at the boundary.
+* **Pre-boundary periodic or queued tasks die at their first post-boundary run.** They fail with
+  `IllegalStateException("unadmitted task window")`, and `ScheduledThreadPoolExecutor` then
+  suppresses their later runs. They were counted at schedule time or at the boundary.
+* **Session `Timer`s are cancelled at shutdown.** The daemon rule above says abandon; the Timer thread
+  was counted at the boundary.
+
+Everything in this list happens after the report cut and is counted.
+
+Tests:
+* `threads_close_monitors::embedded_worker_cutoff_and_close`:
+  * `ticker`: a DH-shaped daemon ticker;
+  * `nondaemon`: the same ticker with a non-daemon factory, plus a non-daemon raw ticker;
+  * `late`: a worker that counts after the boundary, landing in the host under its owners' key;
+  * `admission`: a thread start, a pool construction, a submission to a pre-boundary pool and a
+    first common-pool use after the boundary. Each gives one counted refusal with no cap slot kept,
+    and moves one host key naming the owner;
+  * `idle`: a quiescent default-factory pool with a live idle worker, counted `outlived shutdown`
+    and named in the note.
+* `fabric_entrypoints::worker_reporting_in_cli_and_fabric_start`: the CLI and the embedded start on
+  the same jar.
+
 ---
 
 ## 8. Measured counts in `settled-198` and `realpack-200` (M5)
@@ -1420,7 +1526,7 @@ sandbox (`--snapshot decaf-dev`) under `unshare -rn`, `DECAF_JVM_PROFILE=lowmem`
 |---|---:|---:|---:|---:|---|---|
 | `java/lang/Thread#start()V` | 3 | 3 | 3 | 0 | `c2me-fabric` (Mixin selection) | Start count cleared (file epoch stays clean); replaced by deterministic `outlived session` count at window end (**pack permanently non-clean — M7**) |
 | `java/util/concurrent/ThreadPoolExecutor#execute(Ljava/lang/Runnable;)V` | 2 | 2 | 2 | 0 | `distanthorizons` (Mixin selection) | Start count cleared alongside `setPriority` (file epoch stays clean, unblocking Kiwi); replaced by deterministic `outlived session` count at window end (**pack permanently non-clean — M7**) |
-| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; both refuse on placeholder today) | `CompletableFuture` count replaced by deterministic `not joined` count (B1′); **both mods remain failed** via §4.3 dispatch-context off-thread attribution (`cicada` → `FabricLoader.getEntrypoints`; `prickle` → `DetectedVersion` + `URL#openConnection`) |
+| `java/util/concurrent/CompletableFuture#runAsync(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;` | 2 | 2 | 0 | 2 | `cicada` (1), `prickle` (1) (entrypoints; both refuse on placeholder today) | `CompletableFuture` count replaced by deterministic `not joined` count (B1′); **both mods remain failed** via §4.3 dispatch-context off-thread attribution (`cicada` → `FabricLoader.getEntrypoints`; `prickle` → `DetectedVersion` + `URL#openConnection`). Both call sites drop the future (`runAsync(..)` then `pop`). Since wave 1220 (P7) a discarded submission to a real supervised pool runs the task with no `runAsync` count (bridge.md, "No placeholder"). Before that, production linked the discarded site as COUNT and refused, because the inline proof exists only with test hooks. Both tasks then reach a worker `Bridge` crossing and `URL#openConnection` (cicada through `JsonSource.fromUrl`), so both still fail, now on their real cause. |
 | `java/util/concurrent/CompletableFuture#supplyAsync(Ljava/util/function/Supplier;)Ljava/util/concurrent/CompletableFuture;` | 1 | 1 | 0 | 1 | `better-stats` (1) (entrypoint; refuses on placeholder today) | `CompletableFuture` count cleared via `launchCommonPool()` (replaced by deterministic `not joined` count, and pre-blocking `state()` poll counts once per future, file-inert, returning real `State` per **B1‴, M19**); worker hits `DatagramSocket` / `NetworkInterface` counts attributed to `better-stats` |
 | *(Game-model key, not JDK threads)* `net/minecraft/util/Util#backgroundExecutor()Lnet/minecraft/TracingExecutor;` | 1 | 1 | 0 | 1 | `base192` entrypoint | Owned by game-models lane |
 
@@ -1913,6 +2019,10 @@ with multi-session reuse tests.
     in the calls lane).
   - `cicada` and `prickle`: `CompletableFuture#runAsync` count drops to 0 (replaced by `not joined`),
     **and both mods remain refused/failed** via attribution-set off-thread attribution (**B3, M2, M13**).
+    Both drop the returned future. Production reached that only from wave 1220 (P7): earlier,
+    `Rewrite.discardRun` turned the discarded GUARD site into COUNT, and the only exemption was the
+    test-hook `InlineExecutor`, so the submission counted and refused. Now a discarded submission to a
+    supervised pool runs as an owned, attributed task (bridge.md, "No placeholder").
   - `better-stats`: `CompletableFuture#supplyAsync` count drops to 0 (replaced by `not joined` +
     once-per-future pre-blocking `state()` poll count per **B1‴**, file-inert, returning real
     `State` per **M19**); worker counts attributed to `better-stats`.

@@ -55,6 +55,9 @@ import java.util.zip.ZipFile;
  * <li>{@code builtin ID VERSION}: a selected mod Decaf's host supplies: {@code minecraft},
  *     {@code java}, {@code fabricloader}, and a mod whose selected parents include
  *     {@code fabricloader} (its nested MixinExtras);
+ * <li>{@code builtin-file ID FILE}: after the {@code builtin} line of that nested mod, the copy
+ *     Fabric's own {@code ModCandidateImpl.copyToDir} extracts under {@code out} (wave-1220 P2:
+ *     its container's root, as for any nested jar);
  * <li>{@code dependency ID KIND TARGET RANGES}: one dependency of the builtin {@code ID} as
  *     Fabric's selected candidate has it ({@code KIND} its key, {@code RANGES} its version
  *     predicates joined by {@code " || "}), so the caller can check the builtins are the real
@@ -292,6 +295,15 @@ public final class RealResolver {
             List<Object> parents = selectedParents(c, parentMods, getId, chosen);
             if ((Boolean) isBuiltin.invoke(c) || c == fabricLoader || parents.contains(fabricLoader)) {
                 line(answer, "builtin", id, version);
+                // wave-1220 P2: the loader's own nested jar (MixinExtras) is extracted like any
+                // other: `FabricLoaderImpl.setup` copies it into `processedMods` with
+                // `copyToDir`, and its container's root is that copy. Same call, so the same
+                // file name.
+                if (c != fabricLoader && !(Boolean) isBuiltin.invoke(c)) {
+                    Path dir = Files.createDirectories(out.resolve("builtin").resolve(Integer.toString(extracted++)));
+                    Path file = (Path) copyToDir.invoke(c, dir, false);
+                    line(answer, "builtin-file", id, file.toAbsolutePath().toString());
+                }
                 for (Object dependency : (Collection<?>) getDependencies.invoke(c)) {
                     List<String> ranges = new ArrayList<>();
                     for (Object range : (Collection<?>) requirements.invoke(dependency)) ranges.add(range.toString());

@@ -269,6 +269,8 @@ pub fn refused_in_chain(text: &str) -> bool {
 /// session and shuts down its reaper, but cannot clear the Java command roots.
 pub struct Session {
     installation: Option<bridge::Embedded>,
+    /// The bridge session's id, for its shutdown note after [`Self::close`].
+    session_id: u64,
     moved: Moved,
     /// The empty host the session holds while its own is out ([`Self::hand_over`]), kept for
     /// the next hand-over: a new `StdHost` is a few hundred fields and maps to build and drop.
@@ -388,11 +390,13 @@ pub(crate) fn prepare_fabric_with_config(
     let selected_roots = selection.0.roots.iter().map(|(index, ..)| *index).collect();
     let game_classes = facts.minecraft_classes();
     let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
+    let game_jar = crate::loader::builtin_roots::server_game_jar(&facts);
     let (jar, mut host, plan) = fabric::prepare(
         launch.jars,
         launch.kind,
         &game_classes,
         loader_exact,
+        game_jar,
         selection.0,
         config,
     )?;
@@ -458,6 +462,7 @@ pub fn start_prepared(
         bridge::open_embedded(env, bridge::State::try_new(host, read)?, start_deadline)?;
     let mut session = Session {
         installation: Some(installation),
+        session_id: bridge::active_session_id(),
         moved: Moved::default(),
         spare: None,
         _plan: plan,
@@ -465,7 +470,17 @@ pub fn start_prepared(
     let plan = &mut session._plan;
     let body = (|| -> Result<_, String> {
         let jfacts = env.new_string(facts).map_err(|e| e.to_string())?;
-        plan.open(env, &jfacts)?;
+        let opened = plan.open(env, &jfacts);
+        // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
+        // registrations, held across selection, are accounted now (this path settles no Mixin
+        // hooks, so every game member stays hooked).
+        bridge::try_with(|s| {
+            let mut context = s.backend.model_context();
+            context.apply_deferred_file_epoch();
+            context.account_pending_registration_effects();
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        opened?;
 
         let mut ran = 0;
         let mut failures = std::mem::take(&mut plan.bootstrap_failures);
@@ -531,15 +546,20 @@ pub fn start_prepared(
         crate::scale::trim_malloc();
         // Seal just the worker window. Dispatch and its pinned Java listeners
         // stay installed. Never wait for workers while borrowing bridge state.
+        // The entrypoint boundary closes attribution windows only (threads.md
+        // §7.6): finish_window counts every worker unobserved here, and the
+        // report is cut, but nothing is torn down. This is the process's only
+        // session, so no pool has to quiesce for a later one; the workers keep
+        // running, supervised, until `Session::close` stops them at shutdown.
         bridge::finish_window(env)?;
         let sid = bridge::try_with(|state| {
             bridge::seal_report(state, &mut failures);
             state.session_id
         })
         .map_err(|fail| format!("bridge session: {fail:?}"))?;
-        bridge::teardown_threads(env, sid, false)?;
         // seal_report appended only refusals. One late event may have
         // several owners, each with a separate failure but one shared count.
+        // Later ones reach the host through `hand_over` (`drain_counts`).
         causes.resize(failures.len(), FailureCause::Refused);
         for event in bridge::session_late_events(sid) {
             bridge::append_failures(&mut failures, &event);
@@ -701,15 +721,21 @@ impl Session {
     /// session's state is stored and dropped with its global references, Java's handle table is
     /// reset, and the bridge's Java side (its reaper) is shut down. Whatever host is in the
     /// session is dropped with it.
-    pub fn close(&mut self, env: &mut JNIEnv<'_>) {
-        let Some(installation) = self.installation.take() else {
-            return;
-        };
+    ///
+    /// This is also where the session's supervised workers stop (threads.md §7.6,
+    /// `bridge::owner_shutdown`), within [`bridge::owner_shutdown::SHUTDOWN_BUDGET`]: daemon
+    /// workers are abandoned as the JVM abandons them, the rest are shut down, and a non-daemon
+    /// worker that outlives the budget is counted. The answer is what that left running, or why
+    /// it failed, for the embedder's log: `None` when nothing had to be left, and on a second
+    /// call.
+    pub fn close(&mut self, env: &mut JNIEnv<'_>) -> Option<String> {
+        let installation = self.installation.take()?;
         commands::forget(env);
         drop(installation);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+        bridge::owner_shutdown::shutdown_note(self.session_id)
     }
 }
 
@@ -881,6 +907,15 @@ pub enum ServerBoundary {
     },
     /// After all logout listeners, even when no listener was registered.
     PlayerLeft(u128),
+    /// A player was cloned into a new `ServerPlayer` (`PlayerList#respawn`), from life `from` to
+    /// life `to` (`(session, life)`, the façade's counts), `death` unless it was the End exit:
+    /// Fabric's attachment transfer runs here (`bridge::player_cloned`), once per clone.
+    PlayerCloned {
+        uuid: u128,
+        from: (u32, u32),
+        to: (u32, u32),
+        death: bool,
+    },
     EndIntegrated,
 }
 
@@ -896,6 +931,12 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
         // level class and then retry the update on the same attached thread.
         ServerBoundary::Levels(levels) => bridge::set_server_levels(env, levels.as_deref()),
         ServerBoundary::BeforeStopped { levels, .. } => {
+            // `stopServer` saved and removed every player before `SERVER_STOPPED`
+            // (`PlayerList#removeAll`): their attachments' save points. If the state can't be
+            // entered here (no session, or a re-entrant borrow), the lives stay unretired and
+            // `drop_attachment_lives` counts them when the server's state is released
+            // (`end_server`, `release_server_models`); the stop itself goes on as before.
+            let _ = bridge::try_with(|state| state.attachments_server_stopping());
             bridge::begin_server_stopped(env, levels.as_deref())
         }
         ServerBoundary::FailedBeforeStart { .. } => bridge::begin_failed_server_stopped(env),
@@ -903,6 +944,12 @@ pub fn server_boundary(env: &mut JNIEnv<'_>, edge: ServerBoundary) -> Result<(),
             state.player_left(uuid);
         })
         .map_err(|fail| format!("bridge session: {fail:?}")),
+        ServerBoundary::PlayerCloned {
+            uuid,
+            from,
+            to,
+            death,
+        } => bridge::player_cloned(env, uuid, from, to, death),
         ServerBoundary::EndIntegrated => {
             let released = bridge::try_with(|state| state.end_server());
             commands::forget(env);
@@ -930,6 +977,7 @@ fn run_batch<'a>(
     let mut listeners = listeners.into_iter().peekable();
     let server = server_class(firing, listeners.peek().is_some());
     let mut stopped = false;
+    let mut noted = false;
     listeners
         .map(|listener| {
             if stopped {
@@ -943,6 +991,13 @@ fn run_batch<'a>(
                     "listener for {} not dispatched (not an event Decaf runs on HotSpot)",
                     listener.source
                 )));
+            }
+            // w1220 P5 re-check 2 (R2-P2-1): once per firing, before its first listener runs,
+            // the firing is a hooked answer: the game code that reaches it on a real server
+            // may be woven, and the host built the listener's objects without it.
+            if !std::mem::replace(&mut noted, true) {
+                let event = firing.event;
+                let _ = bridge::try_with(|state| state.note_firing_hooks(event));
             }
             // A panic in one listener's crossing fails that listener, counted, and the batch
             // goes on: the listeners before it keep what they answered (H10 in-game r4 review
@@ -1593,6 +1648,56 @@ mod tests {
             [(format!("bridge: hotspot: {why}"), 1)],
             "{counted:?}"
         );
+    }
+
+    /// w1220 P5 re-check 2 (R2-P2-1): a firing whose listener runs sets the file epoch, the
+    /// firing as its cause, when some selected Mixin may hook game code (`changes` `None`:
+    /// never settled), and leaves the root known when the selection targets no game class.
+    /// A firing that runs no listener notes nothing. Revert: dropping the note in `run_batch`
+    /// leaves the first case's root known.
+    #[test]
+    fn a_firing_that_runs_a_listener_is_a_hooked_answer() {
+        let cause = |changes: Option<Vec<String>>, listeners: usize| {
+            let _installing = bridge::installing();
+            let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
+            let mut state =
+                bridge::State::try_new(StdHost::default().with_real_fabric_selection(), facts)
+                    .unwrap();
+            state
+                .backend
+                .model_context()
+                .settle_game_mixin_hooks(changes);
+            let _installation = bridge::install(state);
+            let event = GameEvent::ServerTickStart;
+            let listeners: Vec<_> = (0..listeners)
+                .map(|_| {
+                    GameListener::fabric_in_jvm(event, horizon_native_java::Value::Int(0)).unwrap()
+                })
+                .collect();
+            let mut firing = EventFiring::new(
+                event,
+                std::sync::Arc::default(),
+                horizon_native_java::events::EventContext::default(),
+            );
+            bridge::admitted(|| {
+                let outcomes = run_batch(&listeners, &mut firing, |_, _| Ok(Decided::Nothing));
+                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+                bridge::try_with(|state| match state.backend.model_context().file_epoch() {
+                    (false, _) => None,
+                    (true, cause) => Some(
+                        cause.map_or_else(String::new, |(m, _)| format!("{}#{}", m.owner, m.name)),
+                    ),
+                })
+                .unwrap()
+            })
+        };
+        assert_eq!(
+            cause(None, 2).as_deref(),
+            Some("net/minecraft/server/MinecraftServer#<firing ServerTickStart>"),
+            "a firing under unsettled hooks"
+        );
+        assert_eq!(cause(Some(Vec::new()), 2), None, "no game target at all");
+        assert_eq!(cause(None, 0), None, "no listener ran");
     }
 
     /// H10 in-game round 2: a class initializer refused in one entrypoint fails every later

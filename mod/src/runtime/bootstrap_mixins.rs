@@ -437,10 +437,22 @@ pub fn run_bootstrap_injectors(
 }
 
 /// Bootstrap a complete list of already selected Fabric providers.
+///
+/// w1220 P5 re-check (R-P1-1): this is the HotSpot embedder's pass, over the mods real Fabric
+/// selected. Real Fabric runs these callbacks in `Bootstrap.bootStrap()`, after Knot's Mixin
+/// selection, so every game member a callback reaches is the woven one: a host answer for it
+/// skipped whatever handlers a selected Mixin put there. Each unit's host therefore enforces
+/// the hooked-answer rule from here on ([`StdHost::enforce_game_mixin_hooks`];
+/// `game_mixin_hooks.rs`). Until the embedder settles the hooks they are unknown, so an
+/// uncounted game answer in the pass sets the file epoch, which the embedder then holds past
+/// its own selection (`StdHost::defer_file_epoch_past_selection`) like a counted callback's.
 pub fn run_selected_bootstrap_injectors(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
 ) -> Vec<String> {
+    for unit in units.iter_mut() {
+        unit.host.enforce_game_mixin_hooks();
+    }
     run_bootstrap(units, budget, false)
 }
 
@@ -479,11 +491,16 @@ fn run_bootstrap(
             && !unordered
             && owners_by_target[&entry.plan.target.owner].len() == 1
     });
+    // w1220 P5 review (P1-1): a callback counted instead of run is code real Fabric runs in
+    // `Bootstrap.bootStrap()`, before any mod entrypoint, with unknown file effects: each one
+    // sets the file epoch, with the callback as its cause (`game_mixin_hooks.rs`).
     for entry in counted {
-        units[entry.unit].host.unknown_host_calls.count(format!(
+        let host = &mut *units[entry.unit].host;
+        host.unknown_host_calls.count(format!(
             "{}#{}",
             entry.plan.target.owner, entry.plan.target.name
         ));
+        host.set_file_epoch(&entry.plan.callback, OperandTier::Other);
     }
     // The global finish order; stable, so one class's callbacks keep Mixin's apply order and one
     // mod's callbacks on several hosts run in unit order.
@@ -530,6 +547,9 @@ fn run_bootstrap(
                 unit.host.unknown_host_calls.count(
                     "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
                 );
+                // w1220 P5 review (P1-1): the rest of the callback did not run.
+                unit.host
+                    .set_file_epoch(&entry.plan.callback, OperandTier::Other);
             } else {
                 return vec![format!("{site}: {error}")];
             }
@@ -539,6 +559,9 @@ fn run_bootstrap(
                 "{}#{} <registration after BuiltInRegistries.freeze()>",
                 entry.plan.target.owner, entry.plan.target.name
             ));
+            // w1220 P5 review (P1-1): which game it is decides what ran; not modelled.
+            unit.host
+                .set_file_epoch(&entry.plan.callback, OperandTier::Other);
         }
     }
     Vec::new()

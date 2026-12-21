@@ -1631,6 +1631,52 @@ pub fn split_method(desc: &str) -> (Vec<String>, String) {
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// While held, [`Facts::read`] caches under `<dir>/facts` rather than the shared
+/// `~/.cache/decaf/hotspot/facts`, and `DECAF_FACTS_CACHE` is unset. Holds [`ENV_LOCK`];
+/// restores both variables on drop. For tests that read facts files they wrote themselves, so
+/// no other test's cache entries can answer for them.
+#[cfg(test)]
+pub(crate) struct PrivateFactsCache {
+    _env: std::sync::MutexGuard<'static, ()>,
+    cache_dir: Option<std::ffi::OsString>,
+    facts_cache: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl PrivateFactsCache {
+    pub(crate) fn under(dir: &Path) -> Self {
+        // A test that panicked while holding the lock leaves nothing half-set (drop restores).
+        let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let held = Self {
+            _env: env,
+            cache_dir: std::env::var_os("DECAF_CACHE_DIR"),
+            facts_cache: std::env::var_os("DECAF_FACTS_CACHE"),
+        };
+        // SAFETY: serialized by `ENV_LOCK` across the tests that set these variables.
+        unsafe {
+            std::env::remove_var("DECAF_FACTS_CACHE");
+            std::env::set_var("DECAF_CACHE_DIR", dir);
+        }
+        held
+    }
+}
+
+#[cfg(test)]
+impl Drop for PrivateFactsCache {
+    fn drop(&mut self) {
+        // SAFETY: still serialized by the held `ENV_LOCK` guard (dropped after this body).
+        unsafe {
+            match self.cache_dir.take() {
+                Some(v) => std::env::set_var("DECAF_CACHE_DIR", v),
+                None => std::env::remove_var("DECAF_CACHE_DIR"),
+            }
+            if let Some(v) = self.facts_cache.take() {
+                std::env::set_var("DECAF_FACTS_CACHE", v);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

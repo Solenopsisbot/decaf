@@ -1460,6 +1460,17 @@ public class ModClassLoader extends URLClassLoader {
         return tweaks.mayPlan(e) ? tweaks.plan(caller, e) : null;
     }
 
+    /**
+     * wave-1220 P2: the implementation handle a {@code LambdaMetafactory} site at {@code idi}
+     * links to in place of its own, or null to keep its own. Asked only for a site the sandbox
+     * pass left alone. {@code FabricClassLoader} links a method reference to an entrypoint
+     * container's methods ({@code EntrypointContainer::getEntrypoint}) to the runtime methods it
+     * rewrites the same call to.
+     */
+    protected DirectMethodHandleDesc lambdaImplementation(InvokeDynamicInstruction idi) {
+        return null;
+    }
+
     static boolean isLambda(InvokeDynamicInstruction idi) {
         DirectMethodHandleDesc bsm = idi.bootstrapMethod();
         return bsm.owner().descriptorString().equals("Ljava/lang/invoke/LambdaMetafactory;")
@@ -1914,7 +1925,19 @@ public class ModClassLoader extends URLClassLoader {
                 return;
             }
             List<ConstantDesc> args = new ArrayList<>(idi.bootstrapArgs());
-            args.add(sandboxPass.lambda(idi, args, enumTargets));
+            String target = sandboxPass.lambda(idi, args, enumTargets);
+            // wave-1220 P2: a subclass may link a method reference the sandbox left alone to a
+            // runtime method of its own, as it rewrites the same call written as an invoke
+            // ({@link #lambdaImplementation}). The site then records the original target, as a
+            // sandbox forwarder's does.
+            DirectMethodHandleDesc swapped = target.isEmpty() ? lambdaImplementation(idi) : null;
+            if (swapped != null) {
+                DirectMethodHandleDesc old = (DirectMethodHandleDesc) args.get(1);
+                String owner = old.owner().descriptorString();
+                target = owner.substring(1, owner.length() - 1) + "#" + old.methodName() + old.lookupDescriptor();
+                args.set(1, swapped);
+            }
+            args.add(target);
             args.add(source);
             args.add(siteOffset);
             args.add(idi.bootstrapMethod().methodName().equals("altMetafactory") ? "alt"

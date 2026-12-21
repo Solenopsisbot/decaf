@@ -234,7 +234,8 @@ fn small_int(code: &mut &[u8]) -> Option<usize> {
 
 /// Whether a selected Mixin targets a class: the pack map
 /// ([`StdHost::pack_mixin_configs`]) or the runtime's own selection
-/// (`has_mixin_for_target`), which every launch path fills. A property
+/// (`Runtime::mixin_woven_into`, which counts a selected Mixin Decaf
+/// cannot run), which every launch path fills. A property
 /// source on such a class may have a different initializer, a `@Mutable`
 /// shadow or an injected interface, so it is never read as declared.
 pub(super) type Mixed<'a> = &'a dyn Fn(&str) -> bool;
@@ -283,7 +284,7 @@ fn declaration_fields(
                 .find(|m| m.name == call.name && m.descriptor == OVERRIDE)?;
             fields = declaration_fields(host, mixed, classes, depth + 1, inherited)?;
         } else if call.owner == TURTLE_EGG {
-            fields = inherited_eggs(host)?;
+            fields = inherited_eggs(host, mixed)?;
         } else if let Some(base) =
             bases::base(&call.owner).filter(|base| !base.properties.is_empty())
         {
@@ -453,16 +454,22 @@ fn foreign_source(host: &StdHost, mixed: Mixed<'_>, field: &MethodRef) -> Option
 
 const TURTLE_EGG: &str = "net/minecraft/world/level/block/TurtleEggBlock";
 
-fn inherited_eggs(host: &StdHost) -> Option<Vec<PropertySource>> {
+/// TurtleEggBlock's two fields, read the way a mod's getstatic is
+/// ([`bases::alias`]): neither the class nor BlockStateProperties mixed.
+fn inherited_eggs(host: &StdHost, mixed: Mixed<'_>) -> Option<Vec<PropertySource>> {
     ["HATCH", "EGGS"]
         .into_iter()
         .map(|name| {
-            host.block_property_alias(&MethodRef {
-                owner: TURTLE_EGG.into(),
-                name: name.into(),
-                descriptor: "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;"
-                    .into(),
-            })
+            bases::alias(
+                host,
+                mixed,
+                &MethodRef {
+                    owner: TURTLE_EGG.into(),
+                    name: name.into(),
+                    descriptor:
+                        "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;".into(),
+                },
+            )
             .map(PropertySource::Captured)
         })
         .collect()
@@ -473,7 +480,10 @@ const FENCE: &str = "net/minecraft/world/level/block/FenceBlock";
 // sets these same five fields false before registering its default.
 const FENCE_FIELDS: [&str; 5] = ["NORTH", "EAST", "WEST", "SOUTH", "WATERLOGGED"];
 
-fn inherited_fence(host: &StdHost) -> Option<Vec<PropertySource>> {
+/// FenceBlock's five fields, read the way a mod's getstatic is
+/// ([`bases::alias`]): FenceBlock, CrossCollisionBlock, PipeBlock (for the
+/// cardinal four) and BlockStateProperties all unmixed.
+fn inherited_fence(host: &StdHost, mixed: Mixed<'_>) -> Option<Vec<PropertySource>> {
     FENCE_FIELDS
         .into_iter()
         .map(|name| {
@@ -483,8 +493,7 @@ fn inherited_fence(host: &StdHost) -> Option<Vec<PropertySource>> {
                 descriptor: "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;"
                     .into(),
             };
-            host.block_property_alias(&field)
-                .map(PropertySource::Captured)
+            bases::alias(host, mixed, &field).map(PropertySource::Captured)
         })
         .collect()
 }
@@ -560,14 +569,21 @@ impl HostContext<'_, '_> {
     /// change its declared statics or `getstatic` resolution through it
     /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`]). A duck
     /// Mixin adding a fieldless interface and methods keeps them.
+    ///
+    /// BlockStateProperties is also mixed when a Mixin on a class its
+    /// `<clinit>` builds values from may change them
+    /// ([`bases::keeps_property_values`]).
     pub(super) fn mixed_sources(&self) -> impl Fn(&str) -> bool + '_ {
         move |class| {
             if !self.runtime.host.pack_mixin_configs(class).is_empty() {
                 return true;
             }
+            if class == PROPERTIES && self.property_values_mixed() {
+                return true;
+            }
             let selected = self.runtime.selected_mixins_targeting(class);
             if selected.is_empty() {
-                return self.runtime.has_mixin_for_target(class);
+                return self.runtime.mixin_woven_into(class);
             }
             let lookup = |name: &str| self.runtime.class(name);
             // What the class's <clinit> runs of itself: pinned for the game
@@ -587,6 +603,23 @@ impl HostContext<'_, '_> {
                     .keeps_declared_statics(&lookup, &reach)
             })
         }
+    }
+
+    /// Whether a Mixin on a class BlockStateProperties builds its values from
+    /// ([`bases::PROPERTY_VALUE_CLASSES`]) may change those values.
+    fn property_values_mixed(&self) -> bool {
+        let lookup = |name: &str| self.runtime.class(name);
+        bases::PROPERTY_VALUE_CLASSES.iter().any(|&class| {
+            if !self.runtime.host.pack_mixin_configs(class).is_empty() {
+                return true;
+            }
+            let selected = self.runtime.selected_mixins_targeting(class);
+            // An index entry with no class Mixin behind it is not readable here.
+            (selected.is_empty() && self.runtime.mixin_woven_into(class))
+                || selected.iter().any(|mixin| {
+                    !bases::keeps_property_values(&crate::runtime::mixin_handlers::summarize(mixin, &lookup))
+                })
+        })
     }
 
     pub fn block_declaration(
@@ -624,7 +657,7 @@ impl HostContext<'_, '_> {
         while class != ctor.owner {
             if classes.len() >= 32
                 || class.starts_with("net/minecraft/")
-                || self.runtime.has_mixin_for_target(class)
+                || self.runtime.mixin_woven_into(class)
             {
                 return None;
             }
@@ -635,7 +668,7 @@ impl HostContext<'_, '_> {
                     .meta
                     .interfaces
                     .iter()
-                    .any(|iface| self.runtime.has_mixin_for_target(iface))
+                    .any(|iface| self.runtime.mixin_woven_into(iface))
             {
                 return None;
             }
@@ -668,7 +701,7 @@ impl HostContext<'_, '_> {
             if classes.is_empty() || selected.is_some() {
                 return None;
             }
-            inherited_fence(self.runtime.host)?
+            inherited_fence(self.runtime.host, mixed)?
         } else {
             let (depth, method) = selected?;
             declaration_fields(self.runtime.host, mixed, &classes, depth, method)?
@@ -1782,6 +1815,35 @@ mod tests {
     }
 
     #[test]
+    fn verified_block_fence_fields_read_every_class_they_copy_through() {
+        // 26.3 javap: FenceBlock's fields resolve to CrossCollisionBlock's,
+        // whose <clinit> copies the cardinal four from PipeBlock, which
+        // copies them from BlockStateProperties. A selected Mixin on any of
+        // them, seen only by the runtime's selection, refuses.
+        let host = StdHost::new();
+        assert_eq!(inherited_fence(&host, &|_: &str| false).unwrap().len(), 5);
+        for class in [
+            FENCE,
+            "net/minecraft/world/level/block/CrossCollisionBlock",
+            "net/minecraft/world/level/block/PipeBlock",
+            PROPERTIES,
+        ] {
+            assert!(
+                inherited_fence(&host, &|c: &str| c == class).is_none(),
+                "{class}"
+            );
+        }
+        // WATERLOGGED does not pass through PipeBlock.
+        let waterlogged = MethodRef {
+            owner: FENCE.into(),
+            name: "WATERLOGGED".into(),
+            descriptor: "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;".into(),
+        };
+        let pipe = |c: &str| c == "net/minecraft/world/level/block/PipeBlock";
+        assert!(bases::alias(&host, &pipe, &waterlogged).is_some());
+    }
+
+    #[test]
     fn verified_block_turtle_eggs_and_plain_block_defaults() {
         for (base, fields, count) in [
             (TURTLE_EGG, &["HATCH", "EGGS", "LIT"][..], 24),
@@ -1792,7 +1854,7 @@ mod tests {
             let mut declaration = plan(owner, fields);
             declaration.vanilla_base = base.into();
             if base == TURTLE_EGG {
-                declaration.fields = inherited_eggs(&host).unwrap();
+                declaration.fields = inherited_eggs(&host, &pack(&host)).unwrap();
                 declaration
                     .fields
                     .push(PropertySource::Captured(property("LIT")));
@@ -1800,7 +1862,10 @@ mod tests {
                     TURTLE_EGG.into(),
                     vec![("test".into(), true)],
                 )]));
-                assert!(inherited_eggs(&mixed).is_none());
+                assert!(inherited_eggs(&mixed, &pack(&mixed)).is_none());
+                // The runtime's selection alone (the CLI launch) refuses too.
+                assert!(inherited_eggs(&host, &|c: &str| c == TURTLE_EGG).is_none());
+                assert!(inherited_eggs(&host, &|c: &str| c == PROPERTIES).is_none());
             }
             assert!(declaration.finish(
                 &mut host,
@@ -1862,7 +1927,7 @@ mod tests {
             let mut host = StdHost::new();
             let mut declaration = plan(owner, &[]);
             declaration.vanilla_base = FENCE.into();
-            declaration.fields = inherited_fence(&host).unwrap();
+            declaration.fields = inherited_fence(&host, &pack(&host)).unwrap();
             declaration.register_hook = hooked;
             assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
             let block = Value::Host(host.jvm_block_owners[owner].block.clone());
@@ -1897,7 +1962,7 @@ mod tests {
         let mut host = StdHost::new();
         let mut declaration = plan(owner, &[]);
         declaration.vanilla_base = FENCE.into();
-        let inherited = inherited_fence(&host);
+        let inherited = inherited_fence(&host, &pack(&host));
         assert_eq!(inherited.as_ref().map(Vec::len), Some(5));
         declaration.fields = inherited.unwrap();
         assert!(declaration.finish(&mut host, &FENCE_FIELDS.map(property)));
@@ -1937,7 +2002,7 @@ mod tests {
             FENCE.into(),
             vec![("test".into(), true)],
         )]));
-        assert!(inherited_fence(&mixed).is_none());
+        assert!(inherited_fence(&mixed, &pack(&mixed)).is_none());
     }
 
     #[test]

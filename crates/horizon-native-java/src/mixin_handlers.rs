@@ -1032,6 +1032,31 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Whether a mod interface among `roots`, or any of their superinterfaces,
+    /// may declare `name descriptor` (JVMS 5.4.3.3 step 3 and 5.4.3.4: an
+    /// abstract or default method a virtual or interface call can select).
+    /// An unreadable one may. JDK and game interfaces are the host's.
+    fn interface_declares(&mut self, roots: &[String], name: &str, descriptor: &str) -> bool {
+        let mut queue = roots.to_vec();
+        let mut seen = BTreeSet::new();
+        while let Some(iface) = queue.pop() {
+            if seen.len() > 256 {
+                return true;
+            }
+            if !seen.insert(iface.clone()) || jdk(&iface) || game(&iface) {
+                continue;
+            }
+            let Some(file) = self.class(&iface) else {
+                return true;
+            };
+            if file.method(name, descriptor).is_some() {
+                return true;
+            }
+            queue.extend(file.meta.interfaces.iter().cloned());
+        }
+        false
+    }
+
     fn call(
         &mut self,
         mixin: &str,
@@ -1135,7 +1160,19 @@ impl Walk<'_, '_> {
         // Resolve the declaring class (JVMS 5.4.3.3) through the superclass chain.
         let mut current = Some(file);
         let mut hops = 0;
+        // Mod superinterfaces met on the way: one may declare the method the
+        // superclass walk does not find, and a virtual or interface call then
+        // selects mod code (an implementation or a default method).
+        let mut mod_interfaces: Vec<String> = Vec::new();
         while let Some(declaring) = current {
+            mod_interfaces.extend(
+                declaring
+                    .meta
+                    .interfaces
+                    .iter()
+                    .filter(|i| !jdk(i) && !game(i))
+                    .cloned(),
+            );
             if let Some(found) = declaring.method(&callee.name, &callee.descriptor) {
                 let exact = matches!(op, 0xb7 | 0xb8)
                     || found.access & 0x0012 != 0 // private or final
@@ -1164,6 +1201,15 @@ impl Walk<'_, '_> {
             hops += 1;
             let parent = declaring.super_name.clone();
             if !parent.is_empty() && (jdk(&parent) || game(&parent)) && hops <= 32 {
+                if matches!(op, 0xb6 | 0xb9)
+                    && self.interface_declares(&mod_interfaces, &callee.name, &callee.descriptor)
+                {
+                    effects.opaque.insert(format!(
+                        "method {owner}#{}{} may come from a mod interface",
+                        callee.name, callee.descriptor
+                    ));
+                    return;
+                }
                 // Inherited from a game or JDK superclass: the call is that
                 // class's member, recorded above and not followed.
                 effects.calls.insert(CallKey {
@@ -1285,6 +1331,10 @@ pub(crate) mod testing {
         (
             "org/spongepowered/asm/mixin/gen/Accessor.java",
             "package org.spongepowered.asm.mixin.gen; public @interface Accessor { String value() default \"\"; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/gen/Invoker.java",
+            "package org.spongepowered.asm.mixin.gen; public @interface Invoker { String value() default \"\"; }",
         ),
         (
             "org/spongepowered/asm/mixin/injection/At.java",
@@ -1891,5 +1941,59 @@ mod tests {
         let again = summarize("demo/WriteMixin", &lookup);
         assert!(!member(&again, "viaHelper").effects.complete());
         assert!(member(&again, "direct").effects.complete());
+    }
+
+    /// Review (w1220-p3): a virtual or interface call whose method the mod
+    /// type inherits from a mod superinterface runs mod code the walk never
+    /// read. The summary must be incomplete, not "a call to Object".
+    #[test]
+    fn review_p3_inherited_interface_method_is_not_complete() {
+        let mixin = |name: &str, cast: &str| {
+            format!(
+                "package demo;\n\
+                 import org.spongepowered.asm.mixin.*;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 @Mixin(net.minecraft.Target.class)\n\
+                 public abstract class {name} {{\n\
+                   @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                   private void h(Object s, CallbackInfo ci) {{ (({cast}) s).poke(this); }}\n\
+                 }}\n"
+            )
+        };
+        let (via_iface, via_abstract) = (
+            mixin("ViaIface", "SubPoke"),
+            mixin("ViaAbstract", "AbsPoke"),
+        );
+        let Some(classes) = compile(
+            "review-inherited",
+            &[
+                (
+                    "demo/BasePoke.java",
+                    "package demo; public interface BasePoke { void poke(Object o); }",
+                ),
+                (
+                    "demo/SubPoke.java",
+                    "package demo; public interface SubPoke extends BasePoke { }",
+                ),
+                (
+                    "demo/AbsPoke.java",
+                    "package demo; public abstract class AbsPoke implements BasePoke { }",
+                ),
+                ("demo/ViaIface.java", &via_iface),
+                ("demo/ViaAbstract.java", &via_abstract),
+            ],
+        ) else {
+            return;
+        };
+        for mixin in ["demo/ViaIface", "demo/ViaAbstract"] {
+            let s = summary(&classes, mixin);
+            let h = member(&s, "h");
+            assert!(
+                !h.effects.complete(),
+                "{mixin}: an inherited mod interface method is unknown code: {:?}",
+                h.effects
+            );
+        }
     }
 }

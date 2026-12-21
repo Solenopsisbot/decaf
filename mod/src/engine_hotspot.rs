@@ -801,6 +801,12 @@ fn withhold(
     for what in withheld {
         host.note_unknown_game_hook(&format!("hotspot: {what}"));
     }
+    // wave-1220 P2: a mod's write to `Blocks.FIRE`'s Fabric flammable registry is answered
+    // exactly (`fabric_flammable.rs`), but only Fabric's `FireBlockMixin` hooks would read it,
+    // when fire spreads, and Sunrise runs fire without them. Sealing counts each entry held now
+    // once, and (integration 1220a, review P2-1) every write a later listener window makes on
+    // this same host, since the session outlives the start.
+    host.seal_fabric_flammable();
     registered
 }
 
@@ -1158,6 +1164,7 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
             GameEvent::ServerStarting
         }
         embed::ServerBoundary::PlayerLeft(_) => GameEvent::PlayerLeave,
+        embed::ServerBoundary::PlayerCloned { .. } => GameEvent::PlayerCopy,
         _ => GameEvent::ServerStopped,
     };
     let mut firing = EventFiring::new(
@@ -1873,8 +1880,13 @@ fn serve(
             Ok((start, mut session)) => {
                 let shutdown = dispatch(&mut env, start, &mut session, started, inbox);
                 // The installation releases its global references while this thread is
-                // attached, and the bridge's Java side stops.
-                session.close(&mut env);
+                // attached, and the bridge's Java side stops. The pack's supervised workers
+                // stop here too, not after the entrypoints (docs/hotspot/threads.md §7.6):
+                // daemon ones are abandoned as the JVM abandons them, and a non-daemon one that
+                // outlives the shutdown budget is counted and named in the note.
+                if let Some(note) = session.close(&mut env) {
+                    log::warn!("{LOG}: HotSpot mod threads at shutdown: {note}");
+                }
                 shutdown
             }
         }
@@ -2857,7 +2869,20 @@ mod tests {
         );
         assert_eq!(state.jars.len() + state.pack_members.len(), selected);
         let jar = &state.jars[0];
-        assert_eq!(jar.stages_ran + jar.failures.len(), entries);
+        // `failures` also carries one `mod-thread <mod> (<stage>): ...` row per
+        // attributed worker failure, as the CLI's `failed` list does. Those are
+        // not entrypoints, so only the other rows pair with `stages_ran`.
+        let entry_failures = jar
+            .failures
+            .iter()
+            .filter(|f| !f.starts_with("mod-thread "))
+            .count();
+        assert_eq!(
+            jar.stages_ran + entry_failures,
+            entries,
+            "failures: {}",
+            serde_json::json!(&jar.failures)
+        );
         assert_eq!(
             jar.failures.iter().any(|f| f.starts_with("client ")),
             client
@@ -2867,9 +2892,10 @@ mod tests {
             !client
         );
         eprintln!(
-            "Embedded {side}: {selected} roots, {} returned, {} failed, {} unknown, {} registrations",
+            "Embedded {side}: {selected} roots, {} returned, {} failed ({} mod-thread rows), {} unknown, {} registrations",
             jar.stages_ran,
-            jar.failures.len(),
+            entry_failures,
+            jar.failures.len() - entry_failures,
             jar.host.unknown_host_call_count(),
             jar.host.registrations().len()
         );
@@ -3122,6 +3148,12 @@ mod tests {
                                 embed::ServerBoundary::PlayerLeft(uuid) => {
                                     format!("PlayerLeft {uuid}")
                                 }
+                                embed::ServerBoundary::PlayerCloned {
+                                    uuid,
+                                    from,
+                                    to,
+                                    death,
+                                } => format!("PlayerCloned {uuid} {from:?}->{to:?} {death}"),
                                 embed::ServerBoundary::EndIntegrated => "EndIntegrated".to_owned(),
                             };
                             seen.lock().unwrap().push(label);
@@ -3303,6 +3335,58 @@ mod tests {
         );
         shutdown();
         assert_eq!(*log.lock().unwrap(), ["PlayerLeft 42", "shutdown"]);
+    }
+
+    /// Wave 1220 P11: a clone hands each HotSpot jar Fabric's attachment transfer
+    /// (`AttachmentTargetImpl.transfer` at `AFTER_RESPAWN`), from the life before the clone to
+    /// the new one `cloned_life` already counted, and whether it was a death. A player with no
+    /// earlier life in this session (life 0) has nothing to hand over, so no boundary.
+    #[test]
+    fn a_clone_hands_the_attachment_transfer_to_hotspot() {
+        struct NoOriginal;
+        impl crate::attachments::OriginalEntries for NoOriginal {
+            fn entries(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> Result<BTreeMap<String, runtime::neoforge_attachments::StoreEntry>, String>
+            {
+                Ok(BTreeMap::new())
+            }
+        }
+        let _serial = serial();
+        let log = install_mock(Vec::new(), true);
+        let java = crate::HorizonJava::default();
+        {
+            let mut state = java.state.lock().unwrap();
+            state.loaded = true;
+            state.jars.push(pack_jar("cloning.jar", Vec::new()));
+            state.lives.insert(42, (2, 0));
+        }
+        let clone = |death| {
+            java.fire_bridged(
+                None,
+                crate::Lifecycle::Cloned(42, death, &NoOriginal),
+                GameEvent::PlayerCopy,
+                false,
+                runtime::events::EventContext::default(),
+                |_| true,
+            );
+        };
+        clone(true);
+        java.state.lock().unwrap().lives.insert(42, (2, 1));
+        clone(false);
+        java.state.lock().unwrap().lives.insert(42, (2, 2));
+        clone(true);
+        shutdown();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "PlayerCloned 42 (2, 0)->(2, 1) false",
+                "PlayerCloned 42 (2, 1)->(2, 2) true",
+                "shutdown"
+            ]
+        );
     }
 
     /// A firing's listeners run on the owner thread with the pack's host, which comes back with

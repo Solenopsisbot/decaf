@@ -18,13 +18,17 @@
 //!    Decaf's private archive copies). The launch must be `ran-clean` with nothing counted.
 //! 3. `probe.Counted` takes what stays counted: the file system's `provider`, `getFileStore`
 //!    over a jar path, `Class#getProtectionDomain` on a parent shim,
-//!    the origin's `getPaths`, a built-in's `findPath`, a `null` name, a `Files` call that
+//!    the origin's `getPaths`, a `null` name, a `Files` call that
 //!    leaves the archive (a copy to a default file-system path), a default path's
 //!    `getFileSystem` and `Files.probeContentType` (the host's type detectors). The launch must
 //!    count exactly those; the mod's own directory stream runs its own code, uncounted. Since
 //!    r9 also `getFileStores`, `close`, `getCodeSourcePaths`, a default path's `toUri`, and the
 //!    time and attribute calls over a jar path (`getLastModifiedTime`, `readAttributes`,
-//!    `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`).
+//!    `getAttribute`, `getPosixFilePermissions`, `walkFileTree`, `find`). Since wave-1220 P2 the
+//!    built-in containers' `findPath` answers (the probe pins the answers: the game jar's names,
+//!    the loader jar's bytes, an absent `java.home` name); what stays counted on them is the loader
+//!    jar root's `toUri` and `getFileSystem` (the launcher decides where that jar lies) and a read
+//!    of the game jar's bytes (only its names are committed).
 //! 4. realpack-r9: one launch per operation (a `roots_op_<name>` marker mod picks it in `Ops`)
 //!    on the presented install's own files from the default file system: the root jar's
 //!    `/horizon/game/mods/<file>`, the nested jar's `processedMods` path and that folder, read,
@@ -588,6 +592,31 @@ public class Probe implements ModInitializer {{
         }} catch (java.io.IOException e) {{
             throw new java.io.UncheckedIOException(e);
         }}
+        // wave-1220 P2: the built-in containers' roots, as the real 0.20.1 server printed them
+        // (`builtin_roots.rs`): one root each; the game jar's names; the loader jar's own bytes;
+        // an absent name under `java.home`. None of these may be counted.
+        var minecraft = loader.getModContainer("minecraft").get();
+        var fabricLoader = loader.getModContainer("fabricloader").get();
+        var java = loader.getModContainer("java").get();
+        for (var builtin : List.of(minecraft, fabricLoader)) {{
+            if (builtin.getRootPaths().size() != 1) throw new AssertionError(builtin.getRootPaths());
+        }}
+        if (!Files.isRegularFile(minecraft.findPath("version.json").get())
+                || !Files.isDirectory(minecraft.findPath("data/minecraft").get())
+                || !Files.isRegularFile(minecraft.findPath("../version.json").get())
+                || minecraft.findPath("x").isPresent()
+                || minecraft.findPath("a//version.json").isPresent()
+                || minecraft.findPath("fabric.mod.json").isPresent()
+                || fabricLoader.findPath("data/x/moogs_structures/replace_vanilla.json").isPresent()
+                || java.findPath("decaf-absent-from-every-jdk").isPresent()) {{
+            throw new AssertionError("a built-in root answers unlike the real loader's");
+        }}
+        try {{
+            String own = Files.readString(fabricLoader.findPath("fabric.mod.json").get());
+            if (!own.contains("\"fabricloader\"")) throw new AssertionError(own);
+        }} catch (java.io.IOException e) {{
+            throw new java.io.UncheckedIOException(e);
+        }}
     }}
 }}"#,
             hosts = hosts
@@ -632,12 +661,13 @@ public class Probe implements ModInitializer {{
     assert_eq!(counted(&report), BTreeMap::new(), "{report}");
 
     // 3. What stays counted, each once. A container's `findPath` is counted under the member
-    // its shim stub names. The four cases are Minecraft, two loader paths,
-    // and a null name on an otherwise exact mod.
+    // its shim stub names: since wave-1220 P2 only a null name on an otherwise exact mod (the
+    // built-ins' roots answer, part 2). `toUri` and `getFileSystem` count twice: a default path
+    // and the loader jar's unplaced root; `readAllBytes` reads the game jar's names-only root.
     let report = launch(&inputs, "server", std::slice::from_ref(&probe));
     let mut counts = counted(&report);
     for (suffix, expected) in [
-        ("#findPath(Ljava/lang/String;)Ljava/util/Optional;", 4),
+        ("#findPath(Ljava/lang/String;)Ljava/util/Optional;", 1),
         ("#getPaths()Ljava/util/List;", 1),
         ("#getCodeSourcePaths()Ljava/util/List;", 1),
     ] {
@@ -679,9 +709,10 @@ public class Probe implements ModInitializer {{
             ),
             (
                 "java/nio/file/Path#getFileSystem()Ljava/nio/file/FileSystem;".to_owned(),
-                1
+                2
             ),
-            ("java/nio/file/Path#toUri()Ljava/net/URI;".to_owned(), 1),
+            ("java/nio/file/Path#toUri()Ljava/net/URI;".to_owned(), 2),
+            (files("readAllBytes(Ljava/nio/file/Path;)[B"), 1),
             (
                 files("probeContentType(Ljava/nio/file/Path;)Ljava/lang/String;"),
                 1
@@ -946,13 +977,17 @@ public class Counted implements DedicatedServerModInitializer {
         keep(() -> net.fabricmc.api.ModInitializer.class.getProtectionDomain());
         keep(() -> container.getOrigin().getPaths());
         keep(() -> ((net.fabricmc.loader.impl.ModContainerImpl) container).getCodeSourcePaths());
-        keep(() -> loader.getModContainer("minecraft").get().findPath("x"));
-        // Loader 0.20.1 resolves against the container roots and runs
-        // Files.exists. Metadata alone proves neither a visible installation
-        // path nor absence of a resource. Keep both observations counted.
+        // wave-1220 P2: the built-ins' `findPath` answers (the probe's main entrypoint pins the
+        // answers). What would print where the launcher keeps the loader jar, or read the game
+        // jar's bytes (only its names are here), stays counted.
+        var minecraft = loader.getModContainer("minecraft").get();
         var self = loader.getModContainer("fabricloader").get();
+        keep(() -> minecraft.findPath("x"));
         keep(() -> self.findPath("fabric.mod.json"));
         keep(() -> self.findPath("data/" + self.getMetadata().getId() + "/moogs_structures/replace_vanilla.json"));
+        keep(() -> self.getRootPaths().get(0).toUri());
+        keep(() -> self.getRootPaths().get(0).getFileSystem());
+        keep(() -> Files.readAllBytes(minecraft.findPath("version.json").get()));
         keep(() -> container.findPath(null));
         keep(() -> Files.copy(json, Path.of("copied.json")));
         keep(() -> Path.of("x").getFileSystem());
@@ -1208,4 +1243,92 @@ public class TwoLaunches {
         String::from_utf8_lossy(&out.stdout),
         "one two closed closed\n"
     );
+}
+
+/// Integration 1220a (review P3-1): the built-in `minecraft` names root answers only while the
+/// whole proof of the pinned 26.3 server holds, the shim class bytes included
+/// (`FabricClassLoader.pinnedServerShims`), not on the facts' surface alone. One probe mod asks
+/// that root for `version.json` in two launches with the same pinned facts:
+///
+/// * over the release's class path, the root answers: nothing is counted;
+/// * with a jar ahead of it whose `net/minecraft/client/Minecraft.class` is the shim's bytes
+///   plus one byte (the class is never loaded on this side, so only its hash differs),
+///   `Plan::open` withdraws the root and the same call is counted.
+///
+/// Deleting the withdrawal in `Plan::open` turns the second launch's count into an answer, so
+/// this test pins that layer of the tie (`builtin_roots.rs` "Only for that game jar").
+#[test]
+fn the_minecraft_names_root_needs_the_pinned_shim_bytes() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    fs::write(
+        root.join("NamesProbe.java"),
+        r#"package probe;
+public class NamesProbe implements net.fabricmc.api.ModInitializer {
+    public void onInitialize() {
+        net.fabricmc.loader.api.FabricLoader.getInstance()
+                .getModContainer("minecraft").get().findPath("version.json");
+    }
+}"#,
+    )
+    .unwrap();
+    let classes = root.join("classes");
+    javac(
+        &["-cp", inputs.loader.to_str().unwrap()],
+        &[root.join("NamesProbe.java")],
+        &classes,
+    );
+    let probe = root.join("names-probe.jar");
+    fs::write(
+        &probe,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"names_probe","version":"1.0.0","entrypoints":{"main":["probe.NamesProbe"]}}"#
+                    .to_vec(),
+            ),
+            (
+                "probe/NamesProbe.class",
+                fs::read(classes.join("probe/NamesProbe.class")).unwrap(),
+            ),
+        ]),
+    )
+    .unwrap();
+    let find_path = |report: &Value| -> u64 {
+        counted(report)
+            .iter()
+            .filter(|(key, _)| key.ends_with("#findPath(Ljava/lang/String;)Ljava/util/Optional;"))
+            .map(|(_, n)| n)
+            .sum()
+    };
+
+    let pinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(pinned["verdict"], "ran-clean", "{pinned}");
+    assert_eq!(find_path(&pinned), 0, "{pinned}");
+
+    let shims = inputs.facts.with_file_name("shims.jar");
+    let mut minecraft = Vec::new();
+    std::io::Read::read_to_end(
+        &mut zip::ZipArchive::new(fs::File::open(&shims).unwrap())
+            .unwrap()
+            .by_name("net/minecraft/client/Minecraft.class")
+            .unwrap(),
+        &mut minecraft,
+    )
+    .unwrap();
+    minecraft.push(0);
+    let tampered = root.join("tampered-client-shim.jar");
+    fs::write(
+        &tampered,
+        jar(&[("net/minecraft/client/Minecraft.class", minecraft)]),
+    )
+    .unwrap();
+    let inputs = Inputs {
+        loader: inputs.loader.clone(),
+        facts: inputs.facts.clone(),
+        cp: format!("{}:{}", tampered.display(), inputs.cp),
+    };
+    let unpinned = launch(&inputs, "main", std::slice::from_ref(&probe));
+    assert_eq!(find_path(&unpinned), 1, "{unpinned}");
 }

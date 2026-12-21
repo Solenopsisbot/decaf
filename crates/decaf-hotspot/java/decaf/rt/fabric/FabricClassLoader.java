@@ -9,8 +9,11 @@ import decaf.rt.mixin.Weaving;
 import java.io.IOException;
 import java.net.URL;
 import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.DirectMethodHandleDesc;
+import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.util.HashMap;
 import java.util.List;
@@ -167,6 +170,8 @@ final class FabricClassLoader extends ModClassLoader {
     private final boolean lattice;
     private boolean kuma;
     private final boolean clientMods;
+    /** P8: a 26.3 dedicated server, where CreativeCore's pinned accessor is selected as well. */
+    private final boolean serverMaps;
     private final Map<String, ClientMapAccessor> accessors = new HashMap<>();
 
     private static boolean selectsIndigo(String side, String[] rows) {
@@ -282,6 +287,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
+                        + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-" + LatticeVersion.DIGEST : "")
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
@@ -289,6 +295,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
                 versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
+        serverMaps = "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
         lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
         checkGameFiles = configKey.startsWith("game-file-effects-v2:");
@@ -326,7 +333,7 @@ final class FabricClassLoader extends ModClassLoader {
                     kuma = ClientKeyAccessor.selected(FabricClassLoader.this, path);
                     return kuma;
                 }
-                ClientMapAccessor getter = clientMods ? ClientMapAccessor.named(name) : null;
+                ClientMapAccessor getter = clientMods || serverMaps ? ClientMapAccessor.named(name, clientMods) : null;
                 if (getter == null || !getter.mod().equals(mod) || !getter.config().equals(path)
                         || !isShim(getter.target()) || owner(name) != Weaving.MOD
                         || owner(getter.target().replace('/', '.')) != Weaving.PARENT) return false;
@@ -570,14 +577,55 @@ final class FabricClassLoader extends ModClassLoader {
                 : call.opcode() == Opcode.INVOKEVIRTUAL
                         && owner.equals("net/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl");
         if (!shape) return null;
-        String name = call.name().stringValue();
-        String type = call.type().stringValue();
+        return containerMethod(call.name().stringValue(), call.type().stringValue());
+    }
+
+    /** {@link #containerCall}'s {@code Entrypoints} method for a container method's name and type. */
+    private static String containerMethod(String name, String type) {
         return switch (name) {
             case "getEntrypoint" -> type.equals("()Ljava/lang/Object;") ? "containerGetEntrypoint" : null;
             case "getProvider" -> type.equals("()Lnet/fabricmc/loader/api/ModContainer;") ? "containerGetProvider" : null;
             case "getDefinition" -> type.equals("()Ljava/lang/String;") ? "containerGetDefinition" : null;
             default -> null;
         };
+    }
+
+    /**
+     * wave-1220 P2: a method reference to one of a container's three methods
+     * ({@code EntrypointContainer::getEntrypoint}, as Simple Voice Chat maps its plugin
+     * containers with {@code stream().map(...)}) links to the same {@code Entrypoints} method as
+     * the call written out ({@link #containerCall}), so its containers answer the instance
+     * Fabric's {@code getEntrypoint()} builds instead of the host's counted answer. Only a plain
+     * {@code LambdaMetafactory.metafactory} site: an {@code altMetafactory} one may be
+     * serializable, and its serialized form names the implementation. The static method takes
+     * the receiver as {@code Object}, which {@code LambdaMetafactory} accepts for the site's
+     * {@code EntrypointContainer} parameter, and its result is cast back by the site's own
+     * erased return type, as the call written out's is.
+     */
+    @Override
+    protected DirectMethodHandleDesc lambdaImplementation(InvokeDynamicInstruction idi) {
+        if (!idi.bootstrapMethod().methodName().equals("metafactory") || idi.bootstrapArgs().size() != 3
+                || !(idi.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc target)) {
+            return null;
+        }
+        // Only an unbound reference (`EntrypointContainer::getEntrypoint`, no captured
+        // arguments) can be relinked. A bound one (`c::getEntrypoint`) captures the receiver,
+        // and LambdaMetafactory requires a captured argument's type to match the
+        // implementation's parameter exactly, so the static `(Object)` method would fail to
+        // link with LambdaConversionException where real Fabric links. Leave it on the
+        // ordinary path, which counts the call.
+        if (idi.typeSymbol().parameterCount() != 0) return null;
+        String owner = target.owner().descriptorString();
+        boolean shape = target.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL
+                ? owner.equals("Lnet/fabricmc/loader/api/entrypoint/EntrypointContainer;")
+                : target.kind() == DirectMethodHandleDesc.Kind.VIRTUAL
+                        && owner.equals("Lnet/fabricmc/loader/impl/entrypoint/EntrypointContainerImpl;");
+        if (!shape) return null;
+        String container = containerMethod(target.methodName(), target.lookupDescriptor());
+        if (container == null) return null;
+        return MethodHandleDesc.ofMethod(DirectMethodHandleDesc.Kind.STATIC, ENTRYPOINTS, container,
+                MethodTypeDesc.ofDescriptor(container.equals("containerGetDefinition")
+                        ? "(Ljava/lang/Object;)Ljava/lang/String;" : "(Ljava/lang/Object;)Ljava/lang/Object;"));
     }
 
     @Override
@@ -609,7 +657,7 @@ final class FabricClassLoader extends ModClassLoader {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {
                 var getter = accessors.get(source);
                 if (getter != null && getter.target().equals(call.owner().asInternalName())) {
-                    getter.emit(code);
+                    getter.emit(code, serverMaps);
                     return;
                 }
             }

@@ -23,9 +23,18 @@
 //!   `END_SERVER_TICK`): what its listeners answered (an `InteractionResult`, read exactly by
 //!   `embed::run_listeners`), and how many ran before one decided (H10 in-game round 3).
 //!
+//! With `--player` one player ([`PLAYER`]) is online in every firing's façade, so a server
+//! listener that walks `getPlayerList().getPlayers()` is handed their `ServerPlayer` (wave 1220
+//! P11: carryon's `END_SERVER_TICK` reads its Fabric attachment on each player). `--respawn
+//! death@T` or `alive@T` clones them into a new life before tick `T` (a death, or the End exit)
+//! and hands the clone to the bridge as the mod's engine does (`ServerBoundary::PlayerCloned`);
+//! `--leave T` logs them out before tick `T` (`ServerBoundary::PlayerLeft`), and `--join T`
+//! logs them in again before tick `T`: a new session, so a new `ServerPlayer` at life 0 (as the
+//! mod's `next_life` counts a login), with nothing carried over from the last one.
+//!
 //! ```text
 //! decaf-hotspot ticks --facts F --cp CP [--kind fabric] [--n TICKS] [--collect-per-firing]
-//!     [--gc-between] [--use-block] JAR...
+//!     [--gc-between] [--use-block] [--player [--respawn death@T|alive@T]... [--leave T] [--join T]] JAR...
 //! ```
 //! `DECAF_FABRIC_RESOLVER_CP` names the real Fabric Loader, as for `run`.
 
@@ -34,8 +43,8 @@ use crate::Args;
 use crate::embed::{self, FabricLaunch, ListenerOutcome};
 use decaf_hotspot::vm::Vm;
 use horizon_native_java::events::{
-    EventContext, EventFacade, EventFiring, FacadeLevel, GameEvent, GameListener, PhaseOrdering,
-    dispatch_order,
+    EventContext, EventFacade, EventFiring, FacadeLevel, FacadePlayer, GameEvent, GameListener,
+    PhaseOrdering, dispatch_order,
 };
 use horizon_native_java::{ServerFacts, StdHost};
 use jni::JNIEnv;
@@ -51,6 +60,20 @@ const LEVELS: [&str; 3] = [
     "minecraft:the_nether",
     "minecraft:the_end",
 ];
+
+/// The `--player`: one login (session 1), entity id 1, in the overworld.
+const PLAYER: u128 = 0x0000_0000_0000_4000_8000_0000_0000_002a;
+
+fn first_life() -> FacadePlayer {
+    FacadePlayer {
+        uuid: PLAYER,
+        name: "decaf".into(),
+        level: Some(LEVELS[0].into()),
+        entity_id: Some(1),
+        session: 1,
+        life: 0,
+    }
+}
 
 /// Durations of one kind, for percentiles.
 #[derive(Default)]
@@ -159,11 +182,14 @@ pub(crate) fn run<'vm>(
             .and_then(|verified| {
                 ticks(&mut env, args, &start, &mut session).map(|report| (verified, report))
             });
-        session.close(&mut env);
+        // The supervised workers stop here, not after the entrypoints (threads.md §7.6).
+        let shutdown = session.close(&mut env);
         report.map(|(verified, mut report)| {
             if verified {
                 report["fabric_argument_source"] = json!("resolver");
             }
+            // What the session's shutdown counted as outliving it, or why it failed.
+            report["mod_threads_at_shutdown"] = json!(shutdown);
             let mut by_cause = std::collections::BTreeMap::<&str, usize>::new();
             for cause in &start.causes {
                 *by_cause.entry(cause.key()).or_default() += 1;
@@ -212,6 +238,8 @@ struct Firings {
     drained: usize,
     /// `--use-block`: each firing's answer, and how many listeners ran.
     decided: BTreeMap<String, usize>,
+    /// `--player`, while online: in every firing's façade.
+    player: Option<FacadePlayer>,
 }
 
 impl Firings {
@@ -268,6 +296,7 @@ impl Firings {
                     ..FacadeLevel::default()
                 })
                 .collect(),
+            players: self.player.iter().cloned().collect(),
             ..EventFacade::default()
         };
         let mut context = EventContext {
@@ -390,7 +419,11 @@ fn ticks(
         collect: Samples::default(),
         drained: 0,
         decided: BTreeMap::new(),
+        player: args.player.then(first_life),
     };
+    let mut player_steps: Vec<String> = Vec::new();
+    // The last session the player had (`first_life`'s is 1), for a `--join`'s next one.
+    let mut sessions = 1;
     // The start's own bridge counts first, so the counts below are the firings'.
     run.swap(env, session)?;
     let counted_start = session.with_host(|host| counted(host))?;
@@ -426,6 +459,49 @@ fn ticks(
     let mut before = session.with_host(|host| host.unknown_host_call_count())?;
     for tick in 1..=n {
         let tick = i32::try_from(tick).unwrap_or(i32::MAX);
+        // The player's lifecycle before this tick: a clone (the game counts the new life at
+        // the clone moment, `FacadePlayer`) handed over as the mod's engine hands it, then a
+        // logout.
+        for &(at, death) in &args.respawns {
+            if at == tick
+                && let Some(player) = run.player.as_mut()
+            {
+                let from = (player.session, player.life);
+                player.life += 1;
+                let to = (player.session, player.life);
+                embed::server_boundary(
+                    env,
+                    ServerBoundary::PlayerCloned {
+                        uuid: PLAYER,
+                        from,
+                        to,
+                        death,
+                    },
+                )?;
+                player_steps.push(format!(
+                    "{} before tick {tick}: {from:?} -> {to:?}",
+                    if death { "death" } else { "End exit" }
+                ));
+            }
+        }
+        if args.leave == Some(tick)
+            && let Some(left) = run.player.take()
+        {
+            sessions = left.session;
+            embed::server_boundary(env, ServerBoundary::PlayerLeft(PLAYER))?;
+            player_steps.push(format!("left before tick {tick}"));
+        }
+        if args.join == Some(tick) && args.player && run.player.is_none() {
+            // A login: the next session's first life, and a new entity id, as vanilla gives
+            // the new `ServerPlayer` (no boundary: the bridge learns the life from its key).
+            sessions += 1;
+            run.player = Some(FacadePlayer {
+                session: sessions,
+                entity_id: i32::try_from(sessions).ok(),
+                ..first_life()
+            });
+            player_steps.push(format!("joined before tick {tick}: session {sessions}"));
+        }
         let t = Instant::now();
         let mut this = Tally::default();
         let mut firings = vec![(GameEvent::ServerTickStart, None)];
@@ -535,6 +611,7 @@ fn ticks(
         "start_counted": &counted_start,
         "bridge_counts_drained": run.drained,
         "use_block": run.decided,
+        "player": json!({"online_at_end": run.player.is_some(), "steps": player_steps}),
         "commands": commands.unwrap_or_else(|error| json!({"error": error})),
         "failures": run.failures,
         "notes": [FACADE_NOTE],
