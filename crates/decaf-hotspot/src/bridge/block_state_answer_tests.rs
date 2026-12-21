@@ -1,6 +1,6 @@
-//! P3 follow-up: a pack Mixin that changes `BlockState.getBlock` or `isAir`
-//! makes the bridge count the call, on both handles the host answers from a
-//! block id. No JVM: the calls go through the bridge's own dispatch.
+//! P3 follow-up: a pack Mixin that changes `BlockState.getBlock`, `isAir` or
+//! `Block.defaultBlockState` makes the bridge count the call, on the handles
+//! the host answers from a block id. No JVM: the calls go through the bridge's own dispatch.
 use super::{Fail, HostKind, HostRef, MethodRef, RouteKind, RouteSpec, State, Value};
 use crate::facts::Facts;
 use horizon_native_java::{NativeJar, StdHost};
@@ -32,15 +32,19 @@ const STUBS: &[(&str, &str)] = &[
         "net/minecraft/world/level/block/state/BlockBehaviour.java",
         "package net.minecraft.world.level.block.state; public class BlockBehaviour { public static class BlockStateBase {} }",
     ),
+    (
+        "net/minecraft/world/level/block/Block.java",
+        "package net.minecraft.world.level.block; public class Block {}",
+    ),
 ];
 
-/// A mod jar with one Mixin on `BlockStateBase`, whose cancellable handler on
-/// `method` returns null or false.
-fn mixin_jar(dir: &Path, method: &str) -> NativeJar {
+/// A mod jar with one Mixin on `target`, whose cancellable handler on `method`
+/// returns null or false.
+fn mixin_jar(dir: &Path, target: &str, method: &str) -> NativeJar {
     let probe = format!(
         "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; \
          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable; \
-         @Mixin(net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.class) \
+         @Mixin(net.minecraft.world.level.block.{target}.class) \
          public abstract class Probe {{ \
            @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) \
            private void h(CallbackInfoReturnable<Object> cir) {{ cir.setReturnValue(null); }} }}"
@@ -84,8 +88,11 @@ fn a_mixin_on_a_block_state_answer_counts_it() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut host = StdHost::with_counted_history();
-        host.link_jar("demo", &mixin_jar(dir.path(), hooked))
-            .unwrap();
+        host.link_jar(
+            "demo",
+            &mixin_jar(dir.path(), "state.BlockBehaviour.BlockStateBase", hooked),
+        )
+        .unwrap();
         let spec = |name: &str, descriptor: String| RouteSpec {
             kind: RouteKind::Virtual,
             member: MethodRef {
@@ -130,6 +137,46 @@ fn a_mixin_on_a_block_state_answer_counts_it() {
                     assert_eq!(counted, 0, "{site}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_mixin_on_a_blocks_default_state_counts_it() {
+    let state_desc = "()Lnet/minecraft/world/level/block/state/BlockState;";
+    for (hooked, counts) in [("defaultBlockState", true), ("playerDestroy", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = StdHost::with_counted_history();
+        host.link_jar("demo", &mixin_jar(dir.path(), "Block", hooked))
+            .unwrap();
+        let mut state = State::new(host, Facts::default())
+            .with_routes([RouteSpec {
+                kind: RouteKind::Virtual,
+                member: MethodRef {
+                    owner: "net/minecraft/world/level/block/Block".into(),
+                    name: "defaultBlockState".into(),
+                    descriptor: state_desc.into(),
+                },
+            }])
+            .unwrap();
+        state.ensure_models_bound().unwrap();
+        let block = Value::Host(HostRef::new(
+            HostKind::GameRegistryObject,
+            "game/block/minecraft:white_wool",
+        ));
+        let route = Arc::clone(state.route(0).unwrap());
+        let before = state.host().unknown_host_call_count();
+        let got = state.backend.dispatch(&route, Some(&block), &[], &[]);
+        let counted = state.host().unknown_host_call_count() - before;
+        assert_eq!(counted, usize::from(counts), "{hooked}");
+        if counts {
+            assert!(matches!(got, Err(Fail::Counted)), "{hooked}: {got:?}");
+        } else {
+            let default = Value::Host(HostRef::new(
+                HostKind::GameRegistryObject,
+                "game/default-block-state/minecraft:white_wool",
+            ));
+            assert_eq!(got.unwrap(), default, "{hooked}");
         }
     }
 }

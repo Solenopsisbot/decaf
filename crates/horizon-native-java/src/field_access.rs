@@ -68,6 +68,14 @@ pub(crate) fn nest_host_attribute(file: &ClassFile) -> Result<Option<String>, Na
     class_attribute_classes(file, "NestHost").map(|names| names.into_iter().next())
 }
 
+/// Whether `file` lists classes nested in it (`NestMembers`); `None` when its
+/// attributes are unreadable.
+pub(crate) fn has_nest_members(file: &ClassFile) -> Option<bool> {
+    class_attribute_classes(file, "NestMembers")
+        .ok()
+        .map(|members| !members.is_empty())
+}
+
 /// The classes a `NestHost` (one) or `NestMembers` (many) attribute lists.
 fn class_attribute_classes(file: &ClassFile, wanted: &str) -> Result<Vec<String>, NativeError> {
     let mut reader = file.reader_after_pool().ok_or(NativeError::Truncated)?;

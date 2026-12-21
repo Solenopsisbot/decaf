@@ -987,6 +987,9 @@ pub(crate) struct SharedRuntimeCache {
     pub(crate) field_owners: std::sync::RwLock<
         crate::fx_hash::FxHashMap<String, crate::fx_hash::FxHashMap<String, Vec<(String, String)>>>,
     >,
+    /// Whether a selected Mixin may change each answer given from a block id
+    /// (`hotspot_api/blocks/hooks.rs`, `Decided`).
+    pub(crate) state_answers: [std::sync::OnceLock<bool>; 3],
 }
 
 impl SharedRuntimeCache {

@@ -7987,8 +7987,9 @@ impl Backend {
             return Err(Fail::Counted);
         }
         // P3 follow-up: the host answers `getBlock` and `isAir` on a state it
-        // knows by block id without the handlers a selected Mixin weaves into
-        // them (or into what they return). Count it, as on a live state above.
+        // knows by block id, and `defaultBlockState` on a block it knows by id,
+        // without the handlers a selected Mixin weaves into them (or into what
+        // they return). Count it, as on a live state above.
         if let Some(recv) = receiver
             && hotspot_api::blocks::block_state_answer(r, recv)
             && self.model_context().block_state_answer_hooked(r, recv)
