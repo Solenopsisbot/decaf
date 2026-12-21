@@ -1,5 +1,11 @@
 //! Combined r20 and calls regression tests. Explicit --ignored runs require the pinned inputs.
 //! A counted Properties writer can advance the file epoch before any audited entry.
+//!
+//! **What marks the file root here.** Every launch with Fabric API opens with the root
+//! unknown, before any entrypoint: real Fabric API has callbacks in `Bootstrap.bootStrap()`
+//! ([`RUNS_IN_BOOTSTRAP`]), which Decaf counts instead of running. The tests check that mark
+//! ([`Launch::assert_marked_by_bootstrap`]) and, separately, which entrypoint would have set
+//! the epoch first ([`Launch::first_entry_setter`]), which is what the audit decides.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -34,6 +40,24 @@ const PROBE: &str = "java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/f
 const LOOKUP: &str = "net/fabricmc/fabric/impl/lookup/ApiLookupImpl#onInitialize()V Other";
 const REGISTRY: &str = "net/fabricmc/fabric/api/event/registry/DynamicRegistries#register(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)V Other";
 const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, before fabric-biome-api-v1
+
+/// Fabric API 0.168's `<clinit>` `TAIL` callbacks. Real Fabric runs all four in
+/// `Bootstrap.bootStrap()`: their target classes are in the measured server and client orders
+/// (`bootstrap_clinit_order_26_3*.txt`), which end before the first entrypoint. Decaf has no
+/// class for them, so it counts each one, and each one alone marks the file root.
+///
+/// The recorded cause names another callback, `TheEndBiomeSourceMixin#clearLookup`, because the
+/// pass counts what it cannot order before it takes the ordered ones. That is Decaf's order, not
+/// the game's: `clearLookup` hooks `TheEndBiomeSource.create`, which a production 26.3 server
+/// first calls when it decodes the world presets, after the `main` entrypoints. So no test pins
+/// that name; these four are why the mark is right.
+const RUNS_IN_BOOTSTRAP: [&str; 4] = [
+    "object/builder/EntityDataSerializersMixin#storeVanillaHandlers",
+    "registry/sync/BlocksMixin#initShapeCache",
+    "recipe/ingredient/IngredientMixin#injectCodec",
+    "biome/TheEndBiomeSourceMixin#modifyCodec",
+];
+const FABRIC_MIXINS: &str = "net/fabricmc/fabric/mixin/";
 
 struct Inputs {
     api: PathBuf,
@@ -225,11 +249,14 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// One launch's evidence: the report, the audit's stderr lines, and the first epoch.
+/// One launch's evidence: the report, the audit's stderr lines, and the first traced epoch.
 struct Launch {
     report: Value,
     /// `Entrypoints`'s audit lines: member -> reason.
     epoch_members: Vec<(String, String)>,
+    /// The process's first epoch in Decaf's order, not the game's: it can come from the
+    /// pre-launch config-plugin analysis or the bootstrap pass, whose marks do not carry over
+    /// as they are. [`Launch::opened_by`] is the live one.
     first_epoch: Option<String>,
 }
 
@@ -302,7 +329,11 @@ fn launch_report(
         .current_dir(&game)
         .env("DECAF_FABRIC_API_AUDIT_LOG", "1")
         .env("DECAF_EPOCH_TRACE", &trace)
-        .args(["run", "--kind", kind, "--facts"])
+        .args(["run", "--kind", kind])
+        // The ladder records every attempt to set the epoch, by slot. The CLI takes it for a
+        // whole-server launch only.
+        .args((kind == "fabric").then_some("--fabric-epoch-ladder"))
+        .arg("--facts")
         .arg(&inputs.facts)
         .arg("--cp")
         .arg(&inputs.cp)
@@ -349,6 +380,62 @@ impl Launch {
             .iter()
             .find(|row| row[0] == member)
             .map_or(0, |row| row[1].as_u64().unwrap())
+    }
+
+    /// `member tier` of the live root mark once the launch is open, before any entrypoint.
+    fn opened_by(&self) -> String {
+        let open = &self.report["fabric_boot"]["after_open"];
+        assert_eq!(open["root_unknown"], true, "{open}");
+        let cause = &open["cause"];
+        format!(
+            "{} {}",
+            cause["member"].as_str().unwrap(),
+            cause["operand_tier"].as_str().unwrap()
+        )
+    }
+
+    /// The ladder's attempts as `(slot, "member tier")`, in order. `--kind fabric` only.
+    fn attempts(&self) -> Vec<(&str, String)> {
+        self.report["fabric_epoch_ladder"]["rows"]
+            .as_array()
+            .expect("the epoch ladder is recorded for --kind fabric")
+            .iter()
+            .map(|row| {
+                let text = |key: &str| row[key].as_str().unwrap();
+                (text("slot"), format!("{} {}", text("member"), text("tier")))
+            })
+            .collect()
+    }
+
+    /// The first attempt any entrypoint made to set the epoch. The bootstrap mark comes first
+    /// in every launch, so this is what still shows whether an audited entry was exempt.
+    fn first_entry_setter(&self) -> Option<String> {
+        self.attempts()
+            .into_iter()
+            .find(|(slot, _)| slot.parse::<usize>().is_ok())
+            .map(|(_, member)| member)
+    }
+
+    /// The four callbacks real Fabric runs in bootstrap are counted, once each. With the
+    /// ladder, each one also attempted the mark itself, before the launch opened.
+    fn assert_bootstrap_counted(&self, label: &str) {
+        for callback in RUNS_IN_BOOTSTRAP {
+            let key = format!(
+                "{FABRIC_MIXINS}{callback}(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
+            );
+            assert_eq!(self.counted(&key), 1, "{label}: {key}");
+            if self.report["fabric_epoch_ladder"].is_object() {
+                let row = ("bootstrap", format!("{key} Other"));
+                assert!(self.attempts().contains(&row), "{label}: {row:?}");
+            }
+        }
+    }
+
+    /// The launch opened with the root unknown because of the bootstrap callbacks.
+    fn assert_marked_by_bootstrap(&self, label: &str) {
+        self.assert_bootstrap_counted(label);
+        let cause = self.opened_by();
+        assert!(cause.starts_with(FABRIC_MIXINS), "{label}: {cause}");
     }
 
     /// Every audited member stays counted, whatever the audit decided: the entry only keeps
@@ -401,7 +488,11 @@ fn fixture(id: &str, plugin: Option<&str>) -> (Inputs, tempfile::TempDir, PathBu
 fn veto(label: &str, launch: &Launch, reason: &str) {
     launch.assert_all_counted(label);
     launch.assert_epoch_members(label, &AUDITED, reason);
-    assert_eq!(launch.first_epoch.as_deref(), Some(LOOKUP));
+    launch.assert_marked_by_bootstrap(label);
+    // Vetoed, the first entry sets the epoch like any counted call.
+    if launch.report["fabric_epoch_ladder"].is_object() {
+        assert_eq!(launch.first_entry_setter().as_deref(), Some(LOOKUP));
+    }
     assert_eq!(launch.counted(PROBE), 1);
 }
 
@@ -415,7 +506,12 @@ fn baseline() {
         .map(|index| AUDITED[index])
         .to_vec();
     l.assert_epoch_members("baseline", &uncertain, "bootstrap proof incomplete");
-    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    l.assert_marked_by_bootstrap("baseline");
+    // The audited lookup entry runs first and does not set the epoch.
+    assert_eq!(
+        l.first_entry_setter().as_deref(),
+        Some(independent_setter())
+    );
     assert_eq!(l.counted(PROBE), 1);
 }
 
@@ -423,7 +519,7 @@ fn baseline() {
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn between_lookup_and_biome() {
     let (i, w, jar) = fixture(EARLY, None);
-    let l = launch(&i, w.path(), "early", &i.api, &jar, "main");
+    let l = launch(&i, w.path(), "early", &i.api, &jar, "fabric");
     l.assert_all_counted("early");
     assert_eq!(
         l.report["entrypoints"][0],
@@ -434,8 +530,15 @@ fn between_lookup_and_biome() {
         l.report["entrypoints"][2],
         "net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl"
     );
-    assert_eq!(l.counted(PROBE), 0);
-    assert_eq!(l.first_epoch.as_deref(), Some(independent_setter()));
+    // The probe runs before any entrypoint sets the epoch, but after bootstrap marked the
+    // root, so its read is counted. Without Fabric API it is answered
+    // (`active_loader_and_prepared_inputs`).
+    l.assert_marked_by_bootstrap("early");
+    assert_eq!(l.counted(PROBE), 1);
+    assert_eq!(
+        l.first_entry_setter().as_deref(),
+        Some(independent_setter())
+    );
     let rest: Vec<_> = AUDITED.into_iter().filter(|m| *m != AUDITED[5]).collect();
     l.assert_epoch_members("early", &rest, "before foreign code");
 }
@@ -449,9 +552,11 @@ fn prior_unknown_survives() {
     );
     let l = launch(&i, w.path(), "prior", &i.api, &jar, "fabric");
     l.assert_all_counted("prior");
+    // Fabric runs the config plugin before bootstrap, so the plugin's write made the mark.
+    l.assert_bootstrap_counted("prior");
     assert_eq!(
-        l.first_epoch.as_deref(),
-        Some("java/lang/System#setProperties(Ljava/util/Properties;)V Other")
+        l.opened_by(),
+        "java/lang/System#setProperties(Ljava/util/Properties;)V Other"
     );
     assert_eq!(l.counted(PROBE), 1);
 }
@@ -486,19 +591,28 @@ fn property_case(label: &str, body: &str) {
     l.assert_all_counted(label);
     l.assert_epoch_members(label, &AUDITED, "fabric.event.dumpInvokers");
     let writes = matches!(body, SET | TRANSIENT);
-    let first = if writes {
-        format!("{SETTER} Other")
-    } else if label == "reset" {
-        // The process trace also includes pre-launch config-plugin analysis.
+    if writes {
+        // Fabric runs the config plugin before bootstrap: its write made the live mark, and the
+        // bootstrap callbacks found the root unknown. (The trace names the bootstrap pass first,
+        // which Decaf runs ahead of selection.)
+        l.assert_bootstrap_counted(label);
+        assert_eq!(l.opened_by(), format!("{SETTER} Other"), "{label}");
+    } else {
+        l.assert_marked_by_bootstrap(label);
+    }
+    if label == "reset" {
+        // The process trace also includes pre-launch config-plugin analysis. That run's mark
+        // does not reach the launch, where `setProperties(null)` is modelled.
         assert_eq!(
             l.counted("java/lang/System#setProperties(Ljava/util/Properties;)V"),
             1
         );
-        "java/lang/System#setProperties(Ljava/util/Properties;)V Pure".to_owned()
-    } else {
-        LOOKUP.to_owned()
-    };
-    assert_eq!(l.first_epoch.as_deref(), Some(first.as_str()), "{label}");
+        assert_eq!(
+            l.first_epoch.as_deref(),
+            Some("java/lang/System#setProperties(Ljava/util/Properties;)V Pure")
+        );
+    }
+    assert_eq!(l.first_entry_setter().as_deref(), Some(LOOKUP), "{label}");
     assert_eq!(l.counted(SETTER), u64::from(writes), "{label}");
     assert_eq!(l.counted(REMOVE), u64::from(body == TRANSIENT), "{label}");
     assert_eq!(l.counted(PROBE), 1, "{label}");
@@ -539,10 +653,9 @@ fn transient_initializer_refuses_before_alias_removal() {
         reason.contains("mixin config selection") && reason.contains(reader),
         "{reason}"
     );
-    assert_eq!(
-        l.first_epoch.as_deref().unwrap_or_default(),
-        format!("{SETTER} Other")
-    );
+    // The plugin's write made the live mark (`property_case`), and no entrypoint ran.
+    assert_eq!(l.opened_by(), format!("{SETTER} Other"));
+    assert_eq!(l.first_entry_setter(), None);
     assert_eq!(l.counted(SETTER), 1);
     assert_eq!(l.counted(reader), 1);
     assert_eq!(l.counted(PROBE), 0);
@@ -650,7 +763,8 @@ fn duplicate_declaration() {
             .count(),
         2
     );
-    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    l.assert_marked_by_bootstrap("declaration");
+    assert_eq!(l.first_entry_setter().as_deref(), Some(LOOKUP));
     assert_eq!(l.counted(PROBE), 1);
 }
 
@@ -661,7 +775,7 @@ fn repeated_stage() {
     let l = launch(&i, w.path(), "repeat", &i.api, &jar, "main,main");
     l.assert_counts("repeat", 2);
     l.assert_epoch_members("repeat", &AUDITED.repeat(2), "server main phase");
-    assert_eq!(l.first_epoch.as_deref(), Some(LOOKUP));
+    l.assert_marked_by_bootstrap("repeat");
     assert_eq!(l.counted(PROBE), 2);
 }
 
@@ -804,8 +918,10 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                 path.display(),
                 jars.len() == 2
             );
+            horizon_native_java::epoch_ladder::enable("start");
             let (start, mut session) =
                 embed::start_prepared(&mut env, prepared, launch.facts).unwrap();
+            let ladder = horizon_native_java::epoch_ladder::take().unwrap();
             assert!(
                 start.failures.iter().all(|f| minimal()
                     && (f.contains("Identifier#CODEC")
@@ -843,13 +959,22 @@ public final class Dirty implements net.fabricmc.api.ModInitializer {
                     assert_eq!(count(&key), 1, "{key}");
                 }
                 eprintln!("all 17 audited members counted once");
-                assert_eq!(count(LOOKUP.strip_suffix(" Other").unwrap()), 1);
+                let lookup = LOOKUP.strip_suffix(" Other").unwrap();
+                assert_eq!(count(lookup), 1);
+                // Only the changed root loses the audit's exemption: its lookup entry sets the
+                // epoch. The file probe cannot tell the two apart, because Fabric API's
+                // bootstrap callbacks already marked the root (`RUNS_IN_BOOTSTRAP`).
                 assert_eq!(
-                    count(PROBE),
+                    ladder
+                        .rows
+                        .iter()
+                        .filter(|row| row.member == lookup)
+                        .count(),
                     usize::from(mutate),
-                    "{}: {counts:?}",
+                    "{}: {ladder:?}",
                     path.display()
                 );
+                assert_eq!(count(PROBE), 1, "{}: {counts:?}", path.display());
             } else {
                 assert!(start.failures.is_empty());
                 assert_eq!(start.ran, 1);
