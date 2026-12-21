@@ -10669,7 +10669,7 @@ fn the_hosts_selection_is_the_same_cold_and_warm() {
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
     let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
-    // The host's index links every jar of a launch but the first.
+    // The mixins' jar comes second here and first below: the host's index holds every jar's.
     rt.compile(&[("lead/Lead.java", "package lead; public class Lead {}")]);
     let lead = rt.jar(
         "lead.jar",
@@ -10677,10 +10677,10 @@ fn the_hosts_selection_is_the_same_cold_and_warm() {
         &["lead/Lead"],
         vec![],
     );
-    let selection = |seed: &str| {
+    let selection_of = |jars: &[&Path], seed: &str| {
         let (report, _, _) = rt.run_output(
             &cwd,
-            &[&lead, &jar],
+            jars,
             "main",
             &parent,
             &opts,
@@ -10701,7 +10701,10 @@ fn the_hosts_selection_is_the_same_cold_and_warm() {
             "demo.Observe": [],
         })
     };
+    let selection = |seed: &str| selection_of(&[&lead, &jar], seed);
     let applied = rows(json!([["demo.mixin.DeclinedMixin", true]]), true);
+    assert_eq!(selection_of(&[&jar], "on"), applied);
+    assert_eq!(selection_of(&[&jar, &lead], "off"), rows(json!([]), true));
     let cold = selection("on");
     assert_eq!(cold, applied);
     let warm = selection("on");

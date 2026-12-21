@@ -1698,6 +1698,11 @@ fn resolve(
     counted_classes.retain(|name| !refused_classes.contains(name));
     // H7: Fabric adds configs in `getModsInternal()` order, including any loadLate moves.
     steps.mark("state_and_rows");
+    // M1: the bridge's model session runs over an empty jar and this host, whose linked classes
+    // are every jar but the first. Its Mixin index must know the first jar's mixins too. Linked
+    // only now, so resolve above saw each jar once.
+    host.link_first_jars_mixins(format!("{} (first jar)", origins[0]), primary)
+        .map_err(|e| Refusal::at("seed", e))?;
     // Scale-2 (docs/hotspot/scale.md): the interpreter's work over the whole pack is done; from
     // here the JVM runs mod code, and the host's linked classes serve only what H4's models
     // still read. Keep each class's bytes and drop its parsed form: a class read again is
