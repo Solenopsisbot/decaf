@@ -901,9 +901,57 @@ class HookBase { }
             let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
             let (applied, selected) = both(&mut session);
             assert_eq!((&applied, &selected), base, "{tag}: before");
+            // `HostContext::mixin_selection`, the island's question: not known before the launch
+            // hands its decisions over, then the same names, uncertain only for an unknown one.
+            assert_eq!(session.enter().mixin_selection(SHAPES), None, "{tag}");
             session.follow_launch_mixin_decisions(launch);
             let (applied, selected) = both(&mut session);
             assert_eq!((&applied, &selected), after, "{tag}: after");
+            let want: Vec<_> = after
+                .1
+                .iter()
+                .map(|name| crate::runtime::hotspot_api::SelectedMixin {
+                    name: name.clone(),
+                    certain: !tag.starts_with("m1-unknown"),
+                })
+                .collect();
+            assert_eq!(
+                session.enter().mixin_selection(SHAPES),
+                Some(want),
+                "{tag}: with certainty"
+            );
         }
+    }
+
+    /// Decisions that name no mixin (no config has a plugin) make the selection known without
+    /// changing it: a mixin of a config with no plugin is certain, and the runtime's index is
+    /// not built again.
+    #[test]
+    fn m1_selection_is_known_without_plugins() {
+        const HOOK: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+        let Some(jar) = mixin_jar_with("m1-no-plugin", "ShapesHook", HOOK, true) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new().with_environment_type("SERVER");
+        host.link_jar("demo", &jar).unwrap();
+        let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+        assert_eq!(session.enter().mixin_selection(SHAPES), None);
+        let generation = session.host_mut().launch_mixin_generation();
+        session.follow_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+        assert_eq!(session.host_mut().launch_mixin_generation(), generation);
+        assert_eq!(
+            session.enter().mixin_selection(SHAPES),
+            Some(vec![crate::runtime::hotspot_api::SelectedMixin {
+                name: "demo/mx/ShapesHook".to_owned(),
+                certain: true,
+            }])
+        );
+        assert_eq!(
+            session.enter().mixin_selection("demo/Untargeted"),
+            Some(Vec::new())
+        );
     }
 }

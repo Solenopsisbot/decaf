@@ -1241,8 +1241,17 @@ impl RuntimeMixinState {
     /// M1: start over from a fresh cache with the host's current launch decisions
     /// ([`crate::StdHost::set_launch_mixin_decisions`]), for a runtime built before they were
     /// installed. The cache was shared under the old key; the fresh one is this runtime's own.
+    ///
+    /// Decisions that name no mixin (no config has a plugin) answer nothing the sessions did not,
+    /// so the cache built before stays.
     pub(crate) fn follow_launch_decisions<H: Host>(&mut self, host: &H) {
-        self.launch = launch_decisions(host);
+        let names_none = |launch: &Option<std::sync::Arc<crate::LaunchMixinDecisions>>| {
+            launch.as_ref().is_none_or(|d| d.is_empty())
+        };
+        let before = std::mem::replace(&mut self.launch, launch_decisions(host));
+        if names_none(&before) && names_none(&self.launch) {
+            return;
+        }
         self.cache = std::sync::Arc::new(SharedRuntimeCache::default());
     }
 
@@ -2563,6 +2572,23 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         all
+    }
+
+    /// M1: [`Self::selected_mixins_targeting`] with whether each mixin's selection on `class` is
+    /// certain, or `None` when the launch's real Mixin did not hand over its plugin decisions
+    /// (without them a plugin config's mixins may be missing). Not certain: the decision of the
+    /// config plugin that controls the mixin is not known, so real Mixin may apply it or not.
+    pub(crate) fn mixin_selection(&self, class: &str) -> Option<Vec<(String, bool)>> {
+        let launch = self.mixin_index.launch.as_deref()?;
+        Some(
+            self.selected_mixins_targeting(class)
+                .into_iter()
+                .map(|mixin| {
+                    let certain = launch.verdict(&mixin, class) != Some(LaunchVerdict::Uncertain);
+                    (mixin, certain)
+                })
+                .collect(),
+        )
     }
 
     /// Declared vanilla classes of a game handle (using host override when running under

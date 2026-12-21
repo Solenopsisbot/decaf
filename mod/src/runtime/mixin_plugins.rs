@@ -153,6 +153,11 @@ impl LaunchMixinDecisions {
         Ok(Self { mixins })
     }
 
+    /// Whether the launch answered for no mixin at all (no selected config has a plugin).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mixins.is_empty()
+    }
+
     /// How many mixins the launch answered for, and how many of those are known.
     pub fn counts(&self) -> (usize, usize) {
         let known = self.mixins.values().filter(|d| d.is_some()).count();

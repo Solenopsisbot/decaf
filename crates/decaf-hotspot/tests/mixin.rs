@@ -10450,18 +10450,23 @@ public class KeptMixin {
 /// Launch the two [`DECIDED_MIXINS`] under a plugin with this `shouldApplyMixin` body and
 /// this extra plugin member, and answer the report.
 fn decided_launch(name: &str, should_apply: &str, member: &str) -> Option<Value> {
-    let work = work(name);
-    let rt = Runtime::new(&work)?;
     let plug = plugin("", should_apply).replace(
         "public void onLoad(",
         &format!("{member}\n    public void onLoad("),
     );
+    decided_launch_of(name, &plug, r#"["DeclinedMixin","KeptMixin"]"#)
+}
+
+/// [`decided_launch`] with this whole plugin and this `mixins` list in its config.
+fn decided_launch_of(name: &str, plug: &str, listed: &str) -> Option<Value> {
+    let work = work(name);
+    let rt = Runtime::new(&work)?;
     let mut sources: Vec<(&str, &str)> = vec![
         (
             "demo/Run.java",
             "package demo; public class Run { public static void run() {} }",
         ),
-        ("demo/Plug.java", &plug),
+        ("demo/Plug.java", plug),
     ];
     sources.extend(DECIDED_MIXINS);
     rt.compile(&sources);
@@ -10469,10 +10474,16 @@ fn decided_launch(name: &str, should_apply: &str, member: &str) -> Option<Value>
         "decided.jar",
         json!({"schemaVersion":1,"id":"decided","version":"1","mixins":["decided.mixins.json"],
                "entrypoints":{"main":["demo.Run::run"]}}),
-        &["demo/Run", "demo/Plug", "demo/mixin/DeclinedMixin", "demo/mixin/KeptMixin"],
+        &[
+            "demo/Run",
+            "demo/Plug",
+            "demo/mixin/DeclinedMixin",
+            "demo/mixin/KeptMixin",
+        ],
         vec![(
             "decided.mixins.json",
-            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["DeclinedMixin","KeptMixin"]}"#.to_vec(),
+            format!(r#"{{"package":"demo.mixin","plugin":"demo.Plug","mixins":{listed}}}"#)
+                .into_bytes(),
         )],
     );
     Some(rt.launch(&[&jar], "main", true, ""))
@@ -10496,6 +10507,12 @@ fn plugin_declined_game_mixin_leaves_the_selected_set() {
     assert_eq!(
         mixin["plugin_decisions"]["removed"],
         json!({"decided": ["demo.mixin.DeclinedMixin"]}),
+        "{report}"
+    );
+    // The host's own index follows both decisions (`Counted.decided`).
+    assert_eq!(
+        mixin["host_index"],
+        json!({"mixins": 2, "known": 2}),
         "{report}"
     );
     assert_eq!(
@@ -10555,6 +10572,32 @@ fn plugin_decision_after_a_counted_call_keeps_every_target() {
             report["unknown_host_calls"]
                 .to_string()
                 .contains("java/lang/Math#random()D"),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// A mixin the plugin's `getMixins` names, which no config lists, is one Mixin selected too: the
+/// host's index gets its decision with the listed one's, known while the plugin's answers are
+/// and unknown once the plugin counted.
+#[test]
+fn host_index_follows_a_plugins_own_mixins() {
+    let named = plugin("", "return true;").replace(
+        "public List<String> getMixins() { return null; }",
+        "public List<String> getMixins() { return List.of(\"DeclinedMixin\"); }",
+    );
+    assert!(named.contains("DeclinedMixin"));
+    let counted = named.replace("return true;", "return Math.random() != 0;");
+    for (name, plug, known) in [
+        ("companion-known", &named, 2),
+        ("companion-counted", &counted, 0),
+    ] {
+        let Some(report) = decided_launch_of(name, plug, r#"["KeptMixin"]"#) else {
+            return;
+        };
+        assert_eq!(
+            report["mixin"]["host_index"],
+            json!({"mixins": 2, "known": known}),
             "{name}: {report}"
         );
     }

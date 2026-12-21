@@ -433,6 +433,11 @@ public final class MixinWeaver implements Weaving {
             }
             for (Object info : infos) {
                 var mixin = (org.spongepowered.asm.mixin.extensibility.IMixinInfo) info;
+                // M1: a mixin the plugin named itself (getMixins), which its config does not list.
+                var plugin = ((IMixinConfig) mixinConfig).getPlugin();
+                if (plugin != null && !configs.pluginOf.containsKey(mixin.getClassName())) {
+                    companionOf.putIfAbsent(mixin.getClassName(), plugin.getClass().getName());
+                }
                 // Realpack-r20: a plugin's mixin is one Fabric applies too (Configs.auditMixins).
                 if (!configs.auditMixins.containsKey(mixin.getClassName())) {
                     Object id = ((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig)
@@ -475,6 +480,12 @@ public final class MixinWeaver implements Weaving {
         configs.keptBy.putAll(kept);
         uncertain.addAll(configs.unwovenParents);
     }
+
+    /**
+     * M1: each selected mixin a config plugin named itself ({@code getMixins}), with that plugin's
+     * class. Mixin does not ask the plugin about it, so its targets are its own.
+     */
+    private final Map<String, String> companionOf = new java.util.LinkedHashMap<>();
 
     /** M1: the names of every config Mixin held when selection started (served ones and their parents). */
     private final Set<String> registeredBefore = new java.util.HashSet<>();
@@ -738,14 +749,20 @@ public final class MixinWeaver implements Weaving {
     @Override
     public synchronized String[] pluginDecisions() {
         if (!started || failure != null) return null;
-        List<String> rows = new ArrayList<>(configs.pluginOf.size());
+        List<String> rows = new ArrayList<>(configs.pluginOf.size() + companionOf.size());
         for (String mixin : configs.pluginOf.keySet()) {
-            List<String> targets = Decisions.decided(mixin);
-            boolean known = configs.settled.contains(mixin) && targets != null;
-            rows.add(mixin + "\t" + (known ? "1" : "0") + "\t"
-                    + (known ? String.join(",", targets) : "-"));
+            rows.add(decisionRow(mixin, configs.settled.contains(mixin)));
         }
+        // A companion is decided when its plugin's decisions are trusted: they include its name.
+        companionOf.forEach((mixin, plugin) -> rows.add(decisionRow(mixin,
+                decisions.containsKey(plugin) && decisions.get(plugin) == null)));
         return rows.toArray(String[]::new);
+    }
+
+    /** One {@link #pluginDecisions} row: {@code known} with the targets Mixin kept, or neither. */
+    private static String decisionRow(String mixin, boolean known) {
+        List<String> targets = known ? Decisions.decided(mixin) : null;
+        return mixin + "\t" + (targets != null ? "1\t" + String.join(",", targets) : "0\t-");
     }
 
     /**

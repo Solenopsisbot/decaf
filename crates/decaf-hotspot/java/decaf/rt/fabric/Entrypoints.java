@@ -140,6 +140,11 @@ public final class Entrypoints {
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
             }
+            // M1: the host's Mixin index follows the plugins' decisions before anything asks it
+            // (the deferred handlers below, and whatever checks the selection before slot 0).
+            // Null when selection failed: the launch reports that, and nothing is installed.
+            String[] decisions = loader.weaving.pluginDecisions();
+            if (decisions != null) decaf.rt.mixin.Counted.decided(decisions);
             // realpack-r16: the deferred async-write handlers config selection queued
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {
@@ -733,13 +738,6 @@ public final class Entrypoints {
         if (!(Driver.loader instanceof FabricClassLoader fabric)) return null;
         if (fabric.weaving == null) return auditNeedsWeaver ? null : new String[0];
         return fabric.weaving.auditRows();
-    }
-
-    /** M1: {@link decaf.rt.mixin.Weaving#pluginDecisions}, or none when Mixin did not select. */
-    private static String[] pluginDecisions() {
-        if (!(Driver.loader instanceof FabricClassLoader fabric) || fabric.weaving == null) return new String[0];
-        String[] rows = fabric.weaving.pluginDecisions();
-        return rows == null ? new String[0] : rows;
     }
 
     // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.

@@ -6747,7 +6747,16 @@ impl StdHost {
         // Process-wide, so two hosts sharing a jar's caches never share a generation.
         static NEXT_LAUNCH_MIXIN_GENERATION: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
+        // Decisions that name no mixin change no answer: caches built without them stay valid.
+        let same = decisions.is_empty()
+            && self
+                .launch_mixin_decisions
+                .as_ref()
+                .is_none_or(|before| before.is_empty());
         self.launch_mixin_decisions = Some(Arc::new(decisions));
+        if same {
+            return;
+        }
         self.launch_mixin_generation =
             NEXT_LAUNCH_MIXIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

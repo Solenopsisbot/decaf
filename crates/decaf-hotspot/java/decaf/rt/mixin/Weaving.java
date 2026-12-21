@@ -109,10 +109,11 @@ public interface Weaving {
 
     /**
      * M1 (docs/hotspot/mixin.md, "Plugin decisions"): one row per mixin a config with a plugin
-     * lists on this side ({@code mixin \t known \t targets}: binary names, {@code known} 1 when
+     * lists on this side, and per mixin the plugin's {@code getMixins} named ({@code mixin \t known \t targets}: binary names, {@code known} 1 when
      * Decaf trusts the plugin's decisions, the targets Mixin kept comma-separated, {@code -}
      * when it never prepared the mixin), or null before selection succeeded. The host's
-     * runtime Mixin index follows these instead of its own plugin sessions.
+     * runtime Mixin index follows these instead of its own plugin sessions
+     * ({@link Counted#decided}).
      */
     default String[] pluginDecisions() {
         return null;

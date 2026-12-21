@@ -357,15 +357,6 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.backend.game_effects = active)
                     .map_err(|e| format!("{e:?}"))?;
             }
-            // M1 (docs/hotspot/mixin.md, "Plugin decisions"): the host's Mixin index follows
-            // the plugin decisions the JVM's real Mixin made, not the interpreter's sessions.
-            // None when Mixin did not select (no weaver, or a failed selection).
-            let decisions = crate::mixin::strings(env, "pluginDecisions")?;
-            if !decisions.is_empty() {
-                let decisions = horizon_native_java::LaunchMixinDecisions::parse(&decisions)?;
-                bridge::try_with(|s| s.follow_launch_mixin_decisions(decisions))
-                    .map_err(|e| format!("{e:?}"))?;
-            }
             // H9: the loader and Mixin's selection, before any entrypoint runs.
             open_ms = ms(t);
             rss_after_open = rss();
@@ -613,6 +604,14 @@ pub(crate) fn run<'vm>(
             report["mixin_configs"] = json!(plan.configs);
             // H7: what the real Mixin wove, or null when it did not run.
             report["mixin"] = crate::mixin::summary(env)?.into();
+            // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
+            // it has none and still reads the interpreter's plugin sessions.
+            if report["mixin"].is_object() {
+                let counts = bridge::try_with(|s| s.model_context().launch_mixin_decision_counts())
+                    .map_err(|e| format!("{e:?}"))?;
+                report["mixin"]["host_index"] =
+                    json!(counts.map(|(mixins, known)| json!({"mixins": mixins, "known": known})));
+            }
             report["entrypoint_stages"] =
                 json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
         } else {

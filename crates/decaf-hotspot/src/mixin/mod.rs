@@ -50,6 +50,11 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
                 sig: "()[Ljava/lang/String;".into(),
                 fn_ptr: counted_changed as *mut c_void,
             },
+            NativeMethod {
+                name: "decided".into(),
+                sig: "([Ljava/lang/String;)V".into(),
+                fn_ptr: counted_decided as *mut c_void,
+            },
         ],
     )
     .map_err(|e| format!("RegisterNatives (mixin): {e}"))
@@ -82,6 +87,27 @@ extern "system" fn counted_changed(mut env: JNIEnv<'_>, _: JClass<'_>) -> jobjec
         };
         // A JNI failure leaves its exception pending.
         crate::jstrings(env, &names).map_or(std::ptr::null_mut(), |array| array.into_raw())
+    })
+}
+
+/// M1: `Counted.decided` (docs/hotspot/mixin.md, "The host's index"): the model session's Mixin
+/// index answers plugin configs from the launch's real selection from here on. Rows the host
+/// cannot read refuse the launch.
+extern "system" fn counted_decided<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, rows: JObjectArray<'l>) {
+    crate::bridge::worker_boundary(&mut env, (), |env| {
+        let decisions = match string_array(env, &rows)
+            .and_then(|rows| horizon_native_java::LaunchMixinDecisions::parse(&rows))
+        {
+            Ok(decisions) => decisions,
+            Err(why) => {
+                let why = format!("the launch's Mixin decisions: {why}");
+                crate::bridge::reject(env, crate::bridge::Fail::Refuse(why));
+                return;
+            }
+        };
+        if let Err(fail) = crate::bridge::try_with(|s| s.follow_launch_mixin_decisions(decisions)) {
+            crate::bridge::reject(env, fail);
+        }
     })
 }
 
@@ -356,12 +382,16 @@ pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, Str
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
-    let array = JObjectArray::from(array);
-    let length = env.get_array_length(&array).map_err(|e| e.to_string())?;
+    string_array(env, &JObjectArray::from(array))
+}
+
+/// The elements of a Java `String[]`; a null element is an error.
+fn string_array(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, String> {
+    let length = env.get_array_length(array).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(length as usize);
     for i in 0..length {
         let element = env
-            .get_object_array_element(&array, i)
+            .get_object_array_element(array, i)
             .map_err(|e| e.to_string())?;
         out.push(
             env.get_string((&element).into())

@@ -450,6 +450,15 @@ after `start()`. A caller that asks per class needs no `selection_counted` check
 `selection_tainted.uncertain` lists the classes it is true for, and `untargeted` is its answer for a class no
 known mixin targets (`selection_uncertain_answers_per_class_for_game_targets_too`).
 
+**Asking which mixins a class has.** `HostContext::mixin_selection(class)` (`horizon-native-java`,
+`hotspot_api`; from a native, `s.backend.model_context().mixin_selection(..)`) is the host's list of the Mixins
+real Mixin selected for one class: each name with `certain`, false when the plugin that controls the mixin has an
+unknown decision, so real Fabric may apply it or leave it out. It is `None`, not an empty list, while the launch
+has installed no decisions. It is computed from the jars' own annotations and configs, with only the plugin
+answers taken from the JVM, so a caller can check the weaver's applied set against it, as the I2 island does. It
+covers the mixins a plugin's `getMixins` named in this run. It says nothing about mixins this run never saw, so a
+caller that needs the exact set asks both: every mixin `certain`, and `Weaving.selectionUncertain(class)` false.
+
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
 `getActiveTransformer`, and `Mixins.registerErrorHandlerClass` (`LibraryPolicy.mixin`;
@@ -460,10 +469,12 @@ the host model or the bridge makes has no Java call site; `Counted.changed` name
 The residual is the decisions' one: a plugin that reads a static of a class loaded earlier which a tainted plugin
 from an unrelated jar then wrote.
 
-**The host's index.** `Weaving.pluginDecisions` exports one row per listed mixin of a plugin's config (known or
-not, and the kept targets). After `plan.open`, the launcher installs them in the model session
-(`HostSession::follow_launch_mixin_decisions`, `StdHost::set_launch_mixin_decisions`), and the runtime Mixin index
-answers those mixins from them instead of the interpreter's plugin sessions, which run each plugin on its jar
+**The host's index.** `Weaving.pluginDecisions` exports one row per listed mixin of a plugin's config, and per
+mixin its `getMixins` named (known or not, and the kept targets). `Entrypoints.open` hands them to the model session
+as soon as `Weaving.start` returned (`Counted.decided`, `HostSession::follow_launch_mixin_decisions`,
+`StdHost::set_launch_mixin_decisions`), before the deferred handlers, before the island is built and before slot 0,
+on every launch kind. (Until M1 round 2 the CLI launcher did it after `plan.open`, too late for the island, which
+found 18 applied mixins missing.) The runtime Mixin index then answers those mixins from them instead of the interpreter's plugin sessions, which run each plugin on its jar
 alone: a known apply or decline answers exactly; an unknown one never removes what the sessions keep and puts what
 they leave out on the selected-only list, so `selected_mixins_targeting` (P3, P9, I1, I2's proofs) never misses a
 mixin real Mixin may weave. The index caches key on the decisions' generation, and the session drops the index it
