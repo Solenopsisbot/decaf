@@ -108,6 +108,17 @@ public interface Weaving {
     default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): one row per mixin a config with a plugin
+     * lists on this side ({@code mixin \t known \t targets}: binary names, {@code known} 1 when
+     * Decaf trusts the plugin's decisions, the targets Mixin kept comma-separated, {@code -}
+     * when it never prepared the mixin), or null before selection succeeded. The host's
+     * runtime Mixin index follows these instead of its own plugin sessions.
+     */
+    default String[] pluginDecisions() {
+        return null;
+    }
+
+    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another

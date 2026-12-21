@@ -88,6 +88,8 @@ public final class Boundary {
      * ({@link #operandTier}).
      */
     static int count(String owner, String name, String desc, int tier) {
+        // M1: the weaver attributes a count during Mixin selection to its plugin (PluginCalls).
+        PluginCalls.counted(owner + "#" + name + desc);
         int shape = countNative(owner, name, desc, tier);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;

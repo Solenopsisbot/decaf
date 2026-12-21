@@ -7765,6 +7765,15 @@ impl Backend {
         self.session().enter()
     }
 
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): the runtime Mixin index answers plugin
+    /// configs from the launch's real Mixin selection from now on.
+    pub fn follow_launch_mixin_decisions(
+        &mut self,
+        decisions: horizon_native_java::LaunchMixinDecisions,
+    ) {
+        self.session().follow_launch_mixin_decisions(decisions);
+    }
+
     /// H6: the host with the session's virtual files published to it, for the sandbox's
     /// whole-file `Files`/`File` models, which run in a runtime of their own.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {

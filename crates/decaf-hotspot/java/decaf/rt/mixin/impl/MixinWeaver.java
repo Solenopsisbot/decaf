@@ -89,6 +89,18 @@ public final class MixinWeaver implements Weaving {
     private final Set<String> uncertain = ConcurrentHashMap.newKeySet();
     /** Whether selection ran a counted host call (class docs). */
     private volatile boolean selectionCounted;
+    /**
+     * M1: why a count during selection makes every candidate uncertain (the rule before M1),
+     * or null: when every count fell in plugin windows ({@link Decisions#globalTaint}), only
+     * the targets of mixins a tainted plugin controls are ({@link #selectionTainted}).
+     */
+    private volatile String selectionGlobal;
+    /** M1: the candidate targets a count during selection made uncertain (all of them when global). */
+    private final Set<String> selectionTainted = ConcurrentHashMap.newKeySet();
+    /** M1: the tainted plugins ({@link Decisions#tainted}) and why, for the report. */
+    private Map<String, String> taintedPlugins = Map.of();
+    /** M1: each config plugin's class, and why its decisions are not trusted (null: trusted). */
+    private Map<String, String> decisions = Map.of();
     /** B1: whether a non-builtin IExtension + game/parent-target mixin was counted for this launch. */
     private boolean h5aExtensionCounted;
     /** N1: whether {@link #readSelection} saw any selected mixin with a game or parent target. */
@@ -163,6 +175,14 @@ public final class MixinWeaver implements Weaving {
         Service.loader = (URLClassLoader) loader;
         Service.owners = owners;
         Service.side = side;
+        // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
+        MixinFiles.install(MixinBootstrap.class.getClassLoader());
+        MixinNodes.install(loader, MixinBootstrap.class);
+        // M1: before the configs are read (they serve a plugin's left-out mixins only when
+        // the edits are in place), and after MixinNodes: defining the edited MixinInfo links
+        // it, which loads MixinInfo$State, and MixinNodes must define its own State first.
+        Decisions.install(MixinBootstrap.class);
+        decaf.rt.sandbox.PluginCalls.install(Decisions.window);
         var configs = new Configs(loader, urls, owners, side);
         configs.read(rows);
         decaf.rt.GameMixins.install(configs.missing);
@@ -171,9 +191,6 @@ public final class MixinWeaver implements Weaving {
         System.setProperty("mixin.service", net.fabricmc.loader.impl.launch.knot.MixinServiceKnot.class.getName());
         System.setProperty("mixin.bootstrapService", ServiceBootstrap.class.getName());
         installPropertyService();
-        // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).
-        MixinFiles.install(MixinBootstrap.class.getClassLoader());
-        MixinNodes.install(loader, MixinBootstrap.class);
         MixinBootstrap.init();
 
         Map<String, Configs.Selected> byName = new HashMap<>();
@@ -261,6 +278,11 @@ public final class MixinWeaver implements Weaving {
         byte[] probe = CLASS_FILE.build(ClassDesc.of(PROBE), builder -> {});
         int before = Boundary.refusalCount();
         long counted = countedHere();
+        // M1: every config Mixin holds before any plugin code runs. Decaf added the served
+        // ones, and Mixins.registerConfiguration added each one's "parent" config with it
+        // (c2me's configs all name c2me.mixins.json): data, not code, so not a late config.
+        for (Config config : Mixins.getConfigs()) registeredBefore.add(config.getName());
+        Decisions.window.begin();
         try {
             Service.transformer.transformClassBytes(PROBE, PROBE, probe);
             // A plugin's onLoad may add a config (Mixins.addConfiguration). Mixin selects it at
@@ -273,26 +295,56 @@ public final class MixinWeaver implements Weaving {
         } catch (Throwable t) {
             failure = Weaving.describe(t);
             throw t;
+        } finally {
+            Decisions.window.end();
         }
         // Mixin catches some failures itself: PluginHandle catches any Throwable while it
         // instantiates a plugin, logs it and runs the config without the plugin. A Decaf
-        // refusal there would become a silent guess, so any refusal fails selection.
-        String refusal = Boundary.refusalAt(before);
+        // refusal there would become a silent guess, so any refusal fails selection, except
+        // one made while a plugin answered about a mixin served only to ask it (M1,
+        // Decisions.ask): that answer is unknown, and the mixin keeps every listed target.
+        String refusal = null;
+        for (int index = before; ; index++) {
+            String at = Boundary.refusalAt(index);
+            if (at == null) break;
+            if (!Decisions.askRefusal(index)) {
+                refusal = at;
+                break;
+            }
+        }
         if (refusal != null) {
             failure = "refused while selecting: " + refusal;
             throw new Refused("Mixin selection: " + refusal);
         }
         try {
+            // M1: the plugins' decisions Decaf may trust replace the listed targets.
+            decisions = Decisions.verdicts(new java.util.TreeSet<>(configs.pluginOf.values()));
+            Map<String, Boolean> known = new HashMap<>();
+            decisions.forEach((plugin, why) -> known.put(plugin, why == null));
+            configs.settle(known);
+            // The listed mixins' mod targets before Mixin answered (M1 selection taint).
+            listedKept = new HashMap<>();
+            configs.keptBy.forEach((target, mixins) -> listedKept.put(target, Set.copyOf(mixins)));
             readSelection();
+            decaf.rt.GameMixins.settle(configs.targetedMarks(), configs.syncedMarks());
         } catch (ReflectiveOperationException | RuntimeException e) {
             failure = "reading Mixin's selection: " + Weaving.describe(e);
             throw new IllegalStateException(failure, e);
         }
-        if (countedHere() != counted) {
-            // A plugin decided after a counted call or load: which mixins apply is unknown,
-            // so every class any of them targets is. Loads made before now are counted once.
+        // A refused ask (M1) also leaves the plugin's state unlike Fabric's: like a count.
+        if (countedHere() != counted || !Decisions.refusedAsks.isEmpty()) {
+            // A plugin decided after a counted call or load: which mixins it selected is
+            // unknown, so every class they may target is. M1: only the mixins of the plugins
+            // the counts are attributed to (and plugins sharing their jars); every candidate
+            // when a count cannot be attributed. Loads made before now are counted once.
             selectionCounted = true;
-            for (String target : candidates) {
+            try {
+                selectionTainted.addAll(selectionTaint());
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                selectionGlobal = "reading the selection's plugins: " + Weaving.describe(e);
+                selectionTainted.addAll(candidates);
+            }
+            for (String target : selectionTainted) {
                 if (uncertain.add(target) && Service.owners.isLoaded(target)) count(target);
             }
         }
@@ -419,6 +471,75 @@ public final class MixinWeaver implements Weaving {
         uncertain.addAll(configs.unwovenParents);
     }
 
+    /** M1: the names of every config Mixin held when selection started (served ones and their parents). */
+    private final Set<String> registeredBefore = new java.util.HashSet<>();
+
+    /** M1: {@link Configs#keptBy} before {@link #readSelection} replaced it (listed mixins' mod targets). */
+    private Map<String, Set<String>> listedKept = Map.of();
+
+    /**
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): the candidate targets a count during
+     * selection makes uncertain. With a {@link Decisions#globalTaint} (a count outside every
+     * plugin window, a counted Mixin member) or a config Decaf did not serve (one a mod added
+     * with {@code Mixins.addConfiguration} once selection began: whose code added it is not
+     * known; a served config's {@code parent}, registered with it, is not one), every
+     * candidate, as before M1. Otherwise the targets of every mixin a tainted plugin
+     * ({@link Decisions#tainted}) controls: the mixins its configs list (their mod targets
+     * before it answered, so a target it rejected after a count is uncertain too) and every
+     * mixin Mixin selected in those configs (its {@code getMixins} companions included).
+     */
+    private Set<String> selectionTaint() throws ReflectiveOperationException {
+        Set<String> served = registeredBefore;
+        List<Object> selected = selectedConfigs();
+        String global = Decisions.globalTaint();
+        Map<String, Object> pluginOfConfig = new HashMap<>();
+        Set<String> plugins = new java.util.TreeSet<>(configs.pluginOf.values());
+        for (Object mixinConfig : selected) {
+            var config = (IMixinConfig) mixinConfig;
+            if (global == null && !served.contains(config.getName())) {
+                global = "config " + config.getName() + " was added during selection";
+            }
+            Object plugin = config.getPlugin();
+            if (plugin != null) {
+                plugins.add(plugin.getClass().getName());
+                pluginOfConfig.put(config.getName(), plugin.getClass().getName());
+            }
+        }
+        if (global != null) {
+            selectionGlobal = global;
+            return Set.copyOf(candidates);
+        }
+        taintedPlugins = Decisions.tainted(plugins);
+        Set<String> mixins = new java.util.HashSet<>();
+        configs.pluginOf.forEach((mixin, plugin) -> {
+            if (taintedPlugins.containsKey(plugin)) mixins.add(mixin);
+        });
+        Set<String> out = new java.util.TreeSet<>();
+        for (Object mixinConfig : selected) {
+            String plugin = (String) pluginOfConfig.get(((IMixinConfig) mixinConfig).getName());
+            if (plugin == null || !taintedPlugins.containsKey(plugin)) continue;
+            for (String list : new String[] {"pendingMixins", "mixins"}) {
+                Field field = mixinConfig.getClass().getDeclaredField(list);
+                field.setAccessible(true);
+                for (Object info : (List<?>) field.get(mixinConfig)) {
+                    mixins.add(((org.spongepowered.asm.mixin.extensibility.IMixinInfo) info).getClassName());
+                }
+            }
+        }
+        listedKept.forEach((target, listed) -> {
+            for (String mixin : listed) if (mixins.contains(mixin)) out.add(target);
+        });
+        configs.keptBy.forEach((target, kept) -> {
+            for (String mixin : kept) if (mixins.contains(mixin)) out.add(target);
+        });
+        return out;
+    }
+
+    /** Whether a count during selection made {@code name} (a candidate) uncertain. */
+    private boolean selectionUncertain(String name) {
+        return selectionGlobal != null || selectionTainted.contains(name);
+    }
+
     /** Mixin's selected configs, prepared or still pending (see {@link #processor}). */
     @SuppressWarnings("unchecked")
     private List<Object> selectedConfigs() throws ReflectiveOperationException {
@@ -494,7 +615,7 @@ public final class MixinWeaver implements Weaving {
      * this weaver's own load counts. Each is per thread, so another thread's counts do not
      * mark this thread's selection or weave.
      */
-    private static long countedHere() {
+    static long countedHere() {
         return Counted.total() + Service.owners.countedLoads() + OWN_COUNTS.get()[0];
     }
 
@@ -513,6 +634,8 @@ public final class MixinWeaver implements Weaving {
             throw new Refused("Mixin selection failed before " + name + " loaded: " + failure);
         }
         if (!started) {
+            // M1: a mod class first loaded inside a plugin's window is that plugin's input.
+            Decisions.window.loaded(name);
             // A target of a required config, loaded while a plugin runs: Fabric's Mixin fails
             // the launch (MixinTargetAlreadyLoadedException). Mixin itself does that for the
             // mixins it was given; this covers the ones Decaf left out of the weave.
@@ -555,7 +678,7 @@ public final class MixinWeaver implements Weaving {
         }
         // The weave ran a counted call, or selection did and this class is woven: the bytes
         // may differ from Fabric's. loaded() counts this load and every later one.
-        if (changed || (selectionCounted && out != bytes)) uncertain.add(name);
+        if (changed || (selectionCounted && out != bytes && selectionUncertain(name))) uncertain.add(name);
         return out;
     }
 
@@ -576,6 +699,19 @@ public final class MixinWeaver implements Weaving {
     }
 
     private String[] auditRows;
+
+    @Override
+    public synchronized String[] pluginDecisions() {
+        if (!started || failure != null) return null;
+        List<String> rows = new ArrayList<>(configs.pluginOf.size());
+        for (String mixin : configs.pluginOf.keySet()) {
+            List<String> targets = Decisions.decided(mixin);
+            boolean known = configs.settled.contains(mixin) && targets != null;
+            rows.add(mixin + "\t" + (known ? "1" : "0") + "\t"
+                    + (known ? String.join(",", targets) : "-"));
+        }
+        return rows.toArray(String[]::new);
+    }
 
     /**
      * Realpack-r20: {@link Configs#auditRow} for every mixin that applies on this side, listed
@@ -676,7 +812,9 @@ public final class MixinWeaver implements Weaving {
         for (Configs.Selected config : configs.selected) {
             String plugin = plugin(config.document());
             if (plugin == null) continue;
-            boolean exact = config.excluded() == 0 && (configs.excluded == 0 || ignoresTargets(plugin));
+            // M1: with Decisions installed, every left-out mixin of a plugin's config is asked
+            // too (askedAll); acceptTargets still sees only the woven mixins' targets.
+            boolean exact = config.askedAll() && (configs.excluded == 0 || ignoresTargets(plugin));
             result.merge(jar(plugin.replace('.', '/') + ".class"), exact, Boolean::logicalAnd);
         }
         return result;
@@ -693,7 +831,7 @@ public final class MixinWeaver implements Weaving {
     }
 
     /** The class path root (jar or directory URL) the mod loader reads {@code path} from, or "". */
-    private static String jar(String path) {
+    static String jar(String path) {
         var url = Service.loader == null ? null : Service.loader.getResource(path);
         if (url == null) return "";
         String text = url.toString();
@@ -750,10 +888,83 @@ public final class MixinWeaver implements Weaving {
         out.append(",\"unwoven_targets\":").append(list(configs.unwoven));
         out.append(",\"unwoven_library_targets\":").append(list(configs.unwovenParents));
         out.append(",\"selection_counted\":").append(selectionCounted);
+        // M1: whether that count made every candidate uncertain, and if not, which plugins'
+        // mixins it did.
+        out.append(",\"selection_global\":").append(selectionGlobal == null ? "null" : '"' + json(selectionGlobal) + '"');
+        out.append(",\"selection_tainted\":{\"plugins\":{");
+        boolean firstTaint = true;
+        for (var entry : taintedPlugins.entrySet()) {
+            if (!firstTaint) out.append(',');
+            firstTaint = false;
+            out.append('"').append(json(entry.getKey())).append("\":\"").append(json(entry.getValue())).append('"');
+        }
+        out.append("},\"targets\":").append(list(new java.util.TreeSet<>(selectionTainted)));
+        out.append(",\"mixin_counts\":").append(list(Decisions.window.mixinCounts));
+        // The first counted members and loads in each plugin's windows ("" outside them).
+        out.append(",\"keys\":{");
+        firstTaint = true;
+        for (var entry : Decisions.window.keys.entrySet()) {
+            if (!firstTaint) out.append(',');
+            firstTaint = false;
+            out.append('"').append(json(entry.getKey())).append("\":").append(list(entry.getValue()));
+        }
+        out.append("}}");
+        out.append(",\"plugin_decisions\":").append(decisionsJson());
         out.append(",\"woven_classes\":").append(woven);
         out.append(",\"generated_classes\":").append(generated);
         out.append(",\"failed_transformations\":").append(failed);
         out.append(",\"log\":").append(list(Log.recent()));
+        return out.append('}').toString();
+    }
+
+    /**
+     * M1: whether the edits are in place, each plugin's verdict ({@code null}: its decisions
+     * are trusted, else why not), the counts each plugin window made during selection, the
+     * counts outside every window, and the listed mixins known decisions removed or narrowed.
+     */
+    private String decisionsJson() {
+        var out = new StringBuilder("{\"installed\":").append(Decisions.installed());
+        out.append(",\"unattributed\":").append(Decisions.window.unattributed);
+        out.append(",\"verdicts\":{");
+        boolean first = true;
+        for (var entry : decisions.entrySet()) {
+            if (!first) out.append(',');
+            first = false;
+            out.append('"').append(json(entry.getKey())).append("\":");
+            out.append(entry.getValue() == null ? "null" : '"' + json(entry.getValue()) + '"');
+        }
+        out.append("},\"counted\":{");
+        first = true;
+        for (var entry : Decisions.window.counted.entrySet()) {
+            if (!first) out.append(',');
+            first = false;
+            out.append('"').append(json(entry.getKey())).append("\":").append(entry.getValue());
+        }
+        out.append("},\"removed\":").append(byMod(configs.removed));
+        out.append(",\"narrowed\":").append(byMod(configs.narrowed));
+        // Every listed mixin of a plugin's config on this side: its plugin, whether the
+        // decision is known, and the targets Mixin declared after the plugin answered (null
+        // when it never prepared the mixin), for the comparison with real Fabric's selection.
+        out.append(",\"mixins\":{");
+        first = true;
+        for (var entry : configs.pluginOf.entrySet()) {
+            if (!first) out.append(',');
+            first = false;
+            List<String> targets = Decisions.decided(entry.getKey());
+            out.append('"').append(json(entry.getKey())).append("\":[\"").append(json(entry.getValue()))
+                    .append("\",").append(configs.settled.contains(entry.getKey()))
+                    .append(',').append(targets == null ? "null" : list(targets)).append(']');
+        }
+        out.append('}');
+        return out.append('}').toString();
+    }
+
+    private static String byMod(Map<String, Set<String>> rows) {
+        var out = new StringBuilder("{");
+        for (var entry : rows.entrySet()) {
+            if (out.length() > 1) out.append(',');
+            out.append('"').append(json(entry.getKey())).append("\":").append(list(entry.getValue()));
+        }
         return out.append('}').toString();
     }
 

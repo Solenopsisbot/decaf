@@ -1032,19 +1032,23 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
 
 /// H7 adversarial round: the Collective shape. A plugin's `shouldApplyMixin` sets state (on
 /// Fabric, Collective's reads its config and initializes three `DuskConfig` classes), but the
-/// config's one mixin targets the game, so it is left to H5a and Mixin never asks the plugin.
-/// The JVM's state is then not Fabric's, and the load of the class the interpreted plugin
-/// set stays counted although the JVM reran the plugin's `onLoad`.
+/// config's one mixin targets the game, so it is left to H5a. Before M1 Mixin never asked the
+/// plugin, the JVM's state was not Fabric's, and the load of the class the plugin set stayed
+/// counted. Since M1 Mixin asks the plugin about the left-out mixin too ("Plugin decisions"),
+/// so `shouldApplyMixin` sets Fabric's state and the load is exact, unless `acceptTargets`
+/// reads its targets: the left-out mixin's targets are never resolved here, so its own-target
+/// set is smaller than Fabric's and the load still counts.
 #[test]
 fn plugin_state_counts_while_a_mixin_is_left_to_h5a() {
     let work = work("plugin-state");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
-    rt.compile(&[
+    for (accept, exact) in [("", true), ("State.MINE = mine.size();", false)] {
+        rt.compile(&[
         (
             "demo/State.java",
-            "package demo; public class State { public static String LOADED; public static String ASKED; }",
+            "package demo; public class State { public static String LOADED; public static String ASKED; public static int MINE = -1; }",
         ),
         (
             "demo/Main.java",
@@ -1052,26 +1056,26 @@ fn plugin_state_counts_while_a_mixin_is_left_to_h5a() {
 public class Main {
     public static void run() {
         if (!"loaded demo.mixin".equals(State.LOADED)) throw new AssertionError("onLoad: " + State.LOADED);
-        // Fabric asks the plugin about GameMixin; Decaf left it to H5a, so nothing did.
-        if (State.ASKED != null) throw new AssertionError("asked: " + State.ASKED);
+        // Fabric asks the plugin about GameMixin, and since M1 so does Decaf's Mixin.
+        if (!"demo.mixin.GameMixin".equals(State.ASKED)) throw new AssertionError("asked: " + State.ASKED);
     }
 }"#,
         ),
         (
             "demo/SeePlugin.java",
-            r#"package demo;
+            &format!(r#"package demo;
 import java.util.*;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.*;
-public class SeePlugin implements IMixinConfigPlugin {
-    public void onLoad(String mixinPackage) { State.LOADED = "loaded " + mixinPackage; }
-    public String getRefMapperConfig() { return null; }
-    public boolean shouldApplyMixin(String target, String mixin) { State.ASKED = mixin; return true; }
-    public void acceptTargets(Set<String> mine, Set<String> others) {}
-    public List<String> getMixins() { return null; }
-    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}
-    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {}
-}"#,
+public class SeePlugin implements IMixinConfigPlugin {{
+    public void onLoad(String mixinPackage) {{ State.LOADED = "loaded " + mixinPackage; }}
+    public String getRefMapperConfig() {{ return null; }}
+    public boolean shouldApplyMixin(String target, String mixin) {{ State.ASKED = mixin; return true; }}
+    public void acceptTargets(Set<String> mine, Set<String> others) {{ {accept} }}
+    public List<String> getMixins() {{ return null; }}
+    public void preApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+    public void postApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
+}}"#),
         ),
         (
             "demo/mixin/GameMixin.java",
@@ -1081,31 +1085,33 @@ import org.spongepowered.asm.mixin.Mixin;
 public class GameMixin {}"#,
         ),
     ]);
-    let jar = rt.jar(
-        "state.jar",
-        json!({"schemaVersion":1,"id":"statedemo","version":"1","mixins":["state.mixins.json"],
+        let jar = rt.jar(
+            "state.jar",
+            json!({"schemaVersion":1,"id":"statedemo","version":"1","mixins":["state.mixins.json"],
                "entrypoints":{"main":["demo.Main::run"]}}),
-        &[
-            "demo/State",
-            "demo/Main",
-            "demo/SeePlugin",
-            "demo/mixin/GameMixin",
-        ],
-        vec![(
-            "state.mixins.json",
-            br#"{"package":"demo.mixin","plugin":"demo.SeePlugin","mixins":["GameMixin"]}"#
-                .to_vec(),
-        )],
-    );
-    let report = rt.launch(&[&jar], "main", true, "");
-    assert_eq!(report["failed"], json!([]), "{report}");
-    assert_eq!(report["mixin"]["left_to_h5a"], 1, "{report}");
-    assert!(
-        report["unknown_host_calls"]
-            .to_string()
-            .contains("demo/State#<load>()V"),
-        "{report}"
-    );
+            &[
+                "demo/State",
+                "demo/Main",
+                "demo/SeePlugin",
+                "demo/mixin/GameMixin",
+            ],
+            vec![(
+                "state.mixins.json",
+                br#"{"package":"demo.mixin","plugin":"demo.SeePlugin","mixins":["GameMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        let report = rt.launch(&[&jar], "main", true, "");
+        assert_eq!(report["failed"], json!([]), "{accept}: {report}");
+        assert_eq!(report["mixin"]["left_to_h5a"], 1, "{accept}: {report}");
+        assert_eq!(
+            !report["unknown_host_calls"]
+                .to_string()
+                .contains("demo/State#<load>()V"),
+            exact,
+            "{accept}: {report}"
+        );
+    }
 }
 
 /// A weave real Mixin rejects (an injector with `require = 1` whose method does not
@@ -7544,14 +7550,16 @@ public class Names {
 /// every plugin's state (architectury and CPM left their parity rows). `State` is now exact,
 /// unless `statedemo`'s plugin reads `acceptTargets`, whose other-target set is then smaller
 /// than Fabric's. `otherdemo`'s own plugin class stays exact while it has no static state
-/// (architectury's), and counts once it has a field its calls could set.
+/// (architectury's). With a field its calls could set it counts while its own `acceptTargets`
+/// reads its targets (before M1 it counted anyway: its plugin was never asked about the
+/// left-out mixin).
 #[test]
 fn plugin_state_is_exact_per_plugin() {
     let work = work("plugin-state-per-jar");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
-    let sources = |accept: &str, other_state: &str| {
+    let sources = |accept: &str, other_state: &str, other_accept: &str| {
         vec![
             (
                 "demo/State.java".to_string(),
@@ -7603,7 +7611,7 @@ public class OtherPlugin implements IMixinConfigPlugin {{
     public void onLoad(String mixinPackage) {{}}
     public String getRefMapperConfig() {{ return null; }}
     public boolean shouldApplyMixin(String target, String mixin) {{ return true; }}
-    public void acceptTargets(Set<String> mine, Set<String> others) {{}}
+    public void acceptTargets(Set<String> mine, Set<String> others) {{ {other_accept} }}
     public List<String> getMixins() {{ return null; }}
     public void preApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
     public void postApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
@@ -7629,17 +7637,19 @@ public class GameMixin {}"#
             ),
         ]
     };
-    // `otherdemo`'s own plugin is offered no mixin at all on HotSpot. With no static state
-    // its load is exact anyway (architectury's plugin); with a field it may set, it counts.
-    for (accept, exact, other_state) in [
-        ("", true, ""),
+    // `otherdemo`'s own plugin is asked about both its mixins (M1) but resolves only
+    // ThingMixin's target. With no static state its load is exact anyway (architectury's
+    // plugin); with a field its `acceptTargets` sets from its own targets, it counts.
+    for (accept, exact, other_state, other_accept) in [
+        ("", true, "", ""),
         (
             "State.TARGETS = others.size();",
             false,
             "public static int SEEN; static { SEEN = 1; }",
+            "SEEN = mine.size();",
         ),
     ] {
-        let owned = sources(accept, other_state);
+        let owned = sources(accept, other_state, other_accept);
         let borrowed: Vec<(&str, &str)> = owned
             .iter()
             .map(|(p, t)| (p.as_str(), t.as_str()))
@@ -10264,4 +10274,367 @@ public class Check {
                 .success()
         );
     }
+}
+
+/// M1 (docs/hotspot/mixin.md, "Plugin decisions"): two game-target mixins of one plugin's
+/// config. Mixin asks the plugin about both, as on Fabric; it declines `DeclinedMixin`, so
+/// that mixin leaves the selected set (no filtered game row, listed under `removed`), and
+/// `KeptMixin` stays. Neither is woven: they stay left to H5a either way.
+const DECIDED_MIXINS: [(&str, &str); 2] = [
+    (
+        "demo/mixin/DeclinedMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.server.MinecraftServer")
+public class DeclinedMixin {
+    @Inject(method = "tick", at = @At("HEAD"), require = 0)
+    private void tick(CallbackInfo ci) {}
+}"#,
+    ),
+    (
+        "demo/mixin/KeptMixin.java",
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.server.level.ServerLevel")
+public class KeptMixin {
+    @Inject(method = "tick", at = @At("HEAD"), require = 0)
+    private void tick(CallbackInfo ci) {}
+}"#,
+    ),
+];
+
+/// Launch the two [`DECIDED_MIXINS`] under a plugin with this `shouldApplyMixin` body and
+/// this extra plugin member, and answer the report.
+fn decided_launch(name: &str, should_apply: &str, member: &str) -> Option<Value> {
+    let work = work(name);
+    let rt = Runtime::new(&work)?;
+    let plug = plugin("", should_apply).replace(
+        "public void onLoad(",
+        &format!("{member}\n    public void onLoad("),
+    );
+    let mut sources: Vec<(&str, &str)> = vec![
+        (
+            "demo/Run.java",
+            "package demo; public class Run { public static void run() {} }",
+        ),
+        ("demo/Plug.java", &plug),
+    ];
+    sources.extend(DECIDED_MIXINS);
+    rt.compile(&sources);
+    let jar = rt.jar(
+        "decided.jar",
+        json!({"schemaVersion":1,"id":"decided","version":"1","mixins":["decided.mixins.json"],
+               "entrypoints":{"main":["demo.Run::run"]}}),
+        &["demo/Run", "demo/Plug", "demo/mixin/DeclinedMixin", "demo/mixin/KeptMixin"],
+        vec![(
+            "decided.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["DeclinedMixin","KeptMixin"]}"#.to_vec(),
+        )],
+    );
+    Some(rt.launch(&[&jar], "main", true, ""))
+}
+
+const DECLINE: &str = r#"return !mixin.endsWith("DeclinedMixin");"#;
+
+#[test]
+fn plugin_declined_game_mixin_leaves_the_selected_set() {
+    let Some(report) = decided_launch("decided-known", DECLINE, "") else {
+        return;
+    };
+    let mixin = &report["mixin"];
+    assert_eq!(mixin["plugin_decisions"]["installed"], true, "{report}");
+    assert_eq!(mixin["plugin_decisions"]["unattributed"], 0, "{report}");
+    assert_eq!(
+        mixin["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null}),
+        "{report}"
+    );
+    assert_eq!(
+        mixin["plugin_decisions"]["removed"],
+        json!({"decided": ["demo.mixin.DeclinedMixin"]}),
+        "{report}"
+    );
+    assert_eq!(
+        mixin["filtered_game_mixins"],
+        json!({"decided": {"demo.mixin.KeptMixin": ["net.minecraft.server.level.ServerLevel"]}}),
+        "{report}"
+    );
+    // Both stay left to H5a; asking woven nothing.
+    assert_eq!(mixin["left_to_h5a"], 2, "{report}");
+    assert_eq!(mixin["woven_classes"], 0, "{report}");
+    assert_eq!(mixin["selection_counted"], false, "{report}");
+}
+
+/// The same plugin, but its answer follows a counted call: in `shouldApplyMixin`, or in its
+/// constructor (Mixin's `PluginHandle` makes the instance). Its decisions are unknown, so
+/// both mixins keep every listed target, as before M1.
+#[test]
+fn plugin_decision_after_a_counted_call_keeps_every_target() {
+    let cases = [
+        (
+            "decided-counted-call",
+            r#"return Math.random() != 0 && !mixin.endsWith("DeclinedMixin");"#,
+            "",
+        ),
+        (
+            "decided-counted-ctor",
+            DECLINE,
+            "private final double seed = Math.random();",
+        ),
+    ];
+    for (name, should_apply, member) in cases {
+        let Some(report) = decided_launch(name, should_apply, member) else {
+            return;
+        };
+        let mixin = &report["mixin"];
+        assert_eq!(
+            mixin["plugin_decisions"]["installed"], true,
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["plugin_decisions"]["verdicts"]["demo.Plug"], "counted in its own window",
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["plugin_decisions"]["removed"],
+            json!({}),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["filtered_game_mixins"],
+            json!({"decided": {
+                "demo.mixin.DeclinedMixin": ["net.minecraft.server.MinecraftServer"],
+                "demo.mixin.KeptMixin": ["net.minecraft.server.level.ServerLevel"]}}),
+            "{name}: {report}"
+        );
+        assert!(
+            report["unknown_host_calls"]
+                .to_string()
+                .contains("java/lang/Math#random()D"),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// The plugin's answer about a mixin Decaf leaves out of the weave uses a counted value, so
+/// Decaf refuses inside `shouldApplyMixin`: thrown out of it, or caught by the plugin itself.
+/// Before M1 the plugin was never asked about that mixin. The ask (`Decisions.ask`) makes the
+/// answer unknown instead of failing the whole selection: the mixin keeps every listed target,
+/// the plugin's decisions are unknown, and the selection counts.
+#[test]
+fn refused_ask_about_a_left_out_mixin_keeps_every_target() {
+    let cases = [
+        (
+            "decided-refused-thrown",
+            r#"if (mixin.endsWith("DeclinedMixin")) return Integer.getInteger("io.netty.allocator.maxOrder") != null;
+        return true;"#,
+        ),
+        (
+            "decided-refused-caught",
+            r#"if (mixin.endsWith("DeclinedMixin")) {
+            try { return Integer.getInteger("io.netty.allocator.maxOrder") != null; } catch (Throwable t) { return false; }
+        }
+        return true;"#,
+        ),
+    ];
+    for (name, should_apply) in cases {
+        let Some(report) = decided_launch(name, should_apply, "") else {
+            return;
+        };
+        let mixin = &report["mixin"];
+        assert!(
+            !report["failed"]
+                .to_string()
+                .contains("mixin config selection"),
+            "{name}: {report}"
+        );
+        assert_eq!(mixin["failure"], Value::Null, "{name}: {report}");
+        assert_eq!(
+            mixin["plugin_decisions"]["installed"], true,
+            "{name}: {report}"
+        );
+        assert!(
+            mixin["plugin_decisions"]["verdicts"]["demo.Plug"].is_string(),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["plugin_decisions"]["removed"],
+            json!({}),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["plugin_decisions"]["mixins"]["demo.mixin.DeclinedMixin"],
+            json!(["demo.Plug", false, null]),
+            "{name}: {report}"
+        );
+        assert_eq!(
+            mixin["filtered_game_mixins"],
+            json!({"decided": {
+                "demo.mixin.DeclinedMixin": ["net.minecraft.server.MinecraftServer"],
+                "demo.mixin.KeptMixin": ["net.minecraft.server.level.ServerLevel"]}}),
+            "{name}: {report}"
+        );
+        assert_eq!(mixin["selection_counted"], true, "{name}: {report}");
+        assert!(
+            report["unknown_host_calls"]
+                .to_string()
+                .contains("java/lang/Integer#getInteger(Ljava/lang/String;)Ljava/lang/Integer;"),
+            "{name}: {report}"
+        );
+    }
+}
+
+/// Two mods, each with a config plugin and a mixin on its own class. Plugin A (`demo.Plug`)
+/// runs a counted call while selection runs. Before M1 every target of every kept mixin then
+/// counted on every load. Now the count is attributed to A's window (`PluginCalls`), so only
+/// the mixins A's config controls are uncertain: B's target (`other/Thing`) is exact. A counted
+/// call of a Mixin member acts on the one Mixin every config shares, so it stays global. And
+/// the Mixin members plugins call on the real pack (`MixinService.getService`,
+/// `getActiveTransformer`, `Mixins.registerErrorHandlerClass`) answer exactly in the JVM: no
+/// count, so no taint at all.
+fn two_plugin_launch(name: &str, a_on_load: &str, a_should: &str) -> Option<Value> {
+    let work = work(name);
+    let rt = Runtime::new(&work)?;
+    let a = plugin(a_on_load, a_should);
+    let b = plugin("", "return true;").replace("package demo;", "package other;");
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+        ("demo/Plug.java", &a),
+        (
+            "demo/Observe.java",
+            r#"package demo; public class Observe { public static void run() {
+    throw new AssertionError("OBSERVED count=" + Target.count() + "/" + other.Thing.count());
+} }"#,
+        ),
+        (
+            "other/Thing.java",
+            "package other; public class Thing { public static int count() { return 5; } }",
+        ),
+        (
+            "other/mixin/ThingMixin.java",
+            r#"package other.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(other.Thing.class)
+public class ThingMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+        ),
+        ("other/Plug.java", &b),
+    ]);
+    let first = rt.jar(
+        "a.jar",
+        json!({"schemaVersion":1,"id":"amod","version":"1","mixins":["a.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/mixin/OnlyMixin",
+            "demo/Plug",
+            "demo/Observe",
+        ],
+        vec![(
+            "a.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#.to_vec(),
+        )],
+    );
+    let second = rt.jar(
+        "b.jar",
+        json!({"schemaVersion":1,"id":"bmod","version":"1","mixins":["b.mixins.json"]}),
+        &["other/Thing", "other/mixin/ThingMixin", "other/Plug"],
+        // B's config names a parent config, as each of c2me's configs on the 198 does: Mixin
+        // registers the parent with it, from data, so it is not a config added during
+        // selection and must not make a count global.
+        vec![
+            (
+                "b.mixins.json",
+                br#"{"package":"other.mixin","plugin":"other.Plug","parent":"shared.mixins.json","mixins":["ThingMixin"]}"#
+                    .to_vec(),
+            ),
+            (
+                "shared.mixins.json",
+                br#"{"package":"other.shared","mixins":[]}"#.to_vec(),
+            ),
+        ],
+    );
+    Some(rt.launch(&[&first, &second], "main", true, ""))
+}
+
+#[test]
+fn selection_count_taints_only_its_plugins_mixins() {
+    let Some(report) = two_plugin_launch("taint-attributed", "", "return Math.random() != 0;")
+    else {
+        return;
+    };
+    let mixin = &report["mixin"];
+    // A's answer came from a counted call (its placeholder), so whether A's mixin applied is
+    // A's uncertainty; B's weave is exact.
+    assert!(observed(&report).ends_with("/42"), "{report}");
+    assert_eq!(mixin["selection_counted"], true, "{report}");
+    assert_eq!(mixin["selection_global"], Value::Null, "{report}");
+    assert_eq!(
+        mixin["selection_tainted"]["plugins"],
+        json!({"demo.Plug": "counted in its own window"}),
+        "{report}"
+    );
+    assert_eq!(
+        mixin["selection_tainted"]["targets"],
+        json!(["demo.Target"]),
+        "{report}"
+    );
+    assert!(counted(&report, "demo/Target"), "{report}");
+    assert!(!counted(&report, "other/Thing"), "{report}");
+}
+
+#[test]
+fn counted_mixin_member_during_selection_taints_every_target() {
+    let Some(report) = two_plugin_launch(
+        "taint-global",
+        "",
+        "org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment()\
+         .setOption(org.spongepowered.asm.mixin.MixinEnvironment.Option.DEBUG_VERBOSE, true);\
+         return true;",
+    ) else {
+        return;
+    };
+    let mixin = &report["mixin"];
+    assert_eq!(observed(&report), "count=42/42", "{report}");
+    assert_eq!(mixin["selection_counted"], true, "{report}");
+    assert!(
+        mixin["selection_global"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("a counted Mixin member: ")
+                && why.contains("MixinEnvironment#setOption")),
+        "{report}"
+    );
+    assert!(counted(&report, "demo/Target"), "{report}");
+    assert!(counted(&report, "other/Thing"), "{report}");
+}
+
+#[test]
+fn mixin_members_plugins_call_answer_exactly_in_the_jvm() {
+    let Some(report) = two_plugin_launch(
+        "taint-none",
+        "org.spongepowered.asm.mixin.Mixins.registerErrorHandlerClass(\"demo.NoSuchHandler\");",
+        "return org.spongepowered.asm.service.MixinService.getService().getName() != null\
+         && org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer() != null;",
+    ) else {
+        return;
+    };
+    let mixin = &report["mixin"];
+    assert_eq!(observed(&report), "count=42/42", "{report}");
+    assert_eq!(mixin["selection_counted"], false, "{report}");
+    assert_eq!(
+        mixin["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null, "other.Plug": null}),
+        "{report}"
+    );
+    assert!(!counted(&report, "demo/Target"), "{report}");
+    assert!(!counted(&report, "other/Thing"), "{report}");
 }

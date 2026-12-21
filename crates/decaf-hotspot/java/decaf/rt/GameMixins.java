@@ -75,7 +75,8 @@ public final class GameMixins {
     // Game classes (dotted names) whose static initializer a selected game-target mixin may
     // change the synchronized-data id pool of (Configs.touchesSyncedData). HotSpot never applies
     // a game-target mixin, so the bridge's SynchedEntityData.defineId model refuses any class
-    // whose superclass chain reaches one (wave 1220 P4). Only ever grows.
+    // whose superclass chain reaches one (wave 1220 P4). Only ever grows, except once at
+    // selection's end (settle, M1).
     private static final Set<String> syncedData = ConcurrentHashMap.newKeySet();
 
     public static void markSyncedData(String target) {
@@ -90,7 +91,7 @@ public final class GameMixins {
     // by MixinWeaver.readSelection from Mixin's own selection and by the unwoven config lists).
     // HotSpot applies none of them, so a value the bridge answers from a class's 26.3 bytecode
     // is exact only for a class no such mixin targets: wave 1220 P4's models count otherwise.
-    // Only ever grows.
+    // Only ever grows, except once at selection's end (settle, M1).
     private static final Set<String> targeted = ConcurrentHashMap.newKeySet();
 
     public static void markTargeted(String target) {
@@ -99,6 +100,22 @@ public final class GameMixins {
 
     public static boolean targeted(String name) {
         return targeted.contains(name.replace('/', '.'));
+    }
+
+    /**
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): once Mixin has selected, keep only the
+     * targets of mixins it may still apply. The config lists marked every listed mixin's
+     * targets before any plugin ran; a target only a mixin whose plugin declined it named
+     * leaves {@link #targeted} and {@link #syncedData}. The one time either set shrinks: an
+     * answer read before this was the conservative one.
+     */
+    public static void settle(Set<String> stillTargeted, Set<String> stillSyncedData) {
+        Set<String> keep = ConcurrentHashMap.newKeySet();
+        for (String name : stillTargeted) keep.add(name.replace('/', '.'));
+        targeted.retainAll(keep);
+        keep = ConcurrentHashMap.newKeySet();
+        for (String name : stillSyncedData) keep.add(name.replace('/', '.'));
+        syncedData.retainAll(keep);
     }
 
     // Whether a selected mixin targets the runtime class of `object`, one of its superclasses or

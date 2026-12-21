@@ -3918,6 +3918,9 @@ mod tests {
             "counted_sites_overflowed",
             // Round 20: class names and Mixin config paths, no objects.
             "pack_mixin_targets",
+            // M1: the launch's plugin decisions (mixin and target names) and their generation.
+            "launch_mixin_decisions",
+            "launch_mixin_generation",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

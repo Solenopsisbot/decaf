@@ -735,6 +735,13 @@ public final class Entrypoints {
         return fabric.weaving.auditRows();
     }
 
+    /** M1: {@link decaf.rt.mixin.Weaving#pluginDecisions}, or none when Mixin did not select. */
+    private static String[] pluginDecisions() {
+        if (!(Driver.loader instanceof FabricClassLoader fabric) || fabric.weaving == null) return new String[0];
+        String[] rows = fabric.weaving.pluginDecisions();
+        return rows == null ? new String[0] : rows;
+    }
+
     // JNI reads the same snapshot as the rewrite cache. A late selection revokes it.
     private static String[] gameFileChanges() {
         if (!(Driver.loader instanceof FabricClassLoader fabric)

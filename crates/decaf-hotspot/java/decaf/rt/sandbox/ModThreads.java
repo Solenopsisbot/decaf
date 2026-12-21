@@ -819,11 +819,16 @@ public final class ModThreads {
         Set<String> mods = pluginModsFor(concrete.getClassLoader(), concrete.getName());
         if (mods.isEmpty()) return false;
         DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:" + callbackName), false));
+        // M1: the weaver attributes counts made in this window to the plugin (PluginCalls).
+        PluginCalls.enter(concrete.getName());
         return true;
     }
 
     public static void popPluginOrigin(boolean pushed) {
-        if (pushed) popDispatchOrigin();
+        if (pushed) {
+            PluginCalls.exit();
+            popDispatchOrigin();
+        }
     }
 
     public static void popDispatchOrigin() {
@@ -854,11 +859,14 @@ public final class ModThreads {
         boolean pushed = !pluginMods.isEmpty();
         if (pushed) {
             pushPluginLoad(pluginMods);
+            // M1: counts in the plugin's static initializers belong to the plugin (PluginCalls).
+            PluginCalls.enter(binaryName);
         }
         try {
             return Class.forName(binaryName, initialize, loader);
         } finally {
             if (pushed) {
+                PluginCalls.exit();
                 popDispatchOrigin();
             }
         }

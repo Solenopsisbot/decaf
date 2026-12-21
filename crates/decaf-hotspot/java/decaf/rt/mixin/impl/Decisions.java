@@ -1,0 +1,495 @@
+package decaf.rt.mixin.impl;
+
+import static java.lang.constant.ConstantDescs.CD_Object;
+import static java.lang.constant.ConstantDescs.CD_String;
+
+import decaf.rt.sandbox.PluginCalls;
+import decaf.rt.mixin.Weaving;
+
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeTransform;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.MethodTransform;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+
+import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+
+/**
+ * M1 (docs/hotspot/mixin.md, "Plugin decisions"): what each config plugin's
+ * {@code shouldApplyMixin} decided, asked by the real Mixin in Fabric's order, and whether
+ * Decaf may trust the answers.
+ *
+ * <p><b>Asking.</b> Before M1, {@link Configs} served Mixin only the mixins Decaf weaves, so a
+ * mixin with a game target never reached its plugin and Decaf assumed every listed mixin
+ * applies. Now every listed mixin of this side is served, and Mixin constructs a
+ * {@code MixinInfo} for each exactly as on Fabric, which asks the plugin about every declared
+ * target ({@code MixinInfo.readDeclaredTargets}). Two pinned edits to sponge-mixin 0.17.5
+ * (defined before Mixin loads the classes, as {@code MixinNodes} defines its own):
+ *
+ * <ul>
+ *   <li>{@code MixinInfo.parseTargets} hands the declared targets (the ones the plugin kept)
+ *       to {@link #declared} before resolving them. {@link #declared} records them and, for a
+ *       mixin Decaf leaves out of the weave ({@link #askOnly}), answers an empty list: Mixin
+ *       resolves none of its targets (it never reads a shim as a game class), the mixin gets
+ *       no target class and is never applied, exactly as when it was not served;</li>
+ *   <li>{@code PluginHandle}'s constructor runs the plugin's constructor through
+ *       {@link #construct}, so counts made there belong to the plugin's window too; and its
+ *       {@code shouldApplyMixin} asks the plugin through {@link #ask}, so a Decaf refusal
+ *       while the plugin answers about an ask-only mixin makes that answer unknown instead of
+ *       failing the selection (before M1 the plugin was never asked about it).</li>
+ * </ul>
+ *
+ * <p><b>Trusting.</b> A plugin decides from its code and its inputs. Every host answer
+ * Decaf gives is exact under the declared launch or counted; so a decision is known when
+ * nothing counted fed it. {@link PluginCalls} brackets every plugin callback and plugin
+ * class load; {@link Window} attributes each count made during selection to the plugin whose
+ * window it fell in. A count outside every window makes every decision unknown. A plugin's
+ * decisions are unknown when a window of a plugin that shares its code or state counted
+ * ({@link #known}).
+ */
+public final class Decisions {
+    private Decisions() {}
+
+    private static final String TRANSFORMER = "org/spongepowered/asm/mixin/transformer/";
+    private static final String INFO = TRANSFORMER + "MixinInfo";
+    private static final String HANDLE = TRANSFORMER + "PluginHandle";
+    /** sponge-mixin 0.17.5+mixin.0.8.7, as `scripts/fetch_mixin.sh` pins the jar. */
+    private static final String INFO_SHA = "0651b78e8f7af347bf189778c9877fabffcb166cae84c067be9f73381ea94e48";
+    private static final String HANDLE_SHA = "e537fd8388fbfb077a8f851d3bb783e65ca6424e27f2eb74329905732fbcdb43";
+    private static final ClassDesc SELF = ClassDesc.of("decaf.rt.mixin.impl.Decisions");
+
+    private static volatile boolean installed;
+
+    /** What one listed or companion mixin's {@code MixinInfo} declared after its plugin answered. */
+    record Decided(String config, List<String> targets) {}
+
+    /** Mixins served only so that Mixin asks their plugin; it resolves none of their targets. */
+    static final Set<String> askOnly = Collections.synchronizedSet(new LinkedHashSet<>());
+    /** Mixin class name -> its declared targets (binary names) after the plugin answered. */
+    private static final Map<String, Decided> decided = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** Mixins whose declared targets could not be read: their decision is unknown. */
+    private static final Set<String> unreadable = Collections.synchronizedSet(new LinkedHashSet<>());
+    /** Plugin class -> the first ask-only mixin Decaf refused something while it answered about. */
+    static final Map<String, String> refusedAsks = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** Refusal indices ({@code Boundary.refusalAt}) made inside a refused ask: [from, to) ranges. */
+    private static final List<int[]> askRefusals = Collections.synchronizedList(new ArrayList<>());
+
+    /** Whether both pinned edits are defined, so serving a left-out mixin is safe (see {@link Configs}). */
+    static boolean installed() {
+        return installed;
+    }
+
+    /**
+     * Define the edited {@code MixinInfo} and {@code PluginHandle} in Mixin's own loader and
+     * package before anything loads them. Only the exact audited bodies participate; on any
+     * other build, or if either class is already loaded, nothing is defined and Decaf keeps
+     * serving only the mixins it weaves (every listed mixin stays selected, as before M1).
+     */
+    static void install(Class<?> bootstrap) {
+        try {
+            ClassLoader loader = bootstrap.getClassLoader();
+            if (loader == null || loader != Decisions.class.getClassLoader()) return;
+            byte[] info = pinned(loader, INFO, INFO_SHA);
+            byte[] handle = pinned(loader, HANDLE, HANDLE_SHA);
+            if (info == null || handle == null) return;
+            Class<?> transformer = Class.forName((TRANSFORMER + "IMixinTransformer").replace('/', '.'), false, loader);
+            if (!sameSource(transformer, bootstrap)) return;
+            var host = MethodHandles.privateLookupIn(transformer, MethodHandles.lookup());
+            var files = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
+                    ClassHierarchyResolver.ofResourceParsing(loader).orElse(ClassHierarchyResolver.defaultResolver())));
+            byte[] editedInfo = instrument(files, info);
+            byte[] editedHandle = instrument(files, handle);
+            host.defineClass(editedHandle);
+            host.defineClass(editedInfo);
+            installed = true;
+        } catch (ReflectiveOperationException | LinkageError | IOException | IllegalArgumentException e) {
+            // Already loaded, or not the audited build: stay uninstalled (fail closed).
+        }
+    }
+
+    private static boolean sameSource(Class<?> a, Class<?> b) {
+        var source = a.getProtectionDomain().getCodeSource();
+        var expected = b.getProtectionDomain().getCodeSource();
+        return a.getClassLoader() == b.getClassLoader() && source != null && expected != null
+                && source.getLocation() != null && source.getLocation().equals(expected.getLocation());
+    }
+
+    private static byte[] pinned(ClassLoader loader, String name, String sha) throws IOException {
+        try (var in = loader.getResourceAsStream(name + ".class")) {
+            if (in == null) return null;
+            byte[] bytes = in.readAllBytes();
+            return java.util.HexFormat.of().formatHex(sha256(bytes)).equals(sha) ? bytes : null;
+        }
+    }
+
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static byte[] instrument(ClassFile files, byte[] bytes) {
+        var model = files.parse(bytes);
+        String owner = model.thisClass().asInternalName();
+        int[] edits = {0};
+        ClassTransform patch = (builder, element) -> {
+            if (element instanceof MethodModel method) {
+                CodeTransform changes = edits(owner, method.methodName().stringValue(), edits);
+                if (changes != null) {
+                    builder.transformMethod(method, MethodTransform.transformingCode(changes));
+                    return;
+                }
+            }
+            builder.with(element);
+        };
+        byte[] out = files.transformClass(model, patch);
+        // Exactly the audited call sites (MixinInfo one, PluginHandle two); anything else is
+        // not the pinned build.
+        int expected = owner.equals(HANDLE) ? 2 : 1;
+        if (edits[0] != expected) throw new IllegalArgumentException(owner + ": " + edits[0] + " edit sites");
+        return out;
+    }
+
+    private static CodeTransform edits(String owner, String method, int[] edits) {
+        if (owner.equals(INFO) && method.equals("parseTargets")) {
+            // [targetClasses, this, declaredTargets] -> [targetClasses, this, declared(this, declaredTargets)]
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("readTargetClasses")
+                        && call.owner().asInternalName().equals(INFO)
+                        && call.typeSymbol().descriptorString().equals("(Ljava/util/List;)Ljava/util/List;")) {
+                    ClassDesc list = ClassDesc.of("java.util.List");
+                    code.aload(0).swap().invokestatic(SELF, "declared", MethodTypeDesc.of(list, CD_Object, list));
+                    edits[0]++;
+                }
+                code.with(element);
+            };
+        }
+        if (owner.equals(HANDLE) && method.equals("<init>")) {
+            // [constructor, args] -> construct(constructor, args, pluginClassName): local 3 is
+            // the constructor's third parameter, the plugin's class name.
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("newInstance")
+                        && call.owner().asInternalName().equals("java/lang/reflect/Constructor")) {
+                    ClassDesc ctor = ClassDesc.of("java.lang.reflect.Constructor");
+                    code.aload(3).invokestatic(SELF, "construct",
+                            MethodTypeDesc.of(CD_Object, ctor, CD_Object.arrayType(), CD_String));
+                    edits[0]++;
+                } else code.with(element);
+            };
+        }
+        if (owner.equals(HANDLE) && method.equals("shouldApplyMixin")) {
+            // [plugin, target, mixin] -> ask(plugin, target, mixin): the same operands.
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("shouldApplyMixin")
+                        && call.owner().asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")
+                        && call.typeSymbol().descriptorString().equals("(Ljava/lang/String;Ljava/lang/String;)Z")) {
+                    ClassDesc plugin = ClassDesc.of("org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin");
+                    code.invokestatic(SELF, "ask", MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_boolean,
+                            plugin, CD_String, CD_String));
+                    edits[0]++;
+                } else code.with(element);
+            };
+        }
+        return null;
+    }
+
+    /**
+     * {@code PluginHandle}'s {@code getDeclaredConstructor().newInstance()}, inside the
+     * plugin's window. Access is checked against this caller instead of {@code PluginHandle};
+     * both are outside the plugin's package and nest, so a public constructor is the only one
+     * either may call, and the answer is the same.
+     */
+    public static Object construct(Constructor<?> constructor, Object[] args, String plugin) throws ReflectiveOperationException {
+        PluginCalls.enter(plugin);
+        try {
+            return constructor.newInstance(args);
+        } finally {
+            PluginCalls.exit();
+        }
+    }
+
+    /**
+     * {@code PluginHandle.shouldApplyMixin}'s call of the plugin. For a mixin Decaf weaves it is
+     * the plain call. For an ask-only mixin ({@link #askOnly}) Mixin asks only so that Decaf
+     * learns the answer: if Decaf refused anything while the plugin answered (a refusal thrown
+     * out of it, or one it caught itself), the answer is unknown. The mixin keeps every listed
+     * target ({@link #decided} answers null), the plugin's decisions are unknown
+     * ({@link #verdicts}), the selection ignores exactly those refusals (they stay in the
+     * verdict: each was counted or refused on the Rust side) and Mixin is told "apply", which
+     * for an ask-only mixin resolves no target ({@link #declared}). Any other throw is the
+     * plugin's own and fails the selection, as on Fabric.
+     */
+    public static boolean ask(IMixinConfigPlugin plugin, String target, String mixin) {
+        if (!askOnly.contains(mixin)) return plugin.shouldApplyMixin(target, mixin);
+        int before = decaf.rt.sandbox.Boundary.refusalCount();
+        Throwable thrown = null;
+        boolean answer = true;
+        try {
+            answer = plugin.shouldApplyMixin(target, mixin);
+        } catch (Throwable t) {
+            thrown = t;
+        }
+        int after = decaf.rt.sandbox.Boundary.refusalCount();
+        if (after == before) {
+            if (thrown == null) return answer;
+            throw sneaky(thrown);
+        }
+        askRefusals.add(new int[] {before, after});
+        refusedAsks.putIfAbsent(plugin.getClass().getName(), mixin);
+        unreadable.add(mixin);
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneaky(Throwable t) throws T {
+        throw (T) t;
+    }
+
+    /** Whether refusal {@code index} was made inside a refused ask ({@link #ask}). */
+    static boolean askRefusal(int index) {
+        synchronized (askRefusals) {
+            for (int[] range : askRefusals) if (index >= range[0] && index < range[1]) return true;
+        }
+        return false;
+    }
+
+    private static volatile Field targetName;
+
+    /**
+     * Called by the edited {@code MixinInfo.parseTargets} with the mixin and its declared
+     * targets (Mixin's {@code DeclaredTarget}s, after the plugin's {@code shouldApplyMixin}).
+     * Records them; answers an empty list for a mixin Decaf leaves out of the weave. Never
+     * throws: a failure would surface as an invalid mixin.
+     */
+    public static List<?> declared(Object info, List<?> targets) {
+        String mixin = null;
+        try {
+            var mixinInfo = (IMixinInfo) info;
+            mixin = mixinInfo.getClassName();
+            List<String> names = new ArrayList<>(targets.size());
+            for (Object target : targets) names.add(name(target).replace('/', '.'));
+            decided.putIfAbsent(mixin, new Decided(mixinInfo.getConfig().getName(), List.copyOf(names)));
+        } catch (Throwable t) {
+            if (mixin != null) unreadable.add(mixin);
+        }
+        return mixin != null && askOnly.contains(mixin) ? new ArrayList<>() : targets;
+    }
+
+    private static String name(Object target) throws ReflectiveOperationException {
+        Field field = targetName;
+        if (field == null) {
+            field = target.getClass().getDeclaredField("name");
+            field.setAccessible(true);
+            targetName = field;
+        }
+        return (String) field.get(target);
+    }
+
+    /** The recorded declared targets of {@code mixin}, or null when Mixin never prepared it (or unreadably). */
+    static List<String> decided(String mixin) {
+        if (unreadable.contains(mixin)) return null;
+        Decided d = decided.get(mixin);
+        return d == null ? null : d.targets();
+    }
+
+    // ---------------------------------------------------------------- counts per plugin window
+
+    /**
+     * Counts during selection, by plugin window. Only the thread running {@code start()}
+     * records, and only while it selects; windows elsewhere (a plugin's {@code preApply} during
+     * a weave) are not selection.
+     */
+    static final class Window implements PluginCalls.Listener {
+        private final ArrayDeque<String> plugins = new ArrayDeque<>();
+        private final ArrayDeque<long[]> starts = new ArrayDeque<>();
+        private volatile Thread selector;
+        private long selectionStart;
+        /** Counts made in top-level windows; the rest of the selection's counts are unattributed. */
+        private long attributed;
+        /** Plugin class -> counts made in its windows (nested windows count for each). */
+        final Map<String, Long> counted = new LinkedHashMap<>();
+        /** Plugin class -> mod classes whose first load through the mod loader fell in its windows. */
+        final Map<String, Set<String>> loadedIn = new LinkedHashMap<>();
+        /**
+         * Counted Mixin library members during selection, each with the innermost plugin window
+         * it fell in ("" outside every window). Mixin is shared by every config, so any of them
+         * makes the selection's taint global ({@link #globalTaint}).
+         */
+        final List<String> mixinCounts = new ArrayList<>();
+        long unattributed = -1;
+
+        void begin() {
+            selectionStart = MixinWeaver.countedHere();
+            attributed = 0;
+            selector = Thread.currentThread();
+        }
+
+        void end() {
+            if (selector != Thread.currentThread()) return;
+            selector = null;
+            unattributed = MixinWeaver.countedHere() - selectionStart - attributed;
+            // A window still open here (an exit a throw skipped) is unbalanced: unknown.
+            if (!plugins.isEmpty()) unattributed = Math.max(unattributed, 1);
+        }
+
+        boolean selecting() {
+            return selector == Thread.currentThread();
+        }
+
+        @Override
+        public void enter(String plugin) {
+            if (!selecting()) return;
+            plugins.push(plugin);
+            starts.push(new long[] {MixinWeaver.countedHere()});
+        }
+
+        @Override
+        public void exit() {
+            if (!selecting() || plugins.isEmpty()) return;
+            String plugin = plugins.pop();
+            long delta = MixinWeaver.countedHere() - starts.pop()[0];
+            if (delta > 0) counted.merge(plugin, delta, Long::sum);
+            if (plugins.isEmpty()) attributed += delta;
+        }
+
+        /** Plugin class -> the first counted members and loads in its windows (for the report). */
+        final Map<String, List<String>> keys = new LinkedHashMap<>();
+
+        @Override
+        public void counted(String member) {
+            if (!selecting()) return;
+            String plugin = plugins.isEmpty() ? "" : plugins.peek();
+            if (member.startsWith("org/spongepowered/") || member.startsWith("com/llamalad7/mixinextras/")) {
+                mixinCounts.add(member + (plugin.isEmpty() ? "" : " in " + plugin));
+            }
+            List<String> mine = keys.computeIfAbsent(plugin, k -> new ArrayList<>());
+            if (mine.size() < 16 && !mine.contains(member)) mine.add(member);
+        }
+
+        /** A class the mod loader answered for the first time: note the window it fell in. */
+        void loaded(String name) {
+            if (!selecting() || plugins.isEmpty()) return;
+            loadedIn.computeIfAbsent(plugins.peek(), k -> new TreeSet<>()).add(name);
+        }
+    }
+
+    static final Window window = new Window();
+
+    /**
+     * The jars whose code or state a plugin's decisions may depend on: the plugin class's own
+     * jar, its superclasses' jars (a library base plugin's statics are shared by every
+     * subclass), and the jars of the mod classes its windows loaded first. Jars are class path
+     * roots ({@link MixinWeaver#jar}).
+     */
+    static Set<String> jars(String plugin) {
+        Set<String> out = new TreeSet<>();
+        String name = plugin;
+        for (int depth = 0; name != null && depth < 32; depth++) {
+            String root = MixinWeaver.jar(name.replace('.', '/') + ".class");
+            if (root.isEmpty() || Service.owners.owner(name) != Weaving.MOD) break;
+            out.add(root);
+            try {
+                var model = ClassFile.of().parse(Service.classBytes(name));
+                name = model.superclass().map(c -> c.asInternalName().replace('/', '.')).orElse(null);
+            } catch (Exception | LinkageError e) {
+                out.add("?");
+                break;
+            }
+        }
+        for (String loaded : window.loadedIn.getOrDefault(plugin, Set.of())) {
+            String root = MixinWeaver.jar(loaded.replace('.', '/') + ".class");
+            if (!root.isEmpty()) out.add(root);
+        }
+        return out;
+    }
+
+    /**
+     * Each config plugin (by class) whose decisions Decaf trusts after selection, with why the
+     * others are not trusted. A decision is known when:
+     * <ul>
+     *   <li>both edits are installed, so Mixin asked the plugin about every listed mixin;</li>
+     *   <li>no count fell outside a plugin window during selection;</li>
+     *   <li>no window of a plugin whose {@link #jars} meet this plugin's counted. The tainted
+     *       jars are the counted plugins' {@link #jars}: their own code and state, a shared
+     *       base class's, and every class first loaded while they ran.</li>
+     * </ul>
+     * Residual (docs): a plugin that reads a static of a class loaded earlier, by an untainted
+     * window, which a counted window of a plugin from an unrelated jar then wrote.
+     */
+    static Map<String, String> verdicts(Set<String> plugins) {
+        Map<String, String> out = new LinkedHashMap<>();
+        Map<String, String> tainted = tainted(plugins);
+        for (String plugin : plugins) {
+            String why;
+            if (!installed) why = "not asked (sponge-mixin build is not the audited one)";
+            else if (window.unattributed != 0) why = "selection counted outside every plugin window";
+            else why = tainted.get(plugin);
+            out.put(plugin, why);
+        }
+        return out;
+    }
+
+    /**
+     * The plugins (of {@code plugins}) whose code or state a count during selection may have
+     * changed, each with why: its own window counted, Decaf refused while it answered an
+     * ask-only question ({@link #ask}), its hierarchy is unreadable, or it shares a jar
+     * ({@link #jars}) with one of those. Whether or not the edits are installed: the windows
+     * are {@link PluginCalls}', not the edits'. Meaningful only when {@link #globalTaint} is
+     * null.
+     */
+    static Map<String, String> tainted(Set<String> plugins) {
+        Set<String> jars = new TreeSet<>();
+        for (String plugin : window.counted.keySet()) jars.addAll(jars(plugin));
+        for (String plugin : refusedAsks.keySet()) jars.addAll(jars(plugin));
+        Map<String, String> out = new LinkedHashMap<>();
+        for (String plugin : plugins) {
+            String why = null;
+            if (window.counted.containsKey(plugin)) why = "counted in its own window";
+            else if (refusedAsks.containsKey(plugin)) why = "refused while asked about " + refusedAsks.get(plugin);
+            else {
+                Set<String> mine = jars(plugin);
+                if (mine.contains("?")) why = "plugin hierarchy unreadable";
+                else for (String jar : mine) {
+                    if (jars.contains(jar)) {
+                        why = "shares " + jar + " with a counted plugin";
+                        break;
+                    }
+                }
+            }
+            if (why != null) out.put(plugin, why);
+        }
+        return out;
+    }
+
+    /**
+     * Why a count during selection cannot be attributed to the plugins whose windows it fell
+     * in, so every candidate target is uncertain (the rule before M1), or null when it can: a
+     * count outside every plugin window (Mixin's own code, a class load no plugin made), or a
+     * counted call of a Mixin member, which acts on the Mixin every config shares.
+     */
+    static String globalTaint() {
+        if (window.unattributed != 0) return "selection counted outside every plugin window";
+        if (!window.mixinCounts.isEmpty()) return "a counted Mixin member: " + window.mixinCounts.get(0);
+        return null;
+    }
+}

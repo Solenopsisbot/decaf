@@ -272,6 +272,15 @@ pub(crate) fn run<'vm>(
                 bridge::try_with(|s| s.backend.game_effects = active)
                     .map_err(|e| format!("{e:?}"))?;
             }
+            // M1 (docs/hotspot/mixin.md, "Plugin decisions"): the host's Mixin index follows
+            // the plugin decisions the JVM's real Mixin made, not the interpreter's sessions.
+            // None when Mixin did not select (no weaver, or a failed selection).
+            let decisions = crate::mixin::strings(env, "pluginDecisions")?;
+            if !decisions.is_empty() {
+                let decisions = horizon_native_java::LaunchMixinDecisions::parse(&decisions)?;
+                bridge::try_with(|s| s.follow_launch_mixin_decisions(decisions))
+                    .map_err(|e| format!("{e:?}"))?;
+            }
             // H9: the loader and Mixin's selection, before any entrypoint runs.
             open_ms = ms(t);
             rss_after_open = rss();

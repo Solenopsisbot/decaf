@@ -1592,6 +1592,17 @@ impl HostSession {
             .host
     }
 
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): from now on the runtime Mixin index
+    /// answers plugin configs from the launch's real Mixin selection
+    /// ([`crate::LaunchMixinDecisions`]), read from the JVM once Mixin has selected. The
+    /// session's runtime was built before; it drops its index so the next question builds
+    /// one under the new decisions (and their cache key).
+    pub fn follow_launch_mixin_decisions(&mut self, decisions: crate::LaunchMixinDecisions) {
+        let runtime = self.runtime.as_deref_mut().expect("open model session");
+        runtime.host.set_launch_mixin_decisions(decisions);
+        runtime.mixin_index.follow_launch_decisions(&*runtime.host);
+    }
+
     /// H6 (docs/hotspot/sandbox.md, "File streams"): run `f` against the host with this
     /// session's virtual files published to it first and adopted back after. The sandbox
     /// answers whole-file `Files` and `File` calls in a runtime of their own over the host;
