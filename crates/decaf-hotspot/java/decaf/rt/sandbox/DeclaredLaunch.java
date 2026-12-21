@@ -7,10 +7,33 @@ package decaf.rt.sandbox;
  * records the answer in the report and the rewrite cache key, and calls it again before and after
  * opening (Mixin selection): any difference refuses the launch.
  *
- * <p>Evidence only. It runs no mod code, changes no property and is never on a mod's path.
+ * <p>{@link #snapshot()} is evidence only: it runs no mod code and changes no property. The one
+ * answer a mod gets from here is {@link #heap()}.
  */
 final class DeclaredLaunch {
     private DeclaredLaunch() {}
+
+    /** The recorded {@code runtime:maxMemory} of a declared launch, or -1 on any other. */
+    private static volatile long declaredHeap = -1;
+
+    /**
+     * The launcher, through JNI, once it checked that every input still equals the recorded one
+     * ({@code loader/run.rs}, {@code verify_tmpdir}): before Mixin selection, so before any mod code.
+     */
+    private static void declareHeap(long recorded) {
+        declaredHeap = recorded;
+    }
+
+    /**
+     * M1: what {@code Runtime.maxMemory()} answers a mod on a declared launch, or -1 when the call
+     * must stay counted. The reference is real Fabric in a JVM with this JVM's build and options, so
+     * this JVM's own answer is that launch's, as long as it is still the value the report and the
+     * cache key carry (a collector may resize its survivor spaces, which this query subtracts).
+     */
+    static long heap() {
+        long now = Runtime.getRuntime().maxMemory();
+        return now == declaredHeap ? now : -1;
+    }
 
     /** The system properties a declared launch records, in report order. */
     private static final String[] PROPERTIES = {

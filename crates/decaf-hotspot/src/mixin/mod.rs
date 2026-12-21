@@ -25,6 +25,7 @@ pub mod game;
 
 use horizon_native_java::{Host, MethodRef};
 use jni::objects::{JClass, JObjectArray, JString};
+use jni::sys::jobjectArray;
 use jni::{JNIEnv, NativeMethod};
 use serde_json::Value;
 use std::ffi::c_void;
@@ -35,16 +36,28 @@ use std::io::Read;
 /// the same jar). Fabric Loader 0.19.3's 0.5.4 until 2026-12-08.
 pub const MIXINEXTRAS_VERSION: &str = "0.5.5";
 
-/// Register `decaf.rt.mixin.Counted`'s native. The weaver calls it once while opening and
+/// Register `decaf.rt.mixin.Counted`'s natives. The weaver calls it once while opening and
 /// fails closed (a recorded launch failure) when it is missing.
 pub fn register(env: &mut JNIEnv) -> Result<(), String> {
     env.register_native_methods(
         "decaf/rt/mixin/Counted",
-        &[NativeMethod {
-            name: "total".into(),
-            sig: "()J".into(),
-            fn_ptr: counted_total as *mut c_void,
-        }],
+        &[
+            NativeMethod {
+                name: "total".into(),
+                sig: "()J".into(),
+                fn_ptr: counted_total as *mut c_void,
+            },
+            NativeMethod {
+                name: "changed".into(),
+                sig: "()[Ljava/lang/String;".into(),
+                fn_ptr: counted_changed as *mut c_void,
+            },
+            NativeMethod {
+                name: "decided".into(),
+                sig: "([Ljava/lang/String;)V".into(),
+                fn_ptr: counted_decided as *mut c_void,
+            },
+        ],
     )
     .map_err(|e| format!("RegisterNatives (mixin): {e}"))
 }
@@ -61,6 +74,43 @@ extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
             }
         },
     )
+}
+
+/// M1: `Counted.changed` ([`crate::bridge::State::changed_counts`]). Called on the dispatch
+/// thread only, while Mixin selects.
+extern "system" fn counted_changed(mut env: JNIEnv<'_>, _: JClass<'_>) -> jobjectArray {
+    crate::bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
+        let names = match crate::bridge::try_with(|s| s.changed_counts()) {
+            Ok(names) => names,
+            Err(fail) => {
+                crate::bridge::reject(env, fail);
+                return std::ptr::null_mut();
+            }
+        };
+        // A JNI failure leaves its exception pending.
+        crate::jstrings(env, &names).map_or(std::ptr::null_mut(), |array| array.into_raw())
+    })
+}
+
+/// M1: `Counted.decided` (docs/hotspot/mixin.md, "The host's index"): the model session's Mixin
+/// index answers plugin configs from the launch's real selection from here on. Rows the host
+/// cannot read refuse the launch.
+extern "system" fn counted_decided<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, rows: JObjectArray<'l>) {
+    crate::bridge::worker_boundary(&mut env, (), |env| {
+        let decisions = match string_array(env, &rows)
+            .and_then(|rows| horizon_native_java::LaunchMixinDecisions::parse(&rows))
+        {
+            Ok(decisions) => decisions,
+            Err(why) => {
+                let why = format!("the launch's Mixin decisions: {why}");
+                crate::bridge::reject(env, crate::bridge::Fail::Refuse(why));
+                return;
+            }
+        };
+        if let Err(fail) = crate::bridge::try_with(|s| s.follow_launch_mixin_decisions(decisions)) {
+            crate::bridge::reject(env, fail);
+        }
+    })
 }
 
 /// Why [`config_rows`] gave no rows: a mod set whose MixinExtras is not the host's
@@ -345,12 +395,16 @@ pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, Str
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
-    let array = JObjectArray::from(array);
-    let length = env.get_array_length(&array).map_err(|e| e.to_string())?;
+    string_array(env, &JObjectArray::from(array))
+}
+
+/// The elements of a Java `String[]`; a null element is an error.
+fn string_array(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, String> {
+    let length = env.get_array_length(array).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(length as usize);
     for i in 0..length {
         let element = env
-            .get_object_array_element(&array, i)
+            .get_object_array_element(array, i)
             .map_err(|e| e.to_string())?;
         out.push(
             env.get_string((&element).into())

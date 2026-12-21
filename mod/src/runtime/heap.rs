@@ -3937,6 +3937,9 @@ mod tests {
             "pack_mixin_targets",
             // w1220-p1b: the selected game Mixins' names and handler summaries, no objects.
             "game_mixins",
+            // M1: the launch's plugin decisions (mixin and target names) and their generation.
+            "launch_mixin_decisions",
+            "launch_mixin_generation",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

@@ -651,6 +651,7 @@ mod stale_surface_tests {
             facts_json,
             bench_listener: None,
             crossings: false,
+            mixin_selection: Vec::new(),
             tick_loop: None,
             collect_per_firing: false,
             gc_between: false,

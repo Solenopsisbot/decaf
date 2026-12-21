@@ -469,6 +469,7 @@ pub use level_sound::{
 pub use mixin_extras::{GameHookShape, MixinExtrasKind, MixinExtrasPlan};
 pub use mixin_plugins::ConfigPluginReport;
 use mixin_plugins::ConfigPlugins;
+pub use mixin_plugins::LaunchMixinDecisions;
 pub use recipe_models::{RuntimeComponentValue, StackComponents};
 pub use vanilla_item_data::all_vanilla_data_component_ids;
 pub use weaver::{
@@ -4779,6 +4780,12 @@ pub struct StdHost {
     /// `Arc` so a pack can build one table and every mod's host uses it
     /// without copying the class bytes again.
     linked_classes: Arc<LinkedClassTable>,
+    /// M1: the launch's real Mixin selection for plugin configs
+    /// ([`Self::set_launch_mixin_decisions`]), and a process-unique number for each time it
+    /// was set (0: never): the runtime Mixin index caches key on it, so an index built
+    /// before it is never reused.
+    launch_mixin_decisions: Option<Arc<mixin_plugins::LaunchMixinDecisions>>,
+    launch_mixin_generation: u64,
     /// Each vanilla block's full internal-name transitive class/interface closure
     /// (`minecraft:fire` → `net/minecraft/world/level/block/FireBlock`, ...),
     /// which a game host seeds from its prepared `block-behaviours.json`.
@@ -5490,6 +5497,8 @@ impl StdHost {
             resource_marks: BTreeMap::new(),
             classes: BTreeMap::new(),
             linked_classes: Arc::default(),
+            launch_mixin_decisions: None,
+            launch_mixin_generation: 0,
             game_block_classes: Arc::default(),
             constructed_items: BTreeSet::new(),
             constructed_blocks: BTreeSet::new(),
@@ -6737,6 +6746,41 @@ impl StdHost {
     pub fn with_metadata_only_classpath(mut self) -> Self {
         Arc::make_mut(&mut self.linked_classes).metadata_only = true;
         self
+    }
+
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): answer the runtime Mixin index's
+    /// plugin gates from the launch's real Mixin selection instead of this crate's plugin
+    /// sessions ([`mixin_plugins::LaunchMixinDecisions`]). Every index built after this keys
+    /// on the new generation; a runtime that already holds one rebuilds it with
+    /// [`HostSession::follow_launch_mixin_decisions`](crate::hotspot_api::HostSession::follow_launch_mixin_decisions).
+    pub fn set_launch_mixin_decisions(&mut self, decisions: mixin_plugins::LaunchMixinDecisions) {
+        // Process-wide, so two hosts sharing a jar's caches never share a generation.
+        static NEXT_LAUNCH_MIXIN_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        // Decisions that name no mixin change no answer: caches built without them stay valid.
+        let same = decisions.is_empty()
+            && self
+                .launch_mixin_decisions
+                .as_ref()
+                .is_none_or(|before| before.is_empty());
+        self.launch_mixin_decisions = Some(Arc::new(decisions));
+        if same {
+            return;
+        }
+        self.launch_mixin_generation =
+            NEXT_LAUNCH_MIXIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The decisions [`Self::set_launch_mixin_decisions`] installed, if any.
+    pub(crate) fn launch_mixin_decisions(
+        &self,
+    ) -> Option<&Arc<mixin_plugins::LaunchMixinDecisions>> {
+        self.launch_mixin_decisions.as_ref()
+    }
+
+    /// The number [`Self::set_launch_mixin_decisions`] last drew, 0 before (a cache-key part).
+    pub(crate) fn launch_mixin_generation(&self) -> u64 {
+        self.launch_mixin_generation
     }
 
     /// Scale-2: [`LinkedClassTable::make_dormant`] on this host's linked classes. Call it when
@@ -25926,8 +25970,9 @@ impl LinkedClassTable {
                 host,
             ));
         };
+        let launch = interface_mixins::launch_generation(host);
         self.linked_mixin_indexes
-            .get_or_insert((side, require_config, precedence), || {
+            .get_or_insert((side, require_config, precedence, launch), || {
                 interface_mixins::LinkedMixinIndex::build(self, side, require_config, host)
             })
     }

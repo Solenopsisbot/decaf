@@ -1526,7 +1526,44 @@ impl Drop for BackingAllocation {
     }
 }
 
+/// One Mixin real Mixin selected for a class ([`HostContext::mixin_selection`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedMixin {
+    /// The mixin class, as an internal name.
+    pub name: String,
+    /// Whether real Mixin selects it there for sure. False when the decision of the config
+    /// plugin that controls it is not known: real Fabric may apply it or leave it out.
+    pub certain: bool,
+}
+
 impl HostContext<'_, '_> {
+    /// M1 (docs/hotspot/mixin.md, "Asking which mixins a class has"): the Mixins real Mixin
+    /// selected for `class` (internal name), config plugins' decisions included, each with
+    /// whether that is certain. `None` when the launch installed no decisions
+    /// ([`HostSession::follow_launch_mixin_decisions`]): then nothing is known here, which is not
+    /// the same as an empty list. Sorted by name, so the same selection gives the same rows whatever
+    /// order the jars were indexed in and whether or not the weaver keeps the mixin. A class with a mixin that is not certain, or for which
+    /// `Weaving.selectionUncertain` is true, has no exact selection.
+    pub fn mixin_selection(&self, class: &str) -> Option<Vec<SelectedMixin>> {
+        let mut selected = self.runtime.mixin_selection(class)?;
+        selected.sort();
+        Some(
+            selected
+                .into_iter()
+                .map(|(name, certain)| SelectedMixin { name, certain })
+                .collect(),
+        )
+    }
+
+    /// M1: how many mixins the launch's plugin decisions name, and how many of those are known,
+    /// or `None` when the launch installed none (see [`Self::mixin_selection`]).
+    pub fn launch_mixin_decision_counts(&self) -> Option<(usize, usize)> {
+        self.runtime
+            .host
+            .launch_mixin_decisions()
+            .map(|d| d.counts())
+    }
+
     /// Wave 1220 P9: the boxes `VoxelShape.forAllBoxes` hands its consumer for host shape
     /// `shape`, in call order, when the host's shape answers are open for call `m`
     /// (`voxel_shape_gate`); `None` when a selected Mixin may rewrite them or `shape` is no host
@@ -1642,6 +1679,17 @@ impl HostSession {
             .as_deref_mut()
             .expect("open model session")
             .host
+    }
+
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): from now on the runtime Mixin index
+    /// answers plugin configs from the launch's real Mixin selection
+    /// ([`crate::LaunchMixinDecisions`]), read from the JVM once Mixin has selected. The
+    /// session's runtime was built before; it drops its index so the next question builds
+    /// one under the new decisions (and their cache key).
+    pub fn follow_launch_mixin_decisions(&mut self, decisions: crate::LaunchMixinDecisions) {
+        let runtime = self.runtime.as_deref_mut().expect("open model session");
+        runtime.host.set_launch_mixin_decisions(decisions);
+        runtime.mixin_index.follow_launch_decisions(&*runtime.host);
     }
 
     /// H6 (docs/hotspot/sandbox.md, "File streams"): run `f` against the host with this

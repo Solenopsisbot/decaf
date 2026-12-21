@@ -108,6 +108,18 @@ public interface Weaving {
     default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): one row per mixin a config with a plugin
+     * lists on this side, and per mixin the plugin's {@code getMixins} named ({@code mixin \t known \t targets}: binary names, {@code known} 1 when
+     * Decaf trusts the plugin's decisions, the targets Mixin kept comma-separated, {@code -}
+     * when it never prepared the mixin), or null before selection succeeded. The host's
+     * runtime Mixin index follows these instead of its own plugin sessions
+     * ({@link Counted#decided}).
+     */
+    default String[] pluginDecisions() {
+        return null;
+    }
+
+    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another
@@ -125,6 +137,26 @@ public interface Weaving {
                         parent.getResource("org/objectweb/asm/ClassVisitor.class"))).append('\n');
         for (String row : rows) text.append(row).append('\u0000');
         return decaf.rt.sandbox.ClassInputs.digest(text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * M1 (docs/hotspot/mixin.md, "Asking about one class"): whether the set of mixins selected
+     * for class {@code name} (binary name) may differ from the set real Fabric selects, because a
+     * counted call or a refusal during selection may have changed what a config plugin decided.
+     * False means the selection for this class is exact; whether applying those mixins is, is a
+     * separate question ({@link #loaded}).
+     *
+     * <p>True for every class before {@link #start} returned, after a failure, and when a count
+     * cannot be attributed to a plugin. The answer never changes once selection finished, except
+     * that a config added later makes it true for every class. {@code name} is any class,
+     * targeted or not: a class no known mixin targets answers false only when the tainted
+     * plugins cannot have targeted it either.
+     *
+     * <p>The answer covers the targets Mixin was given and the ones Decaf left to H5a: ask it
+     * before trusting an unwoven class to be unmixed.
+     */
+    default boolean selectionUncertain(String name) {
+        return true;
     }
 
     /** A one-line JSON summary for the launcher's report. */

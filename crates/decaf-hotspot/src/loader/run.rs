@@ -52,6 +52,28 @@ fn epoch_ladder_json(
     })
 }
 
+/// M1: what the host's own Mixin index follows (`Counted.decided`), for the report: how many of the
+/// launch's plugin decisions it holds and knows, and its selection of each class asked for
+/// (`--mixin-selection`), as `[mixin, certain]` rows. Null when the launch handed none over and the
+/// index still reads the interpreter's plugin sessions.
+fn host_index(state: &mut bridge::State, classes: &[String]) -> serde_json::Value {
+    let context = state.model_context();
+    let Some((mixins, known)) = context.launch_mixin_decision_counts() else {
+        return serde_json::Value::Null;
+    };
+    let mut index = json!({"mixins": mixins, "known": known});
+    for class in classes {
+        let rows: Vec<_> = context
+            .mixin_selection(&class.replace('.', "/"))
+            .into_iter()
+            .flatten()
+            .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
+            .collect();
+        index["selection"][class.as_str()] = json!(rows);
+    }
+    index
+}
+
 /// The declared launch's checks before and after opening: the temporary directory's identity
 /// (`NettyTemp.verify`) and every input `recorded` right after the JVM was created
 /// (`declared_launch.rs`), unchanged.
@@ -69,6 +91,17 @@ fn verify_tmpdir(
     if recorded != Some(&crate::declared_launch::snapshot(env)?) {
         return Err("refused: declared launch (--fabric-tmpdir /tmp) inputs changed".into());
     }
+    // M1: from here `Runtime.maxMemory()` answers a mod with the recorded value.
+    let heap: i64 = recorded
+        .and_then(|inputs| inputs["runtime:maxMemory"].as_str()?.parse().ok())
+        .ok_or("declared launch: no recorded Runtime.maxMemory")?;
+    env.call_static_method(
+        "decaf/rt/sandbox/DeclaredLaunch",
+        "declareHeap",
+        "(J)V",
+        &[heap.into()],
+    )
+    .map_err(|_| crate::java_error(env))?;
     Ok(())
 }
 
@@ -308,7 +341,6 @@ pub(crate) fn run<'vm>(
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
             if args.fabric_config.declared_tmpdir {
                 verify_tmpdir(env, args.fabric_config.launch.get())?;
-                bridge::try_with(|s| s.tmpdir_counts = Some(0)).map_err(|e| format!("{e:?}"))?;
             }
             if args.fabric_config.epoch_ladder {
                 horizon_native_java::epoch_ladder::continue_at("open");
@@ -579,11 +611,6 @@ pub(crate) fn run<'vm>(
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(horizon_native_java::epoch_ladder::take());
             }
-            if args.fabric_config.declared_tmpdir {
-                report["fabric_tmpdir_counts"] = bridge::try_with(|s| s.tmpdir_counts)
-                    .map_err(|e| format!("{e:?}"))?
-                    .into();
-            }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =
                     bridge::try_with(|s| s.backend.game_effects.digest.clone())
@@ -599,6 +626,13 @@ pub(crate) fn run<'vm>(
             report["mixin_configs"] = json!(plan.configs);
             // H7: what the real Mixin wove, or null when it did not run.
             report["mixin"] = crate::mixin::summary(env)?.into();
+            // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
+            // it has none and still reads the interpreter's plugin sessions.
+            if report["mixin"].is_object() {
+                report["mixin"]["host_index"] =
+                    bridge::try_with(|s| host_index(s, &args.mixin_selection))
+                        .map_err(|e| format!("{e:?}"))?;
+            }
             report["entrypoint_stages"] =
                 json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
         } else {
@@ -749,6 +783,7 @@ mod stale_surface_tests {
             facts_json,
             bench_listener: None,
             crossings: false,
+            mixin_selection: Vec::new(),
             tick_loop: None,
             collect_per_firing: false,
             gc_between: false,

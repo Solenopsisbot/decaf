@@ -249,9 +249,9 @@ final class Policy {
             };
             case "java/lang/Runtime" -> switch (name) {
                 case "exec", "halt", "exit", "load", "loadLibrary" -> Action.REFUSE;
-                // Under the stock-launch model, -Xmx / heap sizing is a launch choice, so
-                // Decaf's own embedded heap (maxMemory, freeMemory, totalMemory) must stay
-                // MODEL -> counted rather than passing Decaf's heap through to mods.
+                // -Xmx is a launch choice, so an undeclared launch's heap is not the reference's:
+                // maxMemory, freeMemory and totalMemory are modelled and counted there. A
+                // declared launch records maxMemory, and Models answers it (DeclaredLaunch).
                 case "addShutdownHook", "removeShutdownHook", "availableProcessors", "freeMemory",
                         "totalMemory", "maxMemory", "gc", "runFinalization" -> Action.MODEL;
                 default -> Action.PASS;

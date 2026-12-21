@@ -140,6 +140,11 @@ public final class Entrypoints {
             } catch (Throwable t) {
                 // Recorded by the weaver; nothing else to do here.
             }
+            // M1: the host's Mixin index follows the plugins' decisions before anything asks it
+            // (the deferred handlers below, and whatever checks the selection before slot 0).
+            // Null when selection failed: the launch reports that, and nothing is installed.
+            String[] decisions = loader.weaving.pluginDecisions();
+            if (decisions != null) decaf.rt.mixin.Counted.decided(decisions);
             // realpack-r16: the deferred async-write handlers config selection queued
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {

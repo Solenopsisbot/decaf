@@ -7,7 +7,7 @@
 //! ```text
 //! decaf-hotspot bare
 //! decaf-hotspot run --facts F --cp CP --kind fabric|fabric-client|STAGES|neoforge [--facts-json] [--bench-listener S]
-//!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] JAR
+//!     [--crossings] [--tick-loop TICKS,CALLS,KIB,RETAIN,RING] [--mixin-selection CLASS,...] JAR
 //! decaf-hotspot copies --facts F --cp CP --n N JAR...
 //! decaf-hotspot ticks --facts F --cp CP [--kind fabric] [--n TICKS] [--collect-per-firing]
 //!     [--gc-between] JAR...
@@ -82,6 +82,9 @@ struct Args {
     facts_json: bool,
     bench_listener: Option<String>,
     crossings: bool,
+    /// `--mixin-selection CLASS,...`: report the host's Mixin selection of these classes (binary
+    /// names; `mixin.host_index.selection`, docs/hotspot/mixin.md).
+    mixin_selection: Vec<String>,
     tick_loop: Option<Vec<i32>>,
     n: i32,
     /// `ticks --collect-per-firing`: a collection point after every firing (`loader::ticks`).
@@ -118,6 +121,7 @@ fn parse_args() -> Args {
         facts_json: false,
         bench_listener: None,
         crossings: false,
+        mixin_selection: Vec::new(),
         tick_loop: None,
         n: 1,
         collect_per_firing: false,
@@ -195,6 +199,10 @@ fn parse_args() -> Args {
             "--kind" => a.kind = it.next().unwrap_or_default(),
             "--bench-listener" => a.bench_listener = it.next(),
             "--crossings" => a.crossings = true,
+            "--mixin-selection" => {
+                let classes = it.next().unwrap_or_default();
+                a.mixin_selection = classes.split(',').map(str::to_owned).collect();
+            }
             "--tick-loop" => {
                 a.tick_loop = it
                     .next()

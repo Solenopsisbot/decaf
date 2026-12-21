@@ -14,7 +14,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
 | Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`. Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
 | Processes | `ProcessBuilder.start` is counted. `Runtime.exec` ends with `MissingMethod` before starting a process. | An inert `ProcessBuilder` can be constructed. Starting a process counts and answers null. Direct `Runtime.exec` is refused. |
-| Exit, halt and runtime queries | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op, answers `availableProcessors`, and counts `freeMemory`/`totalMemory`/`maxMemory` (no Java heap). | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. `Runtime.maxMemory()` passes on HotSpot, answering with Decaf's own embedded HotSpot JVM's configured max heap (`-Xmx` / cgroup-ergonomic limit); `freeMemory()` and `totalMemory()` remain counted (GC timing and Decaf's own allocations). |
+| Exit, halt and runtime queries | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op, answers `availableProcessors`, and counts `freeMemory`/`totalMemory`/`maxMemory` (no Java heap). | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. `Runtime.maxMemory()` answers the recorded heap limit on a declared launch and is counted on any other; `freeMemory()` and `totalMemory()` remain counted (GC timing and Decaf's own allocations). |
 | Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and property lookups use a per-launch overlay seeded from `StdHost` (see "System properties"). Mod-owned writes via `System.setProperty`, `System.clearProperty`, `System.setProperties(null)` (when untainted), and the live `System.getProperties()` object are visible to `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`, and `Long.getLong` within the same launch without touching Decaf's own `java.lang.System.props`. Writes to reserved JDK/library/game/Decaf keys and non-null `System.setProperties(custom)` stay counted and taint affected reads. |
 | Threads, executors, timers and futures | `parked_threads.rs` counts `Thread.start` without running the thread. `executors.rs` runs modeled tasks and one-shot scheduled work inline. A latch that would block, periodic jobs and `CompletableFuture` async operations count. An unmodelled `Timer` allocation can survive as an object with no worker. | Tagged platform threads, supervised pools and supported future callbacks run on the JDK under [thread supervision](threads.md). Untimed blocking observations import completed work. Timed waits count and polling before observation counts. Named daemon timers use the supervised JDK worker. Each periodic submission counts. |
 | Sleep and time | `Thread.sleep` counts. `System.currentTimeMillis` returns the seeded value, which defaults to 0. `nanoTime` is elapsed real monotonic time from the host's own origin. `Instant.now` counts. | The JDK performs sleep and monitor waits. The two `System` clocks and `Instant.now()` use the running JVM. See “JVM clocks”. |
@@ -334,7 +334,8 @@ marked unknown in the default model, so calls on them are counted. See
      `java.lang.Runtime` is final. This native instance method queries the VM's
      heap limit without operands, an overridable receiver, a callback or a
      collection request. HotSpot's `model` native records the count at JDK data.
-     The limit depends on the launch and stays counted. This rule leaves any
+     The limit depends on the launch and stays counted, except on a declared
+     launch, which records it and answers it (M1). This rule leaves any
      earlier marks in place and gives no exemption to `System.gc()`.
 
    **When can a count affect fewer paths?** At the operation itself, establish the
@@ -1857,7 +1858,8 @@ Every allow-listed path above is paired with negative tests proving that:
 
 ## Runtime memory and background threads (`c2me-fabric`)
 
-- **`Runtime#maxMemory()J`, `freeMemory()J`, `totalMemory()J`, and JVM management beans (all counted/refused):** under the stock-launch model, `-Xmx` / heap sizing is a launch choice rather than a machine-fixed constant — Decaf's own embedded heap (512 MiB lowmem, 640 MiB board, 768 MiB throughput, or ergonomic default) does not match a real dedicated server's `-Xmx`, and passing it through caused mods like `c2me-fabric` to persist mis-sized worker counts and `distanthorizons` to emit false low-memory warnings. `Runtime#maxMemory()`, `Runtime#freeMemory()`, and `Runtime#totalMemory()` therefore all stay `Action.MODEL` (counted on HotSpot, matching the interpreter). The full heap/memory audit confirms `java.lang.management.*` (`ManagementFactory`, `MemoryMXBean`, `OperatingSystemMXBean`, `MemoryPoolMXBean`, `BufferPoolMXBean`) and `com.sun.management.*` (`OperatingSystemMXBean`, `HotSpotDiagnosticMXBean`) stay `Action.COUNT` (constructors `Action.REFUSE`), `javax.management.*` stays `Action.REFUSE`, `ByteBuffer#allocateDirect` stays `Action.COUNT`, and `sun.misc.*` / `jdk.internal.*` / `com.sun.jna.*` / `oshi.*` / `org.lwjgl.system.*` stay `Action.REFUSE`.
+- **`Runtime#maxMemory()J` on a declared launch (exact, M1):** the [declared launch](fabric.md#declaring-the-server-temporary-directory) records the heap limit with the JVM build and options, and its reference is real Fabric in a JVM with those same options, so the JVM's own answer is that launch's. `DeclaredLaunch.heap` answers it while it still equals the recorded value. On every other launch (clients, embedded, `--fabric-undeclared`) it counts, for the reason below.
+- **`Runtime#maxMemory()J` elsewhere, `freeMemory()J`, `totalMemory()J`, and JVM management beans (all counted/refused):** under the stock-launch model, `-Xmx` / heap sizing is a launch choice rather than a machine-fixed constant — Decaf's own embedded heap (512 MiB lowmem, 640 MiB board, 768 MiB throughput, or ergonomic default) does not match a real dedicated server's `-Xmx`, and passing it through caused mods like `c2me-fabric` to persist mis-sized worker counts and `distanthorizons` to emit false low-memory warnings. `Runtime#maxMemory()`, `Runtime#freeMemory()`, and `Runtime#totalMemory()` therefore all stay `Action.MODEL` (counted on HotSpot, matching the interpreter). The full heap/memory audit confirms `java.lang.management.*` (`ManagementFactory`, `MemoryMXBean`, `OperatingSystemMXBean`, `MemoryPoolMXBean`, `BufferPoolMXBean`) and `com.sun.management.*` (`OperatingSystemMXBean`, `HotSpotDiagnosticMXBean`) stay `Action.COUNT` (constructors `Action.REFUSE`), `javax.management.*` stays `Action.REFUSE`, `ByteBuffer#allocateDirect` stays `Action.COUNT`, and `sun.misc.*` / `jdk.internal.*` / `com.sun.jna.*` / `oshi.*` / `org.lwjgl.system.*` stay `Action.REFUSE`.
 
 The configured 198-jar Fabric server launch recorded the following calls during
 Mixin selection. These are observations of the gated launch. The worker count can
@@ -1878,32 +1880,38 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   an unrewritten parent. Guarded reads through `SystemPropertyUtil` still
   use the launch property model. Without a verified bound the ordinary root
   mark applies.
-* **Declared temporary directory.** On the [declared Linux server](fabric.md#declaring-the-server-temporary-directory),
-  `NettyTemp` checks the direct static no-argument sites for
+* **Netty's platform checks (exact on a declared launch, M1).** On the
+  [declared Linux server](fabric.md#declaring-the-server-temporary-directory),
+  `NettyTemp` answers the direct static no-argument sites of
   `PlatformDependent.isWindows()Z`, `isJ9Jvm()Z` and
-  `newMpscQueue()Ljava/util/Queue;`. The active mod loader must resolve the
-  parent definition from the pinned Netty common 4.2.16.Final jar. The guard
-  hashes the defining jar without initializing the target. It checks the real
-  launch inputs, directory identity and the live property overlay on every
-  invocation. A tainted `io.netty.*`, `java.io.tmpdir` or `os.name`, an
-  unknown table mutation or a wholesale reset loses the proof, including
-  writes through a properties alias.
+  `newMpscQueue()Ljava/util/Queue;` by running the real member. Netty is a real
+  library in Decaf's JVM, and the declared launch pins the JVM, its options, the
+  OS properties and the temporary directory, so with the same inputs its answer
+  is real Fabric's. `NettyTemp.exact` checks, on every call and without
+  initializing the target:
+  - the site runs on the dispatch thread, outside an inline task;
+  - the active mod loader resolves the parent definition, from the pinned Netty
+    common 4.2.16.Final jar (hashed once);
+  - the launch inputs and the directory's identity still hold;
+  - no mod wrote a protected property Netty reads
+    (`SystemProperties.NETTY_READS`, any `io.netty.*`), through an alias
+    included, and no unknown table mutation or wholesale reset happened. A write
+    of an unprotected property reaches the real table, where Netty reads it as
+    it does on Fabric.
 
-  With the stock parent libraries and logging configuration, the getters
-  read cached fields. The queue factory chooses a shaded JCTools allocation
-  without invoking queued code. Each site must still cover first active use.
-  In `tmpdir0` the first candidate is absent, the second is the existing
-  absolute `/tmp`, the Unix environment candidate is absent and the final
-  fallback is `/tmp`. No missing parent can cause a recursive mkdir outside
-  that directory. There is no separate native workdir override. This proof
-  does not cover a native load, an arbitrary file name or a queue operation.
+  The first call can run the initializers, so their effects have to be bounded
+  too. On JDK 25 with the declared options they read `/etc/os-release` and
+  Netty's own jar, ask whether JFR is available, load JDK management libraries
+  and log through the trusted Log4j binding. They start no thread, write no file
+  and set no property. In `tmpdir0` the first candidate is absent and the second
+  is the existing absolute `/tmp`, so `File.mkdirs()` creates nothing and no
+  later fallback runs; there is no separate native workdir override. JDK 25
+  denies Netty `Unsafe`, so the queue is JCTools' atomic-array one, an ordinary
+  heap object. `Queue.poll` and `offer` on it run as written, like any JDK
+  queue's. Nothing is marked: `/tmp` keeps the state it had.
 
-  The dispatch count records `?unknown-path:/tmp` through the existing
-  canonical path mechanism. This covers the directory and all its descendants,
-  including writes. Other paths retain their previous marks. No count,
-  placeholder or refusal is removed. An inline task or worker still follows
-  E4, even on the dispatch thread. A failed site check uses ordinary counting
-  with its root mark.
+  Any other member, thread, launch or failed check keeps the ordinary count with
+  its root mark (`declared_launch_answers_netty_and_the_heap_limit_exactly`).
 * **Thread starts.** Stage 1 construction tags and dispatch origins agree on
   `c2me` and `c2me-notickvd` in the plugin's `onLoad`. The observed starts
   are one FlowSched `WorkerThread`, one `UrgentWorkerThread` and C2ME's
@@ -1912,9 +1920,10 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
   obtains a queue via Netty's `newMpscQueue()`, then polls it and invokes
   `Runnable.run`. The factory can itself be the first active use of
   `PlatformDependent`. Its nested `Mpsc` helper also initializes and logs
-  before choosing a JCTools implementation. The counted factory returns a
-  placeholder. Its first `Queue.poll` refuses on use without a second count
-  or epoch mark. This worker failure is attributed to both owners. An
+  before choosing a JCTools implementation. On an undeclared launch the counted
+  factory returns a placeholder, whose first `Queue.poll` refuses on use without
+  a second count or epoch mark, attributed to both owners. On a declared launch
+  the queue is real and the scheduler polls it. An
   interface-wide exemption would also include user-defined queues.
 * **Executor submission.** During Distant Horizons plugin initialization,
   `DhLogger` submits its repeating ticker to a `ThreadPoolExecutor`. Its custom
@@ -1922,7 +1931,7 @@ depend on CPU and heap inputs, so it is not a constant of C2ME.
 - **Supervised starts.** C2ME's FlowSched threads and single-thread scheduler run as tagged JVM daemons. Distant Horizons submits the logger loop through a wrapped pool factory. The runtime preserves the logical daemon flag and the factory's context class loader. Starting a worker does not invalidate the file model. Worker writes and non-inert counts invalidate it, as does a worker read conflicting with a dispatch write before an untimed join. See [the ordering rules](threads.md#72-formal-file-epoch-rules-e1e5--m1) and [the production fixture](../../crates/decaf-hotspot/tests/threads_production.rs).
 - **Completion and refusal.** An unjoined raw thread or pool with unobserved tasks always counts as outliving the session and blocks JVM reuse, even after park or exit. Each unobserved task also counts against the dispatch, submitter and original callback owners. Lambda and method-reference ownership comes from the creating lookup class. A timer has one fixed worker origin. A submission requiring another origin counts against the submitting and callback owners and refuses before enqueue. A refused shim call or use of a placeholder on a worker fails the owning stage, including when mod code catches the exception. Periodic tasks and nonzero delays count at submission. Pool subclasses, custom rejection handlers and executors without a proven supervision record cannot receive ordinary supervised submissions. Unsupported calls count or refuse.
 - **Drain and polling.** Raw workers, `execute`, delayed work and the first periodic tick share a drain of at most 400 ms or half the remaining budget. Finite work can publish its refusal before close even alongside a permanent ticker. The drain can end while a body is running. A refusal published before close gets normal attribution. After close, `fold_late_events` adds only the events already present in the old session’s late ledger, under separate late-event keys. Anything arriving after that snapshot stays out of the report. Later ticks and work beyond the cutoff can therefore change affected stages, count keys and frequencies. The unjoined-work counts and JVM poison still apply. See [§7.1](threads.md#71-separating-honesty-from-determinism-m4). Timed `Object.wait` always counts. Polls of another started supervised thread via `isAlive` or `getState` count once per context, thread and key until an untimed join. These checks leave the file epoch unchanged.
-- **Netty `PlatformDependent` (stays counted); `SystemPropertyUtil` (guarded):** `io/netty/util/internal/*` remains a `COUNT` family in `LibraryPolicy` because `PlatformDependent.<clinit>` probes `Unsafe`, direct-buffer internals, and `/etc/os-release`. In `c2me-fabric`, `ModuleEntryPoint` calls `PlatformDependent.isWindows()`/`isJ9Jvm()`, `C2MEStorageThread` calls `PlatformDependent.newMpscQueue()`, and `NativeLoader.<clinit>` calls `SystemPropertyUtil.get("os.arch", "")` (now guarded as `(a)` intrinsic exact, immediately before FFM `java.lang.foreign.SymbolLookup.libraryLookup`, which stays refused). Without the declared temporary directory, `PlatformDependent` advances the file epoch before the first start. Kiwi's subsequent `File#listFiles(FileFilter)` in a joint launch remains counted.
+- **Netty `PlatformDependent` (three members exact on a declared launch, the rest counted); `SystemPropertyUtil` (guarded):** `io/netty/util/internal/*` remains a `COUNT` family in `LibraryPolicy` because `PlatformDependent.<clinit>` probes `Unsafe`, direct-buffer internals, and `/etc/os-release`, and an undeclared launch says nothing about the reference's. The three members above are the exception. In `c2me-fabric`, `ModuleEntryPoint` calls `PlatformDependent.isWindows()`/`isJ9Jvm()`, `C2MEStorageThread` calls `PlatformDependent.newMpscQueue()`, and `NativeLoader.<clinit>` calls `SystemPropertyUtil.get("os.arch", "")` (now guarded as `(a)` intrinsic exact, immediately before FFM `java.lang.foreign.SymbolLookup.libraryLookup`, which stays refused). Without the declared temporary directory, `PlatformDependent` advances the file epoch before the first start. Kiwi's subsequent `File#listFiles(FileFilter)` in a joint launch remains counted.
 
 ## Host carrier `Object#hashCode` (Serilum Collective)
 

@@ -269,8 +269,8 @@ pub struct State {
     /// Realpack-r20: the audited Fabric API entrypoints' conditions for this session
     /// (`fabric_api_audit.rs`).
     pub(crate) fabric_api_audit: crate::fabric_api_audit::Session,
-    /// Present only for a verified one-shot Fabric server. Counts scoped effects.
-    pub(crate) tmpdir_counts: Option<u64>,
+    /// M1: the counted calls [`State::changed_counts`] last answered from.
+    named_counts: BTreeMap<String, usize>,
     /// This session's number among the sessions of the process. `FileStreams` keeps a
     /// stream's marker with it (`<session>|<marker>`), so a stand-in that outlives its
     /// session never reaches the next session's stream of the same number (review round 2:
@@ -2330,7 +2330,7 @@ impl State {
             block_items: block_items::References::default(),
             counted_streams: HashMap::new(),
             fabric_api_audit: Default::default(),
-            tmpdir_counts: None,
+            named_counts: BTreeMap::new(),
             stream_session: STREAM_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             report_sealed: false,
             session_id,
@@ -2642,6 +2642,20 @@ impl State {
             *counts.entry(site.clone()).or_default() += count;
         }
         counts.into_iter().collect()
+    }
+
+    /// M1: the counted members whose totals grew since the last call, for the weaver to name the
+    /// counts a Mixin config plugin's window made (`Counted.changed`). A count the host model or
+    /// the bridge made has no name on the Java side.
+    pub(crate) fn changed_counts(&mut self) -> Vec<String> {
+        let now: BTreeMap<_, _> = self.unknown_calls().into_iter().collect();
+        let changed = now
+            .iter()
+            .filter(|(key, count)| self.named_counts.get(*key).is_none_or(|was| was < count))
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.named_counts = now;
+        changed
     }
 
     /// Keep the Java object of handle `id` alive for as long as a host model holds
@@ -7774,6 +7788,15 @@ impl Backend {
         // can observe a file through this context (`registration_effects.rs`).
         self.settle_registration_effects();
         self.session().enter()
+    }
+
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): the runtime Mixin index answers plugin
+    /// configs from the launch's real Mixin selection from now on.
+    pub fn follow_launch_mixin_decisions(
+        &mut self,
+        decisions: horizon_native_java::LaunchMixinDecisions,
+    ) {
+        self.session().follow_launch_mixin_decisions(decisions);
     }
 
     /// H6: the host with the session's virtual files published to it, for the sandbox's
