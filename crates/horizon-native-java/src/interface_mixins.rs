@@ -1001,9 +1001,10 @@ pub(crate) struct SharedRuntimeCache {
     /// Whether a selected Mixin may change each answer given from a block id
     /// (`hotspot_api/blocks/hooks.rs`, `Decided`).
     pub(crate) state_answers: [std::sync::OnceLock<bool>; 3],
-    /// Whether a Mixin (second) on a class (first) is proved to change nothing there
-    /// (`hotspot_api/blocks/selected.rs`).
-    pub(crate) equivalent_mixins: std::sync::Mutex<BTreeMap<(String, String), bool>>,
+    /// What is proved of a Mixin (second) on a state-graph class (first).
+    pub(crate) graph_proofs: std::sync::Mutex<
+        BTreeMap<(String, String), crate::hotspot_api::blocks::selected::GraphProofs>,
+    >,
 }
 
 impl SharedRuntimeCache {

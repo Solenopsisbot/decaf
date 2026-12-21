@@ -30,22 +30,32 @@ impl HostContext<'_, '_> {
         }
     }
 
-    /// Whether `mixin` on `target` is proved to change nothing ([`equivalent::proven`]).
-    /// Asked for every graph class of every block, so each pair is hashed once.
-    pub(super) fn proven_equivalent(&self, target: &str, mixin: &str) -> bool {
+    /// What [`equivalent`] says of `mixin` on the graph class `target`. Asked for every
+    /// graph class of every block, so each pair is worked out once: the selection
+    /// [`Self::judged_mixins`] listed the pair from, and its classes, stay as they are.
+    pub(super) fn graph_proofs(&self, target: &str, mixin: &str) -> GraphProofs {
+        let memo = &self.runtime.mixin_index.cache.graph_proofs;
         let key = (target.to_owned(), mixin.to_owned());
-        let mut memo = self
-            .runtime
-            .mixin_index
-            .cache
-            .equivalent_mixins
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *memo.entry(key).or_insert_with(|| {
-            self.runtime
-                .class(mixin)
-                .filter(|file| file.meta.reparsable && !file.raw.is_empty())
-                .is_some_and(|file| equivalent::proven(target, mixin, &sha256::sha256(&file.raw)))
-        })
+        if let Some(&known) = memo.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return known;
+        }
+        let host = &*self.runtime.host;
+        let proofs = GraphProofs {
+            proven: equivalent::proven(host, target, mixin),
+            plugin_harmless: equivalent::plugin_edits_harmless(host, target, mixin),
+        };
+        memo.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, proofs);
+        proofs
     }
+}
+
+/// See [`HostContext::graph_proofs`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GraphProofs {
+    /// [`equivalent::proven`]: the graph rule skips the Mixin.
+    pub(super) proven: bool,
+    /// [`equivalent::plugin_edits_harmless`]: if not, every answer the class gives counts.
+    pub(super) plugin_harmless: bool,
 }

@@ -1082,8 +1082,10 @@ impl HostContext<'_, '_> {
         let judge =
             |target: &str, changes: &dyn Fn(&mixin_handlers::MixinSummary, &str) -> bool| {
                 Some(self.judged_mixins(target)?.iter().any(|mixin| {
-                    !self.proven_equivalent(target, mixin)
-                        && changes(&mixin_handlers::summarize(mixin, &lookup), mixin)
+                    // `proven` is about the graph, not these answers.
+                    (GRAPH_CLASSES.contains(&target)
+                        && !self.graph_proofs(target, mixin).plugin_harmless)
+                        || changes(&mixin_handlers::summarize(mixin, &lookup), mixin)
                 }))
             };
         let mut changed = false;
@@ -1128,9 +1130,14 @@ impl HostContext<'_, '_> {
                 hooks.graph = true;
                 break;
             };
+            let graph_class = GRAPH_CLASSES.contains(&target) || PROPERTY_CLASSES.contains(&target);
             for name in &mixins {
-                if self.proven_equivalent(target, name) {
-                    continue;
+                if graph_class {
+                    let proofs = self.graph_proofs(target, name);
+                    hooks.graph |= !proofs.plugin_harmless;
+                    if proofs.proven {
+                        continue;
+                    }
                 }
                 if self
                     .runtime

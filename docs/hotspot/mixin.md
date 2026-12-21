@@ -472,6 +472,11 @@ handed over they count. A mixin that is not `certain` is judged as if it applied
 changes vanilla's answer, so an answer kept with it holds without it too. The weaver's `filtered_game_mixins` select
 nothing there, but a row the index lacks (a config a plugin added during selection) leaves every such gate counting.
 
+Two answers about a graph class come from outside that reading (`hotspot_api/blocks/equivalent.rs`): `proven` lets the
+graph rule, and no other, skip a mixin shown to rebuild the graph as vanilla does, and `plugin_edits_harmless` counts a
+class whose mixin brings a config plugin that edits it in `preApply` or `postApply`. Both are stubs so far: nothing is
+proven, and **plugin edits are not checked**.
+
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
 `getActiveTransformer`, and `Mixins.registerErrorHandlerClass` (`LibraryPolicy.mixin`;

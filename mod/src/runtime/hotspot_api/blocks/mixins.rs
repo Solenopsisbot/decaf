@@ -79,12 +79,10 @@ impl HostContext<'_, '_> {
         // (its constructor writes an added field, so `handlers_only` refuses it).
         self.runtime.only_class_mixins(target)
             && selected.iter().all(|name| {
-                self.proven_equivalent(target, name)
-                    || self
-                        .runtime
-                        .linked
-                        .get(name)
-                        .is_some_and(|file| handlers_only(file, target))
+                self.runtime
+                    .linked
+                    .get(name)
+                    .is_some_and(|file| handlers_only(file, target))
             })
     }
 }

@@ -10,7 +10,9 @@ pub(crate) mod created;
 mod equivalent;
 mod hooks;
 mod mixins;
-mod selected;
+pub(crate) mod selected;
+// For the pinned class hashes `equivalent` will check.
+#[cfg_attr(not(test), expect(dead_code, reason = "lane E1 fills `equivalent`"))]
 mod sha256;
 pub use created::{EnumPlan, factory};
 pub use hooks::{BlockHooks, block_state_answer};
@@ -1328,6 +1330,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(high, off);
+        // Not answered from a graph: a Mixin `equivalent::proven` lets past may
+        // return another `Integer` object than the game would.
+        let get = member(
+            HOLDER,
+            "getValue",
+            "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;",
+        );
+        assert!(
+            host.jvm_block_call(&get, &high, std::slice::from_ref(&n))
+                .unwrap()
+                .is_none()
+        );
         assert!(
             host.jvm_block_call(&set, &off, &[n, Value::Boxed(Boxed::Integer(3))])
                 .unwrap()
