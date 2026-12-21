@@ -10657,10 +10657,18 @@ fn the_hosts_selection_is_the_same_cold_and_warm() {
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
     let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    // The host's index links every jar of a launch but the first.
+    rt.compile(&[("lead/Lead.java", "package lead; public class Lead {}")]);
+    let lead = rt.jar(
+        "lead.jar",
+        json!({"schemaVersion":1,"id":"lead","version":"1"}),
+        &["lead/Lead"],
+        vec![],
+    );
     let selection = |seed: &str| {
         let (report, _, _) = rt.run_output(
             &cwd,
-            &[&jar],
+            &[&lead, &jar],
             "main",
             &parent,
             &opts,

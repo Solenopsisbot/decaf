@@ -312,6 +312,17 @@ public final class Decisions {
         return d == null ? null : d.targets();
     }
 
+    /** The mixins of config {@code config} whose declared targets Mixin read, companions included. */
+    static List<String> declaredBy(String config) {
+        List<String> out = new ArrayList<>();
+        synchronized (decided) {
+            decided.forEach((mixin, d) -> {
+                if (d.config().equals(config)) out.add(mixin);
+            });
+        }
+        return out;
+    }
+
     // ---------------------------------------------------------------- counts per plugin window
 
     /**

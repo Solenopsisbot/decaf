@@ -425,6 +425,17 @@ public final class MixinWeaver implements Weaving {
         List<Object> selected = selectedConfigs();
         selectedRead = selected.size();
         for (Object mixinConfig : selected) {
+            // M1: the mixins the plugin named itself (getMixins), which its config does not list.
+            // Read from what Mixin declared, not from what it kept: it drops a mixin whose target
+            // class Decaf has no shim for, and real Fabric applies that one.
+            var config = (IMixinConfig) mixinConfig;
+            if (config.getPlugin() != null) {
+                for (String mixin : Decisions.declaredBy(config.getName())) {
+                    if (!configs.pluginOf.containsKey(mixin)) {
+                        companionOf.putIfAbsent(mixin, config.getPlugin().getClass().getName());
+                    }
+                }
+            }
             var infos = new java.util.LinkedHashSet<Object>();
             for (String list : new String[] {"pendingMixins", "mixins"}) {
                 Field field = mixinConfig.getClass().getDeclaredField(list);
@@ -433,11 +444,6 @@ public final class MixinWeaver implements Weaving {
             }
             for (Object info : infos) {
                 var mixin = (org.spongepowered.asm.mixin.extensibility.IMixinInfo) info;
-                // M1: a mixin the plugin named itself (getMixins), which its config does not list.
-                var plugin = ((IMixinConfig) mixinConfig).getPlugin();
-                if (plugin != null && !configs.pluginOf.containsKey(mixin.getClassName())) {
-                    companionOf.putIfAbsent(mixin.getClassName(), plugin.getClass().getName());
-                }
                 // Realpack-r20: a plugin's mixin is one Fabric applies too (Configs.auditMixins).
                 if (!configs.auditMixins.containsKey(mixin.getClassName())) {
                     Object id = ((org.spongepowered.asm.mixin.extensibility.IMixinConfig) mixinConfig)
