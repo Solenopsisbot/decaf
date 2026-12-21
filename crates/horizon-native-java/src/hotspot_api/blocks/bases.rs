@@ -332,7 +332,7 @@ const PROPERTY_VALUE_METHODS: &[&str] = &[
 /// method that may select one of [`PROPERTY_VALUE_METHODS`] (an unresolved
 /// selector may); its own initializers complete and non-reflective; and no
 /// member storing a field of the target (other than one the Mixin adds) or
-/// an array element read from one, or whose code was not all read. A Lithium-style overwrite of an
+/// an array element read from one. A Lithium-style overwrite of an
 /// unrelated method (`getOpposite`) keeps them.
 pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummary) -> bool {
     use crate::mixin_handlers::{FieldKey, Owner, Role};
@@ -348,7 +348,7 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
     };
     summary.members.iter().all(|member| {
         let effects = &member.effects;
-        if effects.may_store_unseen()
+        if effects.cut
             || effects.writes.iter().any(target_field)
             || (effects.array_stores && effects.reads.iter().any(target_field))
         {
@@ -429,7 +429,7 @@ mod tests {
     /// cap, so the class's values are not kept on the stores it names.
     #[test]
     fn a_cut_closure_keeps_no_property_value() {
-        let summary = |cut: bool, unread: &[&str]| MixinSummary {
+        let summary = |cut: bool| MixinSummary {
             mixin: "demo/M".into(),
             targets: vec!["net/minecraft/T".into()],
             interfaces: Vec::new(),
@@ -449,18 +449,12 @@ mod tests {
                 effects: Effects {
                     reflection: ["java/lang/Class#getDeclaredField".to_owned()].into(),
                     cut,
-                    merged_unread: unread.iter().map(|why| why.to_string()).collect(),
                     ..Effects::default()
                 },
             }],
             opaque: None,
         };
-        assert!(super::keeps_property_values(&summary(false, &[])));
-        assert!(!super::keeps_property_values(&summary(true, &[])));
-        // Nor does one with merged code that could not be read.
-        assert!(!super::keeps_property_values(&summary(
-            false,
-            &["unresolved class demo/M$1"]
-        )));
+        assert!(super::keeps_property_values(&summary(false)));
+        assert!(!super::keeps_property_values(&summary(true)));
     }
 }

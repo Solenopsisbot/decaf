@@ -312,8 +312,8 @@ impl BlockHooks {
 /// default only when `chain_registers` ([`HostContext::chain_registers_later`]).
 /// Code past the unknown call is not merged into Block (a class nested in
 /// the Mixin is part of the closure, not past it), unless the walk left some
-/// of the merged code itself unread (`Effects::merged_unread`), which always
-/// replaces it. The field is private, so without reflection only merged code or an accessor stores it.
+/// of the merged code itself unread (`Effects::cut`, reflective too), which
+/// always replaces it. The field is private, so without reflection only merged code or an accessor stores it.
 /// The method is `protected final`, so only a Block subclass calls it, and
 /// on this block only a class in the block's own chain (JVMS 4.10.1.8: the
 /// receiver must be the caller's class or a subclass). The game's own
@@ -333,7 +333,6 @@ fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: boo
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
             (chain_registers && !member.effects.complete())
-                || !member.effects.merged_unread.is_empty()
                 || member.effects.reflective()
                 || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
@@ -515,7 +514,6 @@ impl StateAnswer {
             };
             on_method
                 || member.effects.reflective()
-                || !member.effects.merged_unread.is_empty()
                 || (self.kind == Decided::Air && calls_air(target, &member.effects))
                 || (member.effects.writes.iter().any(|write| {
                     write.name == field && write.descriptor == descriptor && on_target(&write.owner)
@@ -594,7 +592,7 @@ fn changes_air(
             }
         };
         replaced
-            || !member.effects.merged_unread.is_empty()
+            || member.effects.cut
             || calls_air(target, &member.effects)
             || member
                 .effects
@@ -810,8 +808,8 @@ const PROPERTY_CLASSES: [&str; 4] = [
 /// * A class nested in the Mixin has the merged code's access as a nestmate.
 ///   When the member creates one, the summary's effects include all of its
 ///   methods, so the rules above read those too.
-///   Merged or nested code the walk left unread (`Effects::merged_unread`)
-///   is no proof.
+///   Merged or nested code the walk left unread is no proof: such a closure
+///   is reflective (`Effects::cut`).
 /// * Other code past an unknown call (`Effects::opaque`) is not merged into
 ///   the class, so it has none of that access: it can reach the graph's state
 ///   only through one of the ways in above, each checked where it is
@@ -844,7 +842,6 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
     };
     let body_kept = |effects: &mixin_handlers::Effects| {
         !effects.reflective()
-            && effects.merged_unread.is_empty()
             && !effects.writes.iter().any(game_field)
             && !effects
                 .reads

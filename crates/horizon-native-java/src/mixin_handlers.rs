@@ -41,10 +41,11 @@
 //!   a closure over the bound). **A consumer must treat an incomplete summary as
 //!   "may do anything"**, unless its state can only be reached by code merged
 //!   into the target: then it may ignore [`Effects::opaque`], but not
-//!   [`Effects::merged_unread`]. Treat [`Effects::reflective`] (code that can reach
+//!   [`Effects::cut`]. Treat [`Effects::reflective`] (code that can reach
 //!   a field or method the closure does not name: reflection,
-//!   `MethodHandle`/`VarHandle`, `Unsafe`, class loading or native libraries) the
-//!   same way for any state it cannot otherwise protect. JDK members and call-site
+//!   `MethodHandle`/`VarHandle`, `Unsafe`, class loading or native libraries, and
+//!   every closure that was cut) the same way for any state it cannot otherwise
+//!   protect. JDK members and call-site
 //!   bootstraps in the same packages that reach nothing unnamed are pinned one by
 //!   one ([`HARMLESS_REFLECTION`], [`Walk::dynamic`]) and listed apart, in
 //!   [`Effects::harmless_reflection`]; everything else there stays reflective.
@@ -187,8 +188,10 @@ pub struct Effects {
     pub calls: BTreeSet<CallKey>,
     /// Any `*astore` instruction.
     pub array_stores: bool,
-    /// The walk stopped at its cap: the sets hold only what it had read. The
-    /// closure is then reflective and incomplete too.
+    /// The walk stopped at its cap, or could not read code of the Mixin itself
+    /// or of a class nested in it, which has the target's private access: the
+    /// sets hold only what was read. The closure is then reflective and
+    /// incomplete too.
     pub cut: bool,
     /// Mod classes whose static initializer the closure may run.
     pub initializes: BTreeSet<String>,
@@ -210,11 +213,6 @@ pub struct Effects {
     pub harmless_reflection: BTreeSet<String>,
     /// Why the closure is incomplete. Empty only when every path was followed.
     pub opaque: BTreeSet<String>,
-    /// The part of [`Self::opaque`] that is the Mixin's own code or that of a
-    /// class nested in it, left unread. That code has the target's private
-    /// access, so a consumer that excuses unknown calls because "all merged
-    /// code was read" must require this to be empty.
-    pub merged_unread: BTreeSet<String>,
 }
 
 impl Effects {
@@ -259,22 +257,14 @@ impl Effects {
         self.harmless_reflection
             .extend(other.harmless_reflection.iter().cloned());
         self.opaque.extend(other.opaque.iter().cloned());
-        self.merged_unread
-            .extend(other.merged_unread.iter().cloned());
-    }
-
-    /// Whether the closure may store to the target where the walk did not look:
-    /// past its cap, or in merged code it could not read. A rule that judges a
-    /// closure by the stores it names has to refuse such a one.
-    pub fn may_store_unseen(&self) -> bool {
-        self.cut || !self.merged_unread.is_empty()
     }
 
     /// Record code that was not read; `merged` when it is the Mixin's own or
     /// that of a class nested in it.
     fn unread(&mut self, merged: bool, why: String) {
         if merged {
-            self.merged_unread.insert(why.clone());
+            self.reflection.insert(why.clone());
+            self.cut = true;
         }
         self.opaque.insert(why);
     }
@@ -385,7 +375,8 @@ impl MixinSummary {
         };
         let members = self.members.iter().all(|member| {
             let effects = &member.effects;
-            if effects.may_store_unseen()
+            // A store in code left unread is one it did not see.
+            if effects.cut
                 || effects.writes.iter().any(target_field)
                 || (effects.array_stores && effects.reads.iter().any(target_field))
             {
@@ -940,24 +931,6 @@ fn reflective(owner: &str, name: &str) -> bool {
 /// Mixin itself (owners naming it map to [`Owner::Target`]).
 type Work = (String, String, String);
 
-/// The methods still to walk. The Mixin's own and its nested classes' come
-/// first, so the bound cuts merged code only when there is too much of that.
-#[derive(Default)]
-struct Queue {
-    merged: Vec<Work>,
-    other: Vec<Work>,
-}
-
-impl Queue {
-    fn push(&mut self, merged: bool, work: Work) {
-        if merged {
-            self.merged.push(work);
-        } else {
-            self.other.push(work);
-        }
-    }
-}
-
 /// Whether `class` is the Mixin or named as a class nested in it
 /// ([`Walk::merged_code`]): all there is to go by for one that cannot be read.
 fn merged_name(mixin: &str, class: &str) -> bool {
@@ -1152,13 +1125,8 @@ impl Walk<'_, '_> {
     fn closure(&mut self, mixin: &str, start: Work) -> Effects {
         let mut effects = Effects::default();
         let mut seen = BTreeSet::new();
-        let mut queue = Queue::default();
-        queue.push(true, start);
-        loop {
-            let merged = !queue.merged.is_empty();
-            let Some(work) = queue.merged.pop().or_else(|| queue.other.pop()) else {
-                break;
-            };
+        let mut queue = vec![start];
+        while let Some(work) = queue.pop() {
             if !seen.insert(work.clone()) {
                 continue;
             }
@@ -1169,9 +1137,7 @@ impl Walk<'_, '_> {
             };
             if seen.len() > cap {
                 let why = format!("closure of {mixin} exceeds {cap} methods");
-                effects.reflection.insert(why.clone());
-                effects.unread(merged, why);
-                effects.cut = true;
+                effects.unread(true, why);
                 break;
             }
             self.method(mixin, &work, &mut effects, &mut queue);
@@ -1204,17 +1170,20 @@ impl Walk<'_, '_> {
     }
 
     /// A mod class's static initializer, if it has one.
-    fn initialize(&mut self, mixin: &str, class: &str, effects: &mut Effects, queue: &mut Queue) {
+    fn initialize(
+        &mut self,
+        mixin: &str,
+        class: &str,
+        effects: &mut Effects,
+        queue: &mut Vec<Work>,
+    ) {
         if game(class) || jdk(class) || !effects.initializes.insert(class.to_owned()) {
             return;
         }
         match self.class(class) {
             Some(file) => {
                 if file.method("<clinit>", "()V").is_some() {
-                    queue.push(
-                        self.merged_code(mixin, &file),
-                        (class.to_owned(), "<clinit>".into(), "()V".into()),
-                    );
+                    queue.push((class.to_owned(), "<clinit>".into(), "()V".into()));
                 }
                 // Initializing a class first initializes its superclass.
                 if !file.super_name.is_empty() && file.super_name != "java/lang/Object" {
@@ -1231,7 +1200,7 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn method(&mut self, mixin: &str, work: &Work, effects: &mut Effects, queue: &mut Queue) {
+    fn method(&mut self, mixin: &str, work: &Work, effects: &mut Effects, queue: &mut Vec<Work>) {
         let (class, name, descriptor) = work;
         let Some(file) = self.class(class) else {
             effects.unread(
@@ -1384,7 +1353,7 @@ impl Walk<'_, '_> {
         mixin: &str,
         file: &ClassFile,
         effects: &mut Effects,
-        queue: &mut Queue,
+        queue: &mut Vec<Work>,
     ) {
         let mut seen = BTreeSet::new();
         let mut types = vec![file.clone()];
@@ -1399,14 +1368,11 @@ impl Walk<'_, '_> {
                 // Everything but an abstract method.
                 .filter(|m| m.access & 0x0400 == 0)
             {
-                queue.push(
-                    true,
-                    (
-                        file.name.clone(),
-                        method.name.to_string(),
-                        method.descriptor.to_string(),
-                    ),
-                );
+                queue.push((
+                    file.name.clone(),
+                    method.name.to_string(),
+                    method.descriptor.to_string(),
+                ));
             }
             for iface in &file.meta.interfaces {
                 types.extend(self.nested_interface(mixin, iface, effects));
@@ -1463,7 +1429,7 @@ impl Walk<'_, '_> {
         op: u8,
         callee: &crate::MethodRef,
         effects: &mut Effects,
-        queue: &mut Queue,
+        queue: &mut Vec<Work>,
     ) {
         effects.calls.insert(CallKey {
             opcode: op,
@@ -1601,14 +1567,11 @@ impl Walk<'_, '_> {
                     ));
                     return;
                 }
-                queue.push(
-                    self.merged_code(mixin, &declaring),
-                    (
-                        declaring.name.clone(),
-                        callee.name.clone(),
-                        callee.descriptor.clone(),
-                    ),
-                );
+                queue.push((
+                    declaring.name.clone(),
+                    callee.name.clone(),
+                    callee.descriptor.clone(),
+                ));
                 return;
             }
             hops += 1;
@@ -1667,7 +1630,7 @@ impl Walk<'_, '_> {
         file: &ClassFile,
         index: u16,
         effects: &mut Effects,
-        queue: &mut Queue,
+        queue: &mut Vec<Work>,
     ) {
         let bootstrap = match file.pool.get(usize::from(index)) {
             Some(Cp::InvokeDynamic { bootstrap, .. }) => {
@@ -2555,7 +2518,7 @@ mod tests {
             for name in ["viaLambda", "viaMarker"] {
                 let effects = &member(&s, name).effects;
                 assert!(effects.may_write("value", "Ljava/lang/Object;"), "{name}");
-                assert!(effects.merged_unread.is_empty(), "{name}");
+                assert!(!effects.cut, "{name}");
             }
             let outside = &member(&s, "outside").effects;
             assert!(outside.writes.is_empty(), "{:?}", outside.writes);
@@ -2563,56 +2526,41 @@ mod tests {
         }
     }
 
-    /// Follow-up review P2-6: at the method bound the walk used to drop nested
-    /// methods still in its queue, and nothing told that from other mods' code
-    /// left unread. The Mixin's own code comes first now, and is flagged when
-    /// it is what the bound cut.
+    /// Follow-up review P2-6: code that merges into the target and could not be
+    /// read is no less a gap than a closure stopped at its cap. Other mods' code
+    /// has no such access, so it only makes the closure incomplete.
     #[test]
-    fn review_p3_the_bound_cuts_other_code_before_merged_code() {
-        let past = MAX_CLOSURE + 1;
-        let chain: String = (0..past)
-            .map(|n| format!("static void m{n}() {{ m{}(); }} ", n + 1))
-            .collect();
-        let long =
-            format!("package demo; public class Long {{ {chain} static void m{past}() {{ }} }}");
-        let nested: String = (0..past).map(|n| format!("void n{n}() {{ }} ")).collect();
-        let source = format!(
-            "package demo;\n\
-             import org.spongepowered.asm.mixin.*;\n\
-             import org.spongepowered.asm.mixin.injection.*;\n\
-             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
-             @Mixin(net.minecraft.Target.class)\n\
-             public abstract class LongMixin {{\n\
-               @Shadow private Object value;\n\
-               @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
-               private void others(Object s, CallbackInfo ci) {{ Object o = new Runnable() {{ public void run() {{ value = null; }} }}; Long.m0(); }}\n\
-               @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
-               private void own(Object s, CallbackInfo ci) {{ Object o = new Object() {{ {nested} }}; }}\n\
-             }}\n"
-        );
-        let Some(classes) = compile(
-            "closure-bound",
-            &[("demo/Long.java", &long), ("demo/LongMixin.java", &source)],
+    fn review_p3_unread_merged_code_cuts_the_closure() {
+        let Some(mut classes) = compile(
+            "merged-unread",
+            &[
+                ("demo/Far.java", "package demo; public class Far { }"),
+                (
+                    "demo/GapMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class GapMixin {\n\
+                       static class Near { }\n\
+                       void near() { new Near(); }\n\
+                       void far() { new Far(); }\n\
+                     }\n",
+                ),
+            ],
         ) else {
             return;
         };
-        let s = summary(&classes, "demo/LongMixin");
-        let others = &member(&s, "others").effects;
-        assert!(others.cut);
-        assert!(
-            others.merged_unread.is_empty(),
-            "{:?}",
-            others.merged_unread
-        );
-        assert!(others.writes.iter().any(|field| field.name == "value"));
-        assert!(!member(&s, "own").effects.merged_unread.is_empty());
-        assert!(!s.all_effects().merged_unread.is_empty());
-        // A nested class that cannot be read is merged code too.
-        let mut partial = classes.clone();
-        partial.retain(|name, _| !name.starts_with("demo/LongMixin$"));
-        let lookup = |name: &str| partial.get(name).filter(|f| !game(&f.name));
-        let again = summarize("demo/LongMixin", &lookup);
-        assert!(!member(&again, "others").effects.merged_unread.is_empty());
+        let cut = |classes: &BTreeMap<String, ClassFile>| {
+            let s = summary(classes, "demo/GapMixin");
+            ["near", "far"].map(|name| {
+                let e = &member(&s, name).effects;
+                (e.complete(), e.cut, e.reflective())
+            })
+        };
+        assert_eq!(cut(&classes), [(true, false, false); 2]);
+        classes.remove("demo/Far");
+        classes.remove("demo/GapMixin$Near");
+        assert_eq!(cut(&classes), [(false, true, true), (false, false, false)]);
     }
 
     /// P3's follow-up F-2: only code that can reach a field or method the
