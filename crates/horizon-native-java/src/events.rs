@@ -2130,17 +2130,25 @@ impl StdHost {
     /// javap 26.3:
     /// * `BlockStateBase.getBlock` returns the state's `owner`: the registered
     ///   `Block` object. For a mod's block that is the object the mod
-    ///   registered, not a second handle for its id.
+    ///   registered, not a second handle for its id: undecided when this host
+    ///   saw no such registration. A vanilla id is vanilla's own block, even if
+    ///   a mod registered over it: `MappedRegistry.register` throws on the
+    ///   second registration.
     /// * `isAir` returns the flag `BlockStateBase.<init>` copied from the
     ///   block's `Properties.isAir`, which only `Properties.air()` sets.
     ///   `Blocks.<clinit>` calls it for exactly `AIR`, `VOID_AIR` and
-    ///   `CAVE_AIR`. `air()` is public, so a mod's block may be air too.
+    ///   `CAVE_AIR`, so every other of its 1,286 registered blocks, the
+    ///   colour and copper collections included, answers false. `air()` is
+    ///   public, so a mod's block may be air too.
     fn block_state_answer(&self, block: &str, r: &MethodRef, args: &[Value]) -> Option<Value> {
         match (r.name.as_str(), r.descriptor.as_str()) {
-            ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => Some(
-                self.registered_block(block)
-                    .unwrap_or_else(|| block_marker(block)),
-            ),
+            ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => {
+                if crate::vanilla_blocks::is_vanilla_id(block) {
+                    Some(block_marker(block))
+                } else {
+                    self.registered_block(block)
+                }
+            }
             ("is", "(Lnet/minecraft/world/level/block/Block;)Z") => match args.first()? {
                 Value::Ref(None) => Some(Value::Int(0)),
                 arg => {
@@ -2256,7 +2264,9 @@ impl StdHost {
                 Some(answer) => Ok(answer),
                 None if matches!(
                     (r.name.as_str(), r.descriptor.as_str()),
-                    ("is", "(Lnet/minecraft/world/level/block/Block;)Z") | ("isAir", "()Z")
+                    ("getBlock", "()Lnet/minecraft/world/level/block/Block;")
+                        | ("is", "(Lnet/minecraft/world/level/block/Block;)Z")
+                        | ("isAir", "()Z")
                 ) =>
                 {
                     self.unknown_host_call(r)
@@ -2272,7 +2282,9 @@ impl StdHost {
         }
         // A `Block` value: `defaultBlockState()` yields its canonical vanilla
         // default state handle; `toString`, `equals` and `hashCode` are the
-        // kind's (`server_values.rs`); no other member is modelled.
+        // kind's (`server_values.rs`); no other member is modelled. An
+        // embedder that runs selected game Mixins asks
+        // `HostContext::block_state_answer_hooked` first here too.
         if let Some(block_id) = text.strip_prefix("game/block/") {
             if r.name == "defaultBlockState"
                 && r.descriptor == "()Lnet/minecraft/world/level/block/state/BlockState;"
@@ -4107,6 +4119,11 @@ mod tests {
                 ("minecraft:cave_air", 1),
                 ("minecraft:stone", 0),
                 ("minecraft:structure_void", 0),
+                // Blocks no static field of `Blocks` holds.
+                ("minecraft:white_wool", 0),
+                ("minecraft:red_bed", 0),
+                ("minecraft:copper_block", 0),
+                ("minecraft:waxed_copper_chest", 0),
             ] {
                 let answer = host.game_event_call(&air, &state(id), &[]);
                 assert_eq!(
@@ -4119,6 +4136,11 @@ mod tests {
             assert_eq!(block.unwrap().unwrap(), block_marker("minecraft:stone"));
             let block = host.game_event_call(&get, &state("demo:gas"), &[]);
             assert_eq!(block.unwrap().unwrap(), ours, "{prefix}");
+            // `MappedRegistry.register` throws on a second registration of an
+            // id, so vanilla's block stays the one behind it.
+            host.record_observed_registry("minecraft:block", "minecraft:dirt".into(), ours.clone());
+            let block = host.game_event_call(&get, &state("minecraft:dirt"), &[]);
+            assert_eq!(block.unwrap().unwrap(), block_marker("minecraft:dirt"));
             assert_eq!(host.unknown_host_call_count(), 0);
             // 26.3's own `is` overload is still not modelled.
             let erased = call("is", "(Ljava/lang/Object;)Z");
@@ -4130,7 +4152,9 @@ mod tests {
             assert!(matches!(answer, Some(Err(NativeError::UnknownHostCall(_)))));
             // Not decided by the id: a mod block's flag, and a mod block
             // compared with an object that may be that very block.
+            // And the object behind an id nothing here registered.
             for (member, id, args) in [
+                (&get, "demo:unseen", vec![]),
                 (&air, "demo:gas", vec![]),
                 (&air, "minecraft:not_a_block", vec![]),
                 (&is, "demo:gas", vec![ours.clone()]),

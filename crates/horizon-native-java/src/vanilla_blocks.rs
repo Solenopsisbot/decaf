@@ -9,6 +9,9 @@
 //! (`Blocks.CHAIN`, removed before 26.3) is no 26.3 block: Java fails to link it
 //! (`NoSuchFieldError`), so the host answers no block for it.
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
 /// The block id `Blocks.<field>` registers (`minecraft:stone`), `None` for a
 /// field 26.3's `Blocks` does not have.
 pub(crate) fn field_id(field: &str) -> Option<String> {
@@ -24,10 +27,14 @@ pub(crate) fn field_id(field: &str) -> Option<String> {
 /// Whether `id` is one of 26.3's 1,286 block registry entries: the 878 the `Blocks` fields
 /// hold, plus the 408 [`COLLECTION_IDS`] no field holds.
 pub(crate) fn is_vanilla_id(id: &str) -> bool {
-    FIELDS
-        .iter()
-        .any(|field| field_id(field).as_deref() == Some(id))
-        || COLLECTION_IDS.lines().any(|line| line == id)
+    static IDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        FIELDS
+            .iter()
+            .filter_map(|field| field_id(field))
+            .chain(COLLECTION_IDS.lines().map(str::to_owned))
+            .collect()
+    });
+    IDS.contains(id)
 }
 
 /// The 408 registered 26.3 blocks no `public static final Block` of `Blocks` holds, sorted:
@@ -250,6 +257,8 @@ mod tests {
                 .iter()
                 .any(|field| field_id(field).as_deref() == Some(id))
         }));
+        assert!(is_vanilla_id("minecraft:stone"));
+        assert!(!is_vanilla_id("minecraft:potted_azalea"));
         assert!(is_vanilla_id("minecraft:white_wool"));
         assert!(is_vanilla_id("minecraft:black_bed"));
         assert!(is_vanilla_id("minecraft:oxidized_copper_bars"));
