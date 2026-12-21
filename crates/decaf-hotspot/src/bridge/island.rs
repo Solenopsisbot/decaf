@@ -445,6 +445,36 @@ pub(super) extern "system" fn island_selection<'l>(
     )
 }
 
+/// `Bridge.fileSha256s(String[] paths)`: `loader::island::file_sha256s`, one lowercase hex digest
+/// per path in the order given, null where the file cannot be read. Null when a path is null.
+pub(super) extern "system" fn file_sha256s<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    paths: JObjectArray<'l>,
+) -> jobject {
+    native_call(
+        &mut env,
+        std::ptr::null_mut(),
+        |_| "decaf/rt/Bridge#fileSha256s".into(),
+        |_, env| {
+            let list = ordered_strings(env, &paths)?;
+            if paths.is_null() || env.get_array_length(&paths)? as usize != list.len() {
+                return Ok(std::ptr::null_mut());
+            }
+            let digests = crate::loader::island::file_sha256s(&list);
+            let out =
+                env.new_object_array(digests.len() as i32, "java/lang/String", JObject::null())?;
+            for (i, digest) in digests.iter().enumerate() {
+                if let Some(digest) = digest {
+                    let digest = env.new_string(digest)?;
+                    env.set_object_array_element(&out, i as i32, digest)?;
+                }
+            }
+            Ok(out.into_raw())
+        },
+    )
+}
+
 /// The strings of `array` in order (nulls skipped).
 fn ordered_strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<Vec<String>, Fail> {
     let mut out = Vec::new();

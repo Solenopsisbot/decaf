@@ -107,6 +107,13 @@ public final class Bridge {
      */
     public static native String[] islandSelection(String[] classes);
 
+    /**
+     * I2 round 3: SHA-256 (lowercase hex) of each file, in order, null where it cannot be read
+     * ({@code decaf.rt.island.LaunchIsland}'s launch key). The host remembers large files' digests
+     * with its own guards ({@code file_digest.rs}).
+     */
+    public static native String[] fileSha256s(String[] paths);
+
     // Lanes are described in docs/hotspot/bridge.md. The caller keeps every
     // object whose handle it passes strongly reachable across the native.
     public static native long invoke0(int route, long receiver);

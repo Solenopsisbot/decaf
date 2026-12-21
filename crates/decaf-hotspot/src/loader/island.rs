@@ -19,6 +19,8 @@ use crate::fabric_config::GameJar;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The island declaration the launch hands over (names only, no game code).
 const DECLARATION: &str = include_str!("../../data/island/shapes-26.3.txt");
@@ -70,7 +72,7 @@ pub(crate) fn declare(
     // The running host joins the island's launch key by content, so a Decaf update misses the
     // island's caches (`LaunchIsland`, "Caches"). Unknown: nothing is cached.
     let host = std::env::current_exe().ok();
-    let host = jstring(env, host.as_deref().and_then(std::path::Path::to_str))?;
+    let host = jstring(env, host.as_deref().and_then(Path::to_str))?;
     env.call_static_method(
         LAUNCH_ISLAND,
         "declare",
@@ -90,6 +92,75 @@ pub(crate) fn declare(
     )
     .map(drop)
     .map_err(|_| crate::java_error(env))
+}
+
+/// SHA-256 (lowercase hex) of each of `paths`, in order, for the island's launch key
+/// (`Bridge.fileSha256s`, `LaunchIsland.keys`): the class-path jars, Decaf's runtime jar and
+/// host binary, the resolver class path. `None` for a file that cannot be read.
+///
+/// About 730 MB on the 198-jar pack, on every server start with a declared game jar, so it is
+/// done here rather than in Java (whose SHA-256 runs interpreted this early in the launch) and on
+/// a few threads. Large files go through the host's digest memo ([`crate::file_digest::cached`],
+/// with its guards against a reused inode) in `<island cache>/digests`. Fabric's and the
+/// selection's per-launch copies of nested jars ([`launch_copy`]) are new files each time: they
+/// are hashed directly, so the memo does not grow by a file per start.
+pub(crate) fn file_sha256s(paths: &[String]) -> Vec<Option<String>> {
+    let memo = cache_dir()
+        .map(|dir| Path::new(&dir).join("digests"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+    sha256s(memo.as_deref(), paths)
+}
+
+/// [`file_sha256s`] with the digest memo's directory given (`None`: hash every file).
+fn sha256s(memo: Option<&Path>, paths: &[String]) -> Vec<Option<String>> {
+    let digest = |path: &str| -> Option<String> {
+        let path = Path::new(path);
+        let sha = match memo {
+            Some(dir) if !launch_copy(path) => crate::file_digest::cached(dir, path),
+            _ => std::fs::File::open(path).and_then(crate::file_digest::hash),
+        };
+        sha.ok()
+            .map(|sha| sha.iter().map(|b| format!("{b:02x}")).collect())
+    };
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 4)
+        .min(paths.len().max(1));
+    let mut out = vec![None; paths.len()];
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(i) else {
+                            return done;
+                        };
+                        done.push((i, digest(path)));
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            // A panicking worker leaves its files `None`: the launch key is then unknown.
+            for (i, sha) in worker.join().unwrap_or_default() {
+                out[i] = sha;
+            }
+        }
+    });
+    out
+}
+
+/// Whether `path` lies in a per-launch folder of this launcher: the plan's archive folder
+/// (`loader::fabric`, `decaf-fabric-`) or the selection's (`loader::real`, `decaf-select-`).
+fn launch_copy(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|c| c.starts_with("decaf-fabric-") || c.starts_with("decaf-select-"))
+    })
 }
 
 /// A Java string, or null for `None`.
@@ -134,4 +205,63 @@ pub(crate) fn summary(
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|e| format!("island summary: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Per-launch copies are recognised by their folder, and by nothing else.
+    #[test]
+    fn a_launch_copy_is_known_by_its_folder() {
+        assert!(launch_copy(Path::new("/tmp/decaf-fabric-1-0/a.jar")));
+        assert!(launch_copy(Path::new("/tmp/decaf-select-x9/nested/b.jar")));
+        assert!(!launch_copy(Path::new("/home/p/mods/decaf-fabric.jar")));
+        assert!(!launch_copy(Path::new("/home/p/mods/a.jar")));
+    }
+
+    /// Order, content and missing files: each answer is its own file's digest, whatever thread
+    /// hashed it, and an unreadable path answers `None` without disturbing the rest.
+    #[test]
+    fn file_sha256s_answers_each_path_in_order() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..20u8 {
+            let bytes = vec![i; 1000 + i as usize];
+            let path = dir.path().join(format!("{i}.jar"));
+            std::fs::write(&path, &bytes).unwrap();
+            paths.push(path.to_str().unwrap().to_owned());
+            want.push(Some(format!("{:x}", Sha256::digest(&bytes))));
+        }
+        paths.insert(7, dir.path().join("missing").to_str().unwrap().to_owned());
+        want.insert(7, None);
+        let big = dir.path().join("big.jar");
+        let bytes = vec![3u8; (2 << 20) + 1];
+        std::fs::write(&big, &bytes).unwrap();
+        paths.push(big.to_str().unwrap().to_owned());
+        want.push(Some(format!("{:x}", Sha256::digest(&bytes))));
+        let memo = dir.path().join("memo");
+        std::fs::create_dir(&memo).unwrap();
+        for _ in 0..2 {
+            assert_eq!(sha256s(Some(&memo), &paths), want);
+        }
+        assert_eq!(
+            std::fs::read_dir(&memo).unwrap().count(),
+            1,
+            "only the large file is remembered"
+        );
+        assert_eq!(sha256s(None, &paths), want);
+        assert_eq!(sha256s(None, &[]), Vec::<Option<String>>::new());
+
+        // A per-launch copy is hashed each time and never remembered.
+        let copy = dir.path().join("decaf-fabric-1-0");
+        std::fs::create_dir(&copy).unwrap();
+        let copy = copy.join("big.jar");
+        std::fs::copy(&big, &copy).unwrap();
+        let copy = vec![copy.to_str().unwrap().to_owned()];
+        assert_eq!(sha256s(Some(&memo), &copy), want[want.len() - 1..]);
+        assert_eq!(std::fs::read_dir(&memo).unwrap().count(), 1);
+    }
 }

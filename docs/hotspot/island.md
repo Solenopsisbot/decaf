@@ -457,12 +457,11 @@ before the passes were skipped.
   key, the declaration, the game jar, tweaks, layout, the selection, every woven island class by
   content, the audit rows, the edge scan's answer, plugins and config inputs. A warm open start
   skips both passes.
-- **The file-hash memo** (`file-sha256.tsv`, `FileHashes`). The launch key hashes about 550 MB of
-  jars on the 198. A remembered hash follows the host's rule for its own digests
-  (`src/file_digest.rs`): files of 1 MiB or less are hashed every time; a larger file's hash is
-  reused only while its identity stamp (device, inode, size, mtime, ctime, birth time) and a hash
-  of its two 64 KiB ends both match. Entries for files that are gone (Fabric's per-launch
-  nested-jar copies, which are hashed every time) are dropped on save.
+- **The key's file hashes** (`Bridge.fileSha256s`, `loader::island::file_sha256s`). The key
+  covers about 730 MB of jars on the 198. The host hashes them on up to four threads. Files over
+  1 MiB go through its existing digest memo (`file_digest.rs`: reused only while the identity
+  stamp and both 64 KiB ends match), in `<island cache>/digests`. Smaller files, and Fabric's
+  per-launch copies of nested jars, are hashed every start.
 
 **Not cached: the weave of an island that may open.** The weave is the check that every selected
 Mixin applied, and running it through the launch's Mixin also leaves Mixin's own class state as a
@@ -474,7 +473,11 @@ the build, and in island mode it differs from a launch without one: the island-t
 stay selected, so plugins see more `shouldApplyMixin` calls and fewer Mixins are left to H5a.
 Whether the island closes is known only after that selection. So the first start with a given
 launch key still runs island mode (with the shim fixes above, and stopping at the first reason).
-Every later start with the same key is the base launch.
+Every later start with the same key is the base launch, with one leftover: classes the longer
+island-mode selection loads *while Mixin is still selecting* bypass the rewrite cache on that
+first start, as every such load does (`ClassInputs.selecting`). On the 198 that is 53 classes,
+mostly MixinSquared's. The first warm start rewrites and stores them, and every start after it
+has base's hits.
 
 ### The door (`bridge/island.rs`)
 

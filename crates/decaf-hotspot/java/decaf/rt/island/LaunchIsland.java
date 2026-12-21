@@ -81,6 +81,8 @@ public final class LaunchIsland {
     private static String closedBefore;
     private static String summary;
     private static long prepareMs;
+    /** The part of {@link #prepareMs} spent on the launch key's file hashes. */
+    private static long keysMs;
     /** The launch key (class doc), computed in {@link #prepare}; null when unknown. */
     private static String launchKey;
     /** The outcome cache's key, or null when nothing may be cached. */
@@ -96,6 +98,7 @@ public final class LaunchIsland {
         closedBefore = null;
         summary = null;
         prepareMs = 0;
+        keysMs = 0;
         launchKey = null;
         outcomeKey = null;
         cacheable = false;
@@ -137,6 +140,7 @@ public final class LaunchIsland {
             return null;
         }
         keys(set);
+        keysMs = (System.nanoTime() - t0) / 1_000_000;
         String cached = outcomeKey == null ? null : cachedClosed(inputs.cacheDir(), outcomeKey);
         if (cached != null) {
             // The last build with these exact inputs closed: open Mixin without the island
@@ -194,6 +198,7 @@ public final class LaunchIsland {
         b.append("\"open_entries\":").append(island.openEntries().size()).append(',');
         b.append("\"recorded\":").append(recorded).append(',');
         b.append("\"prepare_ms\":").append(prepareMs).append(',');
+        b.append("\"keys_ms\":").append(keysMs).append(',');
         b.append("\"build_ms\":").append(buildMs).append(',');
         b.append("\"entries_cached\":").append(island.entriesCached()).append(',');
         b.append("\"reasons\":");
@@ -211,14 +216,14 @@ public final class LaunchIsland {
      * PARTIAL outcome is never trusted (class doc).
      */
     static String cachedClosed(Path cacheDir, String key) {
-        String cached = FileHashes.CacheFiles.read(cacheDir.resolve("outcomes").resolve(key + ".json"));
+        String cached = CacheFiles.read(cacheDir.resolve("outcomes").resolve(key + ".json"));
         return cached != null && cached.startsWith("{\"status\":\"CLOSED\",") ? cached : null;
     }
 
     /** Store a build's summary under {@code key}; a failed write only loses the cache entry. */
     static void storeOutcome(Path cacheDir, String key, String summary) {
         try {
-            FileHashes.CacheFiles.write(cacheDir.resolve("outcomes").resolve(key + ".json"), summary);
+            CacheFiles.write(cacheDir.resolve("outcomes").resolve(key + ".json"), summary);
         } catch (IOException e) {
             // The next launch builds again.
         }
@@ -248,45 +253,58 @@ public final class LaunchIsland {
     }
 
     /**
-     * The launch key and the outcome key (class doc), from the memoised file hashes. The launch
+     * The launch key and the outcome key (class doc). The host hashes the files
+     * ({@code Bridge.fileSha256s}: in parallel, large files through its digest memo). The launch
      * key: config key, side, Decaf's runtime jar and host binary, the JVM, and every class-path
      * jar by content, in order. The outcome key extends it with the declaration and the resolver
-     * class path (Fabric's class-tweaker reader). Any unreadable input leaves the launch key null
-     * (the island then closes); an unknown runtime or host leaves it set but caches nothing.
+     * class path (Fabric's class-tweaker reader). An unreadable class-path jar leaves both null
+     * (the island then closes); an unknown runtime or host leaves the launch key set but caches
+     * nothing.
      */
     private static void keys(IslandSet set) {
-        FileHashes hashes = FileHashes.open(inputs.cacheDir());
+        launchKey = null;
+        outcomeKey = null;
+        cacheable = false;
+        List<String> resolver = new ArrayList<>();
+        String cp = inputs.resolverCp() == null ? "" : inputs.resolverCp();
+        for (String entry : cp.split(java.io.File.pathSeparator)) if (!entry.isEmpty()) resolver.add(entry);
+        Path runtimeJar = runtimeJar();
+        List<String> files = new ArrayList<>(List.of(jars));
+        files.addAll(resolver);
+        int runtimeAt = runtimeJar == null ? -1 : files.size();
+        if (runtimeJar != null) files.add(runtimeJar.toString());
+        int hostAt = inputs.hostBinary() == null ? -1 : files.size();
+        if (inputs.hostBinary() != null) files.add(inputs.hostBinary().toString());
+        String[] shas;
         try {
-            String runtime = runtimeJar() == null ? null : hashes.sha256(runtimeJar());
-            String host = inputs.hostBinary() == null ? null : hashes.sha256(inputs.hostBinary());
-            StringBuilder text = new StringBuilder("decaf launch key 2\nside SERVER\nconfig ")
-                    .append(inputs.configKey()).append('\n');
-            text.append("runtime ").append(runtime == null ? "-" : runtime).append('\n');
-            text.append("host ").append(host == null ? "-" : host).append('\n');
-            text.append("jvm ").append(System.getProperty("java.vm.vendor")).append(' ')
-                    .append(System.getProperty("java.runtime.version")).append('\n');
-            for (String jar : jars) text.append("jar ").append(hashes.sha256(Path.of(jar))).append('\n');
-            launchKey = Hashes.sha256(text.toString().getBytes(StandardCharsets.UTF_8));
-            cacheable = runtime != null && host != null;
-            if (cacheable) {
-                StringBuilder o = new StringBuilder("decaf island outcome 1\nlaunch ").append(launchKey).append('\n');
-                o.append("declaration ").append(set.name).append(' ').append(set.digest).append(' ')
-                        .append(Hashes.sha256(inputs.declaration().getBytes(StandardCharsets.UTF_8))).append('\n');
-                String cp = inputs.resolverCp() == null ? "" : inputs.resolverCp();
-                for (String entry : cp.split(java.io.File.pathSeparator)) {
-                    if (entry.isEmpty()) continue;
-                    Path p = Path.of(entry);
-                    o.append("resolver ").append(Files.isRegularFile(p) ? hashes.sha256(p) : "missing:" + entry).append('\n');
-                }
-                outcomeKey = Hashes.sha256(o.toString().getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (IOException | RuntimeException e) {
-            launchKey = null;
-            outcomeKey = null;
-            cacheable = false;
-        } finally {
-            hashes.save();
+            shas = decaf.rt.Bridge.fileSha256s(files.toArray(String[]::new));
+        } catch (RuntimeException e) {
+            return;
         }
+        if (shas == null || shas.length != files.size()) return;
+        String runtime = runtimeAt < 0 ? null : shas[runtimeAt];
+        String host = hostAt < 0 ? null : shas[hostAt];
+        StringBuilder text = new StringBuilder("decaf launch key 2\nside SERVER\nconfig ")
+                .append(inputs.configKey()).append('\n');
+        text.append("runtime ").append(runtime == null ? "-" : runtime).append('\n');
+        text.append("host ").append(host == null ? "-" : host).append('\n');
+        text.append("jvm ").append(System.getProperty("java.vm.vendor")).append(' ')
+                .append(System.getProperty("java.runtime.version")).append('\n');
+        for (int i = 0; i < jars.length; i++) {
+            if (shas[i] == null) return;
+            text.append("jar ").append(shas[i]).append('\n');
+        }
+        launchKey = Hashes.sha256(text.toString().getBytes(StandardCharsets.UTF_8));
+        cacheable = runtime != null && host != null;
+        if (!cacheable) return;
+        StringBuilder o = new StringBuilder("decaf island outcome 1\nlaunch ").append(launchKey).append('\n');
+        o.append("declaration ").append(set.name).append(' ').append(set.digest).append(' ')
+                .append(Hashes.sha256(inputs.declaration().getBytes(StandardCharsets.UTF_8))).append('\n');
+        for (int i = 0; i < resolver.size(); i++) {
+            String sha = shas[jars.length + i];
+            o.append("resolver ").append(sha == null ? "missing:" + resolver.get(i) : sha).append('\n');
+        }
+        outcomeKey = Hashes.sha256(o.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /** The jar Decaf's runtime classes come from, or null (a classes directory, say). */
@@ -308,7 +326,7 @@ public final class LaunchIsland {
     record EntryFiles(Path dir) implements Island.EntryCache {
         @Override
         public Island.Cached get(String key) {
-            String text = FileHashes.CacheFiles.read(dir.resolve(key + ".txt"));
+            String text = CacheFiles.read(dir.resolve(key + ".txt"));
             if (text == null || !text.startsWith("decaf island entries 1\n")) return null;
             int entries = -1;
             List<String> reasons = new ArrayList<>(), open = new ArrayList<>();
@@ -333,7 +351,7 @@ public final class LaunchIsland {
             for (String r : value.reasons()) t.append("reason ").append(escape(r)).append('\n');
             for (String e : value.open()) t.append("open ").append(escape(e)).append('\n');
             try {
-                FileHashes.CacheFiles.write(dir.resolve(key + ".txt"), t.toString());
+                CacheFiles.write(dir.resolve(key + ".txt"), t.toString());
             } catch (IOException e) {
                 // Only a lost cache entry.
             }
