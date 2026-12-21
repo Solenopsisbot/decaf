@@ -425,6 +425,13 @@ closes on that reason and on each island class in the uncertain set. The Java-on
 launch needs the selection rule narrowed to the plugins whose state is uncertain (lane M1;
 `docs/hotspot/mixin.md`'s plugin-state rule already attributes state by jar).
 
+A second reason stands behind that one: `Bridge.islandSelection` leaves out 18 Mixins the weaver
+applies (lithium's, c2me's, packetfixer's), because the host's index does not follow the config
+plugins' decisions yet. Lane M1 also covers this. With both rules switched off in a throwaway runtime, and
+the three classes M1 may leave uncertain marked so, the same launch opens: PARTIAL, 509 of 509
+entries, 212 fewer counted shape calls (220 to 8), 12 more registrations, none lost. A cold start then costs
+about 16 s more, and a warm one, with the entry cache, about 2 s.
+
 ### What a closed island costs (I2 round 3)
 
 Round 2 measured three costs of a CLOSED island against a launch without one: about 17 s of build
@@ -481,7 +488,8 @@ Measured on the 198 (cytonic, paired and interleaved server starts, `--fabric-ga
 the base without I2): a warm start of a closed island differs by -0.29 s on average (10 pairs,
 standard error 0.19), with the counts, registrations and, from the second warm start, the
 rewrite-cache hits of base. A cold closed start costs 0.95 s more (4 pairs, standard error 0.23).
-The entry cache has only run in the harness so far, since no real launch has opened the island.
+The entry cache has run in the harness and in that throwaway launch (a build of 1.6 s instead of 16 s);
+no real launch has opened the island yet.
 
 **Not cached: the weave of an island that may open.** The weave is the check that every selected
 Mixin applied, and running it through the launch's Mixin also leaves Mixin's own class state as a
