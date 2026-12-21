@@ -62,6 +62,9 @@ fn describe(host: &StdHost, regs: &[Value], answer: &Result<Value, NativeError>)
         }
         Err(other) => return format!("HOST {other:?}"),
     };
+    if value == Value::Ref(None) {
+        return "NULL".into();
+    }
     let Some((class, boxes, aabbs)) = voxel_shape_view(host, &value) else {
         return format!("NOT A SHAPE {value:?}");
     };
@@ -81,11 +84,20 @@ fn w1220_voxel_shapes_match_real_26_3() {
     let mut regs: Vec<Value> = Vec::new();
     let axes = ["X", "Y", "Z"]
         .map(|a| Value::Ref(Some(format!("enum/net/minecraft/core/Direction$Axis/{a}"))));
+    let singletons = ["empty", "block"].map(|name| {
+        host.invoke(&call(SHAPES, name, &format!("(){SHAPE}")), &[])
+            .expect("singleton")
+    });
     let mut checked = 0usize;
     for (line_no, line) in text.lines().enumerate() {
         let (step, want) = line.split_once(" => ").expect("step => result");
         let words: Vec<&str> = step.split(' ').collect();
-        let reg = |i: &str| regs[i.parse::<usize>().unwrap()].clone();
+        let reg = |i: &str| match i {
+            "null" => Value::Ref(None),
+            "EMPTY" => singletons[0].clone(),
+            "BLOCK" => singletons[1].clone(),
+            _ => regs[i.parse::<usize>().unwrap()].clone(),
+        };
         let six = format!("(DDDDDD){SHAPE}");
         let two = format!("({SHAPE}{SHAPE}){SHAPE}");
         let joined = format!("({SHAPE}{SHAPE}L{OP};){SHAPE}");
@@ -109,6 +121,14 @@ fn w1220_voxel_shapes_match_real_26_3() {
             "column4" => host.invoke(
                 &call(BLOCK, "column", &format!("(DDDD){SHAPE}")),
                 &doubles(&words[1..]),
+            ),
+            "createnull" => host.invoke(
+                &call(
+                    SHAPES,
+                    "create",
+                    &format!("(Lnet/minecraft/world/phys/AABB;){SHAPE}"),
+                ),
+                &[Value::Ref(None)],
             ),
             "or" => host.invoke(&call(SHAPES, "or", &two), &[reg(words[1]), reg(words[2])]),
             "join" | "joinu" => {

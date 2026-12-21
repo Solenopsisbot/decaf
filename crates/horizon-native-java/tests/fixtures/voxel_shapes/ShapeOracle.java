@@ -22,7 +22,9 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  *   NEW <class> <boxes> | <aabbs>   a fresh object: its simple class name, forAllBoxes output in
  *                              call order, then toAabbs (AABB min/max fields)
  *   THROW <class> <message>    the exception the call threw
+ *   NULL                       the call returned null
  *   BOOL b | DOUBLE bits | AABB bits*6 | STRING s
+ * An operand is a register number, or EMPTY, BLOCK or null by name (the null section at the end).
  * Every shape result is stored in the next register, whatever its form.
  */
 public final class ShapeOracle {
@@ -67,7 +69,8 @@ public final class ShapeOracle {
             return -1;
         }
         String res;
-        if (s == Shapes.empty()) res = "EMPTY";
+        if (s == null) res = "NULL";
+        else if (s == Shapes.empty()) res = "EMPTY";
         else if (s == Shapes.block()) res = "BLOCK";
         else {
             int same = -1;
@@ -217,6 +220,44 @@ public final class ShapeOracle {
             }
             out.append(step).append(" => ").append(res).append('\n');
         }
+        nulls();
         System.out.print(out);
+    }
+
+    /**
+     * Null operands, everywhere a mod can pass one: joinUnoptimized compares its operands before it
+     * reads them, so two nulls (or an empty first one) need not throw, and the varargs or returns
+     * its first operand as it is when nothing follows.
+     */
+    static void nulls() throws Exception {
+        String r = "" + any();
+        String[][] pairs = {{"null", "null"}, {"null", "EMPTY"}, {"EMPTY", "null"}, {"null", "BLOCK"}, {"BLOCK", "null"}, {"null", r}, {r, "null"}};
+        for (String[] p : pairs) {
+            VoxelShape x = operand(p[0]), y = operand(p[1]);
+            String both = p[0] + " " + p[1];
+            shape("or " + both, () -> Shapes.or(x, y));
+            for (String o : OPS) {
+                shape("join " + both + " " + o, () -> Shapes.join(x, y, op(o)));
+                shape("joinu " + both + " " + o, () -> Shapes.joinUnoptimized(x, y, op(o)));
+            }
+        }
+        for (String line : new String[] {"null", "EMPTY", "BLOCK", r, "null null", "null EMPTY", "null " + r, "EMPTY null", r + " null",
+                "EMPTY null EMPTY", "null EMPTY EMPTY"}) {
+            String[] names = line.split(" ");
+            VoxelShape[] rest = new VoxelShape[names.length - 1];
+            for (int k = 0; k < rest.length; k++) rest[k] = operand(names[k + 1]);
+            VoxelShape first = operand(names[0]);
+            shape("orv " + line, () -> Shapes.or(first, rest));
+        }
+        shape("createnull", () -> Shapes.create((AABB) null));
+    }
+
+    static VoxelShape operand(String name) {
+        return switch (name) {
+            case "null" -> null;
+            case "EMPTY" -> Shapes.empty();
+            case "BLOCK" -> Shapes.block();
+            default -> regs.get(Integer.parseInt(name));
+        };
     }
 }

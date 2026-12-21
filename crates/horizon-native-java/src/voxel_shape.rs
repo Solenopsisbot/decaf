@@ -1572,6 +1572,48 @@ fn npe() -> NativeError {
     }
 }
 
+/// The JVM's own message for a null the real body dereferences.
+fn npe_because(message: &str) -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/lang/NullPointerException".into(),
+        message: Some(message.into()),
+        frame: None,
+    }
+}
+
+/// `Shapes.joinUnoptimized(a, b, op)`, then `optimize()` when `optimized`, with a null operand
+/// and an `op` that takes `(false, false)` to false. The real body compares its operands and asks
+/// `first.isEmpty()` before it reads `second`, so a null can come back as the answer, or never
+/// matter. `None`: `a` is a shape this model has no data for.
+fn join_null(
+    host: &mut StdHost,
+    a: &Value,
+    b: &Value,
+    op: BooleanOpKind,
+    optimized: bool,
+) -> Option<Result<Value, NativeError>> {
+    let keeps_null = if a == b {
+        op.apply(true, true)
+    } else if *a == Value::Ref(None) {
+        return Some(Err(npe_because(
+            r#"Cannot invoke "net.minecraft.world.phys.shapes.VoxelShape.isEmpty()" because "first" is null"#,
+        )));
+    } else if shape_data(host, a)?.is_empty() {
+        op.apply(false, true)
+    } else {
+        return Some(Err(npe_because(
+            r#"Cannot invoke "net.minecraft.world.phys.shapes.VoxelShape.isEmpty()" because "second" is null"#,
+        )));
+    };
+    Some(match (keeps_null, optimized) {
+        (false, _) => Ok(empty_shape()),
+        (true, false) => Ok(Value::Ref(None)),
+        (true, true) => Err(npe_because(
+            r#"Cannot invoke "net.minecraft.world.phys.shapes.VoxelShape.optimize()" because the return value of "net.minecraft.world.phys.shapes.Shapes.joinUnoptimized(net.minecraft.world.phys.shapes.VoxelShape, net.minecraft.world.phys.shapes.VoxelShape, net.minecraft.world.phys.shapes.BooleanOp)" is null"#,
+        )),
+    })
+}
+
 fn axis_index(value: &Value) -> Option<usize> {
     let marker = expect_ref(value)?;
     match marker.strip_prefix("enum/net/minecraft/core/Direction$Axis/")? {
@@ -1627,16 +1669,18 @@ pub(crate) fn or_array_call(
     first: &Value,
     others: &[Value],
 ) -> Result<Value, NativeError> {
-    if *first == Value::Ref(None) {
-        return Err(npe());
-    }
-    if shape_data(host, first).is_none() {
+    // `Arrays.stream(tail).reduce(first, Shapes::or)`: with no tail `first` comes back unread.
+    if *first != Value::Ref(None) && shape_data(host, first).is_none() {
         return host.unknown_host_call(r);
     }
     let mut acc_val = first.clone();
     for next in others {
-        if *next == Value::Ref(None) {
-            return Err(npe());
+        if acc_val == Value::Ref(None) || *next == Value::Ref(None) {
+            // `or` keeps a null it reaches, and `optimize()` then throws: no null is carried on.
+            return match join_null(host, &acc_val, next, BooleanOpKind::Or, true) {
+                Some(answer) => answer,
+                None => host.unknown_host_call(r),
+            };
         }
         match join_values(host, &acc_val, next, BooleanOpKind::Or)? {
             Some(joined) => acc_val = joined,
@@ -1788,7 +1832,9 @@ pub(crate) fn static_call(
                 return Some(Err(npe()));
             };
             if *arg == Value::Ref(None) {
-                return Some(Err(npe()));
+                return Some(Err(npe_because(
+                    r#"Cannot read field "minX" because "aabb" is null"#,
+                )));
             }
             let Value::Host(handle) = arg else {
                 return None;
@@ -1809,7 +1855,7 @@ pub(crate) fn static_call(
                 return Some(Err(npe()));
             };
             if *a == Value::Ref(None) || *b == Value::Ref(None) {
-                return Some(Err(npe()));
+                return join_null(host, a, b, BooleanOpKind::Or, true);
             }
             if shape_data(host, a).is_none() || shape_data(host, b).is_none() {
                 return None;
@@ -1839,7 +1885,7 @@ pub(crate) fn static_call(
                 }));
             }
             if *a == Value::Ref(None) || *b == Value::Ref(None) {
-                return Some(Err(npe()));
+                return join_null(host, a, b, op, r.name == "join");
             }
             if shape_data(host, a).is_none() || shape_data(host, b).is_none() {
                 return None;
