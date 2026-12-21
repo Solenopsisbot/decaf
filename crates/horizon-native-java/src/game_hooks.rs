@@ -812,6 +812,35 @@ pub(crate) fn member_annotation_values(
     Ok((fields, methods))
 }
 
+/// The annotations on `class` itself, visible and invisible. The parser keeps
+/// only `@Mixin` of the invisible ones ([`ClassFile::annotations`] is what
+/// `Class.getAnnotation` answers), but sponge-mixin 0.17.5 declares
+/// `@Implements` `CLASS`-retained, so it is only in the invisible table.
+pub(crate) fn class_annotation_values(class: &ClassFile) -> Result<Vec<Annotation>, NativeError> {
+    let mut r = class.reader_after_pool().ok_or(NativeError::Truncated)?;
+    let pool = &class.pool;
+    r.skip(6)?; // access, this, super
+    let interfaces = r.u2()? as usize;
+    r.skip(interfaces * 2)?;
+    for _ in 0..2 {
+        // fields, then methods
+        for _ in 0..r.u2()? {
+            r.skip(6)?;
+            crate::skip_attributes(&mut r, pool)?;
+        }
+    }
+    let mut out = Vec::new();
+    for _ in 0..r.u2()? {
+        let attribute = utf8(pool, r.u2()?)?;
+        let length = r.u4()? as usize;
+        let bytes = r.bytes(length)?;
+        if attribute == "RuntimeInvisibleAnnotations" || attribute == "RuntimeVisibleAnnotations" {
+            out.extend(read_annotations(&mut Reader::new(bytes), pool)?);
+        }
+    }
+    Ok(out)
+}
+
 fn read_member_annotations(
     r: &mut Reader<'_>,
     pool: &[Cp],

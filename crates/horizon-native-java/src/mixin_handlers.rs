@@ -39,7 +39,9 @@
 //!   [`Effects::opaque`] lists why (an unresolved class, a virtual call into
 //!   overridable mod code, an unknown `invokedynamic` bootstrap, a native method,
 //!   a closure over the bound). **A consumer must treat an incomplete summary as
-//!   "may do anything"**, and treat [`Effects::reflective`] (code that can reach
+//!   "may do anything"**, unless its state can only be reached by code merged
+//!   into the target: then it may ignore [`Effects::opaque`], but not
+//!   [`Effects::merged_unread`]. Treat [`Effects::reflective`] (code that can reach
 //!   a field or method the closure does not name: reflection,
 //!   `MethodHandle`/`VarHandle`, `Unsafe`, class loading or native libraries) the
 //!   same way for any state it cannot otherwise protect. JDK members and call-site
@@ -59,7 +61,8 @@
 //! are cached per thread together with every class the walk asked for (held,
 //! so an address cannot be reused) and reused only while the lookup still
 //! answers each of them with the same class, or still with none.
-use crate::{Annotation, AnnotationValue, ClassFile, Cp, game_hooks::member_annotation_values};
+use crate::game_hooks::{class_annotation_values, member_annotation_values};
+use crate::{Annotation, AnnotationValue, ClassFile, Cp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -69,6 +72,8 @@ const MUTABLE: &str = "Lorg/spongepowered/asm/mixin/Mutable;";
 const OVERWRITE: &str = "Lorg/spongepowered/asm/mixin/Overwrite;";
 const UNIQUE: &str = "Lorg/spongepowered/asm/mixin/Unique;";
 const INTRINSIC: &str = "Lorg/spongepowered/asm/mixin/Intrinsic;";
+const IMPLEMENTS: &str = "Lorg/spongepowered/asm/mixin/Implements;";
+const INTERFACE: &str = "Lorg/spongepowered/asm/mixin/Interface;";
 const ACCESSOR: &str = "Lorg/spongepowered/asm/mixin/gen/Accessor;";
 const INVOKER: &str = "Lorg/spongepowered/asm/mixin/gen/Invoker;";
 const AT: &str = "Lorg/spongepowered/asm/mixin/injection/At;";
@@ -194,6 +199,11 @@ pub struct Effects {
     pub harmless_reflection: BTreeSet<String>,
     /// Why the closure is incomplete. Empty only when every path was followed.
     pub opaque: BTreeSet<String>,
+    /// The part of [`Self::opaque`] that is the Mixin's own code or that of a
+    /// class nested in it, left unread. That code has the target's private
+    /// access, so a consumer that excuses unknown calls because "all merged
+    /// code was read" must require this to be empty.
+    pub merged_unread: BTreeSet<String>,
 }
 
 impl Effects {
@@ -234,6 +244,17 @@ impl Effects {
         self.harmless_reflection
             .extend(other.harmless_reflection.iter().cloned());
         self.opaque.extend(other.opaque.iter().cloned());
+        self.merged_unread
+            .extend(other.merged_unread.iter().cloned());
+    }
+
+    /// Record code that was not read; `merged` when it is the Mixin's own or
+    /// that of a class nested in it.
+    fn unread(&mut self, merged: bool, why: String) {
+        if merged {
+            self.merged_unread.insert(why.clone());
+        }
+        self.opaque.insert(why);
     }
 }
 
@@ -314,7 +335,8 @@ impl MixinSummary {
     ///   stores a target field or is not fully known;
     /// * any member storing a target field, however the owner is spelled
     ///   (a non-final static is writable), or storing into an array while
-    ///   reading a target field (a static array's contents).
+    ///   reading a target field (a static array's contents), or whose merged
+    ///   code was not all read.
     ///
     /// Resolution (JVMS 5.4.3.2: the class's own fields, then its
     /// superinterfaces, then its superclass) changes when the Mixin adds a
@@ -340,7 +362,8 @@ impl MixinSummary {
         };
         let members = self.members.iter().all(|member| {
             let effects = &member.effects;
-            if effects.writes.iter().any(target_field)
+            if !effects.merged_unread.is_empty()
+                || effects.writes.iter().any(target_field)
                 || (effects.array_stores && effects.reads.iter().any(target_field))
             {
                 return false;
@@ -487,7 +510,7 @@ pub fn order(selector: &Selector, point: &Point, fact: &StoreFact) -> Order {
 }
 
 /// The method name of a literal `INVOKE` target such as `Lowner;name(desc)ret`.
-fn invoke_target_name(target: &str) -> Option<&str> {
+pub(crate) fn invoke_target_name(target: &str) -> Option<&str> {
     let after = target.split_once(';').map_or(target, |(_, rest)| rest);
     let name = after.split('(').next()?;
     (!name.is_empty() && !target.contains('*')).then_some(name)
@@ -539,6 +562,7 @@ pub fn summarize<'a>(mixin: &str, lookup: &Lookup<'a>) -> Arc<MixinSummary> {
         lookup,
         read: BTreeMap::new(),
         shadows: BTreeSet::new(),
+        merged: BTreeMap::new(),
     };
     let summary = Arc::new(walk.mixin(mixin));
     BUILDING.with(|b| b.borrow_mut().remove(mixin));
@@ -560,6 +584,8 @@ struct Walk<'l, 'a> {
     /// The summarized Mixin's `@Shadow` methods: calls to them are calls to
     /// the target's own member, never into the Mixin's placeholder body.
     shadows: BTreeSet<(String, String)>,
+    /// [`Self::merged_code`] by class: the answer reads the class's attributes.
+    merged: BTreeMap<String, bool>,
 }
 
 fn strings(value: Option<&AnnotationValue>) -> Option<Vec<String>> {
@@ -654,6 +680,60 @@ fn derived_name(method: &str, prefixes: &[&str]) -> Option<String> {
 
 fn tagged(tags: &[Annotation], descriptor: &str) -> bool {
     tags.iter().any(|a| a.descriptor.as_str() == descriptor)
+}
+
+/// The prefixes a Mixin class declares with
+/// `@Implements(@Interface(iface, prefix = "foo$"))`. Mixin renames every method
+/// whose name starts with one to the rest of the name before it merges the class
+/// (sponge-mixin 0.17.5 `MixinPreProcessorStandard.prepareSoftImplements`,
+/// `InterfaceInfo.renameMethod`), so such a method replaces the target's.
+pub(crate) struct SoftImplements(
+    /// `None` for an annotation that can't be read: it may rename any method.
+    Option<Vec<String>>,
+);
+
+impl SoftImplements {
+    pub(crate) fn of(file: &ClassFile) -> Self {
+        let Ok(annotations) = class_annotation_values(file) else {
+            return Self(None);
+        };
+        let Some(tag) = annotations
+            .iter()
+            .find(|a| a.descriptor.as_str() == IMPLEMENTS)
+        else {
+            return Self(Some(Vec::new()));
+        };
+        let Some(AnnotationValue::Array(items)) = tag.values.get("value") else {
+            return Self(None);
+        };
+        Self(
+            items
+                .iter()
+                .map(|item| match item {
+                    AnnotationValue::Annotation(a) if a.descriptor.as_str() == INTERFACE => {
+                        strings(a.values.get("prefix"))?.into_iter().next()
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// The target methods the merged method `name` replaces besides its own
+    /// name's.
+    pub(crate) fn selectors(&self, name: &str, descriptor: &str) -> Vec<Selector> {
+        let Some(prefixes) = &self.0 else {
+            return vec![Selector::Unresolved("unreadable @Implements".into())];
+        };
+        prefixes
+            .iter()
+            .filter_map(|prefix| name.strip_prefix(prefix.as_str()))
+            .map(|name| Selector::Exact {
+                name: name.to_owned(),
+                descriptor: Some(descriptor.to_owned()),
+            })
+            .collect()
+    }
 }
 
 fn injector_name(descriptor: &str) -> Option<&str> {
@@ -837,6 +917,32 @@ fn reflective(owner: &str, name: &str) -> bool {
 /// Mixin itself (owners naming it map to [`Owner::Target`]).
 type Work = (String, String, String);
 
+/// The methods still to walk. The Mixin's own and its nested classes' come
+/// first, so the bound cuts merged code only when there is too much of that.
+#[derive(Default)]
+struct Queue {
+    merged: Vec<Work>,
+    other: Vec<Work>,
+}
+
+impl Queue {
+    fn push(&mut self, merged: bool, work: Work) {
+        if merged {
+            self.merged.push(work);
+        } else {
+            self.other.push(work);
+        }
+    }
+}
+
+/// Whether `class` is the Mixin or named as a class nested in it
+/// ([`Walk::merged_code`]): all there is to go by for one that cannot be read.
+fn merged_name(mixin: &str, class: &str) -> bool {
+    class
+        .strip_prefix(mixin)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('$'))
+}
+
 impl Walk<'_, '_> {
     fn class(&mut self, name: &str) -> Option<ClassFile> {
         let file = (self.lookup)(name).cloned();
@@ -872,6 +978,7 @@ impl Walk<'_, '_> {
             summary.opaque = Some(format!("unreadable member annotations in {mixin}"));
             return summary;
         };
+        let soft = SoftImplements::of(&file);
         let has = |tags: Option<&Vec<Annotation>>, d: &str| {
             tags.is_some_and(|t| t.iter().any(|a| a.descriptor.as_str() == d))
         };
@@ -951,6 +1058,9 @@ impl Walk<'_, '_> {
             } else if tagged(tags, OVERWRITE) {
                 member.role = Role::Overwrite;
                 member.selectors.push(own);
+                member
+                    .selectors
+                    .extend(soft.selectors(&method.name, &method.descriptor));
             } else if let Some(tag) = tags
                 .iter()
                 .find(|a| matches!(a.descriptor.as_str(), ACCESSOR | INVOKER))
@@ -989,6 +1099,9 @@ impl Walk<'_, '_> {
                 // @Unique, @Intrinsic and unannotated methods merge by name.
                 let _ = (UNIQUE, INTRINSIC);
                 member.selectors.push(own);
+                member
+                    .selectors
+                    .extend(soft.selectors(&method.name, &method.descriptor));
             }
             if let Some(reason) = unreadable {
                 member.effects.opaque.insert(format!(
@@ -1016,20 +1129,42 @@ impl Walk<'_, '_> {
     fn closure(&mut self, mixin: &str, start: Work) -> Effects {
         let mut effects = Effects::default();
         let mut seen = BTreeSet::new();
-        let mut queue = vec![start];
-        while let Some(work) = queue.pop() {
+        let mut queue = Queue::default();
+        queue.push(true, start);
+        loop {
+            let merged = !queue.merged.is_empty();
+            let Some(work) = queue.merged.pop().or_else(|| queue.other.pop()) else {
+                break;
+            };
             if !seen.insert(work.clone()) {
                 continue;
             }
             if seen.len() > MAX_CLOSURE {
-                effects
-                    .opaque
-                    .insert(format!("closure of {mixin} exceeds {MAX_CLOSURE} methods"));
+                effects.unread(
+                    merged,
+                    format!("closure of {mixin} exceeds {MAX_CLOSURE} methods"),
+                );
                 break;
             }
             self.method(mixin, &work, &mut effects, &mut queue);
         }
         effects
+    }
+
+    /// Whether `file` is the summarized Mixin or a class nested in it. javac
+    /// names a nested class after the Mixin. A renamed one still names its nest
+    /// host; one whose attributes are unreadable may be nested.
+    fn merged_code(&mut self, mixin: &str, file: &ClassFile) -> bool {
+        if merged_name(mixin, &file.name) {
+            return true;
+        }
+        if let Some(&known) = self.merged.get(&file.name) {
+            return known;
+        }
+        let nested = crate::field_access::nest_host_attribute(file)
+            .map_or(true, |host| host.as_deref() == Some(mixin));
+        self.merged.insert(file.name.clone(), nested);
+        nested
     }
 
     fn owner(mixin: &str, name: &str) -> Owner {
@@ -1041,67 +1176,67 @@ impl Walk<'_, '_> {
     }
 
     /// A mod class's static initializer, if it has one.
-    fn initialize(&mut self, class: &str, effects: &mut Effects, queue: &mut Vec<Work>) {
+    fn initialize(&mut self, mixin: &str, class: &str, effects: &mut Effects, queue: &mut Queue) {
         if game(class) || jdk(class) || !effects.initializes.insert(class.to_owned()) {
             return;
         }
         match self.class(class) {
             Some(file) => {
                 if file.method("<clinit>", "()V").is_some() {
-                    queue.push((class.to_owned(), "<clinit>".into(), "()V".into()));
+                    queue.push(
+                        self.merged_code(mixin, &file),
+                        (class.to_owned(), "<clinit>".into(), "()V".into()),
+                    );
                 }
                 // Initializing a class first initializes its superclass.
                 if !file.super_name.is_empty() && file.super_name != "java/lang/Object" {
                     let parent = file.super_name.clone();
-                    self.initialize(&parent, effects, queue);
+                    self.initialize(mixin, &parent, effects, queue);
                 }
             }
             None => {
-                effects
-                    .opaque
-                    .insert(format!("unresolved class {class} (initialization)"));
+                effects.unread(
+                    merged_name(mixin, class),
+                    format!("unresolved class {class} (initialization)"),
+                );
             }
         }
     }
 
-    fn method(&mut self, mixin: &str, work: &Work, effects: &mut Effects, queue: &mut Vec<Work>) {
+    fn method(&mut self, mixin: &str, work: &Work, effects: &mut Effects, queue: &mut Queue) {
         let (class, name, descriptor) = work;
         let Some(file) = self.class(class) else {
-            effects.opaque.insert(format!("unresolved class {class}"));
+            effects.unread(
+                merged_name(mixin, class),
+                format!("unresolved class {class}"),
+            );
             return;
         };
+        let merged = self.merged_code(mixin, &file);
         let Some(method) = file.method(name, descriptor) else {
-            effects
-                .opaque
-                .insert(format!("missing method {class}#{name}{descriptor}"));
+            effects.unread(merged, format!("missing method {class}#{name}{descriptor}"));
             return;
         };
         if method.access & 0x0100 != 0 {
             effects
                 .reflection
                 .insert(format!("native method {class}#{name}"));
-            effects
-                .opaque
-                .insert(format!("native method {class}#{name}{descriptor}"));
+            effects.unread(merged, format!("native method {class}#{name}{descriptor}"));
             return;
         }
         let Some(code) = method.code.as_deref() else {
-            effects
-                .opaque
-                .insert(format!("no code for {class}#{name}{descriptor}"));
+            effects.unread(merged, format!("no code for {class}#{name}{descriptor}"));
             return;
         };
         if name == "<init>" && class != mixin {
-            self.nested_created(mixin, &file, queue);
+            self.nested_created(mixin, &file, effects, queue);
         }
         let lists_fields = std::cell::OnceCell::new();
         let mut pc = 0usize;
         while pc < code.len() {
             let op = code[pc];
             let Some(len) = crate::reference_identity::instruction_length(code, pc) else {
-                effects
-                    .opaque
-                    .insert(format!("undecodable bytecode in {class}#{name}"));
+                effects.unread(merged, format!("undecodable bytecode in {class}#{name}"));
                 return;
             };
             let index = || {
@@ -1112,9 +1247,7 @@ impl Walk<'_, '_> {
                 0x4f..=0x56 => effects.array_stores = true,
                 0xb2..=0xb5 => {
                     let Some(field) = index().and_then(|i| file.field_ref_cached(i).ok()) else {
-                        effects
-                            .opaque
-                            .insert(format!("bad field ref in {class}#{name}"));
+                        effects.unread(merged, format!("bad field ref in {class}#{name}"));
                         return;
                     };
                     let key = FieldKey {
@@ -1129,14 +1262,12 @@ impl Walk<'_, '_> {
                     }
                     if matches!(op, 0xb2 | 0xb3) && field.owner != *class && field.owner != mixin {
                         let owner = field.owner.clone();
-                        self.initialize(&owner, effects, queue);
+                        self.initialize(mixin, &owner, effects, queue);
                     }
                 }
                 0xb6..=0xb9 => {
                     let Some(site) = index().and_then(|i| file.method_site(i).ok()) else {
-                        effects
-                            .opaque
-                            .insert(format!("bad method ref in {class}#{name}"));
+                        effects.unread(merged, format!("bad method ref in {class}#{name}"));
                         return;
                     };
                     let callee = site.method.clone();
@@ -1165,7 +1296,7 @@ impl Walk<'_, '_> {
                 }
                 0xba => {
                     let Some(i) = index() else {
-                        effects.opaque.insert(format!("bad indy in {class}#{name}"));
+                        effects.unread(merged, format!("bad indy in {class}#{name}"));
                         return;
                     };
                     self.dynamic(mixin, class, &file, i, effects, queue);
@@ -1176,7 +1307,7 @@ impl Walk<'_, '_> {
                             effects.instances.insert(new.clone());
                         }
                         if new != *class {
-                            self.initialize(&new, effects, queue);
+                            self.initialize(mixin, &new, effects, queue);
                         }
                     }
                 }
@@ -1217,41 +1348,60 @@ impl Walk<'_, '_> {
     /// touch the target's private state, and any of its methods may run once
     /// the instance reaches other code. A constructor also runs for `Inner::new`
     /// and for each superclass, so this sees those too; default methods of
-    /// nested interfaces are added here. Another mod class has no such access,
+    /// nested interfaces are added here. A lambda runs no constructor: `dynamic`
+    /// hands its interface types here. Another mod class has no such access,
     /// so its methods stay with [`Effects::instances`].
-    fn nested_created(&mut self, mixin: &str, file: &ClassFile, queue: &mut Vec<Work>) {
-        let prefix = format!("{mixin}$");
+    fn nested_created(
+        &mut self,
+        mixin: &str,
+        file: &ClassFile,
+        effects: &mut Effects,
+        queue: &mut Queue,
+    ) {
         let mut seen = BTreeSet::new();
         let mut types = vec![file.clone()];
         while let Some(file) = types.pop() {
-            // javac names a nested class after the Mixin. A renamed one still
-            // names its nest host; one whose attributes are unreadable may be.
-            let nested = file.name.starts_with(&prefix)
-                || crate::field_access::nest_host_attribute(&file)
-                    .map_or(true, |host| host.as_deref() == Some(mixin));
-            if !nested || !seen.insert(file.name.clone()) {
+            if !self.merged_code(mixin, &file) || !seen.insert(file.name.clone()) {
                 continue;
             }
-            queue.extend(
-                file.methods
-                    .iter()
-                    .filter(|m| !matches!(&*m.name, "<init>" | "<clinit>"))
-                    // Everything but an abstract method.
-                    .filter(|m| m.access & 0x0400 == 0)
-                    .map(|m| {
-                        (
-                            file.name.clone(),
-                            m.name.to_string(),
-                            m.descriptor.to_string(),
-                        )
-                    }),
-            );
+            for method in file
+                .methods
+                .iter()
+                .filter(|m| !matches!(&*m.name, "<init>" | "<clinit>"))
+                // Everything but an abstract method.
+                .filter(|m| m.access & 0x0400 == 0)
+            {
+                queue.push(
+                    true,
+                    (
+                        file.name.clone(),
+                        method.name.to_string(),
+                        method.descriptor.to_string(),
+                    ),
+                );
+            }
             for iface in &file.meta.interfaces {
-                if !game(iface) && !jdk(iface) {
-                    types.extend(self.class(iface));
-                }
+                types.extend(self.nested_interface(mixin, iface, effects));
             }
         }
+    }
+
+    /// A mod interface's class. One nested in the Mixin that cannot be read is
+    /// merged code left unread.
+    fn nested_interface(
+        &mut self,
+        mixin: &str,
+        name: &str,
+        effects: &mut Effects,
+    ) -> Option<ClassFile> {
+        if game(name) || jdk(name) {
+            return None;
+        }
+        let file = self.class(name);
+        if file.is_none() && merged_name(mixin, name) {
+            effects.unread(true, format!("unresolved class {name}"));
+        }
+        file
     }
 
     /// Whether a mod interface among `roots`, or any of their superinterfaces,
@@ -1285,7 +1435,7 @@ impl Walk<'_, '_> {
         op: u8,
         callee: &crate::MethodRef,
         effects: &mut Effects,
-        queue: &mut Vec<Work>,
+        queue: &mut Queue,
     ) {
         effects.calls.insert(CallKey {
             opcode: op,
@@ -1321,10 +1471,13 @@ impl Walk<'_, '_> {
             return;
         }
         let Some(file) = self.class(owner) else {
-            effects.opaque.insert(format!(
-                "unresolved class {owner} ({}{})",
-                callee.name, callee.descriptor
-            ));
+            effects.unread(
+                merged_name(mixin, owner),
+                format!(
+                    "unresolved class {owner} ({}{})",
+                    callee.name, callee.descriptor
+                ),
+            );
             return;
         };
         // Another Mixin's accessor or invoker interface stands for its target.
@@ -1384,7 +1537,7 @@ impl Walk<'_, '_> {
             return;
         }
         if op == 0xb8 {
-            self.initialize(owner, effects, queue);
+            self.initialize(mixin, owner, effects, queue);
         }
         // Resolve the declaring class (JVMS 5.4.3.3) through the superclass chain.
         let mut current = Some(file);
@@ -1420,11 +1573,14 @@ impl Walk<'_, '_> {
                     ));
                     return;
                 }
-                queue.push((
-                    declaring.name.clone(),
-                    callee.name.clone(),
-                    callee.descriptor.clone(),
-                ));
+                queue.push(
+                    self.merged_code(mixin, &declaring),
+                    (
+                        declaring.name.clone(),
+                        callee.name.clone(),
+                        callee.descriptor.clone(),
+                    ),
+                );
                 return;
             }
             hops += 1;
@@ -1463,7 +1619,8 @@ impl Walk<'_, '_> {
     /// The pinned call-site bootstraps, by what the JDK 25 source of each links;
     /// any other bootstrap is unknown code (reflective and incomplete).
     ///
-    /// * `LambdaMetafactory`: the implementation method, followed.
+    /// * `LambdaMetafactory`: the implementation method, followed, and the
+    ///   default methods of a function type nested in the Mixin.
     /// * `StringConcatFactory`: concatenates its arguments.
     /// * `SwitchBootstraps#typeSwitch` over `Class` and `String` labels: a
     ///   JDK-generated method of `instanceof` tests and `String.equals`. With an
@@ -1482,7 +1639,7 @@ impl Walk<'_, '_> {
         file: &ClassFile,
         index: u16,
         effects: &mut Effects,
-        queue: &mut Vec<Work>,
+        queue: &mut Queue,
     ) {
         let bootstrap = match file.pool.get(usize::from(index)) {
             Some(Cp::InvokeDynamic { bootstrap, .. }) => {
@@ -1511,9 +1668,29 @@ impl Walk<'_, '_> {
                         self.call(mixin, op, &target, effects, queue);
                     }
                     _ => {
-                        effects
-                            .opaque
-                            .insert(format!("unreadable lambda in {class}"));
+                        effects.unread(
+                            self.merged_code(mixin, file),
+                            format!("unreadable lambda in {class}"),
+                        );
+                    }
+                }
+                // The function's class implements the call site's type and, from
+                // `altMetafactory`, each marker interface its arguments name.
+                let site = file.invoke_dynamic_descriptor(index).unwrap_or_default();
+                let mut types: Vec<String> = crate::return_desc(&site)
+                    .strip_prefix('L')
+                    .and_then(|t| t.strip_suffix(';'))
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect();
+                for argument in bootstrap.iter().flat_map(|b| &b.arguments) {
+                    if matches!(file.pool.get(usize::from(*argument)), Some(Cp::Class(_))) {
+                        types.extend(crate::class_name(&file.pool, *argument));
+                    }
+                }
+                for name in types {
+                    if let Some(iface) = self.nested_interface(mixin, &name, effects) {
+                        self.nested_created(mixin, &iface, effects, queue);
                     }
                 }
             }
@@ -1529,9 +1706,10 @@ impl Walk<'_, '_> {
                     .insert(format!("invokedynamic bootstrap {}#{}", m.owner, m.name));
             }
             None => {
-                effects
-                    .opaque
-                    .insert(format!("unreadable invokedynamic in {class}"));
+                effects.unread(
+                    self.merged_code(mixin, file),
+                    format!("unreadable invokedynamic in {class}"),
+                );
             }
         }
     }
@@ -2305,7 +2483,12 @@ mod tests {
                        private void viaDefault(Object s, CallbackInfo ci) { Object o = new Impl(); }\n\
                        @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
                        private void outside(Object s, CallbackInfo ci) { Object o = new Other(); }\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                       private void viaLambda(Object s, CallbackInfo ci) { Fun f = () -> { }; f.run(this); }\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                       private void viaMarker(Object s, CallbackInfo ci) { Runnable f = (Runnable & Late) () -> { }; }\n\
                        interface Late { default void run(NestMixin m) { m.value = null; } }\n\
+                       interface Fun extends Late { void go(); }\n\
                        static class Impl implements Late { }\n\
                      }\n",
                 ),
@@ -2340,10 +2523,67 @@ mod tests {
                 assert!(effects.may_write("value", "Ljava/lang/Object;"), "{name}");
                 assert!(effects.instances.contains(created), "{name}");
             }
+            // Follow-up review P2-6: a lambda's class runs no constructor.
+            for name in ["viaLambda", "viaMarker"] {
+                let effects = &member(&s, name).effects;
+                assert!(effects.may_write("value", "Ljava/lang/Object;"), "{name}");
+                assert!(effects.merged_unread.is_empty(), "{name}");
+            }
             let outside = &member(&s, "outside").effects;
             assert!(outside.writes.is_empty(), "{:?}", outside.writes);
             assert!(outside.instances.contains("demo/Other"));
         }
+    }
+
+    /// Follow-up review P2-6: at the method bound the walk used to drop nested
+    /// methods still in its queue, and nothing told that from other mods' code
+    /// left unread. The Mixin's own code comes first now, and is flagged when
+    /// it is what the bound cut.
+    #[test]
+    fn review_p3_the_bound_cuts_other_code_before_merged_code() {
+        let chain: String = (0..600)
+            .map(|n| format!("static void m{n}() {{ m{}(); }} ", n + 1))
+            .collect();
+        let long =
+            format!("package demo; public class Long {{ {chain} static void m600() {{ }} }}");
+        let nested: String = (0..600).map(|n| format!("void n{n}() {{ }} ")).collect();
+        let source = format!(
+            "package demo;\n\
+             import org.spongepowered.asm.mixin.*;\n\
+             import org.spongepowered.asm.mixin.injection.*;\n\
+             import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+             @Mixin(net.minecraft.Target.class)\n\
+             public abstract class LongMixin {{\n\
+               @Shadow private Object value;\n\
+               @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+               private void others(Object s, CallbackInfo ci) {{ Object o = new Runnable() {{ public void run() {{ value = null; }} }}; Long.m0(); }}\n\
+               @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+               private void own(Object s, CallbackInfo ci) {{ Object o = new Object() {{ {nested} }}; }}\n\
+             }}\n"
+        );
+        let Some(classes) = compile(
+            "closure-bound",
+            &[("demo/Long.java", &long), ("demo/LongMixin.java", &source)],
+        ) else {
+            return;
+        };
+        let s = summary(&classes, "demo/LongMixin");
+        let others = &member(&s, "others").effects;
+        assert!(!others.complete());
+        assert!(
+            others.merged_unread.is_empty(),
+            "{:?}",
+            others.merged_unread
+        );
+        assert!(others.may_write("value", "Ljava/lang/Object;"));
+        assert!(!member(&s, "own").effects.merged_unread.is_empty());
+        assert!(!s.all_effects().merged_unread.is_empty());
+        // A nested class that cannot be read is merged code too.
+        let mut partial = classes.clone();
+        partial.retain(|name, _| !name.starts_with("demo/LongMixin$"));
+        let lookup = |name: &str| partial.get(name).filter(|f| !game(&f.name));
+        let again = summarize("demo/LongMixin", &lookup);
+        assert!(!member(&again, "others").effects.merged_unread.is_empty());
     }
 
     /// P3's follow-up F-2: only code that can reach a field or method the
