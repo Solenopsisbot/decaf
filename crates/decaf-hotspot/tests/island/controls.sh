@@ -15,11 +15,14 @@
 #    nothing; since I2 it is OPEN with no reason at all), its key must differ from the real
 #    inputs' key, and every line of the routing replay must count (a CLOSED island answers nothing).
 #  - the uncertain controls: PARTIAL, and still no wrong answer.
+#  - launch: the launch's own steps and caches (LaunchHarness).
 # Prints one line per check and exits 0 only when all pass. Skips (exit 0) without the game jar,
 # as run.sh does.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=${1:?usage: controls.sh <work dir>}
+. "$here/workdir.sh"
+outside_git "$work" || exit 2
 out=$(bash "$here/run.sh" "$work" none 2>&1)
 if grep -q "island check skipped" <<<"$out"; then echo "$out"; exit 0; fi
 fail=0
@@ -119,6 +122,66 @@ if grep -q "status=OPEN key=$key" <<<"$gout"; then
 else
   echo "FAIL shared graph: $(grep '^reason' "$base.island" | head -1 | cut -c1-300)"; fail=1
 fi
+# Optional (ISLAND_CHECK_FILTER=1): read every file the pack pass's raw filter skips as well. None may matter.
+if [ -n "${ISLAND_CHECK_FILTER:-}" ]; then
+  gout=$(ISLAND_PROPS="-Ddecaf.island.checkFilter=true" bash "$here/run.sh" "$work" none 2>&1)
+  gsaid=$(grep '^pack filter ' "$base.island")
+  if grep -q "status=OPEN key=$key" <<<"$gout" && [[ "$gsaid" =~ skipped\ [1-9][0-9]*,\ 0\ missed$ ]]; then
+    echo "EXACT: $gsaid"
+  else
+    echo "FAIL pack filter: [$gsaid] $(grep '^reason' "$base.island" | head -1 | cut -c1-300)"; fail=1
+  fi
+fi
+
+# The launch's own steps and caches (LaunchHarness; I2 round 5's review): a cold start stores the
+# island and a warm one uses it, with the plain run's answers, though the two weavers run in
+# different modes.
+cache=$work/launch-cache; rm -rf "$cache"
+plain_route=$(ISLAND_PROPS="" bash "$here/run.sh" "$work" none >/dev/null 2>&1; sha256sum < "$base.route")
+summary=$work/run-launch/island.summary
+launch() { # properties; prints: reported status, answers as the plain run's (same) or all counted, stored files
+  local o route
+  o=$(ISLAND_PROPS="$1" bash "$here/run.sh" "$work" launch 2>&1)
+  route=$(grep -o 'ROUTE-REPLAY [A-Z-]*' <<<"$o" | cut -d' ' -f2)
+  [ "$(sha256sum < "$work/run-launch/island.route")" = "$plain_route" ] && route=same
+  echo "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["status"], "cached" if s.get("cached") else "built", s.get("stored_classes", 0) > 0)' "$summary") $route files=$(ls "$cache/classes" 2>/dev/null | wc -l)"
+}
+expect() { # what, wanted, got, a regular expression the summary's reasons must match
+  if [ "$2" = "$3" ] && grep -qE "${4:-.}" "$summary"; then
+    echo "ok launch $1: $3${4:+; $(grep -oE "$4" "$summary" | head -1)}" | cut -c1-260
+  else
+    echo "FAIL launch $1: [$3], want [$2${4:+ and $4}]: $(cut -c1-300 "$summary")"; fail=1
+  fi
+}
+expect cold "OPEN built True same files=1" "$(launch "")"
+expect warm "OPEN cached True same files=1" "$(launch "")"
+cp -r "$cache/classes" "$work/launch-stored"
+again() { rm -rf "$cache/classes"; cp -r "$work/launch-stored" "$cache/classes"; }
+# A plugin decided otherwise under the same key (here, the host's answer; decision.sh has a real
+# plugin): an island class, a slice, a guard field's class and a mod class the island reaches. The
+# island closes for that launch, every call counts, and the file goes.
+for c in 'net.minecraft.world.phys.shapes.Shapes' 'net.minecraft.world.level.block.Block' 'net.minecraft.util.Util' \
+    'net.minecraft.SharedConstants' 'net.caffeinemc.mods.lithium.common.shapes.VoxelShapeSimpleCube'; do
+  again
+  expect "decides $c" "CLOSED built False ALL-COUNTED files=0" "$(launch "-Dlaunch.decides=$c=control.Mixin")" \
+      "Mixin selected otherwise than when the stored island was built: now .host ${c//./\\.} [^]]*control\.Mixin"
+done
+expect "after a refusal" "OPEN built True same files=1" "$(launch "")"
+# A jar replaced after it was hashed: the stored island is not used, and keeps its file.
+expect "changed jar, warm" "CLOSED built False ALL-COUNTED files=1" "$(launch "-Dlaunch.touch=true")" 'a file of the launch changed after it was hashed'
+# Cold: the island answers, and nothing is kept.
+rm -rf "$cache"
+expect "changed jar, cold" "OPEN built False same files=0" "$(launch "-Dlaunch.touch=true")"
+[ -z "$(ls "$cache/outcomes" "$cache/entries" 2>/dev/null)" ] || { echo "FAIL launch changed jar, cold: an outcome or entry was kept"; fail=1; }
+# An OutOfMemoryError while storing costs the file, not the launch or the island.
+rm -rf "$cache"
+expect "storing fails" "OPEN built False same files=0" "$(launch "-Dlaunch.storing=oom")"
+# A class path directory no key covers: nothing is cached.
+rm -rf "$cache"; mkdir -p "$work/foreign-classes"
+expect "class path directory" "OPEN built False same files=0" "$(LAUNCH_EXTRA_CP=$work/foreign-classes launch "")"
+[ -z "$(ls "$cache/outcomes" "$cache/entries" 2>/dev/null)" ] || { echo "FAIL launch class path directory: something was cached"; fail=1; }
+rm -rf "$cache" "$work/launch-stored" "$work/foreign-classes"
+
 # The controls compare their reasons with the plain run's report.
 bash "$here/run.sh" "$work" none >/dev/null 2>&1
 

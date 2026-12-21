@@ -523,8 +523,8 @@ with the names it takes from its parent. The next start with the same key:
    or used;
 2. checks the file's SHA-256 over all of it. A damaged file, another format or another key is a miss;
 3. opens Mixin **without island mode**, exactly as a launch without an island;
-4. after Mixin's selection, compares `Bridge.islandSelection` with the stored selection and asks
-   whether the selection ran a counted call. On any difference the island is CLOSED for this
+4. after Mixin's selection, compares it with the stored one (`Selections`, below) and asks
+   whether it ran a counted call. On any difference the island is CLOSED for this
    launch and the file is dropped, so the next start builds again;
 5. defines the stored bytes (`StoredIsland.Loader`) and reports the same status, key and entries.
 
@@ -535,7 +535,33 @@ the built loader treats a class that was not there when it was sealed the same w
 differs from a cold start: the launch's own Mixin has not woven the island's classes, so its
 internal class state is that of a launch without an island. That state is the one every closed or
 undeclared launch has, and on the 198 the counts, registrations, failures and entrypoint results of
-a cold and a warm start are identical. The cache keeps the newest three islands.
+a cold and a warm start are identical. The cache keeps the newest three islands and deletes the
+temporary files of writers that died.
+
+**What the selection check compares** (`Selections`; the round-5 review's P2-1). Equal keys do not
+prove an equal selection: a config plugin may decide by something no file holds, the date for
+one. So the launch compares everything the build decided by Mixins with: its own classes, the slices
+(`Block`, `Util`), the guard fields' classes (`SharedConstants`) and the mod classes the island
+reaches. The rows hold the host's selection on each, the weaver's on the mod classes, the
+Mixins left out of the weave, the uncertain marks, and one digest of every Mixin that applies on this
+side with its targets (a Mixin a plugin adds anywhere decides whether the pack pass may skip its
+class). The build's weaver runs in island mode and a warm start's does not, so the rows are
+written to be the same in both: a Mixin that targets island classes and others is
+"left out" in both, and the weaver's uncertain marks are not compared on the classes only the
+island-mode weaver weaves. On the 198 a cold and a warm start give equal rows.
+
+*The one gap* is a listed Mixin on an island class whose config has a plugin: a warm start's Mixin
+never asks that plugin, and the host answers from its own sessions, not from the launch's
+plugins, until M1's decisions reach it. Until then such an island is not stored at all
+(`Selections.decidedByPlugin`; the summary's `not_stored` says so), so every start builds it, and the
+build compares the weave itself. `tests/island/decision.sh` runs a real plugin that changes its mind
+by the clock.
+
+**What else keeps an island out of the cache**: a file of the key whose size, time or file id changed
+between its hash and the end of the build (`LaunchIsland.unchanged`; a warm start with such a file
+closes the island and keeps the stored one), and a class-path directory that is not the
+launch's own shim overlay, which no key covers. A failure while storing, an `OutOfMemoryError`
+too, loses only the file: the island is installed and reported before that.
 
 **The cold build.** Its two long passes now read less:
 
@@ -718,6 +744,14 @@ On the 198 the three island classes the weaver may still be unsure of (`Compound
   shared entry graph. `IslandSelfTest` checks the cache files (damage, another key, another
   selection), the raw filter and the parallel reader, and
   `loader::island::tests` the host's file hashes.
+- The round-5 review's fixes (round 6): `controls.sh` also runs the launch's own steps
+  (`LaunchHarness`: `LaunchIsland.declare`, `prepare` and `build` around the real weaver, with the
+  host's three natives stubbed), so the parallel reader and `useStored` run on the pack too. Cold
+  and warm must answer as the plain harness; one more Mixin on `Shapes`, `Block`, `Util`,
+  `SharedConstants` or a reached mod class must close the warm start and drop the file; a jar that
+  changed, a failed store and a foreign class-path directory must store nothing. With
+  `ISLAND_CHECK_FILTER=1` it reads every file `PackFilter` skips as well (194,031 of 198,185 on the pack):
+  none may matter. `decision.sh` does the changed decision in real launches of the binary.
 - The I1+I2 review's fixes (round 4): `controls.sh` runs `noshims` (a parent that is no launch's),
   `innerjar` (no authlib anywhere), `pluginwrite` (a class beside a config's Mixins writes the guard
   field), `uncertainbox`, `uncertaingame` and `uncertainmod`, and checks that a second weave of each

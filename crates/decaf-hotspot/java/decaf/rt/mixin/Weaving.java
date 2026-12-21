@@ -173,6 +173,19 @@ public interface Weaving {
         return true;
     }
 
+    /** Every class {@link #uncertain} is true for now (binary names, a copy), or null when unknown. */
+    default java.util.Set<String> uncertainNames() {
+        return null;
+    }
+
+    /**
+     * Every Mixin that applies on this side, woven or not, with its targets ({@link #auditRows}
+     * without reading the Mixins' own classes), or null before selection succeeded.
+     */
+    default Map<String, java.util.List<String>> audited() {
+        return null;
+    }
+
     /** Whether selection itself ran a counted call (every target uncertain). */
     default boolean selectionCounted() {
         return true;

@@ -69,6 +69,8 @@ public final class IslandSelfTest {
             reach();
             arrays();
             launchJar();
+            selections();
+            keepsNoClass();
             pack();
         } catch (Throwable e) {
             System.out.println("ISLAND-SELFTEST FAILED after " + checks + " checks: " + e);
@@ -512,15 +514,14 @@ public final class IslandSelfTest {
         StoredIsland.collect(built, List.of("g.Uses", "g.Spoils", "g.Absent"), classes, parents);
         check(classes.keySet().equals(Set.of("g.Uses", "g.Spoils", "g.Unsure", "lib.L")), "what the seeds reach: " + classes.keySet());
         check(parents.contains("java.lang.Object") && !parents.contains("g.Absent"), "the parent's names: " + parents);
-        Map<String, Set<String>> selection = Map.of("g.Uses", Set.of("m.B", "m.A"), "g.Spoils", Set.of());
         StoredIsland made = new StoredIsland("PARTIAL", "island-key", List.of("a reason"), List.of("g.Spoils", "g.Uses"),
-                List.of("g/Uses.nI"), List.of(), StoredIsland.selectionRows(selection), classes, parents);
+                List.of("g.Slice"), List.of("g/Uses.nI"), List.of(), List.of("host g.Uses m.A"), classes, parents);
         String key = "a".repeat(64), other = "b".repeat(64);
         check(StoredIsland.load(cache, key) == null, "nothing stored yet");
         made.store(cache, key);
         StoredIsland read = StoredIsland.load(cache, key);
         check(read != null && read.status.equals("PARTIAL") && read.islandKey.equals("island-key") && read.reasons.equals(made.reasons)
-                && read.islandClasses.equals(made.islandClasses) && read.open.equals(made.open) && read.selection.equals(made.selection)
+                && read.islandClasses.equals(made.islandClasses) && read.watched.equals(made.watched) && read.open.equals(made.open) && read.selection.equals(made.selection)
                 && read.classCount() == 4, "a stored island reads back as written");
 
         ClassLoader loader = read.loader(IslandSelfTest.class.getClassLoader());
@@ -563,15 +564,8 @@ public final class IslandSelfTest {
         }
         check(StoredIsland.decode(key, java.util.Arrays.copyOf(file, file.length - 5)) == null && StoredIsland.decode(key, new byte[3]) == null,
                 "a cut file is a miss");
-        StoredIsland closed = new StoredIsland("CLOSED", "k", List.of(), List.of(), List.of(), List.of(), List.of(), Map.of(), Set.of());
+        StoredIsland closed = new StoredIsland("CLOSED", "k", List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), Map.of(), Set.of());
         check(StoredIsland.decode(key, closed.encode(key)) == null, "a CLOSED island is never served");
-
-        check(read.refusal(weaver(false, null), selection) == null, "the same selection may use it");
-        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A"), "g.Spoils", Set.of())) != null, "a Mixin fewer refuses it");
-        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A", "m.B"), "g.Spoils", Set.of("m.C"))) != null, "a Mixin more refuses it");
-        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A", "m.B"))) != null, "a class fewer refuses it");
-        check(read.refusal(weaver(true, null), selection) != null, "a counted selection refuses it");
-        check(read.refusal(weaver(false, "broken"), selection) != null && read.refusal(null, selection) != null, "no working weaver refuses it");
 
         // Old files go; the one just written stays.
         for (int i = 0; i < 5; i++) {
@@ -579,22 +573,114 @@ public final class IslandSelfTest {
             Files.write(f, new byte[] {1});
             f.toFile().setLastModified(1_000_000L * (i + 1));
         }
+        // So does what a writer that died left behind; another server's write in progress stays.
+        for (String tmp : List.of("dead.bin1.tmp", "live.bin2.tmp")) Files.write(cache.resolve("classes").resolve(tmp), new byte[] {1});
+        cache.resolve("classes").resolve("dead.bin1.tmp").toFile().setLastModified(System.currentTimeMillis() - 7_200_000);
         made.store(cache, other);
         try (var files = Files.list(cache.resolve("classes"))) {
             Set<String> left = new TreeSet<>(files.map(f -> f.getFileName().toString()).toList());
-            check(left.equals(Set.of(other + ".bin", key + ".bin", "4.bin")), "old stored islands are deleted: " + left);
+            check(left.equals(Set.of(other + ".bin", key + ".bin", "4.bin", "live.bin2.tmp")), "old stored islands and abandoned writes are deleted: " + left);
         }
         StoredIsland.drop(cache, other);
         check(StoredIsland.load(cache, other) == null && StoredIsland.load(cache, key) != null, "a refused island's file is dropped");
     }
 
-    static decaf.rt.mixin.Weaving weaver(boolean counted, String failure) {
-        return (decaf.rt.mixin.Weaving) java.lang.reflect.Proxy.newProxyInstance(IslandSelfTest.class.getClassLoader(),
-                new Class<?>[] {decaf.rt.mixin.Weaving.class}, (p, m, a) -> switch (m.getName()) {
-                    case "selectionCounted" -> counted;
-                    case "failure" -> failure;
-                    default -> throw new AssertionError(m);
-                });
+    /**
+     * What a launch may differ in from the one that built its stored island ({@link Selections}). The
+     * island is {@code g.Uses} and {@code g.Spoils}; the build also read {@code g.Slice} and mod
+     * class {@code m.Reached}. {@code m.Mixed} targets both sides: the build's weaver, in island
+     * mode, wove it, and a warm start's leaves it out, which is no difference.
+     */
+    static void selections() throws Exception {
+        Map<String, List<String>> audited = Map.of("m.A", List.of("g/Uses"), "m.Mixed", List.of("g/Uses", "m/Reached"),
+                "m.R", List.of("m/Reached"), "m.S", List.of("g/Slice", "g/Elsewhere"));
+        Map<String, List<String>> left = Map.of("m.S", List.of("g/Slice", "g/Elsewhere"));
+        var built = new Weaver(false, null, Map.of("g.Uses", Set.of("m.A", "m.Mixed"), "m.Reached", Set.of("m.R", "m.Mixed")), left, Set.of(), audited);
+        Map<String, List<String>> warmLeft = Map.of("m.S", List.of("g/Slice", "g/Elsewhere"), "m.A", List.of("g/Uses"),
+                "m.Mixed", List.of("g/Uses", "m/Reached"));
+        Map<String, Set<String>> warmKept = Map.of("m.Reached", Set.of("m.R"));
+        Set<String> warmUncertain = Set.of("m.Reached", "m.Unrelated");
+        var warm = new Weaver(false, null, warmKept, warmLeft, warmUncertain, audited);
+        Map<String, Set<String>> host = Map.of("g.Uses", Set.of("m.A", "m.Mixed"), "g.Spoils", Set.of(), "g.Slice", Set.of("m.S"),
+                "m.Reached", Set.of("m.R", "m.Mixed"));
+        List<String> own = List.of("g.Spoils", "g.Uses"), watched = List.of("g.Slice", "m.Reached");
+        StoredIsland made = new StoredIsland("OPEN", "k", List.of(), own, watched, List.of(), List.of(),
+                Selections.read(built.proxy()).rows(own, watched, host), Map.of(), Set.of());
+        check(made.refusal(warm.proxy(), n -> host) == null, "the same selection may use it: " + made.refusal(warm.proxy(), n -> host));
+        check(StoredIsland.decode("k", made.encode("k")).refusal(warm.proxy(), n -> host) == null, "and so may the file read back");
+        Set<String> asked = new TreeSet<>();
+        made.refusal(warm.proxy(), n -> { asked.addAll(n); return host; });
+        check(asked.equals(Set.of("g.Spoils", "g.Uses", "g.Slice", "m.Reached")), "the host is asked for every class the build read: " + asked);
+
+        check(Selections.read(warm.proxy()).decidedByPlugin(Set.copyOf(own)) == null
+                && "m.S".equals(Selections.read(warm.proxy()).decidedByPlugin(Set.of("g.Slice"))), "the Mixin a plugin decides on the island's classes");
+
+        // The host's answer, for an island class, a slice, a guard's class or a mod class.
+        for (String name : host.keySet()) {
+            Map<String, Set<String>> more = new java.util.TreeMap<>(host), fewer = new java.util.TreeMap<>(host);
+            more.put(name, Set.of("m.New"));
+            fewer.remove(name);
+            check(made.refusal(warm.proxy(), n -> more) != null, "another Mixin on " + name + " refuses it");
+            check(made.refusal(warm.proxy(), n -> fewer) != null, "no answer for " + name + " refuses it");
+        }
+        check(made.refusal(new Weaver(false, null, Map.of("m.Reached", Set.of()), warmLeft, warmUncertain, audited).proxy(), n -> host) != null,
+                "a Mixin the weaver no longer weaves into a reached mod class refuses it");
+        Map<String, List<String>> moreLeft = new java.util.TreeMap<>(warmLeft);
+        moreLeft.put("m.R", List.of("m/Reached"));
+        check(made.refusal(new Weaver(false, null, warmKept, moreLeft, warmUncertain, audited).proxy(), n -> host) != null, "a Mixin now left out refuses it");
+        check(made.refusal(new Weaver(false, null, warmKept, warmLeft, Set.of("m.Reached", "g.Slice"), audited).proxy(), n -> host) != null,
+                "an uncertain slice refuses it");
+        var unsure = new Weaver(false, null, built.kept(), left, Set.of("g.Spoils"), audited); // a PARTIAL island's build
+        check(Selections.read(unsure.proxy()).rows(own, watched, host).equals(made.selection), "only an island-mode weaver marks an island class");
+        Map<String, List<String>> moreAudited = new java.util.TreeMap<>(audited);
+        moreAudited.put("m.Late", List.of("g/Elsewhere"));
+        check(made.refusal(new Weaver(false, null, warmKept, warmLeft, warmUncertain, moreAudited).proxy(), n -> host) != null,
+                "a Mixin a plugin added anywhere refuses it: the pack pass judged without it");
+        check(made.refusal(new Weaver(true, null, warmKept, warmLeft, warmUncertain, audited).proxy(), n -> host) != null, "a counted selection refuses it");
+        check(made.refusal(new Weaver(false, "broken", warmKept, warmLeft, warmUncertain, audited).proxy(), n -> host) != null
+                && made.refusal(null, n -> host) != null, "no working weaver refuses it");
+        boolean unknown = false;
+        try {
+            made.refusal(new Weaver(false, null, warmKept, warmLeft, null, audited).proxy(), n -> host);
+        } catch (IllegalStateException e) {
+            unknown = true; // LaunchIsland closes the island on it
+        }
+        check(unknown, "a weaver that cannot say is no equal selection");
+    }
+
+    /**
+     * No analysis that ran above left a parsed class in a static map: a method keeps its whole
+     * class, so even a weak map would hold every class of the pack for the server's life.
+     */
+    static void keepsNoClass() throws Exception {
+        for (Class<?> c : List.of(EdgeScan.class, EntryReach.class, Methods.class, Island.class)) {
+            for (var f : c.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !Map.class.isAssignableFrom(f.getType())) continue;
+                f.setAccessible(true);
+                for (Object k : ((Map<?, ?>) f.get(null)).keySet()) {
+                    check(!(k instanceof java.lang.classfile.ClassModel), c.getSimpleName() + "." + f.getName() + " keeps parsed classes");
+                }
+            }
+        }
+        checks++;
+    }
+
+    /** A weaver with these answers and no others. */
+    record Weaver(boolean counted, String failure, Map<String, Set<String>> kept, Map<String, List<String>> left, Set<String> uncertain,
+            Map<String, List<String>> audited) {
+        decaf.rt.mixin.Weaving proxy() {
+            return (decaf.rt.mixin.Weaving) java.lang.reflect.Proxy.newProxyInstance(IslandSelfTest.class.getClassLoader(),
+                    new Class<?>[] {decaf.rt.mixin.Weaving.class}, (p, m, a) -> switch (m.getName()) {
+                        case "selectionCounted" -> counted;
+                        case "failure" -> failure;
+                        case "selectedOn" -> kept;
+                        case "leftOutOn" -> left;
+                        case "uncertainNames" -> uncertain;
+                        case "audited" -> audited;
+                        case "plugins" -> Map.of("m.S", "m.Plugin", "m.R", "m.Plugin");
+                        default -> throw new AssertionError(m);
+                    });
+        }
     }
 
     // ---- the pack pass (round 5) ----
@@ -618,6 +704,15 @@ public final class IslandSelfTest {
         check(f.keeps("a.jar!x.json", "{\"c\":\"net.reached.A\"}".getBytes()) && !f.keeps("a.jar!x.json", "{\"c\":\"net.reach.A\"}".getBytes()),
                 "a resource is read when it names a reached package");
         check(new PackFilter(Set.of("a/"), Set.of(), Set.of()).keeps("a.jar!x.json", new byte[0]), "a text too short to look for keeps every file");
+        // A class file spells an emoji or a NUL otherwise than UTF-8: this cannot look for either.
+        String emoji = "net/\uD83D\uDE00/";
+        byte[] names = cls("p.X", b -> method(b, "m", false, c -> { c.ldc(emoji + "A").pop(); c.return_(); }));
+        check(new PackFilter(Set.of(emoji), Set.of(), Set.of()).keeps("a.jar!p/X.class", names)
+                && new PackFilter(Set.of(), Set.of("GU\0ARD"), Set.of()).keeps("a.jar!p/X.class", new byte[0])
+                && new PackFilter(Set.of(), Set.of(), Set.of(emoji + "B")).keeps("a.jar!p/X.class", names), "a class naming an emoji package is read");
+
+        var confinement = new Confinement(Set.of(emoji + "A", "net/plain/A"));
+        check(!confinement.confined(emoji + "A") && confinement.confined("net/plain/A"), "a class whose name is not ASCII is never confined");
 
         Path dir = Files.createTempDirectory("decaf-island-pack");
         List<Path> jars = new java.util.ArrayList<>();

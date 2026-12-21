@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.Function;
 
 /**
  * I2 round 5: a finished island as an earlier launch built it, so that a warm start weaves
@@ -45,7 +46,7 @@ import java.util.TreeSet;
  * not there when the island was sealed.
  */
 public final class StoredIsland {
-    private static final String FORMAT = "decaf island classes 1";
+    private static final String FORMAT = "decaf island classes 2";
     /** How many launches' islands a player's cache keeps (a few MB each): the newest ones. */
     private static final int KEEP = 3;
     private static final ClassFile CF = ClassFile.of();
@@ -58,19 +59,22 @@ public final class StoredIsland {
     final List<String> reasons;
     /** The island's declared classes (binary names), for the host's report. */
     final List<String> islandClasses;
+    /** The classes outside the island whose Mixins the build decided by too ({@link Selections#watched}). */
+    final List<String> watched;
     final List<String> open;
     final List<String> arrays;
-    /** The selection the build was checked against ({@link #selectionRows}). */
+    /** The selection the build was checked against ({@link Selections#rows}, over {@link #islandClasses} and {@link #watched}). */
     final List<String> selection;
     private final Map<String, Stored> classes;
     private final Set<String> parents;
 
-    StoredIsland(String status, String islandKey, List<String> reasons, List<String> islandClasses, List<String> open,
-            List<String> arrays, List<String> selection, Map<String, Stored> classes, Set<String> parents) {
+    StoredIsland(String status, String islandKey, List<String> reasons, List<String> islandClasses, List<String> watched,
+            List<String> open, List<String> arrays, List<String> selection, Map<String, Stored> classes, Set<String> parents) {
         this.status = status;
         this.islandKey = islandKey;
         this.reasons = reasons;
         this.islandClasses = islandClasses;
+        this.watched = watched;
         this.open = open;
         this.arrays = arrays;
         this.selection = selection;
@@ -78,19 +82,13 @@ public final class StoredIsland {
         this.parents = parents;
     }
 
-    /** {@code Bridge.islandSelection}'s answer as it is stored and compared: one sorted row per class. */
-    static List<String> selectionRows(Map<String, Set<String>> selection) {
-        List<String> rows = new ArrayList<>();
-        new TreeMap<>(selection).forEach((name, mixins) -> rows.add(name + " " + String.join(",", new TreeSet<>(mixins))));
-        return rows;
-    }
-
     /**
      * The built island {@code from} as it would be stored, or null when it is CLOSED. Its loader is
      * sealed ({@code Island.build} is over), so what {@link IslandLoader#settled} answers for a
-     * name now is what the JVM would get for it.
+     * name now is what the JVM would get for it. {@code selection}: {@link Selections#rows} over
+     * its classes and {@code watched}.
      */
-    static StoredIsland of(Island from, Map<String, Set<String>> selection) {
+    static StoredIsland of(Island from, Set<String> watched, List<String> selection) {
         if (from.status() == Island.Status.CLOSED) return null;
         Set<String> seeds = new TreeSet<>(from.set().classes);
         seeds.addAll(from.set().slices.keySet());
@@ -99,7 +97,7 @@ public final class StoredIsland {
         Set<String> parents = new TreeSet<>();
         collect(from.loader(), seeds, classes, parents);
         return new StoredIsland(from.status().name(), from.key(), from.reasons(), List.copyOf(new TreeSet<>(from.set().classes)),
-                List.copyOf(from.openEntries()), List.copyOf(from.arrayEntries()), selectionRows(selection), classes, parents);
+                List.copyOf(watched), List.copyOf(from.openEntries()), List.copyOf(from.arrayEntries()), selection, classes, parents);
     }
 
     /**
@@ -135,18 +133,17 @@ public final class StoredIsland {
 
     /**
      * Why this launch may not use the stored island, or null when it may: Mixin's selection is over
-     * and must be the one the island was built with, with no counted call in it.
+     * and must be the one the island was built with, with no counted call in it. {@code host}
+     * answers {@code Bridge.islandSelection} for the names given.
      */
-    String refusal(Weaving weaving, Map<String, Set<String>> selectionNow) {
+    String refusal(Weaving weaving, Function<Collection<String>, Map<String, Set<String>>> host) {
         if (weaving == null) return "no Mixin weaver in this launch";
         if (weaving.failure() != null) return "Mixin weaver failed: " + weaving.failure();
         if (weaving.selectionCounted()) return "Mixin selection ran a counted call: every target is uncertain";
-        List<String> now = selectionRows(selectionNow);
-        if (now.equals(selection)) return null;
-        List<String> differ = new ArrayList<>(now);
-        differ.removeAll(selection);
-        return "Mixin selected otherwise than when the stored island was built: "
-                + (differ.isEmpty() ? "fewer classes" : differ.get(0));
+        Set<String> names = new TreeSet<>(islandClasses);
+        names.addAll(watched);
+        String differs = Selections.difference(selection, Selections.read(weaving).rows(islandClasses, watched, host.apply(names)));
+        return differs == null ? null : "Mixin selected otherwise than when the stored island was built: " + differs;
     }
 
     int classCount() {
@@ -200,7 +197,7 @@ public final class StoredIsland {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(1 << 20);
         DataOutputStream out = new DataOutputStream(bytes);
         for (String s : List.of(FORMAT, key, status, islandKey)) text(out, s);
-        for (Collection<String> list : List.of(reasons, islandClasses, open, arrays, selection, parents)) {
+        for (Collection<String> list : List.of(reasons, islandClasses, watched, open, arrays, selection, parents)) {
             out.writeInt(list.size());
             for (String s : list) text(out, s);
         }
@@ -224,7 +221,7 @@ public final class StoredIsland {
             String status = text(in), islandKey = text(in);
             if (!status.equals("OPEN") && !status.equals("PARTIAL")) return null;
             List<List<String>> lists = new ArrayList<>();
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < 7; i++) {
                 int n = in.readInt();
                 List<String> list = new ArrayList<>();
                 for (int j = 0; j < n; j++) list.add(text(in));
@@ -234,7 +231,7 @@ public final class StoredIsland {
             for (int n = in.readInt(); n > 0; n--) classes.put(text(in), new Stored(text(in), block(in)));
             if (in.available() != 0) return null;
             return new StoredIsland(status, islandKey, lists.get(0), lists.get(1), lists.get(2), lists.get(3), lists.get(4),
-                    classes, Set.copyOf(lists.get(5)));
+                    lists.get(5), classes, Set.copyOf(lists.get(6)));
         } catch (IOException | RuntimeException e) {
             return null; // the hash matched, so only another version's layout gets here
         }

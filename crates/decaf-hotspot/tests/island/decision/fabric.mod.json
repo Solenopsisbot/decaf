@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "decision",
+  "version": "1.0.0",
+  "entrypoints": {"main": ["decisionmod.Main"]},
+  "mixins": ["decision.mixins.json"]
+}

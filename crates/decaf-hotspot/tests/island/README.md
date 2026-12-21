@@ -19,9 +19,12 @@ Mojang's code, so:
   "services": the only hit should be the mod name `org_redlance_common-utils_services`.
 
 Extracted game classes and woven exports are deleted as soon as they are read: `ref.sh` deletes
-Mixin's export, Fabric's remap cache and the libraries it unpacks when it exits. The only lasting
-copy is `<work>/cache/server-<sha>.jar`, the inner jar that run.sh copies out of the bundler, and
-deleting the work dir removes it.
+Mixin's export, Fabric's remap cache and the libraries it unpacks when it exits. Two kinds of lasting
+copy stay in the work dir, and deleting it removes both: the inner jar that run.sh copies out of the
+bundler (`<work>/cache/server-<sha>.jar`, and one in `<work>/launch-cache`), and the stored islands
+(`<work>/stored/classes/*.bin`, `<work>/launch-cache/classes/*.bin`), which are **woven game
+classes**. So every script refuses a work dir inside a git worktree, whatever that ignores: a commit,
+or an upload of the tree, would take them. `.gitignore` covers `classes/*.bin` as well.
 
 ## Inputs
 
@@ -40,6 +43,7 @@ deleting the work dir removes it.
 tests/island/run.sh <work> [control]   # Decaf's island on the pack (harness, no Rust host)
 tests/island/ref.sh <work> <name>      # the same oracle inside a real Fabric Loader launch
 tests/island/controls.sh <work>        # run.sh none + every control, with the pinned answers
+tests/island/decision.sh <work>        # a plugin changes its mind between real launches of the binary
 ```
 
 - **run.sh** compiles Decaf's runtime, rewrites its natives (`harness/tools/Denative.java`:
@@ -68,7 +72,10 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
   `-Ddecaf.island.checkReach=true` judges every entry alone as well as on the shared graph. Then it runs each control. Under I1 the real 198 run was
   itself CLOSED, by the neighbour rule; since I2's per-entry rule it is OPEN with no reason, but
   a control must still close for a reason of its own, and every line of its routing replay must
-  count. The
+  count. (I2 round 6) `run.sh <work> launch` goes through the launch's own steps and caches instead
+  (`harness/islandharness/LaunchHarness.java`, with `HostStub` for the host); controls.sh runs it cold,
+  warm, and with a changed selection, a changed jar, a failed store and a foreign class-path
+  directory. `ISLAND_CHECK_FILTER=1` adds the pack filter's check against every file it skips. The
   harness's launch key covers the pack's jars and every entry it serves in their place (the
   filtered config documents, a control's patched class), as a changed jar changes a launch's key. Each
   control must instead close the island for **its own** reason, one the real inputs do not
@@ -96,6 +103,11 @@ Two more leave the island PARTIAL, and no answer may be wrong: `uncertaingame` (
 `NbtAccounter`, `ExtraCodecs$TagOrElementLocation` uncertain: the replay is as exact as without) and
 `uncertainmod` (lithium's `VoxelShapeSimpleCube` uncertain: `Shapes`' initializer makes one, so
 every call counts).
+
+**decision.sh** needs a linked `decaf-hotspot` and its runtime jar. It builds a mod whose config
+plugin decides by the clock, starts the binary before and after the moment, and expects the island to
+close when the decision changed. Its header says what waits for M1's decisions
+(`HOST_DECISIONS=1`).
 
 ## What is committed, and where it came from
 

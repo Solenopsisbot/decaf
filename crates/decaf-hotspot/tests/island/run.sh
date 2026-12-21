@@ -6,7 +6,8 @@
 # control: none (default), nomixin, nolithium, nocreativecore, notweaker, badjar, noconfig,
 # brokenmixin, failedweave, badinject, singleton, edgeinit, noshims,
 # innerjar (after a run with the bundler), pluginwrite, uncertaingame, uncertainmod, uncertainbox
-# (controls.sh says what each must show).
+# (controls.sh says what each must show). launch: the launch's own steps and caches instead
+# (LaunchHarness), kept in <work dir>/launch-cache.
 #
 # Needs the player's game jar (DECAF_ISLAND_GAME_JAR, default ~/.cache/server-26.3.jar: the
 # vanilla bundler or its inner jar), the pack (DECAF_ISLAND_PACK, its jars directory), the Mixin
@@ -21,6 +22,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 crate=$(cd "$here/../.." && pwd)
 work=${1:?usage: run.sh <work dir> [control]}
 control=${2:-none}
+. "$here/workdir.sh"
+outside_git "$work" || exit 2
 JDK=${DECAF_ISLAND_JDK:-$HOME/coding/hj-scratch/jdk25/jdk-25.0.5+8/bin}
 GAME=${DECAF_ISLAND_GAME_JAR:-$HOME/.cache/server-26.3.jar}
 PACK=${DECAF_ISLAND_PACK:-$HOME/scratch-realpack/jars}
@@ -55,9 +58,15 @@ if [ ! -f "$work/build/ok" ]; then
     decaf/rt/mixin/Counted#total decaf/rt/sandbox/Boundary#refusalCount \
     decaf/rt/sandbox/Boundary#model decaf/rt/sandbox/Boundary#refusalAt \
     log:decaf/rt/sandbox/Boundary#logRefusal log:decaf/rt/sandbox/Boundary#logRaised \
-    console:decaf/rt/sandbox/Boundary#writeConsole
-  "$JDK/javac" --release 25 -cp "$work/build/rt:$LIBS" -d "$work/build/audit" "$here"/harness/audit/decaf/rt/mixin/impl/AuditRows.java "$here"/harness/audit/decaf/rt/island/LaunchEntryCache.java
+    console:decaf/rt/sandbox/Boundary#writeConsole \
+    host:decaf/rt/Bridge#islandSelection host:decaf/rt/Bridge#fileSha256s host:decaf/rt/Bridge#islandReport
+  "$JDK/javac" --release 25 -cp "$work/build/rt:$LIBS" -d "$work/build/audit" "$here"/harness/audit/decaf/rt/mixin/impl/AuditRows.java "$here"/harness/audit/decaf/rt/island/{LaunchEntryCache,HostStub}.java
   "$JDK/javac" --release 25 -cp "$work/build/audit:$work/build/rt:$LIBS$GLIBS" -d "$work/build/harness" "$here"/harness/islandharness/*.java "$here/tools/islandtools/ExportList.java"
+  # The launch harness needs Decaf in jars: LaunchIsland caches nothing without its runtime jar.
+  mkdir -p "$work/build/jars"
+  "$JDK/jar" -cf "$work/build/jars/rt.jar" -C "$work/build/rt" .
+  "$JDK/jar" -uf "$work/build/jars/rt.jar" -C "$work/build/stub" .
+  "$JDK/jar" -cf "$work/build/jars/harness.jar" -C "$work/build/audit" . -C "$work/build/harness" .
   # The oracle compiles against the game's API (the inner jar, read in place; nothing is copied out).
   inner=$GAME
   if unzip -l "$GAME" META-INF/versions.list >/dev/null 2>&1; then
@@ -91,6 +100,7 @@ case $control in
   uncertainmod) props+=("-Disland.uncertain=net.caffeinemc.mods.lithium.common.shapes.VoxelShapeSimpleCube") ;;
   uncertainbox) props+=("-Disland.uncertain=net.minecraft.world.phys.AABB") ;;
   singleton|edgeinit) ;;
+  launch) props+=("-Disland.cache=$work/launch-cache") ;;
   *) echo "unknown control $control" >&2; exit 2 ;;
 esac
 
@@ -113,6 +123,12 @@ awk '$1=="class"{print $2}' "$DECL" > "$run/fingerprint-classes.txt"
 # pin, which holds the same values whatever the key), and the run says whether the key matched it.
 EXPECTED_DIR=${ISLAND_EXPECTED:-$(ls -td "$here"/p198/expected/*/ | head -1)}
 FLAGS=$(grep -v '^$' "$crate/scripts/runtime/lowmem.opts" | tr '\n' ' ')
+main=islandharness.IslandHarness
+classes=$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt
+if [ "$control" = launch ]; then
+  main=islandharness.LaunchHarness
+  classes=$work/build/jars/rt.jar:$work/build/jars/harness.jar${LAUNCH_EXTRA_CP:+:$LAUNCH_EXTRA_CP}
+fi
 cd "$run"
 set +e
 timeout 900 env -i PATH=/usr/bin:/bin HOME="$run/home" unshare -rn "$JDK/java" $FLAGS -Djava.awt.headless=true \
@@ -121,12 +137,12 @@ timeout 900 env -i PATH=/usr/bin:/bin HOME="$run/home" unshare -rn "$JDK/java" $
   -Disland.resolverCp="$RESOLVER_CP" -Disland.pack="$PACK" -Disland.inputs="$here/p198" -Disland.nested="$work/nested" \
   -Disland.oracle="$work/build/oracle" -Disland.out="$run/island" -Disland.configInputs="$here/p198/config" \
   -Disland.expected="${EXPECTED_DIR%/}/values.txt" -Doracle.creativecore=true -Doracle.fingerprint="$run/fingerprint-classes.txt" "${props[@]}" \
-  -cp "$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt:$PARENT" islandharness.IslandHarness \
+  -cp "$classes:$PARENT" $main \
   >"$run/out.log" 2>"$run/err.log" </dev/null
 rc=$?
 set -e
 echo "control=$control exit=$rc"
-grep -h 'ISLAND-HARNESS-DONE' "$run/err.log" || tail -20 "$run/err.log"
+grep -hE '(ISLAND|LAUNCH)-HARNESS-DONE' "$run/err.log" || tail -20 "$run/err.log"
 grep -h "ROUTE-REPLAY" "$run/err.log" || true
 grep -h "ROUTE-PROBE" "$run/island.route" 2>/dev/null || true
 [ -f "$run/island.key" ] && echo "route expected dir $(basename "$EXPECTED_DIR") island key16 $(sha256sum "$run/island.key" | cut -c1-16)"

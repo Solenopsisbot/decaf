@@ -54,6 +54,18 @@ final class LaunchAccess {
         exact = Set.copyOf(Arrays.asList(protectedClasses));
     }
 
+    /**
+     * Whether {@code directory} is this launch's own shim directory. What it holds follows from the
+     * shim jar and the mods' access changes, so a key over those jars covers it.
+     */
+    static synchronized boolean isReserved(Path directory) {
+        try {
+            return reserved != null && reserved.equals(directory.toRealPath());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     static synchronized LaunchAccess begin(String facts) throws IOException {
         if (started && reserved != null) throw new IOException("Fabric game surface is single-use");
         started = true;

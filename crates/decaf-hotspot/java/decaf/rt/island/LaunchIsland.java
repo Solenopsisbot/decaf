@@ -68,7 +68,8 @@ import java.util.TreeSet;
  *       the pack pass and the per-entry rule decided, by a key over everything they read
  *       ({@code Island.entryKey}). It helps a build only the stored island could not serve.</li>
  * </ul>
- * Without a runtime identity (Decaf's classes not in a jar) nothing is cached.
+ * Without a runtime identity (Decaf's classes not in a jar), or with a class path directory that
+ * is not the launch's own, nothing is cached. Nor is anything made while a hashed file changed.
  *
  * <p>Nothing here refuses the launch. Any missing input or failure closes the island, with the
  * reason, and every shape call then counts as it does without an island.
@@ -96,8 +97,10 @@ public final class LaunchIsland {
     private static ClassLoader storedParent;
     /** The key of the outcome cache and the stored island, or null when nothing may be cached. */
     private static String outcomeKey;
-    /** Whether the launch key names Decaf's runtime and host by content (caches allowed). */
+    /** Whether the launch key names everything the launch runs by content (caches allowed). */
     private static boolean cacheable;
+    /** The launch key's files, each as {@link #stamp} saw it just before it was hashed. */
+    private static Map<String, String> hashed = Map.of();
 
     /** No island for this launch (and none left from an earlier launch in this JVM). */
     public static synchronized void reset() {
@@ -114,6 +117,7 @@ public final class LaunchIsland {
         stored = null;
         storedParent = null;
         cacheable = false;
+        hashed = Map.of();
         IslandCalls.reset();
     }
 
@@ -177,7 +181,20 @@ public final class LaunchIsland {
         }
         island = Island.prepare(set, inputs.gameJar(), inputs.cacheDir(), inputs.resolverCp(), tweakers);
         island.bind(internal -> modBytes(loader, internal), loader.getParent(), false);
-        if (cacheable) island.entryCache(new EntryFiles(inputs.cacheDir().resolve("entries")));
+        if (cacheable) {
+            var entries = new EntryFiles(inputs.cacheDir().resolve("entries"));
+            island.entryCache(new Island.EntryCache() {
+                @Override
+                public Island.Cached get(String key) {
+                    return entries.get(key);
+                }
+
+                @Override
+                public void put(String key, Island.Cached value) {
+                    if (unchanged()) entries.put(key, value);
+                }
+            });
+        }
         prepareMs = (System.nanoTime() - t0) / 1_000_000;
         return island;
     }
@@ -200,6 +217,13 @@ public final class LaunchIsland {
         long t0 = System.nanoTime();
         String failure = null;
         Map<String, Set<String>> selection = null;
+        Selections before = null;
+        try {
+            // Before the build weaves anything (Selections.read); without it nothing is stored.
+            if (outcomeKey != null && weaving != null && weaving.failure() == null) before = Selections.read(weaving);
+        } catch (RuntimeException e) {
+            // The build says what is wrong with the weaver.
+        }
         try {
             selection = selection(island.set().classes);
             Island.Declared declared = new Island.Declared(selection,
@@ -216,13 +240,24 @@ public final class LaunchIsland {
             return;
         }
         boolean recorded = IslandCalls.publish(island);
+        // From here on the island is installed and reported, whole. Storing it only reads it, so a
+        // failure to store, an OutOfMemoryError too, costs the next launch a build and nothing else.
         long t1 = System.nanoTime();
         StoredIsland keep = null;
+        String notStored = null;
         try {
-            if (outcomeKey != null) keep = StoredIsland.of(island, selection);
-            if (keep != null) keep.store(inputs.cacheDir(), outcomeKey);
-        } catch (RuntimeException | LinkageError e) {
-            keep = null; // the island answers all the same; the next launch builds again
+            if (before != null && island.status() != Island.Status.CLOSED) {
+                String plugged = before.decidedByPlugin(island.set().classes);
+                if (plugged != null) notStored = "a config plugin decides whether " + plugged + " applies";
+                else if (!unchanged()) notStored = "a file of the launch changed after it was hashed";
+                else {
+                    keep = stored(island, before, selection);
+                    keep.store(inputs.cacheDir(), outcomeKey);
+                }
+            }
+        } catch (Throwable e) {
+            keep = null;
+            notStored = "storing it failed: " + e.getClass().getName();
         }
         long storeMs = (System.nanoTime() - t1) / 1_000_000;
         StringBuilder b = new StringBuilder("{");
@@ -237,6 +272,7 @@ public final class LaunchIsland {
         b.append("\"build_ms\":").append(buildMs).append(',');
         b.append("\"stored_classes\":").append(keep == null ? 0 : keep.classCount()).append(',');
         b.append("\"store_ms\":").append(storeMs).append(',');
+        if (notStored != null) field(b, "not_stored", notStored).append(',');
         b.append("\"entries_cached\":").append(island.entriesCached()).append(',');
         b.append("\"reasons\":");
         array(b, island.reasons());
@@ -245,9 +281,17 @@ public final class LaunchIsland {
         array(b, island.report().lines().toList());
         summary = b.append('}').toString();
         // The outcome cache (class doc): a decided outcome, not a failure of the build itself.
-        if (outcomeKey != null) storeOutcome(inputs.cacheDir(), outcomeKey, summary);
+        if (outcomeKey != null && unchanged()) storeOutcome(inputs.cacheDir(), outcomeKey, summary);
         island.release();
         island = null;
+    }
+
+    /** {@code built} with the selection it was built with: the host's rows for its own classes as the build checked them. */
+    private static StoredIsland stored(Island built, Selections before, Map<String, Set<String>> checked) {
+        Set<String> watched = Selections.watched(built);
+        Map<String, Set<String>> host = selection(watched);
+        host.putAll(checked);
+        return StoredIsland.of(built, watched, before.rows(built.set().classes, watched, host));
     }
 
     /**
@@ -257,11 +301,17 @@ public final class LaunchIsland {
      */
     private static void useStored(Weaving weaving) {
         long t0 = System.nanoTime();
+        if (!unchanged()) {
+            // The file is right for its key; this launch may not be running that key's files.
+            stored = null;
+            summary = closed("a file of the launch changed after it was hashed");
+            return;
+        }
         String refused;
         try {
-            refused = stored.refusal(weaving, selection(stored.islandClasses));
+            refused = stored.refusal(weaving, LaunchIsland::selection);
         } catch (RuntimeException e) {
-            refused = "the host gave no Mixin selection for the island";
+            refused = "Mixin's selection is unknown: " + e.getMessage();
         }
         if (refused != null) {
             StoredIsland.drop(inputs.cacheDir(), outcomeKey);
@@ -357,6 +407,9 @@ public final class LaunchIsland {
         List<Path> parent = parentJars(runtimeJar);
         int parentAt = files.size();
         for (Path p : parent) files.add(p.toString());
+        Map<String, String> stamps = new java.util.HashMap<>();
+        for (String f : files) stamps.put(f, stamp(f));
+        hashed = stamps;
         String[] shas;
         try {
             shas = decaf.rt.Bridge.fileSha256s(files.toArray(String[]::new));
@@ -385,7 +438,7 @@ public final class LaunchIsland {
         parentKey = Island.parentKey(parentRows);
         text.append("parent ").append(parentKey).append('\n');
         launchKey = Hashes.sha256(text.toString().getBytes(StandardCharsets.UTF_8));
-        cacheable = runtime != null && host != null;
+        cacheable = runtime != null && host != null && !foreignDirectory();
         if (!cacheable) return;
         StringBuilder o = new StringBuilder("decaf island outcome 1\nlaunch ").append(launchKey).append('\n');
         o.append("declaration ").append(set.name).append(' ').append(set.digest).append(' ')
@@ -399,8 +452,8 @@ public final class LaunchIsland {
 
     /**
      * The jars of the JVM's class path that the island's parent serves, in order: every regular
-     * file on it but Decaf's runtime. A directory is the launch's own shim overlay
-     * ({@link Island#parentKey}).
+     * file on it but Decaf's runtime. A directory should be the launch's own shim overlay
+     * ({@link Island#parentKey}); with any other, nothing is cached ({@link #foreignDirectory}).
      */
     private static List<Path> parentJars(Path runtimeJar) {
         List<Path> out = new ArrayList<>();
@@ -410,6 +463,39 @@ public final class LaunchIsland {
             if (Files.isRegularFile(p) && !p.equals(runtimeJar)) out.add(p);
         }
         return out;
+    }
+
+    /**
+     * Whether the JVM's class path holds a directory other than the launch's own shim overlay (a
+     * developer's classes, say). No key covers what is in it, so nothing is cached.
+     */
+    private static boolean foreignDirectory() {
+        for (String entry : System.getProperty("java.class.path", "").split(java.io.File.pathSeparator)) {
+            if (entry.isEmpty()) continue;
+            Path p = Path.of(entry);
+            if (Files.isDirectory(p) && !decaf.rt.sandbox.Tweaks.isLaunchDirectory(p)) return true;
+        }
+        return false;
+    }
+
+    /** What tells a replaced or edited file from the one hashed: its size, time and file id. */
+    private static String stamp(String file) {
+        try {
+            var a = Files.readAttributes(Path.of(file), java.nio.file.attribute.BasicFileAttributes.class);
+            return a.size() + " " + a.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS) + " " + a.fileKey();
+        } catch (IOException e) {
+            return "unreadable";
+        }
+    }
+
+    /**
+     * Whether every file of the launch key is still the one that was hashed. The build reads the
+     * jars seconds after {@link #keys} hashed them, so what it made of a jar replaced in between
+     * must not be filed under the old jar's key.
+     */
+    private static boolean unchanged() {
+        for (var f : hashed.entrySet()) if (!f.getValue().equals(stamp(f.getKey()))) return false;
+        return true;
     }
 
     /** The jar Decaf's runtime classes come from, or null (a classes directory, say). */

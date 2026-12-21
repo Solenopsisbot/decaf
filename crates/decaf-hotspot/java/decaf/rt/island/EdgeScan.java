@@ -144,7 +144,7 @@ public final class EdgeScan {
     /** What {@code effect} says of each instruction of {@code model}'s method, or an empty set without one. */
     static Set<String> methodEffects(ClassModel model, String nameAndDesc,
             java.util.function.Function<java.lang.classfile.CodeElement, String> effect) {
-        MethodModel m = method(model, nameAndDesc);
+        MethodModel m = Methods.find(model, nameAndDesc);
         Set<String> out = new TreeSet<>();
         if (m != null && m.code().isPresent()) {
             for (var e : m.code().get()) {
@@ -174,6 +174,8 @@ public final class EdgeScan {
     }
     private final Map<String, Set<String>> reasons = new TreeMap<>();
 
+    private final Methods methods = new Methods();
+
     private EdgeScan(Names names) {
         this.names = names;
     }
@@ -199,7 +201,7 @@ public final class EdgeScan {
             for (String r : reached) {
                 ClassModel model = edges.contains(r) ? null : mod(r);
                 if (model == null) continue;
-                methods(model).forEach((nd, m) -> {
+                methods.of(model).forEach((nd, m) -> {
                     if (m.code().isPresent()) overrides.computeIfAbsent(nd, k -> new java.util.ArrayList<>()).add(new Object[] {r, model, m});
                 });
             }
@@ -346,7 +348,7 @@ public final class EdgeScan {
                     String cowner = call.owner().asInternalName().replace('/', '.');
                     String key = call.name().stringValue() + call.typeSymbol().descriptorString();
                     if (cowner.equals(islandClass)) {
-                        MethodModel callee = method(island, key);
+                        MethodModel callee = methods.get(island, key);
                         // Only merged (mod) methods: the island class's own code is the island.
                         if (callee != null && mergedFrom(callee) != null) work.add(new Object[] {islandClass, island, callee});
                     } else if (!edges.contains(cowner) && isMod(cowner)) {
@@ -366,7 +368,7 @@ public final class EdgeScan {
                         String howner = d.substring(1, d.length() - 1).replace('/', '.');
                         String key = handle.methodName() + handle.lookupDescriptor();
                         if (howner.equals(islandClass)) {
-                            MethodModel callee = method(island, key);
+                            MethodModel callee = methods.get(island, key);
                             if (callee != null && mergedFrom(callee) != null) work.add(new Object[] {islandClass, island, callee});
                         } else if (!edges.contains(howner) && isMod(howner)) {
                             Object[] found = modMethod(howner, key);
@@ -379,27 +381,12 @@ public final class EdgeScan {
         return why;
     }
 
-    private static MethodModel method(ClassModel model, String nameAndDesc) {
-        return methods(model).get(nameAndDesc);
-    }
-
-    /** {@code model}'s methods by name and descriptor, looked up once per model. */
-    private static Map<String, MethodModel> methods(ClassModel model) {
-        return METHODS.computeIfAbsent(model, k -> {
-            Map<String, MethodModel> out = new HashMap<>();
-            for (MethodModel m : k.methods()) out.putIfAbsent(m.methodName().stringValue() + m.methodType().stringValue(), m);
-            return out;
-        });
-    }
-
-    private static final Map<ClassModel, Map<String, MethodModel>> METHODS = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-
     /** Mod method {@code key} of {@code owner} or its nearest mod superclass: {owner, model, method}, or null. */
     private Object[] modMethod(String owner, String key) throws java.io.IOException {
         for (int depth = 0; owner != null && depth < 32; depth++) {
             ClassModel model = mod(owner);
             if (model == null) return null;
-            MethodModel m = method(model, key);
+            MethodModel m = methods.get(model, key);
             if (m != null) return new Object[] {owner, model, m};
             owner = model.superclass().map(c -> c.asInternalName().replace('/', '.')).orElse(null);
             if (owner != null && !isMod(owner)) return null;

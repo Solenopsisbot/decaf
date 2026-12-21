@@ -15,9 +15,9 @@ public final class LaunchEntryCache {
      * {@code key}, read back and installed for the door over {@code parent}. Its loader, or null
      * when the file does not read back.
      */
-    public static ClassLoader stored(Island island, java.util.Map<String, java.util.Set<String>> selection, Path dir, String key,
+    public static ClassLoader stored(Island island, Path dir, String key,
             ClassLoader parent) throws ReflectiveOperationException {
-        StoredIsland made = StoredIsland.of(island, selection);
+        StoredIsland made = StoredIsland.of(island, Selections.watched(island), java.util.List.of());
         if (made == null) return null;
         made.store(dir, key);
         StoredIsland read = StoredIsland.load(dir, key);

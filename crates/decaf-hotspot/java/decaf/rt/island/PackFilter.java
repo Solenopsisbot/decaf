@@ -29,7 +29,7 @@ final class PackFilter {
     /** Texts of at least four bytes to look for, and whether some 16-bit hash of four bytes ends one (their starts are mostly {@code net/} and {@code com/}). */
     private final List<byte[]> texts = new ArrayList<>();
     private final boolean[] ends = new boolean[1 << 16];
-    /** Whether a text too short to index was asked for: every file is kept then. */
+    /** Whether a text was asked for that this cannot look for (too short, or spelt otherwise in a class file): every file is kept then. */
     private final boolean all;
     /** Internal names of the classes whose statics may not be written, in a power-of-two table. */
     private final byte[][] owners;
@@ -39,7 +39,7 @@ final class PackFilter {
         for (Set<String> some : List.of(roots, guardNames)) {
             for (String text : some) {
                 byte[] b = text.getBytes(StandardCharsets.UTF_8);
-                if (b.length < 4) {
+                if (b.length < 4 || spelledOtherwise(text)) {
                     all = true;
                     continue;
                 }
@@ -48,14 +48,20 @@ final class PackFilter {
                 ends[slot((b[n - 4] & 255) << 24 | (b[n - 3] & 255) << 16 | (b[n - 2] & 255) << 8 | b[n - 1] & 255)] = true;
             }
         }
-        this.all = all;
         this.owners = new byte[Integer.highestOneBit(Math.max(1, owners.size())) * 4][];
         for (String owner : owners) {
             byte[] b = owner.getBytes(StandardCharsets.UTF_8);
+            if (spelledOtherwise(owner)) all = true;
             int i = hash(b, 0, b.length) & this.owners.length - 1;
             while (this.owners[i] != null) i = i + 1 & this.owners.length - 1;
             this.owners[i] = b;
         }
+        this.all = all;
+    }
+
+    /** Whether a class file writes {@code text} otherwise than UTF-8 does: NUL and surrogate pairs (JVMS 4.4.7). */
+    private static boolean spelledOtherwise(String text) {
+        return text.chars().anyMatch(c -> c == 0 || Character.isSurrogate((char) c));
     }
 
     /** Whether the pass must read this file. */

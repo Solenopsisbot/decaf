@@ -20,7 +20,8 @@ import java.util.Set;
  * {@code harness <name>: <message>} to stderr and returns: a {@code Refused} is still thrown by
  * its caller, but its own message is what the harness reports, not this rewrite's error. One
  * listed as {@code console:owner#name} (as {@code Boundary#writeConsole}) prints its text to
- * stderr as it is. Every
+ * stderr as it is. One listed as {@code host:owner#name} calls the static method of the same name
+ * and descriptor in the harness's {@code decaf.rt.island.HostStub}. Every
  * other native throws
  * {@code UnsatisfiedLinkError} naming itself, so a path that needs the host fails loudly. The
  * rewritten classes go into the harness's own directory, ahead of the runtime on its class path;
@@ -33,6 +34,7 @@ public class Denative {
         java.util.List<String> members = java.util.Arrays.asList(a).subList(2, a.length);
         Set<String> log = members.stream().filter(m -> m.startsWith("log:")).map(m -> m.substring(4)).collect(java.util.stream.Collectors.toSet());
         Set<String> console = members.stream().filter(m -> m.startsWith("console:")).map(m -> m.substring(8)).collect(java.util.stream.Collectors.toSet());
+        Set<String> host = members.stream().filter(m -> m.startsWith("host:")).map(m -> m.substring(5)).collect(java.util.stream.Collectors.toSet());
         Set<String> zero = members.stream().filter(m -> !m.contains(":")).collect(java.util.stream.Collectors.toSet());
         ClassFile cf = ClassFile.of();
         java.util.List<Path> files;
@@ -64,6 +66,15 @@ public class Denative {
                                         .invokevirtual(ClassDesc.of("java.lang.String"), "concat", MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)Ljava/lang/String;"))
                                         .invokevirtual(stream, "println", MethodTypeDesc.ofDescriptor("(Ljava/lang/String;)V")).return_();
                             }
+                        } else if (host.contains(key)) {
+                            int slot = 0;
+                            for (ClassDesc parameter : type.parameterList()) {
+                                var kind = java.lang.classfile.TypeKind.from(parameter);
+                                code.loadLocal(kind, slot);
+                                slot += kind.slotSize();
+                            }
+                            code.invokestatic(ClassDesc.of("decaf.rt.island.HostStub"), m.methodName().stringValue(), type)
+                                    .return_(java.lang.classfile.TypeKind.from(type.returnType()));
                         } else if (zero.contains(key)) {
                             ClassDesc r = type.returnType();
                             switch (r.descriptorString()) {

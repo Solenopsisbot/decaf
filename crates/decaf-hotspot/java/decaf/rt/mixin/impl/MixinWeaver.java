@@ -836,6 +836,19 @@ public final class MixinWeaver implements Weaving {
     }
 
     @Override
+    public Set<String> uncertainNames() {
+        return Set.copyOf(uncertain);
+    }
+
+    @Override
+    public synchronized Map<String, List<String>> audited() {
+        if (!started || failure != null) return null;
+        Map<String, List<String>> out = new java.util.TreeMap<>();
+        configs.auditMixins.forEach((mixin, row) -> out.put(mixin, row.getValue()));
+        return out;
+    }
+
+    @Override
     public boolean selectionCounted() {
         return selectionCounted;
     }

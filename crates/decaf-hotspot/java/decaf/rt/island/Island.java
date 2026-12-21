@@ -672,11 +672,27 @@ public final class Island implements Closeable {
         for (String guard : set.guards) owners.add(guard.substring(0, guard.lastIndexOf('.')).replace('.', '/'));
         PackFilter filter = new PackFilter(confinement.roots(), guardNames, owners);
         Set<String> found = java.util.Collections.synchronizedSet(new TreeSet<>());
+        // A check of the filter: read what it skips as well, and close if that would have told anything.
+        Confinement skipped = CHECK_FILTER ? new Confinement(candidates) : null;
+        Set<String> missed = java.util.Collections.synchronizedSet(new TreeSet<>());
+        var counts = new java.util.concurrent.atomic.AtomicIntegerArray(2);
         declared.modFiles().forEach(file -> {
-            if (filter.keeps(file.path(), file.bytes())) scanPackFile(file, weaving, targetsOf, guardNames, found);
+            boolean keeps = filter.keeps(file.path(), file.bytes());
+            if (keeps) scanPackFile(file, weaving, targetsOf, guardNames, confinement, found);
+            else if (CHECK_FILTER) scanPackFile(file, weaving, targetsOf, guardNames, skipped, missed);
+            counts.incrementAndGet(keeps ? 0 : 1);
         });
         reasons.addAll(found);
+        if (CHECK_FILTER) {
+            if (skipped.toldAnything()) missed.add("a class the island reaches is named");
+            for (String m : missed) reasons.add("the pack filter skipped a file that matters: " + m);
+            filterCheck = "pack filter read " + counts.get(0) + " files, skipped " + counts.get(1) + ", " + missed.size() + " missed";
+        }
     }
+
+    /** {@code -Ddecaf.island.checkFilter=true}: {@link PackFilter} against the whole pack (tests/island/controls.sh). */
+    private static final boolean CHECK_FILTER = Boolean.getBoolean("decaf.island.checkFilter");
+    private String filterCheck;
 
     private static final String MIXIN = "Lorg/spongepowered/asm/mixin/Mixin;";
 
@@ -688,9 +704,9 @@ public final class Island implements Closeable {
                 .anyMatch(a -> a.className().equalsString(MIXIN));
     }
 
-    /** One file of {@link #checkOutsideWrites}'s pack pass, on any thread: reasons go to {@code found}. */
+    /** One file of {@link #checkOutsideWrites}'s pack pass, on any thread: what it names goes to {@code confinement}, reasons to {@code found}. */
     private void scanPackFile(PackFile file, Weaving weaving, Map<String, List<String>> targetsOf, Set<String> guardNames,
-            Set<String> found) {
+            Confinement confinement, Set<String> found) {
         if (!file.path().endsWith(".class")) {
             confinement.resource(file.path(), file.bytes());
             return;
@@ -1192,6 +1208,7 @@ public final class Island implements Closeable {
         }
         selected.forEach((t, m) -> b.append("selected ").append(t).append(' ').append(m).append('\n'));
         if (!timing.isEmpty()) b.append("timing ").append(timing).append('\n');
+        if (filterCheck != null) b.append(filterCheck).append('\n');
         instantiable.forEach((c, where) -> b.append("instantiable ").append(c).append(" by ").append(where).append('\n'));
         if (confinement != null && edges != null) {
             for (String c : new TreeSet<>(edges.reached())) {

@@ -90,95 +90,16 @@ public final class IslandHarness {
 
         IslandSet set = IslandSet.parse(Files.readString(Path.of(System.getProperty("island.declaration"))));
 
-        // Every tweaker, in Fabric's mod order, as source -> text.
-        List<Map.Entry<String, String>> tweakers = new ArrayList<>();
-        for (String[] f : rows(inputs.resolve("tweakers.tsv"))) {
-            String source = f[0] + "/" + f[1];
-            // A null text is a tweaker handed over unread (Map.entry refuses null).
-            tweakers.add(new java.util.AbstractMap.SimpleEntry<>(source, dropTweakers.contains(source) ? null
-                    : new String(read(f[0], f[1]), StandardCharsets.UTF_8)));
-        }
-
-        // The mods' jars: the 198 roots plus every nested jar an input names.
-        List<Path> jars = new ArrayList<>();
-        for (String[] f : rows(inputs.resolve("mods.txt"))) jars.add(jar(f[0]));
-        Set<String> nestedRefs = new TreeSet<>();
-        for (String[] f : rows(inputs.resolve("configs.tsv"))) if (f[2].contains("!")) nestedRefs.add(f[2]);
-        for (String[] f : rows(inputs.resolve("selected-superset.tsv"))) if (f[3].contains("!")) nestedRefs.add(f[3]);
-        for (String ref : nestedRefs) jars.add(jar(ref));
-
-        // Decaf's declared selection, from the real launch's export: per island class, the
-        // Mixins merged into it that declare it as a target (superset column 3).
-        Map<String, Set<String>> targetsOf = new HashMap<>();
-        for (String[] f : rows(inputs.resolve("selected-superset.tsv"))) {
-            targetsOf.computeIfAbsent(f[1], k -> new TreeSet<>()).addAll(List.of(f[2].split(",")));
-        }
-        Map<String, Set<String>> selection = new TreeMap<>();
-        Set<String> declaredAll = new TreeSet<>();
-        for (String[] f : rows(inputs.resolve("applied-real.tsv"))) {
-            Set<String> mine = new TreeSet<>();
-            if (f.length > 1) {
-                for (String m : f[1].split(",")) {
-                    if (targetsOf.getOrDefault(m, Set.of()).contains(f[0].replace('.', '/'))) mine.add(m);
-                }
-            }
-            selection.put(f[0], mine);
-            declaredAll.addAll(mine);
-        }
-
-        // Config documents: each listed config's own Mixins that are in the declared selection,
-        // without the plugin. Every declared Mixin must be in exactly one listed config.
-        Map<String, byte[]> docs = new LinkedHashMap<>();
-        List<String> rows = new ArrayList<>();
-        Map<String, String> plugins = new TreeMap<>();
-        Map<String, Integer> foundIn = new HashMap<>();
-        for (String[] f : rows(inputs.resolve("configs.tsv"))) {
-            byte[] orig = read(f[2], f[3]);
-            var doc = com.google.gson.JsonParser.parseString(new String(orig, StandardCharsets.UTF_8)).getAsJsonObject();
-            String pkg = doc.get("package").getAsString();
-            String plugin = doc.has("plugin") ? doc.get("plugin").getAsString() : null;
-            List<String> keep = new ArrayList<>();
-            for (String sec : new String[] {"mixins", "server"}) {
-                if (!doc.has(sec)) continue;
-                for (var e : doc.getAsJsonArray(sec)) {
-                    String simple = e.getAsString();
-                    String mixin = pkg + "." + simple;
-                    if (!declaredAll.contains(mixin)) continue;
-                    foundIn.merge(mixin, 1, Integer::sum);
-                    if (plugin != null) plugins.put(mixin, plugin);
-                    if (!dropMixins.contains(simple) && !dropMixins.contains("*")) keep.add(simple);
-                }
-            }
-            byte[] served = filtered(orig, keep);
-            if (broken != null && !Boolean.getBoolean("island.breakKeepRequired") && broken[0].startsWith(pkg + ".")
-                    && keep.contains(broken[0].substring(pkg.length() + 1))) {
-                var o = com.google.gson.JsonParser.parseString(new String(served, StandardCharsets.UTF_8)).getAsJsonObject();
-                o.addProperty("required", false);
-                served = o.toString().getBytes(StandardCharsets.UTF_8);
-            }
-            docs.put(f[3], served);
-            rows.addAll(List.of(f[0], f[3], f[1], "-1"));
-        }
-        for (String mixin : declaredAll) {
-            if (foundIn.getOrDefault(mixin, 0) != 1) {
-                throw new IllegalStateException("declared Mixin " + mixin + " is in " + foundIn.getOrDefault(mixin, 0)
-                        + " listed configs (p198/configs.tsv must list each config that holds one, once)");
-            }
-        }
-        Map<String, String> configInputs = null;
-        if (!Boolean.getBoolean("island.undeclaredConfig")) {
-            configInputs = new TreeMap<>();
-            try (var files = Files.list(Path.of(System.getProperty("island.configInputs")))) {
-                for (Path f : files.sorted().toList()) configInputs.put("config/" + f.getFileName(), sha256(Files.readAllBytes(f)));
-            }
-        }
-        Path docDir = nested.resolve("configs-" + Long.toHexString(System.nanoTime()));
-        Files.createDirectories(docDir);
-        Map<String, Path> overrides = new HashMap<>();
-        for (var d : docs.entrySet()) {
-            Files.write(docDir.resolve(d.getKey()), d.getValue());
-            overrides.put(d.getKey(), docDir.resolve(d.getKey()));
-        }
+        Pack launchPack = Pack.read(inputs, dropMixins, dropTweakers, broken);
+        var tweakers = launchPack.tweakers();
+        List<Path> jars = launchPack.jars();
+        var targetsOf = launchPack.targetsOf();
+        var selection = launchPack.selection();
+        var plugins = launchPack.plugins();
+        var configInputs = launchPack.configInputs();
+        List<String> rows = launchPack.rows();
+        Path docDir = launchPack.docDir();
+        var overrides = launchPack.overrides();
         if (breakShadow != null) {
             // Control: the Mixin's @Shadow field renamed so it locates nothing; its config is not
             // required, so Mixin suppresses the failure and goes on (MixinApplicatorStandard).
@@ -266,7 +187,7 @@ public final class IslandHarness {
         ClassLoader classes = loader;
         if (storedDir != null) {
             long t = System.nanoTime();
-            classes = decaf.rt.island.LaunchEntryCache.stored(island, selection, Path.of(storedDir), "k".repeat(64), IslandHarness.class.getClassLoader());
+            classes = decaf.rt.island.LaunchEntryCache.stored(island, Path.of(storedDir), "k".repeat(64), IslandHarness.class.getClassLoader());
             report.append("stored ").append(classes == null ? "none" : "used").append(" ms ").append((System.nanoTime() - t) / 1_000_000).append('\n');
         }
         if (classes != null && System.getProperty("island.oracle") != null) {
@@ -307,6 +228,109 @@ public final class IslandHarness {
         System.err.println("ISLAND-HARNESS-DONE status=" + island.status() + " key=" + island.key()
                 + " lines=" + text.lines().count() + " build-ms=" + buildMs);
         System.exit(0);
+    }
+
+    /**
+     * The pack as both harnesses hand it to the island: tweakers (source, text), the mods' jars,
+     * the targets each selected Mixin declares, Decaf's declared selection, each island Mixin's
+     * plugin, the config inputs, {@code Weaving.open}'s rows, and the filtered config documents
+     * (in {@code docDir}) served in place of the jars' own.
+     */
+    record Pack(List<Map.Entry<String, String>> tweakers, List<Path> jars, Map<String, Set<String>> targetsOf,
+            Map<String, Set<String>> selection, Map<String, String> plugins, Map<String, String> configInputs, List<String> rows,
+            Path docDir, Map<String, Path> overrides) {
+        static Pack read(Path inputs, Set<String> dropMixins, Set<String> dropTweakers, String[] broken) throws Exception {
+            // Every tweaker, in Fabric's mod order, as source -> text.
+            List<Map.Entry<String, String>> tweakers = new ArrayList<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("tweakers.tsv"))) {
+                String source = f[0] + "/" + f[1];
+                // A null text is a tweaker handed over unread (Map.entry refuses null).
+                tweakers.add(new java.util.AbstractMap.SimpleEntry<>(source, dropTweakers.contains(source) ? null
+                        : new String(IslandHarness.read(f[0], f[1]), StandardCharsets.UTF_8)));
+            }
+
+            // The mods' jars: the 198 roots plus every nested jar an input names.
+            List<Path> jars = new ArrayList<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("mods.txt"))) jars.add(jar(f[0]));
+            Set<String> nestedRefs = new TreeSet<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("configs.tsv"))) if (f[2].contains("!")) nestedRefs.add(f[2]);
+            for (String[] f : IslandHarness.rows(inputs.resolve("selected-superset.tsv"))) if (f[3].contains("!")) nestedRefs.add(f[3]);
+            for (String ref : nestedRefs) jars.add(jar(ref));
+
+            // Decaf's declared selection, from the real launch's export: per island class, the
+            // Mixins merged into it that declare it as a target (superset column 3).
+            Map<String, Set<String>> targetsOf = new HashMap<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("selected-superset.tsv"))) {
+                targetsOf.computeIfAbsent(f[1], k -> new TreeSet<>()).addAll(List.of(f[2].split(",")));
+            }
+            Map<String, Set<String>> selection = new TreeMap<>();
+            Set<String> declaredAll = new TreeSet<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("applied-real.tsv"))) {
+                Set<String> mine = new TreeSet<>();
+                if (f.length > 1) {
+                    for (String m : f[1].split(",")) {
+                        if (targetsOf.getOrDefault(m, Set.of()).contains(f[0].replace('.', '/'))) mine.add(m);
+                    }
+                }
+                selection.put(f[0], mine);
+                declaredAll.addAll(mine);
+            }
+
+            // Config documents: each listed config's own Mixins that are in the declared selection,
+            // without the plugin. Every declared Mixin must be in exactly one listed config.
+            Map<String, byte[]> docs = new LinkedHashMap<>();
+            List<String> rows = new ArrayList<>();
+            Map<String, String> plugins = new TreeMap<>();
+            Map<String, Integer> foundIn = new HashMap<>();
+            for (String[] f : IslandHarness.rows(inputs.resolve("configs.tsv"))) {
+                byte[] orig = IslandHarness.read(f[2], f[3]);
+                var doc = com.google.gson.JsonParser.parseString(new String(orig, StandardCharsets.UTF_8)).getAsJsonObject();
+                String pkg = doc.get("package").getAsString();
+                String plugin = doc.has("plugin") ? doc.get("plugin").getAsString() : null;
+                List<String> keep = new ArrayList<>();
+                for (String sec : new String[] {"mixins", "server"}) {
+                    if (!doc.has(sec)) continue;
+                    for (var e : doc.getAsJsonArray(sec)) {
+                        String simple = e.getAsString();
+                        String mixin = pkg + "." + simple;
+                        if (!declaredAll.contains(mixin)) continue;
+                        foundIn.merge(mixin, 1, Integer::sum);
+                        if (plugin != null) plugins.put(mixin, plugin);
+                        if (!dropMixins.contains(simple) && !dropMixins.contains("*")) keep.add(simple);
+                    }
+                }
+                byte[] served = filtered(orig, keep);
+                if (broken != null && !Boolean.getBoolean("island.breakKeepRequired") && broken[0].startsWith(pkg + ".")
+                        && keep.contains(broken[0].substring(pkg.length() + 1))) {
+                    var o = com.google.gson.JsonParser.parseString(new String(served, StandardCharsets.UTF_8)).getAsJsonObject();
+                    o.addProperty("required", false);
+                    served = o.toString().getBytes(StandardCharsets.UTF_8);
+                }
+                docs.put(f[3], served);
+                rows.addAll(List.of(f[0], f[3], f[1], "-1"));
+            }
+            for (String mixin : declaredAll) {
+                if (foundIn.getOrDefault(mixin, 0) != 1) {
+                    throw new IllegalStateException("declared Mixin " + mixin + " is in " + foundIn.getOrDefault(mixin, 0)
+                            + " listed configs (p198/configs.tsv must list each config that holds one, once)");
+                }
+            }
+            Map<String, String> configInputs = null;
+            if (!Boolean.getBoolean("island.undeclaredConfig")) {
+                configInputs = new TreeMap<>();
+                try (var files = Files.list(Path.of(System.getProperty("island.configInputs")))) {
+                    for (Path f : files.sorted().toList()) configInputs.put("config/" + f.getFileName(), sha256(Files.readAllBytes(f)));
+                }
+            }
+            Path docDir = nested.resolve("configs-" + Long.toHexString(System.nanoTime()));
+            Files.createDirectories(docDir);
+            Map<String, Path> overrides = new HashMap<>();
+            for (var d : docs.entrySet()) {
+                Files.write(docDir.resolve(d.getKey()), d.getValue());
+                overrides.put(d.getKey(), docDir.resolve(d.getKey()));
+            }
+            return new Pack(tweakers, jars, targetsOf, selection, plugins, configInputs, rows, docDir, overrides);
+        }
     }
 
     /**

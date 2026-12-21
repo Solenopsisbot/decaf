@@ -1,6 +1,8 @@
 target/
 __pycache__/
 *.jar
+# Woven game classes: a stored island (decaf.rt.island.StoredIsland)
+**/classes/*.bin
 .local/
 # The Sunrise mod SDK `cargo sunrise-mod` fetches for mod/
 .sunrise/

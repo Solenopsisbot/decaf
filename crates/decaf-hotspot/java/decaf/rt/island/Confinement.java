@@ -46,6 +46,8 @@ final class Confinement {
     /** Candidate to the classes (not island-only) whose constant pools name it. */
     private final Map<String, Set<String>> referrers = new HashMap<>();
     private Set<String> confined;
+    /** Whether {@link #name} or {@link #refer} was ever called. */
+    private boolean told;
 
     /**
      * Each candidate's package root (its first two package segments, in both spellings) to the
@@ -57,6 +59,8 @@ final class Confinement {
     Confinement(Set<String> candidates) {
         this.candidates = candidates;
         for (String c : candidates) {
+            // Resources and class files spell such a name in several ways: never confined.
+            if (c.chars().anyMatch(x -> x == 0 || x > 127)) named.put(c, "its name is not ASCII");
             String[] parts = c.split("/");
             String root = parts.length <= 2 ? c.substring(0, Math.max(0, c.lastIndexOf('/'))) : parts[0] + "/" + parts[1];
             if (root.isEmpty()) root = c; // a class in the unnamed package: its own name is the root
@@ -84,11 +88,13 @@ final class Confinement {
 
     /** Files arrive on several threads, in any order: the reason kept is the first in text order. */
     private synchronized void name(String candidate, String why) {
+        told = true;
         confined = null;
         named.merge(candidate, why, (a, b) -> a.compareTo(b) <= 0 ? a : b);
     }
 
     private synchronized void refer(String candidate, String from) {
+        told = true;
         confined = null;
         referrers.computeIfAbsent(candidate, k -> new TreeSet<>()).add(from);
     }
@@ -134,6 +140,11 @@ final class Confinement {
         if (slash < 0) return false;
         String pkg = c.substring(0, slash), pkgDotted = pkg.replace('/', '.');
         return v.equals(pkg) || v.equals(pkg + "/") || v.equals(pkgDotted) || v.equals(pkgDotted + ".");
+    }
+
+    /** Whether any file handed over named a candidate. */
+    synchronized boolean toldAnything() {
+        return told;
     }
 
     /** Whether {@code internal} is confined. */

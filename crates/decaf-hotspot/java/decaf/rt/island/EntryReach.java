@@ -361,7 +361,7 @@ public final class EntryReach {
         ClassModel m = know(owner);
         if (m != null && stub.test(owner)) return true;
         if (m == null || (m.flags().flagsMask() & ClassFile.ACC_FINAL) == 0) return false;
-        MethodModel body = method(m, call.name().stringValue() + call.type().stringValue());
+        MethodModel body = methods.get(m, call.name().stringValue() + call.type().stringValue());
         if (body == null || body.code().isEmpty()) return false;
         List<java.lang.classfile.Instruction> code = new ArrayList<>();
         for (var e : body.code().get()) if (e instanceof java.lang.classfile.Instruction i) code.add(i);
@@ -402,7 +402,7 @@ public final class EntryReach {
         String owner = key.substring(0, dot);
         if (isMod.test(owner)) return true;
         ClassModel m = know(owner);
-        MethodModel body = m == null ? null : method(m, key.substring(dot + 1));
+        MethodModel body = m == null ? null : methods.get(m, key.substring(dot + 1));
         return body != null && EdgeScan.mergedFrom(body) != null;
     }
 
@@ -438,7 +438,7 @@ public final class EntryReach {
             String i = work.poll();
             ClassModel m = know(i);
             if (m == null || !seen.add(i)) continue;
-            MethodModel body = method(m, name + desc);
+            MethodModel body = methods.get(m, name + desc);
             if (body != null && body.code().isPresent()) out.add(i + "." + name + desc);
             for (var up : m.interfaces()) work.add(up.asInternalName());
         }
@@ -551,16 +551,8 @@ public final class EntryReach {
         return instanceOf.contains(owner);
     }
 
-    /** Each parsed class's methods by name and descriptor (lookups are the walk's hottest path). */
-    private static final Map<ClassModel, Map<String, MethodModel>> METHODS = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-
-    private static MethodModel method(ClassModel model, String nameAndDesc) {
-        return METHODS.computeIfAbsent(model, m -> {
-            Map<String, MethodModel> out = new HashMap<>();
-            for (MethodModel method : m.methods()) out.putIfAbsent(method.methodName().stringValue() + method.methodType().stringValue(), method);
-            return out;
-        }).get(nameAndDesc);
-    }
+    /** The walk's hottest lookups. */
+    private final Methods methods = new Methods();
 
     /**
      * Whether static method {@code nameAndDesc} of {@code model} does nothing with its last
@@ -573,7 +565,7 @@ public final class EntryReach {
      * the call must count.
      */
     static boolean onlyReducesArray(ClassModel model, String nameAndDesc) {
-        MethodModel m = method(model, nameAndDesc);
+        MethodModel m = Methods.find(model, nameAndDesc);
         if (m == null || m.code().isEmpty() || (m.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) return false;
         List<ClassDesc> params = m.methodTypeSymbol().parameterList();
         if (params.isEmpty() || !params.getLast().isArray()) return false;
@@ -677,7 +669,7 @@ public final class EntryReach {
                     case 'I' -> {
                         ClassModel m = know(name);
                         if (m == null) break;
-                        if (EntryReach.method(m, "<clinit>()V") != null) out.add(node('M', name + ".<clinit>()V"));
+                        if (methods.get(m, "<clinit>()V") != null) out.add(node('M', name + ".<clinit>()V"));
                         m.superclass().ifPresent(s -> out.add(node('I', s.asInternalName())));
                         for (var i : m.interfaces()) out.add(node('I', i.asInternalName()));
                     }
@@ -690,7 +682,7 @@ public final class EntryReach {
         private void method(String key, List<Integer> out) {
             int dot = key.indexOf('.');
             ClassModel model = know(key.substring(0, dot));
-            MethodModel m = model == null ? null : EntryReach.method(model, key.substring(dot + 1));
+            MethodModel m = model == null ? null : methods.get(model, key.substring(dot + 1));
             if (m == null || m.code().isEmpty()) return;
             for (Op op : summary(key, m.code().get()).ops) {
                 switch (op.kind()) {
@@ -781,7 +773,7 @@ public final class EntryReach {
             if (internal == null || !initialized.add(internal)) return;
             ClassModel m = know(internal);
             if (m == null) return;
-            if (method(m, "<clinit>()V") != null) add(internal + ".<clinit>()V", from);
+            if (methods.get(m, "<clinit>()V") != null) add(internal + ".<clinit>()V", from);
             m.superclass().ifPresent(s -> initialize(s.asInternalName(), from));
             for (var i : m.interfaces()) initialize(i.asInternalName(), from);
         }
@@ -796,7 +788,7 @@ public final class EntryReach {
                     int dot = key.indexOf('.');
                     String owner = key.substring(0, dot);
                     ClassModel model = know(owner);
-                    MethodModel m = model == null ? null : method(model, key.substring(dot + 1));
+                    MethodModel m = model == null ? null : methods.get(model, key.substring(dot + 1));
                     if (m == null || m.code().isEmpty()) continue;
                     last = key;
                     scan(key, m.code().get());

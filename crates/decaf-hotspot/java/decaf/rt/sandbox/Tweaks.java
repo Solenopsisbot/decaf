@@ -138,6 +138,11 @@ public final class Tweaks {
         return builder.build();
     }
 
+    /** Whether class path directory {@code directory} is this launch's own shim directory ({@link LaunchAccess}). */
+    public static boolean isLaunchDirectory(java.nio.file.Path directory) {
+        return LaunchAccess.isReserved(directory);
+    }
+
     /**
      * I2 ({@code decaf.rt.island.LaunchIsland}): every tweaker the mods of {@code jars} declare,
      * in jar order (the order {@link #read} merges them in): the mod id (or the jar's path when

@@ -20,6 +20,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 crate=$(cd "$here/../.." && pwd)
 work=$(cd "${1:?usage: ref.sh <work dir> <name>}" && pwd)
 name=${2:?usage: ref.sh <work dir> <name>}
+. "$here/workdir.sh"
+outside_git "$work" || exit 2
 JDK=${DECAF_ISLAND_JDK:-$HOME/coding/hj-scratch/jdk25/jdk-25.0.5+8/bin}
 PACK=${DECAF_ISLAND_PACK:-$HOME/scratch-realpack/jars}
 LIBDIR=${DECAF_ISLAND_LIBS:-$HOME/scratch-realpack/lib}

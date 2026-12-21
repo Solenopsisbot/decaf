@@ -31,6 +31,20 @@ final class CacheFiles {
         } finally {
             Files.deleteIfExists(tmp);
         }
+        sweep(target.getParent());
+    }
+
+    /** How old a temporary file must be before it cannot be another server's write in progress. */
+    private static final long ABANDONED_MS = 3_600_000;
+
+    /** Deletes the temporary files writers that died left in {@code dir}. */
+    private static void sweep(Path dir) {
+        long before = System.currentTimeMillis() - ABANDONED_MS;
+        try (var files = Files.newDirectoryStream(dir, "*.tmp")) {
+            for (Path f : files) if (f.toFile().lastModified() < before) f.toFile().delete();
+        } catch (IOException | java.nio.file.DirectoryIteratorException e) {
+            // Tried again at the next write.
+        }
     }
 
     /** The file's text, or null when it is missing or unreadable. */
