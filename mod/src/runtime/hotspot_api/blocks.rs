@@ -10,7 +10,7 @@ pub(crate) mod created;
 mod hooks;
 mod mixins;
 pub use created::{EnumPlan, factory};
-pub use hooks::BlockHooks;
+pub use hooks::{BlockHooks, block_state_answer};
 
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
 pub const STATE: &str = "net/minecraft/world/level/block/state/BlockState";

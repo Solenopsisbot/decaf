@@ -342,6 +342,106 @@ const GRAPH_CLASSES: [&str; 5] = [BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE
 /// of them). Only its selectors matter: it holds no state.
 const TYPED_INSTANCE: &str = "net/minecraft/core/TypedInstance";
 
+const BLOCK_PROPERTIES: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+
+/// What decides one answer `events.rs` gives for a block state it knows only
+/// by block id (`block_state_answer` there).
+struct StateAnswer {
+    /// The classes a Mixin can change the answer in, with the methods there
+    /// whose result it is.
+    methods: &'static [(&'static str, &'static str)],
+    /// The field the method returns, and its descriptor.
+    field: (&'static str, &'static str),
+}
+
+/// javap 26.3: `BlockStateBase.getBlock` is `(Block) this.owner`, a protected
+/// final field `StateHolder.<init>` stores.
+const GET_BLOCK: StateAnswer = StateAnswer {
+    methods: &[
+        (HOLDER, "getBlock"),
+        (STATE_BASE, "getBlock"),
+        (STATE, "getBlock"),
+    ],
+    field: ("owner", "Ljava/lang/Object;"),
+};
+
+/// javap 26.3: `BlockStateBase.isAir` is `this.isAir`, a private final field
+/// its constructor copies from `Properties.isAir`, which `Properties.air`
+/// sets.
+const IS_AIR: StateAnswer = StateAnswer {
+    methods: &[
+        (HOLDER, "isAir"),
+        (STATE_BASE, "isAir"),
+        (STATE, "isAir"),
+        (BLOCK_PROPERTIES, "air"),
+    ],
+    field: ("isAir", "Z"),
+};
+
+/// The [`StateAnswer`] behind `r` on `receiver`, when `events.rs` would answer
+/// it from the block id. `is` is not here: 26.3 has no `is(Block)`, and the
+/// overloads it has are not answered for these states.
+fn state_answer(r: &MethodRef, receiver: &Value) -> Option<&'static StateAnswer> {
+    let answer = match (r.name.as_str(), r.descriptor.as_str()) {
+        ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => &GET_BLOCK,
+        ("isAir", "()Z") => &IS_AIR,
+        _ => return None,
+    };
+    let key = crate::runtime::game_object::text(receiver)?;
+    (key.starts_with(crate::runtime::server_values::BLOCK_STATE)
+        || key.starts_with(crate::runtime::server_values::DEFAULT_BLOCK_STATE))
+    .then_some(answer)
+}
+
+/// Whether `r` on `receiver` is a block-state answer a selected Mixin could
+/// change: ask [`HostContext::block_state_answer_hooked`] before taking it.
+pub fn block_state_answer(r: &MethodRef, receiver: &Value) -> bool {
+    state_answer(r, receiver).is_some()
+}
+
+impl StateAnswer {
+    /// Whether the Mixin `summary` describes, woven into `target`, may change
+    /// this answer: a member on one of the methods, one that stores the field
+    /// (an accessor setter too) or is reflective, or an injector in a state's
+    /// constructor that can replace a value it stores. `@Inject` there cannot,
+    /// nor can one at an `INVOKE` other than the super constructor's.
+    fn changed_by(&self, target: &str, summary: &mixin_handlers::MixinSummary) -> bool {
+        if summary.opaque.is_some() {
+            return true;
+        }
+        let (field, descriptor) = self.field;
+        let on_target = |owner: &mixin_handlers::Owner| match owner {
+            mixin_handlers::Owner::Target => true,
+            mixin_handlers::Owner::Class(owner) => self.methods.iter().any(|(c, _)| c == owner),
+        };
+        summary.members.iter().any(|member| {
+            let selects = |name: &str| member.selectors.iter().any(|s| s.may_select(name));
+            let on_method = match &member.role {
+                Role::Shadow | Role::Invoker => return false,
+                Role::Accessor => return member.descriptor.ends_with(")V") && selects(field),
+                Role::Initializer | Role::StaticInitializer => false,
+                role => {
+                    self.methods
+                        .iter()
+                        .any(|&(class, name)| class == target && selects(name))
+                        || (target != BLOCK_PROPERTIES
+                            && matches!(role, Role::Injector(kind) if kind != "Inject")
+                            && selects("<init>")
+                            && (member.points.is_empty()
+                                || !member.points.iter().all(|point| {
+                                    matches!(point, Point::Invoke(Some(at)) if !at.contains("<init>"))
+                                })))
+                }
+            };
+            on_method
+                || member.effects.reflective
+                || member.effects.writes.iter().any(|write| {
+                    write.name == field && write.descriptor == descriptor && on_target(&write.owner)
+                })
+        })
+    }
+}
+
 /// Property (abstract) and its three subclasses (final), javap 26.3.
 /// StateDefinition's constructor and its create*States methods call their
 /// getPossibleValues, getName, equals and hashCode, and BooleanProperty /
@@ -609,6 +709,25 @@ impl HostContext<'_, '_> {
             })
     }
 
+    /// Whether a selected Mixin may change the answer `events.rs` gives for
+    /// `r` on `receiver` from the block id alone ([`StateAnswer`]). Real Mixin
+    /// weaves these classes and the host runs none of it, so the embedder
+    /// counts such a call instead. This asks the runtime's own selection at
+    /// the call, as [`Self::block_hooks`] does: an in-game session settles no
+    /// Mixin hooks (`game_mixin_hooks.rs`) and would hook every state.
+    pub fn block_state_answer_hooked(&self, r: &MethodRef, receiver: &Value) -> bool {
+        let Some(answer) = state_answer(r, receiver) else {
+            return false;
+        };
+        let lookup = |name: &str| self.runtime.class(name);
+        answer.methods.iter().any(|(target, _)| {
+            self.runtime
+                .selected_mixins_targeting(target)
+                .iter()
+                .any(|mixin| answer.changed_by(target, &mixin_handlers::summarize(mixin, &lookup)))
+        })
+    }
+
     /// A direct vanilla allocation has no superclass entry for the owner
     /// itself. Always include it alongside the actual JVM superclass chain.
     pub fn block_hooks(
@@ -701,7 +820,7 @@ mod tests {
         ),
         (
             "net/minecraft/world/level/block/state/BlockBehaviour.java",
-            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties {} }",
+            "package net.minecraft.world.level.block.state; public abstract class BlockBehaviour { public static class Properties {} public static abstract class BlockStateBase extends StateHolder<Object, Object> {} }",
         ),
         (
             "net/minecraft/world/level/block/HorizontalDirectionalBlock.java",
@@ -720,6 +839,11 @@ mod tests {
     const RETURNABLE: (&str, &str) = (
         "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java",
         "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<R> extends CallbackInfo { public void setReturnValue(R r) {} }",
+    );
+
+    const REDIRECT: (&str, &str) = (
+        "org/spongepowered/asm/mixin/injection/Redirect.java",
+        "package org.spongepowered.asm.mixin.injection; public @interface Redirect { String[] method(); At at(); }",
     );
 
     const HEADER: &str = "package demo;\n\
@@ -778,6 +902,7 @@ mod tests {
         let mut sources: Vec<(&str, &str)> = GAME.to_vec();
         sources.extend_from_slice(MOD);
         sources.push(RETURNABLE);
+        sources.push(REDIRECT);
         sources.push(("demo/Probe.java", &source));
         let classes = javac("block-hooks", &sources)?;
         use std::io::Write as _;
@@ -1397,6 +1522,124 @@ mod tests {
         for target in ["StateHolder", state, typed] {
             let merged = "public boolean is(Object other) { return true; }";
             assert_eq!(graph_for(target, merged), Some(true), "merged on {target}");
+        }
+    }
+
+    /// w1220 P3 follow-up: `getBlock` and `isAir` on a state known by its
+    /// block id are hooked exactly when a Mixin can change that one answer.
+    #[test]
+    fn review_p3_block_state_answers_are_hooked_per_member() {
+        let member = |name: &str, descriptor: &str| MethodRef {
+            owner: STATE.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let get = member("getBlock", "()Lnet/minecraft/world/level/block/Block;");
+        let air = member("isAir", "()Z");
+        let base = "BlockBehaviour.BlockStateBase";
+        let properties = "BlockBehaviour.Properties";
+        let inject = |name: &str| {
+            format!(
+                "@Inject(method = \"{name}\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(CallbackInfo ci) {{ Counter.bump(); }}"
+            )
+        };
+        let redirect = |at: &str| {
+            format!(
+                "@Redirect(method = \"<init>\", at = @At({at}))\n\
+                 private boolean h(BlockBehaviour.Properties p) {{ return true; }}"
+            )
+        };
+        let mut first = true;
+        for (name, target, body, on_block, on_air) in [
+            ("isAir handler", base, inject("isAir"), false, true),
+            ("getBlock handler", base, inject("getBlock"), true, false),
+            ("wildcard", base, inject("is*"), true, true),
+            (
+                "merged isAir on the subclass",
+                "BlockState",
+                "public boolean isAir() { return true; }".into(),
+                false,
+                true,
+            ),
+            (
+                "owner store",
+                "StateHolder",
+                "@Shadow @Final @Mutable protected Object owner;\n\
+                 @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { owner = null; }"
+                    .into(),
+                true,
+                false,
+            ),
+            (
+                "isAir setter",
+                base,
+                "@Mutable @org.spongepowered.asm.mixin.gen.Accessor(\"isAir\") public abstract void air(boolean b);"
+                    .into(),
+                false,
+                true,
+            ),
+            ("Properties.air", properties, inject("air"), false, true),
+            (
+                "constructor field redirect",
+                base,
+                redirect("value = \"FIELD\", target = \"Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;isAir:Z\""),
+                true,
+                true,
+            ),
+            // Controls: the state's class is woven, these answers are not.
+            ("other method", base, inject("getMapColor"), false, false),
+            ("constructor inject", base, inject("<init>"), false, false),
+            (
+                "constructor call redirect",
+                base,
+                redirect("value = \"INVOKE\", target = \"Lnet/minecraft/world/level/block/Block;useShapeForLightOcclusion(Lnet/minecraft/world/level/block/state/BlockState;)Z\""),
+                false,
+                false,
+            ),
+            (
+                "added field",
+                base,
+                "private int extra = 3; public int extra() { return extra; }".into(),
+                false,
+                false,
+            ),
+            (
+                "isAir getter",
+                base,
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"isAir\") public abstract boolean air();"
+                    .into(),
+                false,
+                false,
+            ),
+            ("other property", properties, inject("strength"), false, false),
+        ] {
+            let Some(mut session) = probe_session(target, &body) else {
+                assert!(first, "{name}: fixture did not compile");
+                return;
+            };
+            first = false;
+            let ctx = session.enter();
+            for key in [
+                "game/block-state/minecraft:stone",
+                "game/default-block-state/minecraft:stone",
+            ] {
+                let state = crate::runtime::game_object::server_value(key.into());
+                for (r, hooked) in [(&get, on_block), (&air, on_air)] {
+                    assert!(block_state_answer(r, &state));
+                    assert_eq!(
+                        ctx.block_state_answer_hooked(r, &state),
+                        hooked,
+                        "{name}: {} on {key}",
+                        r.name
+                    );
+                }
+            }
+            // Another receiver is not one of these answers.
+            let block = crate::runtime::game_object::server_value("game/block/minecraft:stone".into());
+            assert!(!block_state_answer(&air, &block));
+            assert!(!ctx.block_state_answer_hooked(&air, &block));
         }
     }
 

@@ -7984,6 +7984,17 @@ impl Backend {
             self.record_counted_member(r)?;
             return Err(Fail::Counted);
         }
+        // P3 follow-up: the host answers `getBlock` and `isAir` on a state it
+        // knows by block id without the handlers a selected Mixin weaves into
+        // them (or into what they return). Count it, as on a live state above.
+        if let Some(recv) = receiver
+            && hotspot_api::blocks::block_state_answer(r, recv)
+            && self.model_context().block_state_answer_hooked(r, recv)
+        {
+            self.host_calls += 1;
+            self.record_counted_member(r)?;
+            return Err(Fail::Counted);
+        }
         // Only FluidStorage's real initializer may publish this field.
         // A parent shim getter cannot use the generic Fabric field-event
         // model: doing so would skip both lookups and the cauldron cycle.
@@ -13701,6 +13712,8 @@ mod server_class_tests {
     }
 }
 
+#[cfg(test)]
+mod block_state_answer_tests;
 #[cfg(test)]
 mod creative_tab_enum_tests;
 
