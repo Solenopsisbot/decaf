@@ -88,6 +88,94 @@ struct PluginSession {
     answers: BTreeMap<(String, String), Result<bool, String>>,
 }
 
+/// M1 (docs/hotspot/mixin.md, "Plugin decisions"): what the launch's real Mixin decided for
+/// each mixin a config with a plugin lists on this side. On HotSpot the JVM runs Fabric's
+/// Mixin, which asks every plugin about every listed mixin with the whole pack loaded; the
+/// sessions above run each plugin on its jar alone, so a plugin that applies a compat mixin
+/// only when another mod is present declines it here and applies it there. When a launch
+/// installs these ([`crate::runtime::StdHost::set_launch_mixin_decisions`]), the runtime Mixin index
+/// follows them instead of the sessions: a known decision answers exactly, and a mixin whose
+/// plugin's decision is not known (it ran after a counted call) is treated as selected but not
+/// applied, so proofs that read [`crate::runtime::Runtime::selected_mixins_targeting`] never miss it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchMixinDecisions {
+    /// Mixin (internal name) → the targets (internal names) Mixin kept after the plugin
+    /// answered, or `None` when the decision is not known.
+    mixins: BTreeMap<String, Option<BTreeSet<String>>>,
+}
+
+/// One [`LaunchMixinDecisions`] answer for a `(mixin, target)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchVerdict {
+    /// The plugin kept the target: Mixin applies the mixin there.
+    Applies,
+    /// The plugin declined the target (or the mixin): Mixin never applies it there.
+    Declined,
+    /// The plugin's decision is not known: the mixin may apply.
+    Uncertain,
+}
+
+impl LaunchMixinDecisions {
+    /// Parse the JVM's rows (`Weaving.pluginDecisions`): `mixin \t known \t targets`, with
+    /// the mixin and its targets as binary names, `known` `1` or `0`, and the targets
+    /// comma-separated, `-` when Mixin never prepared the mixin. A mixin listed twice with
+    /// different answers is not known.
+    pub fn parse(rows: &[String]) -> Result<Self, String> {
+        let mut mixins: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+        for row in rows {
+            let mut fields = row.split('\t');
+            let (Some(mixin), Some(known), Some(targets), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(format!("malformed plugin decision row {row:?}"));
+            };
+            if mixin.is_empty() || !matches!(known, "0" | "1") {
+                return Err(format!("malformed plugin decision row {row:?}"));
+            }
+            let decided = (known == "1" && targets != "-").then(|| {
+                targets
+                    .split(',')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.replace('.', "/"))
+                    .collect::<BTreeSet<_>>()
+            });
+            let key = mixin.replace('.', "/");
+            match mixins.get(&key).map(|previous| *previous == decided) {
+                Some(true) => {}
+                Some(false) => {
+                    mixins.insert(key, None);
+                }
+                None => {
+                    mixins.insert(key, decided);
+                }
+            }
+        }
+        Ok(Self { mixins })
+    }
+
+    /// Whether the launch answered for no mixin at all (no selected config has a plugin).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mixins.is_empty()
+    }
+
+    /// How many mixins the launch answered for, and how many of those are known.
+    pub fn counts(&self) -> (usize, usize) {
+        let known = self.mixins.values().filter(|d| d.is_some()).count();
+        (self.mixins.len(), known)
+    }
+
+    /// The answer for `mixin` at `target` (internal names), or `None` when the launch named
+    /// no decision for the mixin (its config has no plugin, or it is a companion): the
+    /// config gates answer as before.
+    pub(crate) fn verdict(&self, mixin: &str, target: &str) -> Option<LaunchVerdict> {
+        Some(match self.mixins.get(mixin)? {
+            None => LaunchVerdict::Uncertain,
+            Some(kept) if kept.contains(target) => LaunchVerdict::Applies,
+            Some(_) => LaunchVerdict::Declined,
+        })
+    }
+}
+
 /// Every plugin session of one jar on one side, as the weave planner asks it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ConfigPlugins {

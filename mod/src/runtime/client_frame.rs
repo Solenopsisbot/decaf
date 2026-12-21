@@ -273,7 +273,7 @@ pub(crate) fn options_call(option: &str, values: &ClientOptions, r: &MethodRef) 
     match option {
         "particles" => values.particles.as_ref().map(|status| {
             crate::runtime::game_object::client_value(format!(
-                "enum/net/minecraft/client/ParticleStatus/{status}"
+                "enum/net/minecraft/server/level/ParticleStatus/{status}"
             ))
         }),
         "sensitivity" => values.sensitivity.map(Value::Float),

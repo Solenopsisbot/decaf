@@ -79,7 +79,28 @@ final class Configs {
     static final int MIXINEXTRAS_COMPAT = 10000;
 
     /** One config Mixin is given: the resource path, Fabric's decorations and the filtered document. */
-    record Selected(String path, String modId, int compat, byte[] document, int woven, int excluded) {}
+    record Selected(String path, String modId, int compat, byte[] document, int woven, int excluded, boolean askedAll) {}
+
+    /**
+     * A mixin that applies on this side but that Decaf leaves out of the weave. M1: when its
+     * config has a plugin ({@code plugin} not null) and Decisions is installed it is served to
+     * Mixin anyway, only so that Mixin asks the plugin about it ({@link Decisions#askOnly});
+     * {@link #settle} replays every row, with the targets the plugin kept when that is known.
+     */
+    record LeftOut(String modId, String name, boolean required, String config, String plugin) {}
+
+    final List<LeftOut> leftOut = new ArrayList<>();
+    /** M1: each mixin listed on this side by a config with a plugin, with that plugin's class. */
+    final Map<String, String> pluginOf = new LinkedHashMap<>();
+    /** M1: mixins whose targets {@link #settle} replaced with a known plugin decision. */
+    final Set<String> settled = new LinkedHashSet<>();
+    /** M1: per mod id, the listed mixins a known plugin decision removed (no target kept). */
+    final Map<String, Set<String>> removed = new java.util.TreeMap<>();
+    /** M1: per mod id, the listed mixins a known plugin decision kept only some targets of. */
+    final Map<String, Set<String>> narrowed = new java.util.TreeMap<>();
+    /** Game targets {@link #gameTarget} marked targeted / synced-data since the last {@link #settle}. */
+    private final Set<String> targetedMarks = new LinkedHashSet<>();
+    private final Set<String> syncedMarks = new LinkedHashSet<>();
 
     final List<Selected> selected = new ArrayList<>();
     /** Mod classes a mixin left out of the weave also targets: every load counts. */
@@ -105,8 +126,6 @@ final class Configs {
     // Game targets filtered before shouldApplyMixin have no exact plugin decision.
     final Set<String> opaqueMixins = new LinkedHashSet<>();
     private final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
-    /** I2: each Mixin on this side whose config names a plugin, with that plugin (Weaving.plugins). */
-    final Map<String, String> plugins = new java.util.TreeMap<>();
     private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
     private boolean incomplete;
     int woven;
@@ -120,8 +139,11 @@ final class Configs {
      * classification is then exactly the one without an island.
      */
     java.util.function.Predicate<String> island = name -> false;
-    /** Mixins left out of the weave, by mixin, with their targets (binary names). */
-    final Map<String, List<String>> leftOut = new LinkedHashMap<>();
+    /**
+     * I2: {@link #leftOut}'s Mixins with the targets they have (binary names): the listed ones
+     * until {@link #settle}, then the ones a known plugin decision kept.
+     */
+    final Map<String, List<String>> leftOutTargets = new LinkedHashMap<>();
 
     private final URL[] urls;
     private final Weaving.Owners owners;
@@ -199,12 +221,18 @@ final class Configs {
                 ? config.get("package").getAsString() : "";
         if (!pkg.isEmpty()) packagePrefixes.add(pkg);
         // Stage 1 (M12', m20): record plugin class -> declaring mod ID before Mixin loads the plugin.
+        String plugin = null;
         if (config.has("plugin") && config.get("plugin").isJsonPrimitive()) {
-            String plugin = config.get("plugin").getAsString();
+            plugin = config.get("plugin").getAsString();
             if (!plugin.isEmpty()) {
                 decaf.rt.sandbox.ModThreads.registerPluginMods(loader, plugin, List.of(modId));
+            } else {
+                plugin = null;
             }
         }
+        // M1: with the pinned edits in place, a left-out mixin of a plugin's config is served
+        // too, so Mixin asks the plugin about it as Fabric's Mixin does (Decisions).
+        boolean asking = plugin != null && Decisions.installed();
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
         for (String list : LIST_KEYS) {
@@ -221,9 +249,7 @@ final class Configs {
                 if (applies) {
                     declaringConfigs.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(path);
                     if (config.has("plugin")) opaqueMixins.add(name);
-                    if (config.get("plugin") instanceof JsonElement p && p.isJsonPrimitive() && !p.getAsString().isEmpty()) {
-                        plugins.put(name, p.getAsString());
-                    }
+                    if (plugin != null) pluginOf.putIfAbsent(name, plugin);
                 }
                 if (applies && !auditMixins.containsKey(name)) {
                     List<String> listed = targets(name);
@@ -236,8 +262,9 @@ final class Configs {
                 // the compatibility level changes how Mixin applies injectors.
                 // A supported static accessor needs Mixin's real selection and
                 // coprocessor even though the target itself stays in the parent.
+                // The loader's Owners decides per side (P8: one is selected on a server).
                 if (compat >= 0 && (weaves(name, applies)
-                        || (applies && client && owners.shimAccessor(modId, path, name)))) {
+                        || (applies && owners.shimAccessor(modId, path, name)))) {
                     kept.add(entry);
                     if (applies) {
                         keptHere++;
@@ -251,13 +278,24 @@ final class Configs {
                                 // (filteredGame, GameMixins.Missing, markTargeted), so a cast to
                                 // the Mixin's interface still counts. Never true without an island.
                                 String binary = target.replace('/', '.');
-                                if (isGame(binary) && island.test(binary)) gameTarget(modId, name, binary);
+                                if (isGame(binary) && island.test(binary)) {
+                                    gameTarget(modId, name, binary);
+                                    // I2: without an island this Mixin is ask-only. A refusal
+                                    // while its plugin answers must decide the same in both.
+                                    if (asking) Decisions.askedForIsland.add(name);
+                                }
                             }
                         }
                     }
                 } else if (applies) {
                     droppedHere++;
-                    unwovenTargets(modId, name, required);
+                    // Until Mixin has asked the plugin, every listed target is assumed.
+                    unwovenTargets(modId, name, required, null);
+                    leftOut.add(new LeftOut(modId, name, required, path, asking ? plugin : null));
+                    if (asking) {
+                        kept.add(entry);
+                        Decisions.askOnly.add(name);
+                    }
                 }
             }
             config.add(list, kept);
@@ -265,7 +303,64 @@ final class Configs {
         woven += keptHere;
         excluded += droppedHere;
         byte[] document = GSON.toJson(config).getBytes(StandardCharsets.UTF_8);
-        selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere));
+        selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere,
+                droppedHere == 0 || asking));
+    }
+
+    /**
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): after Mixin selected, give each listed
+     * mixin of a plugin's config whose plugin's decisions are known ({@code known} maps plugin
+     * class to whether they are) the targets the plugin kept, and rebuild what the left-out
+     * mixins' targets fed: {@link #unwoven}, {@link #unwovenRequired}, {@link #unwovenParents},
+     * {@link #filteredGame}, {@link #missing} and the audit rows. A mixin whose plugin is not
+     * known, or whose decision was not recorded, keeps every listed target, as before M1.
+     * Called once, before {@code MixinWeaver.readSelection} adds the plugins' companions.
+     */
+    void settle(Map<String, Boolean> known) {
+        settled.clear();
+        removed.clear();
+        narrowed.clear();
+        for (var entry : pluginOf.entrySet()) {
+            String mixin = entry.getKey();
+            if (!Boolean.TRUE.equals(known.get(entry.getValue()))) continue;
+            List<String> kept = Decisions.decided(mixin);
+            if (kept == null) continue;
+            settled.add(mixin);
+            var row = auditMixins.get(mixin);
+            if (row == null) continue;
+            List<String> listed = targets(mixin);
+            if (kept.isEmpty()) {
+                auditMixins.remove(mixin);
+                removed.computeIfAbsent(row.getKey(), k -> new java.util.TreeSet<>()).add(mixin);
+            } else {
+                auditMixins.put(mixin, Map.entry(row.getKey(), kept.stream().map(t -> t.replace('.', '/')).toList()));
+                if (listed == null || !new LinkedHashSet<>(kept).containsAll(listed)
+                        || !new LinkedHashSet<>(listed).containsAll(kept)) {
+                    narrowed.computeIfAbsent(row.getKey(), k -> new java.util.TreeSet<>()).add(mixin);
+                }
+            }
+        }
+        leftOutTargets.clear();
+        unwoven.clear();
+        unwovenRequired.clear();
+        unwovenParents.clear();
+        filteredGame.clear();
+        missing.clear();
+        targetedMarks.clear();
+        syncedMarks.clear();
+        for (LeftOut row : leftOut) {
+            unwovenTargets(row.modId(), row.name(), row.required(),
+                    row.plugin() != null && settled.contains(row.name()) ? Decisions.decided(row.name()) : null);
+        }
+    }
+
+    /** M1: what {@link #settle} left marked, for {@code GameMixins.settle} after the companions. */
+    Set<String> targetedMarks() {
+        return targetedMarks;
+    }
+
+    Set<String> syncedMarks() {
+        return syncedMarks;
     }
 
     private final Map<String, Integer> ownerCache = new java.util.HashMap<>();
@@ -333,13 +428,19 @@ final class Configs {
         } catch (IOException | ClassNotFoundException | IllegalArgumentException e) {
             accessorOnly = false;
         }
-        if (!accessorOnly) GameMixins.markTargeted(target);
+        if (!accessorOnly) {
+            GameMixins.markTargeted(target);
+            targetedMarks.add(target);
+        }
         if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
                 .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
         Set<String> interfaces = new LinkedHashSet<>();
         try {
             ClassModel model = CLASS_FILE.parse(Service.classBytes(name));
-            if (touchesSyncedData(model)) GameMixins.markSyncedData(target);
+            if (touchesSyncedData(model)) {
+                GameMixins.markSyncedData(target);
+                syncedMarks.add(target);
+            }
             // An accessor/invoker mixin is itself an interface added to its targets.
             if ((model.flags().flagsMask() & ClassFile.ACC_INTERFACE) != 0) interfaces.add(name.replace('.', '/'));
             for (var iface : model.interfaces()) interfaces.add(iface.asInternalName());
@@ -570,10 +671,11 @@ final class Configs {
         return GSON.toJson(filteredGame);
     }
 
-    private void unwovenTargets(String modId, String name, boolean required) {
-        List<String> targets = targets(name);
+    /** {@code decided}: the targets a known plugin decision kept, or null for every listed one. */
+    private void unwovenTargets(String modId, String name, boolean required, List<String> decided) {
+        List<String> targets = decided != null ? decided : targets(name);
         if (targets == null) return;
-        leftOut.put(name, targets);
+        leftOutTargets.put(name, targets);
         for (String target : targets) {
             if (isGame(target)) {
                 if (isGameModClass(target)) {
@@ -657,6 +759,8 @@ final class Configs {
                 if (mapper == null) return new String[]{"?"};
                 if (mapper.isDefault()) continue;
                 opaque = true;
+                // M1: a settled mixin's targets are Mixin's own declared targets, remapped.
+                if (settled.contains(mixin)) continue;
                 String ref = mixin.replace('.', '/');
                 for (String raw : softTargets.getOrDefault(mixin, Set.of())) {
                     String mapped = mapper instanceof IClassReferenceMapper classes
@@ -776,7 +880,7 @@ final class Configs {
     private final Map<String, List<String>> targetCache = new LinkedHashMap<>();
 
     /** The binary names a {@code @Mixin} class targets, or null if it is no readable mixin. */
-    private List<String> targets(String mixin) {
+    List<String> targets(String mixin) {
         return targetCache.computeIfAbsent(mixin, name -> {
             byte[] bytes;
             try {

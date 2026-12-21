@@ -18,34 +18,30 @@ import java.util.TreeSet;
  *
  * <p>The build decides by more than its own classes' Mixins: a slice's or a guard field's class,
  * the mod classes the island reaches, and (the pack pass) which Mixins exist at all. So
- * {@link #watched} names those classes too, and the rows hold, per class, the host's selection, the
- * weaver's, the Mixins left out of the weave and the uncertain mark, and one digest of every Mixin
- * that applies on this side with its targets.
+ * {@link #watched} names those classes too, and the rows hold, per class, the host's selection
+ * with its certainty, the weaver's, the Mixins left out of the weave and whether the class's
+ * selection is uncertain ({@link Weaving#selectionUncertain}), and one digest of every Mixin that
+ * applies on this side with its targets. All of it follows the config plugins' real decisions (M1).
  *
  * <p><b>One view for two weavers.</b> The build's weaver runs in island mode and a warm start's does
  * not, so a Mixin that targets island classes and others is woven in the first and left out in
- * the second, which makes its targets uncertain there. The rows call such a Mixin left out in both,
- * and give no uncertain mark for its targets, nor for the island's own classes: outside island mode
- * the weaver does not weave those, so it never marks them. What else can set the mark before
- * anything is woven shows in the other rows (a Mixin a plugin added) or refuses the stored island
- * outright (a counted selection, {@link StoredIsland#refusal}). M1's {@code selectionUncertain}
- * answers for any class in both modes: with it, every name gets a row from that.
+ * the second. The rows call such a Mixin left out in both. The weaver's own uncertain mark also
+ * follows what it wove, so the rows leave it out: before anything is woven it only repeats them (a
+ * Mixin left out, one a plugin added to several kinds of class, an uncertain selection).
  */
 final class Selections {
     private final Map<String, Set<String>> kept;
     private final Map<String, List<String>> leftOut;
     /** Every Mixin that applies on this side, with its targets (binary names, or {@code ?}). */
     private final Map<String, Set<String>> audited = new TreeMap<>();
-    private final Set<String> uncertain;
-    private final Map<String, String> plugins;
+    private final java.util.function.Predicate<String> uncertain;
 
     private Selections(Weaving weaving) {
         kept = weaving.selectedOn(name -> true);
         leftOut = weaving.leftOutOn(name -> true);
-        uncertain = weaving.uncertainNames();
-        plugins = weaving.plugins();
+        uncertain = weaving::selectionUncertain;
         Map<String, List<String>> all = weaving.audited();
-        if (kept == null || leftOut == null || uncertain == null || plugins == null || all == null) {
+        if (kept == null || leftOut == null || all == null) {
             throw new IllegalStateException("the weaver cannot report its selection");
         }
         all.forEach((mixin, targets) -> audited.put(mixin, binary(targets)));
@@ -58,20 +54,6 @@ final class Selections {
      */
     static Selections read(Weaving weaving) {
         return new Selections(weaving);
-    }
-
-    /**
-     * A listed Mixin on one of the classes {@code island} whose config has a plugin, or null. Only the
-     * plugin knows whether it applies this time, and a warm start's Mixin never asks: outside
-     * island mode the Mixin is left out before that. The host's rows do not show the plugin's answer either
-     * until the launch hands the real decisions over (M1), so until then such an island is not
-     * stored. (A Mixin a plugin adds itself shows in the audited row.)
-     */
-    String decidedByPlugin(Set<String> island) {
-        for (var m : audited.entrySet()) {
-            if (plugins.containsKey(m.getKey()) && m.getValue().stream().anyMatch(island::contains)) return m.getKey();
-        }
-        return null;
     }
 
     /** The classes outside {@code set.classes} whose Mixins decided something in {@code built} (class doc). */
@@ -87,19 +69,15 @@ final class Selections {
     List<String> rows(Collection<String> island, Collection<String> watched, Map<String, Set<String>> host) {
         Set<String> own = Set.copyOf(island), others = new TreeSet<>(watched), names = new TreeSet<>(own);
         names.addAll(others);
-        Set<String> mixed = new TreeSet<>(), unsure = new TreeSet<>(uncertain), byMode = new TreeSet<>(own);
+        Set<String> mixed = new TreeSet<>();
         audited.forEach((mixin, targets) -> {
-            if (targets.stream().anyMatch(own::contains) && !own.containsAll(targets)) {
-                mixed.add(mixin);
-                byMode.addAll(targets);
-            }
+            if (targets.stream().anyMatch(own::contains) && !own.containsAll(targets)) mixed.add(mixin);
         });
-        unsure.removeAll(byMode);
         List<String> rows = new ArrayList<>();
         for (String name : names) {
             Set<String> mixins = host.get(name);
             rows.add("host " + name + ' ' + (mixins == null ? "?" : String.join(",", new TreeSet<>(mixins))));
-            if (unsure.contains(name)) rows.add("uncertain " + name);
+            if (uncertain.test(name)) rows.add("uncertain " + name);
         }
         for (String name : others) {
             Set<String> mixins = new TreeSet<>(kept.getOrDefault(name, Set.of()));

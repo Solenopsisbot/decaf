@@ -9,7 +9,18 @@ pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
+    /// The declared launch (`declared_launch.rs`): the default for an eligible configured
+    /// launch, or asked for with `--fabric-tmpdir /tmp`.
     pub declared_tmpdir: bool,
+    /// `--fabric-undeclared`: run a configured launch undeclared.
+    pub undeclared: bool,
+    /// Why a configured launch runs undeclared, for the report.
+    pub undeclared_reason: Option<&'static str>,
+    /// The declared launch's inputs as the JVM answered them right after it was created.
+    pub launch: std::sync::OnceLock<Value>,
+    /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
+    /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
+    pub epoch_ladder: bool,
     pub game_effects: Option<crate::game_file_effects::Proofs>,
     pub production_client: bool,
     /// Wave 1220 I2: the player's game jar, declared for the game-class island
@@ -92,6 +103,7 @@ impl FabricConfig {
             && self.load_late.is_none()
             && !self.use_server_arguments
             && !self.declared_tmpdir
+            && !self.undeclared
             && self.game_effects.is_none()
             && !self.production_client
             && self.game_jar.is_none()
@@ -119,6 +131,14 @@ impl FabricConfig {
         }
         if self.declared_tmpdir {
             report["fabric_tmpdir"] = Self::tmpdir_inputs();
+            report["fabric_declared_launch"] = match self.launch.get() {
+                Some(inputs) => {
+                    crate::declared_launch::report(inputs, crate::declared_launch::options())
+                }
+                None => json!({"declared": true, "inputs": "unrecorded"}),
+            };
+        } else if let Some(reason) = self.undeclared_reason {
+            report["fabric_declared_launch"] = json!({"declared": false, "reason": reason});
         }
         if self.production_client {
             report["fabric_client_unset"] = json!(["fabric.development", "fabric.client.gametest"]);
@@ -165,7 +185,9 @@ impl FabricConfig {
                 manifest = json!({"production_client": true, "config": manifest});
             }
             let manifest = if self.declared_tmpdir {
-                json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest})
+                json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest,
+                    "declared_launch": crate::declared_launch::keyed(
+                        self.launch.get(), crate::declared_launch::options())})
             } else {
                 manifest
             };
@@ -181,7 +203,10 @@ impl FabricConfig {
                 None => manifest,
             };
             let digest = format!("{:x}", Sha256::digest(manifest.to_string()));
-            if self.game_effects.is_some() {
+            // The prefix makes the Fabric loader compute the Mixin-changed member set
+            // (`gameFileChanges`). w1220 P5 review: the declared launch needs it too, for the
+            // host's Mixin-hook rule (horizon-native-java `game_mixin_hooks.rs`).
+            if self.game_effects.is_some() || self.declared_tmpdir {
                 format!("game-file-effects-v2:{digest}")
             } else {
                 digest
@@ -210,6 +235,34 @@ mod tests {
         let stock = config.cache_key();
         config.declared_tmpdir = true;
         assert_ne!(stock, config.cache_key());
+        // w1220 P5: the recorded inputs key the launch too, and an unrecorded launch never
+        // shares a recorded one's key.
+        let unrecorded = config.cache_key();
+        config
+            .launch
+            .set(json!({"runtime:maxMemory": "536870912", "property:user.home": "/a"}))
+            .unwrap();
+        let recorded = config.cache_key();
+        assert_ne!(unrecorded, recorded);
+        let other = FabricConfig {
+            use_server_arguments: true,
+            declared_tmpdir: true,
+            ..Default::default()
+        };
+        other
+            .launch
+            .set(json!({"runtime:maxMemory": "1073741824", "property:user.home": "/a"}))
+            .unwrap();
+        assert_ne!(other.cache_key(), recorded);
+        let home = FabricConfig {
+            use_server_arguments: true,
+            declared_tmpdir: true,
+            ..Default::default()
+        };
+        home.launch
+            .set(json!({"runtime:maxMemory": "536870912", "property:user.home": "/b"}))
+            .unwrap();
+        assert_eq!(home.cache_key(), recorded, "user.home is report-only");
         let mut report = json!({});
         config.annotate(&mut report);
         assert_eq!(
@@ -217,6 +270,27 @@ mod tests {
             json!({"os.name": "Linux", "java.io.tmpdir": "/tmp",
             "io.netty.tmpdir": null, "io.netty.native.workdir": null, "TMPDIR": null})
         );
+        assert_eq!(report["fabric_declared_launch"]["declared"], true);
+        assert_eq!(
+            report["fabric_declared_launch"]["inputs"]["property:user.home"],
+            "/a"
+        );
+        let mut undeclared = FabricConfig {
+            use_server_arguments: true,
+            undeclared_reason: Some("TMPDIR is set"),
+            ..Default::default()
+        };
+        let mut report = json!({});
+        undeclared.annotate(&mut report);
+        assert_eq!(
+            report["fabric_declared_launch"],
+            json!({"declared": false, "reason": "TMPDIR is set"})
+        );
+        assert!(report.get("fabric_tmpdir").is_none());
+        undeclared.undeclared_reason = None;
+        let mut report = json!({});
+        undeclared.annotate(&mut report);
+        assert!(report.get("fabric_declared_launch").is_none());
     }
 
     /// I2: a declared game jar is in the launch's facts (path, size, hash) and keys it by its

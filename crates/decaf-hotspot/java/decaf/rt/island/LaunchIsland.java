@@ -247,9 +247,7 @@ public final class LaunchIsland {
         String notStored = null;
         try {
             if (before != null && island.status() != Island.Status.CLOSED) {
-                String plugged = before.decidedByPlugin(island.set().classes);
-                if (plugged != null) notStored = "a config plugin decides whether " + plugged + " applies";
-                else if (!unchanged()) notStored = "a file of the launch changed after it was hashed";
+                if (!unchanged()) notStored = "a file of the launch changed after it was hashed";
                 else {
                     keep = stored(island, before, selection);
                     keep.store(inputs.cacheDir(), outcomeKey);
@@ -419,7 +417,7 @@ public final class LaunchIsland {
         if (shas == null || shas.length != files.size()) return;
         String runtime = runtimeAt < 0 ? null : shas[runtimeAt];
         String host = hostAt < 0 ? null : shas[hostAt];
-        StringBuilder text = new StringBuilder("decaf launch key 3\nside SERVER\nconfig ")
+        StringBuilder text = new StringBuilder("decaf launch key 4\nside SERVER\nconfig ")
                 .append(inputs.configKey()).append('\n');
         text.append("runtime ").append(runtime == null ? "-" : runtime).append('\n');
         text.append("host ").append(host == null ? "-" : host).append('\n');

@@ -679,6 +679,11 @@ impl<H: Host> Runtime<'_, H> {
     /// `findStatic`/`findVirtual` on a JDK class: a direct handle when the
     /// JDK has the member, `NoSuchMethodException` when it does not. A jar
     /// class is left to `jdk_reflect_proxy.rs`, which reads its class file.
+    ///
+    /// w1220 P5 re-check 2 (R1-P3-1): this and [`Self::find_jdk_constructor`] hand out direct
+    /// handles only for jar classes and the `JDK_LOOKUPS` allow-list, so `invoke_direct`'s host
+    /// calls never answer a game member. Widening either to a game class needs the hooked-answer
+    /// note there (`Runtime::host_invoke_noting_hooks`, `game_mixin_hooks.rs`).
     fn find_jdk_member(
         &mut self,
         wanted_static: bool,

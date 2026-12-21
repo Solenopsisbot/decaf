@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mod_api::{Hand, Host, ItemKey, ItemStack, PlayerRef, ServerHost};
 
@@ -122,21 +123,55 @@ pub(crate) fn server_facts(host: &dyn ServerHost) -> ServerFacts {
 /// (counted) rather than answering. Sunrise implements both, so a real server always reads.
 /// Every server firing calls this (wave 1220 P10), so an unprovided read must not abort the
 /// firing: integration 1220b's mod tests caught exactly that (a death event and seven sound
-/// firings ran no listener).
+/// firings ran no listener). A panic in `players()` drops every player for this firing; a
+/// panic in one player's read drops only that player.
+///
+/// A panic is not silent, though (wave 1220b review, P3-1): the first one of each read in this
+/// process is logged with its message ([`read_or_warn`]), so a Sunrise bug can be told apart
+/// from a player who simply has no abilities, whose refusal is the same counted one.
 pub(crate) fn player_abilities(host: &dyn ServerHost) -> BTreeMap<u128, FacadeAbilities> {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    let Ok(players) = catch_unwind(AssertUnwindSafe(|| host.players().server_players())) else {
+    static PLAYERS: AtomicBool = AtomicBool::new(false);
+    static ABILITIES: AtomicBool = AtomicBool::new(false);
+    let Some(players) = read_or_warn("ServerHost::players", &PLAYERS, || {
+        host.players().server_players()
+    }) else {
         return BTreeMap::new();
     };
     players
         .into_iter()
         .filter_map(|player| {
-            let abilities = catch_unwind(AssertUnwindSafe(|| player.abilities(host)))
-                .ok()
-                .flatten()?;
+            let abilities = read_or_warn("PlayerRef::abilities", &ABILITIES, || {
+                player.abilities(host)
+            })
+            .flatten()?;
             Some((player.uuid(), abilities_fact(abilities)))
         })
         .collect()
+}
+
+/// Runs one host read, turning a panic into `None`. The first panic of the read named `read`
+/// (one `warned` flag per read) is logged with its message; later ones aren't, since a host that
+/// lacks the read panics at every firing.
+fn read_or_warn<T>(read: &str, warned: &AtomicBool, body: impl FnOnce() -> T) -> Option<T> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            if !warned.swap(true, Ordering::Relaxed) {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|m| (*m).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a non-text panic".to_owned());
+                log::warn!(
+                    "{}: host read panicked: {read}: {message} (the façade refuses getAbilities \
+                     for the players it drops, counted; later panics of this read aren't logged)",
+                    crate::LOG
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Sunrise's `PlayerAbilities` by 26.3's `Abilities` field names: `may_fly` is `mayfly`,
@@ -424,5 +459,21 @@ mod tests {
                 "aa:b"
             ]
         );
+    }
+
+    /// A panicking host read gives `None` and marks its read as warned, so only the first panic
+    /// is logged; a read that returns gives its value and leaves the flag alone (wave 1220b
+    /// review, P3-1).
+    #[test]
+    fn a_panicking_host_read_is_none_and_warns_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let warned = AtomicBool::new(false);
+        assert_eq!(read_or_warn("test::ok", &warned, || 7), Some(7));
+        assert!(!warned.load(Ordering::Relaxed));
+        let none: Option<u8> = read_or_warn("test::panics", &warned, || panic!("not implemented"));
+        assert_eq!(none, None);
+        assert!(warned.load(Ordering::Relaxed));
+        let again: Option<u8> = read_or_warn("test::panics", &warned, || panic!("not implemented"));
+        assert_eq!(again, None);
     }
 }

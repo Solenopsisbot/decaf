@@ -455,6 +455,11 @@ impl StdHost {
         for entry in &self.registrations {
             value(&entry.value, out);
         }
+        // w1220 P5: the items the embedder's JVM proved are no `BlockItem`, for the call
+        // running now (`StdHost::prove_non_block_items`).
+        for item in &self.non_block_items {
+            value(item, out);
+        }
         for entry in &self.simple_registries {
             value(&entry.key, out);
             value(&entry.registry, out);
@@ -3684,6 +3689,7 @@ mod tests {
             "menu_states",
             "posted_events",
             "registrations",
+            "non_block_items",
             "registered_locations",
             "simple_registries",
             "block_entity_holders",
@@ -3801,7 +3807,18 @@ mod tests {
             // Static registry ids and hook state, and a method plus two offsets.
             "root_additions",
             "root_add_hooks_exposed",
+            // w1220 P5: registry ids whose entry-added event escaped, and a counter.
+            "registry_add_hooks",
+            "declaration_omissions",
+            "registration_effects_enforced",
+            "last_registration_counts",
+            "accounted_registrations",
             "game_file_proof",
+            // w1220 P5 review: Mixin target names, a flag, and a method plus tier.
+            "game_mixin_hooks",
+            "game_mixin_hooks_enforced",
+            "deferred_file_epoch",
+            "awaiting_selection",
             // The collection-store generation already covered by saturation.
             "saturated_generation",
             // A dimension name and a lend id (`level_random.rs`).
@@ -3921,6 +3938,9 @@ mod tests {
             // Wave 1220 I2: the island report (`voxel_shape_gate`): a status, a key, class and
             // entry names, no objects (island objects live in Java, `IslandCalls`).
             "island",
+            // M1: the launch's plugin decisions (mixin and target names) and their generation.
+            "launch_mixin_decisions",
+            "launch_mixin_generation",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

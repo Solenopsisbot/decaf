@@ -9,12 +9,6 @@
 # warm start before it uses the stored one; a start after it must close the island, count the
 # mod's calls and leave no stored file.
 #
-# HOST_DECISIONS=1 expects all of that. It needs the plugins' real decisions in the host (M1). Without
-# them an island with a Mixin that a plugin decides is not stored at all (Selections.decidedByPlugin),
-# so the first case's warm start builds again; and the host does not know that the Mixin applies,
-# so its own model still answers after the change, uncounted, with an island or without. The
-# default run expects the first and names the second. Drop both, and the switch, with that rule.
-#
 # Needs a linked decaf-hotspot (DECAF_ISLAND_BIN), its runtime jar (DECAF_ISLAND_RT) and shims with
 # facts.txt (DECAF_ISLAND_SHIMS), the player's game jar, and what run.sh needs. Skips (exit 0)
 # without the binary or the game jar. Runs without a network.
@@ -83,16 +77,10 @@ for case in 'island "ShapesMixin" -' 'slice - BlockMixin'; do
   changed=$(start "$name" changed)
   answer='DECISION max=0.5 empty=false counted=0'
   want="OPEN built $answer files=1" again="OPEN cached $answer files=1" why='Mixin selected otherwise than when the stored island was built'
-  if [ "$name" = island ] && [ -z "${HOST_DECISIONS:-}" ]; then
-    want="OPEN built $answer files=0" again=$want why="the weaver applied Mixin decisionmod.mixin.ShapesMixin"
-  fi
   if [ "$cold" = "$want" ] && [ "$warm" = "$again" ] \
-      && [[ "$changed" =~ ^CLOSED\ built\ .*counted=${HOST_DECISIONS:+[1-9]}[0-9]*\ files=0$ ]] \
+      && [[ "$changed" =~ ^CLOSED\ built\ .*counted=[1-9][0-9]*\ files=0$ ]] \
       && grep -q "$why" "$dir/$name/changed.json"; then
     echo "ok $name: cold [$cold] warm [$warm] after the change [$changed]"
-    if [ -z "${HOST_DECISIONS:-}" ] && [[ "$changed" == *"counted=0 "* ]]; then
-      echo "KNOWN $name: the host answers after the change without knowing the Mixin applies (needs M1's decisions)"
-    fi
   else
     printf 'FAIL %s: %s\n' "$name" "cold [$cold]" "$name" "warm [$warm]" "$name" "after the change [$changed]"; fail=1
   fi

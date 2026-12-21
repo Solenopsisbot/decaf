@@ -473,13 +473,14 @@ pub(super) extern "system" fn island_report<'l>(
     )
 }
 
-/// `Bridge.islandSelection(String[] classes)`: Decaf's own selected-Mixin computation for each
-/// island class (binary names), as `Island.Declared.selection` takes it. One row per class,
-/// `class` then a tab then the Mixins (binary names) joined by commas, in the order given:
-/// `selected_mixins_targeting`, the Mixins real Mixin weaves into the class under the same config
-/// and plugin gates, linked jars included. The island compares it with what its weaver applied,
-/// class by class, and closes on any difference. Called once the weaver's config selection ran
-/// (`LaunchIsland.build`), so plugin decisions are in. Null when the bridge cannot answer.
+/// `Bridge.islandSelection(String[] classes)`: the Mixins the host knows real Mixin selected for
+/// each class (binary names), as `Island.Declared.selection` takes them. One row per class,
+/// `class` then a tab then the Mixins (binary names) joined by commas, in the order given; a `?`
+/// after a Mixin whose config plugin's decision is not known. From `HostContext::mixin_selection`,
+/// so linked jars and the plugins' real decisions are in: the launch hands those over
+/// (`Counted.decided`) before `LaunchIsland.build` asks. Null before that, or when selection
+/// failed: the island then closes. Asked for the island's own classes, whose applied Mixins must
+/// be these, and for the other classes a stored island's proof read (`Selections.watched`).
 pub(super) extern "system" fn island_selection<'l>(
     mut env: JNIEnv<'l>,
     _c: JClass<'l>,
@@ -493,12 +494,12 @@ pub(super) extern "system" fn island_selection<'l>(
             let mut rows = Vec::new();
             for class in ordered_strings(env, &classes)? {
                 let internal = class.replace('.', "/");
-                let mixins: Vec<String> = s
-                    .backend
-                    .model_context()
-                    .selected_mixins_targeting(&internal)
-                    .into_iter()
-                    .map(|m| m.replace('/', "."))
+                let Some(selected) = s.backend.model_context().mixin_selection(&internal) else {
+                    return Ok(std::ptr::null_mut());
+                };
+                let mixins: Vec<String> = selected
+                    .iter()
+                    .map(|m| m.name.replace('/', ".") + if m.certain { "" } else { "?" })
                     .collect();
                 rows.push(format!("{class}\t{}", mixins.join(",")));
             }

@@ -28,7 +28,7 @@ use crate::game_hooks::{
     MIXIN_SHADOW_DESCRIPTOR, MemberAnnotationValues, member_annotation_values, member_annotations,
 };
 use crate::hook_shapes::mixin_config_gate_with_plugins;
-use crate::mixin_plugins::ConfigPlugins;
+use crate::mixin_plugins::{ConfigPlugins, LaunchVerdict};
 use crate::{
     Annotation, AnnotationValue, ClassFile, Host, LoadTimeMixinWeave, MethodRef, MixinConfig,
     MixinExtrasKind, MixinSide, MixinSkipReason, NativeError, NativeJar, Runtime, SkippedMixinPlan,
@@ -333,6 +333,8 @@ pub(crate) type LinkedMixinIndexKey = (
     Option<MixinSide>,
     bool,
     crate::class_precedence::HostClassPrecedence,
+    // M1: `StdHost::launch_mixin_generation` (see [`RuntimeCacheKey`]).
+    u64,
 );
 
 /// Per-[`crate::LinkedClassTable`] cache of shared [`LinkedMixinIndex`]es, cleared on every
@@ -360,6 +362,11 @@ impl LinkedMixinIndexCache {
             if let Some(existing) = guard.get(&key) {
                 return std::sync::Arc::clone(existing);
             }
+            // M1: an index of another launch generation (the one built before the launch's
+            // plugin decisions were installed) is never asked for again by this host: drop it
+            // rather than hold two pack-wide indexes. Another host of that generation would
+            // only rebuild its own.
+            guard.retain(|cached, _| cached.3 == key.3);
             guard.insert(key, std::sync::Arc::clone(&built));
         }
         built
@@ -421,8 +428,9 @@ impl RuntimeMixinIndex {
     }
 
     /// Selected mixins left out of [`Self::mixins_targeting`] only for an
-    /// initializer Decaf cannot run, primary and linked. A linked one a primary
-    /// class shadows may still be listed: callers use this to refuse.
+    /// initializer Decaf cannot run, or (M1) because the launch's plugin decision
+    /// for them is not known, primary and linked. A linked one a primary class
+    /// shadows may still be listed: callers use this to refuse.
     fn unrunnable_mixins_targeting(&self, target: &str) -> Vec<String> {
         let mut all = self
             .unrunnable_primary
@@ -945,6 +953,9 @@ pub(crate) type RuntimeCacheKey = (
     u64,
     crate::class_precedence::HostClassPrecedence,
     bool,
+    // M1: `StdHost::launch_mixin_generation`, so an index built before the launch's
+    // plugin decisions were installed is never reused after.
+    u64,
 );
 
 /// Maximum distinct `(side, linked_table, host_precedence)` caches kept per [`NativeJar`].
@@ -1140,6 +1151,9 @@ impl JarMetaCache {
                 return std::sync::Arc::clone(existing);
             }
             let fresh = std::sync::Arc::new(SharedRuntimeCache::default());
+            // M1: as in `LinkedMixinIndexCache::get_or_insert`, a cache of another launch
+            // generation is dropped, not kept beside this one.
+            guard.retain(|cached, _| cached.4 == key.4);
             if guard.len() < MAX_RUNTIME_CACHES_PER_JAR {
                 guard.insert(key, std::sync::Arc::clone(&fresh));
             }
@@ -1164,6 +1178,24 @@ pub(crate) struct RuntimeMixinState {
     /// The jar came through [`NativeJar::with_woven_classes`] (a test harness): its mixins were
     /// woven in, so no target is counted as unapplied (`Runtime::count_unapplied_mixins`).
     pub(crate) mixins_woven: bool,
+    /// M1: the launch's real Mixin selection, when the host has one
+    /// ([`crate::StdHost::set_launch_mixin_decisions`]): it answers the plugin gate first.
+    pub(crate) launch: Option<std::sync::Arc<crate::mixin_plugins::LaunchMixinDecisions>>,
+}
+
+/// M1: the host's launch decisions, if it is a [`crate::StdHost`] that has them.
+fn launch_decisions<H: Host>(
+    host: &H,
+) -> Option<std::sync::Arc<crate::mixin_plugins::LaunchMixinDecisions>> {
+    host.as_std_host()
+        .and_then(crate::StdHost::launch_mixin_decisions)
+        .cloned()
+}
+
+/// M1: the generation of the host's launch decisions (0 for none, or any other host).
+pub(crate) fn launch_generation<H: Host>(host: &H) -> u64 {
+    host.as_std_host()
+        .map_or(0, crate::StdHost::launch_mixin_generation)
 }
 
 impl RuntimeMixinState {
@@ -1183,8 +1215,13 @@ impl RuntimeMixinState {
         let cache = if let Some(precedence) = host.class_precedence_key() {
             let linked_id = host.linked_class_table().map_or(0, |t| t.cache_id());
             let plugins = crate::mixin_plugins::running_config_plugins();
-            jar.meta_cache
-                .runtime_cache((side, linked_id, precedence, plugins))
+            jar.meta_cache.runtime_cache((
+                side,
+                linked_id,
+                precedence,
+                plugins,
+                launch_generation(host),
+            ))
         } else {
             std::sync::Arc::new(SharedRuntimeCache::default())
         };
@@ -1197,7 +1234,25 @@ impl RuntimeMixinState {
             failed_required_targets: jar.failed_required_targets_arc(side),
             cache,
             mixins_woven: jar.mixins_woven,
+            launch: launch_decisions(host),
         }
+    }
+
+    /// M1: start over from a fresh cache with the host's current launch decisions
+    /// ([`crate::StdHost::set_launch_mixin_decisions`]), for a runtime built before they were
+    /// installed. The cache was shared under the old key; the fresh one is this runtime's own.
+    ///
+    /// Decisions that name no mixin (no config has a plugin) answer nothing the sessions did not,
+    /// so the cache built before stays.
+    pub(crate) fn follow_launch_decisions<H: Host>(&mut self, host: &H) {
+        let names_none = |launch: &Option<std::sync::Arc<crate::LaunchMixinDecisions>>| {
+            launch.as_ref().is_none_or(|d| d.is_empty())
+        };
+        let before = std::mem::replace(&mut self.launch, launch_decisions(host));
+        if names_none(&before) && names_none(&self.launch) {
+            return;
+        }
+        self.cache = std::sync::Arc::new(SharedRuntimeCache::default());
     }
 
     /// Build an unconfigured state for synthetic in-memory unit tests that construct a
@@ -1213,6 +1268,7 @@ impl RuntimeMixinState {
             failed_required_targets: std::sync::Arc::new(BTreeMap::new()),
             cache: std::sync::Arc::new(SharedRuntimeCache::default()),
             mixins_woven: false,
+            launch: None,
         }
     }
 
@@ -1226,6 +1282,13 @@ impl RuntimeMixinState {
     fn allows_config_gated(&self, mixin: &str, target: &str) -> bool {
         if !self.require_config {
             return true;
+        }
+        // M1: a known decision of the launch's real Mixin answers; an unknown one leaves the
+        // sessions' answer (and `launch_uncertain` lists the mixin as selected).
+        match self.launch_verdict(mixin, target) {
+            Some(LaunchVerdict::Applies) => return true,
+            Some(LaunchVerdict::Declined) => return false,
+            Some(LaunchVerdict::Uncertain) | None => {}
         }
         if self.configs.is_empty() {
             return false;
@@ -1242,6 +1305,19 @@ impl RuntimeMixinState {
             side,
         )
         .is_ok()
+    }
+}
+
+impl RuntimeMixinState {
+    /// M1: the launch's answer for `(mixin, target)`, when it named one.
+    fn launch_verdict(&self, mixin: &str, target: &str) -> Option<LaunchVerdict> {
+        self.launch.as_deref()?.verdict(mixin, target)
+    }
+
+    /// M1: whether the launch's plugin decision for `(mixin, target)` is not known: the
+    /// mixin may apply, so it is selected but not applied.
+    fn launch_uncertain(&self, mixin: &str, target: &str) -> bool {
+        self.require_config && self.launch_verdict(mixin, target) == Some(LaunchVerdict::Uncertain)
     }
 }
 
@@ -2357,6 +2433,7 @@ impl<H: Host> Runtime<'_, H> {
                     class,
                     reg,
                     |target| self.mixin_index.allows_config_gated(&class.name, target),
+                    |target| self.mixin_index.launch_uncertain(&class.name, target),
                     |target| self.classes.contains_key(target),
                     |name| self.class(name),
                 );
@@ -2483,7 +2560,8 @@ impl<H: Host> Runtime<'_, H> {
 
     /// Every `@Mixin` class real Mixin weaves into `class` under the same config and
     /// plugin gates: [`Self::mixins_targeting`] plus those it leaves out only because
-    /// Decaf cannot run their initializer. Proofs about what selected handlers do read
+    /// Decaf cannot run their initializer, or (M1) because the launch's real Mixin ran
+    /// their plugin after a counted call. Proofs about what selected handlers do read
     /// this, so a woven Mixin is never missed.
     pub(crate) fn selected_mixins_targeting(&self, class: &str) -> Vec<String> {
         let index = self.runtime_mixin_index();
@@ -2494,6 +2572,23 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         all
+    }
+
+    /// M1: [`Self::selected_mixins_targeting`] with whether each mixin's selection on `class` is
+    /// certain, or `None` when the launch's real Mixin did not hand over its plugin decisions
+    /// (without them a plugin config's mixins may be missing). Not certain: the decision of the
+    /// config plugin that controls the mixin is not known, so real Mixin may apply it or not.
+    pub(crate) fn mixin_selection(&self, class: &str) -> Option<Vec<(String, bool)>> {
+        let launch = self.mixin_index.launch.as_deref()?;
+        Some(
+            self.selected_mixins_targeting(class)
+                .into_iter()
+                .map(|mixin| {
+                    let certain = launch.verdict(&mixin, class) != Some(LaunchVerdict::Uncertain);
+                    (mixin, certain)
+                })
+                .collect(),
+        )
     }
 
     /// Declared vanilla classes of a game handle (using host override when running under
@@ -2560,7 +2655,10 @@ impl<H: Host> Runtime<'_, H> {
     pub(super) fn block_property_mixins_are_accessors(&self) -> bool {
         let target = crate::BLOCK_PROPERTIES_CLASS;
         let index = self.runtime_mixin_index();
-        let mixins = index.mixins_targeting(target);
+        // Every Mixin real Mixin weaves, including one Decaf cannot run: such a
+        // class has an instance field its constructor writes, so it is never an
+        // accessor and the answer is no.
+        let mixins = self.selected_mixins_targeting(target);
         !mixins.is_empty()
             && index
                 .interface_mixins_targeting(target)
@@ -2572,7 +2670,7 @@ impl<H: Host> Runtime<'_, H> {
                         && class.interfaces().iter().all(|name| {
                             // An injected interface must itself be a leaf with
                             // no competing declaration or initializer.
-                            !self.has_mixin_for_target(name)
+                            !self.mixin_woven_into(name)
                                 && !self.is_unloadable_by_name(name)
                                 && self.class(name).is_some_and(|iface| {
                                     class_access(iface).is_some_and(|a| a & ACC_INTERFACE != 0)
@@ -2596,11 +2694,26 @@ impl<H: Host> Runtime<'_, H> {
             && index.interface_mixins_targeting(target).is_empty()
     }
 
-    /// Whether any active `@Mixin` or interface-injection mixin targets `target`.
+    /// Whether any active `@Mixin` or interface-injection mixin targets `target`, in
+    /// Decaf's own index only. Every production check reads [`Self::mixin_woven_into`];
+    /// tests keep this view to pin what the index leaves out.
+    #[cfg(test)]
     pub(super) fn has_mixin_for_target(&self, target: &str) -> bool {
         let index = self.runtime_mixin_index();
         !index.mixins_targeting(target).is_empty()
             || !index.interface_mixins_targeting(target).is_empty()
+    }
+
+    /// Whether real Mixin weaves any `@Mixin` into `target` under the same config and
+    /// plugin gates: an active `@Mixin` or interface-injection Mixin in Decaf's own index,
+    /// or a selected Mixin that index leaves out only because Decaf cannot run its
+    /// initializer (`unrunnable_initializer`; [`Self::selected_mixins_targeting`]). A check that refuses or counts a class some
+    /// Mixin changes reads this, so a Mixin Decaf could not run still changes the class.
+    pub(crate) fn mixin_woven_into(&self, target: &str) -> bool {
+        let index = self.runtime_mixin_index();
+        !index.mixins_targeting(target).is_empty()
+            || !index.interface_mixins_targeting(target).is_empty()
+            || !index.unrunnable_mixins_targeting(target).is_empty()
     }
 
     /// Dispatch a method call on a game handle through an active interface-injection Mixin
@@ -3789,6 +3902,12 @@ impl LinkedMixinIndex {
             }
         };
 
+        // M1: the launch's real Mixin selection answers a plugin config's gate first
+        // (`LaunchMixinDecisions`).
+        let launch = host
+            .as_std_host()
+            .and_then(crate::StdHost::launch_mixin_decisions)
+            .map(std::sync::Arc::as_ref);
         // Linked jar classes gated by each linked jar's own mixin configs and plugins.
         if let Some(side) = side {
             for set in linked.mixin_config_sets() {
@@ -3813,16 +3932,27 @@ impl LinkedMixinIndex {
                     index.register_linked(
                         annotated[class_name].as_ref(),
                         memo,
+                        |target| match launch.and_then(|d| d.verdict(class_name, target)) {
+                            // M1: the launch's real Mixin decided for this mixin. When its
+                            // decision is not known, the sessions' answer stands and the
+                            // mixin is also listed as selected (`config_uncertain_for_target`).
+                            Some(LaunchVerdict::Applies) => true,
+                            Some(LaunchVerdict::Declined) => false,
+                            Some(LaunchVerdict::Uncertain) | None => {
+                                mixin_config_gate_with_plugins(
+                                    &set.configs,
+                                    &set.config_sides,
+                                    plugins,
+                                    class_name,
+                                    target,
+                                    side,
+                                )
+                                .is_ok()
+                            }
+                        },
                         |target| {
-                            mixin_config_gate_with_plugins(
-                                &set.configs,
-                                &set.config_sides,
-                                plugins,
-                                class_name,
-                                target,
-                                side,
-                            )
-                            .is_ok()
+                            launch.and_then(|d| d.verdict(class_name, target))
+                                == Some(LaunchVerdict::Uncertain)
                         },
                         linked_lookup,
                     );
@@ -3836,7 +3966,13 @@ impl LinkedMixinIndex {
             if !seen_mixins.insert(class_name.as_str()) {
                 continue;
             }
-            index.register_linked(own.as_ref(), memo, |_target| unconfigured, linked_lookup);
+            index.register_linked(
+                own.as_ref(),
+                memo,
+                |_target| unconfigured,
+                |_target| false,
+                linked_lookup,
+            );
         }
 
         index
@@ -3847,6 +3983,7 @@ impl LinkedMixinIndex {
         own: Option<&std::sync::Arc<MixinClassDetails>>,
         memo: &LinkedMetaMemo,
         config_active_for_target: impl Fn(&str) -> bool,
+        config_uncertain_for_target: impl Fn(&str) -> bool,
         lookup: impl Fn(&str) -> Option<&'a ClassFile>,
     ) {
         let Some(own) = own else {
@@ -3876,6 +4013,7 @@ impl LinkedMixinIndex {
             own,
             reg,
             config_active_for_target,
+            config_uncertain_for_target,
             |_target| false,
         );
         let key = LinkedMetaKey {
@@ -3894,6 +4032,7 @@ impl FlatMixinIndex {
         class: &ClassFile,
         reg: MixinRegistration,
         config_active_for_target: impl Fn(&str) -> bool,
+        config_uncertain_for_target: impl Fn(&str) -> bool,
         is_jar_local: impl Fn(&str) -> bool,
         lookup: impl Fn(&str) -> Option<&'a ClassFile>,
     ) {
@@ -3907,6 +4046,7 @@ impl FlatMixinIndex {
             &details,
             reg,
             config_active_for_target,
+            config_uncertain_for_target,
             is_jar_local,
         );
         self.meta.insert(
@@ -3936,6 +4076,7 @@ fn place_mixin(
     details: &MixinClassDetails,
     reg: MixinRegistration,
     config_active_for_target: impl Fn(&str) -> bool,
+    config_uncertain_for_target: impl Fn(&str) -> bool,
     is_jar_local: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
     let is_interface_injection = !details.is_interface && !details.interfaces.is_empty();
@@ -3978,7 +4119,12 @@ fn place_mixin(
             )
         };
 
-        if !include_in_by_target && config_active && details.unrunnable_initializer {
+        // Selected but not applied: Decaf cannot run its initializer, or (M1) its plugin's
+        // decision in the launch is not known, so real Mixin may apply it.
+        if !include_in_by_target
+            && ((config_active && details.unrunnable_initializer)
+                || config_uncertain_for_target(target))
+        {
             let mixins = unrunnable_by_target.entry(target.clone()).or_default();
             if !mixins.contains(&details.mixin) {
                 mixins.push(details.mixin.clone());

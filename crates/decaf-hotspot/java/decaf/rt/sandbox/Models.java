@@ -191,6 +191,10 @@ final class Models {
             }
             return system(loader, owner, name, desc, args);
         }
+        if (owner.equals("java/lang/Runtime") && name.equals("maxMemory")) {
+            long heap = DeclaredLaunch.heap();
+            if (heap >= 0) return heap;
+        }
         if (owner.equals("java/lang/Runtime")) return Boundary.model(owner, name, desc, new String[0]);
         if (owner.equals("java/util/concurrent/Executors")) return ModThreads.executor(name, desc, args);
         if (owner.equals("java/net/http/HttpClient")) return OfflineHttpClient.builder();

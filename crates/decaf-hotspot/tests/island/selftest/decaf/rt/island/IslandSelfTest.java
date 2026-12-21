@@ -47,7 +47,7 @@ import java.util.function.Consumer;
  *       initializer spoils the island;</li>
  *   <li>the stored island ({@link StoredIsland}): its classes are the built loader's own, a name it
  *       does not hold aborts and counts, a damaged file, another key or a CLOSED status is a miss,
- *       another selection or a counted one refuses it, and old files go;</li>
+ *       another selection or an uncertain one refuses it, and old files go;</li>
  *   <li>the pack pass's raw filter ({@link PackFilter}) and its parallel reader
  *       ({@link PackFiles}).</li>
  * </ul>
@@ -595,12 +595,12 @@ public final class IslandSelfTest {
         Map<String, List<String>> audited = Map.of("m.A", List.of("g/Uses"), "m.Mixed", List.of("g/Uses", "m/Reached"),
                 "m.R", List.of("m/Reached"), "m.S", List.of("g/Slice", "g/Elsewhere"));
         Map<String, List<String>> left = Map.of("m.S", List.of("g/Slice", "g/Elsewhere"));
-        var built = new Weaver(false, null, Map.of("g.Uses", Set.of("m.A", "m.Mixed"), "m.Reached", Set.of("m.R", "m.Mixed")), left, Set.of(), audited);
+        var built = new Weaver(null, Map.of("g.Uses", Set.of("m.A", "m.Mixed"), "m.Reached", Set.of("m.R", "m.Mixed")), left, Set.of(), audited);
         Map<String, List<String>> warmLeft = Map.of("m.S", List.of("g/Slice", "g/Elsewhere"), "m.A", List.of("g/Uses"),
                 "m.Mixed", List.of("g/Uses", "m/Reached"));
         Map<String, Set<String>> warmKept = Map.of("m.Reached", Set.of("m.R"));
-        Set<String> warmUncertain = Set.of("m.Reached", "m.Unrelated");
-        var warm = new Weaver(false, null, warmKept, warmLeft, warmUncertain, audited);
+        Set<String> warmUncertain = Set.of("m.Unrelated");
+        var warm = new Weaver(null, warmKept, warmLeft, warmUncertain, audited);
         Map<String, Set<String>> host = Map.of("g.Uses", Set.of("m.A", "m.Mixed"), "g.Spoils", Set.of(), "g.Slice", Set.of("m.S"),
                 "m.Reached", Set.of("m.R", "m.Mixed"));
         List<String> own = List.of("g.Spoils", "g.Uses"), watched = List.of("g.Slice", "m.Reached");
@@ -612,9 +612,6 @@ public final class IslandSelfTest {
         made.refusal(warm.proxy(), n -> { asked.addAll(n); return host; });
         check(asked.equals(Set.of("g.Spoils", "g.Uses", "g.Slice", "m.Reached")), "the host is asked for every class the build read: " + asked);
 
-        check(Selections.read(warm.proxy()).decidedByPlugin(Set.copyOf(own)) == null
-                && "m.S".equals(Selections.read(warm.proxy()).decidedByPlugin(Set.of("g.Slice"))), "the Mixin a plugin decides on the island's classes");
-
         // The host's answer, for an island class, a slice, a guard's class or a mod class.
         for (String name : host.keySet()) {
             Map<String, Set<String>> more = new java.util.TreeMap<>(host), fewer = new java.util.TreeMap<>(host);
@@ -623,25 +620,32 @@ public final class IslandSelfTest {
             check(made.refusal(warm.proxy(), n -> more) != null, "another Mixin on " + name + " refuses it");
             check(made.refusal(warm.proxy(), n -> fewer) != null, "no answer for " + name + " refuses it");
         }
-        check(made.refusal(new Weaver(false, null, Map.of("m.Reached", Set.of()), warmLeft, warmUncertain, audited).proxy(), n -> host) != null,
+        check(made.refusal(new Weaver(null, Map.of("m.Reached", Set.of()), warmLeft, warmUncertain, audited).proxy(), n -> host) != null,
                 "a Mixin the weaver no longer weaves into a reached mod class refuses it");
         Map<String, List<String>> moreLeft = new java.util.TreeMap<>(warmLeft);
         moreLeft.put("m.R", List.of("m/Reached"));
-        check(made.refusal(new Weaver(false, null, warmKept, moreLeft, warmUncertain, audited).proxy(), n -> host) != null, "a Mixin now left out refuses it");
-        check(made.refusal(new Weaver(false, null, warmKept, warmLeft, Set.of("m.Reached", "g.Slice"), audited).proxy(), n -> host) != null,
+        check(made.refusal(new Weaver(null, warmKept, moreLeft, warmUncertain, audited).proxy(), n -> host) != null, "a Mixin now left out refuses it");
+        check(made.refusal(new Weaver(null, warmKept, warmLeft, Set.of("g.Slice"), audited).proxy(), n -> host) != null,
                 "an uncertain slice refuses it");
-        var unsure = new Weaver(false, null, built.kept(), left, Set.of("g.Spoils"), audited); // a PARTIAL island's build
-        check(Selections.read(unsure.proxy()).rows(own, watched, host).equals(made.selection), "only an island-mode weaver marks an island class");
+        check(made.refusal(new Weaver(null, warmKept, warmLeft, Set.of("g.Spoils"), audited).proxy(), n -> host) != null,
+                "an uncertain island class refuses it");
+        StoredIsland partial = new StoredIsland("PARTIAL", "k", List.of(), own, watched, List.of(), List.of(),
+                Selections.read(new Weaver(null, built.kept(), left, Set.of("g.Spoils"), audited).proxy()).rows(own, watched, host), Map.of(), Set.of());
+        check(partial.refusal(warm.proxy(), n -> host) != null, "a class no longer uncertain refuses it too: the island was built without it");
+        check(partial.refusal(new Weaver(null, warmKept, warmLeft, Set.of("g.Spoils"), audited).proxy(), n -> host) == null, "the same uncertain class may use it");
+        Map<String, Set<String>> doubted = new java.util.TreeMap<>(host);
+        doubted.put("g.Uses", Set.of("m.A?", "m.Mixed"));
+        check(made.refusal(warm.proxy(), n -> doubted) != null, "a Mixin the host is no longer certain of refuses it");
         Map<String, List<String>> moreAudited = new java.util.TreeMap<>(audited);
         moreAudited.put("m.Late", List.of("g/Elsewhere"));
-        check(made.refusal(new Weaver(false, null, warmKept, warmLeft, warmUncertain, moreAudited).proxy(), n -> host) != null,
+        check(made.refusal(new Weaver(null, warmKept, warmLeft, warmUncertain, moreAudited).proxy(), n -> host) != null,
                 "a Mixin a plugin added anywhere refuses it: the pack pass judged without it");
-        check(made.refusal(new Weaver(true, null, warmKept, warmLeft, warmUncertain, audited).proxy(), n -> host) != null, "a counted selection refuses it");
-        check(made.refusal(new Weaver(false, "broken", warmKept, warmLeft, warmUncertain, audited).proxy(), n -> host) != null
+        check(made.refusal(new Weaver(null, warmKept, warmLeft, null, audited).proxy(), n -> host) != null, "a selection uncertain for every class refuses it");
+        check(made.refusal(new Weaver("broken", warmKept, warmLeft, warmUncertain, audited).proxy(), n -> host) != null
                 && made.refusal(null, n -> host) != null, "no working weaver refuses it");
         boolean unknown = false;
         try {
-            made.refusal(new Weaver(false, null, warmKept, warmLeft, null, audited).proxy(), n -> host);
+            made.refusal(new Weaver(null, warmKept, null, warmUncertain, audited).proxy(), n -> host);
         } catch (IllegalStateException e) {
             unknown = true; // LaunchIsland closes the island on it
         }
@@ -665,19 +669,17 @@ public final class IslandSelfTest {
         checks++;
     }
 
-    /** A weaver with these answers and no others. */
-    record Weaver(boolean counted, String failure, Map<String, Set<String>> kept, Map<String, List<String>> left, Set<String> uncertain,
+    /** A weaver with these answers and no others; {@code uncertain} null: every class is. */
+    record Weaver(String failure, Map<String, Set<String>> kept, Map<String, List<String>> left, Set<String> uncertain,
             Map<String, List<String>> audited) {
         decaf.rt.mixin.Weaving proxy() {
             return (decaf.rt.mixin.Weaving) java.lang.reflect.Proxy.newProxyInstance(IslandSelfTest.class.getClassLoader(),
                     new Class<?>[] {decaf.rt.mixin.Weaving.class}, (p, m, a) -> switch (m.getName()) {
-                        case "selectionCounted" -> counted;
                         case "failure" -> failure;
                         case "selectedOn" -> kept;
                         case "leftOutOn" -> left;
-                        case "uncertainNames" -> uncertain;
+                        case "selectionUncertain" -> uncertain == null || uncertain.contains(a[0]);
                         case "audited" -> audited;
-                        case "plugins" -> Map.of("m.S", "m.Plugin", "m.R", "m.Plugin");
                         default -> throw new AssertionError(m);
                     });
         }

@@ -171,7 +171,8 @@ public final class Island implements Closeable {
      * What the launch declares for the island (in I2, the host), each part checked or keyed.
      *
      * @param selection island class (binary name) to the Mixins Decaf's own selected-Mixin
-     *     computation weaves into it ({@code selected_mixins_targeting}, linked Mixins included).
+     *     computation weaves into it ({@code HostContext::mixin_selection}, linked Mixins and the
+     *     plugins' decisions included; {@code ?} after one whose plugin's decision is not known).
      *     The weaver's applied set must equal it, class by class: S2 found a hand-made set that
      *     missed a Mixin while every value still matched.
      * @param plugins Mixin class to its config's plugin class, for every selected Mixin whose
@@ -296,6 +297,11 @@ public final class Island implements Closeable {
         defined.addAll(mods);
         Map<String, String> why = new TreeMap<>();
         for (String name : defined) if (weaving.uncertain(name)) why.put(name, "is uncertain");
+        // Not for a slice: only its declared members run, and the audit rows name every Mixin a
+        // plugin might have applied there (checkNeighbours).
+        for (String name : defined) {
+            if (!set.isSlice(name) && weaving.selectionUncertain(name)) why.put(name, "is uncertain (a config plugin's decision is not known)");
+        }
         Map<String, Set<String>> kept = weaving.selectedOn(mods::contains);
         Map<String, List<String>> leftOut = weaving.leftOutOn(mods::contains);
         if (kept == null || leftOut == null) {
@@ -492,7 +498,11 @@ public final class Island implements Closeable {
     }
 
     private void checkSelection(Weaving weaving) {
-        if (weaving.selectionCounted()) reasons.add("Mixin selection ran a counted call: every target is uncertain");
+        // Some classes' uncertain selection only excludes them (exclude). All of them: a count no
+        // plugin answers for, and nothing is left to open.
+        if (set.classes.stream().allMatch(weaving::selectionUncertain)) {
+            reasons.add("Mixin's selection is uncertain for every island class");
+        }
         Map<String, Set<String>> kept = weaving.selectedOn(set::isJarClass);
         Map<String, List<String>> leftOut = weaving.leftOutOn(set::isJarClass);
         if (kept == null || leftOut == null) {
@@ -500,10 +510,13 @@ public final class Island implements Closeable {
             return;
         }
         selected.putAll(kept);
-        leftOut.forEach((mixin, targets) -> reasons.add("Mixin " + mixin + " targets island " + targets + " but was left out of the weave"));
+        leftOut.forEach((mixin, targets) -> {
+            List<String> sure = targets.stream().filter(t -> !weaving.selectionUncertain(t)).toList();
+            if (!sure.isEmpty()) reasons.add("Mixin " + mixin + " targets island " + sure + " but was left out of the weave");
+        });
         for (String name : set.classes) {
             Set<String> want = kept.getOrDefault(name, Set.of());
-            if (want.isEmpty()) continue;
+            if (want.isEmpty() || weaving.selectionUncertain(name)) continue;
             Set<String> applied = weaving.appliedMixins(name);
             if (applied == null) {
                 reasons.add("the weaver cannot say which Mixins it applied to " + name);
@@ -534,9 +547,12 @@ public final class Island implements Closeable {
                 continue;
             }
             appliedAll.addAll(applied);
+            // Which Mixins it has is not known, to either side: the class is excluded instead.
+            if (weaving.selectionUncertain(name)) continue;
             Set<String> want = declared.selection().getOrDefault(name, Set.of());
             for (String mixin : want) {
-                if (!applied.contains(mixin)) reasons.add("Decaf selects Mixin " + mixin + " on " + name + ", which the weaver did not apply");
+                if (mixin.endsWith("?")) reasons.add("Decaf is not certain of Mixin " + mixin + " on " + name + ", though the weaver is");
+                else if (!applied.contains(mixin)) reasons.add("Decaf selects Mixin " + mixin + " on " + name + ", which the weaver did not apply");
             }
             for (String mixin : applied) {
                 if (!want.contains(mixin)) reasons.add("the weaver applied Mixin " + mixin + " on " + name + ", which Decaf's selection does not list");

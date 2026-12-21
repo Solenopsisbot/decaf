@@ -139,7 +139,6 @@ public final class StoredIsland {
     String refusal(Weaving weaving, Function<Collection<String>, Map<String, Set<String>>> host) {
         if (weaving == null) return "no Mixin weaver in this launch";
         if (weaving.failure() != null) return "Mixin weaver failed: " + weaving.failure();
-        if (weaving.selectionCounted()) return "Mixin selection ran a counted call: every target is uncertain";
         Set<String> names = new TreeSet<>(islandClasses);
         names.addAll(watched);
         String differs = Selections.difference(selection, Selections.read(weaving).rows(islandClasses, watched, host.apply(names)));

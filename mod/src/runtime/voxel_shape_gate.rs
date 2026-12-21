@@ -81,8 +81,9 @@ const BLOCK_HELPERS: &[&str] = &["box", "cube", "column"];
 const DIRECTION_AXIS: &str = "net/minecraft/core/Direction$Axis";
 /// `Util`: `pauseInIde` (the `join`/`joinUnoptimized` `IllegalArgumentException` path and
 /// `ArrayVoxelShape`'s constructor throw) and `make` (`Shapes.<clinit>`). Only Mixins that may
-/// touch those two are asked: `Util` itself never comes into the shape models.
-const UTIL: &str = "net/minecraft/Util";
+/// touch those two are asked: `Util` itself never comes into the shape models. (26.3 has it in
+/// `util`; `tests/pinned_class_names.rs` checks every class name here against the game's own.)
+const UTIL: &str = "net/minecraft/util/Util";
 const UTIL_CALLEES: &[&str] = &["pauseInIde", "make"];
 const BLOCK_BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
 const BLOCK_STATE_CLASSES: &[&str] = &[
@@ -707,6 +708,18 @@ mod tests {
     /// A jar holding mixin `demo.mx.<name>` (from `source`) and a config naming it; the config is
     /// selected (listed in `fabric.mod.json`) when `selected`.
     fn mixin_jar_with(tag: &str, name: &str, source: &str, selected: bool) -> Option<NativeJar> {
+        let config = format!(r#"{{"package":"demo.mx","mixins":["{name}"]}}"#);
+        mixin_jar_config(tag, name, source, selected.then_some(config.as_str()))
+    }
+
+    /// [`mixin_jar_with`] with this config document, or no config when `None`.
+    fn mixin_jar_config(
+        tag: &str,
+        name: &str,
+        source: &str,
+        config: Option<&str>,
+    ) -> Option<NativeJar> {
+        let selected = config.is_some();
         let javac = javac()?;
         let root =
             std::env::temp_dir().join(format!("hnj-shape-gate-{tag}-{}", std::process::id()));
@@ -743,7 +756,7 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-        let config = format!(r#"{{"package":"demo.mx","mixins":["{name}"]}}"#);
+        let config = config.unwrap_or_default().to_owned();
         let fabric_mod: &[u8] = if selected {
             br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#
         } else {
@@ -965,8 +978,17 @@ mod tests {
                 "util-pause",
                 "UtilHook",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
-@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilHook {
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilHook {
   @Inject(method = \"pauseInIde\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
+                ([F, F, F, F, F], T),
+            ),
+            // So does one on `Util.make`, which `Shapes.<clinit>` builds `BLOCK` with.
+            (
+                "util-make",
+                "UtilMake",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilMake {
+  @Inject(method = \"make(Ljava/util/function/Supplier;)Ljava/lang/Object;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
                 ([F, F, F, F, F], T),
             ),
             // One on another `Util` member does not.
@@ -974,7 +996,7 @@ mod tests {
                 "util-other",
                 "UtilOther",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
-@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilOther {
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilOther {
   @Inject(method = \"getMillis\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
                 ([T, T, T, T, T], F),
             ),
@@ -1449,5 +1471,128 @@ class HookBase { }
             None
         );
         assert_eq!(island_constant("demo/Mode", "A"), None);
+    }
+
+    /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): once a launch installs its real Mixin
+    /// selection, the runtime index follows it for the mixins it names. A known decline drops a
+    /// mixin its config selects (from both lists, on a runtime that had already built its
+    /// index); a known apply keeps one its config's gate leaves out (here: listed for the other
+    /// side, as a jar-alone plugin session that declines a pack-dependent mixin would); an
+    /// unknown decision never removes what the gate keeps and puts what it leaves out on the
+    /// selected-only list.
+    #[test]
+    fn m1_launch_decisions_answer_the_plugin_gate() {
+        const HOOK: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+        const NAME: &str = "demo/mx/ShapesHook";
+        let decisions = |known: &str, targets: &str| {
+            crate::runtime::LaunchMixinDecisions::parse(&[format!("demo.mx.ShapesHook\t{known}\t{targets}")])
+                .unwrap()
+        };
+        let both = |session: &mut HostSession| {
+            let ctx = session.enter();
+            let rt = ctx.runtime_for_test();
+            (
+                rt.mixins_targeting(SHAPES).to_vec(),
+                rt.selected_mixins_targeting(SHAPES),
+            )
+        };
+        let hook = vec![NAME.to_owned()];
+        let none: Vec<String> = Vec::new();
+        let common = r#"{"package":"demo.mx","mixins":["ShapesHook"]}"#;
+        let client = r#"{"package":"demo.mx","client":["ShapesHook"]}"#;
+        let shapes = "net.minecraft.world.phys.shapes.Shapes";
+        for (tag, config, launch, base, after) in [
+            (
+                "m1-declined",
+                common,
+                decisions("1", ""),
+                (&hook, &hook),
+                (&none, &none),
+            ),
+            (
+                "m1-applies",
+                client,
+                decisions("1", shapes),
+                (&none, &none),
+                (&hook, &hook),
+            ),
+            (
+                "m1-unknown-kept",
+                common,
+                decisions("0", "-"),
+                (&hook, &hook),
+                (&hook, &hook),
+            ),
+            (
+                "m1-unknown-left",
+                client,
+                decisions("0", "-"),
+                (&none, &none),
+                (&none, &hook),
+            ),
+        ] {
+            let Some(jar) = mixin_jar_config(tag, "ShapesHook", HOOK, Some(config)) else {
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+                return;
+            };
+            let mut host = StdHost::new().with_environment_type("SERVER");
+            host.link_jar("demo", &jar).unwrap();
+            let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+            let (applied, selected) = both(&mut session);
+            assert_eq!((&applied, &selected), base, "{tag}: before");
+            // `HostContext::mixin_selection`, the island's question: not known before the launch
+            // hands its decisions over, then the same names, uncertain only for an unknown one.
+            assert_eq!(session.enter().mixin_selection(SHAPES), None, "{tag}");
+            session.follow_launch_mixin_decisions(launch);
+            let (applied, selected) = both(&mut session);
+            assert_eq!((&applied, &selected), after, "{tag}: after");
+            let want: Vec<_> = after
+                .1
+                .iter()
+                .map(|name| crate::runtime::hotspot_api::SelectedMixin {
+                    name: name.clone(),
+                    certain: !tag.starts_with("m1-unknown"),
+                })
+                .collect();
+            assert_eq!(
+                session.enter().mixin_selection(SHAPES),
+                Some(want),
+                "{tag}: with certainty"
+            );
+        }
+    }
+
+    /// Decisions that name no mixin (no config has a plugin) make the selection known without
+    /// changing it: a mixin of a config with no plugin is certain, and the runtime's index is
+    /// not built again.
+    #[test]
+    fn m1_selection_is_known_without_plugins() {
+        const HOOK: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+        let Some(jar) = mixin_jar_with("m1-no-plugin", "ShapesHook", HOOK, true) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new().with_environment_type("SERVER");
+        host.link_jar("demo", &jar).unwrap();
+        let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+        assert_eq!(session.enter().mixin_selection(SHAPES), None);
+        let generation = session.host_mut().launch_mixin_generation();
+        session.follow_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+        assert_eq!(session.host_mut().launch_mixin_generation(), generation);
+        assert_eq!(
+            session.enter().mixin_selection(SHAPES),
+            Some(vec![crate::runtime::hotspot_api::SelectedMixin {
+                name: "demo/mx/ShapesHook".to_owned(),
+                certain: true,
+            }])
+        );
+        assert_eq!(
+            session.enter().mixin_selection("demo/Untargeted"),
+            Some(Vec::new())
+        );
     }
 }

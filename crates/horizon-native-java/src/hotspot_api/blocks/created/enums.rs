@@ -136,7 +136,7 @@ impl HostContext<'_, '_> {
         }
         let owner = literal.key();
         if !self.state_mixins_verified(owner)
-            || self.runtime.has_mixin_for_target(REPRESENTABLE)
+            || self.runtime.mixin_woven_into(REPRESENTABLE)
             || !self.runtime.host.pack_mixin_configs(owner).is_empty()
             || !self
                 .runtime
@@ -361,6 +361,7 @@ mod tests {
                 inherits_getter: false,
                 register_hook: false,
                 conditional_property: None,
+                guarded_unknown: false,
                 fields: fields
                     .iter()
                     .cloned()
@@ -451,6 +452,7 @@ mod tests {
             inherits_getter: false,
             register_hook: false,
             conditional_property: None,
+            guarded_unknown: false,
             fields: vec![PropertySource::Captured(property.clone())],
         };
         assert!(declaration.finish(&mut host, std::slice::from_ref(&property)));

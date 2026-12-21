@@ -120,7 +120,12 @@ public final class LoaderProbe {
                             cacheKey(loader, "", loader == plain);
                             cacheKey(loader, context, false);
                             for (String side : List.of("SERVER", "CLIENT")) {
-                                String suffix = "\nside\n" + side;
+                                // Mirror FabricClassLoader's per-side key lines (w1220 P8 added
+                                // the server one), so a hit means exactly that side's key.
+                                String suffix = "\nside\n" + side
+                                        + (side.equals("SERVER")
+                                                ? "\nserver-map-accessor-writes-v1"
+                                                : "\nclient-mod-list-v1\nclient-map-accessors-v2");
                                 cacheKey(loader, suffix, loader == last && side.equals("SERVER"));
                                 cacheKey(loader, context + suffix, loader == first && side.equals("SERVER"));
                             }
