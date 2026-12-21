@@ -88,6 +88,10 @@ impl BlockHooks {
         // 26.3 javap `StateHolder`: `getValue`, `getOptionalValue` and
         // `getValueOrElse` all call `getNullableValue`, so a hook on that one
         // changes the other three.
+        // The same goes for `is`: 26.3 `TypedInstance.is(T)` compares
+        // `typeHolder().value()`, and `BlockStateBase.typeHolder` returns
+        // `getBlock().builtInRegistryHolder()` (javap); the TagKey, Holder,
+        // HolderSet and ResourceKey overloads start from the same holder.
         match name {
             "registerDefaultState" => {
                 self.register = true;
@@ -116,6 +120,9 @@ impl BlockHooks {
             | "getNullableValue"
             | "getOptionalValue"
             | "getValueOrElse"
+            | "is"
+            | "typeHolder"
+            | "builtInRegistryHolder"
             | "setValue"
             | "trySetValue"
             | "setValueInternal"
@@ -328,6 +335,11 @@ fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: boo
 /// arrays `propertyKeys` and `propertyValues`), BlockStateBase and
 /// BlockState.
 const GRAPH_CLASSES: [&str; 5] = [BUILDER, DEFINITION, HOLDER, STATE_BASE, STATE];
+
+/// The interface whose default methods are a block state's `is` overloads
+/// and `tags` (javap 26.3: BlockStateBase implements it and overrides none
+/// of them). Only its selectors matter: it holds no state.
+const TYPED_INSTANCE: &str = "net/minecraft/core/TypedInstance";
 
 /// Property (abstract) and its three subclasses (final), javap 26.3.
 /// StateDefinition's constructor and its create*States methods call their
@@ -611,6 +623,7 @@ impl HostContext<'_, '_> {
             )
             .chain(GRAPH_CLASSES)
             .chain(PROPERTY_CLASSES)
+            .chain([TYPED_INSTANCE])
         {
             // Every Mixin real Mixin weaves here, including one Decaf could
             // not run itself: the proof is about what the game runs.
@@ -653,6 +666,10 @@ mod tests {
         (
             "net/minecraft/core/Direction.java",
             "package net.minecraft.core; public enum Direction { UP, DOWN; public Direction getOpposite() { return this; } public enum Plane { HORIZONTAL; public boolean test(Direction d) { return true; } } }",
+        ),
+        (
+            "net/minecraft/core/TypedInstance.java",
+            "package net.minecraft.core; public interface TypedInstance<T> { default boolean is(Object o) { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/state/properties/Property.java",
@@ -1323,6 +1340,59 @@ mod tests {
             assert_eq!(graph_for(&inject(name)), Some(true), "@Inject {name}");
             let merged = format!("public Object {name}(Object p) {{ return null; }}");
             assert_eq!(graph_for(&merged), Some(true), "overwrite {name}");
+        }
+    }
+
+    /// w1220 P3 follow-up: `BlockState.is` is `TypedInstance.is`, a default
+    /// method over `typeHolder()` (javap 26.3). A handler or merged body on it,
+    /// or on a method it reads the block through, returns its own answer and
+    /// leaves the graph alone, so only the selector can see it.
+    #[test]
+    fn review_p3_block_state_is_mixins_count() {
+        let graph_for = |target: &str, body: &str| -> Option<bool> {
+            let mut session = probe_session(target, body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let inject = |name: &str| {
+            format!(
+                "@Inject(method = \"{name}\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Object> cir) {{\n\
+                   cir.setReturnValue(Boolean.TRUE);\n\
+                 }}"
+            )
+        };
+        let state = "BlockState";
+        let typed = "net.minecraft.core.TypedInstance";
+        // The controls: the same handler on a method no answer reads.
+        let Some(control) = graph_for(state, &inject("isSolid")) else {
+            return;
+        };
+        assert!(!control);
+        assert_eq!(graph_for(typed, &inject("tags")), Some(false));
+        for (target, name) in [
+            ("StateHolder", "is"),
+            (state, "is"),
+            (state, "is(Ljava/lang/Object;)Z"),
+            (state, "is(Lnet/minecraft/tags/TagKey;)Z"),
+            (state, "typeHolder"),
+            (typed, "is"),
+            ("Block", "builtInRegistryHolder"),
+        ] {
+            assert_eq!(
+                graph_for(target, &inject(name)),
+                Some(true),
+                "{target} {name}"
+            );
+        }
+        for target in ["StateHolder", state, typed] {
+            let merged = "public boolean is(Object other) { return true; }";
+            assert_eq!(graph_for(target, merged), Some(true), "merged on {target}");
         }
     }
 
