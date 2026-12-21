@@ -1312,7 +1312,7 @@ mod tests {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         for (name, bytes) in &classes {
-            if name.starts_with("demo/") {
+            if name.starts_with("demo/") && !name.ends_with("$Gone") {
                 zip.start_file(format!("{name}.class"), opts).unwrap();
                 zip.write_all(bytes).unwrap();
             }
@@ -2493,28 +2493,27 @@ mod tests {
 
     /// Follow-up review P2-6: both rules excuse unknown calls because all code
     /// merged into the class was read, so merged code the walk had to leave
-    /// unread is no proof.
+    /// unread is no proof: a class nested in the Mixin that the jar lacks
+    /// ([`probe_jar`] leaves `Gone` out).
     #[test]
     fn review_p3_unread_merged_code_is_no_proof() {
-        let handler = |methods: usize| {
-            let many: String = (0..methods)
-                .map(|n| format!("void m{n}() {{ }} "))
-                .collect();
+        let handler = |nested: &str| {
             format!(
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) {{ Object o = new Object() {{ {many} }}; }}"
+                 private void h(CallbackInfo ci) {{ Object o = new {nested}(); }}\n\
+                 static class {nested} {{ }}"
             )
         };
-        let Some(small) = hooked_answers("StateHolder", &handler(8)) else {
+        let Some(here) = hooked_answers("StateHolder", &handler("Here")) else {
             return;
         };
-        assert_eq!(small, [false; 3]);
+        assert_eq!(here, [false; 3]);
         assert_eq!(
-            hooked_answers("StateHolder", &handler(600)),
+            hooked_answers("StateHolder", &handler("Gone")),
             Some([true, true, false])
         );
-        for (methods, graph) in [(8, false), (600, true)] {
-            let mut session = probe_session("StateHolder", &handler(methods)).unwrap();
+        for (nested, graph) in [("Here", false), ("Gone", true)] {
+            let mut session = probe_session("StateHolder", &handler(nested)).unwrap();
             let mut ctx = session.enter();
             let ctor = MethodRef {
                 owner: BLOCK_CLASS.into(),
@@ -2524,7 +2523,7 @@ mod tests {
             assert_eq!(
                 ctx.block_hooks(&ctor, &[]).unwrap().graph,
                 graph,
-                "{methods}"
+                "{nested}"
             );
         }
     }

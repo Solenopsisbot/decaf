@@ -263,6 +263,13 @@ impl Effects {
             .extend(other.merged_unread.iter().cloned());
     }
 
+    /// Whether the closure may store to the target where the walk did not look:
+    /// past its cap, or in merged code it could not read. A rule that judges a
+    /// closure by the stores it names has to refuse such a one.
+    pub fn may_store_unseen(&self) -> bool {
+        self.cut || !self.merged_unread.is_empty()
+    }
+
     /// Record code that was not read; `merged` when it is the Mixin's own or
     /// that of a class nested in it.
     fn unread(&mut self, merged: bool, why: String) {
@@ -378,9 +385,7 @@ impl MixinSummary {
         };
         let members = self.members.iter().all(|member| {
             let effects = &member.effects;
-            // A store in code the walk left unread is one it did not see.
-            if effects.cut
-                || !effects.merged_unread.is_empty()
+            if effects.may_store_unseen()
                 || effects.writes.iter().any(target_field)
                 || (effects.array_stores && effects.reads.iter().any(target_field))
             {

@@ -795,7 +795,7 @@ fn keeps_with_own_fields(s: &MixinSummary, statics_unshadowed: bool, reach: &Cli
     };
     s.members.iter().all(|member| {
         let e = &member.effects;
-        if e.cut
+        if e.may_store_unseen()
             || e.writes.iter().any(target_field)
             || (e.array_stores && e.reads.iter().any(target_field))
         {
@@ -1711,7 +1711,7 @@ mod tests {
     #[test]
     fn a_cut_closure_keeps_no_static() {
         use crate::mixin_handlers::Effects;
-        let summary = |cut: bool| MixinSummary {
+        let summary = |cut: bool, unread: &[&str]| MixinSummary {
             mixin: "demo/M".into(),
             targets: vec!["net/minecraft/T".into()],
             interfaces: Vec::new(),
@@ -1731,14 +1731,21 @@ mod tests {
                 effects: Effects {
                     reflection: ["java/lang/Class#getDeclaredField".to_owned()].into(),
                     cut,
+                    merged_unread: unread.iter().map(|why| why.to_string()).collect(),
                     ..Effects::default()
                 },
             }],
             opaque: None,
         };
         let reach = ClinitReach::pinned(&[], false);
-        assert!(keeps_with_own_fields(&summary(false), true, &reach));
-        assert!(!keeps_with_own_fields(&summary(true), true, &reach));
+        assert!(keeps_with_own_fields(&summary(false, &[]), true, &reach));
+        assert!(!keeps_with_own_fields(&summary(true, &[]), true, &reach));
+        // Nor does one with merged code that could not be read.
+        assert!(!keeps_with_own_fields(
+            &summary(false, &["unresolved class demo/M$1"]),
+            true,
+            &reach
+        ));
     }
 
     #[test]
