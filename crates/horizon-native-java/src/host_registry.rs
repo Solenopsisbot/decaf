@@ -1289,12 +1289,13 @@ mod tests {
         assert!(!fabric.is_strongly_reachable_handle(&particle_codec));
         assert!(!neoforge.is_strongly_reachable_handle(&particle_codec));
 
-        // 5. Real static ResourceKey fields Decaf does not model (e.g. Biomes.PLAINS) must
+        // 5. Real static ResourceKey fields Decaf does not model (e.g.
+        //    BuiltinStructures.VILLAGE_PLAINS; w1220-p1b captured Biomes.PLAINS) must
         //    already be counted when read.
         let before = fabric.unknown_host_call_count();
         let _ = fabric.get_static(&method(
-            "net/minecraft/world/level/biome/Biomes",
-            "PLAINS",
+            "net/minecraft/world/level/levelgen/structure/BuiltinStructures",
+            "VILLAGE_PLAINS",
             "Lnet/minecraft/resources/ResourceKey;",
         ));
         assert_eq!(fabric.unknown_host_call_count(), before + 1);

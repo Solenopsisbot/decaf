@@ -271,7 +271,7 @@ impl BlockHooks {
                 continue;
             }
             let known = effects.complete()
-                && !effects.reflective
+                && !effects.reflective()
                 && effects.instances.is_empty()
                 && !effects.may_call("createBlockStateDefinition")
                 && !effects.calls.iter().any(|call| {
@@ -324,7 +324,7 @@ fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: boo
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
             (chain_registers && !member.effects.complete())
-                || member.effects.reflective
+                || member.effects.reflective()
                 || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
         }
@@ -434,7 +434,7 @@ impl StateAnswer {
                 }
             };
             on_method
-                || member.effects.reflective
+                || member.effects.reflective()
                 || member.effects.writes.iter().any(|write| {
                     write.name == field && write.descriptor == descriptor && on_target(&write.owner)
                 })
@@ -470,8 +470,10 @@ const PROPERTY_CLASSES: [&str; 4] = [
 /// merged bytecode and every Mixin-made way in:
 ///
 /// * No `@Mutable` field or accessor, and no accessor setter. No accessor
-///   getter that hands out an array or a `java.util` object: mod code
-///   could store through it into `propertyValues` or `neighbors`.
+///   getter that hands out a `java.util` object, and none that hands out an
+///   array unless nothing in the pack stores into it (`crate::runtime::array_alias`,
+///   w1220-p1b): mod code could store through it into `propertyKeys`,
+///   `propertyValues` or `neighbors`.
 /// * On a property class nothing else: any handler, overwrite or merged
 ///   method may replace one of the methods the graph calls (Mixin merges
 ///   an unannotated method with a target method's signature as an
@@ -516,7 +518,7 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
         }
     };
     let body_kept = |effects: &mixin_handlers::Effects| {
-        !effects.reflective
+        !effects.reflective()
             && !effects.writes.iter().any(game_field)
             && !effects
                 .reads
@@ -527,7 +529,15 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
         Role::Shadow => true,
         Role::Accessor => {
             let returns = member.descriptor.rsplit(')').next().unwrap_or_default();
-            returns != "V" && !returns.starts_with('[') && !returns.starts_with("Ljava/util/")
+            match returns.as_bytes().first() {
+                Some(b'V') => false,
+                Some(b'[') => ctx.runtime.host.game_array_kept(
+                    &summary.mixin,
+                    &member.name,
+                    &member.descriptor,
+                ),
+                _ => !returns.starts_with("Ljava/util/"),
+            }
         }
         // The Mixin's own constructor, a plain super call (`inspect`), adds
         // nothing to the target's; its body is still read.
@@ -781,7 +791,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::mixin_handlers::testing::javac;
+    use crate::runtime::mixin_handlers::testing::javac_release;
 
     /// Game stubs to compile against. Only the Mixin and mod classes go in
     /// the jar; the game classes stay outside, as in a real session.
@@ -825,6 +835,10 @@ mod tests {
         (
             "net/minecraft/world/level/block/HorizontalDirectionalBlock.java",
             "package net.minecraft.world.level.block; public abstract class HorizontalDirectionalBlock extends Block {}",
+        ),
+        (
+            "net/minecraft/world/level/block/FenceBlock.java",
+            "package net.minecraft.world.level.block; public class FenceBlock extends Block { public boolean connectsTo() { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/DirectionalBlock.java",
@@ -904,7 +918,8 @@ mod tests {
         sources.push(RETURNABLE);
         sources.push(REDIRECT);
         sources.push(("demo/Probe.java", &source));
-        let classes = javac("block-hooks", &sources)?;
+        // Java 21: the pattern switches of wover's Mixin.
+        let classes = javac_release("21", "block-hooks", &sources)?;
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
@@ -1219,6 +1234,35 @@ mod tests {
         }
     }
 
+    /// farmersdelight's `RopeFenceConnectionMixin` handles
+    /// `FenceBlock.connectsTo`. FenceBlock has no `<clinit>` and no static of
+    /// its own (javap 26.3), so its five property fields are still the ones
+    /// it inherits; a Mixin that adds a `NORTH` shadows one.
+    #[test]
+    fn a_gameplay_mixin_keeps_the_inherited_fence_properties() {
+        for (body, kept) in [
+            (
+                "@Inject(method = \"connectsTo\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { }",
+                true,
+            ),
+            ("private static Object NORTH;", false),
+        ] {
+            let Some(mut session) =
+                probe_session("net.minecraft.world.level.block.FenceBlock", body)
+            else {
+                return;
+            };
+            let ctx = session.enter();
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed("net/minecraft/world/level/block/FenceBlock"), kept);
+            assert_eq!(
+                super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
+                kept
+            );
+        }
+    }
+
     /// Review (w1220-p3): `Block.defaultBlockState` is a plain private field
     /// (javap 26.3: `private BlockState defaultBlockState`). A handler on any
     /// Block method can store it, or call registerDefaultState, without a
@@ -1417,6 +1461,35 @@ mod tests {
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
                 false,
+            ),
+            // Proved: allocating an array by class (balm's
+            // `BlockStateBaseMixin`) and a pattern switch (wover's) reach no
+            // field the handler does not name (w1220-p1b, F-2).
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object[] own = (Object[]) java.lang.reflect.Array.newInstance(String.class, 1); Counter.bump(); }",
+                false,
+            ),
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object o = this; int kind = switch (o) { case Resettable r -> 1; case String s -> 2; default -> 3; }; }",
+                false,
+            ),
+            // Proved: wover's codec names, read from a class's public fields.
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { for (java.lang.reflect.Field f : Counter.class.getFields()) { f.get(null); } }",
+                false,
+            ),
+            // `Array.set` stores into an array the summary cannot name.
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { java.lang.reflect.Array.set(this, 0, null); }",
+                true,
             ),
             // Proved: an array store into the handler's own array.
             (
@@ -1727,6 +1800,58 @@ mod tests {
             assert!(!hooks.graph, "{name}");
             assert_eq!(hooks.register, register, "{name}");
         }
+    }
+
+    /// w1220-p1b, F-1: an accessor getter that hands out a graph's array
+    /// (ferritecore's `StateHolderAccess.getPropertyKeys`) keeps the graph only
+    /// when the launch scanned the pack and nothing stores into the array.
+    #[test]
+    fn an_array_accessor_keeps_the_graph_only_with_the_packs_proof() {
+        use crate::runtime::{GameMixins, PackScan, Selection};
+        const KEYS: &str = "[Lnet/minecraft/world/level/block/state/properties/Property;";
+        // Whether the graph counts, with the selection the launcher makes from `scan`.
+        let graph = |scan: Option<PackScan>| -> Option<bool> {
+            let mut session = probe_session(
+                "StateHolder",
+                "@org.spongepowered.asm.mixin.gen.Accessor(\"propertyKeys\") public abstract net.minecraft.world.level.block.state.properties.Property<?>[] keys();",
+            )?;
+            let mut ctx = session.enter();
+            if let Some(scan) = scan {
+                let runtime = std::collections::BTreeMap::from([(
+                    "demo/Probe".to_owned(),
+                    std::collections::BTreeSet::from([
+                        "net/minecraft/world/level/block/state/StateHolder".to_owned(),
+                    ]),
+                )]);
+                let mut selection =
+                    Selection::build(Vec::new(), &runtime, &|name| ctx.runtime.class(name));
+                let accessors = selection.array_accessors();
+                assert_eq!(accessors.len(), 1);
+                assert_eq!(accessors[0].array(), Some(KEYS));
+                let unproved = selection.prove_arrays(&scan);
+                assert_eq!(
+                    unproved.is_empty(),
+                    scan.never_stored(&accessors[0]).is_ok()
+                );
+                ctx.runtime
+                    .host
+                    .install_game_mixins(GameMixins::Selected(std::sync::Arc::new(selection)));
+            }
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let Some(unscanned) = graph(None) else {
+            return;
+        };
+        assert!(unscanned);
+        assert_eq!(graph(Some(PackScan::new([KEYS.to_owned()]))), Some(false));
+        let mut unread = PackScan::new([KEYS.to_owned()]);
+        unread.fail("a jar it could not open".into());
+        assert_eq!(graph(Some(unread)), Some(true));
     }
 
     /// Review R-P2-2: BlockStateProperties.<clinit> builds HORIZONTAL_FACING

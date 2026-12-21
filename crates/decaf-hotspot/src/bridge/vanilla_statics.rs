@@ -6,6 +6,17 @@
 //!   identities, in record order, and pinned for the session, exactly as the two `Items` roots
 //!   Fabric transfer uses (`colors.rs`). Every read returns that same record.
 //!
+//! * `Fluids.EMPTY`, `WATER` and `LAVA` when Fabric transfer is off (w1220-p1b). With transfer
+//!   active (`TransferApi.status() == 1`) `transfer.rs` answers them, and an unverified transfer
+//!   set (`-1`) still refuses there. Off transfer the read answers the same registry object
+//!   `transfer.rs` would: the `game/fluid/<id>` handle, one session-pinned JVM object
+//!   (`transfer::static_root`), carried as a subclass of its captured exact class
+//!   (`game_object::exact_registry_class`). Mods read these outside Fabric transfer too.
+//! * `TagKey#hashCode` of a named tag whose registry key is one session-pinned JVM object
+//!   (w1220-p1b): `31 * System.identityHashCode(registry key) + location.hashCode()`, the 26.3
+//!   record hash (`StdHost::tag_hash_parts`). The identity hash is read from that very object, so
+//!   it agrees with every other `hashCode` of the key in this JVM.
+//!
 //! Only the pinned Fabric surface qualifies, and only for a field the fact table declares. On
 //! anything else the read falls through to the ordinary counted static field.
 use super::*;
@@ -13,15 +24,25 @@ use super::*;
 pub(super) const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
 const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
 const COLOR_DESC: &str = "Lnet/minecraft/world/level/block/ColorCollection;";
+const FLUIDS: &str = "net/minecraft/world/level/material/Fluids";
+const TAG_KEY: &str = "net/minecraft/tags/TagKey";
+const RESOURCE_KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
 
 impl State {
     pub(super) fn vanilla_static_answer<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
         route: &Route,
+        receiver: Option<&Value>,
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Option<Produced<'l>>, Fail> {
+        if let Some(answer) = self.fluid_static_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
+        if let Some(answer) = self.tag_hash_answer(env, route, receiver, args)? {
+            return Ok(Some(answer));
+        }
         let r = &route.member;
         if route.kind != RouteKind::StaticField
             || r.owner != BLOCKS
@@ -31,6 +52,7 @@ impl State {
             || !self
                 .routes
                 .fact_static_field(BLOCKS, &r.name, &r.descriptor)
+            || !self.selected_mixins_leave(BLOCKS, &r.name, &r.descriptor, &[COLOR_COLLECTION])
         {
             return Ok(None);
         }
@@ -52,5 +74,119 @@ impl State {
         Ok(Some(Produced::Transfer(transfer::Call::Colors(
             colors::Call::Dyed(value, blocks, BLOCK_DESC),
         ))))
+    }
+
+    /// `Fluids.EMPTY`/`WATER`/`LAVA` with Fabric transfer off: see the module docs.
+    fn fluid_static_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::StaticField
+            || r.owner != FLUIDS
+            || !matches!(r.name.as_str(), "EMPTY" | "WATER" | "LAVA")
+            || !self.supports_transfer_api()
+            || !self
+                .routes
+                .fact_static_field(FLUIDS, &r.name, &r.descriptor)
+        {
+            return Ok(None);
+        }
+        // The exact descriptor is checked by the host's own table: `EMPTY` is a `Fluid`,
+        // `WATER`/`LAVA` are `FlowingFluid`s.
+        let Some(value) = StdHost::transfer_static_field(r) else {
+            return Ok(None);
+        };
+        // Active transfer answers in `transfer.rs`; an unverified transfer set refuses there.
+        if transfer::active(env)?
+            || !self.selected_mixins_leave(
+                FLUIDS,
+                &route.member.name,
+                &route.member.descriptor,
+                &[],
+            )
+        {
+            return Ok(None);
+        }
+        if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
+            return Err(Fail::Refuse("malformed Fluids static field read".into()));
+        }
+        if !matches!(&value, Value::Host(h) if transfer::static_root(h)) {
+            return Ok(None);
+        }
+        let value = self.downgrade_unshimmed_answer(env, route, value)?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
+    }
+
+    /// `TagKey#hashCode` from the registry key's JVM identity hash: see the module docs.
+    fn tag_hash_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::Virtual
+            || r.owner != TAG_KEY
+            || r.name != "hashCode"
+            || r.descriptor != "()I"
+            || !self.supports_transfer_api()
+        {
+            return Ok(None);
+        }
+        let Some((registry, location_hash)) = receiver.and_then(StdHost::tag_hash_parts) else {
+            return Ok(None);
+        };
+        // Only a key that is one JVM object for the whole session has one identity hash, and
+        // only while no selected game Mixin on `TagKey` reshapes `hashCode` or the fields a
+        // constructor stores (`game_mixin_gate`).
+        if !self.should_session_pin(&registry)
+            || !self
+                .backend
+                .host()
+                .game_method_exact(TAG_KEY, "hashCode", "()I")
+        {
+            return Ok(None);
+        }
+        if args.is_some_and(|a| !a.is_null() && env.get_array_length(a).is_ok_and(|n| n != 0)) {
+            return Err(Fail::Refuse("TagKey#hashCode with arguments".into()));
+        }
+        let key = self.encode_value(env, registry, RESOURCE_KEY_DESC)?;
+        let identity = env
+            .call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(&key)],
+            )?
+            .i()?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(
+            Value::Int(31i32.wrapping_mul(identity).wrapping_add(location_hash)),
+            Arc::clone(&route.result),
+        )))
+    }
+
+    /// w1220-p1b (review P2-1): whether the launch's selected game Mixins leave the captured
+    /// `static final owner.field` and the instances of `value_classes` as vanilla builds them
+    /// (`horizon_native_java::game_mixin_gate`). A read that fails this falls through to the
+    /// ordinary counted static field.
+    pub(super) fn selected_mixins_leave(
+        &mut self,
+        owner: &str,
+        field: &str,
+        descriptor: &str,
+        value_classes: &[&str],
+    ) -> bool {
+        let host = self.backend.host();
+        host.game_static_exact(owner, field, descriptor)
+            && value_classes
+                .iter()
+                .all(|class| host.game_class_exact(class))
     }
 }

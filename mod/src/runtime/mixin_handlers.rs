@@ -39,10 +39,13 @@
 //!   [`Effects::opaque`] lists why (an unresolved class, a virtual call into
 //!   overridable mod code, an unknown `invokedynamic` bootstrap, a native method,
 //!   a closure over the bound). **A consumer must treat an incomplete summary as
-//!   "may do anything"**, and treat [`Effects::reflective`] (reflection,
-//!   `MethodHandle`/`VarHandle`, `Unsafe`, class loading or native libraries
-//!   reached from the closure) the same way for any state it cannot otherwise
-//!   protect.
+//!   "may do anything"**, and treat [`Effects::reflective`] (code that can reach
+//!   a field or method the closure does not name: reflection,
+//!   `MethodHandle`/`VarHandle`, `Unsafe`, class loading or native libraries) the
+//!   same way for any state it cannot otherwise protect. JDK members and call-site
+//!   bootstraps in the same packages that reach nothing unnamed are pinned one by
+//!   one ([`HARMLESS_REFLECTION`], [`Walk::dynamic`]) and listed apart, in
+//!   [`Effects::harmless_reflection`]; everything else there stays reflective.
 //! * `@Shadow @Mutable` fields are listed in [`MixinSummary::mutable`]: they make a
 //!   `final` target field writable by every class, not only by the Mixin.
 //!
@@ -179,9 +182,16 @@ pub struct Effects {
     /// game or JDK code (a listener, a callback). A consumer that needs every
     /// method that can run must require this to be empty.
     pub instances: BTreeSet<String>,
-    /// Reflection, method or var handles, `Unsafe`, class loading or native
-    /// library loading reached from the closure.
-    pub reflective: bool,
+    /// Every way the closure can reach a field or method it does not name:
+    /// reflection, method or var handles, `Unsafe`, field updaters, class
+    /// loading, native code. See [`Effects::reflective`].
+    pub reflection: BTreeSet<String>,
+    /// Members of the reflection and handle packages the closure uses that
+    /// reach nothing it does not name ([`HARMLESS_REFLECTION`] and the pinned
+    /// bootstraps of [`Walk::dynamic`]), or only `public` fields, to read
+    /// ([`lists_public_fields`]). Kept for diagnostics: they say nothing
+    /// about completeness, which [`Effects::opaque`] alone answers.
+    pub harmless_reflection: BTreeSet<String>,
     /// Why the closure is incomplete. Empty only when every path was followed.
     pub opaque: BTreeSet<String>,
 }
@@ -189,6 +199,14 @@ pub struct Effects {
 impl Effects {
     pub fn complete(&self) -> bool {
         self.opaque.is_empty()
+    }
+
+    /// Whether the closure can reach a field or method it does not name, so
+    /// [`Self::reads`], [`Self::writes`] and [`Self::calls`] do not bound it.
+    /// One exception: a read of `public` fields it does not name leaves this
+    /// false and the closure incomplete ([`lists_public_fields`]).
+    pub fn reflective(&self) -> bool {
+        !self.reflection.is_empty()
     }
 
     /// Whether the closure may store to a field named `name` with `descriptor`,
@@ -212,7 +230,9 @@ impl Effects {
         self.array_stores |= other.array_stores;
         self.initializes.extend(other.initializes.iter().cloned());
         self.instances.extend(other.instances.iter().cloned());
-        self.reflective |= other.reflective;
+        self.reflection.extend(other.reflection.iter().cloned());
+        self.harmless_reflection
+            .extend(other.harmless_reflection.iter().cloned());
         self.opaque.extend(other.opaque.iter().cloned());
     }
 }
@@ -328,7 +348,7 @@ impl MixinSummary {
             match member.role {
                 // Its summary names `<clinit>` because that is where it is
                 // merged: judged by its body, not its selector.
-                Role::StaticInitializer => return effects.complete() && !effects.reflective,
+                Role::StaticInitializer => return effects.complete() && !effects.reflective(),
                 // These stand for target members; they replace nothing.
                 Role::Shadow | Role::Accessor | Role::Invoker => return true,
                 _ => {}
@@ -660,10 +680,131 @@ fn jdk(owner: &str) -> bool {
         || owner.starts_with("com/sun/")
 }
 
-/// JDK members that reach reflection, handles, `Unsafe`, class loading or
-/// native libraries. The consumer decides what they mean for its state.
+/// The members [`reflective`] would flag that reach no field and no method:
+/// `(owner, name, descriptor)`, each read from the JDK 25 source. Pinned
+/// exactly, so an overload or a new member stays flagged.
+///
+/// * `Array.newInstance` (both): `newArray`/`multiNewArray` allocate an array
+///   of the given component type. No constructor or initializer runs (JVMS 5.5:
+///   creating an array does not initialize its component class), and no existing
+///   object is read or written.
+/// * `Array.getLength`: the length of the array it is handed.
+///
+/// `Array.set*` is not here: it stores into an array the summary would then
+/// have to report as [`Effects::array_stores`].
+const HARMLESS_REFLECTION: &[(&str, &str, &str)] = &[
+    (
+        "java/lang/reflect/Array",
+        "newInstance",
+        "(Ljava/lang/Class;I)Ljava/lang/Object;",
+    ),
+    (
+        "java/lang/reflect/Array",
+        "newInstance",
+        "(Ljava/lang/Class;[I)Ljava/lang/Object;",
+    ),
+    (
+        "java/lang/reflect/Array",
+        "getLength",
+        "(Ljava/lang/Object;)I",
+    ),
+];
+
+fn harmless_reflection(callee: &crate::runtime::MethodRef) -> bool {
+    HARMLESS_REFLECTION
+        .iter()
+        .any(|&(o, n, d)| o == callee.owner && n == callee.name && d == callee.descriptor)
+}
+
+/// What a method that lists a class's public fields ([`lists_public_fields`]) does with
+/// them: `(owner, name, descriptor)`, JDK 25 source. `getFields` answers only `public`
+/// members; the metadata getters read the `Field` object itself; `get` reads the field.
+const PUBLIC_FIELD_READS: &[(&str, &str, &str)] = &[
+    (
+        "java/lang/Class",
+        "getFields",
+        "()[Ljava/lang/reflect/Field;",
+    ),
+    (FIELD, "getName", "()Ljava/lang/String;"),
+    (FIELD, "getType", "()Ljava/lang/Class;"),
+    (FIELD, "getModifiers", "()I"),
+    (FIELD, "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/lang/reflect/Modifier", "isPublic", "(I)Z"),
+    ("java/lang/reflect/Modifier", "isStatic", "(I)Z"),
+    ("java/lang/reflect/Modifier", "isFinal", "(I)Z"),
+];
+
+const FIELD: &str = "java/lang/reflect/Field";
+
+fn public_field_read(callee: &crate::runtime::MethodRef) -> bool {
+    PUBLIC_FIELD_READS
+        .iter()
+        .any(|&(o, n, d)| o == callee.owner && n == callee.name && d == callee.descriptor)
+}
+
+/// Whether every `Field` `method` can hold came from its own `Class.getFields()` calls, so
+/// each is a `public` field: a constant-holder scan (wover's `WoverCodecs$Names.of`). Reading
+/// one gives the code nothing a plain `getfield` anywhere in the pack could not, whatever
+/// class it is merged into: no private or `protected` state, and no store.
+///
+/// The method may take no `Field`, read none from a field, be answered one by any other call,
+/// cast to one or make an array of them, and the `getFields` array must stay in the method and
+/// be stored into by nobody ([`crate::runtime::array_alias::kept_local`]): the verifier lets a `Field`
+/// into the method in no other way (JVMS 4.10.1).
+fn lists_public_fields(file: &ClassFile, method: &crate::runtime::Method) -> bool {
+    let holds = |text: &str| text.contains(FIELD);
+    let Some(code) = method.code.as_deref() else {
+        return false;
+    };
+    if crate::runtime::descriptor_arguments(&method.descriptor)
+        .iter()
+        .any(|a| holds(a))
+    {
+        return false;
+    }
+    let lister = |m: &crate::runtime::MethodRef| m.owner == "java/lang/Class" && m.name == "getFields";
+    let mut pc = 0;
+    while pc < code.len() {
+        let Some(len) = crate::runtime::reference_identity::instruction_length(code, pc) else {
+            return false;
+        };
+        let index = || Some(u16::from_be_bytes([*code.get(pc + 1)?, *code.get(pc + 2)?]));
+        let brings_one = match code[pc] {
+            0xb2 | 0xb4 => index()
+                .and_then(|i| file.field_ref_cached(i).ok())
+                .is_none_or(|f| holds(&f.descriptor)),
+            0xb6..=0xb9 => index()
+                .and_then(|i| file.method_site(i).ok())
+                .is_none_or(|s| {
+                    holds(crate::runtime::return_desc(&s.method.descriptor)) && !lister(&s.method)
+                }),
+            0xba => index()
+                .and_then(|i| file.invoke_dynamic_descriptor(i).ok())
+                .is_none_or(|d| holds(crate::runtime::return_desc(&d))),
+            // checkcast, anewarray, multianewarray.
+            0xc0 | 0xbd | 0xc5 => index()
+                .and_then(|i| crate::runtime::class_name(&file.pool, i).ok())
+                .is_none_or(|c| holds(&c)),
+            _ => false,
+        };
+        if brings_one {
+            return false;
+        }
+        pc += len;
+    }
+    crate::runtime::array_alias::kept_local(file, method, &lister)
+}
+
+const SWITCH_BOOTSTRAPS: &str = "java/lang/runtime/SwitchBootstraps";
+const OBJECT_METHODS: &str = "java/lang/runtime/ObjectMethods";
+
+/// JDK members that reach reflection, handles, `Unsafe`, field updaters, class
+/// loading or native libraries, less [`HARMLESS_REFLECTION`]. The consumer
+/// decides what they mean for its state.
 fn reflective(owner: &str, name: &str) -> bool {
     owner.starts_with("java/lang/reflect/")
+        // `newUpdater(Class, ..., String)` reaches a volatile field by name.
+        || (owner.starts_with("java/util/concurrent/atomic/") && owner.ends_with("FieldUpdater"))
         || owner.starts_with("java/lang/invoke/")
         || owner.starts_with("jdk/internal/")
         || owner.starts_with("sun/")
@@ -936,7 +1077,9 @@ impl Walk<'_, '_> {
             return;
         };
         if method.access & 0x0100 != 0 {
-            effects.reflective = true;
+            effects
+                .reflection
+                .insert(format!("native method {class}#{name}"));
             effects
                 .opaque
                 .insert(format!("native method {class}#{name}{descriptor}"));
@@ -951,6 +1094,7 @@ impl Walk<'_, '_> {
         if name == "<init>" && class != mixin {
             self.nested_created(mixin, &file, queue);
         }
+        let lists_fields = std::cell::OnceCell::new();
         let mut pc = 0usize;
         while pc < code.len() {
             let op = code[pc];
@@ -996,7 +1140,28 @@ impl Walk<'_, '_> {
                         return;
                     };
                     let callee = site.method.clone();
-                    self.call(mixin, op, &callee, effects, queue);
+                    if public_field_read(&callee)
+                        && *lists_fields.get_or_init(|| lists_public_fields(&file, method))
+                    {
+                        effects.calls.insert(CallKey {
+                            opcode: op,
+                            owner: Owner::Class(callee.owner.clone()),
+                            name: callee.name.clone(),
+                            descriptor: callee.descriptor.clone(),
+                        });
+                        effects
+                            .harmless_reflection
+                            .insert(format!("{}#{}", callee.owner, callee.name));
+                        if callee.name == "get" {
+                            // The field's class is unknown, and so is the
+                            // initializer a static read runs.
+                            effects.opaque.insert(format!(
+                                "{class}#{name} reads public fields it does not name"
+                            ));
+                        }
+                    } else {
+                        self.call(mixin, op, &callee, effects, queue);
+                    }
                 }
                 0xba => {
                     let Some(i) = index() else {
@@ -1015,20 +1180,28 @@ impl Walk<'_, '_> {
                         }
                     }
                 }
-                // ldc/ldc_w of a MethodHandle, MethodType or dynamic constant.
-                0x12 | 0x13 => {
+                // ldc/ldc_w/ldc2_w of a MethodHandle, MethodType or dynamic
+                // constant. The parser keeps a dynamic constant as an empty
+                // slot, which no other loadable constant is: its bootstrap is
+                // unknown code.
+                0x12..=0x14 => {
                     let i = if op == 0x12 {
                         code.get(pc + 1).map(|b| u16::from(*b))
                     } else {
                         index()
                     };
-                    if let Some(i) = i
-                        && matches!(
-                            file.pool.get(usize::from(i)),
-                            Some(Cp::MethodHandle { .. } | Cp::MethodType { .. })
-                        )
-                    {
-                        effects.reflective = true;
+                    match i.and_then(|i| file.pool.get(usize::from(i))) {
+                        Some(Cp::MethodHandle { .. } | Cp::MethodType { .. }) => {
+                            effects
+                                .reflection
+                                .insert(format!("handle constant in {class}#{name}"));
+                        }
+                        Some(Cp::Empty) | None => {
+                            let why = format!("dynamic constant in {class}#{name}");
+                            effects.reflection.insert(why.clone());
+                            effects.opaque.insert(why);
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -1122,7 +1295,14 @@ impl Walk<'_, '_> {
         });
         let owner = callee.owner.as_str();
         if jdk(owner) {
-            effects.reflective |= reflective(owner, &callee.name);
+            if reflective(owner, &callee.name) {
+                let member = format!("{owner}#{}", callee.name);
+                if harmless_reflection(callee) {
+                    effects.harmless_reflection.insert(member);
+                } else {
+                    effects.reflection.insert(member);
+                }
+            }
             return;
         }
         if game(owner) {
@@ -1280,8 +1460,21 @@ impl Walk<'_, '_> {
         ));
     }
 
-    /// Lambdas and string concatenation are followed or ignored; any other
-    /// bootstrap is incomplete.
+    /// The pinned call-site bootstraps, by what the JDK 25 source of each links;
+    /// any other bootstrap is unknown code (reflective and incomplete).
+    ///
+    /// * `LambdaMetafactory`: the implementation method, followed.
+    /// * `StringConcatFactory`: concatenates its arguments.
+    /// * `SwitchBootstraps#typeSwitch` over `Class` and `String` labels: a
+    ///   JDK-generated method of `instanceof` tests and `String.equals`. With an
+    ///   `Integer` label it calls `Number.intValue()` on the target, and javac
+    ///   types every such site's target `Object`, so that call may run a mod
+    ///   `Number`: incomplete. An `EnumDesc` label comes from a dynamic constant
+    ///   and is not followed; nor is `enumSwitch`, which calls the enum's `values()`.
+    /// * `ObjectMethods#bootstrap` (a record's `equals`, `hashCode`, `toString`):
+    ///   reads the components through the field getters its constant arguments
+    ///   name, recorded as reads, and calls the same method of each: known for
+    ///   primitives and `String`, unknown code (incomplete) for the rest.
     fn dynamic(
         &mut self,
         mixin: &str,
@@ -1324,8 +1517,13 @@ impl Walk<'_, '_> {
                     }
                 }
             }
+            Some(m) if Self::pinned_bootstrap(mixin, class, file, index, &m, effects) => {
+                effects
+                    .harmless_reflection
+                    .insert(format!("{}#{}", m.owner, m.name));
+            }
             Some(m) => {
-                effects.reflective = true;
+                effects.reflection.insert(format!("{}#{}", m.owner, m.name));
                 effects
                     .opaque
                     .insert(format!("invokedynamic bootstrap {}#{}", m.owner, m.name));
@@ -1335,6 +1533,84 @@ impl Walk<'_, '_> {
                     .opaque
                     .insert(format!("unreadable invokedynamic in {class}"));
             }
+        }
+    }
+}
+
+impl Walk<'_, '_> {
+    /// Whether the `invokedynamic` at `index` links one of the
+    /// `java/lang/runtime` bootstraps [`Self::dynamic`] pins, with only the
+    /// arguments pinned there. Records what the call site then does. Answers
+    /// `false`, recording nothing, for anything else.
+    fn pinned_bootstrap(
+        mixin: &str,
+        class: &str,
+        file: &ClassFile,
+        index: u16,
+        bootstrap: &crate::runtime::MethodRef,
+        effects: &mut Effects,
+    ) -> bool {
+        let Some(Cp::InvokeDynamic { bootstrap: at, .. }) = file.pool.get(usize::from(index))
+        else {
+            return false;
+        };
+        let Some(entry) = file.bootstrap_methods.get(usize::from(*at)) else {
+            return false;
+        };
+        let argument = |i: &u16| file.pool.get(usize::from(*i));
+        match (bootstrap.owner.as_str(), bootstrap.name.as_str()) {
+            (SWITCH_BOOTSTRAPS, "typeSwitch") => {
+                let mut numbers = false;
+                for label in &entry.arguments {
+                    match argument(label) {
+                        Some(Cp::Class(_) | Cp::String(_) | Cp::LossyString) => {}
+                        Some(Cp::Integer(_)) => numbers = true,
+                        _ => return false,
+                    }
+                }
+                if numbers {
+                    effects.opaque.insert(format!(
+                        "typeSwitch in {class} may call a mod Number#intValue"
+                    ));
+                }
+                true
+            }
+            (OBJECT_METHODS, "bootstrap") => {
+                // The record class, the component names, then one getter each.
+                let Some(getters) = entry.arguments.get(2..) else {
+                    return false;
+                };
+                let mut reads = Vec::new();
+                for getter in getters {
+                    // JVMS 4.4.8: kind 1 is REF_getField.
+                    let Some(Cp::MethodHandle {
+                        reference_kind: 1,
+                        reference_index,
+                    }) = argument(getter)
+                    else {
+                        return false;
+                    };
+                    let Ok(field) = file.field_ref_cached(*reference_index) else {
+                        return false;
+                    };
+                    reads.push(field.clone());
+                }
+                for field in reads {
+                    if field.descriptor.len() > 1 && field.descriptor != "Ljava/lang/String;" {
+                        effects.opaque.insert(format!(
+                            "record method in {class} calls {}'s own",
+                            field.descriptor
+                        ));
+                    }
+                    effects.reads.insert(FieldKey {
+                        owner: Self::owner(mixin, &field.owner),
+                        name: field.name,
+                        descriptor: field.descriptor,
+                    });
+                }
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -1407,6 +1683,15 @@ pub(crate) mod testing {
     /// annotation stubs and answer every class's bytes by internal name, or
     /// `None` when no javac is available.
     pub(crate) fn javac(name: &str, sources: &[(&str, &str)]) -> Option<BTreeMap<String, Vec<u8>>> {
+        javac_release("17", name, sources)
+    }
+
+    /// [`javac`] for a language level: pattern switches need 21.
+    pub(crate) fn javac_release(
+        release: &str,
+        name: &str,
+        sources: &[(&str, &str)],
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
         let javac = std::env::var_os("JAVA_HOME")
             .map(|home| PathBuf::from(home).join("bin/javac"))
             .filter(|p| p.exists())
@@ -1429,7 +1714,7 @@ pub(crate) mod testing {
         let out = root.join("classes");
         let status = Command::new(javac)
             .arg("--release")
-            .arg("17")
+            .arg(release)
             .arg("-d")
             .arg(&out)
             .args(&paths)
@@ -1459,7 +1744,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::javac;
+    use super::testing::{javac, javac_release};
     use super::*;
 
     fn compile(name: &str, sources: &[(&str, &str)]) -> Option<BTreeMap<String, ClassFile>> {
@@ -1550,7 +1835,7 @@ mod tests {
         assert_eq!(hook.points, [Point::Return]);
         assert!(!hook.cancellable);
         assert!(hook.effects.complete(), "{:?}", hook.effects.opaque);
-        assert!(!hook.effects.reflective);
+        assert!(!hook.effects.reflective());
         // The shadow write maps to the woven target; the interface field read
         // runs the holder's initializer.
         assert!(hook.effects.writes.contains(&FieldKey {
@@ -1967,7 +2252,7 @@ mod tests {
         assert!(direct.effects.may_write("graph", "Ljava/lang/Object;"));
         let helper = member(&s, "viaHelper");
         assert!(helper.effects.complete(), "{:?}", helper.effects.opaque);
-        assert!(helper.effects.reflective);
+        assert!(helper.effects.reflective());
         assert!(helper.effects.initializes.contains("demo/Helper"));
         let open = member(&s, "virtual");
         assert!(!open.effects.complete());
@@ -2059,6 +2344,334 @@ mod tests {
             assert!(outside.writes.is_empty(), "{:?}", outside.writes);
             assert!(outside.instances.contains("demo/Other"));
         }
+    }
+
+    /// P3's follow-up F-2: only code that can reach a field or method the
+    /// closure does not name is reflective. Allocating an array through
+    /// `Array.newInstance` (balm's `BlockStateBaseMixin`), a pattern switch
+    /// (wover's) and a record's own methods are not; everything else in those
+    /// packages is.
+    #[test]
+    fn only_reflection_that_reaches_unnamed_members_is_reflective() {
+        let Some(classes) = javac_release(
+            "21",
+            "harmless-reflection",
+            &[
+                (
+                    "demo/Kind.java",
+                    "package demo; public enum Kind { A, B; static int made; public static void bump() { made++; } }",
+                ),
+                (
+                    "demo/Pair.java",
+                    "package demo; public record Pair(int n, String s) {}",
+                ),
+                (
+                    "demo/Loose.java",
+                    "package demo; public record Loose(Object o) {}",
+                ),
+                (
+                    "demo/Uses.java",
+                    "package demo;\n\
+                     import java.lang.reflect.*;\n\
+                     public class Uses {\n\
+                       volatile Object slot;\n\
+                       static Object made(Class<?> c) { return Array.newInstance(c, 3); }\n\
+                       static Object deep(Class<?> c) { return Array.newInstance(c, new int[] {1, 2}); }\n\
+                       static int length(Object o) { return Array.getLength(o); }\n\
+                       static void set(Object o) { Array.set(o, 0, null); }\n\
+                       static int types(Object o) { return switch (o) { case String s -> 1; case Kind k -> 2; default -> 3; }; }\n\
+                       static int strings(CharSequence o) { return switch (o) { case String s when s.isEmpty() -> 1; default -> 3; }; }\n\
+                       static int numbers(Integer o) { return switch (o) { case 1 -> 1; case Integer i when i > 4 -> 2; default -> 3; }; }\n\
+                       static int enums(Kind k) { return switch (k) { case A -> 1; case Kind o when o.ordinal() > 7 -> 2; default -> 3; }; }\n\
+                       static int pair(Pair p) { return p.hashCode(); }\n\
+                       static int loose(Loose p) { return p.hashCode(); }\n\
+                       static Object field(Object o) throws Exception { return o.getClass().getDeclaredField(\"graph\"); }\n\
+                       static Object listed(Class<?> c) throws Exception { Object last = null; for (Field f : c.getFields()) { if (Modifier.isStatic(f.getModifiers()) && f.getType() == c) { last = f.get(null); f.getName(); } } return last; }\n\
+                       static Object given(Field f, Class<?> c) throws Exception { Field[] own = c.getFields(); return f.get(own.length == 0 ? null : own[0].get(null)); }\n\
+                       static Object cast(Object f, Class<?> c) throws Exception { return c.getFields().length + ((Field) f).getName() + ((Field) f).get(null); }\n\
+                       static Object swapped(Object f, Class<?> c) throws Exception { Object[] all = c.getFields(); Field[] own = c.getFields(); all[0] = f; return own[0].get(null); }\n\
+                       static Object fetched(Class<?> c) throws Exception { c.getFields(); return c.getField(\"x\").get(null); }\n\
+                       static Object handed(Class<?> c) throws Exception { Field[] all = c.getFields(); swap(all); return all[0].get(null); }\n\
+                       static void swap(Object[] all) { }\n\
+                       static void stored(Class<?> c) throws Exception { for (Field f : c.getFields()) { f.set(null, null); } }\n\
+                       static Object call(Method m) throws Exception { return m.invoke(null); }\n\
+                       static Object updater() { return java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(Uses.class, Object.class, \"slot\"); }\n\
+                       static Object handles() { return java.lang.invoke.MethodHandles.lookup(); }\n\
+                     }\n",
+                ),
+                (
+                    "demo/UsesMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class UsesMixin {\n\
+                       void made() { Uses.made(String.class); }\n\
+                       void deep() { Uses.deep(String.class); }\n\
+                       void length() { Uses.length(null); }\n\
+                       void set() { Uses.set(null); }\n\
+                       void types() { Uses.types(null); }\n\
+                       void strings() { Uses.strings(null); }\n\
+                       void numbers() { Uses.numbers(1); }\n\
+                       void enums() { Uses.enums(null); }\n\
+                       void pair() { Uses.pair(null); }\n\
+                       void loose() { Uses.loose(null); }\n\
+                       void field() throws Exception { Uses.field(null); }\n\
+                       void listed() throws Exception { Uses.listed(String.class); }\n\
+                       void given() throws Exception { Uses.given(null, null); }\n\
+                       void cast() throws Exception { Uses.cast(null, null); }\n\
+                       void swapped() throws Exception { Uses.swapped(null, null); }\n\
+                       void fetched() throws Exception { Uses.fetched(null); }\n\
+                       void handed() throws Exception { Uses.handed(null); }\n\
+                       void stored() throws Exception { Uses.stored(null); }\n\
+                       void call() throws Exception { Uses.call(null); }\n\
+                       void updater() { Uses.updater(); }\n\
+                       void handles() { Uses.handles(); }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let s = summary(&classes, "demo/UsesMixin");
+        for (name, harmless) in [
+            ("made", "java/lang/reflect/Array#newInstance"),
+            ("deep", "java/lang/reflect/Array#newInstance"),
+            ("length", "java/lang/reflect/Array#getLength"),
+            ("types", "java/lang/runtime/SwitchBootstraps#typeSwitch"),
+            ("strings", "java/lang/runtime/SwitchBootstraps#typeSwitch"),
+            ("pair", "java/lang/runtime/ObjectMethods#bootstrap"),
+        ] {
+            let e = &member(&s, name).effects;
+            assert!(!e.reflective(), "{name}: {:?}", e.reflection);
+            assert!(e.complete(), "{name}: {:?}", e.opaque);
+            assert_eq!(
+                e.harmless_reflection.iter().collect::<Vec<_>>(),
+                [harmless],
+                "{name}"
+            );
+        }
+        // The components a record method reads are named.
+        let read = |member: &MemberSummary, name: &str| {
+            member.effects.reads.iter().any(|f| f.name == name)
+        };
+        assert!(read(member(&s, "pair"), "n") && read(member(&s, "pair"), "s"));
+        // An `Integer` label asks the target its `intValue`, which a mod
+        // `Number` may answer.
+        let numbers = &member(&s, "numbers").effects;
+        assert!(!numbers.reflective() && !numbers.complete());
+        // wover's shape: every field it reads is a public one, but whose
+        // initializer that runs is not known.
+        let listed = &member(&s, "listed").effects;
+        assert!(!listed.reflective(), "{:?}", listed.reflection);
+        assert!(!listed.complete());
+        // A component of any other type answers with its own hashCode.
+        let loose = &member(&s, "loose").effects;
+        assert!(!loose.reflective() && !loose.complete());
+        for (name, why) in [
+            ("set", "java/lang/reflect/Array#set"),
+            ("field", "java/lang/Class#getDeclaredField"),
+            // A `Field` that may not be from the method's own `getFields`.
+            ("given", "java/lang/reflect/Field#get"),
+            ("cast", "java/lang/reflect/Field#get"),
+            ("swapped", "java/lang/reflect/Field#get"),
+            ("fetched", "java/lang/reflect/Field#get"),
+            ("handed", "java/lang/reflect/Field#get"),
+            ("stored", "java/lang/reflect/Field#set"),
+            ("call", "java/lang/reflect/Method#invoke"),
+            (
+                "updater",
+                "java/util/concurrent/atomic/AtomicReferenceFieldUpdater#newUpdater",
+            ),
+            ("handles", "java/lang/invoke/MethodHandles#lookup"),
+            // An enum constant beside a pattern: an `EnumDesc` label.
+            ("enums", "java/lang/runtime/SwitchBootstraps#typeSwitch"),
+        ] {
+            let e = &member(&s, name).effects;
+            assert!(e.reflection.contains(why), "{name}: {:?}", e.reflection);
+        }
+    }
+
+    /// The two pack handlers on `BlockStateBase` that only F-2's flag stopped,
+    /// in the shape javap shows. balm's `getDestroyProgress` reaches
+    /// `Array.newInstance` through the initializer of its event class; wover's
+    /// `onExplosionHit` reaches a public-field listing through three class
+    /// initializers, a record's `equals` and a switch on `Class` labels. The
+    /// controls take the same routes to code that can reach a block state.
+    #[test]
+    fn the_packs_block_state_handlers_are_not_reflective() {
+        let Some(classes) = javac_release(
+            "21",
+            "block-state-handlers",
+            &[
+                (
+                    "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java",
+                    "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<R> extends CallbackInfo { public void setReturnValue(R r) {} }",
+                ),
+                (
+                    "demo/Events.java",
+                    "package demo;\n\
+                     import java.util.function.Function;\n\
+                     public class Events {\n\
+                       public interface DigSpeed { float speed(float f); }\n\
+                       public static final ArrayEvent<DigSpeed> DIG_SPEED = createArrayBacked(DigSpeed.class, all -> f -> { for (DigSpeed d : all) { f = d.speed(f); } return f; });\n\
+                       static <T> ArrayEvent<T> createArrayBacked(Class<? super T> type, Function<T[], T> factory) { return new ArrayEvent<>(type, factory); }\n\
+                       public static final class ArrayEvent<T> {\n\
+                         private final T[] handlers;\n\
+                         private final T invoker;\n\
+                         @SuppressWarnings(\"unchecked\")\n\
+                         ArrayEvent(Class<? super T> type, Function<T[], T> factory) { handlers = (T[]) java.lang.reflect.Array.newInstance(type, 0); invoker = factory.apply(handlers); }\n\
+                         public T invoker() { return invoker; }\n\
+                       }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Codecs.java",
+                    "package demo;\n\
+                     import java.lang.reflect.*;\n\
+                     import java.util.*;\n\
+                     public class Codecs {\n\
+                       static final Object SOUNDS = Constants.SOUNDS.byName;\n\
+                       static void touch() { }\n\
+                       static final class Constants { static final Names<String> SOUNDS = Names.of(Locale.class, String.class); }\n\
+                       static final class Names<T> {\n\
+                         final Map<String, T> byName = new LinkedHashMap<>();\n\
+                         static <T> Names<T> of(Class<?> holder, Class<T> type) {\n\
+                           Names<T> names = new Names<>();\n\
+                           for (Field f : holder.getFields()) {\n\
+                             if (!Modifier.isStatic(f.getModifiers()) || f.getType() != type) { continue; }\n\
+                             try { T value = type.cast(f.get(null)); names.byName.put(f.getName().toLowerCase(Locale.ROOT), value); }\n\
+                             catch (IllegalAccessException e) { throw new IllegalStateException(e); }\n\
+                           }\n\
+                           return names;\n\
+                         }\n\
+                       }\n\
+                     }\n",
+                ),
+                (
+                    "demo/HomeLogic.java",
+                    "package demo;\n\
+                     public class HomeLogic {\n\
+                       record Ref(Object registry, Object id) {}\n\
+                       sealed interface Button permits Close, Back {}\n\
+                       static final class Close implements Button {}\n\
+                       static final class Back implements Button {}\n\
+                       static void onBedExploded(Object state) { Codecs.touch(); reserved(null, null); icon(null); }\n\
+                       static boolean reserved(Ref a, Ref b) { return a.equals(b); }\n\
+                       static int icon(Button b) { return switch (b) { case Close c -> 1; case Back c -> 2; }; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Pokes.java",
+                    "package demo;\n\
+                     public class Pokes {\n\
+                       static final Object GRAPH = poke(null);\n\
+                       static void touch() { }\n\
+                       static Object poke(Object state) { try { return state.getClass().getDeclaredField(\"graph\").get(state); } catch (Exception e) { return null; } }\n\
+                     }\n",
+                ),
+                (
+                    "demo/StateMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class StateMixin {\n\
+                       @Inject(method = \"getDestroyProgress\", at = @At(\"RETURN\"), cancellable = true)\n\
+                       public void digSpeed(CallbackInfoReturnable<Float> cir) { cir.setReturnValue(Events.DIG_SPEED.invoker().speed(1f)); }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void bedExploded(CallbackInfo ci) { HomeLogic.onBedExploded(this); }\n\
+                       private record Seen(Object state, int n) { }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void nestedRecord(CallbackInfo ci) { new Seen(this, 1).hashCode(); }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void pokesInClinit(CallbackInfo ci) { Pokes.touch(); }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let s = summary(&classes, "demo/StateMixin");
+        for (name, reached) in [
+            ("digSpeed", &["java/lang/reflect/Array#newInstance"][..]),
+            (
+                "bedExploded",
+                &[
+                    "java/lang/Class#getFields",
+                    "java/lang/reflect/Field#get",
+                    "java/lang/reflect/Field#getModifiers",
+                    "java/lang/reflect/Field#getName",
+                    "java/lang/reflect/Field#getType",
+                    "java/lang/reflect/Modifier#isStatic",
+                    "java/lang/runtime/ObjectMethods#bootstrap",
+                    "java/lang/runtime/SwitchBootstraps#typeSwitch",
+                ],
+            ),
+            // A record nested in the Mixin: its own methods name their fields.
+            (
+                "nestedRecord",
+                &["java/lang/runtime/ObjectMethods#bootstrap"],
+            ),
+        ] {
+            let e = &member(&s, name).effects;
+            assert!(!e.reflective(), "{name}: {:?}", e.reflection);
+            // The route was followed to its end, not cut short.
+            assert_eq!(
+                e.harmless_reflection.iter().collect::<Vec<_>>(),
+                reached,
+                "{name}"
+            );
+            assert!(!e.may_write("graph", "Ljava/lang/Object;"), "{name}");
+        }
+        assert!(member(&s, "pokesInClinit").effects.reflective());
+    }
+
+    /// A dynamic constant runs an unknown bootstrap: javac writes one for a
+    /// pattern switch that mixes enum constants with other types (an
+    /// `EnumDesc` label), and that switch is then not pinned either.
+    #[test]
+    fn a_dynamic_constant_is_unknown_code() {
+        let Some(classes) = javac_release(
+            "21",
+            "dynamic-constant",
+            &[
+                (
+                    "demo/Sort.java",
+                    "package demo; public sealed interface Sort permits Sort.K, Sort.O { enum K implements Sort { A, B } final class O implements Sort {} }",
+                ),
+                (
+                    "demo/SortMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class SortMixin { int sort(Sort s) { return switch (s) { case Sort.K.A -> 1; case Sort.K.B -> 2; case Sort.O o -> 3; }; } }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let s = summary(&classes, "demo/SortMixin");
+        let e = &member(&s, "sort").effects;
+        assert!(e.reflective() && !e.complete(), "{e:?}");
+        assert!(
+            e.reflection
+                .contains("java/lang/runtime/SwitchBootstraps#typeSwitch"),
+            "{:?}",
+            e.reflection
+        );
     }
 
     /// Review (w1220-p3): a virtual or interface call whose method the mod

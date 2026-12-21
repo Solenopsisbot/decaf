@@ -36,6 +36,31 @@ pub(crate) const LEVEL_DIMENSION_FIELDS: &[(&str, &str)] = &[
     ("END", "minecraft:the_end"),
 ];
 
+/// Every `public static final ResourceKey` of 26.3's `Biomes` (67), `LevelStem` (3), `Noises`
+/// (64), `WorldPresets` (7) and `ContextFloatProviders` (4): owner, field, registry id,
+/// location. From the w1220-p1b offline capture (JDK 25.0.5 after `Bootstrap.bootStrap`, under
+/// `unshare -rn`), which checked for every field: exactly `ResourceKey`, no aliasing within its
+/// class, `ResourceKey.create(createRegistryKey(registry), location)` returns that very object
+/// (interned), and `hashCode()` is the identity hash. `LevelStem.OVERWORLD/NETHER/END` are the
+/// same objects as `Level`'s ([`LEVEL_DIMENSION_FIELDS`]): both registries are
+/// `minecraft:dimension`.
+const CAPTURED_KEYS: &str = crate::runtime::vendored_resource_keys_26_3_tsv::VENDORED_DATA;
+
+fn captured_key(owner: &str, field: &str) -> Option<(&'static str, &'static str)> {
+    CAPTURED_KEYS.lines().find_map(|line| {
+        let mut row = line.split('\t');
+        (row.next()? == owner && row.next()? == field).then_some(())?;
+        Some((row.next()?, row.next()?))
+    })
+}
+
+fn is_captured_key(registry: &str, location: &str) -> bool {
+    CAPTURED_KEYS.lines().any(|line| {
+        let mut row = line.split('\t').skip(2);
+        row.next() == Some(registry) && row.next() == Some(location)
+    })
+}
+
 fn captured(name: &str) -> Option<&'static str> {
     crate::runtime::vanilla_registry_captures::ENCHANTMENTS
         .lines()
@@ -47,7 +72,8 @@ fn captured(name: &str) -> Option<&'static str> {
 
 /// Whether `(registry, location)` is the exact value of a `public static final ResourceKey`
 /// field in vanilla 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
-/// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`) or, on NeoForge only, `NeoForgeRegistries$Keys.*`.
+/// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`, and the captured `Biomes`, `LevelStem`, `Noises`,
+/// `WorldPresets` and `ContextFloatProviders` keys) or, on NeoForge only, `NeoForgeRegistries$Keys.*`.
 ///
 /// Built directly from the authoritative 26.3 static-field tables (never heuristics),
 /// so a dynamic `ResourceKey.create` matching any static field interns to the same
@@ -73,8 +99,23 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
         "minecraft:dimension" => LEVEL_DIMENSION_FIELDS
             .iter()
             .any(|(_, loc)| *loc == location),
+        "minecraft:worldgen/biome"
+        | "minecraft:worldgen/noise"
+        | "minecraft:worldgen/world_preset"
+        | "minecraft:context_float_provider" => is_captured_key(registry, location),
         _ => false,
     }
+}
+
+/// A captured `Biomes`/`LevelStem`/`Noises`/`WorldPresets`/`ContextFloatProviders` field
+/// ([`CAPTURED_KEYS`]): the interned key. Read only through `StdHost::captured_vanilla_static`,
+/// which first checks the launch's selected game Mixins (`game_mixin_gate`).
+pub(crate) fn captured_key_static(r: &MethodRef) -> Option<Value> {
+    if r.descriptor != KEY {
+        return None;
+    }
+    let (registry, location) = captured_key(&r.owner, &r.name)?;
+    Some(crate::runtime::host_ids::resource_key_named(registry, location))
 }
 
 pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
@@ -235,6 +276,58 @@ mod method_semantics_tests {
         assert_eq!(
             crate::runtime::host_ids::resource_key_parts(&key),
             Some(("minecraft:enchantment".into(), "minecraft:knockback".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod captured_key_tests {
+    use super::*;
+
+    /// w1220-p1b: the captured worldgen keys are the interned `ResourceKey`s, pinned.
+    #[test]
+    fn captured_worldgen_keys_are_the_interned_keys() {
+        assert_eq!(CAPTURED_KEYS.lines().count(), 145);
+        let read = |owner: &str, field: &str| {
+            captured_key_static(&MethodRef {
+                owner: owner.into(),
+                name: field.into(),
+                descriptor: KEY.into(),
+            })
+        };
+        assert_eq!(
+            read("net/minecraft/world/level/biome/Biomes", "PLAINS"),
+            Some(crate::runtime::host_ids::resource_key_named(
+                "minecraft:worldgen/biome",
+                "minecraft:plains"
+            ))
+        );
+        assert!(is_static_resource_key(
+            "minecraft:worldgen/biome",
+            "minecraft:plains",
+            false
+        ));
+        assert!(!is_static_resource_key(
+            "minecraft:worldgen/biome",
+            "minecraft:no_such_biome",
+            false
+        ));
+        assert!(read("net/minecraft/world/level/biome/Biomes", "NO_SUCH_FIELD").is_none());
+        // `LevelStem.OVERWORLD` is `Level.OVERWORLD`'s object: one key, `minecraft:dimension`.
+        assert_eq!(
+            read("net/minecraft/world/level/dimension/LevelStem", "OVERWORLD"),
+            Some(crate::runtime::host_ids::resource_key_named(
+                "minecraft:dimension",
+                "minecraft:overworld"
+            ))
+        );
+        assert!(
+            static_field(&MethodRef {
+                owner: "net/minecraft/world/level/biome/Biomes".into(),
+                name: "PLAINS".into(),
+                descriptor: KEY.into(),
+            })
+            .is_none()
         );
     }
 }

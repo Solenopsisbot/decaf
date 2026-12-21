@@ -212,11 +212,12 @@ pub(crate) fn server_value(marker: String) -> Value {
 
 /// [`server_value`] for the object a game `public static final` field holds (`root` names it,
 /// `BlockPos.ZERO`): the same value, plus the provenance that makes every read of that field one
-/// Java object ([`HostRef::with_static_root`]). A marker that is no handle stays text.
-pub(crate) fn static_server_value(marker: String, root: &'static str) -> Value {
+/// Java object ([`HostRef::with_static_root`]). A marker that is no handle stays text; a handle
+/// that already carries other provenance cannot be the root: `None`.
+pub(crate) fn static_server_value(marker: String, root: &'static str) -> Option<Value> {
     match server_value(marker) {
-        Value::Host(handle) => Value::Host(handle.with_static_root(root)),
-        other => other,
+        Value::Host(handle) => handle.with_static_root(root).map(Value::Host),
+        other => Some(other),
     }
 }
 
@@ -784,8 +785,28 @@ pub(crate) fn exact_value_class(key: &str) -> Option<&'static str> {
 /// FeatureElement`), so every rule is exactly that class. Every other registry object is of
 /// many classes (`Item`, `Block` subclasses...) and keeps its declared types.
 pub(crate) fn exact_registry_class(key: &str) -> Option<&'static str> {
+    if let Some(class) = exact_fluid_class(key) {
+        return Some(class);
+    }
     key.starts_with(crate::server_values::GAME_RULE)
         .then_some("net/minecraft/world/level/gamerules/GameRule")
+}
+
+/// The exact class of each of the five `Fluids` statics' registry objects, from the w1220-p1b
+/// offline capture (JDK 25.0.5 after `Bootstrap.bootStrap`, under `unshare -rn`): for each field,
+/// `FLUID.getValue(getKey(f)) == f` and `f.getClass()` is the class here. Every class in each
+/// chain (`LavaFluid$Source > LavaFluid > FlowingFluid > Fluid > Object`) is public, not final,
+/// and declares no interface. A carrier for one of these subclasses the exact shim, so `instanceof`
+/// answers from the class hierarchy; `getClass` on a carrier stays counted.
+fn exact_fluid_class(key: &str) -> Option<&'static str> {
+    Some(match key.strip_prefix("game/fluid/")? {
+        "minecraft:empty" => "net/minecraft/world/level/material/EmptyFluid",
+        "minecraft:water" => "net/minecraft/world/level/material/WaterFluid$Source",
+        "minecraft:flowing_water" => "net/minecraft/world/level/material/WaterFluid$Flowing",
+        "minecraft:lava" => "net/minecraft/world/level/material/LavaFluid$Source",
+        "minecraft:flowing_lava" => "net/minecraft/world/level/material/LavaFluid$Flowing",
+        _ => return None,
+    })
 }
 
 pub(crate) fn value_canonical(key: &str) -> bool {
@@ -998,6 +1019,28 @@ pub(crate) const LEVEL_METHODS: Methods = Methods {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w1220-p1b: the five `Fluids` registry objects carry their captured exact classes; any
+    /// other fluid id stays without one.
+    #[test]
+    fn fluid_handles_carry_their_captured_exact_class() {
+        let material = "net/minecraft/world/level/material/";
+        for (id, class) in [
+            ("empty", "EmptyFluid"),
+            ("water", "WaterFluid$Source"),
+            ("flowing_water", "WaterFluid$Flowing"),
+            ("lava", "LavaFluid$Source"),
+            ("flowing_lava", "LavaFluid$Flowing"),
+        ] {
+            assert_eq!(
+                exact_registry_class(&format!("game/fluid/minecraft:{id}")),
+                Some(format!("{material}{class}").as_str()),
+                "{id}"
+            );
+        }
+        assert_eq!(exact_registry_class("game/fluid/mymod:oil"), None);
+        assert_eq!(exact_registry_class("game/block/minecraft:water"), None);
+    }
 
     /// `BlockPos.compareTo` reads only another position: a `Path` whose text
     /// spells a position key is no position, so its order is counted (`None`),

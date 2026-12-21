@@ -3935,6 +3935,8 @@ mod tests {
             "counted_sites_overflowed",
             // Round 20: class names and Mixin config paths, no objects.
             "pack_mixin_targets",
+            // w1220-p1b: the selected game Mixins' names and handler summaries, no objects.
+            "game_mixins",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

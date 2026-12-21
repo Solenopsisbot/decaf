@@ -3743,11 +3743,15 @@ impl HostRef {
     }
 
     /// Mark this handle as the object the game static `root` (`Owner.FIELD`) holds. Only the
-    /// static field's own producer may call this (w1220-p1: `BlockPos.ZERO`).
-    pub(crate) fn with_static_root(mut self, root: &'static str) -> Self {
-        debug_assert!(self.payload.is_none());
+    /// static field's own producer may call this (w1220-p1: `BlockPos.ZERO`). A handle that
+    /// already carries a payload keeps it and gets no root: `None`, in every build (review P3-4),
+    /// so the caller leaves the read unanswered rather than drop the other provenance.
+    pub(crate) fn with_static_root(mut self, root: &'static str) -> Option<Self> {
+        if self.payload.is_some() {
+            return None;
+        }
         self.payload = Some(Arc::new(Payload::StaticRoot(root)));
-        self
+        Some(self)
     }
 
     /// The game static whose object this handle is, if its producer said so.

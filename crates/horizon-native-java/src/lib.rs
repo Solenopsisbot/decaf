@@ -29,6 +29,7 @@ pub(crate) fn take_test_stdout() -> String {
 
 mod annotation_proxy;
 mod annotation_values;
+mod array_alias;
 mod array_copy;
 mod array_data;
 mod array_deque;
@@ -143,6 +144,7 @@ mod game_block_classes;
 mod game_codec_fields;
 mod game_codecs;
 mod game_hooks;
+mod game_mixin_gate;
 mod game_mixin_hooks;
 mod game_object;
 mod game_rules;
@@ -298,6 +300,8 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
+pub use array_alias::{ArrayAccessor, PackScan};
+pub use game_mixin_gate::{GameMixins, SelectedMixin, SelectedRow, Selection};
 pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
 pub mod mixin_handlers;
@@ -3053,6 +3057,11 @@ pub trait Host {
     fn is_neoforge_game_classes(&self) -> bool {
         false
     }
+    /// Whether the constants `game_enum_constants` lists for `owner` stand under the launch's
+    /// selected game Mixins (`game_mixin_gate`, w1220-p1b). A host without a selection: true.
+    fn game_enum_exact(&self, _owner: &str) -> bool {
+        true
+    }
 
     /// Record the run's loader game-class numbering when the caller did not explicitly set it
     /// via [`StdHost::with_neoforge_game_classes`].
@@ -4959,6 +4968,9 @@ pub struct StdHost {
     /// the pack's loader hands them over ([`Self::with_pack_mixin_targets`]), since this jar's
     /// own run never links a jar that depends on it.
     pack_mixin_targets: std::sync::Arc<BTreeMap<String, Vec<(String, bool)>>>,
+    /// The launch's selected game-target Mixins (`game_mixin_gate`, w1220-p1b): what the
+    /// captured vanilla answers check before they answer.
+    game_mixins: std::sync::Arc<game_mixin_gate::GameMixins>,
     /// Properties captured from each mod block's virtual state-definition hook.
     block_state_properties: BTreeMap<String, BTreeMap<String, StatePropertyInfo>>,
     /// A complete verified declaration belongs to the original JVM object.
@@ -5537,6 +5549,7 @@ impl StdHost {
             counted_sites: std::collections::HashSet::new(),
             counted_sites_overflowed: false,
             pack_mixin_targets: Default::default(),
+            game_mixins: Default::default(),
             block_state_properties: BTreeMap::new(),
             jvm_block_owners: BTreeMap::new(),
             state_definition_builders: BTreeMap::new(),
@@ -10282,6 +10295,30 @@ impl StdHost {
         match r.owner.as_str() {
             ITEM_PROPERTIES_CLASS | BLOCK_PROPERTIES_CLASS => {
                 let item = r.owner == ITEM_PROPERTIES_CLASS;
+                // w1220-p1b (review P2-1): a selected game Mixin that may run in or reshape this
+                // builder method makes it code real Fabric runs and Decaf does not
+                // (`game_mixin_gate`). The call is counted and the builder loses its row, so
+                // every later call on it is counted too (review15 F1).
+                if !self.game_method_exact(&r.owner, &r.name, &r.descriptor) {
+                    if item {
+                        self.item_property_builders.remove(marker);
+                    } else {
+                        self.block_property_builders.remove(marker);
+                    }
+                    let counted = self.unknown_host_call(r)?;
+                    let returns_self = r.descriptor.ends_with(if item {
+                        ITEM_PROPERTIES_DESC
+                    } else {
+                        BLOCK_PROPERTIES_DESC
+                    });
+                    return Ok(Some(if r.name == "<init>" {
+                        Value::Void
+                    } else if returns_self {
+                        receiver.clone()
+                    } else {
+                        counted
+                    }));
+                }
                 if item {
                     // `Item$Properties.<init>` (`server-26.3.jar` offsets 13..17):
                     // `this.requiredFeatures = FeatureFlags.VANILLA_SET`.
@@ -12136,6 +12173,10 @@ impl Host for StdHost {
         self.neoforge_game_classes.unwrap_or(false)
     }
 
+    fn game_enum_exact(&self, owner: &str) -> bool {
+        self.enum_constants_exact(owner)
+    }
+
     fn set_neoforge_game_classes_if_unset(&mut self, neoforge: bool) {
         if self.neoforge_game_classes.is_none() {
             self.neoforge_game_classes = Some(neoforge);
@@ -12378,6 +12419,11 @@ impl Host for StdHost {
         if let Some(value) = vanilla_static::static_field(r) {
             return Ok(value);
         }
+        // w1220-p1b: the captured `*Tags` and worldgen `ResourceKey` statics, while no selected
+        // game Mixin may change them (`game_mixin_gate`); counted otherwise.
+        if let Some(value) = self.captured_vanilla_static(r) {
+            return value;
+        }
         if let Some(value) = vanilla_values::static_field(r) {
             return Ok(value);
         }
@@ -12388,7 +12434,8 @@ impl Host for StdHost {
             ) || matches!(r.name.as_str(), "ICE" | "WATER")
                 || (!self.is_neoforge_game_classes()
                     && !self.linked_classes.contains_key(&r.owner)
-                    && self.pack_mixin_configs(&r.owner).is_empty()))
+                    && self.pack_mixin_configs(&r.owner).is_empty()
+                    && self.game_static_exact(&r.owner, &r.name, &r.descriptor)))
         {
             return Ok(value);
         }
@@ -12401,15 +12448,15 @@ impl Host for StdHost {
         if r.owner == "net/minecraft/core/BlockPos"
             && r.name == "ZERO"
             && r.descriptor == "Lnet/minecraft/core/BlockPos;"
-        {
+            && self.game_static_exact(&r.owner, &r.name, &r.descriptor)
             // `BlockPos.<clinit>` stores one `new BlockPos(0, 0, 0)`; every read is that
             // object (w1220-p1 capture: `ZERO.immutable() == ZERO`, a fresh equal position
             // is a distinct object, `ZERO != Vec3i.ZERO`). The key keeps `equals`,
             // `hashCode` and the coordinates field-based; the root proves `==`.
-            return Ok(game_object::static_server_value(
-                "block-pos/0,0,0".into(),
-                "BlockPos.ZERO",
-            ));
+            && let Some(value) =
+                game_object::static_server_value("block-pos/0,0,0".into(), "BlockPos.ZERO")
+        {
+            return Ok(value);
         }
         if let Some(value) = vanilla_entity_types::static_field(r) {
             return Ok(value);
@@ -12503,6 +12550,7 @@ impl Host for StdHost {
         if r.owner == "net/minecraft/world/level/block/state/properties/BlockStateProperties"
             && Self::captured_property_type(&r.name)
                 .is_some_and(|class| r.descriptor == format!("L{class};"))
+            && self.game_class_statics_exact(&r.owner)
         {
             if Self::typed_property_class(&r.name).is_some() {
                 return Ok(Value::Host(HostRef::new(
@@ -12515,7 +12563,10 @@ impl Host for StdHost {
                 r.name
             ))));
         }
-        if let Some(value) = self.block_property_alias(r) {
+        // The vanilla static aliases ([`Self::block_property_alias`] and the base aliases
+        // w1220-p3 pinned, `ChainBlock.WATERLOGGED`, ...), each also under the launch's
+        // selected game Mixins since w1220-p1b.
+        if let Some(value) = hotspot_api::blocks::vanilla_static_alias(self, r) {
             return Ok(value);
         }
         if let Some(value) = self.client_static(r) {
@@ -12591,6 +12642,7 @@ impl Host for StdHost {
         if r.descriptor == format!("L{};", r.owner)
             && game_enum_constants(&r.owner)
                 .is_some_and(|constants| constants.contains(&r.name.as_str()))
+            && self.game_enum_exact(&r.owner)
         {
             return Ok(Value::Ref(Some(format!("enum/{}/{}", r.owner, r.name))));
         }
@@ -21113,7 +21165,6 @@ pub(crate) fn game_enum_class(class: &str) -> bool {
     matches!(
         class,
         "net/minecraft/world/item/Rarity"
-            | "net/minecraft/core/Direction$Plane"
             | "net/minecraft/world/entity/MobCategory"
             | "net/minecraft/world/item/DyeColor"
             | "net/minecraft/world/Difficulty"
@@ -21181,6 +21232,10 @@ fn game_enum_constants(owner: &str) -> Option<&'static [&'static str]> {
         // class is the enum itself (no constant bodies), and each field holds its constant.
         bootstrap_constants::PUSH_REACTION => bootstrap_constants::PUSH_REACTION_CONSTANTS,
         bootstrap_constants::OFFSET_TYPE => bootstrap_constants::OFFSET_TYPE_CONSTANTS,
+        // w1220-p1b, javap of 26.3: `public final class Direction$Plane extends Enum`, no
+        // constant bodies; `<clinit>` constructs HORIZONTAL (ordinal 0) then VERTICAL (1) and
+        // stores each in its field.
+        game_mixin_gate::DIRECTION_PLANE => &["HORIZONTAL", "VERTICAL"],
         "net/minecraft/world/level/block/state/properties/BellAttachType" => {
             &["FLOOR", "CEILING", "SINGLE_WALL", "DOUBLE_WALL"]
         }
@@ -38257,7 +38312,7 @@ impl<H: Host> Runtime<'_, H> {
             return Some(self.new_array_value(&format!("[L{};", r.owner), values));
         }
         let constants = game_enum_constants(&r.owner)?;
-        if r.descriptor != format!("()[L{};", r.owner) {
+        if r.descriptor != format!("()[L{};", r.owner) || !self.host.game_enum_exact(&r.owner) {
             return None;
         }
         let values = constants
@@ -54294,7 +54349,8 @@ mod tests {
                 "HORIZONTAL_FACING",
                 "EnumProperty",
             ),
-            ("DirectionalBlock", "FACING", "EnumProperty"),
+            // DirectionalBlock.FACING (EnumProperty) is w1220-p3's javap-pinned alias, answered
+            // by `hotspot_api::blocks::vanilla_static_alias` since w1220-p1b.
             ("CrossCollisionBlock", "NORTH", "EnumProperty"),
         ] {
             let member = MethodRef {
@@ -54306,7 +54362,7 @@ mod tests {
                 matches!(host.get_static(&member), Err(NativeError::UnknownHostCall(r)) if r == member)
             );
         }
-        assert_eq!(host.unknown_host_call_count(), 9);
+        assert_eq!(host.unknown_host_call_count(), 8);
     }
 
     #[test]

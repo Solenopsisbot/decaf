@@ -249,6 +249,9 @@ const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
         "net/minecraft/world/level/block/CrossCollisionBlock",
         &[("lambda$static$0", "(Ljava/util/Map$Entry;)Z")],
     ),
+    // No `<clinit>` and no static field of its own (javap -p, w1220-p1b):
+    // FenceBlock.NORTH and the rest resolve to CrossCollisionBlock's.
+    ("net/minecraft/world/level/block/FenceBlock", &[]),
     ("net/minecraft/world/level/block/PipeBlock", &[]),
     ("net/minecraft/world/level/block/BaseEntityBlock", &[]),
     ("net/minecraft/world/level/block/AbstractChestBlock", &[]),
@@ -355,7 +358,7 @@ pub(super) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::Mi
             Role::Accessor => !member.descriptor.ends_with(")V"),
             // Named for where they are merged: judged by their bodies.
             Role::Initializer | Role::StaticInitializer => {
-                effects.complete() && !effects.reflective
+                effects.complete() && !effects.reflective()
             }
             _ => !member.selectors.iter().any(|selector| {
                 PROPERTY_VALUE_METHODS

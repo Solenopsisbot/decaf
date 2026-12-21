@@ -114,7 +114,7 @@ impl<'l> Call<'l> {
     }
 }
 
-fn active(env: &mut JNIEnv) -> Result<bool, Fail> {
+pub(super) fn active(env: &mut JNIEnv) -> Result<bool, Fail> {
     match env
         .call_static_method(TRANSFER, "status", "()I", &[])?
         .i()?
@@ -284,6 +284,18 @@ impl State {
             arguments(env, args, 0)?;
         } else if !recv.is_null() || args.is_some() {
             return Err(Fail::Refuse("malformed transfer static field read".into()));
+        }
+        // w1220-p1b (review P2-1): the `Items.DYED_*` records only while the launch's selected
+        // game Mixins leave `Items` and `ColorCollection` as vanilla builds them.
+        if StdHost::dyed_items(&value).is_some()
+            && !self.selected_mixins_leave(
+                &route.member.owner,
+                &route.member.name,
+                &route.member.descriptor,
+                &[COLOR_COLLECTION],
+            )
+        {
+            return Ok(None);
         }
         let value = self.downgrade_unshimmed_answer(env, route, value)?;
         self.backend.host_calls += 1;

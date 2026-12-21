@@ -21,13 +21,25 @@ pub(crate) fn field_id(field: &str) -> Option<String> {
     Some(format!("minecraft:{path}"))
 }
 
-/// Whether `id` is one of the complete 26.3 block registry entries captured
-/// from the `Blocks` fields.
+/// Whether `id` is one of 26.3's 1,286 block registry entries: the 878 the `Blocks` fields
+/// hold, plus the 408 [`COLLECTION_IDS`] no field holds.
 pub(crate) fn is_vanilla_id(id: &str) -> bool {
     FIELDS
         .iter()
         .any(|field| field_id(field).as_deref() == Some(id))
+        || COLLECTION_IDS.lines().any(|line| line == id)
 }
+
+/// The 408 registered 26.3 blocks no `public static final Block` of `Blocks` holds, sorted:
+/// the 288 components of the 18 `ColorCollection` statics (`Blocks.WOOL`, `BED`, ...) and the
+/// 120 weathering-copper family blocks (bars, chains, lanterns, doors, ...). From the w1220-p1b
+/// offline capture (JDK 25.0.5 after `Bootstrap.bootStrap`, under `unshare -rn`), which walked
+/// `BuiltInRegistries.BLOCK` and checked for each entry that `getValue(getKey(b)) == b`; every
+/// entry is a field block, a ColorCollection component or one of these 120. Like the 752 field
+/// blocks sharing an id with an item, every one of these with an item of the same id shares the
+/// block key's `Identifier` object with the item key (`vanilla_location`'s rule; only
+/// `minecraft:wheat` differs, and it is a field block).
+const COLLECTION_IDS: &str = include_str!("block_collection_ids_26_3.txt");
 
 /// Every `public static final Block` of 26.3's `Blocks`, sorted (bytewise) for
 /// the binary search.
@@ -231,6 +243,17 @@ mod tests {
     fn the_constants_are_sorted_and_name_their_ids() {
         assert!(FIELDS.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(FIELDS.len(), 878);
+        assert_eq!(COLLECTION_IDS.lines().count(), 408);
+        // No collection id is also a field's id, and each is a registry entry.
+        assert!(COLLECTION_IDS.lines().all(|id| {
+            !FIELDS
+                .iter()
+                .any(|field| field_id(field).as_deref() == Some(id))
+        }));
+        assert!(is_vanilla_id("minecraft:white_wool"));
+        assert!(is_vanilla_id("minecraft:black_bed"));
+        assert!(is_vanilla_id("minecraft:oxidized_copper_bars"));
+        assert!(!is_vanilla_id("minecraft:white_wools"));
         assert_eq!(field_id("STONE").as_deref(), Some("minecraft:stone"));
         assert_eq!(
             field_id("POTTED_AZALEA").as_deref(),
