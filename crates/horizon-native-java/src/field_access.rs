@@ -64,7 +64,7 @@ pub(super) fn package_of(class: &str) -> &str {
 }
 
 /// The `NestHost` class a class file names, if it has the attribute.
-fn nest_host_attribute(file: &ClassFile) -> Result<Option<String>, NativeError> {
+pub(crate) fn nest_host_attribute(file: &ClassFile) -> Result<Option<String>, NativeError> {
     class_attribute_classes(file, "NestHost").map(|names| names.into_iter().next())
 }
 

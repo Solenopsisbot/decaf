@@ -30,7 +30,8 @@
 //!   knowledge, and a game call may dispatch into mod overrides. Calls to the
 //!   Mixin's `@Shadow` methods, and to members it inherits from a game or JDK
 //!   superclass, are such calls. Mod classes the closure instantiates are
-//!   listed in [`Effects::instances`]: only their constructors are followed.
+//!   listed in [`Effects::instances`]: only their constructors are followed,
+//!   except for classes nested in the Mixin (see `Walk::nested_created`).
 //! * Field and method owners that name the Mixin itself are reported as
 //!   [`Owner::Target`]: Mixin rewrites them to whichever target the member is
 //!   woven into. Every other owner is reported verbatim.
@@ -173,7 +174,8 @@ pub struct Effects {
     /// Mod classes whose static initializer the closure may run.
     pub initializes: BTreeSet<String>,
     /// Mod classes the closure instantiates. Their constructors are followed;
-    /// their other methods are not, and may run once the instance reaches
+    /// their other methods are not (unless the class is nested in the Mixin,
+    /// whose methods are all followed), and may run once the instance reaches
     /// game or JDK code (a listener, a callback). A consumer that needs every
     /// method that can run must require this to be empty.
     pub instances: BTreeSet<String>,
@@ -946,6 +948,9 @@ impl Walk<'_, '_> {
                 .insert(format!("no code for {class}#{name}{descriptor}"));
             return;
         };
+        if name == "<init>" && class != mixin {
+            self.nested_created(mixin, &file, queue);
+        }
         let mut pc = 0usize;
         while pc < code.len() {
             let op = code[pc];
@@ -1029,6 +1034,50 @@ impl Walk<'_, '_> {
                 _ => {}
             }
             pc += len;
+        }
+    }
+
+    /// The closure runs a constructor of `file`. When that class is nested in
+    /// the Mixin (an anonymous, local or inner class), all its methods join the
+    /// closure: a nestmate reaches the Mixin's private members directly (JVMS
+    /// 5.4.4, and javac 11+ emits no accessor in the Mixin for it), so it can
+    /// touch the target's private state, and any of its methods may run once
+    /// the instance reaches other code. A constructor also runs for `Inner::new`
+    /// and for each superclass, so this sees those too; default methods of
+    /// nested interfaces are added here. Another mod class has no such access,
+    /// so its methods stay with [`Effects::instances`].
+    fn nested_created(&mut self, mixin: &str, file: &ClassFile, queue: &mut Vec<Work>) {
+        let prefix = format!("{mixin}$");
+        let mut seen = BTreeSet::new();
+        let mut types = vec![file.clone()];
+        while let Some(file) = types.pop() {
+            // javac names a nested class after the Mixin. A renamed one still
+            // names its nest host; one whose attributes are unreadable may be.
+            let nested = file.name.starts_with(&prefix)
+                || crate::field_access::nest_host_attribute(&file)
+                    .map_or(true, |host| host.as_deref() == Some(mixin));
+            if !nested || !seen.insert(file.name.clone()) {
+                continue;
+            }
+            queue.extend(
+                file.methods
+                    .iter()
+                    .filter(|m| !matches!(&*m.name, "<init>" | "<clinit>"))
+                    // Everything but an abstract method.
+                    .filter(|m| m.access & 0x0400 == 0)
+                    .map(|m| {
+                        (
+                            file.name.clone(),
+                            m.name.to_string(),
+                            m.descriptor.to_string(),
+                        )
+                    }),
+            );
+            for iface in &file.meta.interfaces {
+                if !game(iface) && !jdk(iface) {
+                    types.extend(self.class(iface));
+                }
+            }
         }
     }
 
@@ -1941,6 +1990,75 @@ mod tests {
         let again = summarize("demo/WriteMixin", &lookup);
         assert!(!member(&again, "viaHelper").effects.complete());
         assert!(member(&again, "direct").effects.complete());
+    }
+
+    /// 1220c review P2-2: a class nested in the Mixin reaches the target's
+    /// private members as a nestmate, with no accessor in the Mixin, so every
+    /// method of one the handler creates is in the closure. A mod class
+    /// outside the nest stays with `instances`.
+    #[test]
+    fn review_p3_nested_class_methods_are_in_the_closure() {
+        let Some(raw) = javac(
+            "nested-created",
+            &[
+                (
+                    "demo/Other.java",
+                    "package demo; public class Other { static int n; public void run() { n = 1; } }",
+                ),
+                (
+                    "demo/NestMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class NestMixin {\n\
+                       @Shadow private Object value;\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                       private void anonymous(Object s, CallbackInfo ci) { Object o = new Runnable() { public void run() { value = null; } }; }\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                       private void viaDefault(Object s, CallbackInfo ci) { Object o = new Impl(); }\n\
+                       @Inject(method = \"hook\", at = @At(\"HEAD\"))\n\
+                       private void outside(Object s, CallbackInfo ci) { Object o = new Other(); }\n\
+                       interface Late { default void run(NestMixin m) { m.value = null; } }\n\
+                       static class Impl implements Late { }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        // The second pass renames the anonymous class, as an obfuscator may:
+        // only its NestHost attribute still ties it to the Mixin.
+        let javac_name = "demo/NestMixin$1";
+        for anonymous in [javac_name, "demo/RenamedCls1"] {
+            let classes: BTreeMap<String, ClassFile> = raw
+                .values()
+                .map(|bytes| {
+                    let mut bytes = bytes.clone();
+                    for at in 0..bytes.len().saturating_sub(javac_name.len()) {
+                        if bytes[at..].starts_with(javac_name.as_bytes()) {
+                            bytes[at..at + anonymous.len()].copy_from_slice(anonymous.as_bytes());
+                        }
+                    }
+                    let file = ClassFile::parse(&bytes).unwrap();
+                    (file.name.to_string(), file)
+                })
+                .collect();
+            assert!(classes.contains_key(anonymous));
+            let s = summary(&classes, "demo/NestMixin");
+            for (name, created) in [
+                ("anonymous", anonymous),
+                ("viaDefault", "demo/NestMixin$Impl"),
+            ] {
+                let effects = &member(&s, name).effects;
+                assert!(effects.may_write("value", "Ljava/lang/Object;"), "{name}");
+                assert!(effects.instances.contains(created), "{name}");
+            }
+            let outside = &member(&s, "outside").effects;
+            assert!(outside.writes.is_empty(), "{:?}", outside.writes);
+            assert!(outside.instances.contains("demo/Other"));
+        }
     }
 
     /// Review (w1220-p3): a virtual or interface call whose method the mod

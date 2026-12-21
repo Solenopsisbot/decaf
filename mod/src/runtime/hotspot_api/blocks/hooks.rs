@@ -302,7 +302,8 @@ impl BlockHooks {
 ///
 /// A body whose closure is not fully known (`Effects::opaque`) replaces the
 /// default only when `chain_registers` ([`HostContext::chain_registers_later`]).
-/// Code past the unknown call is not merged into Block. The field is
+/// Code past the unknown call is not merged into Block (a class nested in
+/// the Mixin is part of the closure, not past it). The field is
 /// private, so without reflection only merged code or an accessor stores it.
 /// The method is `protected final`, so only a Block subclass calls it, and
 /// on this block only a class in the block's own chain (JVMS 4.10.1.8: the
@@ -381,8 +382,11 @@ const PROPERTY_CLASSES: [&str; 4] = [
 ///   no array field of them: an array it reads it could store into or hand
 ///   to code that does. Calls into the game's own methods (`setValue`,
 ///   `trySetValue`) keep the game's rules.
-/// * Code past an unknown call (`Effects::opaque`) is not merged into the
-///   class, so it has none of that access: it can reach the graph's state
+/// * A class nested in the Mixin has the merged code's access as a nestmate.
+///   When the member creates one, the summary's effects include all of its
+///   methods, so the rules above read those too.
+/// * Other code past an unknown call (`Effects::opaque`) is not merged into
+///   the class, so it has none of that access: it can reach the graph's state
 ///   only through one of the ways in above, each checked where it is
 ///   declared, or through reflection. Reflection from code Decaf never
 ///   follows is not something a check on graph-class Mixins can see: a
@@ -1393,6 +1397,92 @@ mod tests {
         for target in ["StateHolder", state, typed] {
             let merged = "public boolean is(Object other) { return true; }";
             assert_eq!(graph_for(target, merged), Some(true), "merged on {target}");
+        }
+    }
+
+    /// 1220c review P2-2: javac 11+ gives a class nested in the Mixin direct
+    /// access to the Mixin's private members, so a store or an array read can
+    /// sit in a method the handler only creates an instance for. Harmless
+    /// nested classes, and other mod classes, stay proved.
+    #[test]
+    fn review_p3_nested_classes_a_handler_creates_are_read() {
+        let hooks_for = |target: &str, body: &str| -> Option<BlockHooks> {
+            let mut session = probe_session(target, body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap())
+        };
+        let values = "@Shadow @Final private Comparable<?>[] propertyValues;\n\
+             static void later(Object o) { }\n\
+             @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n";
+        let mut first = true;
+        for (name, body, graph) in [
+            (
+                "anonymous store into a graph array",
+                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { propertyValues[0] = null; } }); }",
+                true,
+            ),
+            (
+                "inherited from a nested superclass",
+                "private void h(CallbackInfo ci) { later(new Leaf()); }\n\
+                 private class Base { public void run() { propertyValues[0] = null; } }\n\
+                 private class Leaf extends Base { }",
+                true,
+            ),
+            (
+                "constructor reference",
+                "private void h(CallbackInfo ci) { java.util.function.Supplier<Object> s = Taker::new; }\n\
+                 private class Taker { Object take() { return propertyValues; } }",
+                true,
+            ),
+            (
+                "created inside another nested class",
+                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { later(new Runnable() { public void run() { propertyValues[0] = null; } }); } }); }",
+                true,
+            ),
+            (
+                "reflection in a nested class",
+                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { try { Helper.poke(this); } catch (Exception e) { } } }); }",
+                true,
+            ),
+            (
+                "harmless nested class",
+                "private void h(CallbackInfo ci) { later(new Runnable() { int[] own = new int[1]; public void run() { own[0]++; Counter.bump(); ((Resettable) (Object) this).reset(); } }); }",
+                false,
+            ),
+            (
+                "another mod class",
+                "private void h(CallbackInfo ci) { later(new Helper()); }",
+                false,
+            ),
+        ] {
+            let Some(hooks) = hooks_for("StateHolder", &format!("{values}{body}")) else {
+                assert!(first, "{name}: fixture did not compile");
+                return;
+            };
+            first = false;
+            assert_eq!(hooks.graph, graph, "{name}");
+        }
+        // The same for Block's default state.
+        for (name, run, register) in [
+            ("field store", "defaultBlockState = null;", true),
+            ("method call", "registerDefaultState(null);", true),
+            ("harmless", "Counter.bump();", false),
+        ] {
+            let body = format!(
+                "@Shadow private BlockState defaultBlockState;\n\
+                 @Shadow protected abstract void registerDefaultState(BlockState s);\n\
+                 static void later(Object o) {{ }}\n\
+                 @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) {{ later(new Runnable() {{ public void run() {{ {run} }} }}); }}"
+            );
+            let hooks = hooks_for("Block", &body).unwrap();
+            assert!(!hooks.graph, "{name}");
+            assert_eq!(hooks.register, register, "{name}");
         }
     }
 
