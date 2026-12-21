@@ -355,7 +355,7 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
             Role::Accessor => !member.descriptor.ends_with(")V"),
             // Named for where they are merged: judged by their bodies.
             Role::Initializer | Role::StaticInitializer => {
-                effects.complete() && !effects.reflective
+                effects.complete() && !effects.reflective()
             }
             _ => !member.selectors.iter().any(|selector| {
                 PROPERTY_VALUE_METHODS

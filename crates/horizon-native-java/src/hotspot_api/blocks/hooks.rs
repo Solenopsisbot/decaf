@@ -264,7 +264,7 @@ impl BlockHooks {
                 continue;
             }
             let known = effects.complete()
-                && !effects.reflective
+                && !effects.reflective()
                 && effects.instances.is_empty()
                 && !effects.may_call("createBlockStateDefinition")
                 && !effects.calls.iter().any(|call| {
@@ -316,7 +316,7 @@ fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: boo
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
             (chain_registers && !member.effects.complete())
-                || member.effects.reflective
+                || member.effects.reflective()
                 || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
         }
@@ -400,7 +400,7 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
         }
     };
     let body_kept = |effects: &mixin_handlers::Effects| {
-        !effects.reflective
+        !effects.reflective()
             && !effects.writes.iter().any(game_field)
             && !effects
                 .reads
@@ -645,7 +645,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mixin_handlers::testing::javac;
+    use crate::mixin_handlers::testing::javac_release;
 
     /// Game stubs to compile against. Only the Mixin and mod classes go in
     /// the jar; the game classes stay outside, as in a real session.
@@ -758,7 +758,8 @@ mod tests {
         sources.extend_from_slice(MOD);
         sources.push(RETURNABLE);
         sources.push(("demo/Probe.java", &source));
-        let classes = javac("block-hooks", &sources)?;
+        // Java 21: the pattern switches of wover's Mixin.
+        let classes = javac_release("21", "block-hooks", &sources)?;
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default()
@@ -1271,6 +1272,28 @@ mod tests {
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
                 false,
+            ),
+            // Proved: allocating an array by class (balm's
+            // `BlockStateBaseMixin`) and a pattern switch (wover's) reach no
+            // field the handler does not name (w1220-p1b, F-2).
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object[] own = (Object[]) java.lang.reflect.Array.newInstance(String.class, 1); Counter.bump(); }",
+                false,
+            ),
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object o = this; int kind = switch (o) { case Resettable r -> 1; case String s -> 2; default -> 3; }; }",
+                false,
+            ),
+            // `Array.set` stores into an array the summary cannot name.
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { java.lang.reflect.Array.set(this, 0, null); }",
+                true,
             ),
             // Proved: an array store into the handler's own array.
             (

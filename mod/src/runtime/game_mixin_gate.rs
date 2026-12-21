@@ -512,7 +512,7 @@ impl Selection {
 /// A member's effects are bounded: every path followed, no reflection, no mod object made.
 fn bounded(member: &MemberSummary) -> bool {
     let e = &member.effects;
-    e.complete() && !e.reflective && e.instances.is_empty()
+    e.complete() && !e.reflective() && e.instances.is_empty()
 }
 
 /// A non-cancellable `@Inject` that touches no target-method local: it cannot change a value
@@ -869,7 +869,7 @@ fn injector_static_safe(
                 .all(|p| matches!(p, Point::Tail | Point::Return))
     };
     if plain_inject(member, kind) {
-        return !member.effects.reflective && ((!elsewhere && at_end(member)) || bounded(member));
+        return !member.effects.reflective() && ((!elsewhere && at_end(member)) || bounded(member));
     }
     if elsewhere || !bounded(member) {
         return false;
@@ -995,7 +995,7 @@ fn method_blocker(
                 member.name,
                 member.descriptor,
                 opaque.map_or(String::new(), |o| format!(" ({o})")),
-                if e.reflective { " reflective" } else { "" },
+                if e.reflective() { " reflective" } else { "" },
                 if e.instances.is_empty() {
                     ""
                 } else {
