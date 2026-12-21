@@ -63,7 +63,8 @@ final class NettyTemp {
 
     /** Whether the site's answer is the real member's (see the class comment). Never initializes it. */
     static boolean exact(ClassLoader loader, String name, String desc) {
-        // An inline task stands for another thread's run: its count keeps the ordinary effect.
+        // Only the declared launch's own thread. An inline task (test hooks only today) stands for
+        // another thread's run: its count keeps the ordinary effect.
         if (Thread.currentThread() != dispatch || InlineExecutor.inTask() || loader != decaf.rt.Driver.loader
                 || loader == null || !LibraryPolicy.library(PLATFORM)) return false;
         if (!(switch (name) {

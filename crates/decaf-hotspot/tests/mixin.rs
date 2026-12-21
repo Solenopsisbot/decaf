@@ -849,8 +849,8 @@ public class Main {
         try { System.setProperty("java.vm.name", "Eclipse OpenJ9"); } catch (Error refused) {}
         PlatformDependent.isJ9Jvm();
     }
-    // Decaf runs the task on this thread in place of a pool's.
-    public static void inline() {
+    // The declared launch's own thread is the only one whose answers are exact.
+    public static void worker() {
         java.util.concurrent.CompletableFuture.runAsync(() -> PlatformDependent.isWindows()).join();
     }
     // A counted String can refuse immediately. Continue to the site whose
@@ -1060,12 +1060,12 @@ public class Main {
         );
     }
 
-    let inline = launch("inline", tmp, "", false);
+    let worker = launch("worker", tmp, "", false);
     assert!(
-        inline["unknown_host_calls"]
+        worker["unknown_host_calls"]
             .to_string()
             .contains("PlatformDependent#isWindows"),
-        "{inline}"
+        "{worker}"
     );
     for method in ["changed", "jdk", "alias", "reset", "overload", "vmname"] {
         let report = launch(method, tmp, "", false);
@@ -7730,6 +7730,15 @@ public abstract class Reads implements org.spongepowered.asm.mixin.extensibility
 }"#
                 .to_string(),
             ),
+            (
+                "demo/Ignores.java".to_string(),
+                r#"package demo;
+import java.util.Set;
+public abstract class Ignores implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+    public void acceptTargets(Set<String> mine, Set<String> others) {}
+}"#
+                .to_string(),
+            ),
             ("demo/mixin/OnlyMixin.java".to_string(), COUNT_MIXIN.to_string()),
             (
                 "other/OtherPlugin.java".to_string(),
@@ -7780,6 +7789,8 @@ public class GameMixin {}"#
             "",
         ),
         ("implements IMixinConfigPlugin {", true, "", ""),
+        // Inherited from a class, as packetfixer's empty one is.
+        ("extends Ignores {", true, "", ""),
         ("extends Reads {", false, "", ""),
         (
             "implements IMixinConfigPlugin { public void acceptTargets(Set<String> mine, Set<String> others) { State.TARGETS = others.size(); }",
@@ -7804,6 +7815,7 @@ public class GameMixin {}"#
                 "demo/Main",
                 "demo/SeePlugin",
                 "demo/Reads",
+                "demo/Ignores",
                 "demo/mixin/OnlyMixin",
             ],
             vec![(
@@ -10890,11 +10902,11 @@ fn selection_count_taints_only_its_plugins_mixins() {
 
 /// `Weaving.selectionUncertain`, the question the island asks per class (docs/hotspot/mixin.md,
 /// "Asking about one class"). The report carries its answers: the classes it is true for and
-/// its answer for a class no mixin targets. A count the host makes (`System.gc`) has no Java
-/// call site, and its window still names it.
+/// its answer for a class no mixin targets. The host model's count (modernfix's `Files.exists`
+/// on a file outside the game directory) has no Java call site, and its window still names it.
 #[test]
 fn selection_uncertain_answers_per_class_for_game_targets_too() {
-    let on_load = "System.gc();";
+    let on_load = r#"java.nio.file.Files.exists(java.nio.file.Path.of(System.getProperty("user.home"), "decaf-m1", "absent"));"#;
     let source = plugin(on_load, "return true;");
     let both = r#"["OnlyMixin","GameMixin"]"#;
     let Some(report) = two_plugins("uncertain-api", &source, both) else {
@@ -10909,7 +10921,7 @@ fn selection_uncertain_answers_per_class_for_game_targets_too() {
     assert_eq!(tainted["untargeted"], false, "{report}");
     assert_eq!(
         tainted["keys"]["demo.Plug"],
-        json!(["java/lang/System#gc()V"]),
+        json!(["java/nio/file/Files#exists(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z"]),
         "{report}"
     );
     // Another plugin's window names nothing: a key is reported once, where its count moved.
