@@ -23,6 +23,7 @@ pub mod compat;
 
 use horizon_native_java::{Host, MethodRef};
 use jni::objects::{JClass, JObjectArray, JString};
+use jni::sys::jobjectArray;
 use jni::{JNIEnv, NativeMethod};
 use serde_json::Value;
 use std::ffi::c_void;
@@ -33,16 +34,23 @@ use std::io::Read;
 /// the same jar). Fabric Loader 0.19.3's 0.5.4 until 2026-12-08.
 pub const MIXINEXTRAS_VERSION: &str = "0.5.5";
 
-/// Register `decaf.rt.mixin.Counted`'s native. The weaver calls it once while opening and
+/// Register `decaf.rt.mixin.Counted`'s natives. The weaver calls it once while opening and
 /// fails closed (a recorded launch failure) when it is missing.
 pub fn register(env: &mut JNIEnv) -> Result<(), String> {
     env.register_native_methods(
         "decaf/rt/mixin/Counted",
-        &[NativeMethod {
-            name: "total".into(),
-            sig: "()J".into(),
-            fn_ptr: counted_total as *mut c_void,
-        }],
+        &[
+            NativeMethod {
+                name: "total".into(),
+                sig: "()J".into(),
+                fn_ptr: counted_total as *mut c_void,
+            },
+            NativeMethod {
+                name: "changed".into(),
+                sig: "()[Ljava/lang/String;".into(),
+                fn_ptr: counted_changed as *mut c_void,
+            },
+        ],
     )
     .map_err(|e| format!("RegisterNatives (mixin): {e}"))
 }
@@ -59,6 +67,22 @@ extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
             }
         },
     )
+}
+
+/// M1: `Counted.changed` ([`crate::bridge::State::changed_counts`]). Called on the dispatch
+/// thread only, while Mixin selects.
+extern "system" fn counted_changed(mut env: JNIEnv<'_>, _: JClass<'_>) -> jobjectArray {
+    crate::bridge::worker_boundary(&mut env, std::ptr::null_mut(), |env| {
+        let names = match crate::bridge::try_with(|s| s.changed_counts()) {
+            Ok(names) => names,
+            Err(fail) => {
+                crate::bridge::reject(env, fail);
+                return std::ptr::null_mut();
+            }
+        };
+        // A JNI failure leaves its exception pending.
+        crate::jstrings(env, &names).map_or(std::ptr::null_mut(), |array| array.into_raw())
+    })
 }
 
 /// Why [`config_rows`] gave no rows: a mod set whose MixinExtras is not the host's

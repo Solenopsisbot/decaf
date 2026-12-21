@@ -799,7 +799,7 @@ public class KeepMixin { /** @author d @reason t */ @Overwrite public static int
 /// VMs so the undeclared control never inherits a previous platform probe.
 #[cfg(target_os = "linux")]
 #[test]
-fn fabric_tmpdir_bounds_only_verified_netty_counts() {
+fn declared_launch_answers_netty_and_the_heap_limit_exactly() {
     let work = work("declared-tmpdir");
     let Some(rt) = Runtime::new(&work) else {
         return;
@@ -823,13 +823,35 @@ import io.netty.util.internal.PlatformDependent;
 import java.nio.file.*;
 public class Main {
     public static void run() throws Exception {
-        PlatformDependent.isWindows();
-        PlatformDependent.isJ9Jvm();
-        PlatformDependent.newMpscQueue();
-        Files.exists(Path.of("/tmp/unknown"));
         Path p = Path.of("config/probe.txt");
         Files.writeString(p, "known");
+        boolean windows = PlatformDependent.isWindows();
+        boolean j9 = PlatformDependent.isJ9Jvm();
+        java.util.Queue<Object> queue = PlatformDependent.newMpscQueue();
+        String seen = "windows=" + windows + " j9=" + j9;
         if (!"known".equals(Files.readString(p))) throw new AssertionError("config");
+        // A counted factory answers a stand-in queue, which refuses here.
+        queue.offer("first");
+        queue.offer("second");
+        seen += " queue=" + queue.poll() + "," + queue.poll() + "," + queue.poll();
+        throw new AssertionError("OBSERVED " + seen);
+    }
+    public static void heap() {
+        throw new AssertionError("OBSERVED heap=" + Runtime.getRuntime().maxMemory());
+    }
+    public static void freeHeap() {
+        Runtime.getRuntime().maxMemory();
+        Runtime.getRuntime().freeMemory();
+        Runtime.getRuntime().totalMemory();
+    }
+    // A protected property Netty's own classes read, though not the one its answer names.
+    public static void vmname() {
+        try { System.setProperty("java.vm.name", "Eclipse OpenJ9"); } catch (Error refused) {}
+        PlatformDependent.isJ9Jvm();
+    }
+    // Decaf runs the task on this thread in place of a pool's.
+    public static void inline() {
+        java.util.concurrent.CompletableFuture.runAsync(() -> PlatformDependent.isWindows()).join();
     }
     // A counted String can refuse immediately. Continue to the site whose
     // file effect we are testing. The bridge preserves the earlier refusal.
@@ -934,25 +956,41 @@ public class Main {
         assert_eq!(launch("run", Some(bad), "", false)["status"], "error");
     }
     assert_eq!(launch("run", tmp, "", true)["status"], "error");
+    // M1: the three calls run the real Netty, so nothing counts and the queue works. The JVM is
+    // the declared one, so these are real Fabric's answers.
     let good = launch("run", tmp, "", false);
-    assert_eq!(good["fabric_tmpdir_counts"], 3, "{good}");
+    let netty = "windows=false j9=false queue=first,second,null";
+    assert_eq!(observed(&good), netty, "{good}");
     assert_eq!(
         good["fabric_boot"]["after_entrypoints"]["root_unknown"], false,
         "{good}"
     );
-    assert_eq!(good["failed"], json!([]), "{good}");
-    assert_eq!(good["unknown_host_call_count"], 4, "{good}");
-    for name in [
-        "#isWindows()Z",
-        "#isJ9Jvm()Z",
-        "#newMpscQueue()Ljava/util/Queue;",
-        "java/nio/file/Files#exists",
-    ] {
-        assert!(
-            good["unknown_host_calls"].to_string().contains(name),
-            "{good}"
-        );
-    }
+    assert_eq!(good["unknown_host_call_count"], 0, "{good}");
+    // `Runtime.maxMemory()` is the recorded input; the heap's current use stays counted.
+    let heap = launch("heap", tmp, "-Xmx300m", false);
+    assert_eq!(
+        observed(&heap),
+        format!(
+            "heap={}",
+            heap["fabric_declared_launch"]["inputs"]["runtime:maxMemory"]
+                .as_str()
+                .unwrap()
+        ),
+        "{heap}"
+    );
+    assert_eq!(heap["unknown_host_call_count"], 0, "{heap}");
+    let free = launch("freeHeap", tmp, "", false);
+    let calls = free["unknown_host_calls"].to_string();
+    assert!(calls.contains("Runtime#freeMemory()J"), "{free}");
+    assert!(calls.contains("Runtime#totalMemory()J"), "{free}");
+    assert!(!calls.contains("Runtime#maxMemory()J"), "{free}");
+    let undeclared = launch("heap", Some("undeclared"), "", false);
+    assert!(
+        undeclared["unknown_host_calls"]
+            .to_string()
+            .contains("Runtime#maxMemory()J"),
+        "{undeclared}"
+    );
     let stock = launch("run", Some("undeclared"), "", false);
     assert!(stock.get("fabric_tmpdir").is_none());
     assert_eq!(
@@ -967,7 +1005,7 @@ public class Main {
     // w1220 P5 stage 1.1: with no flag the configured launch is declared, records its inputs
     // and opens with the root known.
     let default = launch("run", Some("ladder"), "", false);
-    assert_eq!(default["fabric_tmpdir_counts"], 3, "{default}");
+    assert_eq!(observed(&default), netty, "{default}");
     assert_eq!(
         default["fabric_boot"]["after_open"]["root_unknown"], false,
         "{default}"
@@ -1022,9 +1060,15 @@ public class Main {
         );
     }
 
-    for method in ["changed", "jdk", "alias", "reset", "overload"] {
+    let inline = launch("inline", tmp, "", false);
+    assert!(
+        inline["unknown_host_calls"]
+            .to_string()
+            .contains("PlatformDependent#isWindows"),
+        "{inline}"
+    );
+    for method in ["changed", "jdk", "alias", "reset", "overload", "vmname"] {
         let report = launch(method, tmp, "", false);
-        assert_eq!(report["fabric_tmpdir_counts"], 0, "{method}: {report}");
         assert!(
             report["unknown_host_calls"]
                 .to_string()
@@ -7630,7 +7674,9 @@ public class Names {
 /// than Fabric's. `otherdemo`'s own plugin class stays exact while it has no static state
 /// (architectury's). With a field its calls could set it counts while its own `acceptTargets`
 /// reads its targets (before M1 it counted anyway: its plugin was never asked about the
-/// left-out mixin).
+/// left-out mixin). A plugin that inherits `IMixinConfigPlugin`'s empty `acceptTargets`
+/// (packetfixer's `CommonMixinPlugin`) ignores its targets too; one that inherits a method
+/// that reads them does not.
 #[test]
 fn plugin_state_is_exact_per_plugin() {
     let work = work("plugin-state-per-jar");
@@ -7665,16 +7711,24 @@ public class Main {
 import java.util.*;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.*;
-public class SeePlugin implements IMixinConfigPlugin {{
+public class SeePlugin {accept}
     public void onLoad(String mixinPackage) {{ State.LOADED = "loaded " + mixinPackage; }}
     public String getRefMapperConfig() {{ return null; }}
     public boolean shouldApplyMixin(String target, String mixin) {{ return true; }}
-    public void acceptTargets(Set<String> mine, Set<String> others) {{ {accept} }}
     public List<String> getMixins() {{ return null; }}
     public void preApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
     public void postApply(String t, ClassNode n, String m, IMixinInfo i) {{}}
 }}"#
                 ),
+            ),
+            (
+                "demo/Reads.java".to_string(),
+                r#"package demo;
+import java.util.Set;
+public abstract class Reads implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+    public void acceptTargets(Set<String> mine, Set<String> others) { State.TARGETS = others.size(); }
+}"#
+                .to_string(),
             ),
             ("demo/mixin/OnlyMixin.java".to_string(), COUNT_MIXIN.to_string()),
             (
@@ -7719,9 +7773,16 @@ public class GameMixin {}"#
     // ThingMixin's target. With no static state its load is exact anyway (architectury's
     // plugin); with a field its `acceptTargets` sets from its own targets, it counts.
     for (accept, exact, other_state, other_accept) in [
-        ("", true, "", ""),
         (
-            "State.TARGETS = others.size();",
+            "implements IMixinConfigPlugin { public void acceptTargets(Set<String> mine, Set<String> others) {}",
+            true,
+            "",
+            "",
+        ),
+        ("implements IMixinConfigPlugin {", true, "", ""),
+        ("extends Reads {", false, "", ""),
+        (
+            "implements IMixinConfigPlugin { public void acceptTargets(Set<String> mine, Set<String> others) { State.TARGETS = others.size(); }",
             false,
             "public static int SEEN; static { SEEN = 1; }",
             "SEEN = mine.size();",
@@ -7742,6 +7803,7 @@ public class GameMixin {}"#
                 "demo/Target",
                 "demo/Main",
                 "demo/SeePlugin",
+                "demo/Reads",
                 "demo/mixin/OnlyMixin",
             ],
             vec![(
@@ -10575,14 +10637,25 @@ fn refused_ask_about_a_left_out_mixin_keeps_every_target() {
 /// `getActiveTransformer`, `Mixins.registerErrorHandlerClass`) answer exactly in the JVM: no
 /// count, so no taint at all.
 fn two_plugin_launch(name: &str, a_on_load: &str, a_should: &str) -> Option<Value> {
+    two_plugins(name, &plugin(a_on_load, a_should), r#"["OnlyMixin"]"#)
+}
+
+/// [`two_plugin_launch`] with A's whole plugin source and the mixins A's config lists.
+/// `demo.mixin.GameMixin` targets a game class only.
+fn two_plugins(name: &str, a: &str, a_mixins: &str) -> Option<Value> {
     let work = work(name);
     let rt = Runtime::new(&work)?;
-    let a = plugin(a_on_load, a_should);
     let b = plugin("", "return true;").replace("package demo;", "package other;");
     rt.compile(&[
         ("demo/Target.java", COUNT_TARGET),
         ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
-        ("demo/Plug.java", &a),
+        ("demo/Plug.java", a),
+        (
+            "demo/mixin/GameMixin.java",
+            r#"package demo.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "net.minecraft.nbt.CompoundTag")
+public class GameMixin {}"#,
+        ),
         (
             "demo/Observe.java",
             r#"package demo; public class Observe { public static void run() {
@@ -10614,12 +10687,14 @@ public class ThingMixin {
         &[
             "demo/Target",
             "demo/mixin/OnlyMixin",
+            "demo/mixin/GameMixin",
             "demo/Plug",
             "demo/Observe",
         ],
         vec![(
             "a.mixins.json",
-            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#.to_vec(),
+            format!(r#"{{"package":"demo.mixin","plugin":"demo.Plug","mixins":{a_mixins}}}"#)
+                .into_bytes(),
         )],
     );
     let second = rt.jar(
@@ -10664,6 +10739,105 @@ fn selection_count_taints_only_its_plugins_mixins() {
     assert_eq!(
         mixin["selection_tainted"]["targets"],
         json!(["demo.Target"]),
+        "{report}"
+    );
+    assert!(counted(&report, "demo/Target"), "{report}");
+    assert!(!counted(&report, "other/Thing"), "{report}");
+}
+
+/// `Weaving.selectionUncertain`, the question the island asks per class (docs/hotspot/mixin.md,
+/// "Asking about one class"). The report carries its answers: the classes it is true for and
+/// its answer for a class no mixin targets. A count the host makes (`System.gc`) has no Java
+/// call site, and its window still names it.
+#[test]
+fn selection_uncertain_answers_per_class_for_game_targets_too() {
+    let on_load = "System.gc();";
+    let source = plugin(on_load, "return true;");
+    let both = r#"["OnlyMixin","GameMixin"]"#;
+    let Some(report) = two_plugins("uncertain-api", &source, both) else {
+        return;
+    };
+    let tainted = &report["mixin"]["selection_tainted"];
+    assert_eq!(
+        tainted["uncertain"],
+        json!(["demo.Target", "net.minecraft.nbt.CompoundTag"]),
+        "{report}"
+    );
+    assert_eq!(tainted["untargeted"], false, "{report}");
+    assert_eq!(
+        tainted["keys"]["demo.Plug"],
+        json!(["java/lang/System#gc()V"]),
+        "{report}"
+    );
+    // Another plugin's window names nothing: a key is reported once, where its count moved.
+    assert_eq!(tainted["keys"].get("other.Plug"), None, "{report}");
+
+    // Nothing counted: every class is certain.
+    let quiet = two_plugins("uncertain-api-none", &plugin("", "return true;"), both).unwrap();
+    let tainted = &quiet["mixin"]["selection_tainted"];
+    assert_eq!(tainted["uncertain"], json!([]), "{quiet}");
+    assert_eq!(tainted["untargeted"], false, "{quiet}");
+
+    // A counted plugin whose getMixins is not constantly null may name, on real Fabric, a mixin
+    // this run did not see, on any class.
+    let names = source.replace(
+        "public List<String> getMixins() { return null; }",
+        "public List<String> getMixins() { return Math.max(1, 2) == 2 ? null : List.of(\"Unseen\"); }",
+    );
+    assert_ne!(names, source);
+    let companions = two_plugins("uncertain-api-names", &names, both).unwrap();
+    let mixin = &companions["mixin"];
+    assert!(
+        mixin["selection_global"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("demo.Plug counted, and its getMixins")),
+        "{companions}"
+    );
+    assert_eq!(
+        mixin["selection_tainted"]["untargeted"], true,
+        "{companions}"
+    );
+    assert!(counted(&companions, "other/Thing"), "{companions}");
+}
+
+/// packetfixer's and vmp's plugins save their config with `Properties.store`. Its count is the
+/// date line in that one file: `store` answers nothing, and a read of the file counts on its
+/// own. So the store alone does not taint the plugin, and reading the file back does.
+#[test]
+fn a_store_no_plugin_reads_back_taints_nothing() {
+    let store = r#"
+        java.io.File file = new java.io.File("config/a.properties");
+        java.util.Properties values = new java.util.Properties();
+        values.setProperty("mode", "on");
+        try (var out = java.nio.file.Files.newOutputStream(file.toPath())) { values.store(out, "saved"); }
+        catch (java.io.IOException e) { throw new AssertionError(e); }
+    "#;
+    let Some(report) = two_plugin_launch("store-only", store, "return true;") else {
+        return;
+    };
+    let mixin = &report["mixin"];
+    assert_eq!(observed(&report), "count=42/42", "{report}");
+    // The launch still counts the store; the selection does not depend on it.
+    assert!(
+        report["unknown_host_calls"]
+            .to_string()
+            .contains("java/util/Properties#store"),
+        "{report}"
+    );
+    assert_eq!(mixin["selection_counted"], false, "{report}");
+    assert_eq!(
+        mixin["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null, "other.Plug": null}),
+        "{report}"
+    );
+    assert!(!counted(&report, "demo/Target"), "{report}");
+
+    let read = format!("{store} file.exists();");
+    let report = two_plugin_launch("store-read", &read, "return true;").unwrap();
+    let mixin = &report["mixin"];
+    assert_eq!(
+        mixin["selection_tainted"]["plugins"],
+        json!({"demo.Plug": "counted in its own window"}),
         "{report}"
     );
     assert!(counted(&report, "demo/Target"), "{report}");

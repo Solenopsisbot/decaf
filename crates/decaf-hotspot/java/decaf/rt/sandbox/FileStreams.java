@@ -245,7 +245,9 @@ public final class FileStreams {
         try {
             ((java.util.Properties) args[0]).store((OutputStream) args[1], (String) args[2]);
         } finally {
-            Boundary.io(SCOPED, "java/util/Properties", "store", STORE_DESC, marker, new Object[0], collected());
+            // M1: a store tells a config plugin nothing, so it does not taint its decisions.
+            PluginCalls.effectOnly(() -> Boundary.io(SCOPED, "java/util/Properties", "store", STORE_DESC, marker,
+                    new Object[0], collected()));
         }
         return null;
     }

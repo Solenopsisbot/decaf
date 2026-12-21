@@ -137,11 +137,6 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_audited as *mut c_void,
             },
             NativeMethod {
-                name: "countTmpdir".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
-                fn_ptr: count_tmpdir as *mut c_void,
-            },
-            NativeMethod {
                 name: "countFileInert".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count_file_inert as *mut c_void,
@@ -806,31 +801,6 @@ extern "system" fn count_file_inert<'l>(
 enum FileEffect {
     Classify(OperandTier),
     Inert,
-    NettyTmpdir,
-}
-
-// The ordinary path mark covers the directory itself and all descendants.
-// The declaration never grants a worker permission to narrow its effects.
-fn mark_tmpdir(state: &mut bridge::State, context: bridge::ExecContextId) -> bool {
-    let Some(n) = state.tmpdir_counts.as_mut() else {
-        return false;
-    };
-    if context != bridge::ExecContextId::Thread(0) {
-        return false;
-    }
-    *n += 1;
-    state.model_context().mark_path_unknown("/tmp");
-    true
-}
-
-extern "system" fn count_tmpdir<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    owner: JString<'l>,
-    name: JString<'l>,
-    desc: JString<'l>,
-) -> i32 {
-    counted(env, owner, name, desc, FileEffect::NettyTmpdir)
 }
 
 fn counted<'l>(
@@ -851,14 +821,6 @@ fn counted<'l>(
             match effect {
                 FileEffect::Classify(tier) => s.model_context().note_counted_call(&call, tier),
                 FileEffect::Inert => {}
-                FileEffect::NettyTmpdir => {
-                    // Java established the static no-argument site, parent jar and
-                    // live launch inputs. Keep workers on the E4 path.
-                    if !mark_tmpdir(s, bridge::current_exec_context()) {
-                        s.model_context()
-                            .note_counted_call(&call, OperandTier::Pure);
-                    }
-                }
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
@@ -2284,35 +2246,6 @@ mod tests {
     use crate::facts::Facts;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-
-    #[test]
-    fn scoped_tmpdir_marks_persist_with_the_virtual_files() {
-        let mut state = bridge::State::try_new(StdHost::new(), Facts::default()).unwrap();
-        let dispatch = bridge::ExecContextId::Thread(0);
-        assert!(!mark_tmpdir(&mut state, dispatch));
-        state.tmpdir_counts = Some(0);
-        assert!(!mark_tmpdir(&mut state, bridge::ExecContextId::Thread(1)));
-        state.model_context().mark_path_unknown("config/earlier");
-        assert!(mark_tmpdir(&mut state, dispatch));
-        assert_eq!(state.tmpdir_counts, Some(1));
-        state
-            .with_host_io(|host| {
-                for path in ["/tmp", "/tmp/sub/file", "../../tmp/x", "config/earlier"] {
-                    assert!(host.io_file_unknown(path), "{path}");
-                }
-                for path in [
-                    "/",
-                    "/tmp-other",
-                    "/TMP",
-                    "tmp",
-                    "config/other",
-                    "/tmp/../horizon/game/config/other",
-                ] {
-                    assert!(!host.io_file_unknown(path), "{path}");
-                }
-            })
-            .unwrap();
-    }
 
     struct Scratch(PathBuf);
 

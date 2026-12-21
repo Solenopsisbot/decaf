@@ -98,7 +98,6 @@ public final class Boundary {
     // Only a supervision operation with no host result can ignore a late
     // shape. Every other caller must refuse instead of fabricating an answer.
     private static final int LATE_COUNT = -2;
-    private static native int countTmpdir(String owner, String name, String desc);
     static native int countNative(String owner, String name, String desc, int tier);
 
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
@@ -1374,11 +1373,8 @@ public final class Boundary {
                         table.skippedMutation();
                     }
                     if (isStatic && args.length == 0 && owner.equals(NettyTemp.PLATFORM)
-                            && NettyTemp.scoped(lookup.lookupClass().getClassLoader(), name, desc)) {
-                        int shape = countTmpdir(owner, name, desc);
-                        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(
-                                owner + "#" + name + desc + ": post-close count");
-                        yield neutral(shape, owner, name, desc, result);
+                            && NettyTemp.exact(lookup.lookupClass().getClassLoader(), name, desc)) {
+                        yield NettyTemp.answer(name, desc);
                     }
                     // A store into a stand-in stream makes only that file unknown.
                     if (FileStreams.storeIntoStandIn(owner, name, desc, args)) yield FileStreams.store(args);

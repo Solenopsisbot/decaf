@@ -69,6 +69,17 @@ fn verify_tmpdir(
     if recorded != Some(&crate::declared_launch::snapshot(env)?) {
         return Err("refused: declared launch (--fabric-tmpdir /tmp) inputs changed".into());
     }
+    // M1: from here `Runtime.maxMemory()` answers a mod with the recorded value.
+    let heap: i64 = recorded
+        .and_then(|inputs| inputs["runtime:maxMemory"].as_str()?.parse().ok())
+        .ok_or("declared launch: no recorded Runtime.maxMemory")?;
+    env.call_static_method(
+        "decaf/rt/sandbox/DeclaredLaunch",
+        "declareHeap",
+        "(J)V",
+        &[heap.into()],
+    )
+    .map_err(|_| crate::java_error(env))?;
     Ok(())
 }
 
@@ -308,7 +319,6 @@ pub(crate) fn run<'vm>(
             // H7: opening also records a failed Mixin selection as a bootstrap failure.
             if args.fabric_config.declared_tmpdir {
                 verify_tmpdir(env, args.fabric_config.launch.get())?;
-                bridge::try_with(|s| s.tmpdir_counts = Some(0)).map_err(|e| format!("{e:?}"))?;
             }
             if args.fabric_config.epoch_ladder {
                 horizon_native_java::epoch_ladder::continue_at("open");
@@ -587,11 +597,6 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(horizon_native_java::epoch_ladder::take());
-            }
-            if args.fabric_config.declared_tmpdir {
-                report["fabric_tmpdir_counts"] = bridge::try_with(|s| s.tmpdir_counts)
-                    .map_err(|e| format!("{e:?}"))?
-                    .into();
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =

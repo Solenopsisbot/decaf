@@ -336,7 +336,9 @@ sets state in its own mod. A config's plugin got exactly Fabric's calls when:
 - none of that config's own applying mixins was left to H5a, or (M1) Mixin asked the plugin about the left-out
   ones too, so `shouldApplyMixin` saw them all; and
 - no config anywhere left a mixin out (`left_to_h5a` is 0), or the plugin's `acceptTargets` body is a bare
-  `return`, so the targets it missed changed nothing.
+  `return`, so the targets it missed changed nothing. The body read is the one the JVM would select
+  (`PluginMethods`): packetfixer's `CommonMixinPlugin` declares none and inherits `IMixinConfigPlugin`'s empty
+  default.
 
 A plugin jar is exact when every config whose plugin it holds is. A class in a jar with no plugin is exact only
 when every plugin jar is, since another mod's plugin may have set it. A class with no static field and no static
@@ -397,6 +399,17 @@ A plugin's decisions are unknown when:
   (a library base plugin's statics are shared by every subclass: c2me's modules) and the jars of the mod classes
   its windows loaded first.
 
+One count is not an input: `Properties.store` into a model file (`PluginCalls.effectOnly`). It answers nothing, and
+what it leaves unknown is one file's date line, which nothing can observe without a read that counts in its own
+window. packetfixer's and vmp's plugins save their configs this way. The launch still counts the store; the
+plugin's decisions and the selection do not depend on it (`a_store_no_plugin_reads_back_taints_nothing`).
+
+modernfix's plugin stays unknown on the 198, from one call: `Files.exists` of
+`<user.home>/.minecraft/global/modernfix-global-mixins.properties`, whose entries would override its options. The
+file is outside the game directory, in the launching user's home, and the declared launch records nothing about
+that directory's contents, so either answer would be a guess. A launch input that declares the file (or its
+absence) would settle it; the island class it blocks is `ExtraCodecs$TagOrElementLocation`.
+
 The residual is a plugin that reads a static of a class an untainted window loaded earlier, which a counted window
 of a plugin from an unrelated jar then wrote; it is the same shape as the plugin-state residual above.
 
@@ -423,14 +436,27 @@ cannot be attributed (`selection_global` in the report says why):
 - a config Mixin did not hold when selection started, one a mod added with `Mixins.addConfiguration` during
   selection: whose code added it is not known. A served config's `"parent"` is not one of these: Mixin registers
   it together with the config, from its JSON (every c2me config names `c2me.mixins.json`).
+- a tainted plugin whose `getMixins` is not constantly null (its own body or the inherited default): on Fabric it
+  might name companions this run never saw, whose targets nothing here knows. Every tainted plugin on the 198
+  answers a constant null.
+
+**Asking about one class.** `Weaving.selectionUncertain(name)` is the supported question for anything that has to
+trust the selection on one class, as the I2 island does for each island class. False means the set of mixins
+selected for that class is exactly real Fabric's; it does not say that Decaf applies them exactly. The class may
+be a mod's, a game's or a library's, woven or not: for game and library classes the answer covers every target
+the tainted plugins' mixins name, which `selection_tainted.targets` (woven candidates only) does not. It is true
+for every class before `start()` returned, after a failure, under a global taint, and once a config was selected
+after `start()`. A caller that asks per class needs no `selection_counted` check. The report's
+`selection_tainted.uncertain` lists the classes it is true for, and `untargeted` is its answer for a class no
+known mixin targets (`selection_uncertain_answers_per_class_for_game_targets_too`).
 
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
 `getActiveTransformer`, and `Mixins.registerErrorHandlerClass` (`LibraryPolicy.mixin`;
 `mixin_members_plugins_call_answer_exactly_in_the_jvm`). The 198 report's counts of those members come from the
 interpreter's own runs of the plugins, not from the JVM's selection. The report's `selection_tainted` lists the
-tainted plugins and why, the targets, and the first counted members and loads in each plugin's windows
-(`selection_count_taints_only_its_plugins_mixins`, `counted_mixin_member_during_selection_taints_every_target`).
+tainted plugins and why, the targets, and the first counted members and loads in each plugin's windows. A count
+the host model or the bridge makes has no Java call site; `Counted.changed` names it at the window's edge (`selection_count_taints_only_its_plugins_mixins`, `counted_mixin_member_during_selection_taints_every_target`).
 The residual is the decisions' one: a plugin that reads a static of a class loaded earlier which a tainted plugin
 from an unrelated jar then wrote.
 

@@ -14,4 +14,11 @@ public final class Counted {
 
     /** Counted calls so far in this launch. */
     public static native long total();
+
+    /**
+     * M1: the counted members ({@code owner#name+descriptor}) that counted since the last call,
+     * on any thread. {@link #total} says how much a window counted; this names the counts the
+     * host model or the bridge made, which no Java call site reports. Dispatch thread only.
+     */
+    public static native String[] changed();
 }

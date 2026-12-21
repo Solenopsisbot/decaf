@@ -701,6 +701,17 @@ public final class SystemProperties {
         }
     }
 
+    /**
+     * The protected keys Netty's {@code PlatformDependent}, {@code PlatformDependent0}, the
+     * cleaners and {@code NativeLibraryLoader} read (javap of the pinned netty-common), besides
+     * {@code io.netty.*}. A write of an unprotected key they read ({@code sun.misc.unsafe.memory.access},
+     * {@code com.ibm.vm.bitmode}, {@code jctools.*}) reaches the real table (writeThroughPut).
+     */
+    private static final Set<String> NETTY_READS = Set.of("os.name", "os.arch", "java.io.tmpdir",
+            "java.vm.name", "java.specification.version", "sun.arch.data.model", "user.name",
+            "sun.misc.unsafe.memory.access", "com.ibm.vm.bitmode", "org.jboss.netty.tryUnsafe",
+            "org.graalvm.nativeimage.imagecode");
+
     // Protected key writes, including through an alias, taint the live table.
     // A successful wholesale reset drops the taint but also drops launcherDefaults.
     static boolean nettyInputsUnchanged(ClassLoader loader) {
@@ -710,8 +721,7 @@ public final class SystemProperties {
         }
         if (state == null) return true;
         synchronized (state) {
-            return state.launcherDefaults && !state.taint.isTainted("os.name")
-                    && !state.taint.isTainted("java.io.tmpdir")
+            return state.launcherDefaults && NETTY_READS.stream().noneMatch(state.taint::isTainted)
                     && state.taint.taintedKeys.stream().noneMatch(key -> key.startsWith("io.netty."));
         }
     }

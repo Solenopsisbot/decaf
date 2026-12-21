@@ -156,9 +156,9 @@ be an existing directory with that exact real path and no symlink. The virtual g
 segments, case variants and ancestors or descendants of the game directory cannot qualify. The
 declaration assumes a stable filesystem namespace for the launch.
 
-The report's `fabric_tmpdir` object records the temporary-directory inputs as before, and
-`fabric_tmpdir_counts` counts calls that marked the temporary subtree unknown. See the
-[Netty rule](sandbox.md#runtime-memory-and-background-threads-c2me-fabric).
+The report's `fabric_tmpdir` object records the temporary-directory inputs as before. A declared launch
+also answers a mod's `Runtime.maxMemory()` with the recorded value, and three Netty platform checks with
+Netty's own answers. See the [Netty rule](sandbox.md#runtime-memory-and-background-threads-c2me-fabric).
 
 With the root known at opening, an answered `Registry.register` must account for what real Fabric
 runs inside it: registry-sync's entry-added listeners. Every registration whose listener effects

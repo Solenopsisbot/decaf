@@ -338,7 +338,25 @@ public final class Decisions {
         final List<String> mixinCounts = new ArrayList<>();
         long unattributed = -1;
 
+        /** {@link decaf.rt.mixin.Counted#total} when {@link #named} last asked for the counts' names. */
+        private long namedAt;
+
+        /**
+         * Name the counts made since the last window edge, which belong to the innermost open
+         * window. The host model and the bridge count without a Java call site, so
+         * {@link #counted(String)} never sees those; the totals already include them.
+         */
+        private void named() {
+            long total = decaf.rt.mixin.Counted.total();
+            if (total == namedAt) return;
+            namedAt = total;
+            for (String member : decaf.rt.mixin.Counted.changed()) counted(member);
+        }
+
         void begin() {
+            // The names of the counts before selection belong to no window.
+            decaf.rt.mixin.Counted.changed();
+            namedAt = decaf.rt.mixin.Counted.total();
             selectionStart = MixinWeaver.countedHere();
             attributed = 0;
             selector = Thread.currentThread();
@@ -346,6 +364,7 @@ public final class Decisions {
 
         void end() {
             if (selector != Thread.currentThread()) return;
+            named();
             selector = null;
             unattributed = MixinWeaver.countedHere() - selectionStart - attributed;
             // A window still open here (an exit a throw skipped) is unbalanced: unknown.
@@ -359,6 +378,7 @@ public final class Decisions {
         @Override
         public void enter(String plugin) {
             if (!selecting()) return;
+            named();
             plugins.push(plugin);
             starts.push(new long[] {MixinWeaver.countedHere()});
         }
@@ -366,6 +386,7 @@ public final class Decisions {
         @Override
         public void exit() {
             if (!selecting() || plugins.isEmpty()) return;
+            named();
             String plugin = plugins.pop();
             long delta = MixinWeaver.countedHere() - starts.pop()[0];
             if (delta > 0) counted.merge(plugin, delta, Long::sum);
@@ -376,11 +397,17 @@ public final class Decisions {
         final Map<String, List<String>> keys = new LinkedHashMap<>();
 
         @Override
+        public long total() {
+            return decaf.rt.mixin.Counted.total();
+        }
+
+        @Override
         public void counted(String member) {
             if (!selecting()) return;
             String plugin = plugins.isEmpty() ? "" : plugins.peek();
             if (member.startsWith("org/spongepowered/") || member.startsWith("com/llamalad7/mixinextras/")) {
-                mixinCounts.add(member + (plugin.isEmpty() ? "" : " in " + plugin));
+                String row = member + (plugin.isEmpty() ? "" : " in " + plugin);
+                if (!mixinCounts.contains(row)) mixinCounts.add(row);
             }
             List<String> mine = keys.computeIfAbsent(plugin, k -> new ArrayList<>());
             if (mine.size() < 16 && !mine.contains(member)) mine.add(member);

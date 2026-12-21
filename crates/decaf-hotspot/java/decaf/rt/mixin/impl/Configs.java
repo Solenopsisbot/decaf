@@ -849,7 +849,7 @@ final class Configs {
     private final Map<String, List<String>> targetCache = new LinkedHashMap<>();
 
     /** The binary names a {@code @Mixin} class targets, or null if it is no readable mixin. */
-    private List<String> targets(String mixin) {
+    List<String> targets(String mixin) {
         return targetCache.computeIfAbsent(mixin, name -> {
             byte[] bytes;
             try {

@@ -7,7 +7,18 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 
-/** Evidence for a scoped count, never permission to run Netty. */
+/**
+ * M1 (docs/hotspot/sandbox.md, "Netty's platform checks"): the three {@code PlatformDependent}
+ * members a declared launch answers by running the real one.
+ *
+ * <p>The answer is Fabric's when Netty's inputs are: the pinned netty-common jar in the parent
+ * loader, the declared JVM and temporary directory, and no protected property Netty reads
+ * written by a mod ({@link SystemProperties#nettyInputsUnchanged}). A mod's write of any other
+ * property goes through to the real table, where Netty reads it as on Fabric. Running the
+ * initializer is bounded: it reads its own jar and {@code /etc/os-release}, starts no thread and
+ * writes no file or property (its {@code mkdirs} on the existing {@code /tmp} changes nothing).
+ * Every other member, site, thread and launch keeps the ordinary count.
+ */
 final class NettyTemp {
     private NettyTemp() {}
 
@@ -41,14 +52,26 @@ final class NettyTemp {
         }
     }
 
-    static boolean scoped(ClassLoader loader, String name, String desc) {
-        if (Thread.currentThread() != dispatch || loader != decaf.rt.Driver.loader
+    /** The parent's {@code PlatformDependent}, once its jar's hash matched (one launch per JVM). */
+    private static volatile Class<?> pinned;
+
+    /** The real member, initializing Netty if this is its first use; what it throws is the answer too. */
+    static Object answer(String name, String desc) throws Throwable {
+        return java.lang.invoke.MethodHandles.publicLookup().findStatic(pinned, name,
+                java.lang.invoke.MethodType.fromMethodDescriptorString(desc, pinned.getClassLoader())).invoke();
+    }
+
+    /** Whether the site's answer is the real member's (see the class comment). Never initializes it. */
+    static boolean exact(ClassLoader loader, String name, String desc) {
+        // An inline task stands for another thread's run: its count keeps the ordinary effect.
+        if (Thread.currentThread() != dispatch || InlineExecutor.inTask() || loader != decaf.rt.Driver.loader
                 || loader == null || !LibraryPolicy.library(PLATFORM)) return false;
         if (!(switch (name) {
             case "isWindows", "isJ9Jvm" -> desc.equals("()Z");
             case "newMpscQueue" -> desc.equals("()Ljava/util/Queue;");
             default -> false;
         })) return false;
+        if (pinned != null) return inputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
         try {
             // Boundary.link already resolved this owner without initialization. Do not
             // ask the mod for a resource or invoke the initializer to prove its effects.
@@ -63,8 +86,9 @@ final class NettyTemp {
                 byte[] block = new byte[8192];
                 for (int n; (n = in.read(block)) != -1;) sha.update(block, 0, n);
             }
-            return NETTY_COMMON.equals(HexFormat.of().formatHex(sha.digest()))
-                    && inputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
+            if (!NETTY_COMMON.equals(HexFormat.of().formatHex(sha.digest()))) return false;
+            pinned = platform;
+            return inputsMatch() && SystemProperties.nettyInputsUnchanged(loader);
         } catch (Exception | LinkageError unverified) {
             return false;
         }
