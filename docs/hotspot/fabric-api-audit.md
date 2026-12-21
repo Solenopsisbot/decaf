@@ -337,10 +337,16 @@ The baseline checks all 17 counts and exactly eleven vetoes. An early probe sort
 lookup and biome. A counted System writer supplies a prior-unknown control.
 
 Every launch with Fabric API opens with the file root unknown, so the early probe's file read is
-counted too. Real Fabric API has callbacks in `Bootstrap.bootStrap()`, which Decaf counts instead
-of running. Four of them hook the end of a game class initializer that the bootstrap reaches:
-`EntityDataSerializersMixin#storeVanillaHandlers`, `BlocksMixin#initShapeCache`,
-`IngredientMixin#injectCodec` and `TheEndBiomeSourceMixin#modifyCodec`. The tests check those four.
+counted too. Real Fabric API has callbacks in `Bootstrap.bootStrap()`, which Decaf doesn't run.
+Four of them hook the end of a game class initializer that the bootstrap reaches, and each marks the
+root, because it reaches game members a Mixin may hook. The tests check those four:
+
+- `BlocksMixin#initShapeCache` is counted. It registers a listener that every later block registration
+  runs (`BlockState.initCache()` on each new state), and Decaf doesn't run that listener.
+- `EntityDataSerializersMixin#storeVanillaHandlers`, `IngredientMixin#injectCodec` and
+  `TheEndBiomeSourceMixin#modifyCodec` are not counted. They change only what is counted where a mod
+  reads it (fabric.md, the selected bootstrap pass; `src/loader/bootstrap_unobservable.rs`).
+
 The report's cause names `TheEndBiomeSourceMixin#clearLookup`. That is the first callback Decaf's
 pass counts, not the first the game runs: it hooks `TheEndBiomeSource.create`, which a production
 server first calls when it decodes world presets, after the `main` entrypoints. A config plugin's

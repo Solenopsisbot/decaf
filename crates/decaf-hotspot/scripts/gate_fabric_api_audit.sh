@@ -6,7 +6,7 @@
 #   bash crates/decaf-hotspot/scripts/gate_fabric_api_audit.sh
 # Elsewhere set DECAF_MODMETA_SHIMS (the unpacked Fabric shim release; gate_runes.sh leaves it in
 # scratch/gate-runes-shims/<release>), DECAF_FABRIC_LOADER_JAR and DECAF_PACK_ARCHIVE (the
-# realpack-modrinth-26.3 jars, a gzipped tar; four of its mod jars are read, never committed).
+# realpack-modrinth-26.3 jars, a gzipped tar; five of its mod jars are read, never committed).
 #
 # Two tests need an overlay built from Mojang's client jar (docs/hotspot/shims.md, "Keep the JSON
 # and overlay local"), which never goes to a runner. They run only where DECAF_INPUT_TABLE and
@@ -42,12 +42,14 @@ if test -z "${DECAF_FABRIC_API_JAR:-}"; then
   export DECAF_FABRIC_API_JAR
 fi
 
-# The real mods whose accessor interfaces and config plugin the client tests read.
+# The real mods whose accessor interfaces and config plugin the client tests read, and c2me, whose
+# Identifier.toString cache c2me_identifier_cache_is_proven_or_counted reads.
 pack=${DECAF_PACK_ARCHIVE:-/store/realpack-modrinth-26.3/jars}
 test -f "$pack" || fail "DECAF_PACK_ARCHIVE=$pack does not exist"
 tar -xzf "$pack" -C "$out/mods" --transform 's#.*/##' --wildcards \
   '*CreativeCore_FABRIC_v2.14.25_mc26.3.jar' '*sodium-fabric-0.9.4+mc26.3.jar' \
-  '*balm-fabric-26.3-26.3.0.4.jar' '*Axiom-6.2.0-for-MC26.3.jar' || fail "$pack lacks a mod jar"
+  '*balm-fabric-26.3-26.3.0.4.jar' '*Axiom-6.2.0-for-MC26.3.jar' \
+  '*c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar' || fail "$pack lacks a mod jar"
 python3 -I -c 'import sys, zipfile
 sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("META-INF/jars/lattice-2.2.0.jar"))' \
   "$out/mods/Axiom-6.2.0-for-MC26.3.jar" > "$out/mods/lattice-2.2.0.jar" || fail "no nested Lattice jar"
@@ -56,8 +58,10 @@ sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("META-INF/jars/lattice
 eaabe835d00c45d27fecdaeb41f4a1d8b2152882619f8732b0f4a8c79667462f  sodium-fabric-0.9.4+mc26.3.jar
 31df3121df5e25cb7382d2c677aeb3ac49f13224400a28b3b324e3367a030aa4  balm-fabric-26.3-26.3.0.4.jar
 f52b3de998e91fb379d2de86a2a71cde0a087d0328df9da7d7ce7525e2e49d2c  lattice-2.2.0.jar
+1e86ebcb7faf27103d1b7dc796c0b1254c0e9fa896789a746e156ce16fa01afe  c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar
 PINS
 export DECAF_CLIENT_MODS=$out/mods DECAF_LATTICE_JAR=$out/mods/lattice-2.2.0.jar
+export DECAF_C2ME_JAR=$out/mods/c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar
 
 skip=()
 if test -z "${DECAF_INPUT_TABLE:-}" || test -z "${DECAF_INPUT_OVERLAY:-}"; then

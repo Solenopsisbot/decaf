@@ -3,9 +3,10 @@
 //!
 //! **What marks the file root here.** Every launch with Fabric API opens with the root
 //! unknown, before any entrypoint: real Fabric API has callbacks in `Bootstrap.bootStrap()`
-//! ([`RUNS_IN_BOOTSTRAP`]), which Decaf counts instead of running. The tests check that mark
-//! ([`Launch::assert_marked_by_bootstrap`]) and, separately, which entrypoint would have set
-//! the epoch first ([`Launch::first_entry_setter`]), which is what the audit decides.
+//! ([`RUNS_IN_BOOTSTRAP`]), which Decaf does not run: it counts them, or leaves out the ones
+//! whose effect no mod can read without a count. Either way they mark the root. The tests check
+//! that mark ([`Launch::assert_marked_by_bootstrap`]) and, separately, which entrypoint would
+//! have set the epoch first ([`Launch::first_entry_setter`]), which is what the audit decides.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -44,18 +45,35 @@ const EARLY: &str = "fabric-api-probe"; // after fabric-api-lookup-api-v1, befor
 /// Fabric API 0.168's `<clinit>` `TAIL` callbacks. Real Fabric runs all four in
 /// `Bootstrap.bootStrap()`: their target classes are in the measured server and client orders
 /// (`bootstrap_clinit_order_26_3*.txt`), which end before the first entrypoint. Decaf has no
-/// class for them, so it counts each one, and each one alone marks the file root.
+/// class for them, so it runs none, and each one alone marks the file root: all four reach game
+/// members, which a selected Mixin may hook with any file effect.
+///
+/// The number is how often a launch counts the callback, from what the pinned module's bytes do
+/// (`javap -c -p`):
+///
+/// * `initShapeCache` registers a `RegistryEntryAddedCallback` listener on the block registry.
+///   Each later block registration runs it, `BlockState.initCache()` on every new state, and so
+///   the mod's own shape, light and fluid methods. Decaf does not run that listener: counted.
+/// * `storeVanillaHandlers` copies the serializers into Fabric API's private `VANILLA_HANDLERS`.
+/// * `injectCodec` replaces `Ingredient.CODEC`, and `modifyCodec` `TheEndBiomeSource.CODEC`.
+///
+/// The last three change only what is counted where a mod reads it, so the callback itself is
+/// not (`loader/bootstrap_unobservable.rs`, which pins the modules, and
+/// `fabric_api_bootstrap_callbacks_are_counted_at_the_read`, which checks the reads).
 ///
 /// The recorded cause names another callback, `TheEndBiomeSourceMixin#clearLookup`, because the
 /// pass counts what it cannot order before it takes the ordered ones. That is Decaf's order, not
 /// the game's: `clearLookup` hooks `TheEndBiomeSource.create`, which a production 26.3 server
 /// first calls when it decodes the world presets, after the `main` entrypoints. So no test pins
 /// that name; these four are why the mark is right.
-const RUNS_IN_BOOTSTRAP: [&str; 4] = [
-    "object/builder/EntityDataSerializersMixin#storeVanillaHandlers",
-    "registry/sync/BlocksMixin#initShapeCache",
-    "recipe/ingredient/IngredientMixin#injectCodec",
-    "biome/TheEndBiomeSourceMixin#modifyCodec",
+const RUNS_IN_BOOTSTRAP: [(&str, u64); 4] = [
+    (
+        "object/builder/EntityDataSerializersMixin#storeVanillaHandlers",
+        0,
+    ),
+    ("registry/sync/BlocksMixin#initShapeCache", 1),
+    ("recipe/ingredient/IngredientMixin#injectCodec", 0),
+    ("biome/TheEndBiomeSourceMixin#modifyCodec", 0),
 ];
 const FABRIC_MIXINS: &str = "net/fabricmc/fabric/mixin/";
 
@@ -467,14 +485,15 @@ impl Launch {
             .map(|(_, member)| member)
     }
 
-    /// The four callbacks real Fabric runs in bootstrap are counted, once each. With the
-    /// ladder, each one also attempted the mark itself, before the launch opened.
+    /// The four callbacks real Fabric runs in bootstrap are counted as [`RUNS_IN_BOOTSTRAP`]
+    /// says. With the ladder, each one, counted or left out, also attempted the mark itself,
+    /// before the launch opened.
     fn assert_bootstrap_counted(&self, label: &str) {
-        for callback in RUNS_IN_BOOTSTRAP {
+        for (callback, times) in RUNS_IN_BOOTSTRAP {
             let key = format!(
                 "{FABRIC_MIXINS}{callback}(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
             );
-            assert_eq!(self.counted(&key), 1, "{label}: {key}");
+            assert_eq!(self.counted(&key), times, "{label}: {key}");
             if self.report["fabric_epoch_ladder"].is_object() {
                 let row = ("bootstrap", format!("{key} Other"));
                 assert!(self.attempts().contains(&row), "{label}: {row:?}");
