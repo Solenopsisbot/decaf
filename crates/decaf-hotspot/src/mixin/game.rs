@@ -7,14 +7,13 @@
 //!
 //! * [`pend`] before the loader opens: until the selection is read, every gated answer counts;
 //! * [`install`] once `Entrypoints.open` has run Mixin's selection (every config plugin's
-//!   `onLoad`, `getMixins` and `shouldApplyMixin`; `MixinWeaver.start`): the weaver's
-//!   `filtered_game_mixins` (mod → mixin → game targets, the rows `Configs.gameTarget` records
-//!   for left-out and plugin-selected mixins alike) together with the session runtime's own
-//!   selection (w1220-p3's `selected_mixins_targeting` over every jar's configs, the index
-//!   P3's block proofs read). A Mixin either one selects is gated on. The weaver's rows are
-//!   real Mixin's own decision, so they also cover what the runtime index misses (linked
-//!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from the mods' own jar
-//!   bytes, never from Decaf's shim rewrite of a Fabric API class ([`class_file`]).
+//!   `onLoad`, `getMixins` and `shouldApplyMixin`; `MixinWeaver.start`) and handed its plugin
+//!   decisions to the session (`Counted.decided`, M1): the session's Mixin index, which follows
+//!   them from then on, is the one selection these gates and P3's block rules read. Each Mixin
+//!   is summarized from the mods' own jar bytes, never from Decaf's shim rewrite of a Fabric
+//!   API class ([`class_file`]). The weaver's `filtered_game_mixins` (mod → mixin → game
+//!   targets, the rows `Configs.gameTarget` records) only check it: a row the index lacks (a
+//!   config a plugin added, which no jar declares) leaves the host `Pending`.
 //!
 //! A selected accessor that hands out a state graph's array (ferritecore's `StateHolderAccess`)
 //! also needs a proof over every class of the launch, not only the Mixins: [`scan_arrays`] reads
@@ -48,12 +47,35 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
     let selection = (|| -> Result<Selection, String> {
         let rows = match super::summary_value(env)? {
             Some(summary) => rows(&summary)?,
-            // No real Mixin in this launch (no config rows): nothing is selected.
-            None => Vec::new(),
+            // No real Mixin in this launch (no config rows): no plugin decided anything, and
+            // nothing handed that over.
+            None => {
+                let none = horizon_native_java::LaunchMixinDecisions::default();
+                crate::bridge::try_with(|s| s.backend.follow_launch_mixin_decisions(none))
+                    .map_err(|e| format!("empty decisions: {e:?}"))?;
+                Vec::new()
+            }
         };
-        let runtime = crate::bridge::try_with(|s| s.backend.model_context().selected_game_mixins())
-            .map_err(|e| format!("runtime selection: {e:?}"))?;
-        let mut selection = build(env, rows, &runtime)?;
+        let selected = crate::bridge::try_with(|s| {
+            let context = s.backend.model_context();
+            context
+                .launch_mixin_decision_counts()
+                .map(|_| context.selected_game_mixins())
+        })
+        .map_err(|e| format!("runtime selection: {e:?}"))?
+        .ok_or("the launch handed over no plugin decisions")?;
+        let mut selection = build(env, &selected, rows)?;
+        if !selection.unlisted().is_empty() {
+            let rows: Vec<String> = selection
+                .unlisted()
+                .iter()
+                .map(|row| format!("{} on {}", row.mixin, row.targets.join(" ")))
+                .collect();
+            return Err(format!(
+                "the index lacks mixins the weaver lists: {}",
+                rows.join(", ")
+            ));
+        }
         scan_arrays(&mut selection, paths);
         Ok(selection)
     })();
@@ -168,20 +190,20 @@ impl<'e, 'j> Classes<'e, 'j> {
     }
 }
 
-/// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for
+/// Summarize the `selected` Mixins, reading every class the summaries ask for
 /// from the mods' own jars ([`class_file`]): the bytes real Fabric weaves and runs. Neither the
 /// session runtime's copy nor the loader's resource (both can be Decaf's shim rewrite). A
 /// class no mod jar has stays unresolved, and the gates on it stay closed. One line reports
 /// the work, for the launch timing.
 fn build(
     env: &mut JNIEnv,
+    selected: &BTreeMap<String, BTreeSet<String>>,
     rows: Vec<SelectedRow>,
-    runtime: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Selection, String> {
     let started = std::time::Instant::now();
     let classes = Classes::new(env);
     let lookup = |name: &str| classes.get(name);
-    let selection = Selection::build(rows, runtime, &lookup);
+    let selection = Selection::build(selected, rows, &lookup);
     if let Some(error) = classes.error.borrow_mut().take() {
         return Err(error);
     }

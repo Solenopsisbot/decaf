@@ -7,8 +7,10 @@ use super::*;
 
 mod bases;
 pub(crate) mod created;
+mod equivalent;
 mod hooks;
 mod mixins;
+mod selected;
 pub use created::{EnumPlan, factory};
 pub use hooks::{BlockHooks, block_state_answer};
 
@@ -581,7 +583,9 @@ impl HostContext<'_, '_> {
             if class == PROPERTIES && self.property_values_mixed() {
                 return true;
             }
-            let selected = self.runtime.selected_mixins_targeting(class);
+            let Some(selected) = self.judged_mixins(class) else {
+                return true;
+            };
             if selected.is_empty() {
                 return self.runtime.mixin_woven_into(class);
             }
@@ -613,7 +617,9 @@ impl HostContext<'_, '_> {
             if !self.runtime.host.pack_mixin_configs(class).is_empty() {
                 return true;
             }
-            let selected = self.runtime.selected_mixins_targeting(class);
+            let Some(selected) = self.judged_mixins(class) else {
+                return true;
+            };
             // An index entry with no class Mixin behind it is not readable here.
             (selected.is_empty() && self.runtime.mixin_woven_into(class))
                 || selected.iter().any(|mixin| {

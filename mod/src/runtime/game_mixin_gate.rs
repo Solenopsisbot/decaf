@@ -11,10 +11,12 @@
 //!   `Pending` (a HotSpot launch whose selection is not read yet) counts every gated answer;
 //!   `Selected` holds one [`SelectedMixin`] per selected game-target Mixin, summarized from its
 //!   bytecode by [`mixin_handlers::summarize`]. The HotSpot launcher installs it
-//!   (`decaf-hotspot` `mixin::game`) from the weaver's own `filtered_game_mixins`, the selection
-//!   Mixin made from Fabric's configs after every config plugin ran, together with the
-//!   session runtime's own selection (w1220-p3's `Runtime::selected_mixins_targeting`, which
-//!   also lists woven Mixins Decaf cannot run): a Mixin either one selects is gated on.
+//!   (`decaf-hotspot` `mixin::game`) from the one selection every proof reads, the runtime index
+//!   once it follows the launch's plugin decisions (`Runtime::selected_game_mixins`; M1,
+//!   docs/hotspot/mixin.md, "Plugin decisions"). It lists every Mixin real Mixin applies, those
+//!   Decaf cannot run, and those whose plugin's decision is not certain, which may apply.
+//!   Decided against real Fabric's selection it is a superset: a known plugin decision is exact,
+//!   a Mixin whose target does not exist on this side may still be listed.
 //! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
 //!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any
 //!   other owner gets [`statics_kept`]: P3's `keeps_declared_statics` against the class's
@@ -112,6 +114,8 @@ pub struct SelectedRow {
 pub struct Selection {
     by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>>,
     rows: BTreeSet<SelectedRow>,
+    /// Weaver rows the selection has not: see [`Self::unlisted`].
+    unlisted: Vec<SelectedRow>,
     /// The weaver's list changed after this selection was read (a late config): counted once.
     late: AtomicBool,
     /// Accessor getters whose array nothing in the pack stores into ([`Self::prove_arrays`]).
@@ -382,31 +386,42 @@ fn member_facts(
 }
 
 impl Selection {
-    /// Summarize each selected Mixin: the weaver's `rows` (real Mixin's selection after every
-    /// config plugin ran) together with the runtime's own selection (`runtime`, `mixin →
-    /// targets`, P3's `Runtime::selected_game_mixins`: every jar's configs, woven Mixins Decaf
-    /// cannot run included). A Mixin either one selects is gated on, for each target either
-    /// one names. `lookup` resolves mod and Mixin classes by internal name
+    /// Summarize each Mixin of `selected` (`mixin → targets`, `Runtime::selected_game_mixins`).
+    /// The weaver's `rows` select nothing: they name each Mixin's mod for the log, tell a list
+    /// that grew later ([`StdHost::note_game_mixin_rows`]) and check `selected`
+    /// ([`Self::unlisted`]). `lookup` resolves mod and Mixin classes by internal name
     /// ([`mixin_handlers::summarize`]); a class it cannot answer makes that Mixin's summary
     /// incomplete, which every gate treats as "may do anything".
     pub fn build<'a>(
+        selected: &BTreeMap<String, BTreeSet<String>>,
         rows: Vec<SelectedRow>,
-        runtime: &BTreeMap<String, BTreeSet<String>>,
         lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
     ) -> Self {
-        let mut merged: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
-        for row in &rows {
-            let entry = merged
-                .entry(&row.mixin)
-                .or_insert((&row.mod_id, BTreeSet::new()));
-            entry.1.extend(row.targets.iter().map(String::as_str));
-        }
-        for (mixin, targets) in runtime {
-            let entry = merged.entry(mixin).or_insert(("runtime", BTreeSet::new()));
-            entry.1.extend(targets.iter().map(String::as_str));
-        }
+        let mods: BTreeMap<&str, &str> = rows
+            .iter()
+            .map(|row| (row.mixin.as_str(), row.mod_id.as_str()))
+            .collect();
+        let unlisted = rows
+            .iter()
+            .filter_map(|row| {
+                let listed = selected.get(&row.mixin);
+                let targets: Vec<String> = row
+                    .targets
+                    .iter()
+                    .filter(|target| !listed.is_some_and(|l| l.contains(*target)))
+                    .cloned()
+                    .collect();
+                (!targets.is_empty()).then(|| SelectedRow {
+                    targets,
+                    ..row.clone()
+                })
+            })
+            .collect();
         let mut by_target: BTreeMap<String, Vec<Arc<SelectedMixin>>> = BTreeMap::new();
-        for (mixin, (mod_id, targets)) in merged {
+        for (mixin, targets) in selected {
+            let mixin = mixin.as_str();
+            let mod_id = mods.get(mixin).copied().unwrap_or("runtime");
+            let targets: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
             let summary = mixin_handlers::summarize(mixin, lookup);
             let (expressions, unique) = lookup(mixin).map(member_facts).unwrap_or_default();
             // The added fields that are static (javap of the Mixin's own flags); `None` for an
@@ -457,6 +472,7 @@ impl Selection {
         Self {
             by_target,
             rows: rows.into_iter().collect(),
+            unlisted,
             late: AtomicBool::new(false),
             arrays_kept: BTreeSet::new(),
             refused: Default::default(),
@@ -518,8 +534,11 @@ impl Selection {
         self.by_target.get(class).map_or(&[], Vec::as_slice)
     }
 
-    pub fn rows(&self) -> impl Iterator<Item = &SelectedRow> {
-        self.rows.iter()
+    /// The weaver's rows, or their targets, that the selection lacks: a config a plugin added
+    /// while Mixin selected, for one, which no jar declares. The selection then misses a Mixin
+    /// real Fabric applies, so nothing may be answered from it.
+    pub fn unlisted(&self) -> &[SelectedRow] {
+        &self.unlisted
     }
 
     /// The `pack_mixin_targets` the host's older class-level gates read: each game target a
@@ -535,9 +554,7 @@ impl Selection {
     /// pinned reach), but reads the map first, so an entry here overrides its proof. Listing
     /// every Mixin with an injector instead made classes P3 proves kept "mixed" after all, and
     /// their blocks' state declarations counted: the 198 pack at `ad7854684` lost mcwbridges,
-    /// mcwfences and mcwfurnitures, all of which return with the map left unfilled. What this
-    /// adds over the runtime's selection is the weaver-only Mixins (linked and plugin-added
-    /// ones, P3 review P1-3).
+    /// mcwfences and mcwfurnitures, all of which return with the map left unfilled.
     fn pack_targets(&self) -> BTreeMap<String, Vec<(String, bool)>> {
         let mut out: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
         for (target, mixins) in &self.by_target {
@@ -1677,18 +1694,15 @@ mod tests {
     /// A host whose selection is `mixins` (internal name, game target).
     fn host(classes: &BTreeMap<String, ClassFile>, mixins: &[(&str, &str)]) -> StdHost {
         let lookup = |name: &str| classes.get(name);
-        let rows = mixins
-            .iter()
-            .map(|(mixin, target)| SelectedRow {
-                mod_id: "demo".into(),
-                mixin: (*mixin).into(),
-                targets: vec![(*target).into()],
-            })
-            .collect();
+        let mut selected: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (mixin, target) in mixins {
+            let targets = selected.entry((*mixin).into()).or_default();
+            targets.insert((*target).into());
+        }
         let mut host = StdHost::new();
         host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-            rows,
-            &BTreeMap::new(),
+            &selected,
+            Vec::new(),
             &lookup,
         ))));
         host
@@ -1927,44 +1941,56 @@ mod tests {
         );
     }
 
-    /// The runtime's own selection (P3's `selected_game_mixins`) gates as the weaver's does.
     /// A Mixin of `@Shadow` and `@Unique` members keeps a class's statics, and so does a duck
     /// Mixin (a new method and a fieldless leaf interface: P3's `keeps_declared_statics`
     /// against `Biomes`' pinned reach); a plain method with the signature of one `<clinit>`
     /// runs (`register`, merged as an implicit overwrite) does not.
     #[test]
-    fn the_runtime_selection_gates_like_the_weavers() {
+    fn a_selected_mixin_gates_by_what_it_does() {
         let Some(classes) = classes(&[]) else {
             return;
         };
         let biomes = "net/minecraft/world/level/biome/Biomes";
         let key = "Lnet/minecraft/resources/ResourceKey;";
-        let lookup = |name: &str| classes.get(name);
-        let runtime_host = |mixin: &str| {
-            let runtime = BTreeMap::from([(mixin.to_owned(), BTreeSet::from([biomes.to_owned()]))]);
-            let mut host = StdHost::new();
-            host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::build(
-                Vec::new(),
-                &runtime,
-                &lookup,
-            ))));
-            host
+        for (mixin, counted) in [
+            ("demo/PlainsCancel", 1),
+            ("demo/BiomesUnique", 0),
+            ("demo/BiomesDuck", 0),
+            ("demo/BiomesRegister", 1),
+        ] {
+            let mut host = host(&classes, &[(mixin, biomes)]);
+            assert_eq!(get(&mut host, biomes, "PLAINS", key).1, counted, "{mixin}");
+        }
+    }
+
+    /// The weaver's rows select nothing, and one the selection lacks is told.
+    #[test]
+    fn a_weaver_row_the_selection_lacks_is_unlisted() {
+        let row = |mixin: &str, targets: &[&str]| SelectedRow {
+            mod_id: "demo".into(),
+            mixin: mixin.into(),
+            targets: targets.iter().map(|t| (*t).into()).collect(),
         };
-        let mut cancel = runtime_host("demo/PlainsCancel");
-        assert_eq!(get(&mut cancel, biomes, "PLAINS", key).1, 1);
-        let mut unique = runtime_host("demo/BiomesUnique");
-        assert_eq!(get(&mut unique, biomes, "PLAINS", key).1, 0);
-        let mut duck = runtime_host("demo/BiomesDuck");
-        assert_eq!(get(&mut duck, biomes, "PLAINS", key).1, 0);
-        let mut register = runtime_host("demo/BiomesRegister");
-        assert_eq!(get(&mut register, biomes, "PLAINS", key).1, 1);
-        // The same from the weaver's list.
-        let mut weaver = host(&classes, &[("demo/BiomesUnique", biomes)]);
-        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
-        let mut weaver = host(&classes, &[("demo/BiomesDuck", biomes)]);
-        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 0);
-        let mut weaver = host(&classes, &[("demo/BiomesRegister", biomes)]);
-        assert_eq!(get(&mut weaver, biomes, "PLAINS", key).1, 1);
+        let selected = BTreeMap::from([(
+            "demo/A".to_owned(),
+            BTreeSet::from(["net/minecraft/X".to_owned(), "net/minecraft/Y".to_owned()]),
+        )]);
+        let build = |rows| Selection::build(&selected, rows, &|_| None);
+        let same = build(vec![row("demo/A", &["net/minecraft/X"])]);
+        assert!(same.unlisted().is_empty());
+        assert_eq!(same.on("net/minecraft/X")[0].mod_id, "demo");
+        let more = build(vec![
+            row("demo/A", &["net/minecraft/X", "net/minecraft/Z"]),
+            row("demo/Added", &["net/minecraft/X"]),
+        ]);
+        assert_eq!(
+            more.unlisted(),
+            [
+                row("demo/A", &["net/minecraft/Z"]),
+                row("demo/Added", &["net/minecraft/X"])
+            ]
+        );
+        assert_eq!(more.on("net/minecraft/X").len(), 1);
     }
 
     /// w1220-p3's stops: a base's static alias is the captured `BlockStateProperties` value,

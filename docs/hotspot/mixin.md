@@ -464,6 +464,14 @@ input that changes a plugin's decision changes them (`the_hosts_selection_is_the
 --mixin-selection CLASS,...` reports them under `mixin.host_index.selection`. It says nothing about mixins this run never saw, so a
 caller that needs the exact set asks both: every mixin `certain`, and `Weaving.selectionUncertain(class)` false.
 
+It is the one selection every host proof about a game class reads. The captured-value gates
+(`game_mixin_gate.rs`, installed by `decaf-hotspot`'s `mixin/game.rs` once `Entrypoints.open` returned) hold a
+summary of each Mixin it lists, and the block rules (`hotspot_api/blocks/selected.rs`) ask it per class: the state
+graph, a declared property source, and `getBlock`/`isAir`/`defaultBlockState` on a block known by its id. Until it is
+handed over they count. A mixin that is not `certain` is judged as if it applied: the rules only ask whether a mixin
+changes vanilla's answer, so an answer kept with it holds without it too. The weaver's `filtered_game_mixins` select
+nothing there, but a row the index lacks (a config a plugin added during selection) leaves every such gate counting.
+
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
 `getActiveTransformer`, and `Mixins.registerErrorHandlerClass` (`LibraryPolicy.mixin`;

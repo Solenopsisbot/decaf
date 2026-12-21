@@ -69,22 +69,23 @@ fn handlers_only(class: &ClassFile, target: &str) -> bool {
 
 impl HostContext<'_, '_> {
     pub(super) fn state_mixins_verified(&self, target: &str) -> bool {
+        let Some(selected) = self.judged_mixins(target) else {
+            return false;
+        };
         if !self.runtime.mixin_woven_into(target) {
             return true;
         }
         // Every Mixin real Mixin weaves here, including one Decaf cannot run
         // (its constructor writes an added field, so `handlers_only` refuses it).
         self.runtime.only_class_mixins(target)
-            && self
-                .runtime
-                .selected_mixins_targeting(target)
-                .iter()
-                .all(|name| {
-                    self.runtime
+            && selected.iter().all(|name| {
+                self.proven_equivalent(target, name)
+                    || self
+                        .runtime
                         .linked
                         .get(name)
                         .is_some_and(|file| handlers_only(file, target))
-                })
+            })
     }
 }
 

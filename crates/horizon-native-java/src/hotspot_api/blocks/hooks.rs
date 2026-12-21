@@ -1045,46 +1045,48 @@ impl HostContext<'_, '_> {
     /// Whether a selected Mixin may change the answer `events.rs` gives for
     /// `r` on `receiver` from the block id alone ([`StateAnswer`]). Real Mixin
     /// weaves these classes and the host runs none of it, so the embedder
-    /// counts such a call instead. This asks the runtime's own selection, as
-    /// [`Self::block_hooks`] does: an in-game session settles no Mixin hooks
-    /// (`game_mixin_hooks.rs`) and would hook every state. The selection and
-    /// its classes are fixed for the cache's life, so each answer is worked
-    /// out once.
-    ///
-    /// The runtime's selection runs each config plugin against its own jar
-    /// alone, so it can miss a Mixin the real plugin selects (P3 follow-up
-    /// review P2-2). When the plugin-aware selection lands (M1), both
-    /// `selected_mixins_targeting` calls below, and the one in
-    /// [`Self::block_hooks`], have to read it, and count while it is pending.
+    /// counts such a call instead. This asks the selection
+    /// [`Self::block_hooks`] does ([`Self::judged_mixins`]): an in-game session
+    /// settles no Mixin hooks (`game_mixin_hooks.rs`) and would hook every
+    /// state. The selection, once handed over, and its classes are fixed for
+    /// the cache's life, so each answer is worked out once.
     pub fn block_state_answer_hooked(&self, r: &MethodRef, receiver: &Value) -> bool {
         state_answer(r, receiver).is_some_and(|answer| {
-            *self.runtime.mixin_index.cache.state_answers[answer.kind as usize]
-                .get_or_init(|| self.state_answer_changed(answer))
+            let known = &self.runtime.mixin_index.cache.state_answers[answer.kind as usize];
+            if let Some(&changed) = known.get() {
+                return changed;
+            }
+            match self.state_answer_changed(answer) {
+                Some(changed) => *known.get_or_init(|| changed),
+                None => true,
+            }
         })
     }
 
-    fn state_answer_changed(&self, answer: &StateAnswer) -> bool {
+    /// `None` while the launch's selection is not known.
+    fn state_answer_changed(&self, answer: &StateAnswer) -> Option<bool> {
         let lookup = |name: &str| self.runtime.class(name);
-        let selected = |target: &str| self.runtime.selected_mixins_targeting(target);
-        answer.methods.iter().any(|(target, _)| {
-            selected(target).iter().any(|mixin| {
-                answer.changed_by(
-                    target,
-                    &mixin_handlers::summarize(mixin, &lookup),
-                    lookup(mixin),
-                )
-            })
-        }) || (answer.kind == Decided::Air
-            && AIR_SOURCES.iter().any(|(target, makers)| {
-                selected(target).iter().any(|mixin| {
-                    changes_air(
-                        target,
-                        makers,
-                        &mixin_handlers::summarize(mixin, &lookup),
-                        lookup(mixin),
-                    )
-                })
-            }))
+        let judge =
+            |target: &str, changes: &dyn Fn(&mixin_handlers::MixinSummary, &str) -> bool| {
+                Some(self.judged_mixins(target)?.iter().any(|mixin| {
+                    !self.proven_equivalent(target, mixin)
+                        && changes(&mixin_handlers::summarize(mixin, &lookup), mixin)
+                }))
+            };
+        let mut changed = false;
+        for (target, _) in answer.methods {
+            changed |= judge(target, &|summary, mixin| {
+                answer.changed_by(target, summary, lookup(mixin))
+            })?;
+        }
+        if answer.kind == Decided::Air {
+            for (target, makers) in AIR_SOURCES {
+                changed |= judge(target, &|summary, mixin| {
+                    changes_air(target, makers, summary, lookup(mixin))
+                })?;
+            }
+        }
+        Some(changed)
     }
 
     /// A direct vanilla allocation has no superclass entry for the owner
@@ -1109,7 +1111,14 @@ impl HostContext<'_, '_> {
         {
             // Every Mixin real Mixin weaves here, including one Decaf could
             // not run itself: the proof is about what the game runs.
-            for name in &self.runtime.selected_mixins_targeting(target) {
+            let Some(mixins) = self.judged_mixins(target) else {
+                hooks.graph = true;
+                break;
+            };
+            for name in &mixins {
+                if self.proven_equivalent(target, name) {
+                    continue;
+                }
                 if self
                     .runtime
                     .class(name)
@@ -1292,6 +1301,11 @@ mod tests {
     /// The jar of [`probe_session`]: one Mixin `Probe{head}` on `target`. A
     /// `target` may start with another class annotation and a space.
     fn probe_jar(target: &str, head: &str, body: &str) -> Option<NativeJar> {
+        probe_jar_listed("mixins", target, head, body)
+    }
+
+    /// [`probe_jar`] with the Mixin in the config's `list` (`mixins`, `client`).
+    fn probe_jar_listed(list: &str, target: &str, head: &str, body: &str) -> Option<NativeJar> {
         let (tag, target) = target.rsplit_once(' ').unwrap_or(("", target));
         let source = format!(
             "{HEADER}{tag} @Mixin({target}.class)\npublic abstract class Probe{head} {{\n{body}\n}}\n"
@@ -1314,11 +1328,9 @@ mod tests {
                 zip.write_all(bytes).unwrap();
             }
         }
+        let config = format!(r#"{{"package":"demo","{list}":["Probe"]}}"#);
         for (name, bytes) in [
-            (
-                "demo.mixins.json",
-                &br#"{"package":"demo","mixins":["Probe"]}"#[..],
-            ),
+            ("demo.mixins.json", config.as_bytes()),
             (
                 "fabric.mod.json",
                 br#"{"schemaVersion":1,"id":"demo","version":"1.0","mixins":["demo.mixins.json"]}"#,
@@ -1334,7 +1346,11 @@ mod tests {
     /// [`probe_jar`]: a selected linked Mixin, as from a nested or sibling
     /// mod jar. `None` without a JDK to compile the fixture.
     fn linked_session(target: &str, head: &str, body: &str) -> Option<HostSession> {
-        let linked = probe_jar(target, head, body)?;
+        let host = StdHost::with_counted_history();
+        Some(session_linking(&probe_jar(target, head, body)?, host))
+    }
+
+    fn session_linking(linked: &NativeJar, mut host: StdHost) -> HostSession {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
@@ -1342,13 +1358,8 @@ mod tests {
         zip.write_all(br#"{"schemaVersion":1,"id":"primary","version":"1.0"}"#)
             .unwrap();
         let primary = NativeJar::from_bytes(&zip.finish().unwrap().into_inner()).unwrap();
-        let mut host = StdHost::with_counted_history();
-        host.link_jar("probe", &linked).unwrap();
-        Some(HostSession::new(
-            primary,
-            host,
-            std::sync::Arc::new(Routes::default()),
-        ))
+        host.link_jar("probe", linked).unwrap();
+        HostSession::new(primary, host, std::sync::Arc::new(Routes::default()))
     }
 
     /// Block hooks for one Mixin body on Block.
@@ -2106,8 +2117,11 @@ mod tests {
     /// Which of `getBlock`, `isAir` and `Blocks.X.defaultBlockState()` a Mixin
     /// with `body` on `target` hooks. `None` without a JDK.
     fn hooked_answers(target: &str, body: &str) -> Option<[bool; 3]> {
-        let mut session = probe_session(target, body)?;
-        let ctx = session.enter();
+        Some(answers_hooked(&probe_session(target, body)?.enter()))
+    }
+
+    /// [`hooked_answers`] of a session.
+    fn answers_hooked(ctx: &HostContext<'_, '_>) -> [bool; 3] {
         let hooked = |owner: &str, name: &str, descriptor: &str, key: &str| {
             let receiver = crate::game_object::server_value(key.into());
             let r = MethodRef {
@@ -2119,7 +2133,7 @@ mod tests {
             ctx.block_state_answer_hooked(&r, &receiver)
         };
         let state = "game/default-block-state/minecraft:stone";
-        Some([
+        [
             hooked(
                 STATE,
                 "getBlock",
@@ -2133,7 +2147,7 @@ mod tests {
                 &format!("(){STATE_DESC}"),
                 "game/block/minecraft:stone",
             ),
-        ])
+        ]
     }
 
     /// Follow-up review P2-3: `BlockStateBase.<init>` copies `isAir` from a
@@ -2488,6 +2502,94 @@ mod tests {
         }
     }
 
+    /// P1b graphs review P1-1: every block rule judges the launch's own Mixin
+    /// selection. The Mixin here is one the runtime's index leaves out (a
+    /// `client` entry on a server, as a config plugin Decaf can't run leaves
+    /// ferritecore's `FastMapStateHolderMixin`), and only the decisions real
+    /// Mixin hands over list it.
+    #[test]
+    fn a_mixin_only_the_launchs_selection_lists_is_judged() {
+        use crate::{GameMixins, LaunchMixinDecisions, Selection};
+        const TARGET: &str = "net.minecraft.world.level.block.state.StateHolder";
+        // What each rule says of a StateHolder Mixin with a handler on `methods`:
+        // whether a block's graph counts, the three answers from a block id, and
+        // whether the class is not proved to declare what vanilla's does.
+        let judged = |methods: &str, launch: &GameMixins, decisions: Option<&str>| {
+            let body = format!(
+                "@Inject(method = {{ {methods} }}, at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) {{ }}"
+            );
+            let jar = probe_jar_listed("client", "StateHolder", "", &body)?;
+            let host = StdHost::with_counted_history().with_environment_type("SERVER");
+            let mut session = session_linking(&jar, host);
+            session.host_mut().install_game_mixins(launch.clone());
+            if let Some(row) = decisions {
+                let rows: Vec<String> = Some(format!("demo.Probe\t{row}"))
+                    .filter(|_| !row.is_empty())
+                    .into_iter()
+                    .collect();
+                session.follow_launch_mixin_decisions(LaunchMixinDecisions::parse(&rows).unwrap());
+            }
+            let mut ctx = session.enter();
+            let verified = ctx.state_mixins_verified(&TARGET.replace('.', "/"));
+            let answers = answers_hooked(&ctx);
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let graph = ctx.block_hooks(&ctor, &[]).unwrap().graph;
+            Some((graph, answers, !verified))
+        };
+        let (known, uncertain) = (format!("1\t{TARGET}"), "0\t-");
+        let selected = GameMixins::Selected(std::sync::Arc::new(Selection::build(
+            &Default::default(),
+            Vec::new(),
+            &|_| None,
+        )));
+        let state = "\"getBlock\", \"isAir\"";
+        // No launch: the runtime's own index, which does not list it.
+        let Some(alone) = judged(state, &GameMixins::Absent, None) else {
+            return;
+        };
+        let clear = (false, [false; 3], false);
+        assert_eq!(alone, clear);
+        // Not handed over yet: everything counts.
+        let unknown = Some((true, [true; 3], true));
+        assert_eq!(judged(state, &GameMixins::Pending, None), unknown);
+        assert_eq!(judged(state, &GameMixins::Pending, Some(&known)), unknown);
+        assert_eq!(judged(state, &selected, None), unknown);
+        // Applied, or not known to be: judged by what it does.
+        let hooked = Some((true, [true, true, false], true));
+        assert_eq!(judged(state, &selected, Some(&known)), hooked);
+        assert_eq!(judged(state, &selected, Some(uncertain)), hooked);
+        // Harmless whether or not it applies, and declined, for the first two
+        // rules. The third accepts only the handlers it lists.
+        let harmless = Some((false, [false; 3], true));
+        assert_eq!(judged("\"getValues\"", &selected, Some(&known)), harmless);
+        assert_eq!(
+            judged("\"getValues\"", &selected, Some(uncertain)),
+            harmless
+        );
+        assert_eq!(judged(state, &selected, Some("1\t")), Some(clear));
+        // No plugin decided anything: the index is the selection.
+        assert_eq!(judged(state, &selected, Some("")), Some(clear));
+    }
+
+    /// An answer asked for before the selection is handed over is not kept.
+    #[test]
+    fn a_pending_selection_is_asked_again() {
+        use crate::{GameMixins, LaunchMixinDecisions};
+        let Some(mut session) = probe_session("StateHolder", "") else {
+            return;
+        };
+        session.host_mut().install_game_mixins(GameMixins::Pending);
+        assert_eq!(answers_hooked(&session.enter()), [true; 3]);
+        session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+        session.host_mut().install_game_mixins(GameMixins::Absent);
+        assert_eq!(answers_hooked(&session.enter()), [false; 3]);
+    }
+
     /// Follow-up review P2-6: both rules excuse unknown calls because all code
     /// merged into the class was read, so merged code the walk had to leave
     /// unread is no proof: a class nested in the Mixin that the jar lacks
@@ -2624,6 +2726,7 @@ mod tests {
                 "StateHolder",
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"propertyKeys\") public abstract net.minecraft.world.level.block.state.properties.Property<?>[] keys();",
             )?;
+            session.follow_launch_mixin_decisions(crate::LaunchMixinDecisions::default());
             let mut ctx = session.enter();
             if let Some(scan) = scan {
                 let runtime = std::collections::BTreeMap::from([(
@@ -2633,7 +2736,7 @@ mod tests {
                     ]),
                 )]);
                 let mut selection =
-                    Selection::build(Vec::new(), &runtime, &|name| ctx.runtime.class(name));
+                    Selection::build(&runtime, Vec::new(), &|name| ctx.runtime.class(name));
                 let accessors = selection.array_accessors();
                 assert_eq!(accessors.len(), 1);
                 assert_eq!(accessors[0].array(), Some(KEYS));
