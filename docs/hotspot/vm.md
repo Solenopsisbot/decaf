@@ -124,10 +124,14 @@ ordered classpath, canonical jar paths, timestamps and SHA-256 of every jar. A f
 on local Unix filesystems, device, inode, size, nanosecond mtime, nanosecond ctime and birth
 time where the filesystem records one, plus a SHA-256 of the file's first and last 64 KiB (read
 again after hashing). On Windows the identity fields are volume serial, file ID, size,
-last-write time and change time, with the same end sample. The sample is there because the
-identity alone repeats when an inode is reused for a same-size file within one timestamp tick
-(`file_digest.rs` module docs). The facts cache keys its digests the same way. If the
-filesystem cannot supply that identity, the selector hashes the bytes.
+last-write time and change time, with the same end sample. A record is stored only when the
+file's change time is at least 2 s older than the moment hashing began (git's racy-index rule).
+That rule is what keeps a record sound: the identity alone repeats when an inode is reused for a
+same-size file, or a file is rewritten in place, within one timestamp tick, and the end sample
+does not cover a jar's whole central directory or a facts file's member rows. A file changed in
+the last 2 s is hashed in full until it ages (`file_digest.rs` module docs). The facts cache
+keys its digests the same way. If the filesystem cannot supply that identity or a change time,
+the selector hashes the bytes.
 A changed identity triggers a fresh hash, including when a replacement preserves size and
 mtime. The same check applies to archive bytes. Deterministic manifest Class-Path refusals
 are cached by the complete key. Transient I/O and training failures can retry. A new

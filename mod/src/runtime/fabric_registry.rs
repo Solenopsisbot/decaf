@@ -17,6 +17,15 @@
 use super::*;
 
 pub(crate) const BUILDER: &str = "net/fabricmc/fabric/api/event/registry/FabricRegistryBuilder";
+/// w1220 P5: the `registry_add_hooks` entry for a registry whose id could not be read.
+/// Not a valid registry id (no `:`), so no real registry can collide with it.
+const ANY_REGISTRY_HOOKS: &str = "*";
+/// The registry ids "Registration effects" below names.
+const ROOT: &str = "minecraft:root";
+const BLOCK: &str = "minecraft:block";
+const FLUID: &str = "minecraft:fluid";
+const ITEM: &str = "minecraft:item";
+const MENU: &str = "minecraft:menu";
 
 /// A fresh non-defaulted MappedRegistry, the key it stores and the
 /// RegistryBootstrap captured by BuiltInRegistries.LOADERS. The pinned
@@ -58,13 +67,64 @@ impl StdHost {
     pub(crate) fn expose_registry_hooks(&mut self, registry: &Value) {
         if host_registry::is_root_registry(registry) {
             self.root_add_hooks_exposed = true;
-        } else if let Some(row) = self
+            return;
+        }
+        // w1220 P5: by id, for every non-root registry, simple or built in. Two registries
+        // that share an id share the entry: more registrations are treated as listened to,
+        // never fewer. A registry with no readable id exposes the hooks of every registry.
+        self.registry_add_hooks.insert(
+            host_registry::registry_id(registry)
+                .unwrap_or(ANY_REGISTRY_HOOKS)
+                .to_owned(),
+        );
+        if let Some(row) = self
             .simple_registries
             .iter_mut()
             .find(|r| r.registry == *registry)
         {
             row.add_hooks_exposed = true;
         }
+    }
+
+    /// w1220 P5: whether a Fabric entry-added listener may be registered on the registry with
+    /// id `registry`: its event (or one of a registry whose id could not be read) escaped to
+    /// Java. Real Fabric calls every such listener inside `Registry.register`, and the host
+    /// never runs them, so an answered registration there has effects nobody proved.
+    /// The root registry's event is tracked apart ([`Self::expose_registry_hooks`]).
+    pub fn registry_add_hooks_exposed(&self, registry: &str) -> bool {
+        (registry == ROOT && self.root_add_hooks_exposed)
+            || self.registry_add_hooks.contains(registry)
+            || self.registry_add_hooks.contains(ANY_REGISTRY_HOOKS)
+    }
+
+    /// w1220 P5: [`Self::registry_register`]'s declaration omissions so far
+    /// ([`Self::count_declaration_omission`]).
+    pub fn declaration_omission_count(&self) -> u64 {
+        self.declaration_omissions
+    }
+
+    /// w1220 P5: the embedder marks the file root for every registration whose Fabric effects
+    /// it cannot prove (decaf-hotspot's `bridge/registration_effects.rs`). From now on a
+    /// registration that counted only declaration omissions leaves the epoch to it
+    /// ([`Host::declaration_omissions_only`]).
+    pub fn enforce_registration_effects(&mut self) {
+        self.registration_effects_enforced = true;
+        // w1220 P5 review: the same embedder answers for what selected Mixins hook.
+        self.enforce_game_mixin_hooks();
+    }
+
+    /// Whether the real Fabric Loader selected this launch's mods
+    /// ([`Self::with_real_fabric_selection`]).
+    pub fn real_fabric_selection_active(&self) -> bool {
+        self.real_fabric_selection
+    }
+
+    /// w1220 P5: count `key` as a declaration omission. `registry_register` calls this only
+    /// once the registration is modelled and recorded: what is missing is part of the typed
+    /// declaration exported to the loader, never Java that did not run in this session.
+    pub(crate) fn count_declaration_omission(&mut self, key: &str) {
+        self.unknown_host_calls.count(key);
+        self.declaration_omissions += 1;
     }
 
     #[cfg(test)]
@@ -373,6 +433,127 @@ pub(crate) fn instance_call(
             Some(Ok(registry))
         }
         _ => None,
+    }
+}
+
+// # Registration effects (w1220 P5 stage 1)
+//
+// In real Fabric 0.168 (registry-sync 8.0.7) `MappedRegistry.register` does more than write the
+// registry. `MappedRegistryMixin.set` binds the holder, calls every entry-added listener of that
+// registry synchronously (`fabric_addObjectEvent.invoker().onEntryAdded(..)`), then `onChange`.
+// The listeners present before the first mod entrypoint (all five classes are initialized
+// before the first Fabric API `main` entrypoint, decaf-hotspot's
+// `data/fabric-api-preinit-26.3.txt`) are:
+//
+// | Registry | Listener | What it runs (javap, registry-sync 8.0.7 and the 26.3 server) |
+// |---|---|---|
+// | every one | `MappedRegistryMixin.init`'s alias check | `aliases.containsKey(id)`, an IAE when it is an alias. In memory. |
+// | `minecraft:block` | `BlocksMixin.initShapeCache` (`Blocks.<clinit>` TAIL) | `BlockState.initCache()` on every state: `getFluidState`, `isRandomlyTicking`, `hasDynamicShape`, `getOcclusionShape`, `propagatesSkylightDown`, `getLightDampening` and the shape cache, dispatched on the block's own class, which a mod can override. |
+// | `minecraft:block`, `minecraft:fluid` | `StateIdTracker` (`BootstrapMixin`) | adds the states to `BLOCK_STATE_REGISTRY` / `FLUID_STATE_REGISTRY` through the state definition. |
+// | `minecraft:item` | `BlockItemTracker` (`BootstrapMixin`) | `if (item instanceof BlockItem) item.registerBlocks(Item.BY_BLOCK, item)`, a public method a mod can override. |
+// | `minecraft:menu` | fabric-menu-api-v1 `Networking#onInitialize`'s listener (from that `main` entrypoint on) | `ExtendedMenuType#getStreamCodec` on each extended menu type, a method a mod can override (w1220 P5 review, P2-3). |
+//
+// `onChange` reads `RegistrySyncManager.postBootstrap`, `RegistryAttributeHolder` and writes a
+// debug line, in memory. A mod can add listeners through `RegistryEntryAddedCallback.event` or
+// `allEntries`; the host notes when that event escapes (`StdHost::registry_add_hooks_exposed`).
+//
+// The registration itself also runs `Registry.register*`, `MappedRegistry.register`,
+// `Holder$Reference.bindValue` and what they call. A selected game-target Mixin on any of them
+// (supermartijn642corelib's `MappedRegistryMixin`, or, for the item proof, one on `Item` /
+// `BlockItem`) runs code inside every registration, and the host runs none of it (w1220 P5
+// review, P1-3). Nothing at run time knows that closure, so no registration is proven inert, and
+// no omission-only count is exempt, unless the embedder settled the Mixin changes and they
+// target no game class at all (`game_mixin_hooks.rs`); `?` and an unsettled selection veto both.
+//
+// The host answers a registration by recording it. It never runs these listeners. That was
+// harmless while the file root was unknown from JVM opening; with decaf-hotspot's declared
+// launch it is known, so on a host whose embedder enforces registration effects
+// (`StdHost::enforce_registration_effects`) every recorded registration whose listener effects
+// are not proven file-inert sets the epoch, with the member whose dispatch recorded it as the
+// cause and nothing counted. The runtime asks after every dispatched call, before the next
+// instruction (`Runtime::finish_invoke_dispatch`, `taint_thrown_call`). The embedder asks
+// again after every call it answers without the interpreter, and before it lends the session's
+// files to anything (`HostContext::account_pending_registration_effects`). Proven inert:
+//
+// - a registration into a registry other than block, fluid, item and menu whose event never
+//   escaped: only the alias check and `onChange` run;
+// - an item the embedder's JVM proved is not a `BlockItem` (`StdHost::prove_non_block_items`),
+//   in an item registry whose event never escaped: `BlockItemTracker` returns at its
+//   `instanceof`.
+//
+// Every block, fluid and menu registration, every other item, every registration into a registry
+// whose event escaped, and every registration on a launch the real Fabric Loader did not select
+// (the table is registry-sync's; NeoForge's registry callbacks are another set) sets it.
+// Narrowing those is stage 2 (class-hierarchy dispatch over the declared jars).
+
+impl StdHost {
+    /// w1220 P5: whether real Fabric's entry-added listeners for `entry` are proven file-inert
+    /// ("Registration effects" above).
+    fn registration_listeners_inert(&self, entry: &RegistryEntry) -> bool {
+        if !self.real_fabric_selection
+            || self.registry_add_hooks_exposed(&entry.registry)
+            || !self.game_mixin_free()
+        {
+            return false;
+        }
+        match entry.registry.as_str() {
+            // Menu: fabric-menu-api's listener calls mod-overridable code once its entrypoint
+            // has run, and the host does not track when that is.
+            BLOCK | FLUID | MENU => false,
+            ITEM => self.non_block_items.contains(&entry.value),
+            _ => true,
+        }
+    }
+
+    /// w1220 P5: whether any registration recorded since the last answer has listener effects
+    /// nobody proved file-inert. Answers each registration once; `false` on a host whose
+    /// embedder does not enforce registration effects, which has no such rule.
+    pub(crate) fn unproven_registration_effects(&mut self) -> bool {
+        let recorded = self.registrations.len();
+        // No row is ever removed today. Should one be, the rows past the shorter table are
+        // still new to this answer.
+        let from = self.accounted_registrations.min(recorded);
+        // w1220 P5 review (P1-2): rows recorded before enforcement stay unanswered, so the
+        // first enforced answer judges them too (a bootstrap injector's registrations).
+        // w1220 P5 review (P1-1): the bootstrap pass's rows wait for the embedder's Mixin
+        // selection, which real Fabric runs before them (`game_mixin_hooks.rs`).
+        if !self.registration_effects_enforced || self.awaiting_selection {
+            return false;
+        }
+        if from == recorded {
+            self.accounted_registrations = recorded;
+            return false;
+        }
+        let unproven = self.registrations[from..]
+            .iter()
+            .any(|entry| !self.registration_listeners_inert(entry));
+        self.accounted_registrations = recorded;
+        unproven
+    }
+
+    /// w1220 P5: `items` are values of the call the embedder is about to dispatch whose Java
+    /// objects its JVM showed are not a `BlockItem` (the object's own class hierarchy, the
+    /// question `BlockItemTracker`'s `instanceof` asks). They stay
+    /// proven until [`Self::clear_non_block_items`], which the embedder calls when the call
+    /// has returned, whatever it answered.
+    pub fn prove_non_block_items(&mut self, items: Vec<Value>) {
+        self.non_block_items = items;
+    }
+
+    /// w1220 P5: ends [`Self::prove_non_block_items`].
+    pub fn clear_non_block_items(&mut self) {
+        self.non_block_items.clear();
+    }
+}
+
+impl<H: Host> Runtime<'_, H> {
+    /// w1220 P5: set the file epoch, with `cause` the member whose dispatch recorded them, when
+    /// a registration recorded since the last answer has unproven listener effects
+    /// ("Registration effects" above). Nothing is counted: the answer stays what it was.
+    pub(crate) fn account_registration_effects(&mut self, cause: &MethodRef) {
+        if self.host.take_unproven_registration_effects() {
+            self.io_set_epoch(cause, OperandTier::Other);
+        }
     }
 }
 

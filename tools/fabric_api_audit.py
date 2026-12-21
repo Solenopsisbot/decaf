@@ -191,6 +191,7 @@ def read_class(data):
     off = skip_members(off, methods)
     class_anns = []
     bootstrap = []
+    handles = []
     na = struct.unpack_from(">H", data, off)[0]
     off += 2
     for _ in range(na):
@@ -201,6 +202,7 @@ def read_class(data):
             class_anns += annotations(body, pool)
         elif name == "BootstrapMethods":
             bootstrap = bootstrap_methods(body, pool)
+            handles = bootstrap_handles(body, pool)
         off += 6 + al
     out = {"name": pool.cls(this), "super": pool.cls(sup) if sup else None, "interfaces": ifs,
            "access": access, "methods": {}, "mixin": mixin_targets(class_anns)}
@@ -208,6 +210,8 @@ def read_class(data):
         refs = scan(code, pool) if code else None
         if refs:
             # A lambda's body: the indy's bootstrap names the implementation method.
+            # w1220 P5: and, for the game file-effect proofs, the bootstrap method each indy names.
+            refs["indy_bootstrap"] = [handles[b] if b < len(handles) else None for b, _, _ in refs["indy"]]
             refs["indy"] = [(nm2, d2, bootstrap[b] if b < len(bootstrap) else None) for b, nm2, d2 in refs["indy"]]
         m = {"name": nm, "desc": d, "access": acc, "refs": refs}
         if out["mixin"]:
@@ -239,6 +243,23 @@ def bootstrap_methods(body, pool):
                 kind, ref = pool.e[a][1]
                 impl = pool.ref(ref)
         out.append(impl)
+    return out
+
+
+def bootstrap_handles(body, pool):
+    """w1220 P5: for each bootstrap method, its method handle as (reference kind, owner, name,
+    descriptor), or None when the constant is not a method handle."""
+    n = struct.unpack_from(">H", body, 0)[0]
+    off = 2
+    out = []
+    for _ in range(n):
+        mh, na = struct.unpack_from(">HH", body, off)
+        off += 4 + 2 * na
+        handle = None
+        if pool.e[mh][0] == 15:
+            kind, ref = pool.e[mh][1]
+            handle = (kind,) + pool.ref(ref)
+        out.append(handle)
     return out
 
 

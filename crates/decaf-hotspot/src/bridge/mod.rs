@@ -24,6 +24,7 @@ mod block_states;
 mod chat_values;
 mod colors;
 mod component_fields;
+mod effect_proofs;
 mod entity_data;
 mod equipment;
 mod fabric_attachment;
@@ -32,6 +33,7 @@ mod handles;
 mod item_values;
 mod lanes;
 pub mod owner_shutdown;
+mod registration_effects;
 mod root_stream;
 mod routes;
 mod server_objects;
@@ -1460,6 +1462,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
     *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) = fast_routes(&state.routes);
+    registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
@@ -2269,6 +2272,10 @@ impl State {
             raw_component_builders: HashSet::new(),
             facts: Arc::clone(&facts),
         };
+        // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
+        // (`registration_effects.rs`), so the host may leave declaration omissions to it.
+        let mut host = host;
+        host.enforce_registration_effects();
         backend.open_session(host, Arc::default(), routes.len());
         let loader_exact = crate::loader::exact::loader_exact_shims_present(&facts);
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -6789,13 +6796,8 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
-        self.ensure_models_bound()?;
-        let route = Arc::clone(self.route(id)?);
-        if kind.is_some_and(|kind| kind != route.kind)
-            || (kind.is_none() && !matches!(route.kind, RouteKind::Static | RouteKind::Virtual))
-        {
-            return Err(Fail::Refuse("route kind does not match the shim".into()));
-        }
+        // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
+        let route = self.enter_boxed_route(id, kind)?;
         if route.member.owner == STRING_REPRESENTABLE
             && route.member.name == "fromEnum"
             && (!recv.is_null()
@@ -7155,19 +7157,23 @@ impl State {
             None
         };
         let arrays = self.boxed_arrays(env, &route, &args)?;
-        let answer = if route.simple_registry_factory()
-            && let Some(value) = self.register_simple(env, &args)?
-        {
-            value
-        } else {
-            self.backend.dispatch_checked(
-                &route,
-                receiver.as_ref(),
-                &args,
-                &arrays,
-                literal_rule,
-            )?
+        // w1220 P5: which arguments the JVM proves are no `BlockItem`, for this call only.
+        self.prove_registered_items(env, &route, raw_arguments, &args)?;
+        // Either answer, `Err` included, reaches the clear below before `?` leaves.
+        let answer: Result<Value, Fail> = 'answer: {
+            if route.simple_registry_factory() {
+                match self.register_simple(env, &args) {
+                    Ok(Some(value)) => break 'answer Ok(value),
+                    Ok(None) => {}
+                    Err(error) => break 'answer Err(error),
+                }
+            }
+            self.backend
+                .dispatch_checked(&route, receiver.as_ref(), &args, &arrays, literal_rule)
         };
+        self.backend.host().clear_non_block_items();
+        self.backend.account_registration_effects(&route);
+        let answer = answer?;
         if block_entities::constructor(&route)
             && let Some(product) = &receiver
             && let Some(array) = boxed
@@ -7762,6 +7768,9 @@ impl Backend {
     /// H6 (docs/hotspot/sandbox.md, "File streams"): the session's model context, for the
     /// sandbox's JDK file streams, whose state lives in the session's runtime.
     pub fn model_context(&mut self) -> hotspot_api::HostContext<'_, 'static> {
+        // w1220 P5: a registration no dispatch accounted sets the epoch before the sandbox
+        // can observe a file through this context (`registration_effects.rs`).
+        self.settle_registration_effects();
         self.session().enter()
     }
 
@@ -7777,6 +7786,7 @@ impl Backend {
     /// H6: the host with the session's virtual files published to it, for the sandbox's
     /// whole-file `Files`/`File` models, which run in a runtime of their own.
     pub fn with_host_io<R>(&mut self, f: impl FnOnce(&mut StdHost) -> R) -> Result<R, NativeError> {
+        self.settle_registration_effects();
         self.session().with_host_io(f)
     }
 
@@ -7819,6 +7829,8 @@ impl Backend {
         arrays: &[(usize, String, Vec<Value>)],
         literal_rule: bool,
     ) -> Result<Value, Fail> {
+        // w1220 P5: what an earlier path recorded is accounted before this call can observe.
+        self.settle_registration_effects();
         // #705: a placeholder receiver is a use. Every instruction that uses a receiver
         // refuses it before it dispatches (`invoke_host_instance`, `HostContext::call`), so
         // nothing runs and nothing more is counted. The refusal names the producing call.
@@ -7977,9 +7989,8 @@ impl Backend {
             ) && receiver.is_some_and(|v| self.host().owns_jvm_definition(v)))
         {
             self.host_calls += 1;
-            self.model_context()
-                .record_unknown_host_call(r)
-                .map_err(native_fail)?;
+            // w1220 P5 stage 2: under the game file-effect proofs (`effect_proofs.rs`).
+            self.record_counted_member(r)?;
             return Err(Fail::Counted);
         }
         // Only FluidStorage's real initializer may publish this field.
@@ -8031,6 +8042,7 @@ impl Backend {
             return Err(Fail::Counted);
         }
         let counted_before = self.host().unknown_host_call_count();
+        let omissions_before = self.host().declaration_omission_count();
         // Loader's erased bridge casts to Version. The generated shim forwards directly.
         // If the host counted an unproven operand, refuse its neutral primitive result
         // on both transports. A counted raw call must never look like a false test.
@@ -8094,6 +8106,10 @@ impl Backend {
             }
             _ => self.invoke(route, receiver, args, arrays),
         };
+        // w1220 P5: Fabric's entry-added listeners for what this call registered.
+        self.account_registration_effects(route);
+        // w1220 P5 review: Mixin handlers the answer skipped.
+        self.note_game_mixin_hooked_answer(route, &result, counted_before);
         // Review round 7 (F5, non-blocking 6): a call the host answered directly (not
         // through the model session, whose runtime notes its own counted calls) that counted
         // something sets the io epoch, as every counted call does unless it is file-inert.
@@ -8109,6 +8125,13 @@ impl Backend {
                 self.host().unknown_host_call_count() == counted_before + 1
                     && self.host().counted_unknown_method_calls(r) == n + 1
             })
+            && !self.omission_only_registration(
+                route,
+                args,
+                &result,
+                counted_before,
+                omissions_before,
+            )
         {
             self.session()
                 .enter()
@@ -11433,7 +11456,17 @@ extern "system" fn call<'l>(
         && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
         && !SESSION_POISONED.load(Ordering::Acquire)
     {
-        match fast_route(id) {
+        // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
+        // borrow the state, the call takes its route and meets what any other native meets.
+        let fast = fast_route(id).filter(|_| {
+            !registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire)
+                || access(|s| {
+                    s.note_fast_route_entry(id);
+                    Ok(())
+                })
+                .is_ok()
+        });
+        match fast {
             Some(Fast::UtilMake { consumer }) => return util_make(&mut env, &args, consumer),
             Some(Fast::MapOrDefault) => {
                 return decaf_hotspot::native::boundary(&mut env, std::ptr::null_mut(), |env| {
@@ -12043,6 +12076,8 @@ extern "system" fn pack_component<'l>(
             };
             // Both packVersion and its component accessor were modelled.
             s.backend.host_calls += 2;
+            s.backend
+                .note_hooked_members(registration_effects::PACK_COMPONENT_MEMBERS);
             Ok(if minor != 0 { sub } else { major })
         },
     )

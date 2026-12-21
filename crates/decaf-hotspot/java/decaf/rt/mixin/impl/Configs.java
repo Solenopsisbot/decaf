@@ -250,8 +250,9 @@ final class Configs {
                 // the compatibility level changes how Mixin applies injectors.
                 // A supported static accessor needs Mixin's real selection and
                 // coprocessor even though the target itself stays in the parent.
+                // The loader's Owners decides per side (P8: one is selected on a server).
                 if (compat >= 0 && (weaves(name, applies)
-                        || (applies && client && owners.shimAccessor(modId, path, name)))) {
+                        || (applies && owners.shimAccessor(modId, path, name)))) {
                     kept.add(entry);
                     if (applies) {
                         keptHere++;

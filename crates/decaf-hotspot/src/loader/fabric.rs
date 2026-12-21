@@ -1628,6 +1628,13 @@ fn resolve(
         return Err(Refusal::at("discover", format!("no {kind} entrypoint")));
     }
     steps.mark("decisions");
+    let root_unknown_before_bootstrap = host.io_file_unknown("/");
+    // w1220 P5 stage 2: the first-mark ladder records the pass's attempts under slot
+    // `bootstrap` (each counted callback, by name). The epoch they set is held until open
+    // (below), where the ladder records it again under slot `open`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::enable("bootstrap");
+    }
     let bootstrap_failures = run_selected_bootstrap_injectors(
         &mut [BootstrapUnit {
             runner: primary,
@@ -1640,7 +1647,16 @@ fn resolve(
     // the checks add came from interpreted config plugins, which the real Mixin reruns in
     // the JVM itself (see `plugin_counted`).
     let bootstrap_state = host.persistent_class_state_shared().1;
+    // w1220 P5 review (P1-1): real Fabric runs these callbacks in `Bootstrap.bootStrap()`,
+    // after the config plugins and Mixin selection below: the file epoch the pass set waits
+    // until selection is done (`loader/run.rs` sets it again, cause and all).
+    host.defer_file_epoch_past_selection(root_unknown_before_bootstrap);
     steps.mark("bootstrap");
+    // w1220 P5 re-check 2 (R2-P3-1): what the entrypoint checks' config plugins attempt below
+    // is theirs, not the pass's: the ladder records it under slot `checks`.
+    if config.epoch_ladder {
+        horizon_native_java::epoch_ladder::slot("checks");
+    }
     let mut entries = Vec::new();
     let mut entry_failures = BTreeMap::new();
     // Fileio round 11 (docs/hotspot/sandbox.md, "Config plugins and the file model"): the
