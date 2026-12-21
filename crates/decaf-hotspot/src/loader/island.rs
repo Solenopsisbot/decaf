@@ -269,6 +269,13 @@ mod tests {
         want.push(Some(format!("{:x}", Sha256::digest(&bytes))));
         let memo = dir.path().join("memo");
         std::fs::create_dir(&memo).unwrap();
+        let copy = dir.path().join("decaf-fabric-1-0");
+        std::fs::create_dir(&copy).unwrap();
+        let copy = copy.join("big.jar");
+        std::fs::copy(&big, &copy).unwrap();
+        let copy = vec![copy.to_str().unwrap().to_owned()];
+        // `file_digest` remembers no file changed in the last two seconds (its racy-git rule).
+        std::thread::sleep(std::time::Duration::from_millis(2100));
         for _ in 0..2 {
             assert_eq!(sha256s(Some(&memo), &paths), want);
         }
@@ -281,11 +288,6 @@ mod tests {
         assert_eq!(sha256s(None, &[]), Vec::<Option<String>>::new());
 
         // A per-launch copy is hashed each time and never remembered.
-        let copy = dir.path().join("decaf-fabric-1-0");
-        std::fs::create_dir(&copy).unwrap();
-        let copy = copy.join("big.jar");
-        std::fs::copy(&big, &copy).unwrap();
-        let copy = vec![copy.to_str().unwrap().to_owned()];
         assert_eq!(sha256s(Some(&memo), &copy), want[want.len() - 1..]);
         assert_eq!(std::fs::read_dir(&memo).unwrap().count(), 1);
     }
