@@ -133,6 +133,8 @@ fn unknown_keys_taint_a_sparse_enum_map() {
     refused_with_exact_counts(&fixture, "fmlUnknownKey", config, &[(config, 1)]);
 }
 
+/// `net/minecraft/client/ParticleStatus` is a name 26.3 does not have (its class is
+/// `net/minecraft/server/level/ParticleStatus`), used here on purpose; no model lists it.
 /// The counted `allOf` answers an opaque set (#705); its `size()` refuses.
 #[test]
 fn a_historical_owner_without_real_263_class_files_is_not_a_trusted_universe() {

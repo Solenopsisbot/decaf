@@ -25,6 +25,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ParticleStatus;
 public final class Probe {
   public static String run() {
     Minecraft mc = Minecraft.getInstance();
@@ -40,6 +41,10 @@ public final class Probe {
       +"|"+h.getType()+"|"+h.getType().ordinal()+"|"+h.getLocation()
       +"|"+mc.options.particles().get()+"|"+mc.options.sensitivity().get()
       +"|"+mc.getWindow().getGuiScale();
+  }
+  public static String particles() {
+    ParticleStatus status = Minecraft.getInstance().options.particles().get();
+    return (status == ParticleStatus.ALL)+"|"+(status == ParticleStatus.MINIMAL);
   }
 }
 "#;
@@ -91,6 +96,7 @@ public class LocalPlayer {
     (
         "net/minecraft/client/Options.java",
         r#"package net.minecraft.client;
+import net.minecraft.server.level.ParticleStatus;
 public class Options {
   public OptionInstance<ParticleStatus> particles() { throw new UnsupportedOperationException(); }
   public OptionInstance<Double> sensitivity() { throw new UnsupportedOperationException(); }
@@ -98,8 +104,8 @@ public class Options {
 "#,
     ),
     (
-        "net/minecraft/client/ParticleStatus.java",
-        r#"package net.minecraft.client;
+        "net/minecraft/server/level/ParticleStatus.java",
+        r#"package net.minecraft.server.level;
 public enum ParticleStatus { ALL, DECREASED, MINIMAL }
 "#,
     ),
@@ -315,8 +321,11 @@ fn assert_levels(classpath: &str, name: &str) {
     });
     host.begin_client_frame(snapshot, &[KeyPress::default()]);
     let printed = fixture.text_on(&mut host, "run");
+    // The option's value is the enum's own constant, so a mod's `==` finds it.
+    let particles = fixture.text_on(&mut host, "particles");
     host.end_client_frame();
     assert_eq!(printed, EXPECTED);
+    assert_eq!(particles, "true|false");
     assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
 }
 
