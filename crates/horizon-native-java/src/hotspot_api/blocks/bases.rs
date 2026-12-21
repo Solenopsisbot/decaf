@@ -348,7 +348,8 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
     };
     summary.members.iter().all(|member| {
         let effects = &member.effects;
-        if effects.writes.iter().any(target_field)
+        if effects.cut
+            || effects.writes.iter().any(target_field)
             || (effects.array_stores && effects.reads.iter().any(target_field))
         {
             return false;
@@ -418,4 +419,42 @@ pub(super) fn fields(host: &StdHost, mixed: Mixed<'_>, base: &Base) -> Option<Ve
             (value == expected).then_some(PropertySource::Captured(value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mixin_handlers::{Effects, MemberSummary, MixinSummary, Point, Role, Selector};
+
+    /// A handler whose closure was cut short may store to the target past the
+    /// cap, so the class's values are not kept on the stores it names.
+    #[test]
+    fn a_cut_closure_keeps_no_property_value() {
+        let summary = |cut: bool| MixinSummary {
+            mixin: "demo/M".into(),
+            targets: vec!["net/minecraft/T".into()],
+            interfaces: Vec::new(),
+            added_fields: Vec::new(),
+            mutable: Vec::new(),
+            members: vec![MemberSummary {
+                name: "h".into(),
+                descriptor: "()V".into(),
+                access: 0,
+                role: Role::Injector("Inject".into()),
+                selectors: vec![Selector::Exact {
+                    name: "tick".into(),
+                    descriptor: None,
+                }],
+                points: vec![Point::Head],
+                cancellable: false,
+                effects: Effects {
+                    reflection: ["java/lang/Class#getDeclaredField".to_owned()].into(),
+                    cut,
+                    ..Effects::default()
+                },
+            }],
+            opaque: None,
+        };
+        assert!(super::keeps_property_values(&summary(false)));
+        assert!(!super::keeps_property_values(&summary(true)));
+    }
 }

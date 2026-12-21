@@ -795,7 +795,9 @@ fn keeps_with_own_fields(s: &MixinSummary, statics_unshadowed: bool, reach: &Cli
     };
     s.members.iter().all(|member| {
         let e = &member.effects;
-        if e.writes.iter().any(target_field) || (e.array_stores && e.reads.iter().any(target_field))
+        if e.cut
+            || e.writes.iter().any(target_field)
+            || (e.array_stores && e.reads.iter().any(target_field))
         {
             return false;
         }
@@ -1702,6 +1704,41 @@ mod tests {
             })
             .unwrap();
         (value, host.unknown_host_call_count() - before)
+    }
+
+    /// A handler whose closure was cut short may store to the target past the cap, so the rule
+    /// does not keep the class's statics on the stores it names.
+    #[test]
+    fn a_cut_closure_keeps_no_static() {
+        use crate::runtime::mixin_handlers::Effects;
+        let summary = |cut: bool| MixinSummary {
+            mixin: "demo/M".into(),
+            targets: vec!["net/minecraft/T".into()],
+            interfaces: Vec::new(),
+            added_fields: Vec::new(),
+            mutable: Vec::new(),
+            members: vec![MemberSummary {
+                name: "h".into(),
+                descriptor: "()V".into(),
+                access: 0,
+                role: Role::Injector("Inject".into()),
+                selectors: vec![Selector::Exact {
+                    name: "tick".into(),
+                    descriptor: None,
+                }],
+                points: vec![Point::Head],
+                cancellable: false,
+                effects: Effects {
+                    reflection: ["java/lang/Class#getDeclaredField".to_owned()].into(),
+                    cut,
+                    ..Effects::default()
+                },
+            }],
+            opaque: None,
+        };
+        let reach = ClinitReach::pinned(&[], false);
+        assert!(keeps_with_own_fields(&summary(false), true, &reach));
+        assert!(!keeps_with_own_fields(&summary(true), true, &reach));
     }
 
     #[test]
