@@ -6793,6 +6793,22 @@ impl StdHost {
         self.launch_mixin_generation
     }
 
+    /// M1 (docs/hotspot/mixin.md, "The host's index"): link the classes and Mixin configs of the
+    /// launch's first jar, which seeded this host and is linked nowhere else. An embedding VM's
+    /// model session runs over an empty jar, so without this its Mixin index misses every mixin
+    /// of that one mod. Its resources, services and mod entry are already the host's own. Answers
+    /// how many classes it added; a jar with no Mixin config is left alone.
+    pub fn link_first_jars_mixins(
+        &mut self,
+        id: impl Into<String>,
+        jar: &NativeJar,
+    ) -> Result<usize, NativeError> {
+        if jar.mixin_configs().is_empty() {
+            return Ok(0);
+        }
+        Arc::make_mut(&mut self.linked_classes).link_jar_parts(id, jar, None)
+    }
+
     /// Scale-2: [`LinkedClassTable::make_dormant`] on this host's linked classes. Call it when
     /// the interpreter's own work over the pack is done and another engine runs the bytecode.
     pub fn make_linked_classes_dormant(&mut self) -> usize {
@@ -25568,10 +25584,23 @@ impl LinkedClassTable {
         jar: &NativeJar,
         use_jar_markers: bool,
     ) -> Result<usize, NativeError> {
+        self.link_jar_parts(id, jar, Some(use_jar_markers))
+    }
+
+    /// [`Self::link_jar_with_markers`]; `resources` `None` links the classes and Mixin configs
+    /// only, for a jar whose resources and services are held elsewhere.
+    fn link_jar_parts(
+        &mut self,
+        id: impl Into<String>,
+        jar: &NativeJar,
+        resources: Option<bool>,
+    ) -> Result<usize, NativeError> {
         let id = id.into();
         if self.metadata_only {
-            self.link_resources_with_markers(&id, jar, use_jar_markers);
-            self.link_services(jar);
+            if let Some(use_jar_markers) = resources {
+                self.link_resources_with_markers(&id, jar, use_jar_markers);
+                self.link_services(jar);
+            }
             return Ok(0);
         }
         let configs = jar.mixin_configs();
@@ -25659,8 +25688,10 @@ impl LinkedClassTable {
             }
             (added, mixin_classes)
         };
-        self.link_resources_with_markers(&id, jar, use_jar_markers);
-        self.link_services(jar);
+        if let Some(use_jar_markers) = resources {
+            self.link_resources_with_markers(&id, jar, use_jar_markers);
+            self.link_services(jar);
+        }
         if has_configs {
             let has_plugins = configs.iter().any(|c| c.plugin.is_some());
             let (server_plugins, client_plugins) = if has_plugins {
