@@ -358,6 +358,8 @@ const BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
 const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
 /// MixinExtras parameters that can replace a local of the target method.
 const LOCAL_REF: &str = "Lcom/llamalad7/mixinextras/sugar/ref/";
+/// The arguments `@ModifyArgs` hands its handler, each read by index.
+const ARGS_DESC: &str = "Lorg/spongepowered/asm/mixin/injection/invoke/arg/Args;";
 
 /// What decides one answer `events.rs` gives from a block id alone: `getBlock`
 /// and `isAir` on a block state (`block_state_answer` there), and the default
@@ -803,8 +805,11 @@ const PROPERTY_CLASSES: [&str; 4] = [
 ///   too) is non-reflective where it is read, stores no field of the target
 ///   (other than one the Mixin adds) or of another graph class, and reads
 ///   no array field of them: an array it reads it could store into or hand
-///   to code that does. Calls into the game's own methods (`setValue`,
-///   `trySetValue`) keep the game's rules.
+///   to code that does. For the same reason no handler is handed one: an
+///   array parameter (`@ModifyExpressionValue` on the read of
+///   `propertyKeys`), or a MixinExtras `LocalRef` or Mixin's `Args`, which
+///   hold values of any type. Calls into the game's own methods
+///   (`setValue`, `trySetValue`) keep the game's rules.
 /// * A class nested in the Mixin has the merged code's access as a nestmate.
 ///   When the member creates one, the summary's effects include all of its
 ///   methods, so the rules above read those too.
@@ -848,7 +853,15 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
                 .iter()
                 .any(|field| field.descriptor.starts_with('[') && game_field(field))
     };
+    let handed_an_array = |member: &mixin_handlers::MemberSummary| {
+        matches!(member.role, Role::Injector(_))
+            && (member.descriptor.contains(LOCAL_REF)
+                || crate::runtime::descriptor_arguments(&member.descriptor)
+                    .iter()
+                    .any(|argument| argument.starts_with('[') || argument == ARGS_DESC))
+    };
     summary.members.iter().all(|member| match member.role {
+        _ if handed_an_array(member) => false,
         Role::Shadow => true,
         Role::Accessor => {
             let returns = member.descriptor.rsplit(')').next().unwrap_or_default();
@@ -1243,6 +1256,10 @@ mod tests {
         (
             "com/llamalad7/mixinextras/sugar/ref/LocalRef.java",
             "package com.llamalad7.mixinextras.sugar.ref; public interface LocalRef<T> { T get(); void set(T t); }",
+        ),
+        (
+            "com/llamalad7/mixinextras/injector/ModifyExpressionValue.java",
+            "package com.llamalad7.mixinextras.injector; public @interface ModifyExpressionValue { String[] method(); org.spongepowered.asm.mixin.injection.At[] at(); }",
         ),
         (
             "demo/Settings.java",
@@ -2588,6 +2605,53 @@ mod tests {
         session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
         session.host_mut().install_game_mixins(GameMixins::Absent);
         assert_eq!(answers_hooked(&session.enter()), [false; 3]);
+    }
+
+    /// P1b graphs review, P3: a handler can be handed a graph's array, which
+    /// names no field when it is stored into.
+    #[test]
+    fn a_handler_handed_a_graphs_array_counts() {
+        const PROPERTY_ARRAY: &str =
+            "net.minecraft.world.level.block.state.properties.Property<?>[]";
+        const MODIFY: &str = "@com.llamalad7.mixinextras.injector.ModifyExpressionValue(method = \"getValues\", at = @At(\"HEAD\"))";
+        let mut first = true;
+        for (name, body, graph) in [
+            (
+                "stored into",
+                format!("{MODIFY} private {PROPERTY_ARRAY} h({PROPERTY_ARRAY} keys) {{ keys[0] = null; return keys; }}"),
+                true,
+            ),
+            (
+                "handed on",
+                format!("{MODIFY} private {PROPERTY_ARRAY} h({PROPERTY_ARRAY} keys) {{ java.util.Arrays.fill(keys, null); return keys; }}"),
+                true,
+            ),
+            (
+                "from a local",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci, com.llamalad7.mixinextras.sugar.ref.LocalRef<Object[]> keys) { java.util.Arrays.fill(keys.get(), null); }"
+                    .into(),
+                true,
+            ),
+            (
+                "no array",
+                format!("{MODIFY} private Object h(Object value) {{ return value; }}"),
+                false,
+            ),
+        ] {
+            let Some(mut session) = probe_session("StateHolder", &body) else {
+                assert!(first, "{name}: fixture did not compile");
+                return;
+            };
+            first = false;
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let hooks = session.enter().block_hooks(&ctor, &[]).unwrap();
+            assert_eq!(hooks.graph, graph, "{name}");
+        }
     }
 
     /// Follow-up review P2-6: both rules excuse unknown calls because all code
