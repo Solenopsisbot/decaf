@@ -137,7 +137,7 @@ impl<'e, 'j> Classes<'e, 'j> {
             return self.pin(file);
         }
         let started = std::time::Instant::now();
-        let file = match class_file(&mut **self.env.borrow_mut(), name) {
+        let file = match class_file(&mut self.env.borrow_mut(), name) {
             Ok(file) => file,
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
