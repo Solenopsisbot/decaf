@@ -15,24 +15,30 @@
 //! * [`State::island_boxes`] answers `VoxelShape.forAllBoxes` on an island shape: the island
 //!   collects the boxes, and the bridge hands them to the mod's consumer exactly as P9 does for
 //!   a host shape (`voxel_shapes::Call`).
+//! * [`State::island_union`] answers the varargs `Shapes.or(VoxelShape, VoxelShape...)`, whose
+//!   array only `State::shape_union` can read: the route is asked with the array's elements as
+//!   operands, and the island makes its own `VoxelShape[]` of them.
 //!
 //! **Values across the loaders.** An island object reaches the mod as a host handle of kind
 //! `IslandObject` (`fam|slot`, the slot interned by identity in `IslandCalls`, so singletons
 //! keep their identity); its `getClass` counts and `instanceof` answers only for the family's
 //! declared supertypes. An exact `AABB`, the vanilla `Direction` enums and `BooleanOp`'s
-//! constants convert both ways; a host `VoxelShape`, an array, a string, a mod object or any
-//! other value never enters the island (the route counts the call first). Only answers the
+//! constants convert both ways; a host `VoxelShape`, a string, a mod object or any other value
+//! never enters the island (the route counts the call first). An array crosses only for the
+//! varargs `Shapes.or`, one element at a time by the same rules, and only while the woven body
+//! does nothing with it but read its elements (`Island.arrayEntries`): the island's array is a
+//! copy, so a body that kept it or wrote to it would do that to the wrong one. Only answers the
 //! island returned in one of those forms are converted; anything else counts.
 //!
 //! **Failures count, never fall back.** An island abort (an edge, a slice stub, a link error,
 //! an exception, an abort a Mixin handler swallowed) comes back as `COUNTED`, and the call is
-//! recorded as an unknown host call, as `shape_union_gate` records a closed varargs join. No
+//! recorded as an unknown host call, as P9 records a closed varargs join. No
 //! island failure is ever answered by the host's model.
 //!
 //! **The report.** `Bridge.islandReport` (below) records the island's status, key, classes and
 //! open entries in the host once, before any entrypoint; without it every blocked shape call
-//! counts, as on the base. The launch does not build the island yet: it never declares the game
-//! jar's path (the presented install leaves the jar unplaced), so no launch calls it.
+//! counts, as on the base. A launch that declares the player's game jar builds the island, or
+//! takes the one an earlier launch stored (`loader::island`, `LaunchIsland`), and then reports it.
 
 use super::*;
 use horizon_native_java::{
@@ -178,6 +184,44 @@ impl State {
         ))))
     }
 
+    /// The varargs join `Shapes.or(first, rest...)` when the host's shape answers are closed for
+    /// it: the island's own join when the route with every element as an operand is
+    /// [`ShapeRoute::Island`]. Anything else counts: a null array (the real call throws), and one
+    /// element that is no island operand (a host shape, a mod's own shape, a placeholder) counts
+    /// the whole call. A null element goes to the island, whose real body throws or answers.
+    pub(super) fn island_union(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        first: &Value,
+        rest: Option<&[Value]>,
+    ) -> Result<Value, Fail> {
+        let r = &route.member;
+        let Some(rest) = rest.filter(|_| may_answer()) else {
+            return self.island_counted(r);
+        };
+        let operands: Vec<Value> = std::iter::once(first).chain(rest).cloned().collect();
+        if self.backend.model_context().shape_route(r, None, &operands) != ShapeRoute::Island {
+            return self.island_counted(r);
+        }
+        let Some(operands) = union_operands(first, rest) else {
+            return self.island_counted(r);
+        };
+        self.backend.host_calls += 1;
+        match call_island(
+            env,
+            island_call_owner(r),
+            r,
+            KIND_STATIC,
+            -1,
+            &operands,
+            &route.result,
+        )? {
+            Some(value) => Ok(value),
+            None => self.island_counted(r),
+        }
+    }
+
     /// Records island call `r` as an unknown host call and fails it as counted.
     fn island_counted(&mut self, r: &MethodRef) -> Result<Value, Fail> {
         self.backend.host_calls += 1;
@@ -201,7 +245,7 @@ impl State {
 
 /// The island forms of `args`, each matched against its parameter's kind (a primitive takes a
 /// number, a reference takes null, a slot, an `AABB` or a constant); `None` when any has none or
-/// a parameter is an array (no array crosses the loaders).
+/// a parameter is an array (only [`State::island_union`] reads one).
 fn island_operands(route: &Route, args: &[Value]) -> Option<Vec<IslandArg>> {
     if args.len() != route.params.len() {
         return None;
@@ -224,23 +268,29 @@ fn island_operands(route: &Route, args: &[Value]) -> Option<Vec<IslandArg>> {
                 | IslandArg::Slot(_)
                 | IslandArg::Aabb(_)
                 | IslandArg::Constant(_) => param.starts_with('L'),
+                IslandArg::Array(_) => false,
             };
             fits.then_some(arg)
         })
         .collect()
 }
 
-/// One `IslandCalls.call`; `None` when the island counted it or answered in a form the host has
-/// no exact value for.
-fn call_island(
-    env: &mut JNIEnv,
-    owner: &str,
-    r: &MethodRef,
-    kind: i32,
-    receiver: i32,
+/// The two operands of a varargs join: the first shape, and the array as its elements' island
+/// forms. `None` when one of them is no island object or null.
+fn union_operands(first: &Value, rest: &[Value]) -> Option<Vec<IslandArg>> {
+    let shape = |value: &Value| {
+        island_arg(value).filter(|arg| matches!(arg, IslandArg::Null | IslandArg::Slot(_)))
+    };
+    let rest = rest.iter().map(shape).collect::<Option<Vec<_>>>()?;
+    Some(vec![shape(first)?, IslandArg::Array(rest)])
+}
+
+/// `operands` as `IslandCalls.call` takes them: an `Object[]` with one object per operand (an
+/// array operand is an `Object[]` of its elements, made the same way).
+fn operand_array<'l>(
+    env: &mut JNIEnv<'l>,
     operands: &[IslandArg],
-    result: &str,
-) -> Result<Option<Value>, Fail> {
+) -> Result<JObjectArray<'l>, Fail> {
     let array = env.new_object_array(operands.len() as i32, "java/lang/Object", JObject::null())?;
     for (i, arg) in operands.iter().enumerate() {
         let element = match arg {
@@ -259,9 +309,27 @@ fn call_island(
                 JObject::from(doubles)
             }
             IslandArg::Constant(text) => JObject::from(env.new_string(text)?),
+            IslandArg::Array(elements) => JObject::from(operand_array(env, elements)?),
         };
-        env.set_object_array_element(&array, i as i32, element)?;
+        env.set_object_array_element(&array, i as i32, &element)?;
+        // A mod's array may be long: keep one local reference per element at a time.
+        env.delete_local_ref(element)?;
     }
+    Ok(array)
+}
+
+/// One `IslandCalls.call`; `None` when the island counted it or answered in a form the host has
+/// no exact value for.
+fn call_island(
+    env: &mut JNIEnv,
+    owner: &str,
+    r: &MethodRef,
+    kind: i32,
+    receiver: i32,
+    operands: &[IslandArg],
+    result: &str,
+) -> Result<Option<Value>, Fail> {
+    let array = operand_array(env, operands)?;
     let owner = env.new_string(owner)?;
     let name = env.new_string(&r.name)?;
     let desc = env.new_string(&r.descriptor)?;
@@ -502,4 +570,45 @@ fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Result<BTreeSet<String>, F
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_native_java::island_object;
+
+    /// The varargs join's operands: the array element by element, island objects and nulls only.
+    #[test]
+    fn union_operands_convert_each_element() {
+        let shape = |slot| island_object("vs", slot);
+        let null = Value::Ref(None);
+        assert_eq!(
+            union_operands(&shape(3), &[]),
+            Some(vec![IslandArg::Slot(3), IslandArg::Array(vec![])])
+        );
+        assert_eq!(
+            union_operands(&shape(3), &[shape(0), null.clone(), shape(7)]),
+            Some(vec![
+                IslandArg::Slot(3),
+                IslandArg::Array(vec![
+                    IslandArg::Slot(0),
+                    IslandArg::Null,
+                    IslandArg::Slot(7)
+                ])
+            ])
+        );
+        // One element that is no shape of the island's counts the whole call.
+        for other in [
+            Value::Ref(Some("jar/demo/MyShape#1".into())),
+            Value::Int(1),
+            island_aabb([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        ] {
+            assert_eq!(
+                union_operands(&shape(3), &[shape(0), other.clone()]),
+                None,
+                "{other:?} in the array"
+            );
+            assert_eq!(union_operands(&other, &[]), None, "{other:?} first");
+        }
+    }
 }

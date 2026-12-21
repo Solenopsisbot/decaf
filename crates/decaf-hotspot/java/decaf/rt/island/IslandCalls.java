@@ -21,8 +21,10 @@ import java.util.Set;
  * object). Plain values convert exactly, both ways: an {@code AABB} by its six doubles (exact
  * class only: an island object of a subclass stays an island object), the {@code Direction}
  * enums and {@code BooleanOp}'s constants by name (a constant a Mixin added has no host name and
- * stays an island object, so any use of it counts). Nothing else converts: a host
- * {@code VoxelShape} or a mod's object never reaches here (the route counts it first).
+ * stays an island object, so any use of it counts). The varargs {@code Shapes.or}'s array is
+ * copied element by element, for an entry that only reads it ({@link Island#arrayEntries}).
+ * Nothing else converts: a host {@code VoxelShape} or a mod's object never reaches here (the
+ * route counts it first).
  *
  * <p><b>Failures count, never fall back.</b> An {@link IslandEdge}, an {@link IslandCounted}, a
  * {@link LinkageError}, any other throwable, and an abort a woven handler swallowed (the
@@ -58,30 +60,45 @@ public final class IslandCalls {
                     "ONLY_FIRST", "NOT_SECOND", "NOT_SAME", "NOT_AND", "AND", "SAME", "SECOND", "CAUSES", "FIRST",
                     "CAUSED_BY", "OR", "TRUE"));
 
-    private static Island island;
+    /** The installed island's loader, or null: what an {@link Island} built or a {@link StoredIsland} holds. */
+    private static ClassLoader loader;
     /** The installed island's open entry keys ({@code owner.name desc}): a call to any other counts. */
     private static Set<String> open = Set.of();
+    /** The open entries that may be handed an array ({@link Island#arrayEntries}). */
+    private static Set<String> arrays = Set.of();
     private static final List<Object> objects = new ArrayList<>();
     private static final Map<Object, Integer> slots = new IdentityHashMap<>();
+
+    /** A new launch in this JVM: nothing installed, no slots (LaunchIsland.reset). */
+    static synchronized void reset() {
+        loader = null;
+        open = Set.of();
+        arrays = Set.of();
+        objects.clear();
+        slots.clear();
+        IslandHits.reset();
+    }
 
     /**
      * Makes {@code built} the island calls run on: once per launch, after {@link Island#build},
      * and only for an island that may answer (OPEN or PARTIAL). The bridge reports the same
      * island's status, key and open entries to the host, which routes nothing here otherwise.
      */
-    /** A new launch in this JVM: nothing installed, no slots (LaunchIsland.reset). */
-    static synchronized void reset() {
-        island = null;
-        open = Set.of();
-        objects.clear();
-        slots.clear();
-        IslandHits.reset();
+    public static boolean install(Island built) {
+        return built != null && built.status() != Island.Status.CLOSED
+                && install(built.loader(), built.openEntries(), built.arrayEntries());
     }
 
-    public static synchronized boolean install(Island built) {
-        if (island != null || built == null || built.status() == Island.Status.CLOSED) return false;
-        island = built;
-        open = Set.copyOf(built.openEntries());
+    /** {@link #install(Island)} for an island an earlier launch built, its classes loaded over {@code parent}. */
+    static boolean install(StoredIsland stored, ClassLoader parent) {
+        return install(stored.loader(parent), stored.open, stored.arrays);
+    }
+
+    private static synchronized boolean install(ClassLoader island, java.util.Collection<String> opened, java.util.Collection<String> reduced) {
+        if (loader != null) return false;
+        loader = island;
+        open = Set.copyOf(opened);
+        arrays = Set.copyOf(reduced);
         return true;
     }
 
@@ -96,14 +113,18 @@ public final class IslandCalls {
     public static boolean publish(Island built) {
         if (built == null) return false;
         install(built);
-        return decaf.rt.Bridge.islandReport(built.status().name(), built.key(),
-                built.set().classes.stream().map(n -> n.replace('.', '/')).sorted().toArray(String[]::new),
-                built.openEntries().toArray(String[]::new));
+        return report(built.status().name(), built.key(), built.set().classes, built.openEntries());
     }
 
-    /** The installed island (tests), or null. */
-    static synchronized Island installed() {
-        return island;
+    /** {@link #publish(Island)} for an island an earlier launch built. */
+    static boolean publish(StoredIsland stored, ClassLoader parent) {
+        install(stored, parent);
+        return report(stored.status, stored.islandKey, stored.islandClasses, stored.open);
+    }
+
+    private static boolean report(String status, String key, java.util.Collection<String> classes, java.util.Collection<String> open) {
+        return decaf.rt.Bridge.islandReport(status, key,
+                classes.stream().map(n -> n.replace('.', '/')).sorted().toArray(String[]::new), open.toArray(String[]::new));
     }
 
     /**
@@ -111,10 +132,10 @@ public final class IslandCalls {
      * field's type for {@link #STATIC_FIELD}). {@code receiver} is a slot or -1. Each argument is
      * a box for a primitive parameter; for a reference parameter null, an {@code Integer} slot, a
      * {@code double[6]} (an {@code AABB} to make) or a {@code String} {@code "owner|NAME"} (a
-     * constant to read).
+     * constant to read); for a reference array parameter an {@code Object[]} of such objects.
      */
     public static synchronized Object[] call(String owner, String name, String desc, int kind, int receiver, Object[] args) {
-        if (island == null) return counted("no island installed");
+        if (loader == null) return counted("no island installed");
         // The host routes only open entries here; the boundary checks again so that no other path
         // (a stale route, a bridge bug) runs a member the per-entry rule did not open.
         if (kind != CONSTRUCTOR && !open.contains(owner + "." + name + desc)) return counted("entry not open " + owner + "." + name + desc);
@@ -137,13 +158,12 @@ public final class IslandCalls {
      * to the mod's consumer, as P9 does for host shapes), or {@code null} when the call counts.
      */
     public static synchronized double[] boxes(int receiver) {
-        if (island == null) return null;
+        if (loader == null) return null;
         if (!open.contains(VOXEL_SHAPE.replace('.', '/') + ".forAllBoxes(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V")) return null;
         if (IslandHits.spoiled() != null) return null;
         long before = IslandHits.mark();
         try {
             Object shape = object(receiver);
-            ClassLoader loader = island.loader();
             Class<?> consumerType = Class.forName("net.minecraft.world.phys.shapes.Shapes$DoubleLineConsumer", false, loader);
             List<double[]> found = new ArrayList<>();
             Object consumer = Proxy.newProxyInstance(loader, new Class<?>[] {consumerType}, (proxy, method, a) -> {
@@ -169,7 +189,6 @@ public final class IslandCalls {
     }
 
     private static Object[] invoke(String owner, String name, String desc, int kind, int receiver, Object[] args) throws Throwable {
-        ClassLoader loader = island.loader();
         Class<?> type = Class.forName(owner.replace('/', '.'), true, loader);
         MethodHandles.Lookup lookup = MethodHandles.publicLookup();
         if (kind == STATIC_FIELD) {
@@ -180,10 +199,14 @@ public final class IslandCalls {
         MethodType mt = MethodType.fromMethodDescriptorString(desc, loader);
         Object[] values = new Object[mt.parameterCount()];
         if (args == null || args.length != values.length) return counted("argument count");
-        for (int i = 0; i < values.length; i++) values[i] = argument(args[i], mt.parameterType(i));
+        for (int i = 0; i < values.length; i++) {
+            if (args[i] instanceof Object[] && !arrays.contains(owner + "." + name + desc)) return counted("array operand of " + owner + "." + name + desc);
+            values[i] = argument(args[i], mt.parameterType(i));
+        }
         Object out;
         switch (kind) {
-            case STATIC -> out = lookup.findStatic(type, name, mt).invokeWithArguments(values);
+            // Fixed arity: a varargs method takes its array as it is, never collected into another.
+            case STATIC -> out = lookup.findStatic(type, name, mt).asFixedArity().invokeWithArguments(values);
             case VIRTUAL -> {
                 Object self = object(receiver);
                 if (!type.isInstance(self)) return counted("receiver is not a " + owner);
@@ -218,11 +241,19 @@ public final class IslandCalls {
             throw new Refused("argument for " + p + " is " + a);
         }
         if (a == null) return null;
+        if (a instanceof Object[] elements) {
+            Class<?> component = p.getComponentType();
+            if (component == null || component.isPrimitive() || component.isArray()) throw new Refused("an array for " + p);
+            Object[] copy = (Object[]) java.lang.reflect.Array.newInstance(component, elements.length);
+            // Storing an element of another type throws, and the call counts.
+            for (int i = 0; i < elements.length; i++) copy[i] = argument(elements[i], component);
+            return copy;
+        }
         if (a instanceof Integer slot) return object(slot);
         if (a instanceof double[] d && d.length == 6) {
             // Making the box runs woven AABB code, so it needs an open entry like any call.
             if (!open.contains(AABB_NEW)) throw new Refused("AABB's constructor is not open");
-            Class<?> aabb = Class.forName(AABB_CLASS, true, island.loader());
+            Class<?> aabb = Class.forName(AABB_CLASS, true, loader);
             return MethodHandles.publicLookup().findConstructor(aabb,
                     MethodType.methodType(void.class, double.class, double.class, double.class, double.class, double.class, double.class))
                     .invokeWithArguments(d[0], d[1], d[2], d[3], d[4], d[5]);
@@ -233,7 +264,7 @@ public final class IslandCalls {
             Set<String> names = CONSTANTS.get(owner);
             if (names == null || !names.contains(field)) throw new Refused("not a convertible constant " + c);
             requireConstant(owner, field);
-            return Class.forName(owner.replace('/', '.'), true, island.loader()).getField(field).get(null);
+            return Class.forName(owner.replace('/', '.'), true, loader).getField(field).get(null);
         }
         throw new Refused("argument " + a.getClass().getName());
     }
@@ -250,7 +281,6 @@ public final class IslandCalls {
                 || v instanceof Character) {
             return new Object[] {VALUE, v};
         }
-        ClassLoader loader = island.loader();
         Class<?> c = v.getClass();
         if (c.getClassLoader() == loader && c.getName().equals(AABB_CLASS)) {
             double[] d = new double[6];
@@ -271,7 +301,6 @@ public final class IslandCalls {
 
     /** The host family of island object {@code v} ({@code voxel_shape_gate::island_declared_types}). */
     private static String family(Object v) throws ClassNotFoundException {
-        ClassLoader loader = island.loader();
         if (Class.forName(VOXEL_SHAPE, false, loader).isInstance(v)) return "vs";
         if (v.getClass().getName().equals(VEC3_CLASS) && v.getClass().getClassLoader() == loader) return "v3";
         if (Class.forName(DISCRETE, false, loader).isInstance(v)) return "dvs";

@@ -167,7 +167,7 @@ public final class EdgeScan {
             if (effect != null && !own.contains(effect)) return true;
             for (String ref : instructionReferences(e)) {
                 if (ref.startsWith("java.") || ref.startsWith("javax.") || names.island(ref)) continue;
-                if (ref.startsWith("net.fabricmc.") || names.mod(ref) != null) return true;
+                if (ref.startsWith("net.fabricmc.") || mod(ref) != null) return true;
             }
         }
         return false;
@@ -176,6 +176,35 @@ public final class EdgeScan {
 
     private EdgeScan(Names names) {
         this.names = names;
+    }
+
+    /** Each mod class's woven bytes, parsed once; empty for a name no mod jar has. */
+    private final Map<String, java.util.Optional<ClassModel>> models = new HashMap<>();
+
+    private ClassModel mod(String binary) throws java.io.IOException {
+        var known = models.get(binary);
+        if (known == null) {
+            byte[] bytes = names.mod(binary);
+            models.put(binary, known = java.util.Optional.ofNullable(bytes == null ? null : CF.parse(bytes)));
+        }
+        return known.orElse(null);
+    }
+
+    /** What a virtual call of each name and descriptor may run in the reached mod classes (edges aside); built by the handler pass. */
+    private Map<String, java.util.List<Object[]>> overrides;
+
+    private java.util.List<Object[]> overrides(String key, Set<String> edges) throws java.io.IOException {
+        if (overrides == null) {
+            overrides = new HashMap<>();
+            for (String r : reached) {
+                ClassModel model = edges.contains(r) ? null : mod(r);
+                if (model == null) continue;
+                methods(model).forEach((nd, m) -> {
+                    if (m.code().isPresent()) overrides.computeIfAbsent(nd, k -> new java.util.ArrayList<>()).add(new Object[] {r, model, m});
+                });
+            }
+        }
+        return overrides.getOrDefault(key, java.util.List.of());
     }
 
     /** Scan the woven island classes {@code woven} (binary name to bytes). */
@@ -202,8 +231,7 @@ public final class EdgeScan {
                 edges.add(c);
                 continue;
             }
-            byte[] bytes = names.mod(c);
-            for (String ref : references(CF.parse(bytes))) {
+            for (String ref : references(scan.mod(c))) {
                 if (scan.isMod(ref) && !reached.contains(ref)) {
                     via.putIfAbsent(ref, c);
                     work.add(ref);
@@ -297,7 +325,7 @@ public final class EdgeScan {
                             || edges.contains(ref)) continue;
                     if (names.outsideGame(ref)) {
                         why.add((ref.startsWith("net.fabricmc.") ? "loader " : "game class ") + ref);
-                    } else if (names.mod(ref) == null && !names.library(ref)) {
+                    } else if (mod(ref) == null && !names.library(ref)) {
                         why.add(ref + " (absent)");
                     }
                 }
@@ -329,14 +357,7 @@ public final class EdgeScan {
                     // class's override (a clean initializer can store a ModSub in a ModBase static),
                     // whatever the symbolic owner: walk them all.
                     if (call.opcode() == java.lang.classfile.Opcode.INVOKEVIRTUAL || call.opcode() == java.lang.classfile.Opcode.INVOKEINTERFACE) {
-                        for (String r : reached) {
-                            if (edges.contains(r)) continue;
-                            byte[] rb = names.mod(r);
-                            if (rb == null) continue;
-                            ClassModel rm = CF.parse(rb);
-                            MethodModel over = method(rm, key);
-                            if (over != null && over.code().isPresent()) work.add(new Object[] {r, rm, over});
-                        }
+                        work.addAll(overrides(key, edges));
                     }
                 } else if (e instanceof InvokeDynamicInstruction indy) {
                     for (var arg : indy.bootstrapArgs()) {
@@ -359,18 +380,25 @@ public final class EdgeScan {
     }
 
     private static MethodModel method(ClassModel model, String nameAndDesc) {
-        for (MethodModel m : model.methods()) {
-            if ((m.methodName().stringValue() + m.methodType().stringValue()).equals(nameAndDesc)) return m;
-        }
-        return null;
+        return methods(model).get(nameAndDesc);
     }
+
+    /** {@code model}'s methods by name and descriptor, looked up once per model. */
+    private static Map<String, MethodModel> methods(ClassModel model) {
+        return METHODS.computeIfAbsent(model, k -> {
+            Map<String, MethodModel> out = new HashMap<>();
+            for (MethodModel m : k.methods()) out.putIfAbsent(m.methodName().stringValue() + m.methodType().stringValue(), m);
+            return out;
+        });
+    }
+
+    private static final Map<ClassModel, Map<String, MethodModel>> METHODS = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     /** Mod method {@code key} of {@code owner} or its nearest mod superclass: {owner, model, method}, or null. */
     private Object[] modMethod(String owner, String key) throws java.io.IOException {
         for (int depth = 0; owner != null && depth < 32; depth++) {
-            byte[] bytes = names.mod(owner);
-            if (bytes == null) return null;
-            ClassModel model = CF.parse(bytes);
+            ClassModel model = mod(owner);
+            if (model == null) return null;
             MethodModel m = method(model, key);
             if (m != null) return new Object[] {owner, model, m};
             owner = model.superclass().map(c -> c.asInternalName().replace('/', '.')).orElse(null);
@@ -382,9 +410,8 @@ public final class EdgeScan {
     /** Whether static field {@code name} of mod class {@code owner} (or a mod superclass) is final. */
     private boolean finalStatic(String owner, String name) throws java.io.IOException {
         for (int depth = 0; owner != null && depth < 32; depth++) {
-            byte[] bytes = names.mod(owner);
-            if (bytes == null) return false;
-            ClassModel model = CF.parse(bytes);
+            ClassModel model = mod(owner);
+            if (model == null) return false;
             for (var f : model.fields()) {
                 if (f.fieldName().equalsString(name)) return (f.flags().flagsMask() & ClassFile.ACC_FINAL) != 0;
             }
@@ -480,7 +507,7 @@ public final class EdgeScan {
 
     private boolean isMod(String binary) throws java.io.IOException {
         if (binary.startsWith("java.") || names.island(binary) || names.outsideGame(binary)) return false;
-        return names.mod(binary) != null;
+        return mod(binary) != null;
     }
 
     /**
@@ -502,7 +529,7 @@ public final class EdgeScan {
             if (deps.containsKey(at)) continue;
             Set<String> out = new TreeSet<>();
             Set<String> mods = new TreeSet<>();
-            ClassModel atModel = CF.parse(names.mod(at));
+            ClassModel atModel = mod(at);
             for (String effect : initializerEffects(atModel, names)) out.add(effect);
             // I1 review P3-7: initializing a class initializes its superclass first; a game
             // superclass outside the island would run its own initializer from inside an island call.
@@ -514,7 +541,7 @@ public final class EdgeScan {
                 if (ref.equals(at) || ref.startsWith("java.") || ref.startsWith("javax.") || names.island(ref)) continue;
                 if (names.outsideGame(ref)) {
                     out.add(ref);
-                } else if (names.mod(ref) != null) {
+                } else if (mod(ref) != null) {
                     mods.add(ref);
                     if (!clean.containsKey(ref)) work.add(ref);
                 } else if (!names.library(ref)) {

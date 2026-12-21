@@ -52,7 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>I1 builds this loader and its status; it answers no mod call yet. The I2 seam is
  * {@link Island#loader()}.
  */
-public final class IslandLoader extends ClassLoader {
+public final class IslandLoader extends ClassLoader implements IslandClasses {
     static {
         registerAsParallelCapable();
     }
@@ -96,7 +96,8 @@ public final class IslandLoader extends ClassLoader {
     }
 
     /** Whether {@code binary} is defined here as an aborting stub (EDGE-GAME, EDGE, NEIGHBOUR). */
-    boolean isStub(String binary) {
+    @Override
+    public boolean isStub(String binary) {
         return isStubSource(defined.get(binary));
     }
 
@@ -313,6 +314,27 @@ public final class IslandLoader extends ClassLoader {
             throw new ClassNotFoundException(name, e);
         }
         return null;
+    }
+
+    /** Whether {@link #loadClass} takes {@code name} from the parent. */
+    boolean fromParent(String name) {
+        return !set.definesFromJar(name) && !definesNeighbour(name)
+                && getParent().getResource(name.replace('.', '/') + ".class") != null;
+    }
+
+    /**
+     * What this loader defines for {@code name} once the island is sealed, checked as {@link #define}
+     * checks it, or null when loading the name would abort. For names that are not the parent's
+     * ({@link #fromParent}); {@link StoredIsland} keeps exactly these.
+     */
+    Defined settled(String name) {
+        try {
+            Defined d = bytesFor(name);
+            if (d != null && d.checkRuntime()) refuseRuntime(name, d.bytes());
+            return d;
+        } catch (ClassNotFoundException | RuntimeException | LinkageError e) {
+            return null;
+        }
     }
 
     /** Classes Mixin generated for the island ({@code @Local} holders and the like), by binary name. */

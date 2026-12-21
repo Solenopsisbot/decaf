@@ -8,18 +8,19 @@ import java.util.List;
 /**
  * I2: the island oracle ported onto the routing path. Replays the P9/S1 core program's pinned
  * lines (the {@code values.txt} of the launch key's expected directory, up to the first
- * {@code SECTION} line) through {@link IslandCalls}, the one door the bridge uses when
+ * {@code SECTION} line, then the {@code varargs-or} section, whose operands are the core
+ * program's registers) through {@link IslandCalls}, the one door the bridge uses when
  * {@code voxel_shape_gate::shape_route} says Island, and renders each answer the way
  * {@code OracleCore} prints it. A line passes when it is identical to the pinned real-Fabric line
  * or when the route counted it ({@code COUNTED}); any other difference fails.
  *
  * <p>Operands cross the door exactly as the bridge sends them: doubles as boxes, island shapes as
- * slots, {@code BooleanOp} and {@code Direction$Axis} constants by name. Results come back as the
+ * slots, {@code BooleanOp} and {@code Direction$Axis} constants by name, the varargs array of
+ * {@code orv} as an {@code Object[]} of slots (and nulls). Results come back as the
  * bridge gets them: a slot (identity interned, so {@code EMPTY}, {@code BLOCK} and {@code SAME k}
  * are slot comparisons), an {@code AABB}'s six doubles, a plain value. {@code forAllBoxes} goes
- * through {@link IslandCalls#boxes}, the bridge's replay path. Steps the bridge counts (an array
- * operand for {@code orv}, {@code toString} of an island object, a thrown exception) print
- * {@code COUNTED}; a register whose step counted is a placeholder, and a step that uses one counts.
+ * through {@link IslandCalls#boxes}, the bridge's replay path. Steps the bridge counts ({@code toString} of
+ * an island object, a thrown exception) print {@code COUNTED}; a register whose step counted is a placeholder, and a step that uses one counts.
  *
  * <p>The class name and {@code toAabbs} a {@code NEW} line shows are read by this observer
  * directly from the island object (as OracleCore reads them in the real game); the bridge never
@@ -38,8 +39,8 @@ final class RouteReplay {
     /** Register slots, -1 for a step that counted. */
     static final List<Integer> regs = new ArrayList<>();
     static int emptySlot = -2, blockSlot = -2;
-    static int identical, counted, different;
-    static String first;
+    static int identical, counted, different, unanswered;
+    static String first, firstUnanswered;
     /** Why steps counted, with how many. */
     static final java.util.Map<String, Integer> reasons = new java.util.TreeMap<>();
 
@@ -47,8 +48,8 @@ final class RouteReplay {
     static String run(List<String> expected) throws Exception {
         regs.clear();
         reasons.clear();
-        identical = counted = different = 0;
-        first = null;
+        identical = counted = different = unanswered = 0;
+        first = firstUnanswered = null;
         // The singletons' slots (EMPTY / BLOCK are identity checks); -2 when the route counts them.
         try {
             emptySlot = slotOf(IslandCalls.call(SHAPES, "empty", "()" + LVS, IslandCalls.STATIC, -1, new Object[0]));
@@ -58,13 +59,18 @@ final class RouteReplay {
         }
         StringBuilder out = new StringBuilder();
         int lineNo = 0;
+        boolean replayed = true;
         for (String want : expected) {
             lineNo++;
-            if (want.startsWith("SECTION")) break;
+            if (want.startsWith("SECTION")) {
+                replayed = want.equals("SECTION varargs-or");
+                continue;
+            }
+            if (!replayed) continue;
             int arrow = want.indexOf(" => ");
             String step = want.substring(0, arrow), result = want.substring(arrow + 4);
-            boolean registers = result.equals("EMPTY") || result.equals("BLOCK") || result.startsWith("SAME ")
-                    || result.startsWith("NEW ");
+            boolean registers = !step.startsWith("orx ") && (result.equals("EMPTY") || result.equals("BLOCK") || result.startsWith("SAME ")
+                    || result.startsWith("NEW "));
             String got;
             try {
                 got = step(step, registers);
@@ -76,7 +82,13 @@ final class RouteReplay {
             String line = step + " => " + got;
             out.append(line).append('\n');
             if (line.equals(want)) identical++;
-            else if (got.startsWith("COUNTED ")) counted++;
+            else if (got.startsWith("COUNTED ")) {
+                counted++;
+                // The real game answered it: only toString of an island object may count then.
+                if (!result.startsWith("THROW ") && !step.startsWith("tostring ")) {
+                    if (unanswered++ == 0) firstUnanswered = line;
+                }
+            }
             else {
                 different++;
                 if (first == null) first = "line " + lineNo + "\n  expected " + want + "\n  route    " + line;
@@ -90,6 +102,12 @@ final class RouteReplay {
         // island class, not an entry class) must count even when asked directly.
         Object[] probe = IslandCalls.call("net/minecraft/util/Mth", "floor", "(D)I", IslandCalls.STATIC, -1, new Object[] {0.5});
         out.append("ROUTE-PROBE not-an-entry Mth.floor => ").append((Integer) probe[0] == IslandCalls.COUNTED ? "COUNTED" : "ANSWERED " + probe[1]).append('\n');
+        out.append("ROUTE-UNANSWERED ").append(unanswered).append(firstUnanswered == null ? "" : " " + firstUnanswered).append('\n');
+        // An array only goes to an entry that does nothing but read it: lithium's setFaces keeps it.
+        String setFaces = "([" + LVS + ")V";
+        Object[] kept = IslandCalls.call("net/minecraft/world/phys/shapes/VoxelShape", "setFaces", setFaces, IslandCalls.VIRTUAL,
+                Math.max(blockSlot, 0), new Object[] {new Object[] {Math.max(emptySlot, 0)}});
+        out.append("ROUTE-PROBE array-kept VoxelShape.setFaces => ").append((Integer) kept[0] == IslandCalls.COUNTED ? "COUNTED " + kept[1] : "ANSWERED").append('\n');
         reasons.forEach((why, n) -> out.append("ROUTE-COUNTED ").append(n).append(' ').append(why).append('\n'));
         if (first != null) out.append("first difference at ").append(first).append('\n');
         return out.toString();
@@ -114,9 +132,10 @@ final class RouteReplay {
                     "net/minecraft/world/phys/shapes/BooleanOp|" + t[3]));
             case "joinu": return shape(stat(SHAPES, "joinUnoptimized", "(" + LVS + LVS + OP + ")" + LVS, reg(t[1]), reg(t[2]),
                     "net/minecraft/world/phys/shapes/BooleanOp|" + t[3]));
-            // Shapes.or(VoxelShape, VoxelShape...): the array is a shim array; the bridge counts any
-            // array operand of an island call (no conversion for arrays).
-            case "orv": throw new Counted("array operand");
+            // Shapes.or(VoxelShape, VoxelShape...): the array crosses element by element.
+            // "orx" (the edge cases) registers nothing.
+            case "orv": return shape(union(t));
+            case "orx": return render(union(t));
             case "optimize": return shape(virt(reg(t[1]), "optimize", "()" + LVS));
             case "move": {
                 Object[] a = d(t, 2, 3);
@@ -192,6 +211,26 @@ final class RouteReplay {
         return s;
     }
 
+    /** {@code Shapes.or(first, rest...)}, as the bridge hands it over. */
+    static Object[] union(String[] t) {
+        Object[] rest = null;
+        if (t.length != 3 || !t[2].equals("NULLARRAY")) {
+            rest = new Object[t.length - 2];
+            for (int i = 0; i < rest.length; i++) rest[i] = operand(t[i + 2]);
+        }
+        return stat(SHAPES, "or", "(" + LVS + "[" + LVS + ")" + LVS, operand(t[1]), rest);
+    }
+
+    /** A shape operand: a register, {@code null}, or a singleton by its call. */
+    static Object operand(String name) {
+        return switch (name) {
+            case "null" -> null;
+            case "EMPTY" -> slotOf(stat(SHAPES, "empty", "()" + LVS));
+            case "BLOCK" -> slotOf(stat(SHAPES, "block", "()" + LVS));
+            default -> reg(name);
+        };
+    }
+
     static Object[] d(String[] t, int from, int n) {
         Object[] a = new Object[n];
         for (int i = 0; i < n; i++) a[i] = Double.longBitsToDouble(Long.parseUnsignedLong(t[from + i], 16));
@@ -200,16 +239,19 @@ final class RouteReplay {
 
     /** OracleCore.shape's rendering of a shape result; registers it. */
     static String shape(Object[] r) throws Exception {
-        int s = slotOf(r);
-        String res;
-        if (s == emptySlot) res = "EMPTY";
-        else if (s == blockSlot) res = "BLOCK";
-        else {
-            int same = regs.indexOf(s);
-            res = same >= 0 ? "SAME " + same : "NEW " + observe(s);
-        }
-        regs.add(s);
+        String res = render(r);
+        regs.add(slotOf(r));
         return res;
+    }
+
+    /** The same without registering it; a null answer is {@code NULL}. */
+    static String render(Object[] r) throws Exception {
+        if ((Integer) r[0] == IslandCalls.VALUE && r[1] == null) return "NULL";
+        int s = slotOf(r);
+        if (s == emptySlot) return "EMPTY";
+        if (s == blockSlot) return "BLOCK";
+        int same = regs.indexOf(s);
+        return same >= 0 ? "SAME " + same : "NEW " + observe(s);
     }
 
     /** The class name, forAllBoxes (through the bridge's path) and toAabbs of island shape {@code slot}. */

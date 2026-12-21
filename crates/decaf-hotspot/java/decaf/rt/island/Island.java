@@ -214,8 +214,9 @@ public final class Island implements Closeable {
     public record PackFile(String path, byte[] bytes) {}
 
     /**
-     * The launch's mod files, streamed: {@code each} is called once per file and must not keep
-     * it (the pack does not fit in a launch's heap at once).
+     * The launch's mod files, streamed: {@code each} is called once per file, possibly on
+     * several threads at once and in any order, and must not keep it (the pack does not fit in a
+     * launch's heap at once). It returns once every file was handled.
      */
     @FunctionalInterface
     public interface ModFiles {
@@ -666,7 +667,15 @@ public final class Island implements Closeable {
         confinement = new Confinement(candidates);
         Set<String> guardNames = new TreeSet<>();
         for (String guard : set.guards) guardNames.add(guard.substring(guard.lastIndexOf('.') + 1));
-        declared.modFiles().forEach(file -> scanPackFile(file, weaving, targetsOf, guardNames));
+        Set<String> owners = new TreeSet<>();
+        for (String c : set.classes) owners.add(c.replace('.', '/'));
+        for (String guard : set.guards) owners.add(guard.substring(0, guard.lastIndexOf('.')).replace('.', '/'));
+        PackFilter filter = new PackFilter(confinement.roots(), guardNames, owners);
+        Set<String> found = java.util.Collections.synchronizedSet(new TreeSet<>());
+        declared.modFiles().forEach(file -> {
+            if (filter.keeps(file.path(), file.bytes())) scanPackFile(file, weaving, targetsOf, guardNames, found);
+        });
+        reasons.addAll(found);
     }
 
     private static final String MIXIN = "Lorg/spongepowered/asm/mixin/Mixin;";
@@ -679,8 +688,9 @@ public final class Island implements Closeable {
                 .anyMatch(a -> a.className().equalsString(MIXIN));
     }
 
-    /** One file of {@link #checkOutsideWrites}'s pack pass. */
-    private void scanPackFile(PackFile file, Weaving weaving, Map<String, List<String>> targetsOf, Set<String> guardNames) {
+    /** One file of {@link #checkOutsideWrites}'s pack pass, on any thread: reasons go to {@code found}. */
+    private void scanPackFile(PackFile file, Weaving weaving, Map<String, List<String>> targetsOf, Set<String> guardNames,
+            Set<String> found) {
         if (!file.path().endsWith(".class")) {
             confinement.resource(file.path(), file.bytes());
             return;
@@ -689,7 +699,7 @@ public final class Island implements Closeable {
         try {
             model = CF.parse(file.bytes());
         } catch (RuntimeException unreadable) {
-            reasons.add("a mod class cannot be read for writes to island state: " + unreadable);
+            found.add("a mod class cannot be read for writes to island state: " + unreadable);
             return;
         }
         String name = model.thisClass().asInternalName().replace('/', '.');
@@ -714,7 +724,7 @@ public final class Island implements Closeable {
                 if (set.isJarClass(owner)) islandField = true;
             } else if (entry instanceof java.lang.classfile.constantpool.StringEntry str && guardNames.contains(str.stringValue())
                     && !insideIsland) {
-                reasons.add("mod class " + name + " names guard field " + str.stringValue() + " as a string (reflection)");
+                found.add("mod class " + name + " names guard field " + str.stringValue() + " as a string (reflection)");
             }
         }
         if (!guardRef && (!islandField || insideIsland)) return;
@@ -724,9 +734,9 @@ public final class Island implements Closeable {
                 if (!(e instanceof java.lang.classfile.instruction.FieldInstruction fi) || fi.opcode() != java.lang.classfile.Opcode.PUTSTATIC) continue;
                 String owner = fi.owner().asInternalName().replace('/', '.');
                 if (set.guards.contains(owner + "." + fi.name().stringValue())) {
-                    reasons.add("mod class " + name + " writes guard field " + owner + "." + fi.name().stringValue());
+                    found.add("mod class " + name + " writes guard field " + owner + "." + fi.name().stringValue());
                 } else if (!insideIsland && set.isJarClass(owner) && !excluded.contains(owner)) {
-                    reasons.add("mod class " + name + " writes island static " + owner + "." + fi.name().stringValue());
+                    found.add("mod class " + name + " writes island static " + owner + "." + fi.name().stringValue());
                 }
             }
         }
@@ -788,6 +798,16 @@ public final class Island implements Closeable {
     }
 
     private String effect(java.lang.classfile.CodeElement e, boolean game) {
+        if (!(e instanceof java.lang.classfile.instruction.InvokeInstruction i)) return effectOf(e, game);
+        // A call's answer depends on nothing but these, and the same few members are asked thousands of times.
+        String key = (game ? "g" : "m") + i.opcode().ordinal() + i.owner().asInternalName() + "." + i.name().stringValue() + i.type().stringValue();
+        return callEffects.computeIfAbsent(key, k -> java.util.Optional.ofNullable(effectOf(e, game))).orElse(null);
+    }
+
+    /** {@link #effect}'s answers for calls. */
+    private final Map<String, java.util.Optional<String>> callEffects = new java.util.HashMap<>();
+
+    private String effectOf(java.lang.classfile.CodeElement e, boolean game) {
         // The aborts Decaf itself put into an edge's or a slice's body.
         if (e instanceof java.lang.classfile.instruction.InvokeInstruction i
                 && i.owner().asInternalName().startsWith("decaf/rt/island/")) return null;
@@ -1027,6 +1047,24 @@ public final class Island implements Closeable {
         return new TreeSet<>(judgedOpen());
     }
 
+    /**
+     * The open entries the host may hand an array to, a copy of the mod's own: static ones whose
+     * woven body only streams its elements into a reduction ({@link EntryReach#onlyReducesArray}).
+     * On the pinned pack that is the varargs {@code Shapes.or}. A call to any other entry with an
+     * array operand counts.
+     */
+    public Set<String> arrayEntries() {
+        Set<String> out = new TreeSet<>();
+        for (String key : openEntries()) {
+            int paren = key.indexOf('(');
+            if (paren < 0 || !key.substring(paren, key.indexOf(')')).contains("[")) continue;
+            int dot = key.lastIndexOf('.', paren);
+            byte[] bytes = wovenIsland.get(key.substring(0, dot).replace('/', '.'));
+            if (bytes != null && EntryReach.onlyReducesArray(CF.parse(bytes), key.substring(dot + 1))) out.add(key);
+        }
+        return out;
+    }
+
     /** The entries the per-entry rule opened (or the cached result says it did), in key order. */
     private List<String> judgedOpen() {
         if (restored != null) return restored.open();
@@ -1038,6 +1076,26 @@ public final class Island implements Closeable {
     /** Whether the pack pass and the per-entry rule came from the entry cache. */
     public boolean entriesCached() {
         return restored != null;
+    }
+
+    /**
+     * I2 round 5: drops what only the analysis and its report used (verdicts with their paths, the
+     * pack pass's facts, hierarchy memos), once the launch has reported and stored the island:
+     * Mixin and the loader hold this object for the rest of the server's life. The loader and the
+     * status, key and reasons stay.
+     */
+    void release() {
+        verdicts.clear();
+        instantiable.clear();
+        callEffects.clear();
+        outsideGame.clear();
+        served.clear();
+        wovenIsland.clear();
+        confinement = null;
+        receivers = null;
+        shimRoots = null;
+        gate = null;
+        edges = null;
     }
 
     /** Every entry's verdict, by key (empty when the rules other than the neighbour rule did not all hold). */

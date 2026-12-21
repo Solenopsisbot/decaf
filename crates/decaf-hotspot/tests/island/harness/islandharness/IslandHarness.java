@@ -260,8 +260,17 @@ public final class IslandHarness {
         report.append("build-ms ").append(buildMs).append('\n');
         String text = "";
         IslandLoader loader = island.loader();
-        if (loader != null && System.getProperty("island.oracle") != null) {
-            ClassLoader oracle = new OracleLoader(Path.of(System.getProperty("island.oracle")), loader);
+        // I2 round 5: with island.stored=DIR, the oracle and the door run on the stored island's
+        // classes, written to DIR and read back as a warm start does.
+        String storedDir = System.getProperty("island.stored");
+        ClassLoader classes = loader;
+        if (storedDir != null) {
+            long t = System.nanoTime();
+            classes = decaf.rt.island.LaunchEntryCache.stored(island, selection, Path.of(storedDir), "k".repeat(64), IslandHarness.class.getClassLoader());
+            report.append("stored ").append(classes == null ? "none" : "used").append(" ms ").append((System.nanoTime() - t) / 1_000_000).append('\n');
+        }
+        if (classes != null && System.getProperty("island.oracle") != null) {
+            ClassLoader oracle = new OracleLoader(Path.of(System.getProperty("island.oracle")), classes);
             long t1 = System.nanoTime();
             text = (String) Class.forName("islandoracle.Main", true, oracle).getMethod("run").invoke(null);
             report.append("oracle-ms ").append((System.nanoTime() - t1) / 1_000_000).append('\n');
@@ -271,7 +280,7 @@ public final class IslandHarness {
         // nothing, so every line counts.
         String expectedValues = System.getProperty("island.expected");
         if (expectedValues != null) {
-            boolean installed = decaf.rt.island.IslandCalls.install(island);
+            boolean installed = storedDir != null ? classes != null : decaf.rt.island.IslandCalls.install(island);
             String route = RouteReplay.run(Files.readAllLines(Path.of(expectedValues)));
             Files.writeString(Path.of(outPrefix + ".route"), route);
             String summary = route.lines().filter(l -> l.startsWith("ROUTE-REPLAY")).findFirst().orElse("ROUTE-REPLAY none");

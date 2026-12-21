@@ -40,10 +40,16 @@ import java.util.function.Consumer;
  *   <li>JVM state ({@link decaf.rt.sandbox.IslandGate}): what H6 models or guards is barred to mod
  *       code and to the game's; what it only counts is the game's to run;</li>
  *   <li>the per-entry rule ({@link EntryReach}): handlers that could hide an abort, members of
- *       stubs, superinterface bodies, stored boxes, effects in mod code;</li>
+ *       stubs, superinterface bodies, stored boxes, effects in mod code; and which array
+ *       entries only reduce their array (the others may not be handed a copy);</li>
  *   <li>the loader over a synthetic bundler: a declared library's class comes from the bundler
  *       when the parent has none, a class with an uncertain weave aborts, and an abort inside an
- *       initializer spoils the island.</li>
+ *       initializer spoils the island;</li>
+ *   <li>the stored island ({@link StoredIsland}): its classes are the built loader's own, a name it
+ *       does not hold aborts and counts, a damaged file, another key or a CLOSED status is a miss,
+ *       another selection or a counted one refuses it, and old files go;</li>
+ *   <li>the pack pass's raw filter ({@link PackFilter}) and its parallel reader
+ *       ({@link PackFiles}).</li>
  * </ul>
  */
 public final class IslandSelfTest {
@@ -61,7 +67,9 @@ public final class IslandSelfTest {
             caches();
             sandbox();
             reach();
+            arrays();
             launchJar();
+            pack();
         } catch (Throwable e) {
             System.out.println("ISLAND-SELFTEST FAILED after " + checks + " checks: " + e);
             e.printStackTrace(System.out);
@@ -422,6 +430,32 @@ public final class IslandSelfTest {
                 c -> c.loadConstant(value).ireturn()));
     }
 
+    /** {@link EntryReach#onlyReducesArray}: 26.3's own varargs join, and every way a Mixin could touch its array. */
+    static void arrays() {
+        ClassDesc shape = ClassDesc.of("g.S"), list = ClassDesc.of("java.util.stream.Stream"), op = ClassDesc.of("java.util.function.BinaryOperator");
+        ClassDesc array = shape.arrayType(), objects = ConstantDescs.CD_Object.arrayType();
+        MethodTypeDesc desc = MethodTypeDesc.of(shape, shape, array);
+        Consumer<CodeBuilder> stream = c -> c.aload(1).invokestatic(ClassDesc.of("java.util.Arrays"), "stream", MethodTypeDesc.of(list, objects));
+        Consumer<CodeBuilder> reduce = c -> c.invokeinterface(list, "reduce", MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, op))
+                .checkcast(shape).areturn();
+        Map<String, Consumer<CodeBuilder>> bodies = new java.util.TreeMap<>();
+        bodies.put("shuffles", c -> { stream.accept(c); c.aload(0).aconst_null().pop().aload(0); reduce.accept(c); });
+        bodies.put("plain", c -> { stream.accept(c); c.aload(0).aload(0); reduce.accept(c); });
+        bodies.put("keeps", c -> { c.aload(1).putstatic(shape, "kept", array); stream.accept(c); c.aload(0).aload(0); reduce.accept(c); });
+        bodies.put("writes", c -> { c.aload(1).iconst_0().aload(0).aastore(); stream.accept(c); c.aload(0).aload(0); reduce.accept(c); });
+        bodies.put("passes", c -> { c.aload(0).aload(1).invokestatic(shape, "handler", MethodTypeDesc.of(ConstantDescs.CD_void, shape, array));
+            stream.accept(c); c.aload(0).aload(0); reduce.accept(c); });
+        bodies.put("replaces", c -> { c.aconst_null().astore(1); stream.accept(c); c.aload(0).aload(0); reduce.accept(c); });
+        bodies.put("streams", c -> { stream.accept(c); c.invokestatic(shape, "keep", MethodTypeDesc.of(shape, list)).areturn(); });
+        byte[] bytes = cls("g.S", b -> bodies.forEach((name, code) ->
+                b.withMethodBody(name, desc, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC | ClassFile.ACC_VARARGS, code)));
+        Set<String> yes = new TreeSet<>();
+        for (String name : bodies.keySet()) if (EntryReach.onlyReducesArray(CF.parse(bytes), name + desc.descriptorString())) yes.add(name);
+        // "shuffles" has code the rule does not know, which is enough to refuse it.
+        check(yes.equals(Set.of("plain")), "array entries " + yes);
+        check(!EntryReach.onlyReducesArray(CF.parse(bytes), "absent" + desc.descriptorString()), "no such method");
+    }
+
     static void launchJar() throws Exception {
         MethodTypeDesc toInt = MethodTypeDesc.of(ConstantDescs.CD_int);
         byte[] uses = cls("g.Uses", b -> {
@@ -465,6 +499,148 @@ public final class IslandSelfTest {
             } catch (IllegalStateException late) {
                 throw new AssertionError(late);
             }
+            stored(loader, dir.resolve("stored"));
         }
+    }
+
+    // ---- the stored island (round 5) ----
+
+    /** {@code built}: launchJar's loader, sealed, with {@code g.Unsure} excluded. */
+    static void stored(IslandLoader built, Path cache) throws Exception {
+        Map<String, StoredIsland.Stored> classes = new java.util.TreeMap<>();
+        Set<String> parents = new TreeSet<>();
+        StoredIsland.collect(built, List.of("g.Uses", "g.Spoils", "g.Absent"), classes, parents);
+        check(classes.keySet().equals(Set.of("g.Uses", "g.Spoils", "g.Unsure", "lib.L")), "what the seeds reach: " + classes.keySet());
+        check(parents.contains("java.lang.Object") && !parents.contains("g.Absent"), "the parent's names: " + parents);
+        Map<String, Set<String>> selection = Map.of("g.Uses", Set.of("m.B", "m.A"), "g.Spoils", Set.of());
+        StoredIsland made = new StoredIsland("PARTIAL", "island-key", List.of("a reason"), List.of("g.Spoils", "g.Uses"),
+                List.of("g/Uses.nI"), List.of(), StoredIsland.selectionRows(selection), classes, parents);
+        String key = "a".repeat(64), other = "b".repeat(64);
+        check(StoredIsland.load(cache, key) == null, "nothing stored yet");
+        made.store(cache, key);
+        StoredIsland read = StoredIsland.load(cache, key);
+        check(read != null && read.status.equals("PARTIAL") && read.islandKey.equals("island-key") && read.reasons.equals(made.reasons)
+                && read.islandClasses.equals(made.islandClasses) && read.open.equals(made.open) && read.selection.equals(made.selection)
+                && read.classCount() == 4, "a stored island reads back as written");
+
+        ClassLoader loader = read.loader(IslandSelfTest.class.getClassLoader());
+        check(Class.forName("g.Uses", true, loader).getField("n").getInt(null) == 7, "a stored class runs, and its library with it");
+        IslandHits.reset();
+        long before = IslandHits.mark();
+        Class.forName("g.Spoils", true, loader);
+        check(IslandHits.mark() > before && "g.Spoils".equals(IslandHits.spoiled()), "a stored stub aborts and spoils the island");
+        IslandHits.reset();
+        for (String name : List.of("g.Absent", "decaf.selftest.None")) {
+            before = IslandHits.mark();
+            boolean aborted = false;
+            try {
+                loader.loadClass(name);
+            } catch (NoClassDefFoundError e) {
+                aborted = e.getCause() instanceof IslandEdge;
+            }
+            check(aborted && IslandHits.mark() > before, "a name the stored island does not hold aborts and counts: " + name);
+        }
+        // The parent serves this library, but the stored island never listed it: not its answer to give.
+        String unlisted = "org.objectweb.asm.ClassReader";
+        check(IslandSelfTest.class.getClassLoader().getResource(unlisted.replace('.', '/') + ".class") != null, "the parent has " + unlisted);
+        before = IslandHits.mark();
+        try {
+            loader.loadClass(unlisted);
+        } catch (NoClassDefFoundError expected) {
+            // counted below
+        }
+        check(IslandHits.mark() > before, "a parent class outside the stored list aborts and counts");
+        check(loader.loadClass("java.util.concurrent.Phaser") == java.util.concurrent.Phaser.class, "the JDK's classes are the platform's");
+        IslandHits.reset();
+
+        // Every byte is under the hash, and the file belongs to one key.
+        byte[] file = made.encode(key);
+        check(StoredIsland.decode(key, file) != null && StoredIsland.decode(other, file) == null, "a file under another key is a miss");
+        for (int at : new int[] {0, 40, file.length / 2, file.length - 40, file.length - 1}) {
+            byte[] bad = file.clone();
+            bad[at] ^= 1;
+            check(StoredIsland.decode(key, bad) == null, "a damaged file is a miss (byte " + at + ")");
+        }
+        check(StoredIsland.decode(key, java.util.Arrays.copyOf(file, file.length - 5)) == null && StoredIsland.decode(key, new byte[3]) == null,
+                "a cut file is a miss");
+        StoredIsland closed = new StoredIsland("CLOSED", "k", List.of(), List.of(), List.of(), List.of(), List.of(), Map.of(), Set.of());
+        check(StoredIsland.decode(key, closed.encode(key)) == null, "a CLOSED island is never served");
+
+        check(read.refusal(weaver(false, null), selection) == null, "the same selection may use it");
+        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A"), "g.Spoils", Set.of())) != null, "a Mixin fewer refuses it");
+        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A", "m.B"), "g.Spoils", Set.of("m.C"))) != null, "a Mixin more refuses it");
+        check(read.refusal(weaver(false, null), Map.of("g.Uses", Set.of("m.A", "m.B"))) != null, "a class fewer refuses it");
+        check(read.refusal(weaver(true, null), selection) != null, "a counted selection refuses it");
+        check(read.refusal(weaver(false, "broken"), selection) != null && read.refusal(null, selection) != null, "no working weaver refuses it");
+
+        // Old files go; the one just written stays.
+        for (int i = 0; i < 5; i++) {
+            Path f = cache.resolve("classes").resolve(i + ".bin");
+            Files.write(f, new byte[] {1});
+            f.toFile().setLastModified(1_000_000L * (i + 1));
+        }
+        made.store(cache, other);
+        try (var files = Files.list(cache.resolve("classes"))) {
+            Set<String> left = new TreeSet<>(files.map(f -> f.getFileName().toString()).toList());
+            check(left.equals(Set.of(other + ".bin", key + ".bin", "4.bin")), "old stored islands are deleted: " + left);
+        }
+        StoredIsland.drop(cache, other);
+        check(StoredIsland.load(cache, other) == null && StoredIsland.load(cache, key) != null, "a refused island's file is dropped");
+    }
+
+    static decaf.rt.mixin.Weaving weaver(boolean counted, String failure) {
+        return (decaf.rt.mixin.Weaving) java.lang.reflect.Proxy.newProxyInstance(IslandSelfTest.class.getClassLoader(),
+                new Class<?>[] {decaf.rt.mixin.Weaving.class}, (p, m, a) -> switch (m.getName()) {
+                    case "selectionCounted" -> counted;
+                    case "failure" -> failure;
+                    default -> throw new AssertionError(m);
+                });
+    }
+
+    // ---- the pack pass (round 5) ----
+
+    static void pack() throws Exception {
+        PackFilter f = new PackFilter(Set.of("net/reached/", "net.reached."), Set.of("GUARD"), Set.of("g/Island", "g/Guarded"));
+        ClassDesc island = ClassDesc.of("g.Island"), other = ClassDesc.of("g.Other"), i = ConstantDescs.CD_int;
+        java.util.function.Function<Consumer<CodeBuilder>, Boolean> code = body ->
+                f.keeps("a.jar!p/X.class", cls("p.X", b -> method(b, "m", false, c -> { body.accept(c); c.return_(); })));
+        check(!code.apply(c -> c.iconst_1().putstatic(other, "n", i).ldc("net/other/A").pop()), "a class about neither question is skipped");
+        check(code.apply(c -> c.iconst_1().putstatic(island, "n", i)), "a write to an island static is read");
+        check(!code.apply(c -> c.getstatic(island, "n", i).pop()), "a read of an island static is harmless");
+        check(code.apply(c -> c.ldc("GUARD").pop()), "a guard field's name is read");
+        check(code.apply(c -> c.invokestatic(ClassDesc.of("net.reached.A"), "m", MethodTypeDesc.of(ConstantDescs.CD_void))), "a class naming a reached one is read");
+        check(code.apply(c -> c.ldc("x net.reached.A").pop()), "a reached class named in a string is read");
+        check(code.apply(c -> { // the write's index needs both bytes
+            for (int n = 0; n < 300; n++) c.ldc("filler " + n).pop();
+            c.iconst_1().putstatic(ClassDesc.of("g.Guarded"), "n", i);
+        }), "a write through a wide index is read");
+        check(f.keeps("a.jar!p/X.class", new byte[] {1, 2, 3}), "a class file it cannot follow is read");
+        check(f.keeps("a.jar!x.json", "{\"c\":\"net.reached.A\"}".getBytes()) && !f.keeps("a.jar!x.json", "{\"c\":\"net.reach.A\"}".getBytes()),
+                "a resource is read when it names a reached package");
+        check(new PackFilter(Set.of("a/"), Set.of(), Set.of()).keeps("a.jar!x.json", new byte[0]), "a text too short to look for keeps every file");
+
+        Path dir = Files.createTempDirectory("decaf-island-pack");
+        List<Path> jars = new java.util.ArrayList<>();
+        Set<String> want = new TreeSet<>();
+        for (int j = 0; j < 3; j++) {
+            Map<String, byte[]> files = new java.util.TreeMap<>();
+            for (int n = 0; n < 150; n++) {
+                files.put("p/C" + n + ".class", new byte[] {(byte) n, (byte) j});
+                want.add(j + ".jar!p/C" + n + ".class " + (byte) n + " " + j);
+            }
+            files.put("icon.PNG", new byte[1]);
+            files.put("META-INF/jars/nested.jar", new byte[1]);
+            jars.add(Files.write(dir.resolve(j + ".jar"), zip(files)));
+        }
+        Set<String> got = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        PackFiles.read(jars, p -> got.add(p.path() + " " + p.bytes()[0] + " " + p.bytes()[1]));
+        check(got.equals(want), "every class of every jar once, no image and no nested jar: " + got.size());
+        boolean failed = false;
+        try {
+            PackFiles.read(jars, p -> { if (p.path().startsWith("2.jar!p/C9.")) throw new IllegalArgumentException("x"); });
+        } catch (IllegalStateException e) {
+            failed = true;
+        }
+        check(failed, "a failure on any thread fails the scan");
     }
 }

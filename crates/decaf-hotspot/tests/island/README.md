@@ -61,8 +61,11 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
   the values (`compare.py`: exact, or counted where the island counts), the fingerprint hash, and
   the per-class Mixin table (`p198/applied-real.tsv`). It also checks the edge scan's answer
   (`edges.txt`) and the closing reasons (`reasons.txt`), and (I2) that the oracle replayed
-  through the routing door (`harness/islandharness/RouteReplay.java`) is EXACT and that the door
-  counts a member that is no open entry. Then it runs each control. Under I1 the real 198 run was
+  through the routing door (`harness/islandharness/RouteReplay.java`) is EXACT, that it answers
+  every line the real game answers, and that the door counts a member that is no open entry and an
+  array for an entry that may keep it. (I2 round 5) `-Disland.stored=DIR` runs the oracle and the
+  door on the island's stored classes, read back as a warm start does, and
+  `-Ddecaf.island.checkReach=true` judges every entry alone as well as on the shared graph. Then it runs each control. Under I1 the real 198 run was
   itself CLOSED, by the neighbour rule; since I2's per-entry rule it is OPEN with no reason, but
   a control must still close for a reason of its own, and every line of its routing replay must
   count. The

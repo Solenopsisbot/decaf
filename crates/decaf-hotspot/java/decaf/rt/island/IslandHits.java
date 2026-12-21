@@ -28,7 +28,7 @@ public final class IslandHits {
     static void hit() {
         COUNT.get()[0]++;
         if (spoiled == null) spoiled = WALKER.walk(frames -> frames
-                .filter(f -> f.getMethodName().equals("<clinit>") && f.getDeclaringClass().getClassLoader() instanceof IslandLoader loader
+                .filter(f -> f.getMethodName().equals("<clinit>") && f.getDeclaringClass().getClassLoader() instanceof IslandClasses loader
                         && !loader.isStub(f.getDeclaringClass().getName()))
                 .map(f -> f.getClassName()).findFirst().orElse(null));
     }

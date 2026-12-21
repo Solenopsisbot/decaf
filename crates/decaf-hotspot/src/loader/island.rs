@@ -70,11 +70,13 @@ pub(crate) fn declare(
     let configs = crate::jstrings(env, &inputs.config_inputs)?;
     // The JVM's options join the config key: a flag can change what island code answers (assertions,
     // a system property), and the island's caches must miss then.
-    let key = launch_key(config_key, crate::vm::started_options());
+    let options = crate::vm::started_options();
+    let key = launch_key(config_key, options);
     let key = jstring(env, Some(&key))?;
     // The running host joins the island's launch key by content, so a Decaf update misses the
-    // island's caches (`LaunchIsland`, "Caches"). Unknown: nothing is cached.
-    let host = std::env::current_exe().ok();
+    // island's caches (`LaunchIsland`, "Caches"). Unknown, or with unknown JVM options: nothing
+    // is cached.
+    let host = options.and(std::env::current_exe().ok());
     let host = jstring(env, host.as_deref().and_then(Path::to_str))?;
     env.call_static_method(
         LAUNCH_ISLAND,

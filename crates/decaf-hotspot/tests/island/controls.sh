@@ -8,7 +8,8 @@
 #    (p198/expected/<first 16 hex of the key>/), the per-class Mixin table, and the pinned edge
 #    scan answer and closing reasons;
 #  - none, I2: the oracle replayed through the routing door (RouteReplay) must be EXACT, and the
-#    door must count a member that is no open entry;
+#    door must count a member that is no open entry and an array for an entry that keeps it;
+#    a line may count only where the real game threw or for toString;
 #  - every control: the island must be CLOSED for that control's own reason, a reason line the
 #    real inputs do not give (I1's real 198 run was itself CLOSED, so "closed" alone proved
 #    nothing; since I2 it is OPEN with no reason at all), its key must differ from the real
@@ -47,6 +48,13 @@ else
 fi
 if grep -q 'ROUTE-REPLAY EXACT' <<<"$out" && grep -q 'ROUTE-PROBE not-an-entry .* => COUNTED' <<<"$out"; then
   echo "EXACT: $(grep -o 'ROUTE-REPLAY EXACT: [^;]*' <<<"$out"); door probe counted"
+  # Every call the real game answers, the varargs joins included, is answered (toString aside),
+  # and an array goes to no entry that keeps it.
+  if grep -qx 'ROUTE-UNANSWERED 0' "$base.route" && grep -q 'ROUTE-PROBE array-kept .* => COUNTED array operand of' "$base.route"; then
+    echo "EXACT: the route answers every line the real game answers; array probe counted"
+  else
+    echo "FAIL none: [$(grep 'ROUTE-UNANSWERED\|array-kept' "$base.route" | cut -c1-200)]"; fail=1
+  fi
 else
   echo "FAIL none: routing replay [$(grep -o 'ROUTE-REPLAY [^;]*' <<<"$out")] probe [$(grep -o 'ROUTE-PROBE.*' <<<"$out")]"; fail=1
 fi
@@ -89,6 +97,27 @@ if [ "$fill" = "fill status=OPEN key=$key route=EXACT cached=[] files=1" ] \
   echo "EXACT: entry cache: fill, hit ($judged entries, $opened open, same key) and miss on another launch key"
 else
   printf 'FAIL entry cache: %s\n' "$fill" "$hit" "$miss"; fail=1
+fi
+# I2 round 5: the oracle and the door on the stored island, its classes written to the launch's own
+# file and read back as a warm start does. Nothing may differ from the built island's run.
+if [ -d "$exp" ]; then
+  plain_route=$(sha256sum < "$base.route"); plain_hits=$(grep '^edge-hits ' "$base.island")
+  sout=$(ISLAND_PROPS="-Disland.stored=$work/stored" bash "$here/run.sh" "$work" none 2>&1)
+  if grep -q '^stored used' "$base.island" && [ "$(sha256sum < "$base.route")" = "$plain_route" ] \
+      && [ "$(grep '^edge-hits ' "$base.island")" = "$plain_hits" ] && grep -q "key=$key" <<<"$sout" \
+      && scmp=$(python3 "$here/compare.py" "$base.txt" "$exp" "$base.applied" "$here/p198/applied-real.tsv"); then
+    echo "EXACT: the stored island answers as the built one: $(head -1 <<<"$scmp")"
+  else
+    echo "FAIL stored island: [$(grep '^stored ' "$base.island")] $(grep -o 'ROUTE-REPLAY [^;]*' <<<"$sout") ${scmp:-}"; fail=1
+  fi
+fi
+# The per-entry rule judges all entries on one shared graph. Walking each entry by itself as well
+# must give the same verdict and reach (EntryReach throws otherwise, which closes the island).
+gout=$(ISLAND_PROPS="-Ddecaf.island.checkReach=true" bash "$here/run.sh" "$work" none 2>&1)
+if grep -q "status=OPEN key=$key" <<<"$gout"; then
+  echo "EXACT: every entry judged alone as on the shared graph"
+else
+  echo "FAIL shared graph: $(grep '^reason' "$base.island" | head -1 | cut -c1-300)"; fail=1
 fi
 # The controls compare their reasons with the plain run's report.
 bash "$here/run.sh" "$work" none >/dev/null 2>&1

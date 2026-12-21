@@ -419,8 +419,8 @@ pub(crate) fn is_island_object(v: &Value) -> bool {
 }
 
 /// I2: one operand of an island call as the bridge hands it to `decaf.rt.island.IslandCalls.call`
-/// (one Java object each: a box, `null`, an `Integer` slot, a `double[6]`, or an `"owner|NAME"`
-/// constant).
+/// (one Java object each: a box, `null`, an `Integer` slot, a `double[6]`, an `"owner|NAME"`
+/// constant, or an `Object[]` of such objects for an array).
 #[derive(Clone, Debug, PartialEq)]
 pub enum IslandArg {
     Int(i32),
@@ -435,6 +435,9 @@ pub enum IslandArg {
     /// A vanilla `Direction`, `Direction$Axis`, `Direction$AxisDirection` or `BooleanOp` constant,
     /// as `owner|NAME` (internal owner).
     Constant(String),
+    /// A reference array (the varargs `Shapes.or`), element by element: the island makes its own
+    /// array. Only the bridge can read a mod's array, so [`island_arg`] never answers this.
+    Array(Vec<IslandArg>),
 }
 
 /// The island form of operand `v`, or `None` when it has none (the call then counts). Exactly the
@@ -547,6 +550,10 @@ impl<H: Host> Runtime<'_, H> {
     ///   [`island_operand`]; otherwise [`ShapeRoute::Count`]. The per-entry rule has already
     ///   checked every Mixin the island weaves into what the entry can reach (which is how "every
     ///   class the gate consults is an island class" is decided, member by member).
+    ///
+    /// The varargs `Shapes.or`'s array is no operand by itself. The bridge, which can read it,
+    /// asks with the array's elements in its place (`island::State::island_union`), so one
+    /// element the island cannot take counts the call.
     ///
     /// Island failures (an edge, a slice stub, a link error) count at the bridge; nothing here
     /// ever falls back to the model for a blocked call. Callers without the bridge treat
@@ -1274,6 +1281,50 @@ class HookBase { }
             "host shape receiver, entry open"
         );
         drop(session);
+
+        // The varargs join, asked with its array's elements in the array's place: an island
+        // route for island shapes and nulls, counted for one element of any other kind (a host
+        // shape, a mod's object) or for the array itself.
+        let union = shape_call(
+            "net/minecraft/world/phys/shapes/Shapes",
+            "or",
+            crate::runtime::voxel_shape::OR_ARRAY_DESC,
+        );
+        let union_entry = format!("{}.{}{}", union.owner, union.name, union.descriptor);
+        for open in [true, false] {
+            let Some(jar) = mixin_jar("route-union", "ShapesHook", SHAPES_HOOK) else {
+                eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+                return;
+            };
+            let entries: &[&str] = if open {
+                &[&union_entry]
+            } else {
+                &[&move_entry]
+            };
+            let mut host = StdHost::new();
+            assert!(host.set_island_report(island_report(IslandStatus::Open, entries)));
+            let mut session = HostSession::new(jar, host, Arc::new(Routes::default()));
+            let ctx = session.enter();
+            let null = Value::Ref(None);
+            let mod_shape = Value::Ref(Some("jar/demo/MyShape#1".into()));
+            let shape = &island_shape;
+            for (operands, want) in [
+                (vec![shape.clone()], Island),
+                (vec![shape.clone(), shape.clone(), null.clone()], Island),
+                (
+                    vec![shape.clone(), shape.clone(), host_shape.clone()],
+                    Count,
+                ),
+                (vec![shape.clone(), mod_shape.clone(), shape.clone()], Count),
+                (vec![host_shape.clone(), shape.clone()], Count),
+            ] {
+                assert_eq!(
+                    ctx.shape_route(&union, None, &operands),
+                    if open { want } else { Count },
+                    "open {open}: {operands:?}"
+                );
+            }
+        }
 
         // An Island route that reaches `dispatch` (any caller but the bridge's door) counts even
         // where the model's answer is no shape, which the P9 backstop on host `VoxelShape`

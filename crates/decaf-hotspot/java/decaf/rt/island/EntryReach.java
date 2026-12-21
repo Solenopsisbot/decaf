@@ -19,6 +19,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -138,7 +139,7 @@ public final class EntryReach {
     private final Set<String> instantiated = new TreeSet<>();
     /** Every class in {@link #instantiated} and all of its superclasses: the classes an object can be an instance of. */
     private final Set<String> instanceOf = new java.util.HashSet<>();
-    /** Where each class in {@link #instantiated} was first found instantiated (entry and method), for the report. */
+    /** Where each class in {@link #instantiated} was first found instantiated, for the report. */
     private final Map<String, String> instantiatedBy = new TreeMap<>();
 
     /**
@@ -194,19 +195,37 @@ public final class EntryReach {
     }
 
     /**
-     * Every entry's verdict. Iterates to a fixed point over {@link #instantiated}: the library
-     * callback rule depends on which classes any entry may instantiate, and widening it can only
-     * close more entries.
+     * Every entry's verdict. Iterates to a fixed point over {@link #instantiated} (and the classes
+     * the analysis knows of): the library callback rule and the pruned tests depend on which
+     * classes any entry may instantiate, and widening it can only close more entries. The entries
+     * the {@link Graph} finds something for are then walked one by one, for the reason and a path.
      */
     public List<Verdict> evaluateAll(List<Entry> entries) {
-        List<Verdict> out;
+        if (off) return entries.stream().map(this::evaluate).toList();
+        Graph graph;
         while (true) {
-            int before = instantiated.size();
-            out = new ArrayList<>();
-            for (Entry e : entries) out.add(evaluate(e));
-            if (instantiated.size() == before) return out;
+            int before = instantiated.size(), classes = known.size();
+            graph = new Graph();
+            for (Entry e : entries) graph.root(e);
+            graph.expand();
+            if (instantiated.size() == before && known.size() == classes) break;
         }
+        List<Verdict> out = new ArrayList<>();
+        for (Entry e : entries) {
+            String aborts = declaring(e);
+            boolean walk = aborts == null || stub.test(aborts) || e.key().equals(EXPLAIN) || CHECK;
+            int methods = graph.open(e);
+            Verdict v = methods < 0 || walk ? evaluate(e) : new Verdict(e, true, null, List.of(), methods, Set.of(), Map.of());
+            if (CHECK && aborts != null && !stub.test(aborts) && (v.open() != methods >= 0 || v.open() && v.methods() != methods)) {
+                throw new IllegalStateException("the walk of " + e.key() + " says " + v + ", the graph " + methods);
+            }
+            out.add(v);
+        }
+        return out;
     }
+
+    /** Walk every entry by itself as well and require the same answer (tests: {@code decaf.island.checkReach}). */
+    private static final boolean CHECK = Boolean.getBoolean("decaf.island.checkReach");
 
     /** One entry's verdict under the current {@link #instantiated} set. */
     public Verdict evaluate(Entry entry) {
@@ -229,7 +248,7 @@ public final class EntryReach {
             }
             case STATIC_FIELD -> w.initialize(entry.owner(), root);
         }
-        w.returnsBox = entry.kind() != Kind.STATIC_FIELD ? entry.desc().endsWith(")" + BOX) : entry.desc().equals(BOX);
+        w.returnsBox = answersBox(entry);
         if (entry.kind() != Kind.STATIC_FIELD && know(entry.owner()) == null) {
             return new Verdict(entry, false, "no island class " + entry.owner(), List.of(root), 0, Set.of("no island class " + entry.owner()), Map.of());
         }
@@ -426,9 +445,6 @@ public final class EntryReach {
         return out;
     }
 
-    /** {@link #live}'s answers, by method key, with the size of {@link #instantiated} they were made under. */
-    private final Map<String, Map.Entry<Integer, boolean[]>> liveCache = new HashMap<>();
-
     /**
      * Which elements of a method's code can execute, given which classes can be instantiated
      * (I2). Control flow from the first instruction, with one fact used: {@code instanceof X}
@@ -444,10 +460,11 @@ public final class EntryReach {
      * set (island objects), is a converted value ({@code converted}, seeded) or a library object
      * (no subtype of an island class), so every pruned test really was false, the {@code new}
      * that made it was live, and its class is in the set.
+     *
+     * <p>{@code pruned} receives every class whose test it decided: the answer holds until one of
+     * them can have an instance.
      */
-    private boolean[] live(String key, CodeModel code, List<java.lang.classfile.CodeElement> elements) {
-        var cached = liveCache.get(key);
-        if (cached != null && cached.getKey() == instantiated.size()) return cached.getValue();
+    private boolean[] live(CodeModel code, List<java.lang.classfile.CodeElement> elements, Set<String> pruned) {
         int n = elements.size();
         Map<java.lang.classfile.Label, Integer> at = new HashMap<>();
         for (int i = 0; i < n; i++) if (elements.get(i) instanceof java.lang.classfile.instruction.LabelTarget t) at.put(t.label(), i);
@@ -479,6 +496,7 @@ public final class EntryReach {
                     while (next < n && !(elements.get(next) instanceof java.lang.classfile.Instruction)) next++;
                     if (next < n && elements.get(next) instanceof java.lang.classfile.instruction.BranchInstruction b
                             && (b.opcode() == Opcode.IFEQ || b.opcode() == Opcode.IFNE)) {
+                        pruned.add(tc.type().asInternalName());
                         for (int k = i + 1; k <= next; k++) live[k] = true; // pseudo-elements and the branch
                         // false: ifeq always jumps, ifne never does.
                         work.add(b.opcode() == Opcode.IFEQ ? at.get(b.target()) : next + 1);
@@ -502,7 +520,6 @@ public final class EntryReach {
                 }
             }
         }
-        liveCache.put(key, Map.entry(instantiated.size(), live));
         return live;
     }
 
@@ -543,6 +560,181 @@ public final class EntryReach {
             for (MethodModel method : m.methods()) out.putIfAbsent(method.methodName().stringValue() + method.methodType().stringValue(), method);
             return out;
         }).get(nameAndDesc);
+    }
+
+    /**
+     * Whether static method {@code nameAndDesc} of {@code model} does nothing with its last
+     * parameter, an array, but stream its elements into a reduction, as 26.3's varargs
+     * {@code Shapes.or} does ({@code Arrays.stream(rest).reduce(first, Shapes::or)}): every load of
+     * it goes straight into {@code Arrays.stream}, and only plain loads and lambdas stand between
+     * that and {@code Stream.reduce}. The host hands such an entry a copy of the mod's array
+     * ({@code IslandCalls}); a Mixin that keeps the array, writes to it or passes it on (an
+     * injector with the target's arguments, a {@code @ModifyVariable}) would act on the copy, and
+     * the call must count.
+     */
+    static boolean onlyReducesArray(ClassModel model, String nameAndDesc) {
+        MethodModel m = method(model, nameAndDesc);
+        if (m == null || m.code().isEmpty() || (m.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) return false;
+        List<ClassDesc> params = m.methodTypeSymbol().parameterList();
+        if (params.isEmpty() || !params.getLast().isArray()) return false;
+        int slot = 0;
+        for (ClassDesc p : params.subList(0, params.size() - 1)) slot += java.lang.classfile.TypeKind.from(p).slotSize();
+        List<java.lang.classfile.Instruction> code = new ArrayList<>();
+        for (var e : m.code().get()) if (e instanceof java.lang.classfile.Instruction i) code.add(i);
+        for (int i = 0; i < code.size(); i++) {
+            var e = code.get(i);
+            if (e instanceof java.lang.classfile.instruction.StoreInstruction st && st.slot() == slot) return false;
+            if (!(e instanceof java.lang.classfile.instruction.LoadInstruction l) || l.slot() != slot) continue;
+            if (i + 1 >= code.size() || !calls(code.get(i + 1), "java/util/Arrays", "stream", "([Ljava/lang/Object;)Ljava/util/stream/Stream;")) return false;
+            int k = i + 2;
+            while (k < code.size() && (code.get(k) instanceof java.lang.classfile.instruction.LoadInstruction n && n.slot() != slot
+                    || code.get(k) instanceof InvokeDynamicInstruction)) k++;
+            if (k >= code.size() || !calls(code.get(k), "java/util/stream/Stream", "reduce",
+                    "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;")) return false;
+        }
+        return true;
+    }
+
+    private static boolean calls(java.lang.classfile.Instruction e, String owner, String name, String desc) {
+        return e instanceof InvokeInstruction c && c.owner().asInternalName().equals(owner) && c.name().equalsString(name)
+                && c.type().equalsString(desc);
+    }
+
+    /** What code outside the island may call back: every outside-supertype override of every instantiable class. */
+    private Set<String> callbacks() {
+        Set<String> out = new LinkedHashSet<>();
+        for (String c : new ArrayList<>(instantiated)) {
+            if (know(c) == null) continue;
+            Set<String> overridable = outsideOverridable(c);
+            // Inherited bodies from island superclasses run for this object too.
+            for (String s = c; s != null && know(s) != null; s = superOf(know(s))) {
+                for (MethodModel method : know(s).methods()) {
+                    String nd = method.methodName().stringValue() + method.methodType().stringValue();
+                    if (overridable.contains("*") ? !nd.startsWith("<") && (method.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
+                            : overridable.contains(nd)) {
+                        out.add(s + "." + nd);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The reach of every entry at once: one node per method, per virtual call site (a name and
+     * descriptor), per class initialization, and one for the library callbacks, each expanded
+     * once by the rules {@link Walk} follows. The reaches of two entries are mostly the same
+     * thousand methods, so walking each entry by itself costs hundreds of times this. An entry is
+     * open exactly when its walk would find nothing: no node it reaches forbids anything, and no
+     * pair of facts it reaches does ({@code Walk.run}'s last rules).
+     */
+    private final class Graph {
+        private static final int FORBIDS = 1, REPLACES = 2, RESUMES = 4, STORES_BOX = 8;
+        private final Map<String, Integer> ids = new HashMap<>();
+        private final List<String> nodes = new ArrayList<>();
+        private int[][] next = new int[1024][];
+        private int[] flags = new int[1024];
+        private int expanded;
+        private final Map<Entry, int[]> roots = new HashMap<>();
+
+        /** The node {@code kind} ({@code M}ethod, {@code V}irtual, {@code I}nitialize, {@code C}allbacks) of {@code name}. */
+        private int node(char kind, String name) {
+            return ids.computeIfAbsent(kind + name, k -> {
+                nodes.add(k);
+                return nodes.size() - 1;
+            });
+        }
+
+        /** Adds what {@link #evaluate} starts {@code e}'s walk from. */
+        void root(Entry e) {
+            List<Integer> out = new ArrayList<>();
+            String nd = e.name() + e.desc();
+            if (e.kind() != Kind.VIRTUAL) out.add(node('I', e.owner()));
+            if (e.kind() != Kind.STATIC_FIELD) {
+                String m = resolve(e.owner(), e.name(), e.desc());
+                if (m != null) out.add(node('M', m));
+            }
+            if (e.kind() == Kind.VIRTUAL) out.add(node('V', nd));
+            roots.put(e, ints(out));
+        }
+
+        /** Expands every node reached so far. */
+        void expand() {
+            for (; expanded < nodes.size(); expanded++) {
+                if (expanded == next.length) {
+                    next = java.util.Arrays.copyOf(next, 2 * expanded);
+                    flags = java.util.Arrays.copyOf(flags, 2 * expanded);
+                }
+                List<Integer> out = new ArrayList<>();
+                String name = nodes.get(expanded).substring(1);
+                switch (nodes.get(expanded).charAt(0)) {
+                    case 'M' -> method(name, out);
+                    case 'V' -> {
+                        for (String m : overrides.getOrDefault(name, List.of())) {
+                            if (dispatchable(m.substring(0, m.indexOf('.')))) out.add(node('M', m));
+                        }
+                    }
+                    case 'I' -> {
+                        ClassModel m = know(name);
+                        if (m == null) break;
+                        if (EntryReach.method(m, "<clinit>()V") != null) out.add(node('M', name + ".<clinit>()V"));
+                        m.superclass().ifPresent(s -> out.add(node('I', s.asInternalName())));
+                        for (var i : m.interfaces()) out.add(node('I', i.asInternalName()));
+                    }
+                    default -> { for (String m : callbacks()) out.add(node('M', m)); }
+                }
+                next[expanded] = ints(out);
+            }
+        }
+
+        private void method(String key, List<Integer> out) {
+            int dot = key.indexOf('.');
+            ClassModel model = know(key.substring(0, dot));
+            MethodModel m = model == null ? null : EntryReach.method(model, key.substring(dot + 1));
+            if (m == null || m.code().isEmpty()) return;
+            for (Op op : summary(key, m.code().get()).ops) {
+                switch (op.kind()) {
+                    case FORBID -> flags[expanded] |= FORBIDS;
+                    case ADD -> out.add(node('M', op.a()));
+                    case VIRTUAL -> out.add(node('V', op.a()));
+                    case INITIALIZE -> out.add(node('I', op.a()));
+                    case INSTANTIATE -> { if (addInstantiated(op.a())) instantiatedBy.put(op.a(), op.b()); }
+                    case CALLBACKS -> out.add(node('C', ""));
+                    case REPLACES -> flags[expanded] |= REPLACES;
+                    case RESUMES -> flags[expanded] |= RESUMES;
+                    case STORED_BOX -> flags[expanded] |= STORES_BOX;
+                }
+            }
+        }
+
+        private int[] stamp = new int[0];
+        private int stamps;
+
+        /** How many methods {@code e} reaches when nothing it reaches closes it, else -1. */
+        int open(Entry e) {
+            if (stamp.length < nodes.size()) stamp = new int[nodes.size()];
+            int mark = ++stamps, found = 0, methods = 0;
+            int[] queue = new int[nodes.size()];
+            int tail = 0;
+            for (int r : roots.get(e)) if (stamp[r] != mark) { stamp[r] = mark; queue[tail++] = r; }
+            for (int head = 0; head < tail; head++) {
+                int at = queue[head];
+                found |= flags[at];
+                if (nodes.get(at).charAt(0) == 'M') methods++;
+                for (int n : next[at]) if (stamp[n] != mark) { stamp[n] = mark; queue[tail++] = n; }
+            }
+            boolean closed = (found & FORBIDS) != 0 || (found & (REPLACES | RESUMES)) == (REPLACES | RESUMES)
+                    || (found & STORES_BOX) != 0 && answersBox(e);
+            return closed ? -1 : methods;
+        }
+
+        private static int[] ints(List<Integer> list) {
+            return list.stream().distinct().mapToInt(Integer::intValue).toArray();
+        }
+    }
+
+    private static boolean answersBox(Entry entry) {
+        return entry.kind() != Kind.STATIC_FIELD ? entry.desc().endsWith(")" + BOX) : entry.desc().equals(BOX);
     }
 
     /** One entry's walk. */
@@ -629,47 +821,12 @@ public final class EntryReach {
         void addCallbacks(String from) {
             if (callbacksAdded) return;
             callbacksAdded = true;
-            for (String c : new ArrayList<>(instantiated)) {
-                ClassModel m = know(c);
-                if (m == null) continue;
-                Set<String> overridable = outsideOverridable(c);
-                for (MethodModel method : m.methods()) {
-                    String nd = method.methodName().stringValue() + method.methodType().stringValue();
-                    if (overridable.contains("*") ? !nd.startsWith("<") && (method.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
-                            : overridable.contains(nd)) {
-                        add(c + "." + nd, "library callback (from " + from + ")");
-                    }
-                }
-                // Inherited bodies from island superclasses run for this object too.
-                for (String s = superOf(m); s != null && know(s) != null; s = superOf(know(s))) {
-                    for (MethodModel method : know(s).methods()) {
-                        String nd = method.methodName().stringValue() + method.methodType().stringValue();
-                        if (overridable.contains("*") ? !nd.startsWith("<") && (method.flags().flagsMask() & ClassFile.ACC_STATIC) == 0
-                                : overridable.contains(nd)) {
-                            add(s + "." + nd, "library callback (from " + from + ")");
-                        }
-                    }
-                }
-            }
+            for (String m : callbacks()) add(m, "library callback (from " + from + ")");
         }
 
-        /**
-         * Walks one method: replays its {@link Summary} (computed once per method and size of
-         * {@link #instantiated}, since its live code and nothing else depends on that).
-         */
+        /** Walks one method: replays its {@link Summary}. */
         void scan(String key, CodeModel code) {
-            var cached = summaries.get(key);
-            List<Op> ops;
-            if (cached != null && cached.getKey() == instantiated.size()) {
-                ops = cached.getValue();
-            } else {
-                int stamp = instantiated.size();
-                Summary r = new Summary();
-                record(key, code, r);
-                ops = r.ops;
-                summaries.put(key, Map.entry(stamp, ops));
-            }
-            for (Op op : ops) {
+            for (Op op : summary(key, code).ops) {
                 switch (op.kind()) {
                     case FORBID -> forbid(op.a(), op.b());
                     case ADD -> add(op.a(), op.b());
@@ -738,6 +895,8 @@ public final class EntryReach {
     /** One method's recorded walk. */
     private static final class Summary implements Sink {
         final List<Op> ops = new ArrayList<>();
+        /** The classes {@link #live} took to have no instance: the record holds while that is so. */
+        final Set<String> pruned = new TreeSet<>();
         @Override public void forbid(String why, String from) { ops.add(new Op(OpKind.FORBID, why, from)); }
         @Override public void add(String method, String from) { if (method != null) ops.add(new Op(OpKind.ADD, method, from)); }
         @Override public void virtual(String nameAndDesc, String from) { ops.add(new Op(OpKind.VIRTUAL, nameAndDesc, from)); }
@@ -749,13 +908,26 @@ public final class EntryReach {
         @Override public void storedBox(String where, String method) { ops.add(new Op(OpKind.STORED_BOX, where, method)); }
     }
 
-    /** Method summaries by method key, with the size of {@link #instantiated} they were made under. */
-    private final Map<String, Map.Entry<Integer, List<Op>>> summaries = new HashMap<>();
+    /** Method summaries by method key. */
+    private final Map<String, Summary> summaries = new HashMap<>();
+
+    /**
+     * Method {@code key}'s recorded walk, made once and again only when a class it was pruned by can
+     * have an instance after all: its live code and nothing else depends on {@link #instantiated}.
+     */
+    private Summary summary(String key, CodeModel code) {
+        Summary r = summaries.get(key);
+        if (r != null && java.util.Collections.disjoint(r.pruned, instanceOf)) return r;
+        r = new Summary();
+        record(key, code, r);
+        summaries.put(key, r);
+        return r;
+    }
 
     /** Records what walking method {@code key}'s live code does. */
-    private void record(String key, CodeModel code, Sink s) {
+    private void record(String key, CodeModel code, Summary s) {
         List<java.lang.classfile.CodeElement> elements = code.elementList();
-        boolean[] live = live(key, code, elements);
+        boolean[] live = live(code, elements, s.pruned);
         Handlers handlers = handlers(code, elements, live);
         if (handlers.swallow() != null) s.forbid("catches " + handlers.swallow() + " and may go on, which could hide an island abort", key);
         if (handlers.replace() != null) s.replaces(handlers.replace(), key);
@@ -943,6 +1115,8 @@ public final class EntryReach {
      * back: Object's three, or {@code *} when any supertype other than {@code Object} is outside.
      */
     private Set<String> outsideOverridable(String c) {
+        Set<String> done = overridable.get(c);
+        if (done != null) return done;
         Set<String> out = new TreeSet<>(OBJECT_CALLBACKS);
         ArrayDeque<String> todo = new ArrayDeque<>();
         todo.add(c);
@@ -958,8 +1132,11 @@ public final class EntryReach {
             m.superclass().ifPresent(s -> todo.add(s.asInternalName()));
             for (var i : m.interfaces()) todo.add(i.asInternalName());
         }
+        overridable.put(c, out);
         return out;
     }
+
+    private final Map<String, Set<String>> overridable = new HashMap<>();
 
     private static String superOf(ClassModel m) {
         return m == null ? null : m.superclass().map(s -> s.asInternalName()).orElse(null);

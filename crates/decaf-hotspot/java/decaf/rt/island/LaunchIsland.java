@@ -48,21 +48,25 @@ import java.util.TreeSet;
  * puts every selected nested jar there itself, so nested jars are not opened again: a nested jar
  * Fabric did not select never runs in this launch.
  *
- * <p><b>Caches</b> (I2 round 3), in the player's island cache only, names and hashes only (no
- * class bytes): the outcome cache and the entry cache. Both are keyed by the launch key, which
- * then also names Decaf's runtime jar, its host binary and the JVM by content, so a Decaf update
- * misses both.
+ * <p><b>Caches</b> (I2 rounds 3 and 5), in the player's island cache only, never copied off that
+ * machine: the outcome cache, the stored island and the entry cache. All are keyed by the launch
+ * key, which then also names Decaf's runtime jar, its host binary and the JVM by content, so a
+ * Decaf update misses them all.
  * <ul>
  *   <li><b>The outcome cache</b> ({@code outcomes/<key>.json}) holds the last build's summary by
  *       a key {@link #prepare} knows before Mixin opens: the launch key, the declaration and the
  *       resolver class path. When it says CLOSED, the launch opens Mixin without the island, as a
  *       launch with no island does, and builds nothing. A closed island then costs only reading
  *       one small file. A CLOSED that went stale only keeps the island shut, never wrong: any
- *       changed input is another key. An OPEN or PARTIAL outcome is not trusted: the island is
- *       built, with every selection and weave check, and only the entry cache may help.</li>
+ *       changed input is another key. An OPEN or PARTIAL outcome is never taken from here.</li>
+ *   <li><b>The stored island</b> ({@code classes/<key>.bin}, {@link StoredIsland}) holds what an
+ *       OPEN or PARTIAL build made, class bytes included, by the same key and with its own hash.
+ *       The launch then opens Mixin without the island, as for a closed one, checks after
+ *       selection that Mixin selected what the stored island was built with, and defines the
+ *       stored bytes. The weave's checks already passed for exactly these inputs.</li>
  *   <li><b>The entry cache</b> ({@code entries/<key>.txt}, {@link Island#entryCache}) holds what
  *       the pack pass and the per-entry rule decided, by a key over everything they read
- *       ({@code Island.entryKey}).</li>
+ *       ({@code Island.entryKey}). It helps a build only the stored island could not serve.</li>
  * </ul>
  * Without a runtime identity (Decaf's classes not in a jar) nothing is cached.
  *
@@ -87,7 +91,10 @@ public final class LaunchIsland {
     private static String launchKey;
     /** {@link Island#parentKey} of the JVM's class path, computed with the launch key; null when unknown. */
     private static String parentKey;
-    /** The outcome cache's key, or null when nothing may be cached. */
+    /** An earlier launch's island this launch may use ({@link StoredIsland}), and the parent it goes over; null when none. */
+    private static StoredIsland stored;
+    private static ClassLoader storedParent;
+    /** The key of the outcome cache and the stored island, or null when nothing may be cached. */
     private static String outcomeKey;
     /** Whether the launch key names Decaf's runtime and host by content (caches allowed). */
     private static boolean cacheable;
@@ -104,6 +111,8 @@ public final class LaunchIsland {
         launchKey = null;
         parentKey = null;
         outcomeKey = null;
+        stored = null;
+        storedParent = null;
         cacheable = false;
         IslandCalls.reset();
     }
@@ -154,6 +163,14 @@ public final class LaunchIsland {
             closedBefore = CACHED_CLOSED;
             return null;
         }
+        stored = outcomeKey == null ? null : StoredIsland.load(inputs.cacheDir(), outcomeKey);
+        if (stored != null) {
+            // An earlier launch built the island from these exact inputs: Mixin opens without the
+            // island (its classes are woven already), and build() installs the stored one.
+            storedParent = loader.getParent();
+            prepareMs = (System.nanoTime() - t0) / 1_000_000;
+            return null;
+        }
         List<Map.Entry<String, String>> tweakers = new ArrayList<>();
         for (String[] t : decaf.rt.sandbox.Tweaks.declared(modJars)) {
             tweakers.add(new java.util.AbstractMap.SimpleEntry<>(t[0] + "/" + t[1], t[2]));
@@ -172,14 +189,19 @@ public final class LaunchIsland {
     public static synchronized void build(Weaving weaving) {
         if (inputs == null) return;
         if (closedBefore == CACHED_CLOSED) return; // summary set by prepare
+        if (stored != null) {
+            useStored(weaving);
+            return;
+        }
         if (island == null) {
             summary = closed(closedBefore != null ? closedBefore : "the island was not prepared");
             return;
         }
         long t0 = System.nanoTime();
         String failure = null;
+        Map<String, Set<String>> selection = null;
         try {
-            Map<String, Set<String>> selection = selection(island.set());
+            selection = selection(island.set().classes);
             Island.Declared declared = new Island.Declared(selection,
                     weaving == null ? null : weaving.plugins(), inputs.configInputs(), launchKey,
                     LaunchIsland::modFiles, parentKey);
@@ -194,6 +216,15 @@ public final class LaunchIsland {
             return;
         }
         boolean recorded = IslandCalls.publish(island);
+        long t1 = System.nanoTime();
+        StoredIsland keep = null;
+        try {
+            if (outcomeKey != null) keep = StoredIsland.of(island, selection);
+            if (keep != null) keep.store(inputs.cacheDir(), outcomeKey);
+        } catch (RuntimeException | LinkageError e) {
+            keep = null; // the island answers all the same; the next launch builds again
+        }
+        long storeMs = (System.nanoTime() - t1) / 1_000_000;
         StringBuilder b = new StringBuilder("{");
         field(b, "status", island.status().name()).append(',');
         field(b, "key", island.key()).append(',');
@@ -204,6 +235,8 @@ public final class LaunchIsland {
         b.append("\"prepare_ms\":").append(prepareMs).append(',');
         b.append("\"keys_ms\":").append(keysMs).append(',');
         b.append("\"build_ms\":").append(buildMs).append(',');
+        b.append("\"stored_classes\":").append(keep == null ? 0 : keep.classCount()).append(',');
+        b.append("\"store_ms\":").append(storeMs).append(',');
         b.append("\"entries_cached\":").append(island.entriesCached()).append(',');
         b.append("\"reasons\":");
         array(b, island.reasons());
@@ -213,6 +246,46 @@ public final class LaunchIsland {
         summary = b.append('}').toString();
         // The outcome cache (class doc): a decided outcome, not a failure of the build itself.
         if (outcomeKey != null) storeOutcome(inputs.cacheDir(), outcomeKey, summary);
+        island.release();
+        island = null;
+    }
+
+    /**
+     * Step 3 with a stored island: when Mixin selected what it was built with, its classes answer;
+     * otherwise the island is closed for this launch, and the file is dropped, so the next launch
+     * builds again.
+     */
+    private static void useStored(Weaving weaving) {
+        long t0 = System.nanoTime();
+        String refused;
+        try {
+            refused = stored.refusal(weaving, selection(stored.islandClasses));
+        } catch (RuntimeException e) {
+            refused = "the host gave no Mixin selection for the island";
+        }
+        if (refused != null) {
+            StoredIsland.drop(inputs.cacheDir(), outcomeKey);
+            stored = null;
+            summary = closed(refused);
+            return;
+        }
+        boolean recorded = IslandCalls.publish(stored, storedParent);
+        StringBuilder b = new StringBuilder("{");
+        field(b, "status", stored.status).append(",\"cached\":true,");
+        field(b, "outcome_key", outcomeKey).append(',');
+        field(b, "key", stored.islandKey).append(',');
+        field(b, "parent_key", parentKey).append(',');
+        b.append("\"classes\":").append(stored.islandClasses.size()).append(',');
+        b.append("\"open_entries\":").append(stored.open.size()).append(',');
+        b.append("\"stored_classes\":").append(stored.classCount()).append(',');
+        b.append("\"recorded\":").append(recorded).append(',');
+        b.append("\"prepare_ms\":").append(prepareMs).append(',');
+        b.append("\"keys_ms\":").append(keysMs).append(',');
+        b.append("\"build_ms\":").append((System.nanoTime() - t0) / 1_000_000).append(',');
+        b.append("\"reasons\":");
+        array(b, stored.reasons);
+        summary = b.append('}').toString();
+        stored = null; // its loader keeps the classes
     }
 
     /**
@@ -242,8 +315,8 @@ public final class LaunchIsland {
     }
 
     /** {@code Bridge.islandSelection} for the island's classes, as {@code Declared.selection} takes it. */
-    private static Map<String, Set<String>> selection(IslandSet set) {
-        String[] classes = new TreeSet<>(set.classes).toArray(String[]::new);
+    private static Map<String, Set<String>> selection(java.util.Collection<String> islandClasses) {
+        String[] classes = new TreeSet<>(islandClasses).toArray(String[]::new);
         String[] rows = decaf.rt.Bridge.islandSelection(classes);
         if (rows == null) throw new IllegalStateException("the host gave no Mixin selection for the island");
         Map<String, Set<String>> out = new TreeMap<>();
@@ -410,12 +483,10 @@ public final class LaunchIsland {
 
     /** Every class and text resource of every class-path jar (class doc), streamed. */
     private static void modFiles(java.util.function.Consumer<Island.PackFile> each) {
-        for (String jar : jars) {
-            try (InputStream in = Files.newInputStream(Path.of(jar))) {
-                PackFiles.read(Path.of(jar).getFileName().toString(), in, false, each);
-            } catch (IOException e) {
-                throw new java.io.UncheckedIOException(e);
-            }
+        try {
+            PackFiles.read(java.util.Arrays.stream(jars).map(Path::of).toList(), each);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
     }
 

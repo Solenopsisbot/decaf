@@ -125,6 +125,7 @@ final class Extras {
     static void run(List<VoxelShape> r, StringBuilder o) {
         regs = r;
         out = o;
+        int core = r.size();
         section("singletons", () -> {
             val("class empty", () -> Shapes.empty().getClass().getName());
             val("class block", () -> Shapes.block().getClass().getName());
@@ -314,7 +315,64 @@ final class Extras {
         });
         section("end", () -> out.append("REGS ").append(regs.size()).append('\n'));
         if (Boolean.getBoolean("oracle.creativecore")) creativecore();
+        varargs(core);
         Fingerprint.run(out); // no-op unless -Doracle.fingerprint is set
+    }
+
+    /**
+     * The varargs {@code Shapes.or(VoxelShape, VoxelShape...)} at its edges: no element, one, the
+     * singletons anywhere in the list, a null first operand, a null element, a null array, long
+     * lists. After everything else, with its own Random. Operands are the core program's registers
+     * ({@code core} of them, what RouteReplay rebuilds), {@code EMPTY}, {@code BLOCK} or
+     * {@code null}; {@code NULLARRAY} is a null array. Nothing is registered.
+     */
+    static void varargs(int core) {
+        Random vr = new Random(20261222L);
+        section("varargs-or", () -> {
+            for (String first : new String[] {"EMPTY", "BLOCK", "null", "" + vr.nextInt(core), "" + vr.nextInt(core)}) {
+                orx(first);
+                orx(first, "EMPTY");
+                orx(first, "BLOCK");
+                orx(first, "null");
+                orx(first, "EMPTY", "null");
+                orx(first, "null", "EMPTY");
+                orx(first, "EMPTY", "EMPTY", "EMPTY");
+                orx(first, "NULLARRAY");
+                String x = "" + vr.nextInt(core), y = "" + vr.nextInt(core);
+                orx(first, x);
+                orx(first, x, x);
+                orx(first, x, "EMPTY", y);
+                orx(first, "EMPTY", x, y);
+                orx(first, x, y, "EMPTY");
+                orx(first, x, "null", y);
+                orx(first, x, "BLOCK", y);
+            }
+            for (int i = 0; i < 80; i++) {
+                String[] rest = new String[vr.nextInt(i < 70 ? 6 : 24)];
+                for (int k = 0; k < rest.length; k++) rest[k] = vr.nextInt(12) == 0 ? "EMPTY" : "" + vr.nextInt(core);
+                orx("" + vr.nextInt(core), rest);
+            }
+        });
+    }
+
+    /** One varargs join; also says whether the call left the caller's array as it was. */
+    static void orx(String first, String... rest) {
+        val("orx " + first + (rest.length == 0 ? "" : " " + String.join(" ", rest)), () -> {
+            VoxelShape[] array = rest.length == 1 && rest[0].equals("NULLARRAY") ? null : new VoxelShape[rest.length];
+            for (int i = 0; array != null && i < rest.length; i++) array[i] = operand(rest[i]);
+            VoxelShape[] before = array == null ? null : array.clone();
+            VoxelShape s = Shapes.or(operand(first), array);
+            return (s == null ? "NULL" : desc(s)) + (java.util.Arrays.equals(array, before) ? "" : " ARRAY-WRITTEN");
+        });
+    }
+
+    static VoxelShape operand(String name) {
+        return switch (name) {
+            case "null" -> null;
+            case "EMPTY" -> Shapes.empty();
+            case "BLOCK" -> Shapes.block();
+            default -> regs.get(Integer.parseInt(name));
+        };
     }
 
     /**

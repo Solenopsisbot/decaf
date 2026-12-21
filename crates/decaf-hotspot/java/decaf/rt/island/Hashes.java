@@ -16,6 +16,13 @@ final class Hashes {
         return HexFormat.of().formatHex(digest().digest(bytes));
     }
 
+    /** The hash of {@code length} bytes from {@code offset}. */
+    static String sha256(byte[] bytes, int offset, int length) {
+        MessageDigest md = digest();
+        md.update(bytes, offset, length);
+        return HexFormat.of().formatHex(md.digest());
+    }
+
     static String sha256(Path file) throws IOException {
         MessageDigest md = digest();
         try (InputStream in = Files.newInputStream(file)) {

@@ -7407,7 +7407,11 @@ impl State {
         first: &Value,
         array: JObject<'_>,
     ) -> Result<Value, Fail> {
-        self.shape_union_gate(&route.member)?;
+        let open = self.shape_union_open(&route.member);
+        if !open && (array.is_null() || !island::may_answer()) {
+            // Counted before any operand is read.
+            return self.island_union(env, route, first, None);
+        }
         if array.is_null() {
             return Err(null_receiver());
         }
@@ -7426,6 +7430,9 @@ impl State {
             let entry = env.get_object_array_element(&array, index)?;
             rest.push(self.decode_value(env, &entry, element)?);
             env.delete_local_ref(entry)?;
+        }
+        if !open {
+            return self.island_union(env, route, first, Some(&rest));
         }
         // #705: `Shapes` is a modelled owner, which refuses a placeholder operand before
         // it runs (`check_host`), as the interpreter does.

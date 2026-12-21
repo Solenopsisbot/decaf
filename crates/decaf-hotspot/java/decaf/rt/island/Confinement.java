@@ -65,6 +65,11 @@ final class Confinement {
         }
     }
 
+    /** Every package root, in both spellings: a file that contains none names no candidate. */
+    Set<String> roots() {
+        return byRoot.keySet();
+    }
+
     /** The candidates a text may name: those whose package root it contains. */
     private Set<String> mayName(String text) {
         Set<String> out = null;
@@ -77,9 +82,19 @@ final class Confinement {
         return out == null ? Set.of() : out;
     }
 
+    /** Files arrive on several threads, in any order: the reason kept is the first in text order. */
+    private synchronized void name(String candidate, String why) {
+        confined = null;
+        named.merge(candidate, why, (a, b) -> a.compareTo(b) <= 0 ? a : b);
+    }
+
+    private synchronized void refer(String candidate, String from) {
+        confined = null;
+        referrers.computeIfAbsent(candidate, k -> new TreeSet<>()).add(from);
+    }
+
     /** One class of the pack; {@code islandOnly} when it runs only inside the island (or nowhere). */
     void classFile(ClassModel model, boolean islandOnly) {
-        confined = null;
         String self = model.thisClass().asInternalName();
         for (var entry : model.constantPool()) {
             if (entry instanceof ClassEntry c) {
@@ -87,13 +102,13 @@ final class Confinement {
                 while (n.startsWith("[")) n = n.substring(1);
                 if (n.startsWith("L") && n.endsWith(";")) n = n.substring(1, n.length() - 1);
                 if (!islandOnly && !n.equals(self) && candidates.contains(n)) {
-                    referrers.computeIfAbsent(n, k -> new TreeSet<>()).add(self);
+                    refer(n, self);
                 }
             } else if (entry instanceof StringEntry s && !islandOnly) {
                 String v = s.stringValue();
                 if (v.length() < 3 || (v.indexOf('.') < 0 && v.indexOf('/') < 0)) continue;
                 for (String c : mayName(v)) {
-                    if (names(v, c)) named.putIfAbsent(c, self + " names it in the string \"" + v + "\"");
+                    if (names(v, c)) name(c, self + " names it in the string \"" + v + "\"");
                 }
             }
         }
@@ -101,10 +116,9 @@ final class Confinement {
 
     /** One text resource of the pack. */
     void resource(String path, byte[] bytes) {
-        confined = null;
         String text = new String(bytes, StandardCharsets.ISO_8859_1);
         for (String c : mayName(text)) {
-            if (text.contains(c) || text.contains(c.replace('/', '.'))) named.putIfAbsent(c, "resource " + path + " names it");
+            if (text.contains(c) || text.contains(c.replace('/', '.'))) name(c, "resource " + path + " names it");
         }
     }
 

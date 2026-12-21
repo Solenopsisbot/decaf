@@ -357,9 +357,12 @@ rule with a per-entry rule that opens the shape entries on the 198-jar pack. Cod
   symbolic owner and `Block`, and every operand converts (below); else **Count**.
 
 Only the bridge can take the Island route. `HostSession::dispatch`, `shape_boxes`,
-`shape_answer_open`, the runtime's three host-call sites and the varargs `Shapes.or` all treat
-anything but Model as Count, so an Island route that reaches them counts. The older
-`getShape`/`getCollisionShape` answers (`block_shape_query_blocked`) never route to the island.
+`shape_answer_open` and the runtime's three host-call sites all treat
+anything but Model as Count, so an Island route that reaches them counts. The bridge handles the
+varargs `Shapes.or(a, b...)` itself, because only it can read the mod's array: `State::shape_union`
+asks the route with the array's elements as operands and, on Island, makes the call
+(`State::island_union`, "The door" below). The older `getShape`/`getCollisionShape` answers
+(`block_shape_query_blocked`) never route to the island.
 
 ### The report
 
@@ -409,9 +412,8 @@ The steps (`decaf-hotspot/src/loader/island.rs`, `java/decaf/rt/island/LaunchIsl
 
 Nothing here refuses a launch. A missing cache directory, an unreadable or wrong jar, a missing
 tweaker, a build failure: each closes the island with its reason, and every shape call counts as
-P9 counts it. The woven island classes themselves are never cached: an island that may open is
-woven again from the player's jar on every server start, on the player's machine ("Caches"
-below says what is cached and why the weave is not skipped).
+P9 counts it. The finished island is stored on the player's machine and nowhere else, and a later
+start with the same inputs uses it instead of weaving again ("The stored island" below).
 
 **On the 198-jar pack in a real launch the island is CLOSED** (I2 round 2, cytonic CLI launch).
 The build runs (about 17 s per server start), but the weaver reports that Mixin selection ran a
@@ -429,8 +431,8 @@ A second reason stands behind that one: `Bridge.islandSelection` leaves out 18 M
 applies (lithium's, c2me's, packetfixer's), because the host's index does not follow the config
 plugins' decisions yet. Lane M1 also covers this. With both rules switched off in a throwaway runtime, and
 the three classes M1 may leave uncertain marked so, the same launch opens: PARTIAL, 509 of 509
-entries, 212 fewer counted shape calls (220 to 8), 12 more registrations, none lost. A cold start then costs
-about 16 s more, and a warm one, with the entry cache, about 2 s.
+entries, 212 fewer counted shape calls (220 to 8; the 8 were the varargs `Shapes.or`, which round 5
+routes too), 12 more registrations, none lost. "What an open island costs" below has its start-up cost.
 
 ### What a closed island costs (I2 round 3)
 
@@ -463,7 +465,8 @@ before the passes were skipped.
 After the build nothing is woven or generated any more (`IslandLoader.seal`): a weave runs mod code
 that may need the host, and an island call runs inside a host call.
 
-**Caches** (`LaunchIsland`, "Caches"; in the player's island cache only, names and hashes only):
+**Caches** (`LaunchIsland`, "Caches"; in the player's island cache only. Only the stored island,
+next section, holds class bytes):
 
 - **The outcome cache** (`outcomes/<key>.json`). Its key is known before Mixin opens: the launch
   key (config key, side, the JVM and its options, Decaf's runtime jar and host binary by content,
@@ -472,12 +475,12 @@ that may need the host, and an island call runs inside a host call.
   launch without an island, and builds nothing. A warm start of a closed island is then the base
   launch plus one small file read and the key's file hashes. A stale CLOSED can only keep the
   island shut, which is always honest, and any changed input is another key. An OPEN or PARTIAL
-  outcome is never trusted.
+  outcome is never taken from this cache.
 - **The entry cache** (`entries/<key>.txt`, `Island.entryCache`). It holds what the pack pass and
   the per-entry rule decided, by a key over everything they read (`Island.entryKey`): the launch
   key, the declaration, the game jar, tweaks, layout, the selection, every woven island class and
-  every reached mod class by content, the uncertain classes, the parent key, the audit rows, the edge scan's answer, plugins and config inputs. A warm open start
-  skips both passes.
+  every reached mod class by content, the uncertain classes, the parent key, the audit rows, the edge scan's answer, plugins and config inputs. It helps
+  a build only the stored island could not serve.
 - **The key's file hashes** (`Bridge.fileSha256s`, `loader::island::file_sha256s`). The key
   covers about 730 MB of jars on the 198. The host hashes them on up to four threads. Files over
   1 MiB go through its existing digest memo (`file_digest.rs`: reused only while the identity
@@ -488,14 +491,6 @@ Measured on the 198 (cytonic, paired and interleaved server starts, `--fabric-ga
 the base without I2): a warm start of a closed island differs by -0.29 s on average (10 pairs,
 standard error 0.19), with the counts, registrations and, from the second warm start, the
 rewrite-cache hits of base. A cold closed start costs 0.95 s more (4 pairs, standard error 0.23).
-The entry cache has run in the harness and in that throwaway launch (a build of 1.6 s instead of 16 s);
-no real launch has opened the island yet.
-
-**Not cached: the weave of an island that may open.** The weave is the check that every selected
-Mixin applied, and running it through the launch's Mixin also leaves Mixin's own class state as a
-weave leaves it, which later mod weaves may read. Skipping it would trade a second of start time
-for a guess about both.
-
 **Not removable: the cold first start of a closed island.** Mixin's selection runs once, before
 the build, and in island mode it differs from a launch without one: the island-targeting Mixins
 stay selected, so plugins see more `shouldApplyMixin` calls and fewer Mixins are left to H5a.
@@ -507,6 +502,63 @@ first start, as every such load does (`ClassInputs.selecting`). On the 198 that 
 mostly MixinSquared's. The first warm start rewrites and stores them, and every start after it
 has base's hits.
 
+### What an open island costs (I2 round 5)
+
+Round 4 left an open island at about 16 s of extra cold start and 2 s of extra warm start.
+
+**The stored island** (`StoredIsland`, `classes/<key>.bin` in the player's island cache, 3.8 MB on
+the 198). After an OPEN or PARTIAL build the launch stores what it made: status, island key,
+reasons, open and array entries, the Mixin selection it was checked against, and the exact bytes of
+every class the sealed island loader would define for a name its code can resolve (516 classes),
+with the names it takes from its parent. The next start with the same key:
+
+1. finds the file by the outcome cache's key: every class-path jar by content, the game jar, the
+   config files, the JVM and its options, Decaf's runtime and host, the declaration, Fabric's
+   class-tweaker reader, the parent class path. When any of these is unknown (an unreadable jar, a
+   runtime that is no jar, JVM options Decaf cannot name) there is no key, and nothing is stored
+   or used;
+2. checks the file's SHA-256 over all of it. A damaged file, another format or another key is a miss;
+3. opens Mixin **without island mode**, exactly as a launch without an island;
+4. after Mixin's selection, compares `Bridge.islandSelection` with the stored selection and asks
+   whether the selection ran a counted call. On any difference the island is CLOSED for this
+   launch and the file is dropped, so the next start builds again;
+5. defines the stored bytes (`StoredIsland.Loader`) and reports the same status, key and entries.
+
+The weave checks that every selected Mixin applied. It checked that for exactly these inputs when
+the island was built, so a matching key repeats nothing. A name that is neither stored, nor listed
+as the parent's, nor the JDK's own aborts and counts: the loader never answers from a guess, and
+the built loader treats a class that was not there when it was sealed the same way. One thing
+differs from a cold start: the launch's own Mixin has not woven the island's classes, so its
+internal class state is that of a launch without an island. That state is the one every closed or
+undeclared launch has, and on the 198 the counts, registrations, failures and entrypoint results of
+a cold and a warm start are identical. The cache keeps the newest three islands.
+
+**The cold build.** Its two long passes now read less:
+
+- the pack pass (writes to island state, confinement) reads the class-path jars on up to four
+  threads and looks at each file's raw bytes first (`PackFilter`): only a file that contains a
+  reached class's package, a guard field's name or a `putstatic` to an island or guard class is
+  parsed. The filter may keep a file that does not matter, never drop one that does;
+- the per-entry rule walks one node graph shared by all 509 entries instead of walking each entry
+  alone (`EntryReach.Graph`). `decaf.island.checkReach=true` walks both and closes the island when
+  they differ; `controls.sh` runs it.
+
+Measured on the 198 (cytonic, interleaved server starts of the same pack, six cold rounds and ten
+warm ones, against the same Decaf with the island CLOSED by today's selection rule; the open
+island is the throwaway runtime with lane M1's two rules switched off):
+
+| extra start-up, open against closed | round 4 | round 5 |
+|---|---|---|
+| cold, wall | +16.1 s (standard error 0.4) | +2.9 s (0.3) |
+| cold, CPU | +15.9 s | +6.5 s |
+| warm, wall (median of pairs) | +2.2 s | +0.06 s |
+| warm, peak RSS (mean) | +21 MB | +4 MB |
+
+The closed medians are 30.7 s cold and 19.3 s warm. The cold build takes 2.6 s (a closed one 0.35)
+and storing it 0.26 s; much of the extra CPU time is the pack pass's threads and the compiler's.
+On two cores only (`taskset`, three rounds each) the extra is +3.7 s cold (0.2) and +0.06 s warm. A
+warm start spends about 65 ms on the key, the file and its hash.
+
 ### The door (`bridge/island.rs`)
 
 Before the host dispatch, on the boxed path and both scalar lanes, a call routed Island goes to
@@ -515,12 +567,19 @@ Before the host dispatch, on the boxed path and both scalar lanes, a call routed
 - **Operands** (`island_arg`): primitives as boxes; `null`; an island object as its slot; an exact
   host `AABB` as six doubles (the island builds its own); a vanilla `Direction`,
   `Direction$Axis`, `Direction$AxisDirection` or `BooleanOp` constant by name. Each must fit its
-  parameter's kind. A host `VoxelShape`, an array (the varargs `Shapes.or`), a string, a mod
-  object or anything else counts the call. **`Vec3` does not convert**: the host has no exact
+  parameter's kind. A host `VoxelShape`, a string, a mod object or anything else counts the call. **`Vec3` does not convert**: the host has no exact
   general `Vec3` model (only the client's text-keyed values), so an island `Vec3` stays an island
   object (family `v3`) and a host `Vec3` operand counts the call. (`Island.CONVERTED` still lists
   `Vec3` as instantiable from outside, which only widens the per-entry rule's dispatch: the safe
   direction.)
+- **An array** crosses for one call, the varargs `Shapes.or(VoxelShape, VoxelShape...)`. The bridge
+  reads the mod's array and converts it element by element: an island object or null, and one
+  element of any other kind counts the whole call. The island makes its own `VoxelShape[]` of
+  them. That copy is exact only while the island's code does nothing with the array but read its
+  elements, so the door takes an array only for a static entry whose woven body passes it straight
+  to `Arrays.stream(...).reduce(...)` (`EntryReach.onlyReducesArray`, `Island.arrayEntries`); a
+  Mixin that keeps, writes or hands on the array makes the call count. A null array counts (the
+  real call throws), as does a null element the real join rejects.
 - **Answers**: a primitive by the declared type; an exact island `AABB` as a host `AABB` with the
   same field bits; a vanilla constant (checked by identity against the island's own constants;
   a constant a Mixin added stays an island object) as the host constant; anything else as an
@@ -636,14 +695,19 @@ On the 198 the three island classes the weaver may still be unsure of (`Compound
 - `tests/island/run.sh` (Java only, the player's machine, `unshare -rn`) now also replays the
   pinned oracle lines through the door (`RouteReplay`): the steps go in and come out exactly as
   the bridge sends and gets them. `ROUTE-REPLAY EXACT` means no line differs from real Fabric;
-  steps the bridge counts (array operands, `toString`, real throws, and the steps that use their
-  results) print `COUNTED`. A probe asks the door for a member that is not an open entry
+  steps the bridge counts (`toString`, real throws, and the steps that use their
+  results) print `COUNTED`, and `ROUTE-UNANSWERED` says how many the real game answers but the door
+  does not (0). The oracle's `varargs-or` section covers the join with no element, one, `EMPTY`,
+  full blocks, a null element and a null array. A probe asks the door for a member that is not an open entry
   (`Mth.floor`) and must be counted. A CLOSED island (bad jar hash, missing tweaker) installs
   nothing and every line counts.
 - `controls.sh` also checks round 3's rules: `shim-probe` (no island class is a kept target, a shim
   load does not count, another uncertain class's load does) and the entry cache (a first run
   fills it, a second takes 509 of 509 open entries from it with the same island key and an exact
-  oracle replay, and another launch key misses). `IslandSelfTest` checks the cache files, and
+  oracle replay, and another launch key misses), the stored island (written, read back and defined
+  by its own loader: the oracle and the door must answer line for line as the built island) and the
+  shared entry graph. `IslandSelfTest` checks the cache files (damage, another key, another
+  selection), the raw filter and the parallel reader, and
   `loader::island::tests` the host's file hashes.
 - The I1+I2 review's fixes (round 4): `controls.sh` runs `noshims` (a parent that is no launch's),
   `innerjar` (no authlib anywhere), `pluginwrite` (a class beside a config's Mixins writes the guard
