@@ -68,8 +68,9 @@ public final class OracleCore {
         try {
             s = call.run();
         } catch (Throwable t) {
-            out.append(step).append(" => THROW ").append(t.getClass().getName()).append(' ')
-                    .append(String.valueOf(t.getMessage())).append('\n');
+            String edge = Extras.edge(t);
+            out.append(step).append(edge != null ? " => COUNTED " + edge
+                    : " => THROW " + t.getClass().getName() + " " + t.getMessage()).append('\n');
             return -1;
         }
         String res;

@@ -208,6 +208,33 @@ final class ClassShapes {
         });
     }
 
+    /** Every class {@code raw} names, in a class constant or a descriptor (internal names). */
+    static java.util.Set<String> named(byte[] raw) {
+        ClassModel model = CF.parse(raw);
+        java.util.Set<String> out = new java.util.TreeSet<>();
+        for (var entry : model.constantPool()) {
+            switch (entry) {
+                case java.lang.classfile.constantpool.ClassEntry c -> {
+                    if (c.asInternalName().startsWith("[")) described(c.asInternalName(), out);
+                    else out.add(c.asInternalName());
+                }
+                case java.lang.classfile.constantpool.NameAndTypeEntry t -> described(t.type().stringValue(), out);
+                case java.lang.classfile.constantpool.MethodTypeEntry t -> described(t.descriptor().stringValue(), out);
+                default -> { }
+            }
+        }
+        for (var f : model.fields()) described(f.fieldType().stringValue(), out);
+        for (var m : model.methods()) described(m.methodType().stringValue(), out);
+        return out;
+    }
+
+    private static final java.util.regex.Pattern DESCRIBED = java.util.regex.Pattern.compile("L([^;]+);");
+
+    private static void described(String descriptor, java.util.Set<String> out) {
+        var m = DESCRIBED.matcher(descriptor);
+        while (m.find()) out.add(m.group(1));
+    }
+
     static boolean isStatic(MethodModel m) {
         return (m.flags().flagsMask() & ClassFile.ACC_STATIC) != 0;
     }

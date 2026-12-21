@@ -9,9 +9,9 @@ from it (woven bytes) stays on the player's machine.
 
 I1 builds the infrastructure and decides the island's **health** for a launch. **I1 changes no answer
 a mod gets**: no mod call reaches the island yet. I2 switches P9's shape gate to answer from the island
-while it is OPEN ([I2 seam](#the-i2-seam), [what I2 landed](#i2-shape-answers-from-the-island)). **No
-launch builds an island yet** (the launch does not declare the game jar's path), so every launch
-still counts what P9 counts.
+while it is OPEN ([I2 seam](#the-i2-seam), [what I2 landed](#i2-shape-answers-from-the-island)). A
+launch builds an island only when it declares the player's game jar (`--fabric-game-jar`); without
+one it counts what P9 counts.
 
 Code: `java/decaf/rt/island/` (`Island`, `IslandSet`, `IslandLoader`, `EdgeScan`, `ClassShapes`,
 `GameJar`, `IslandTweaks`), with island mode in `java/decaf/rt/mixin/` (`Weaving`, `impl/MixinWeaver`,
@@ -29,6 +29,7 @@ comments document each line kind:
 | Line | Meaning |
 |---|---|
 | `island`, `version`, `game-jar-sha256`, `bundler-entry` | the island's name, and the one jar it accepts: the inner server jar of the vanilla bundler, by SHA-256 |
+| `library <path> <sha256>` | a library of the game inside the bundler: the island takes a class of it from there when the launch's class path has no such class (`ExtraCodecs`' initializer uses authlib, which Decaf's class path leaves out) |
 | `class <name>` | an island class: jar bytes, then every class tweaker, then the Mixin weaver |
 | `slice <class> <method>...` | a world-owning class reached only through these static helpers: their bodies are copied, every other static method is a counted stub, no initializer |
 | `identity <class> <member>` | a slice member modelled as "return the first argument" |
@@ -60,6 +61,9 @@ So `IslandLoader` is a sibling of the mod loader with the same parent. It define
 | EDGE-GAME | a declared game edge: real signatures, aborting bodies |
 | MOD | a mod class island code reaches, woven (it must link against island types) |
 | EDGE | a mod class the edge scan marked: real signatures, aborting bodies |
+| EDGE uncertain | an island, slice or mod class whose weave is uncertain ([below](#an-uncertain-weave)): the same stub |
+| NEIGHBOUR | a game class outside the declaration: real signatures, aborting bodies |
+| LIBRARY | a class of a declared game library the launch's class path lacks, from the player's bundler, as it is |
 | GENERATED | a class Mixin generates |
 | HOLLOW | harness only: a link-only stand-in for a game class outside the island (a launch has the shim) |
 
@@ -134,11 +138,14 @@ answer.
   computed as a least fixed point over the whole initializer-reference closure, so a cycle with
   an outside reference is unclean all the way round. The reached classes that aren't clean are
   EDGE classes.
+  An initializer that touches JVM state the sandbox models is unclean too
+  ([below](#jvm-state-the-sandbox-models)).
 - **Handler pass** (S2's extension). Every method Mixin merged into a woven island class
   (`@MixinMerged`) is walked at method level through the mod methods it calls and the lambdas it
   creates. A handler whose reach leaves the island becomes a **handler edge**, and its body
   aborts and counts. Leaving means any of:
   - an effectful JDK call (files, network, processes, threads, the environment);
+  - JVM state the sandbox models, guards, counts or refuses;
   - a library call that is handed a URI, URL, File or Path;
   - the loader;
   - a game class outside the island;
@@ -148,8 +155,10 @@ answer.
 
 On the 198 pack (shapes island):
 
-- EDGE classes: `CreativeCore` (the only one the oracle reaches), `CarpetSettings`, and three
-  creativecore classes whose initializers reach client or world classes.
+- EDGE classes: `CreativeCore`, `CarpetSettings`, carpet's `BlockRotator$CactusDispenserBehaviour`,
+  three creativecore classes whose initializers reach client or world classes, creativecore's
+  `CreativeHackery` (`Unsafe.getUnsafe`, which H6 refuses) and mcwifipnp's
+  `UUIDFixer$PolicyHolder` (`GsonBuilder.create`, which H6 models).
 - Handler edges:
   - carpet's `DirectionMixin` `getYaw`/`getPitch` redirects;
   - mcwifipnp's `detour_createOfflinePlayerUUID` (files and a URL);
@@ -184,13 +193,15 @@ environment, Decaf's lowmem flags and the same tmpdir. Results on the 198 pack:
 - The real-Fabric reference is `ref.sh`, with the same oracle, JDK, flags and declared config
   files. Two launches gave byte-identical output.
 - Island vs reference:
-  - values: 4225 identical, 26 COUNTED (CreativeCore), 0 different;
+  - values: 3927 identical, 324 COUNTED, 0 different. The counted lines are creativecore's own
+    shape factory and the joins of its results (`CreativeHackery` is an edge since the review's
+    P1-4; 26 before). No host call makes such a shape;
   - structural fingerprint of all 93 island classes: identical;
   - Mixins merged per island class, read from Mixin's export on both sides: 93 of 93 identical.
 - Status **CLOSED**, by the neighbour rule only. Nine Mixins on eight neighbour classes that
   island code references: ListTag, CompoundTag$1, VarInt, VarLong, ByteBufCodecs$37,
   Identifier, RegistryFriendlyByteBuf and Entity. Every other rule holds.
-- `controls.sh`: eleven negative controls:
+- `controls.sh`: I1's eleven negative controls:
   - no Mixins, no lithium shapes, no creativecore;
   - one tweaker unread, a bad jar, undeclared config inputs;
   - a Mixin suppressed while its context is made, the same Mixin failing a required config
@@ -442,11 +453,14 @@ closes the island whatever follows, so those passes (about 15 s on the 198) only
 an island that was closed already. A closed island's report now lists only the reasons found
 before the passes were skipped.
 
+After the build nothing is woven or generated any more (`IslandLoader.seal`): a weave runs mod code
+that may need the host, and an island call runs inside a host call.
+
 **Caches** (`LaunchIsland`, "Caches"; in the player's island cache only, names and hashes only):
 
 - **The outcome cache** (`outcomes/<key>.json`). Its key is known before Mixin opens: the launch
-  key (config key, side, Decaf's runtime jar and host binary by content, the JVM, and every
-  class-path jar by content, in order), the declaration and the resolver class path. When the
+  key (config key, side, the JVM and its options, Decaf's runtime jar and host binary by content,
+  every mod jar by content, in order, and the parent key), the declaration and the resolver class path. When the
   last build with that key closed, the launch opens Mixin **without island mode**, exactly as a
   launch without an island, and builds nothing. A warm start of a closed island is then the base
   launch plus one small file read and the key's file hashes. A stale CLOSED can only keep the
@@ -454,8 +468,8 @@ before the passes were skipped.
   outcome is never trusted.
 - **The entry cache** (`entries/<key>.txt`, `Island.entryCache`). It holds what the pack pass and
   the per-entry rule decided, by a key over everything they read (`Island.entryKey`): the launch
-  key, the declaration, the game jar, tweaks, layout, the selection, every woven island class by
-  content, the audit rows, the edge scan's answer, plugins and config inputs. A warm open start
+  key, the declaration, the game jar, tweaks, layout, the selection, every woven island class and
+  every reached mod class by content, the uncertain classes, the parent key, the audit rows, the edge scan's answer, plugins and config inputs. A warm open start
   skips both passes.
 - **The key's file hashes** (`Bridge.fileSha256s`, `loader::island::file_sha256s`). The key
   covers about 730 MB of jars on the 198. The host hashes them on up to four threads. Files over
@@ -521,13 +535,42 @@ in the island loader as a NEIGHBOUR stub (real signatures, aborting bodies), so 
 links against a parent shim. The harness's HOLLOW layout is kept for comparison
 (`-Disland.layout=hollow`).
 
+**The parent is the launch's class path**, and the rules read it: a class the parent serves is a
+library, unless its class-path root also serves a shim of an island class, which makes it a game
+class outside the island (the client's classes have shims but are in no server jar). The review's
+P1-1 was exactly a difference here: the harness ran without `shims.jar`, and the rule took a
+launch's shims for the classes island code calls, although the loader defines its own stubs of
+those names. Two checks keep the two alike:
+
+- the island closes when its parent has no shim of an island class ("the island's parent is no
+  launch's class path");
+- `Declared.parentKey` names the parent's jars by name, order and content. The harness refuses to
+  run unless it equals `tests/island/p198/launch-parent.txt`, a launch's summary reports it
+  (`parent_key`), and both compute it with `Island.parentKey`. An unknown one closes the island.
+  A launch's overlay directory (its own access-widened copies of the shims) is left out: the jars
+  it is written from and the tweakers are in the launch key.
+
+The class path must also give island code every library class the game's code names. One that
+neither it nor the declared jar has closes the island. So the bundler is the form to declare: with
+the inner jar alone the 198 launch has no authlib. A mod jar's own copy of such a class closes it too.
+
 **Per-entry rule** (`EntryReach`): an entry is open when nothing it can reach leaves the island or
 reads state the launch may not share. The walk:
 
 - runs to a fixed point over the instantiated classes; virtual calls dispatch by rapid type
   analysis (an override counts only in a class something instantiates; interface defaults always);
 - prunes branches an `instanceof` guard proves dead for the instantiated set (never for
-  interfaces), and keeps exception handlers;
+  interfaces);
+- forbids a live handler that could hide an abort. After an edge's initializer has failed once, the
+  JVM answers each later use with its own `NoClassDefFoundError`, which `IslandHits` does not see.
+  A handler that catches it and may go on is forbidden. One that catches it only to throw
+  something else (javac's `MatchException`) is forbidden when another handler in the same reach
+  could catch that. Handlers over nothing but a record pattern's plain accessors are safe, and
+  so is an enum switch map's `NoSuchFieldError`;
+- forbids an instruction with an effect or on JVM state (next section), a method handle or dynamic
+  constant (javac's `nullConstant` aside), and a member of a stub;
+- closes an entry that answers an `AABB` when its reach reads a stored one or mod code casts to
+  one: the host copies the box, so `==` could differ;
 - forbids an edge, a neighbour, a handler edge, a counted slice member, a library callback into a
   mod, and a mod static unless it is **confined** (a reached mod class named only by island-only
   code, with no string, package string or text resource naming it: its statics are island state),
@@ -537,8 +580,48 @@ reads state the launch may not share. The walk:
   revert proofs showed neither opened an entry on the 198 that confinement did not already open,
   so round 2 dropped both to shrink the rule.
 
+The values the host converts need open entries as well: making an `AABB` runs its woven
+constructor, and naming a `Direction` constant runs the enum's initializer.
+
+An abort inside an island class's initializer leaves that class broken, or built from a value an
+edge never computed. It **spoils** the island: every later call counts (`IslandHits.spoiled`).
+
 `decaf.island.explain=<entry key>` prints a path for every blocker. `decaf.island.entryRule=off`
 (revert proofs only) turns the rule off.
+
+### JVM state the sandbox models
+
+The launch's copy of a mod class goes through H6's rewrite. The island's copy is raw woven bytes, so
+a `System.getProperty` there would read this JVM's property where the launch's copy gets the model's.
+The island therefore asks H6's own plan about every instruction (`IslandGate`, over
+`Rewrite.gated`), so the two lists cannot drift apart:
+
+- **mod code**, and what Mixin put into an island class: anything H6 models, guards, counts or
+  refuses is barred. A call H6 decides by its receiver's class is barred when some class that mod
+  code in the island can make selects a gated method;
+- **the game's own code** (an instruction the method had before weaving): only a JDK member H6
+  models, guards or refuses. H6 never rewrites game code, and a call it merely counts for a mod
+  answers in the island as in the real game.
+
+Barred means: an initializer makes its class an edge, a Mixin handler becomes a handler edge, and an
+entry that reaches it is closed. What this does not follow: an object a permitted library call
+returns, on which mod code then calls a JDK interface method. Its class is not known here.
+
+### An uncertain weave
+
+The weaver may be unsure of a class (a counted call ran before its weave), leave a Mixin out of it, or
+not apply a selected one. For an island class the last two close the island. Otherwise, and for
+every mod class the island reaches, the class and its subtypes are defined as aborting stubs
+(`Island.exclude`): a call that runs one counts, and the status is PARTIAL. An uncertain class the
+host converts values into (`AABB`, `Vec3`) closes the island. A Mixin on a stubbed class runs in the
+real game but not here, so for confinement and the write scan it counts as code outside the island.
+
+Those scans read every class of the pack. Only a class that carries `@Mixin` itself and that no
+selected config applies is skipped. A config plugin and its helpers live in a Mixin package too,
+but they run.
+
+On the 198 the three island classes the weaver may still be unsure of (`CompoundTag`, `NbtAccounter`,
+`ExtraCodecs$TagOrElementLocation`) leave all 509 entries open and the replay exact.
 
 ### Tests
 
@@ -554,6 +637,12 @@ reads state the launch may not share. The walk:
   fills it, a second takes 509 of 509 open entries from it with the same island key and an exact
   oracle replay, and another launch key misses). `IslandSelfTest` checks the cache files, and
   `loader::island::tests` the host's file hashes.
+- The I1+I2 review's fixes (round 4): `controls.sh` runs `noshims` (a parent that is no launch's),
+  `innerjar` (no authlib anywhere), `pluginwrite` (a class beside a config's Mixins writes the guard
+  field), `uncertainbox`, `uncertaingame` and `uncertainmod`, and checks that a second weave of each
+  reached mod class gives the same bytes (`reweave`). `IslandSelfTest` holds the rules the pack
+  does not exercise: the JVM-state gate, the handler rule, stored boxes, superinterface bodies, stubs,
+  method-handle constants, spoiling, and libraries from a synthetic bundler.
 - `voxel_shape_gate`'s tests: the route under no report, CLOSED, OPEN without the entry, OPEN and
   PARTIAL with it, host-shape and island operands, and `dispatch` counting every non-Model route;
   the value conversions.

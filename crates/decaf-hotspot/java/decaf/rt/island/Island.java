@@ -71,6 +71,17 @@ public final class Island implements Closeable {
     private final Map<String, byte[]> wovenIsland = new TreeMap<>();
     /** The neighbour rule's reasons, kept apart: they alone may leave the island PARTIAL. */
     private final java.util.Set<String> neighbourReasons = new java.util.LinkedHashSet<>();
+    /**
+     * Classes the island defines whose weave is uncertain (binary names, {@link Weaving#uncertain}):
+     * island classes, slices and reached mod classes. Which Mixins real Fabric weaves into them is
+     * not known, so their bytes are not either. They do not close the island: the loader defines
+     * each as an edge, so a call that runs any of its code aborts and counts, their own entries are
+     * closed, and the island is at most PARTIAL. A subtype of one is excluded with it (what an
+     * unknown Mixin adds to a supertype can change how the subtype resolves a call).
+     * {@link #uncertainReasons} says so per class.
+     */
+    private final Set<String> excluded = new TreeSet<>();
+    private final Set<String> uncertainReasons = new java.util.LinkedHashSet<>();
     /** Internal owner to the member names a selected Mixin may change there (the neighbour rule's input). */
     private final Map<String, Set<String>> flagged = new TreeMap<>();
     /** Every entry's verdict ({@link EntryReach}), by entry key; empty until the rules all ran. */
@@ -170,14 +181,28 @@ public final class Island implements Closeable {
      *     when they are not declared: then an island Mixin with a plugin closes the island.
      * @param launchKey the launch's own key (mod jars, flags, environment), which the island key
      *     extends; null when unknown.
+     * @param parentKey {@link #parentKey} of the class path the island's parent serves (Decaf's
+     *     shims, then the libraries); null when unknown, which closes the island.
      */
     public record Declared(Map<String, Set<String>> selection, Map<String, String> plugins,
-            Map<String, String> configInputs, String launchKey, ModFiles modFiles) {
+            Map<String, String> configInputs, String launchKey, ModFiles modFiles, String parentKey) {
         /** I1's four parts, with the mod files undeclared (which closes an island that has guards or classes). */
         public Declared(Map<String, Set<String>> selection, Map<String, String> plugins,
                 Map<String, String> configInputs, String launchKey) {
-            this(selection, plugins, configInputs, launchKey, null);
+            this(selection, plugins, configInputs, launchKey, null, null);
         }
+    }
+
+    /**
+     * The key of a parent class path: its jars' names and SHA-256s, in class path order, without
+     * Decaf's runtime (whose content the launch key names) and without directories (the launch's
+     * own overlay of access-widened shims, written from jars the launch key names). The harness
+     * and the launch compute it here alike, so equal keys mean the same parent.
+     */
+    public static String parentKey(List<Map.Entry<String, String>> jars) {
+        StringBuilder t = new StringBuilder("decaf island parent 1\n");
+        for (var j : jars) t.append(j.getValue()).append("  ").append(j.getKey()).append('\n');
+        return Hashes.sha256(t.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -223,12 +248,17 @@ public final class Island implements Closeable {
             if (!set.singletons.isEmpty()) {
                 reasons.add("island classes " + set.singletons + " must be the JVM's one copy, and this island's loader is private");
             }
+            if (!pendingHollow) {
+                checkParent();
+                checkLibraries();
+            }
             weaveAll(weaving);
             checkSelection(weaving);
             checkDeclared(weaving);
             // I1 review P2-8: the island key extends the launch's own key (mod jar bytes, flags,
             // environment); without it, a cache keyed by the island key could serve across a mod update.
             if (declared == null || declared.launchKey() == null) reasons.add("the launch key is unknown");
+            if (declared == null || declared.parentKey() == null) reasons.add("the island's parent class path is unknown");
             if (auditRows == null) reasons.add("the weaver's Mixin audit rows are unknown");
             else checkNeighbours(auditRows);
             // I2 round 3: a reason found so far closes the island whatever follows (only the
@@ -237,6 +267,9 @@ public final class Island implements Closeable {
             // an island that is CLOSED already, at about 15 s per server start on the 198.
             long t0 = System.nanoTime();
             if (reasons.isEmpty()) scanEdges();
+            // After the scan: it weaves the mod classes the island reaches, and a counted call
+            // during a weave makes that class uncertain too.
+            if (reasons.isEmpty() && edges != null) exclude(weaving);
             long t1 = System.nanoTime();
             if (reasons.isEmpty() && auditRows != null && edges != null) passAndEntries(weaving, auditRows);
             long t2 = System.nanoTime();
@@ -244,7 +277,75 @@ public final class Island implements Closeable {
                     + (restored != null ? " (from the entry cache)" : "");
         }
         reasons.addAll(neighbourReasons);
+        reasons.addAll(uncertainReasons);
         decide(weaving);
+        loader.seal();
+    }
+
+    /**
+     * Fills {@link #excluded}: every class of the island whose weave may not be real Fabric's. For
+     * an island class that is an uncertain weave ({@link #checkSelection} already closed the
+     * island for a Mixin left out of it or not applied to it); for a reached mod class, all
+     * three. An uncertain class the host converts values into closes the island.
+     */
+    private void exclude(Weaving weaving) {
+        Set<String> defined = new TreeSet<>(set.classes);
+        defined.addAll(set.slices.keySet());
+        Set<String> mods = new TreeSet<>(edges.reached());
+        defined.addAll(mods);
+        Map<String, String> why = new TreeMap<>();
+        for (String name : defined) if (weaving.uncertain(name)) why.put(name, "is uncertain");
+        Map<String, Set<String>> kept = weaving.selectedOn(mods::contains);
+        Map<String, List<String>> leftOut = weaving.leftOutOn(mods::contains);
+        if (kept == null || leftOut == null) {
+            reasons.add("the weaver cannot report its selection on the mod classes the island reaches");
+            return;
+        }
+        leftOut.forEach((mixin, targets) -> targets.forEach(t -> why.putIfAbsent(t, "leaves out Mixin " + mixin)));
+        kept.forEach((name, mixins) -> {
+            Set<String> applied = mixins.isEmpty() ? Set.of() : weaving.appliedMixins(name);
+            for (String mixin : mixins) {
+                if (applied == null || !applied.contains(mixin)) why.putIfAbsent(name, "may lack selected Mixin " + mixin);
+            }
+        });
+        excluded.addAll(why.keySet());
+        if (excluded.isEmpty()) return;
+        try {
+            for (int before = -1; before != excluded.size(); ) {
+                before = excluded.size();
+                for (String name : defined) {
+                    if (excluded.contains(name)) continue;
+                    // The woven bytes, never bytesFor: that may define classes, before the loader
+                    // knows which are excluded. A slice has no supertypes.
+                    byte[] bytes = set.isJarClass(name) ? wovenIsland.get(name) : set.isSlice(name) ? null : loader.wovenMod(name);
+                    if (bytes == null) continue;
+                    ClassModel m = CF.parse(bytes);
+                    java.util.stream.Stream.concat(m.superclass().stream(), m.interfaces().stream())
+                            .filter(t -> excluded.contains(t.asInternalName().replace('/', '.'))).findFirst()
+                            .ifPresent(t -> excluded.add(name));
+                }
+            }
+        } catch (IOException | RuntimeException | LinkageError e) {
+            reasons.add("the subtypes of the classes with an uncertain weave are unknown: " + Weaving.describe(e));
+        }
+        for (String name : excluded) {
+            // An edge aborts already, whatever wove it.
+            if (!edges.edges().contains(name)) {
+                uncertainReasons.add("the weave of " + name + " " + why.getOrDefault(name, "is uncertain (a supertype's is)")
+                        + ": a call that runs it counts");
+            }
+            // The host would make instances of it, whose overrides nothing here can know.
+            if (CONVERTED.contains(name.replace('.', '/'))) {
+                reasons.add("the host converts values into " + name + ", whose weave is uncertain");
+            }
+        }
+        loader.excluded(excluded);
+    }
+
+    /** Whether every one of {@code targets} (internal names) is an island class with a known weave. */
+    private boolean insideIsland(List<String> targets) {
+        return targets != null && !targets.isEmpty() && targets.stream().map(t -> t.replace('/', '.'))
+                .allMatch(t -> set.isJarClass(t) && !excluded.contains(t));
     }
 
     /**
@@ -303,8 +404,9 @@ public final class Island implements Closeable {
      */
     private String entryKey(Weaving weaving, String[] auditRows) {
         if (declared == null || declared.launchKey() == null) return null;
-        StringBuilder t = new StringBuilder("decaf island entries 1\n");
+        StringBuilder t = new StringBuilder("decaf island entries 2\n");
         t.append("launch ").append(declared.launchKey()).append('\n');
+        t.append("parent ").append(declared.parentKey()).append('\n');
         t.append("island ").append(set.name).append(' ').append(set.digest).append('\n');
         t.append("jar ").append(jar.sha256).append('\n');
         if (tweaks != null) t.append("tweaks ").append(tweaks.digest()).append('\n');
@@ -312,13 +414,66 @@ public final class Island implements Closeable {
         t.append("weaver ").append(weaving.libraries()).append('\n');
         selected.forEach((target, mixins) -> t.append("selected ").append(target).append(' ').append(String.join(",", mixins)).append('\n'));
         new TreeMap<>(wovenIsland).forEach((name, bytes) -> t.append("woven ").append(name).append(' ').append(Hashes.sha256(bytes)).append('\n'));
+        for (String name : excluded) t.append("uncertain ").append(name).append('\n');
         for (String row : auditRows) t.append("audit ").append(row).append('\n');
         t.append("edges ").append(String.join(",", new TreeSet<>(edges.edges()))).append('\n');
-        t.append("reached ").append(String.join(",", new TreeSet<>(edges.reached()))).append('\n');
+        for (String name : new TreeSet<>(edges.reached())) {
+            byte[] bytes;
+            try {
+                bytes = loader.wovenMod(name);
+            } catch (IOException | RuntimeException | LinkageError e) {
+                return null;
+            }
+            t.append("reached ").append(name).append(' ').append(bytes == null ? "-" : Hashes.sha256(bytes)).append('\n');
+        }
         for (var h : edges.handlerEdges()) t.append("handler-edge ").append(h.label()).append(' ').append(h.method()).append('\n');
         if (declared.plugins() != null) new TreeMap<>(declared.plugins()).forEach((m, plugin) -> t.append("plugin ").append(m).append(' ').append(plugin).append('\n'));
         if (declared.configInputs() != null) new TreeMap<>(declared.configInputs()).forEach((path, sha) -> t.append("config-input ").append(path).append(' ').append(sha).append('\n'));
         return Hashes.sha256(t.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * The launch layout's premise: the parent serves Decaf's shim of every island class, as the
+     * host's class path does. The rules decide by it (a parent class is a library unless its
+     * class path root holds shims), so an island under any other parent proves nothing about a
+     * launch and closes. This is what keeps the harness's class path a launch's.
+     */
+    private void checkParent() {
+        Set<String> missing = new TreeSet<>();
+        for (String c : set.classes) if (!servedByParent(c)) missing.add(c);
+        if (!missing.isEmpty()) reasons.add("the island's parent is no launch's class path: it has no shim of " + missing);
+    }
+
+    /**
+     * Every class the game's own island code names must be there, as it is in the game: the
+     * launch's class path may leave out a library ({@link IslandSet#libraries} pins the ones the
+     * island takes from the player's bundler then). A missing one would make calls fail that
+     * succeed in the game. A mod jar's copy of such a class is neither the game's nor surely what
+     * Fabric would load.
+     */
+    private void checkLibraries() {
+        Set<String> names = new TreeSet<>(), missing = new TreeSet<>(), copied = new TreeSet<>();
+        for (String c : set.classes) names.addAll(ClassShapes.named(loader.tweakedBytes(c)));
+        try {
+            for (String n : names) {
+                if (n.startsWith("java/") || jar.has(n) || servedByParent(n.replace('/', '.'))) continue;
+                if (jar.libraryClass(n) == null) missing.add(n);
+                else if (pendingMods.bytes(n) != null) copied.add(n);
+            }
+        } catch (IOException | RuntimeException e) {
+            reasons.add("the game's libraries are unreadable: " + Weaving.describe(e));
+        }
+        if (!missing.isEmpty()) reasons.add("neither the launch's class path nor the declared game jar has library classes the game names: " + missing);
+        if (!copied.isEmpty()) reasons.add("a mod jar has its own copy of game library classes the class path lacks: " + copied);
+    }
+
+    /** Whether the island takes class {@code binary} from the player's bundler. */
+    private boolean bundledLibrary(String binary) {
+        try {
+            return !servedByParent(binary) && jar.libraryClass(binary.replace('.', '/')) != null;
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     private void weaveAll(Weaving weaving) {
@@ -346,7 +501,6 @@ public final class Island implements Closeable {
         selected.putAll(kept);
         leftOut.forEach((mixin, targets) -> reasons.add("Mixin " + mixin + " targets island " + targets + " but was left out of the weave"));
         for (String name : set.classes) {
-            if (weaving.uncertain(name)) reasons.add("island class " + name + " is in the weaver's uncertain set");
             Set<String> want = kept.getOrDefault(name, Set.of());
             if (want.isEmpty()) continue;
             Set<String> applied = weaving.appliedMixins(name);
@@ -515,6 +669,16 @@ public final class Island implements Closeable {
         declared.modFiles().forEach(file -> scanPackFile(file, weaving, targetsOf, guardNames));
     }
 
+    private static final String MIXIN = "Lorg/spongepowered/asm/mixin/Mixin;";
+
+    /** Whether {@code model} carries {@code @Mixin} (class retention; a runtime one would do as well). */
+    static boolean isMixin(ClassModel model) {
+        return java.util.stream.Stream.concat(
+                model.findAttribute(java.lang.classfile.Attributes.runtimeInvisibleAnnotations()).stream().flatMap(a -> a.annotations().stream()),
+                model.findAttribute(java.lang.classfile.Attributes.runtimeVisibleAnnotations()).stream().flatMap(a -> a.annotations().stream()))
+                .anyMatch(a -> a.className().equalsString(MIXIN));
+    }
+
     /** One file of {@link #checkOutsideWrites}'s pack pass. */
     private void scanPackFile(PackFile file, Weaving weaving, Map<String, List<String>> targetsOf, Set<String> guardNames) {
         if (!file.path().endsWith(".class")) {
@@ -530,13 +694,16 @@ public final class Island implements Closeable {
         }
         String name = model.thisClass().asInternalName().replace('/', '.');
         List<String> mixinTargets = targetsOf.get(name);
-        boolean unapplied = mixinTargets == null && weaving.mixinPackage(name);
-        boolean islandOnly = unapplied || (mixinTargets != null && !mixinTargets.isEmpty()
-                && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.'))));
+        // Only a class that is itself a Mixin runs nowhere when no selected config applies it. Any
+        // other class of a Mixin package (a config plugin, its helpers) is live: Mixin or the
+        // plugin loads it in the launch.
+        boolean unapplied = mixinTargets == null && weaving.mixinPackage(name) && isMixin(model);
+        // A Mixin on an excluded class runs in the real game but not here, so what it names or
+        // writes is live outside the island.
+        boolean islandOnly = unapplied || insideIsland(mixinTargets);
         confinement.classFile(model, islandOnly);
         if (unapplied) return; // not applied on this side
-        boolean insideIsland = mixinTargets != null && !mixinTargets.isEmpty()
-                && mixinTargets.stream().allMatch(t -> set.isJarClass(t.replace('/', '.')));
+        boolean insideIsland = insideIsland(mixinTargets);
         // Reads are harmless (they see the launch's value, the island's model assumes it); only
         // writes and reflective access by name (a String constant equal to the field's name) count.
         boolean islandField = false, guardRef = false;
@@ -558,10 +725,142 @@ public final class Island implements Closeable {
                 String owner = fi.owner().asInternalName().replace('/', '.');
                 if (set.guards.contains(owner + "." + fi.name().stringValue())) {
                     reasons.add("mod class " + name + " writes guard field " + owner + "." + fi.name().stringValue());
-                } else if (!insideIsland && set.isJarClass(owner)) {
+                } else if (!insideIsland && set.isJarClass(owner) && !excluded.contains(owner)) {
                     reasons.add("mod class " + name + " writes island static " + owner + "." + fi.name().stringValue());
                 }
             }
+        }
+    }
+
+    /**
+     * Whether {@code binary} is a game or loader class outside the island. In a launch the parent
+     * also serves shims of game classes the server jar does not have (the client's): they are the
+     * host's, never a library, so the class path root an island class's own shim comes from
+     * decides.
+     */
+    private boolean outsideGame(String binary) {
+        if (binary.startsWith("net.fabricmc.") || jar.has(binary.replace('.', '/'))) return true;
+        return outsideGame.computeIfAbsent(binary, name -> {
+            String root = parentRoot(name);
+            return root != null && shimRoots().contains(root);
+        });
+    }
+
+    private final Map<String, Boolean> outsideGame = new java.util.HashMap<>();
+    private Set<String> shimRoots;
+
+    /** Every class path root of the parent that holds a shim of an island class. */
+    private Set<String> shimRoots() {
+        if (shimRoots != null) return shimRoots;
+        Set<String> out = new TreeSet<>();
+        for (String c : set.classes) {
+            String root = parentRoot(c);
+            if (root != null) out.add(root);
+        }
+        return shimRoots = out;
+    }
+
+    /** The class path root the parent finds class {@code binary} in, or null. */
+    private String parentRoot(String binary) {
+        String path = binary.replace('.', '/') + ".class";
+        java.net.URL url = loader.getParent().getResource(path);
+        if (url == null) return null;
+        String text = url.toString();
+        return text.endsWith(path) ? text.substring(0, text.length() - path.length()) : text;
+    }
+
+    private final Map<String, Boolean> served = new java.util.HashMap<>();
+
+    /** Whether the island's parent has class {@code binary}. */
+    private boolean servedByParent(String binary) {
+        return served.computeIfAbsent(binary, n -> parentRoot(n) != null);
+    }
+
+    private decaf.rt.sandbox.IslandGate gate;
+
+    /**
+     * Why instruction {@code e} of mod code may not run in the island: an effect
+     * ({@link EdgeScan#effect}), or JVM state that H6 models, guards, counts or refuses for the
+     * launch's copy of the same code (the island's copy is not rewritten).
+     */
+    private String modEffect(java.lang.classfile.CodeElement e) {
+        return effect(e, false);
+    }
+
+    private String effect(java.lang.classfile.CodeElement e, boolean game) {
+        // The aborts Decaf itself put into an edge's or a slice's body.
+        if (e instanceof java.lang.classfile.instruction.InvokeInstruction i
+                && i.owner().asInternalName().startsWith("decaf/rt/island/")) return null;
+        String effect = EdgeScan.effect(e);
+        if (effect != null) return effect;
+        if (gate == null) gate = new decaf.rt.sandbox.IslandGate(loader::view);
+        return game ? gate.game(e, receivers()) : gate.mod(e, receivers());
+    }
+
+    /**
+     * {@link EntryReach.Effects}: {@link #modEffect} for a mod class and for what Mixin put into an
+     * island class. An instruction the class had before weaving, in the same method, is the
+     * game's: there only what H6 models, guards or refuses is barred ({@code IslandGate.game}).
+     */
+    private String effect(String method, java.lang.classfile.CodeElement e) {
+        String why = modEffect(e);
+        if (why == null) return null;
+        int dot = method.indexOf('.');
+        String owner = method.substring(0, dot).replace('/', '.');
+        if (!set.definesFromJar(owner)) return why;
+        Set<String> own = gameEffects.computeIfAbsent(method, k ->
+                EdgeScan.methodEffects(CF.parse(loader.tweakedBytes(owner)), k.substring(dot + 1), this::modEffect));
+        return own.contains(why) ? effect(e, true) : why;
+    }
+
+    /** What each island method did before weaving ({@link #modEffect}'s texts), by {@code owner.name desc}. */
+    private final Map<String, Set<String>> gameEffects = new java.util.HashMap<>();
+
+    private Set<String> receivers;
+
+    /**
+     * Every class (internal names) mod code in the island could make an instance of, for a call
+     * H6 decides by its receiver's class: the island classes, every mod class any of them names,
+     * through any mod class (edges included: a superset of what the scan reaches), and every
+     * outside class one of those constructs. An object a library call returns is not listed: H6
+     * passed that call, and docs/hotspot/island.md names it as the residual.
+     */
+    private Set<String> receivers() {
+        if (receivers != null) return receivers;
+        Set<String> out = new TreeSet<>();
+        java.util.ArrayDeque<String> work = new java.util.ArrayDeque<>();
+        for (String c : wovenIsland.keySet()) work.add(c.replace('.', '/'));
+        while (!work.isEmpty()) {
+            String c = work.poll();
+            if (!out.add(c)) continue;
+            byte[] bytes = loader.view(c);
+            if (bytes == null) continue;
+            ClassModel m = CF.parse(bytes);
+            boolean island = set.isJarClass(c.replace('/', '.'));
+            for (var entry : m.constantPool()) {
+                if (entry instanceof java.lang.classfile.constantpool.ClassEntry ref) {
+                    String n = ref.asInternalName();
+                    while (n.startsWith("[")) n = n.substring(1);
+                    if (n.startsWith("L") && n.endsWith(";")) n = n.substring(1, n.length() - 1);
+                    if (!out.contains(n) && modClass(n)) work.add(n);
+                } else if (entry instanceof java.lang.classfile.constantpool.MethodRefEntry ref && !island
+                        && ref.name().equalsString("<init>")) {
+                    String n = ref.owner().asInternalName();
+                    if (!modClass(n)) out.add(n);
+                }
+            }
+        }
+        return receivers = out;
+    }
+
+    /** Whether the island takes class {@code internal} from the mods' jars. */
+    private boolean modClass(String internal) {
+        String binary = internal.replace('/', '.');
+        if (internal.startsWith("java/") || set.definesFromJar(binary) || outsideGame(binary)) return false;
+        try {
+            return !servedByParent(binary) && !bundledLibrary(binary) && pendingMods.bytes(internal) != null;
+        } catch (IOException e) {
+            return false;
         }
     }
 
@@ -569,13 +868,15 @@ public final class Island implements Closeable {
         try {
             edges = EdgeScan.scan(wovenIsland, new EdgeScan.Names() {
                 @Override public boolean island(String binary) { return set.definesFromJar(binary); }
-                @Override public boolean outsideGame(String binary) {
-                    return binary.startsWith("net.fabricmc.") || jar.has(binary.replace('.', '/'));
+                @Override public boolean outsideGame(String binary) { return Island.this.outsideGame(binary); }
+                @Override public String effect(java.lang.classfile.CodeElement e) { return modEffect(e); }
+                @Override public byte[] unwoven(String binary) { return loader.tweakedBytes(binary); }
+                @Override public byte[] mod(String binary) throws IOException {
+                    // Parent first, as IslandLoader.loadClass: a mod jar's own copy of a library
+                    // the parent serves is never the island's.
+                    return servedByParent(binary) || bundledLibrary(binary) ? null : loader.wovenMod(binary);
                 }
-                @Override public byte[] mod(String binary) throws IOException { return loader.wovenMod(binary); }
-                @Override public boolean library(String binary) {
-                    return loader.getParent().getResource(binary.replace('.', '/') + ".class") != null;
-                }
+                @Override public boolean library(String binary) { return servedByParent(binary) || bundledLibrary(binary); }
             });
             loader.edges(edges.edges());
             loader.reachedMods(edges.reached());
@@ -604,18 +905,23 @@ public final class Island implements Closeable {
     private void evaluateEntries() {
         if (set.entries.isEmpty()) return;
         ClassLoader parent = loader.getParent();
+        Set<String> stubs = new java.util.HashSet<>();
         java.util.function.Function<String, ClassModel> classes = internal -> {
             String binary = internal.replace('/', '.');
             try {
-                // The island loader is parent-first for every name it does not define from the jar.
-                if (!set.definesFromJar(binary) && parent.getResource(internal + ".class") != null) return null;
+                // As IslandLoader.loadClass: the island's own names and every other game class (an
+                // aborting neighbour) are defined here even when the parent serves a shim of the
+                // name, as a launch's does; any other name is the parent's first.
+                if (!set.definesFromJar(binary) && !loader.definesNeighbour(binary)
+                        && parent.getResource(internal + ".class") != null) return null;
                 IslandLoader.Defined d = loader.bytesFor(binary);
-                return d == null || d.source().equals("HOLLOW") ? null : EntryReach.parse(d.bytes());
+                if (d != null && IslandLoader.isStubSource(d.source())) stubs.add(internal);
+                // A bundled library class is a library like the parent's: game code may call it.
+                return d == null || d.source().equals("HOLLOW") || d.source().equals("LIBRARY") ? null : EntryReach.parse(d.bytes());
             } catch (ClassNotFoundException | RuntimeException | LinkageError e) {
                 return null;
             }
         };
-        Predicate<String> outsideGame = internal -> internal.startsWith("net/fabricmc/") || jar.has(internal);
         Set<String> seeds = new TreeSet<>();
         for (String c : set.classes) seeds.add(c.replace('.', '/'));
         for (String c : set.slices.keySet()) seeds.add(c.replace('.', '/'));
@@ -623,8 +929,8 @@ public final class Island implements Closeable {
         Set<String> mods = new TreeSet<>();
         for (String c : edges.reached()) if (!edges.edges().contains(c)) mods.add(c.replace('.', '/'));
         Confinement confined = confinement;
-        EntryReach reach = new EntryReach(classes, outsideGame, ENTRY_RULE_OFF ? Map.of() : flagged, seeds,
-                mods::contains, c -> confined != null && confined.confined(c), CONVERTED, ENTRY_RULE_OFF);
+        EntryReach reach = new EntryReach(classes, internal -> outsideGame(internal.replace('/', '.')), ENTRY_RULE_OFF ? Map.of() : flagged, seeds,
+                mods::contains, c -> confined != null && confined.confined(c), CONVERTED, stubs::contains, this::effect, ENTRY_RULE_OFF);
         List<String> owners = new java.util.ArrayList<>();
         List<EntryReach.Entry> entries = new java.util.ArrayList<>();
         for (String e : set.entries) {
@@ -645,7 +951,7 @@ public final class Island implements Closeable {
                 : verdicts.values().stream().anyMatch(EntryReach.Verdict::open);
         boolean judged = restored != null ? restored.entries() > 0 : !verdicts.isEmpty();
         if (reasons.isEmpty()) status = Status.OPEN;
-        else if (reasons.size() == neighbourReasons.size() && judged && anyOpen) status = Status.PARTIAL;
+        else if (reasons.size() == neighbourReasons.size() + uncertainReasons.size() && judged && anyOpen) status = Status.PARTIAL;
         else status = Status.CLOSED;
         StringBuilder text = new StringBuilder("decaf island key 1\n");
         text.append("island ").append(set.name).append(' ').append(set.digest).append('\n');
@@ -672,6 +978,7 @@ public final class Island implements Closeable {
         text.append("layout ").append(layoutName()).append('\n');
         text.append("neighbours ").append(neighbourRefs.size()).append(' ')
                 .append(Hashes.sha256(String.join("\n", neighbourRefs).getBytes(StandardCharsets.UTF_8))).append('\n');
+        text.append("parent ").append(declared == null ? "-" : declared.parentKey()).append('\n');
         text.append("launch ").append(declared == null || declared.launchKey() == null ? "-" : declared.launchKey()).append('\n');
         if (declared != null && declared.plugins() != null) {
             new TreeSet<>(declared.plugins().values()).forEach(plugin -> text.append("plugin ").append(plugin).append(' ')
@@ -680,6 +987,7 @@ public final class Island implements Closeable {
         if (declared != null && declared.configInputs() != null) {
             new TreeMap<>(declared.configInputs()).forEach((path, sha) -> text.append("config-input ").append(path).append(' ').append(sha).append('\n'));
         }
+        for (String name : excluded) text.append("uncertain ").append(name).append('\n');
         if (judged) {
             StringBuilder open = new StringBuilder();
             for (String e : judgedOpen()) open.append(e).append('\n');

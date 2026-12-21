@@ -13,6 +13,7 @@
 #    real inputs do not give (I1's real 198 run was itself CLOSED, so "closed" alone proved
 #    nothing; since I2 it is OPEN with no reason at all), its key must differ from the real
 #    inputs' key, and every line of the routing replay must count (a CLOSED island answers nothing).
+#  - the uncertain controls: PARTIAL, and still no wrong answer.
 # Prints one line per check and exits 0 only when all pass. Skips (exit 0) without the game jar,
 # as run.sh does.
 set -uo pipefail
@@ -56,6 +57,18 @@ if [[ "$probe" =~ ^shim-probe\ kept\ 0\ of\ [1-9][0-9]*\ island-load\ 0\ other-l
   echo "EXACT: $probe"
 else
   echo "FAIL none: [$probe]"; fail=1
+fi
+# The launch weaves a mod class again after the island did: both weaves must be the same bytes.
+if [[ "$(grep '^reweave ' "$base.island")" =~ ^reweave\ ([1-9][0-9]*)\ of\ ([0-9]+)\ same$ ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]; then
+  echo "EXACT: ${BASH_REMATCH[0]}"
+else
+  echo "FAIL none: [$(grep '^reweave ' "$base.island")]"; fail=1
+fi
+# Every entry the declaration names is open under the launch's own class path.
+if [ "$(grep -c '^entry open ' "$base.island")" = "$(grep -c '^entry ' "$base.island")" ] && grep -q '^entry open ' "$base.island"; then
+  echo "EXACT: $(grep -c '^entry open ' "$base.island") of $(grep -c '^entry ' "$base.island") entries open"
+else
+  echo "FAIL none: $(grep -c '^entry open ' "$base.island") of $(grep -c '^entry ' "$base.island") entries open"; fail=1
 fi
 echo "none: $(grep -o 'status=[A-Z]*' <<<"$out") key ${key:0:16}, $(grep -c '^reason' "$base.island") reasons"
 
@@ -104,4 +117,26 @@ check failedweave 'island class net\.minecraft\.world\.phys\.shapes\.CubePointRa
 check badinject 'selected Mixin net\.caffeinemc\.mods\.lithium\.mixin\.shapes\.precompute_shape_arrays\.CubeVoxelShapeMixin was not applied'
 check singleton 'must be the JVM.s one copy'
 check edgeinit 'cannot initialize: its initializer reaches .*edge net\.minecraft\.core\.Direction\$Axis'
+check noshims 'the island.s parent is no launch.s class path: it has no shim of'
+check innerjar 'neither the launch.s class path nor the declared game jar has library classes the game names: .*com/mojang/authlib/properties/PropertyMap'
+check pluginwrite 'mod class net\.caffeinemc\.mods\.lithium\.mixin\.IslandControlPlugin writes guard field net\.minecraft\.SharedConstants\.IS_RUNNING_IN_IDE'
+check uncertainbox 'the host converts values into net\.minecraft\.world\.phys\.AABB, whose weave is uncertain'
+
+# Classes with an uncertain weave leave the island PARTIAL: a call that runs one counts, every other
+# answer is still the real one.
+partial() { # control, what the replay must say, a regular expression one reason must match
+  local control=$1 route=$2 want=$3 pout pkey
+  pout=$(bash "$here/run.sh" "$work" "$control" 2>&1)
+  pkey=$(grep -o 'key=[0-9a-f]*' <<<"$pout" | head -1 | cut -d= -f2)
+  if grep -q 'status=PARTIAL' <<<"$pout" && [ -n "$pkey" ] && [ "$pkey" != "$key" ] && grep -q "ROUTE-REPLAY $route" <<<"$pout" \
+      && grep '^reason' "$work/run-$control/island.island" | grep -qE "$want"; then
+    echo "ok $control: PARTIAL, key ${pkey:0:16}, $(grep -o 'ROUTE-REPLAY [^;]*' <<<"$pout")"
+  else
+    echo "FAIL $control: $(grep -o 'status=[A-Z]*' <<<"$pout") key ${pkey:0:16} $(grep -o 'ROUTE-REPLAY [^;]*' <<<"$pout")"; fail=1
+  fi
+}
+# No shape call runs these three (the 198's own uncertain island classes under M1's per-plugin rule).
+partial uncertaingame "$(grep -o 'EXACT: [^;]*' <<<"$(grep -o 'ROUTE-REPLAY EXACT[^;]*' <<<"$out")")" 'the weave of net\.minecraft\.nbt\.CompoundTag is uncertain'
+# Shapes' own initializer makes a VoxelShapeSimpleCube, so everything counts.
+partial uncertainmod 'ALL-COUNTED: 0 identical' 'the weave of net\.caffeinemc\.mods\.lithium\.common\.shapes\.VoxelShapeSimpleCube is uncertain'
 exit $fail

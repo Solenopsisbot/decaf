@@ -85,6 +85,8 @@ public final class LaunchIsland {
     private static long keysMs;
     /** The launch key (class doc), computed in {@link #prepare}; null when unknown. */
     private static String launchKey;
+    /** {@link Island#parentKey} of the JVM's class path, computed with the launch key; null when unknown. */
+    private static String parentKey;
     /** The outcome cache's key, or null when nothing may be cached. */
     private static String outcomeKey;
     /** Whether the launch key names Decaf's runtime and host by content (caches allowed). */
@@ -100,6 +102,7 @@ public final class LaunchIsland {
         prepareMs = 0;
         keysMs = 0;
         launchKey = null;
+        parentKey = null;
         outcomeKey = null;
         cacheable = false;
         IslandCalls.reset();
@@ -179,7 +182,7 @@ public final class LaunchIsland {
             Map<String, Set<String>> selection = selection(island.set());
             Island.Declared declared = new Island.Declared(selection,
                     weaving == null ? null : weaving.plugins(), inputs.configInputs(), launchKey,
-                    LaunchIsland::modFiles);
+                    LaunchIsland::modFiles, parentKey);
             island.build(weaving, weaving == null ? null : weaving.auditRows(), declared);
         } catch (Throwable t) {
             // Island.build closes on every failure it knows; anything else must not open it.
@@ -194,6 +197,7 @@ public final class LaunchIsland {
         StringBuilder b = new StringBuilder("{");
         field(b, "status", island.status().name()).append(',');
         field(b, "key", island.key()).append(',');
+        field(b, "parent_key", parentKey == null ? "-" : parentKey).append(',');
         b.append("\"classes\":").append(island.set().classes.size()).append(',');
         b.append("\"open_entries\":").append(island.openEntries().size()).append(',');
         b.append("\"recorded\":").append(recorded).append(',');
@@ -256,13 +260,15 @@ public final class LaunchIsland {
      * The launch key and the outcome key (class doc). The host hashes the files
      * ({@code Bridge.fileSha256s}: in parallel, large files through its digest memo). The launch
      * key: config key, side, Decaf's runtime jar and host binary, the JVM, and every class-path
-     * jar by content, in order. The outcome key extends it with the declaration and the resolver
+     * jar by content, in order, then the class path the island's parent serves
+     * ({@link Island#parentKey}). The config key the host hands over names the JVM's flags. The outcome key extends it with the declaration and the resolver
      * class path (Fabric's class-tweaker reader). An unreadable class-path jar leaves both null
      * (the island then closes); an unknown runtime or host leaves the launch key set but caches
      * nothing.
      */
     private static void keys(IslandSet set) {
         launchKey = null;
+        parentKey = null;
         outcomeKey = null;
         cacheable = false;
         List<String> resolver = new ArrayList<>();
@@ -275,6 +281,9 @@ public final class LaunchIsland {
         if (runtimeJar != null) files.add(runtimeJar.toString());
         int hostAt = inputs.hostBinary() == null ? -1 : files.size();
         if (inputs.hostBinary() != null) files.add(inputs.hostBinary().toString());
+        List<Path> parent = parentJars(runtimeJar);
+        int parentAt = files.size();
+        for (Path p : parent) files.add(p.toString());
         String[] shas;
         try {
             shas = decaf.rt.Bridge.fileSha256s(files.toArray(String[]::new));
@@ -284,7 +293,7 @@ public final class LaunchIsland {
         if (shas == null || shas.length != files.size()) return;
         String runtime = runtimeAt < 0 ? null : shas[runtimeAt];
         String host = hostAt < 0 ? null : shas[hostAt];
-        StringBuilder text = new StringBuilder("decaf launch key 2\nside SERVER\nconfig ")
+        StringBuilder text = new StringBuilder("decaf launch key 3\nside SERVER\nconfig ")
                 .append(inputs.configKey()).append('\n');
         text.append("runtime ").append(runtime == null ? "-" : runtime).append('\n');
         text.append("host ").append(host == null ? "-" : host).append('\n');
@@ -294,6 +303,14 @@ public final class LaunchIsland {
             if (shas[i] == null) return;
             text.append("jar ").append(shas[i]).append('\n');
         }
+        List<Map.Entry<String, String>> parentRows = new ArrayList<>();
+        for (int i = 0; i < parent.size(); i++) {
+            String sha = shas[parentAt + i];
+            if (sha == null) return;
+            parentRows.add(Map.entry(parent.get(i).getFileName().toString(), sha));
+        }
+        parentKey = Island.parentKey(parentRows);
+        text.append("parent ").append(parentKey).append('\n');
         launchKey = Hashes.sha256(text.toString().getBytes(StandardCharsets.UTF_8));
         cacheable = runtime != null && host != null;
         if (!cacheable) return;
@@ -305,6 +322,21 @@ public final class LaunchIsland {
             o.append("resolver ").append(sha == null ? "missing:" + resolver.get(i) : sha).append('\n');
         }
         outcomeKey = Hashes.sha256(o.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * The jars of the JVM's class path that the island's parent serves, in order: every regular
+     * file on it but Decaf's runtime. A directory is the launch's own shim overlay
+     * ({@link Island#parentKey}).
+     */
+    private static List<Path> parentJars(Path runtimeJar) {
+        List<Path> out = new ArrayList<>();
+        for (String entry : System.getProperty("java.class.path", "").split(java.io.File.pathSeparator)) {
+            if (entry.isEmpty()) continue;
+            Path p = Path.of(entry);
+            if (Files.isRegularFile(p) && !p.equals(runtimeJar)) out.add(p);
+        }
+        return out;
     }
 
     /** The jar Decaf's runtime classes come from, or null (a classes directory, say). */
@@ -327,7 +359,7 @@ public final class LaunchIsland {
         @Override
         public Island.Cached get(String key) {
             String text = CacheFiles.read(dir.resolve(key + ".txt"));
-            if (text == null || !text.startsWith("decaf island entries 1\n")) return null;
+            if (text == null || !text.startsWith("decaf island entries 2\n")) return null;
             int entries = -1;
             List<String> reasons = new ArrayList<>(), open = new ArrayList<>();
             for (String line : text.lines().skip(1).toList()) {
@@ -347,7 +379,7 @@ public final class LaunchIsland {
 
         @Override
         public void put(String key, Island.Cached value) {
-            StringBuilder t = new StringBuilder("decaf island entries 1\nentries ").append(value.entries()).append('\n');
+            StringBuilder t = new StringBuilder("decaf island entries 2\nentries ").append(value.entries()).append('\n');
             for (String r : value.reasons()) t.append("reason ").append(escape(r)).append('\n');
             for (String e : value.open()) t.append("open ").append(escape(e)).append('\n');
             try {

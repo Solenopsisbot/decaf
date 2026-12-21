@@ -68,7 +68,10 @@ pub(crate) fn declare(
     let cache = jstring(env, cache_dir().as_deref())?;
     let resolver = jstring(env, std::env::var(super::real::CLASS_PATH).ok().as_deref())?;
     let configs = crate::jstrings(env, &inputs.config_inputs)?;
-    let key = jstring(env, Some(config_key.unwrap_or("")))?;
+    // The JVM's options join the config key: a flag can change what island code answers (assertions,
+    // a system property), and the island's caches must miss then.
+    let key = launch_key(config_key, crate::vm::started_options());
+    let key = jstring(env, Some(&key))?;
     // The running host joins the island's launch key by content, so a Decaf update misses the
     // island's caches (`LaunchIsland`, "Caches"). Unknown: nothing is cached.
     let host = std::env::current_exe().ok();
@@ -92,6 +95,16 @@ pub(crate) fn declare(
     )
     .map(drop)
     .map_err(|_| crate::java_error(env))
+}
+
+/// The config key as the island's launch key takes it, with the JVM options' digest.
+fn launch_key(config_key: Option<&str>, options: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let options = options.map_or_else(
+        || "unknown".to_owned(),
+        |options| format!("{:x}", Sha256::digest(options)),
+    );
+    format!("{} jvm-options {options}", config_key.unwrap_or(""))
 }
 
 /// SHA-256 (lowercase hex) of each of `paths`, in order, for the island's launch key
@@ -210,6 +223,16 @@ pub(crate) fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another flag is another launch, and so is not knowing the flags.
+    #[test]
+    fn the_launch_key_names_the_jvm_options() {
+        let key = |options| launch_key(Some("config"), options);
+        assert_eq!(key(Some("-Xmx512m\n")), key(Some("-Xmx512m\n")));
+        assert_ne!(key(Some("-Xmx512m\n")), key(Some("-Xmx512m\n-ea\n")));
+        assert_ne!(key(Some("")), key(None));
+        assert_ne!(launch_key(Some("other"), None), key(None));
+    }
 
     /// Per-launch copies are recognised by their folder, and by nothing else.
     #[test]

@@ -60,12 +60,19 @@ public final class IslandSet {
      * is false). Any writer outside the island closes it.
      */
     public final Set<String> guards;
+    /**
+     * Libraries of the game ({@code library} lines): the entry of each jar in the vanilla bundler,
+     * to its SHA-256. The island takes a class of one from the player's bundler when the launch's
+     * class path has no such class ({@link GameJar#libraryClass}).
+     */
+    public final Map<String, String> libraries;
     /** SHA-256 of the declaration text, part of the launch key. */
     public final String digest;
 
     private IslandSet(String name, String version, String jarSha256, String bundlerEntry, Set<String> classes,
             Map<String, Set<String>> slices, Map<String, Set<String>> identities, Set<String> gameEdges,
-            Set<String> singletons, Set<String> entries, Set<String> guards, String digest) {
+            Set<String> singletons, Set<String> entries, Set<String> guards,
+            Map<String, String> libraries, String digest) {
         this.name = name;
         this.version = version;
         this.jarSha256 = jarSha256;
@@ -77,6 +84,7 @@ public final class IslandSet {
         this.singletons = Collections.unmodifiableSet(singletons);
         this.entries = Collections.unmodifiableSet(entries);
         this.guards = Collections.unmodifiableSet(guards);
+        this.libraries = Collections.unmodifiableMap(libraries);
         this.digest = digest;
     }
 
@@ -117,6 +125,7 @@ public final class IslandSet {
         Set<String> singletons = new LinkedHashSet<>();
         Set<String> entries = new LinkedHashSet<>();
         Set<String> guards = new LinkedHashSet<>();
+        Map<String, String> libraries = new LinkedHashMap<>();
         for (int i = 1; i < lines.size(); i++) {
             String line = lines.get(i);
             if (line.isBlank() || line.startsWith("#")) continue;
@@ -130,6 +139,12 @@ public final class IslandSet {
                     if (!sha.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad SHA-256, " + where);
                 }
                 case "bundler-entry" -> entry = single(t, where, entry);
+                case "library" -> {
+                    if (t.length != 3 || !t[1].startsWith("META-INF/libraries/") || !t[2].matches("[0-9a-f]{64}")
+                            || libraries.put(t[1], t[2]) != null) {
+                        throw new IllegalArgumentException("bad or repeated library, " + where);
+                    }
+                }
                 case "class" -> {
                     if (t.length != 2 || !classes.add(t[1])) throw new IllegalArgumentException("bad or repeated class, " + where);
                 }
@@ -179,7 +194,7 @@ public final class IslandSet {
         if (!identities.isEmpty() && guards.isEmpty()) {
             throw new IllegalArgumentException("an identity member needs the guard field its model assumes (a guard line)");
         }
-        return new IslandSet(name, version, sha, entry, classes, slices, identities, gameEdges, singletons, entries, guards,
+        return new IslandSet(name, version, sha, entry, classes, slices, identities, gameEdges, singletons, entries, guards, libraries,
                 Hashes.sha256(text.getBytes(StandardCharsets.UTF_8)));
     }
 

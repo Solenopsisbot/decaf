@@ -10,6 +10,9 @@
 # version <id>                  the game version the bundler lists the jar under (META-INF/versions.list)
 # game-jar-sha256 <hex>         the inner server jar's SHA-256; any other jar means no island
 # bundler-entry <path>          where the vanilla bundler keeps that jar
+# library <path> <hex>          a library of the game, where the bundler keeps it, and its SHA-256:
+#                               the island takes its classes from the player's bundler when the
+#                               launch's class path lacks them
 # class <binary name>           a game class defined from the jar (tweaked, then woven); exact names
 # slice <class> <method>...     a world-owning class the island reaches only through these static
 #                               methods: they are copied byte for byte from the jar into a class of
@@ -35,6 +38,8 @@ island shapes-26.3
 version 26.3
 game-jar-sha256 a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
 bundler-entry META-INF/versions/26.3/server-26.3.jar
+# ExtraCodecs' initializer uses authlib's PropertyMap, and Decaf's class path has no authlib.
+library META-INF/libraries/com/mojang/authlib/10.0.77/authlib-10.0.77.jar 521672866582633a412c82171d3cfa416ecaccdf05a43baf809c16f9aec07068
 class com.mojang.math.OctahedralGroup
 class com.mojang.math.OctahedralGroup$1
 class com.mojang.math.SymmetricGroup3

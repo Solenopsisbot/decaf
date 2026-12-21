@@ -27,10 +27,11 @@ deleting the work dir removes it.
 
 | Variable | Default | What |
 |---|---|---|
-| `DECAF_ISLAND_GAME_JAR` | `~/.cache/server-26.3.jar` | the vanilla 26.3 server bundler or its inner jar (SHA-256 pinned by `data/island/shapes-26.3.txt`) |
+| `DECAF_ISLAND_GAME_JAR` | `~/.cache/server-26.3.jar` | the vanilla 26.3 server bundler (its inner jar alone lacks authlib; SHA-256s pinned by `data/island/shapes-26.3.txt`) |
 | `DECAF_ISLAND_PACK` | `~/scratch-realpack/jars` | the 198-jar pack (`p198/mods.txt` lists them) |
 | `DECAF_ISLAND_LIBS` | `~/scratch-realpack/lib` | ASM 9.10.1, sponge-mixin 0.17.5, MixinExtras, Gson, `fabric-loader-0.20.1.jar` |
-| `DECAF_ISLAND_GAMELIBS` | `~/scratch-realpack/run/srv-common/libraries` | the server's libraries |
+| `DECAF_ISLAND_LAUNCH` | `~/scratch-realpack/launch` | the class path of a real Decaf launch, the island's parent: `shims.jar` and `libs/*.jar`, exactly the files `p198/launch-parent.txt` lists |
+| `DECAF_ISLAND_GAMELIBS` | `~/scratch-realpack/run/srv-common/libraries` | the server's libraries, to compile the oracle against (and `ref.sh`'s class path) |
 | `DECAF_ISLAND_JDK` | `~/coding/hj-scratch/jdk25/jdk-25.0.5+8/bin` | JDK 25.0.5 (never the system JDK 27) |
 
 ## Scripts
@@ -46,6 +47,10 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
   one throws), and builds the island through
   `Island.build`, the same entry a launch uses. It runs the oracle (`oracle/islandoracle`, the S1
   port) inside the island's loader and writes `<work>/run-<control>/island.{report,key,values,fingerprint,applied}`.
+  The parent class path is the launch's (Decaf's runtime, the shims, the launch's libraries), and the
+  harness refuses any other: its key must be that of `p198/launch-parent.txt`. A launch reports the
+  same key as `parent_key`. When the shims or the launch's libraries change, replace the files
+  and the list together, from a real launch's class path.
 - **ref.sh** runs a real `KnotServer` launch of the same 198 jars on the same JDK, flags,
   environment and tmpdir, with Decaf's declared config files (`p198/config/`). This follows the
   declared-launch principle. The oracle runs from the `main` entrypoint, so it comes after every
@@ -79,6 +84,15 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
 | badinject | the `method` element dropped from CubeVoxelShapeMixin's `@Inject` (config non-required) | the weaver did not apply it: refused in the pre-inject pass after its overwrite and field merged, it is still in Mixin's context, and only `AppliedTrail`'s subtraction of the suppressed failures shows it |
 | singleton | Direction declared a singleton | a singleton must be the JVM's one copy |
 | edgeinit | `Direction$Axis` declared a game edge | an island class whose initializer reaches an edge |
+| noshims | the parent class path without `shims.jar` | the parent is no launch's |
+| innerjar | the inner jar in place of the bundler | library classes the game names are nowhere (authlib) |
+| pluginwrite | one more class in lithium's Mixin package, no Mixin, writing `SharedConstants.IS_RUNNING_IN_IDE` | a mod class writes the guard field |
+| uncertainbox | `AABB`'s weave uncertain | the host converts values into it |
+
+Two more leave the island PARTIAL, and no answer may be wrong: `uncertaingame` (`CompoundTag`,
+`NbtAccounter`, `ExtraCodecs$TagOrElementLocation` uncertain: the replay is as exact as without) and
+`uncertainmod` (lithium's `VoxelShapeSimpleCube` uncertain: `Shapes`' initializer makes one, so
+every call counts).
 
 ## What is committed, and where it came from
 
@@ -92,18 +106,20 @@ tests/island/controls.sh <work>        # run.sh none + every control, with the p
   oracle answers (numbers and shape dumps), `fingerprint.sha256` holds a hash plus a line count,
   and `edges.txt`, `reasons.txt` and `key.txt` hold the island's answers. If the key changes (any
   input, the island, the weaver, a config file), new expected outputs come from a new ref.sh
-  run, never from editing.
+  run, never from editing. When only the island's own rules or stubs changed, the real launch did
+  not: `values.txt` and `fingerprint.sha256` stay byte for byte, and the directory is renamed with
+  the island's new `key.txt`, `edges.txt` and `reasons.txt`.
 
 ### Edges on this pack
 
 The static scan marks more than S1 saw reached at run time. S1 measured only
 `team.creative.creativecore.CreativeCore` as reached. The scan also marks `carpet.CarpetSettings`
-(reached from Direction), CreativeCore's `VertexFormatUtils`, `Axis$4` and `Rotation$7`, and
-six merged handlers:
+(reached from Direction), CreativeCore's `VertexFormatUtils`, `Axis$4` and `Rotation$7`,
+`CreativeHackery` and mcwifipnp's `UUIDFixer$PolicyHolder` (both by H6's rules), and six merged handlers:
 
 - carpet `DirectionMixin` getYaw/getPitch;
 - mcwifipnp `detour_createOfflinePlayerUUID`, which reads `UUIDFixer.enabled` and then does file
-  and URI I/O;
+  and URI I/O (in classes that are edges);
 - packetfixer `NbtAccounterMixin` (two handlers), which reads `Config`'s mutable statics;
 - modernfix `TagOrElementLocationMixin.decoratedId`, which names `Identifier`, a neighbour.
 

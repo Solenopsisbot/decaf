@@ -104,6 +104,18 @@ impl VmConfig {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// What the running VM was started with, for [`started_options`].
+static OPTIONS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The options that shape this process's VM, one per line: the launch's own ([`VmConfig`]), then
+/// what `_JAVA_OPTIONS` and `JAVA_TOOL_OPTIONS` add. `None` before a VM starts. A cache keyed by a
+/// launch must name them (the island's launch key, `loader::island`). The class path and the
+/// startup archive are not options in this sense: the island keys the first by content, and the
+/// second changes no answer.
+pub fn started_options() -> Option<&'static str> {
+    OPTIONS.get().map(String::as_str)
+}
+
 /// The Java heap at one moment, in bytes, as `java.lang.Runtime` reports it: `committed` is
 /// `totalMemory()` (the heap the JVM holds from the OS, which is what RSS pays for), `used` is
 /// `totalMemory() - freeMemory()` (live objects plus garbage not yet collected).
@@ -227,9 +239,11 @@ impl Vm {
             });
         }
         let mut implicit = false;
+        let mut inherited = String::new();
         for key in ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"] {
             if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
                 implicit = true;
+                inherited.push_str(&format!("{key}={value:?}\n"));
                 // HotSpot interprets quoted words here, outside the invocation arguments.
                 // Reject indirect flag files and managed options it could apply
                 // after our own options. Preserve unrelated inherited tuning/properties.
@@ -314,7 +328,9 @@ impl Vm {
             STARTED.store(false, Ordering::Release);
         }
         // A VM that never came up recorded nothing: drop the staging directory now.
-        Ok(Self(result.inspect_err(|_| crate::archive::abandon())?))
+        let vm = result.inspect_err(|_| crate::archive::abandon())?;
+        let _ = OPTIONS.set(effective.options.join("\n") + "\n" + &inherited);
+        Ok(Self(vm))
     }
 
     /// One guard per native thread. Reuse it for nested calls to keep local refs valid.

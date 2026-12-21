@@ -82,6 +82,19 @@ public final class EdgeScan {
 
         /** Whether the parent supplies {@code binary} as a library (not a game or loader class). */
         boolean library(String binary);
+
+        /**
+         * Why mod instruction {@code e} may not run in the island by itself, or null. The island
+         * adds what H6 would model, guard or count there ({@code Island.effect}).
+         */
+        default String effect(java.lang.classfile.CodeElement e) {
+            return EdgeScan.effect(e);
+        }
+
+        /** Island class {@code binary} before Mixin wove it, or null when unknown. */
+        default byte[] unwoven(String binary) {
+            return null;
+        }
     }
 
     /**
@@ -119,12 +132,39 @@ public final class EdgeScan {
     /** The class pass's reached mod classes, for the handler pass's override walk (P2-4(b)). */
     private Set<String> reached = Set.of();
 
-    /** Whether woven method {@code m} names a class that is neither the JDK, the game jar nor the island, or makes an effect. */
-    private boolean mayBeSpliced(MethodModel m) throws java.io.IOException {
+    /**
+     * The effects the game's own copy of initializer {@code nameAndDesc} of island class
+     * {@code binary} makes (before weaving): those are the game's, not a Mixin's.
+     */
+    private Set<String> gameEffects(String binary, String nameAndDesc) {
+        byte[] raw = names.unwoven(binary);
+        return raw == null ? Set.of() : methodEffects(CF.parse(raw), nameAndDesc, names::effect);
+    }
+
+    /** What {@code effect} says of each instruction of {@code model}'s method, or an empty set without one. */
+    static Set<String> methodEffects(ClassModel model, String nameAndDesc,
+            java.util.function.Function<java.lang.classfile.CodeElement, String> effect) {
+        MethodModel m = method(model, nameAndDesc);
+        Set<String> out = new TreeSet<>();
+        if (m != null && m.code().isPresent()) {
+            for (var e : m.code().get()) {
+                String why = effect.apply(e);
+                if (why != null) out.add(why);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Whether woven method {@code m} names a class that is neither the JDK, the game jar nor the
+     * island, or makes an effect not in {@code own} (the game's own effects there).
+     */
+    private boolean mayBeSpliced(MethodModel m, Set<String> own) throws java.io.IOException {
         CodeModel code = m.code().orElse(null);
         if (code == null) return false;
         for (var e : code) {
-            if (effect(e) != null) return true;
+            String effect = names.effect(e);
+            if (effect != null && !own.contains(effect)) return true;
             for (String ref : instructionReferences(e)) {
                 if (ref.startsWith("java.") || ref.startsWith("javax.") || names.island(ref)) continue;
                 if (ref.startsWith("net.fabricmc.") || names.mod(ref) != null) return true;
@@ -188,12 +228,14 @@ public final class EdgeScan {
                     // makes no effect the list knows, so any such instruction in a woven
                     // initializer is spliced: walk it like a handler. It cannot abort (the class
                     // could never initialize or construct), so its reasons close the island.
-                    if (!m.methodName().stringValue().startsWith("<") || !scan.mayBeSpliced(m)) continue;
-                    Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges);
+                    if (!m.methodName().stringValue().startsWith("<")) continue;
+                    Set<String> own = scan.gameEffects(entry.getKey(), nd);
+                    if (!scan.mayBeSpliced(m, own)) continue;
+                    Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges, own);
                     if (!why.isEmpty()) spliced.put(entry.getKey() + "." + nd, why);
                     continue;
                 }
-                Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges);
+                Set<String> why = scan.handlerReach(entry.getKey(), model, m, edges, Set.of());
                 if (!why.isEmpty()) {
                     handlers.add(new HandlerEdge(entry.getKey(), nd, mixin, why));
                 }
@@ -227,8 +269,9 @@ public final class EdgeScan {
      * method has no body here, so a call through one to another mod class's override is not
      * followed: that class is still reached by the class pass, which marks it if its
      * initializer leaves. Edges (game or mod) are not followed: reaching one aborts by itself.
+     * {@code own} is what the game's own part of {@code start} does (a spliced initializer).
      */
-    private Set<String> handlerReach(String islandClass, ClassModel island, MethodModel start, Set<String> edges)
+    private Set<String> handlerReach(String islandClass, ClassModel island, MethodModel start, Set<String> edges, Set<String> own)
             throws java.io.IOException {
         Set<String> why = new TreeSet<>();
         Set<String> seen = new java.util.HashSet<>();
@@ -247,8 +290,8 @@ public final class EdgeScan {
             CodeModel code = m.code().orElse(null);
             if (code == null) continue;
             for (var e : code) {
-                String effect = effect(e);
-                if (effect != null) why.add(effect);
+                String effect = names.effect(e);
+                if (effect != null && !(m == start && own.contains(effect))) why.add(effect);
                 for (String ref : instructionReferences(e)) {
                     if (ref.startsWith("java.") || ref.startsWith("javax.") || ref.equals(owner) || names.island(ref)
                             || edges.contains(ref)) continue;
@@ -365,10 +408,12 @@ public final class EdgeScan {
     /** {@code System} members that read or change the process's environment. */
     private static final Set<String> SYSTEM_EFFECTS = Set.of("getenv", "exit", "load", "loadLibrary", "setProperty",
             "clearProperty", "setProperties", "setOut", "setErr", "setIn", "console", "inheritedChannel");
-    /** {@code Thread} members that do not start, stop or wait: reading the current thread is the caller's own. */
+    /**
+     * {@code Thread} members that do not start, stop or wait: reading the current thread is the
+     * caller's own. Not {@code getStackTrace} and {@code getContextClassLoader}: both show the island.
+     */
     private static final Set<String> THREAD_PURE = Set.of("currentThread", "holdsLock", "onSpinWait", "getName",
-            "getId", "threadId", "isDaemon", "isVirtual", "getStackTrace", "getContextClassLoader", "interrupted",
-            "isInterrupted", "getPriority");
+            "getId", "threadId", "isDaemon", "isVirtual", "interrupted", "isInterrupted", "getPriority");
     /** Parameter types that hand a library a file or network target. */
     private static final java.util.List<String> TARGET_TYPES = java.util.List.of(
             "Ljava/net/URI;", "Ljava/net/URL;", "Ljava/io/File;", "Ljava/nio/file/Path;", "Ljava/net/Socket;");
@@ -458,7 +503,7 @@ public final class EdgeScan {
             Set<String> out = new TreeSet<>();
             Set<String> mods = new TreeSet<>();
             ClassModel atModel = CF.parse(names.mod(at));
-            for (String effect : initializerEffects(atModel)) out.add(effect);
+            for (String effect : initializerEffects(atModel, names)) out.add(effect);
             // I1 review P3-7: initializing a class initializes its superclass first; a game
             // superclass outside the island would run its own initializer from inside an island call.
             atModel.superclass().ifPresent(sup -> {
@@ -521,11 +566,11 @@ public final class EdgeScan {
         return out;
     }
 
-    /** The effects ({@link #effect}) of the code {@link #initializerReferences} walks. */
-    static Set<String> initializerEffects(ClassModel model) {
+    /** The effects ({@link Names#effect}) of the code {@link #initializerReferences} walks. */
+    static Set<String> initializerEffects(ClassModel model, Names names) {
         Set<String> out = new TreeSet<>();
         for (var e : initializerCode(model)) {
-            String effect = effect(e);
+            String effect = names.effect(e);
             if (effect != null) out.add(effect);
         }
         return out;

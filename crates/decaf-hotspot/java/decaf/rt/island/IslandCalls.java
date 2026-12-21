@@ -44,6 +44,7 @@ public final class IslandCalls {
     // object a host constructor initializes, so the route never sends a constructor here.
 
     private static final String AABB_CLASS = "net.minecraft.world.phys.AABB";
+    private static final String AABB_NEW = "net/minecraft/world/phys/AABB.<init>(DDDDDD)V";
     private static final String VEC3_CLASS = "net.minecraft.world.phys.Vec3";
     private static final String VOXEL_SHAPE = "net.minecraft.world.phys.shapes.VoxelShape";
     private static final String DISCRETE = "net.minecraft.world.phys.shapes.DiscreteVoxelShape";
@@ -74,6 +75,7 @@ public final class IslandCalls {
         open = Set.of();
         objects.clear();
         slots.clear();
+        IslandHits.reset();
     }
 
     public static synchronized boolean install(Island built) {
@@ -116,6 +118,7 @@ public final class IslandCalls {
         // The host routes only open entries here; the boundary checks again so that no other path
         // (a stale route, a bridge bug) runs a member the per-entry rule did not open.
         if (kind != CONSTRUCTOR && !open.contains(owner + "." + name + desc)) return counted("entry not open " + owner + "." + name + desc);
+        if (IslandHits.spoiled() != null) return counted("an abort interrupted the initializer of " + IslandHits.spoiled());
         long before = IslandHits.mark();
         Object[] out;
         try {
@@ -136,6 +139,7 @@ public final class IslandCalls {
     public static synchronized double[] boxes(int receiver) {
         if (island == null) return null;
         if (!open.contains(VOXEL_SHAPE.replace('.', '/') + ".forAllBoxes(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V")) return null;
+        if (IslandHits.spoiled() != null) return null;
         long before = IslandHits.mark();
         try {
             Object shape = object(receiver);
@@ -216,6 +220,8 @@ public final class IslandCalls {
         if (a == null) return null;
         if (a instanceof Integer slot) return object(slot);
         if (a instanceof double[] d && d.length == 6) {
+            // Making the box runs woven AABB code, so it needs an open entry like any call.
+            if (!open.contains(AABB_NEW)) throw new Refused("AABB's constructor is not open");
             Class<?> aabb = Class.forName(AABB_CLASS, true, island.loader());
             return MethodHandles.publicLookup().findConstructor(aabb,
                     MethodType.methodType(void.class, double.class, double.class, double.class, double.class, double.class, double.class))
@@ -226,9 +232,15 @@ public final class IslandCalls {
             String owner = c.substring(0, bar), field = c.substring(bar + 1);
             Set<String> names = CONSTANTS.get(owner);
             if (names == null || !names.contains(field)) throw new Refused("not a convertible constant " + c);
+            requireConstant(owner, field);
             return Class.forName(owner.replace('/', '.'), true, island.loader()).getField(field).get(null);
         }
         throw new Refused("argument " + a.getClass().getName());
+    }
+
+    /** Reading a constant runs its owner's initializer: its static field must be an open entry. */
+    private static void requireConstant(String owner, String field) {
+        if (!open.contains(owner + "." + field + "L" + owner + ";")) throw new Refused("constant not open " + owner + "." + field);
     }
 
     /** Converts one island result of declared type {@code t}. */
@@ -250,6 +262,7 @@ public final class IslandCalls {
             Class<?> owner = Class.forName(e.getKey().replace('/', '.'), false, loader);
             if (!owner.isInstance(v)) continue;
             for (String n : e.getValue()) {
+                requireConstant(e.getKey(), n);
                 if (owner.getField(n).get(null) == v) return new Object[] {CONSTANT, e.getKey() + "|" + n};
             }
         }

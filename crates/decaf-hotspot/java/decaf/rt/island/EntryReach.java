@@ -74,12 +74,23 @@ import java.util.function.Predicate;
  * rows as I1's rule), and, stricter than I1, any member access at all on a game class outside the
  * island (a shim call from island code would re-enter the host in the middle of an island call).
  * Game edges and edge classes are defined by the island with aborting bodies, so reaching one is
- * a count at run time, never a forbidden access. Everything is over-approximated: a larger reach
+ * a count at run time, never a forbidden access. An entry that is itself a member of one is
+ * closed: it could only abort.
+ *
+ * <p><b>Swallowed linkage errors.</b> An edge's initializer throws, so the edge class is erroneous
+ * after its first use, and the JVM answers each later one with its own {@code
+ * NoClassDefFoundError}, which {@link IslandHits} cannot see. A handler in the reach that could
+ * catch that and go on ({@link Handlers}) would hide the abort, so it is forbidden. One that catches
+ * it only to throw something else (javac's {@code MatchException} around a record pattern) is
+ * forbidden when the same reach has a handler that could catch the replacement and go on.
+ * Everything is over-approximated: a larger reach
  * only closes more entries, and a closed entry counts.
  */
 public final class EntryReach {
     private static final ClassFile CF = ClassFile.of();
     private static final String OBJECT = "java/lang/Object";
+    /** The type whose results the host copies ({@code IslandCalls}). */
+    private static final String BOX = "Lnet/minecraft/world/phys/AABB;";
     private static final String LMF = "java/lang/invoke/LambdaMetafactory";
     /** Object's overridable methods a library may call back on any object. */
     private static final Set<String> OBJECT_CALLBACKS = Set.of("toString()Ljava/lang/String;",
@@ -103,11 +114,20 @@ public final class EntryReach {
     public record Verdict(Entry entry, boolean open, String why, List<String> path, int methods, Set<String> all,
             Map<String, List<String>> paths) {}
 
+    /** Why an instruction of a method may not run in the island (an effect, gated JVM state), or null. */
+    @FunctionalInterface
+    public interface Effects {
+        /** {@code method} is the walk's key, {@code owner.name desc} with an internal owner. */
+        String of(String method, java.lang.classfile.CodeElement e);
+    }
+
     private final Function<String, ClassModel> classes;
     private final Predicate<String> outsideGame;
     private final Map<String, Set<String>> flagged;
     private final Predicate<String> isMod;
     private final Predicate<String> confined;
+    private final Predicate<String> stub;
+    private final Effects effects;
     private final boolean off;
     private final Map<String, ClassModel> models = new HashMap<>();
     /** name+desc to every non-abstract instance method of that name and descriptor in a known class. */
@@ -135,16 +155,19 @@ public final class EntryReach {
      *     statics are island state, as an island class's are)
      * @param converted island classes whose instances the host makes by converting a value into
      *     the island (I2's plain values: {@code AABB}, {@code Vec3}); they are instantiable from the start
+     * @param stub whether {@code classes} answered this internal name with an aborting stub
      * @param off the rule reverted (revert proofs only): every entry is open
      */
     public EntryReach(Function<String, ClassModel> classes, Predicate<String> outsideGame,
             Map<String, Set<String>> flagged, Set<String> seeds, Predicate<String> isMod,
-            Predicate<String> confined, Set<String> converted, boolean off) {
+            Predicate<String> confined, Set<String> converted, Predicate<String> stub, Effects effects, boolean off) {
         this.classes = classes;
         this.outsideGame = outsideGame;
         this.flagged = flagged;
         this.isMod = isMod;
         this.confined = confined;
+        this.stub = stub;
+        this.effects = effects;
         this.off = off;
         for (String s : seeds) know(s);
         for (String c : converted) addInstantiated(c);
@@ -188,8 +211,13 @@ public final class EntryReach {
     /** One entry's verdict under the current {@link #instantiated} set. */
     public Verdict evaluate(Entry entry) {
         if (off) return new Verdict(entry, true, null, List.of(), 0, Set.of(), Map.of());
-        Walk w = new Walk(entry.key());
         String root = "entry " + entry.key();
+        String aborts = declaring(entry);
+        if (aborts != null && stub.test(aborts)) {
+            String why = "is a member of " + aborts + ", which aborts in the island";
+            return new Verdict(entry, false, why, List.of(root), 0, Set.of(why), Map.of());
+        }
+        Walk w = new Walk(entry.key());
         switch (entry.kind()) {
             case STATIC, CONSTRUCTOR -> {
                 w.initialize(entry.owner(), root);
@@ -201,6 +229,7 @@ public final class EntryReach {
             }
             case STATIC_FIELD -> w.initialize(entry.owner(), root);
         }
+        w.returnsBox = entry.kind() != Kind.STATIC_FIELD ? entry.desc().endsWith(")" + BOX) : entry.desc().equals(BOX);
         if (entry.kind() != Kind.STATIC_FIELD && know(entry.owner()) == null) {
             return new Verdict(entry, false, "no island class " + entry.owner(), List.of(root), 0, Set.of("no island class " + entry.owner()), Map.of());
         }
@@ -208,6 +237,154 @@ public final class EntryReach {
         Map<String, List<String>> paths = new TreeMap<>();
         if (entry.key().equals(EXPLAIN)) for (String h : w.hits) paths.put(h, w.path(h));
         return new Verdict(entry, why == null, why, why == null ? List.of() : w.path(), w.done.size(), w.hits, paths);
+    }
+
+    /** The island-defined class whose member {@code entry} is, or null when there is none. */
+    private String declaring(Entry entry) {
+        if (know(entry.owner()) == null) return null;
+        String m = entry.kind() == Kind.STATIC_FIELD ? null : resolve(entry.owner(), entry.name(), entry.desc());
+        return m == null ? entry.owner() : m.substring(0, m.indexOf('.'));
+    }
+
+    /** Catch types that take a {@code NoClassDefFoundError}. */
+    private static final Set<String> LINKAGE_CATCHES = Set.of("java/lang/Throwable", "java/lang/Error",
+            "java/lang/LinkageError", "java/lang/NoClassDefFoundError", "java/lang/IncompatibleClassChangeError",
+            "java/lang/NoSuchMethodError");
+    /** The one a missing field raises: only javac's enum switch maps catch it, one per constant. */
+    private static final String NO_FIELD = "java/lang/NoSuchFieldError";
+
+    /**
+     * What a method's live handlers may do with the JVM's {@code NoClassDefFoundError}: {@code swallow}
+     * it (take it and possibly return), {@code replace} it (take it and only throw), or {@code resume}
+     * (take an exception, not that error, and possibly return, so a replacement could end there).
+     * Each names the caught type, or is null.
+     */
+    private record Handlers(String swallow, String replace, String resume) {}
+
+    private static final Handlers NO_HANDLERS = new Handlers(null, null, null);
+
+    private Handlers handlers(CodeModel code, List<java.lang.classfile.CodeElement> elements, boolean[] live) {
+        if (code.exceptionHandlers().isEmpty()) return NO_HANDLERS;
+        Map<java.lang.classfile.Label, Integer> at = new HashMap<>();
+        for (int i = 0; i < elements.size(); i++) if (elements.get(i) instanceof java.lang.classfile.instruction.LabelTarget t) at.put(t.label(), i);
+        String swallow = null, replace = null, resume = null;
+        for (var h : code.exceptionHandlers()) {
+            int handler = at.get(h.handler());
+            if (!live[handler]) continue;
+            String type = h.catchType().map(t -> t.asInternalName()).orElse(null);
+            boolean returns = mayReturn(elements, at, handler);
+            if ((type == null || LINKAGE_CATCHES.contains(type)) && onlyAccessors(elements, live, at.get(h.tryStart()), at.get(h.tryEnd()))) continue;
+            if (type == null) {
+                // A finally or a monitor exit: rethrows what it caught, unless it can return.
+                if (returns) swallow = "everything";
+            } else if (type.equals(NO_FIELD)) {
+                if (returns && !switchMap(elements, live, at.get(h.tryStart()), at.get(h.tryEnd()))) swallow = type;
+            } else if (LINKAGE_CATCHES.contains(type)) {
+                if (returns) swallow = type;
+                else replace = type;
+            } else if (returns) {
+                resume = type;
+            }
+        }
+        return new Handlers(swallow, replace, resume);
+    }
+
+    /**
+     * Whether no instruction from {@code start} to {@code end} can reach a class's initializer or a
+     * stub's body: javac covers a record pattern's component reads alone ({@code StringTag(var s)}
+     * calls {@code s()}, whose body reads the field) with a {@code catch (Throwable)}. Anything but
+     * plain stack code and such a read counts as one that can.
+     */
+    private boolean onlyAccessors(List<java.lang.classfile.CodeElement> elements, boolean[] live, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (!live[i] || !(elements.get(i) instanceof java.lang.classfile.Instruction e)) continue;
+            switch (e) {
+                case java.lang.classfile.instruction.LoadInstruction l -> { }
+                case java.lang.classfile.instruction.StoreInstruction st -> { }
+                case java.lang.classfile.instruction.StackInstruction st -> { }
+                case java.lang.classfile.instruction.NopInstruction n -> { }
+                case java.lang.classfile.instruction.BranchInstruction b -> { }
+                case InvokeInstruction call when call.opcode() == Opcode.INVOKEVIRTUAL && accessor(call) -> { }
+                default -> { return false; }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether the code from {@code start} to {@code end} is a switch map's {@code
+     * $SwitchMap[E.A.ordinal()] = n}, for an enum the island has the real fields of: no other
+     * missing field can end in its handler.
+     */
+    private boolean switchMap(List<java.lang.classfile.CodeElement> elements, boolean[] live, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (!live[i] || !(elements.get(i) instanceof java.lang.classfile.Instruction e)) continue;
+            switch (e) {
+                case ConstantInstruction c when !(c.constantValue() instanceof ClassDesc) -> { }
+                case java.lang.classfile.instruction.ArrayStoreInstruction a -> { }
+                case InvokeInstruction call when call.name().equalsString("ordinal") && call.type().equalsString("()I") -> { }
+                case FieldInstruction f -> {
+                    ClassModel owner = know(f.owner().asInternalName());
+                    if (owner != null && owner.fields().stream().noneMatch(x -> x.fieldName().equalsString(f.name().stringValue()))) return false;
+                }
+                default -> { return false; }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether {@code call} runs exactly {@code return this.field} of a final island-defined class,
+     * or nothing: a stub's constructors abort, so a call on one has no receiver to run on.
+     */
+    private boolean accessor(InvokeInstruction call) {
+        String owner = call.owner().asInternalName();
+        ClassModel m = know(owner);
+        if (m != null && stub.test(owner)) return true;
+        if (m == null || (m.flags().flagsMask() & ClassFile.ACC_FINAL) == 0) return false;
+        MethodModel body = method(m, call.name().stringValue() + call.type().stringValue());
+        if (body == null || body.code().isEmpty()) return false;
+        List<java.lang.classfile.Instruction> code = new ArrayList<>();
+        for (var e : body.code().get()) if (e instanceof java.lang.classfile.Instruction i) code.add(i);
+        return code.size() == 3 && code.get(0).opcode() == Opcode.ALOAD_0 && code.get(1).opcode() == Opcode.GETFIELD
+                && code.get(2) instanceof java.lang.classfile.instruction.ReturnInstruction;
+    }
+
+    /** Whether a return is reachable from element {@code from} (the handlers it may throw into aside). */
+    private static boolean mayReturn(List<java.lang.classfile.CodeElement> elements, Map<java.lang.classfile.Label, Integer> at, int from) {
+        ArrayDeque<Integer> work = new ArrayDeque<>(List.of(from));
+        Set<Integer> seen = new java.util.HashSet<>();
+        while (!work.isEmpty()) {
+            int i = work.poll();
+            if (i >= elements.size() || !seen.add(i)) continue;
+            var e = elements.get(i);
+            if (e instanceof java.lang.classfile.instruction.ReturnInstruction) return true;
+            if (e instanceof java.lang.classfile.instruction.ThrowInstruction) continue;
+            if (e instanceof java.lang.classfile.instruction.BranchInstruction b) {
+                work.add(at.get(b.target()));
+                if (b.opcode() == Opcode.GOTO || b.opcode() == Opcode.GOTO_W) continue;
+            } else if (e instanceof java.lang.classfile.instruction.TableSwitchInstruction t) {
+                for (var c : t.cases()) work.add(at.get(c.target()));
+                work.add(at.get(t.defaultTarget()));
+                continue;
+            } else if (e instanceof java.lang.classfile.instruction.LookupSwitchInstruction l) {
+                for (var c : l.cases()) work.add(at.get(c.target()));
+                work.add(at.get(l.defaultTarget()));
+                continue;
+            }
+            work.add(i + 1);
+        }
+        return false;
+    }
+
+    /** Whether method {@code key} is a mod's: of a mod class, or merged into an island class by Mixin. */
+    private boolean modMethod(String key) {
+        int dot = key.indexOf('.');
+        String owner = key.substring(0, dot);
+        if (isMod.test(owner)) return true;
+        ClassModel m = know(owner);
+        MethodModel body = m == null ? null : method(m, key.substring(dot + 1));
+        return body != null && EdgeScan.mergedFrom(body) != null;
     }
 
     /** The class that declares {@code name+desc} for a call through {@code owner}, walking superclasses, or null. */
@@ -221,6 +398,32 @@ public final class EntryReach {
             c = m.superclass().map(s -> s.asInternalName()).orElse(null);
         }
         return null;
+    }
+
+    /**
+     * What a call through {@code owner} resolves to: {@link #resolve}'s method, or with none in
+     * the superclasses, every body an island-defined superinterface gives it ({@code X.super.foo()}
+     * and an inherited default; the JVM takes the most specific one).
+     */
+    private List<String> targets(String owner, String name, String desc) {
+        String found = resolve(owner, name, desc);
+        if (found != null) return List.of(found);
+        List<String> out = new ArrayList<>();
+        ArrayDeque<String> work = new ArrayDeque<>();
+        for (String c = owner; c != null; c = superOf(know(c))) {
+            if (know(c) == null) break;
+            for (var i : know(c).interfaces()) work.add(i.asInternalName());
+        }
+        Set<String> seen = new java.util.HashSet<>();
+        while (!work.isEmpty()) {
+            String i = work.poll();
+            ClassModel m = know(i);
+            if (m == null || !seen.add(i)) continue;
+            MethodModel body = method(m, name + desc);
+            if (body != null && body.code().isPresent()) out.add(i + "." + name + desc);
+            for (var up : m.interfaces()) work.add(up.asInternalName());
+        }
+        return out;
     }
 
     /** {@link #live}'s answers, by method key, with the size of {@link #instantiated} they were made under. */
@@ -356,6 +559,11 @@ public final class EntryReach {
         final Set<String> initialized = new TreeSet<>();
         final Set<String> virtualSites = new TreeSet<>();
         boolean libraryCallbacks;
+        /** The first handler that replaces a linkage error, and the first that could end its replacement. */
+        Op replaces, resumes;
+        /** The first read of a stored {@code AABB}, and whether the entry answers one. */
+        Op storedBox;
+        boolean returnsBox;
         /** The first forbidden access, the one {@link #path} explains. */
         String hit;
         /**
@@ -405,6 +613,13 @@ public final class EntryReach {
                 // that code may make, then walk what they reach.
                 if (!libraryCallbacks || callbacksAdded) break;
                 addCallbacks(last);
+            }
+            if (returnsBox && storedBox != null) {
+                forbid("may answer an AABB it stored (" + storedBox.a() + "), which the host copies: == would differ", storedBox.b());
+            }
+            if (replaces != null && resumes != null) {
+                forbid("replaces a caught " + replaces.a() + " in " + replaces.b() + " while " + resumes.b() + " catches "
+                        + resumes.a() + " and may go on, which could hide an island abort", replaces.b());
             }
             return hit;
         }
@@ -462,6 +677,9 @@ public final class EntryReach {
                     case INITIALIZE -> initialize(op.a(), op.b());
                     case INSTANTIATE -> instantiate(op.a(), op.b());
                     case CALLBACKS -> libraryCallbacks = true;
+                    case REPLACES -> { if (replaces == null) replaces = op; }
+                    case RESUMES -> { if (resumes == null) resumes = op; }
+                    case STORED_BOX -> { if (storedBox == null) storedBox = op; }
                 }
             }
         }
@@ -508,9 +726,12 @@ public final class EntryReach {
         void initialize(String internal, String from);
         void instantiate(String internal, String where);
         void libraryCallbacks();
+        void replaces(String type, String method);
+        void resumes(String type, String method);
+        void storedBox(String where, String method);
     }
 
-    private enum OpKind { FORBID, ADD, VIRTUAL, INITIALIZE, INSTANTIATE, CALLBACKS }
+    private enum OpKind { FORBID, ADD, VIRTUAL, INITIALIZE, INSTANTIATE, CALLBACKS, REPLACES, RESUMES, STORED_BOX }
 
     private record Op(OpKind kind, String a, String b) {}
 
@@ -523,6 +744,9 @@ public final class EntryReach {
         @Override public void initialize(String internal, String from) { if (internal != null) ops.add(new Op(OpKind.INITIALIZE, internal, from)); }
         @Override public void instantiate(String internal, String where) { ops.add(new Op(OpKind.INSTANTIATE, internal, where)); }
         @Override public void libraryCallbacks() { ops.add(new Op(OpKind.CALLBACKS, null, null)); }
+        @Override public void replaces(String type, String method) { ops.add(new Op(OpKind.REPLACES, type, method)); }
+        @Override public void resumes(String type, String method) { ops.add(new Op(OpKind.RESUMES, type, method)); }
+        @Override public void storedBox(String where, String method) { ops.add(new Op(OpKind.STORED_BOX, where, method)); }
     }
 
     /** Method summaries by method key, with the size of {@link #instantiated} they were made under. */
@@ -532,15 +756,28 @@ public final class EntryReach {
     private void record(String key, CodeModel code, Sink s) {
         List<java.lang.classfile.CodeElement> elements = code.elementList();
         boolean[] live = live(key, code, elements);
+        Handlers handlers = handlers(code, elements, live);
+        if (handlers.swallow() != null) s.forbid("catches " + handlers.swallow() + " and may go on, which could hide an island abort", key);
+        if (handlers.replace() != null) s.replaces(handlers.replace(), key);
+        if (handlers.resume() != null) s.resumes(handlers.resume(), key);
         for (int at = 0; at < elements.size(); at++) {
             if (!live[at]) continue;
             var e = elements.get(at);
             // Effects and reflection (EdgeScan's list, with the I1 review's P2-4(c)): the
             // island's mod classes run unsandboxed (no H6 rewrites), so an open entry may make none.
-            String effect = EdgeScan.effect(e);
+            String effect = effects.of(key, e);
             if (effect != null) {
                 s.forbid(effect, key);
                 continue;
+            }
+            // A box read back from a field, or by mod code out of a collection: the host makes a new value of
+            // every AABB an entry answers, which is right for one the call just built only.
+            if (e instanceof FieldInstruction f && (f.opcode() == Opcode.GETFIELD || f.opcode() == Opcode.GETSTATIC)
+                    && f.type().equalsString(BOX)) {
+                s.storedBox(f.owner().asInternalName() + "." + f.name().stringValue(), key);
+            } else if (e instanceof java.lang.classfile.instruction.TypeCheckInstruction t && t.opcode() == Opcode.CHECKCAST
+                    && modMethod(key) && BOX.equals("L" + t.type().asInternalName() + ";")) {
+                s.storedBox("a cast to it", key);
             }
             if (e instanceof FieldInstruction f && (f.opcode() == Opcode.GETSTATIC || f.opcode() == Opcode.PUTSTATIC)
                     && isMod.test(f.owner().asInternalName())) {
@@ -564,11 +801,11 @@ public final class EntryReach {
                 switch (op) {
                     case INVOKESTATIC -> {
                         s.initialize(owner, key);
-                        s.add(resolve(owner, name, desc), key);
+                        for (String t : targets(owner, name, desc)) s.add(t, key);
                     }
-                    case INVOKESPECIAL -> s.add(resolve(owner, name, desc), key);
+                    case INVOKESPECIAL -> { for (String t : targets(owner, name, desc)) s.add(t, key); }
                     default -> {
-                        s.add(resolve(owner, name, desc), key);
+                        for (String t : targets(owner, name, desc)) s.add(t, key);
                         s.virtual(name + desc, key);
                     }
                 }
@@ -598,6 +835,12 @@ public final class EntryReach {
                     }
                     s.initialize(internal, key);
                 }
+            } else if (e instanceof ConstantInstruction c && (c.constantValue() instanceof java.lang.constant.MethodHandleDesc
+                    || c.constantValue() instanceof java.lang.constant.DynamicConstantDesc<?> d
+                            && !d.bootstrapMethod().equals(java.lang.constant.ConstantDescs.BSM_NULL_CONSTANT))) {
+                // Resolving a dynamic constant runs its bootstrap, and a handle may be called by
+                // anyone. (javac's nullConstant is only null.)
+                s.forbid("loads a method handle or dynamic constant " + c.constantValue(), key);
             } else if (e instanceof InvokeDynamicInstruction indy) {
                 boolean lambda = indy.bootstrapMethod().owner().descriptorString().equals("L" + LMF + ";");
                 for (var arg : indy.bootstrapArgs()) {
@@ -606,7 +849,7 @@ public final class EntryReach {
                         if (owner == null) continue;
                         if (forbidden(s, owner, handle.methodName(), key)) continue;
                         if (know(owner) != null) {
-                            s.add(resolve(owner, handle.methodName(), handle.lookupDescriptor()), key + " (lambda)");
+                            for (String t : targets(owner, handle.methodName(), handle.lookupDescriptor())) s.add(t, key + " (lambda)");
                             if (handle.kind() == DirectMethodHandleDesc.Kind.VIRTUAL || handle.kind() == DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL) {
                                 s.virtual(handle.methodName() + handle.lookupDescriptor(), key);
                             }

@@ -47,8 +47,9 @@ import java.util.zip.ZipFile;
  *       ({@code island.configInputs}), which a launch's plugins read;</li>
  *   <li>{@code decaf.rt.mixin.Counted.total} is a Java stub answering 0 (no Rust host here, so
  *       nothing can be counted; no plugin runs either);</li>
- *   <li>the parent has no shims, so a game class outside the island is HOLLOW
- *       ({@code IslandLoader} hollow mode), as in S1.</li>
+ *   <li>the parent is a launch's, jar for jar ({@code p198/launch-parent.txt}): Decaf's runtime,
+ *       the pinned {@code shims.jar}, then the launch's libraries. Only the launch's own overlay
+ *       directory of access-widened shims is absent; the island reads no parent game class.</li>
  * </ul>
  *
  * <p>System properties (all paths absolute): {@code island.declaration}, {@code island.gameJar},
@@ -214,12 +215,16 @@ public final class IslandHarness {
                     throw new java.io.UncheckedIOException(e);
                 }
             }
+            // Control: one more mod class, beside a config's Mixins but no Mixin itself (as a config
+            // plugin is), that writes the named guard field while it loads.
+            String writer = System.getProperty("island.pluginWrites");
+            if (writer != null) each.accept(new Island.PackFile("control.jar!/Plugin.class", writerClass(writer.split(":"))));
         };
         // I2 round 3: another launch key with nothing else changed (the entry cache must miss).
         launch.append(System.getProperty("island.launchSalt", ""));
         Island.Declared declared = new Island.Declared(selection, plugins, configInputs,
                 Boolean.getBoolean("island.noLaunchKey") ? null : sha256(launch.toString().getBytes(StandardCharsets.UTF_8)),
-                Boolean.getBoolean("island.noModClasses") ? null : modFiles);
+                Boolean.getBoolean("island.noModClasses") ? null : modFiles, parentKey(inputs));
         ModLoader mods = new ModLoader(jars, overrides, IslandHarness.class.getClassLoader());
 
         Island island = Island.prepare(set, Path.of(System.getProperty("island.gameJar")),
@@ -236,6 +241,9 @@ public final class IslandHarness {
         // I2 round 3: the launch's own entry cache, off unless a run asks for it (controls.sh).
         String entryCache = System.getProperty("island.entryCache");
         if (entryCache != null) island.entryCache(decaf.rt.island.LaunchEntryCache.in(Path.of(entryCache)));
+
+        // I2: classes whose weave this run calls uncertain, put in as a counted selection would.
+        for (String name : csv(System.getProperty("island.uncertain", ""))) uncertain(weaving).add(name);
 
         // The neighbour rule's audit rows: Decaf's own Configs.auditRow for every Mixin a common or
         // server list declares (a superset of the real selection).
@@ -278,6 +286,7 @@ public final class IslandHarness {
         // I2 round 3: the launch's own class of an island name is the unwoven parent shim, so it
         // is no weave target for H6 and its loads do not count for the island copy's Mixins.
         report.append(shimProbe(weaving, selection)).append('\n');
+        if (island.edges() != null) report.append(reweave(weaving, island, mods)).append('\n');
         Files.writeString(Path.of(outPrefix + ".island"), report.toString());
         Files.writeString(Path.of(outPrefix + ".txt"), text);
         Files.writeString(Path.of(outPrefix + ".key"), island.keyText());
@@ -289,6 +298,64 @@ public final class IslandHarness {
         System.err.println("ISLAND-HARNESS-DONE status=" + island.status() + " key=" + island.key()
                 + " lines=" + text.lines().count() + " build-ms=" + buildMs);
         System.exit(0);
+    }
+
+    /**
+     * The parent class path, which must be a launch's: Decaf's runtime (here, class directories),
+     * the pinned {@code shims.jar}, then the launch's libraries. {@code p198/launch-parent.txt}
+     * lists the jars the real 198 launch had, in order ({@code sha256sum} lines), and any other
+     * jar, content or order stops the run. The review of I1+I2 found this harness proving an
+     * island no launch would build, because its parent had no shims.
+     */
+    static String parentKey(Path inputs) throws Exception {
+        List<Map.Entry<String, String>> jars = new ArrayList<>();
+        StringBuilder have = new StringBuilder();
+        for (String entry : System.getProperty("java.class.path").split(java.io.File.pathSeparator)) {
+            Path p = Path.of(entry);
+            if (entry.isEmpty() || !Files.isRegularFile(p)) continue;
+            String sha = sha256(Files.readAllBytes(p));
+            jars.add(Map.entry(p.getFileName().toString(), sha));
+            have.append(sha).append("  ").append(p.getFileName()).append('\n');
+        }
+        String want = Files.readString(inputs.resolve("launch-parent.txt"));
+        if (!have.toString().equals(want) && !Boolean.getBoolean("island.foreignParent")) {
+            throw new IllegalStateException("the harness's class path is not the real launch's (p198/launch-parent.txt):\n" + have);
+        }
+        return Island.parentKey(jars);
+    }
+
+    /**
+     * The review's P3-5: the launch's mod loader weaves a mod class the island already wove, with
+     * the same transformer. {@code reweave N of N same} compares the two weaves of every reached
+     * mod class: the launch must get the bytes it gets without an island.
+     */
+    static String reweave(Weaving weaving, Island island, ModLoader mods) throws IOException {
+        int n = 0, same = 0;
+        StringBuilder differ = new StringBuilder();
+        for (String c : new TreeSet<>(island.edges().reached())) {
+            byte[] raw = mods.bytes(c.replace('.', '/') + ".class");
+            byte[] first = decaf.rt.island.LaunchEntryCache.woven(island, c);
+            if (raw == null || first == null) continue;
+            n++;
+            if (java.util.Arrays.equals(first, weaving.weave(c, raw))) same++;
+            else differ.append(' ').append(c);
+        }
+        return "reweave " + same + " of " + n + " same" + differ;
+    }
+
+    /** Class {@code w[0]} whose initializer writes boolean static {@code w[2]} of class {@code w[1]}. */
+    static byte[] writerClass(String[] w) {
+        return java.lang.classfile.ClassFile.of().build(java.lang.constant.ClassDesc.of(w[0]), b -> b.withMethodBody("<clinit>",
+                java.lang.constant.MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void), java.lang.classfile.ClassFile.ACC_STATIC,
+                c -> c.iconst_1().putstatic(java.lang.constant.ClassDesc.of(w[1]), w[2], java.lang.constant.ConstantDescs.CD_boolean).return_()));
+    }
+
+    /** The weaver's live uncertain set (reflection). */
+    @SuppressWarnings("unchecked")
+    static Set<String> uncertain(Weaving weaving) throws ReflectiveOperationException {
+        java.lang.reflect.Field f = weaving.getClass().getDeclaredField("uncertain");
+        f.setAccessible(true);
+        return (Set<String>) f.get(weaving);
     }
 
     /**
@@ -309,10 +376,7 @@ public final class IslandHarness {
             if (kept.containsKey(e.getKey())) k++;
             if (island == null) island = e.getKey();
         }
-        java.lang.reflect.Field f = weaving.getClass().getDeclaredField("uncertain");
-        f.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Set<String> uncertain = (Set<String>) f.get(weaving);
+        Set<String> uncertain = uncertain(weaving);
         String other = "islandharness.NotAnIslandClass";
         int before = weaving.counts().length;
         if (island != null) {

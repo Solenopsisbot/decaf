@@ -60,6 +60,10 @@ fn declaration_names_classes_of_the_pinned_jar() {
         match line[0].as_str() {
             "game-jar-sha256" => sha = Some(line[1].clone()),
             "bundler-entry" => assert_eq!(line[1], "META-INF/versions/26.3/server-26.3.jar"),
+            "library" => {
+                assert!(line[1].starts_with("META-INF/libraries/"), "{}", line[1]);
+                assert_eq!(line[2].len(), 64, "{}", line[2]);
+            }
             "class" | "slice" | "identity" | "edge" | "singleton" => {
                 let entry = format!("{}.class", line[1].replace('.', "/"));
                 assert!(

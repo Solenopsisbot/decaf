@@ -29,12 +29,16 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <tr><td>SLICE</td><td>a world-owning class reached through declared static helpers only
  *       ({@link ClassShapes#slice})</td></tr>
  *   <tr><td>EDGE-GAME</td><td>a declared game edge ({@link IslandSet#gameEdges}): the jar's
- *       signatures, every body and the initializer throw {@link IslandEdge}</td></tr>
+ *       signatures, every body aborts with {@link IslandEdge}</td></tr>
+ *   <tr><td>LIBRARY</td><td>a class of a declared game library ({@link IslandSet#libraries})
+ *       that the launch's class path lacks, from the player's bundler, as it is</td></tr>
  *   <tr><td>MOD</td><td>a mod class (from the mods' jars, woven) that is not the parent's: the
  *       island needs its own copy because the class extends or uses island types (lithium's
  *       {@code VoxelShapeSimpleCube} extends the island's {@code VoxelShape})</td></tr>
- *   <tr><td>EDGE</td><td>a mod class the static edge scan marked: real signatures, every body and
- *       the initializer throw {@link IslandEdge}</td></tr>
+ *   <tr><td>EDGE</td><td>a mod class the static edge scan marked: real signatures, every body
+ *       aborts with {@link IslandEdge}</td></tr>
+ *   <tr><td>EDGE uncertain</td><td>an island, slice or mod class whose weave is uncertain
+ *       ({@code Island.excluded}): the same stub, from its unwoven bytes</td></tr>
  *   <tr><td>GENERATED</td><td>a class Mixin generates (argument carriers)</td></tr>
  *   <tr><td>HOLLOW</td><td>harness only ({@code hollow}): a game class outside the island when
  *       the parent has no shim for it ({@link ClassShapes#hollow})</td></tr>
@@ -82,6 +86,22 @@ public final class IslandLoader extends ClassLoader {
         this.weaving = weaving;
         this.mods = mods;
         this.hollow = hollow;
+    }
+
+    /** Classes whose weave is uncertain ({@code Island.excluded}): defined as edges, whatever they are. */
+    private volatile Set<String> excluded = Set.of();
+
+    void excluded(Set<String> excluded) {
+        this.excluded = Set.copyOf(excluded);
+    }
+
+    /** Whether {@code binary} is defined here as an aborting stub (EDGE-GAME, EDGE, NEIGHBOUR). */
+    boolean isStub(String binary) {
+        return isStubSource(defined.get(binary));
+    }
+
+    static boolean isStubSource(String source) {
+        return source != null && (source.startsWith("EDGE") || source.equals("NEIGHBOUR"));
     }
 
     void edges(Set<String> edges) {
@@ -140,9 +160,34 @@ public final class IslandLoader extends ClassLoader {
         if (done != null) return done;
         byte[] raw = mods.bytes(binary.replace('.', '/'));
         if (raw == null) return null;
+        if (sealed) throw new IllegalStateException(binary + " was not woven when the island was built");
         byte[] out = weaving.weave(binary, raw);
         byte[] previous = woven.putIfAbsent(binary, out);
         return previous == null ? out : previous;
+    }
+
+    /**
+     * The class file {@code internal} has for a hierarchy question ({@code IslandGate}), or null:
+     * what the island defines it from when that is settled, else the jar's or the parent's. Never
+     * weaves or defines anything.
+     */
+    byte[] view(String internal) {
+        String binary = internal.replace('/', '.');
+        byte[] done = woven.get(binary);
+        if (done != null) return done;
+        try {
+            if (set.definesFromJar(binary)) return tweakedBytes(binary);
+            if (jar.has(internal)) return jar.classBytes(internal);
+            if (getParent().getResource(internal + ".class") == null) {
+                byte[] library = jar.libraryClass(internal);
+                return library != null ? library : mods.bytes(internal);
+            }
+            try (var in = getParent().getResourceAsStream(internal + ".class")) {
+                return in == null ? null : in.readAllBytes();
+            }
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     /** Whether this loader has defined {@code binary}. */
@@ -218,6 +263,10 @@ public final class IslandLoader extends ClassLoader {
     Defined bytesFor(String name) throws ClassNotFoundException {
         if (name.startsWith("decaf.rt.")) return null;
         try {
+            if (excluded.contains(name)) {
+                byte[] raw = set.definesFromJar(name) ? tweakedBytes(name) : mods.bytes(name.replace('.', '/'));
+                if (raw != null) return new Defined(ClassShapes.edge(raw, this::resolvable), "EDGE uncertain", false);
+            }
             if (set.isJarClass(name)) {
                 // The runtime check is on Mixin's output; the handler-edge rewrite is Decaf's own.
                 byte[] wovenBytes = wovenIsland(name);
@@ -244,6 +293,8 @@ public final class IslandLoader extends ClassLoader {
                 if (raw == null) return null;
                 return new Defined(ClassShapes.edge(tweaks == null ? raw : tweaks.apply(internal, raw), this::resolvable), "NEIGHBOUR", false);
             }
+            byte[] library = jar.libraryClass(internal);
+            if (library != null) return new Defined(library, "LIBRARY", false);
             if (edges.contains(name)) {
                 byte[] raw = mods.bytes(internal);
                 if (raw != null) return new Defined(ClassShapes.edge(raw, this::resolvable), "EDGE", false);
@@ -255,13 +306,35 @@ public final class IslandLoader extends ClassLoader {
             }
             byte[] mod = wovenMod(name);
             if (mod != null) return new Defined(mod, "MOD", true);
-            byte[] generated = weaving.generate(name);
+            byte[] generated = generated(name);
             if (generated != null) return new Defined(generated, "GENERATED", true);
             if (hollow && jar.has(internal)) return new Defined(ClassShapes.hollow(jar.classBytes(internal)), "HOLLOW", false);
         } catch (IOException e) {
             throw new ClassNotFoundException(name, e);
         }
         return null;
+    }
+
+    /** Classes Mixin generated for the island ({@code @Local} holders and the like), by binary name. */
+    private final Map<String, byte[]> generatedBytes = new ConcurrentHashMap<>();
+    private volatile boolean sealed;
+
+    /**
+     * The build is over: nothing may weave or generate any more. A weave runs mod and Mixin code
+     * that may need the host, and an island call runs inside a host call, where the host answers
+     * nothing. Every class the entries reach is woven by now; another one aborts, and counts.
+     */
+    void seal() {
+        sealed = true;
+    }
+
+    private byte[] generated(String name) {
+        byte[] done = generatedBytes.get(name);
+        if (done != null) return done;
+        if (sealed) throw new IllegalStateException(name + " was not there when the island was built");
+        byte[] out = weaving.generate(name);
+        if (out != null) generatedBytes.put(name, out);
+        return out;
     }
 
     /**

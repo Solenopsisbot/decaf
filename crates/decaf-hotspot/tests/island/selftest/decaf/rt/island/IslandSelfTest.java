@@ -37,6 +37,13 @@ import java.util.function.Consumer;
  *   <li>the launch caches ({@link LaunchIsland}, "Caches"): only a CLOSED outcome is trusted,
  *       and an entry-cache record reads back as written (escapes included), a damaged one as a
  *       miss.</li>
+ *   <li>JVM state ({@link decaf.rt.sandbox.IslandGate}): what H6 models or guards is barred to mod
+ *       code and to the game's; what it only counts is the game's to run;</li>
+ *   <li>the per-entry rule ({@link EntryReach}): handlers that could hide an abort, members of
+ *       stubs, superinterface bodies, stored boxes, effects in mod code;</li>
+ *   <li>the loader over a synthetic bundler: a declared library's class comes from the bundler
+ *       when the parent has none, a class with an uncertain weave aborts, and an abort inside an
+ *       initializer spoils the island.</li>
  * </ul>
  */
 public final class IslandSelfTest {
@@ -52,6 +59,9 @@ public final class IslandSelfTest {
             edges();
             shapes();
             caches();
+            sandbox();
+            reach();
+            launchJar();
         } catch (Throwable e) {
             System.out.println("ISLAND-SELFTEST FAILED after " + checks + " checks: " + e);
             e.printStackTrace(System.out);
@@ -92,6 +102,9 @@ public final class IslandSelfTest {
         refused(head() + "class g.A\nidentity g.Q id(I)I\nguard g.G IDE\n", "identity of a class that is not a slice");
         refused(head() + "class g.A\nslice g.S m\nidentity g.S id(I)I\n", "identity without the guard its model assumes (P2-7)");
         refused(head().replace(SHA, "xyz") + "class g.A\n", "bad SHA-256");
+        IslandSet lib = IslandSet.parse(head() + "library META-INF/libraries/l.jar " + SHA + "\nclass g.A\n");
+        check(lib.libraries.equals(Map.of("META-INF/libraries/l.jar", SHA)), "library");
+        refused(head() + "library META-INF/libraries/l.jar xyz\nclass g.A\n", "library with a bad SHA-256");
         refused("# decaf island 2\n" + head().substring(head().indexOf('\n') + 1) + "class g.A\n", "wrong header");
     }
 
@@ -286,5 +299,172 @@ public final class IslandSelfTest {
         check(entries.get(key) == null, "a damaged entry record is a miss");
         Files.writeString(cache.resolve("entries").resolve(key + ".txt"), "decaf island entries 1\nopen e\n");
         check(entries.get(key) == null, "an entry record without its count is a miss");
+    }
+
+    // ---- JVM state (review P1-4) ----
+
+    static final MethodTypeDesc VOID = MethodTypeDesc.of(ConstantDescs.CD_void);
+
+    /** The first instruction {@code code} builds that is an invocation. */
+    static java.lang.classfile.CodeElement call(Consumer<CodeBuilder> code) {
+        byte[] raw = cls("t.Call", b -> method(b, "m", false, code));
+        for (var e : CF.parse(raw).methods().get(0).code().get()) {
+            if (e instanceof java.lang.classfile.instruction.InvokeInstruction) return e;
+        }
+        throw new AssertionError("no call");
+    }
+
+    static void sandbox() {
+        var gate = new decaf.rt.sandbox.IslandGate(internal -> null);
+        ClassDesc system = ClassDesc.of("java.lang.System"), string = ConstantDescs.CD_String;
+        var property = call(c -> c.ldc("x").invokestatic(system, "getProperty", MethodTypeDesc.of(string, string)).pop());
+        var integer = call(c -> c.ldc("x").invokestatic(ConstantDescs.CD_Integer, "getInteger",
+                MethodTypeDesc.of(ConstantDescs.CD_Integer, string)).pop());
+        var bool = call(c -> c.ldc("x").invokestatic(ConstantDescs.CD_Boolean, "getBoolean",
+                MethodTypeDesc.of(ConstantDescs.CD_boolean, string)).pop());
+        var max = call(c -> c.iconst_1().iconst_1().invokestatic(ClassDesc.of("java.lang.Math"), "max",
+                MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_int)).pop());
+        ClassDesc signature = ClassDesc.of("java.security.Signature");
+        var counted = call(c -> c.ldc("x").invokestatic(signature, "getInstance", MethodTypeDesc.of(signature, string)).pop());
+        for (var e : List.of(property, integer, bool)) {
+            check(gate.mod(e, Set.of()) != null, "mod code may not read a property: " + e);
+            check(gate.game(e, Set.of()) != null, "neither may game code: " + e);
+        }
+        check(gate.mod(max, Set.of()) == null, "arithmetic runs as written: " + gate.mod(max, Set.of()));
+        check(gate.mod(counted, Set.of()) != null && gate.game(counted, Set.of()) == null,
+                "a call H6 only counts for a mod is the game's to make: " + gate.mod(counted, Set.of()) + ", " + gate.game(counted, Set.of()));
+
+        ClassDesc mixin = ClassDesc.of("org.spongepowered.asm.mixin.Mixin");
+        check(Island.isMixin(CF.parse(cls("m.Mix", b -> b.with(
+                java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute.of(Annotation.of(mixin)))))), "an @Mixin class");
+        check(!Island.isMixin(CF.parse(cls("m.Plugin", b -> { }))), "a config plugin beside the Mixins is no Mixin (P1-2)");
+    }
+
+    // ---- the per-entry rule (review P2-2, P2-3, P3-2, P3-3) ----
+
+    static final ClassDesc AABB = ClassDesc.of("net.minecraft.world.phys.AABB");
+    static final ClassDesc THROWABLE = ConstantDescs.CD_Throwable, RTE = ClassDesc.of("java.lang.RuntimeException");
+
+    /** try { m.Edge.go(); } catch (type) { handler }. */
+    static void guarded(ClassBuilder b, String name, ClassDesc type, Consumer<CodeBuilder> handler) {
+        method(b, name, false, c -> c.trying(t -> callStatic(t, "m.Edge", "go"), k -> k.catching(type, h -> handler.accept(h))));
+    }
+
+    /** Whether static method {@code name} of {@code g/I} is an open entry; {@code why} gets the reason. */
+    static boolean open(Map<String, byte[]> classes, EntryReach.Entry entry, String[] why) {
+        var reach = new EntryReach(n -> classes.containsKey(n) ? CF.parse(classes.get(n)) : null, n -> n.startsWith("out/"), Map.of(),
+                classes.keySet(), n -> n.startsWith("m/"), n -> false, Set.of(), "m/Edge"::equals,
+                (method, e) -> method.startsWith("m/") ? EdgeScan.effect(e) : null, false);
+        var v = reach.evaluateAll(List.of(entry)).get(0);
+        why[0] = v.why();
+        return v.open();
+    }
+
+    static void reach() {
+        Map<String, byte[]> classes = new HashMap<>();
+        classes.put("m/Edge", cls("m.Edge", b -> method(b, "go", false, c -> { })));
+        ClassDesc up = ClassDesc.of("g.Up");
+        classes.put("g/Up", CF.build(up, b -> {
+            b.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT);
+            b.withMethodBody("inherited", VOID, ClassFile.ACC_PUBLIC, c -> { callStatic(c, "out.Shim", "x"); c.return_(); });
+        }));
+        ClassDesc below = ClassDesc.of("g.Below");
+        classes.put("g/Below", CF.build(below, b -> b.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT)
+                .withInterfaceSymbols(up)));
+        classes.put("m/Env", cls("m.Env", b -> method(b, "go", false, c -> c.ldc("x").invokestatic(ClassDesc.of("java.lang.System"),
+                "getenv", MethodTypeDesc.of(ConstantDescs.CD_String, ConstantDescs.CD_String)).pop())));
+        classes.put("g/I", cls("g.I", b -> {
+            guarded(b, "swallows", THROWABLE, h -> h.pop());
+            guarded(b, "swallowsLinkage", ClassDesc.of("java.lang.IncompatibleClassChangeError"), h -> h.pop());
+            guarded(b, "unrelated", ClassDesc.of("java.lang.ArithmeticException"), h -> h.pop());
+            guarded(b, "replaces", THROWABLE, h -> h.pop().new_(RTE).dup().invokespecial(RTE, "<init>", VOID).athrow());
+            method(b, "replacedThenCaught", false, c -> c.trying(t -> callStatic(t, "g.I", "replaces"), k -> k.catching(RTE, h -> h.pop())));
+            method(b, "handle", false, c -> c.loadConstant(java.lang.constant.MethodHandleDesc.ofMethod(
+                    java.lang.constant.DirectMethodHandleDesc.Kind.STATIC, ClassDesc.of("g.I"), "plain", VOID)).pop());
+            method(b, "plain", false, c -> callStatic(c, "m.Edge", "go"));
+            method(b, "environment", false, c -> callStatic(c, "m.Env", "go"));
+            // Below.super.inherited(), whose body is Below's superinterface's.
+            method(b, "superDefault", false, c -> c.aconst_null().invokespecial(below, "inherited", VOID, true));
+            b.withField("box", AABB, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+            b.withMethodBody("storedBox", MethodTypeDesc.of(AABB), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                    c -> c.getstatic(ClassDesc.of("g.I"), "box", AABB).areturn());
+            b.withMethodBody("boxRead", VOID, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                    c -> c.getstatic(ClassDesc.of("g.I"), "box", AABB).pop().return_());
+        }));
+        Map<String, Boolean> want = new java.util.TreeMap<>(Map.of("handle", false, "swallows", false, "swallowsLinkage", false, "unrelated", true,
+                "replaces", true, "replacedThenCaught", false, "plain", true, "environment", false, "superDefault", false, "boxRead", true));
+        String[] why = new String[1];
+        want.forEach((name, answer) -> {
+            boolean open = open(classes, new EntryReach.Entry(EntryReach.Kind.STATIC, "g/I", name, "()V"), why);
+            check(open == answer, "entry " + name + " open=" + open + ": " + why[0]);
+        });
+        check(!open(classes, new EntryReach.Entry(EntryReach.Kind.STATIC, "g/I", "storedBox", "()Lnet/minecraft/world/phys/AABB;"), why)
+                && why[0].contains("AABB it stored"), "an entry may not answer a stored box: " + why[0]);
+        check(!open(classes, new EntryReach.Entry(EntryReach.Kind.STATIC, "m/Edge", "go", "()V"), why)
+                && why[0].contains("aborts in the island"), "a stub's member is no open entry: " + why[0]);
+    }
+
+    // ---- the loader over a synthetic bundler ----
+
+    static byte[] zip(Map<String, byte[]> entries) throws java.io.IOException {
+        var out = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(out)) {
+            for (var e : entries.entrySet()) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(e.getKey()));
+                zip.write(e.getValue());
+            }
+        }
+        return out.toByteArray();
+    }
+
+    static byte[] number(String name, int value) {
+        return cls(name, b -> b.withMethodBody("value", MethodTypeDesc.of(ConstantDescs.CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                c -> c.loadConstant(value).ireturn()));
+    }
+
+    static void launchJar() throws Exception {
+        MethodTypeDesc toInt = MethodTypeDesc.of(ConstantDescs.CD_int);
+        byte[] uses = cls("g.Uses", b -> {
+            b.withField("n", ConstantDescs.CD_int, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+            clinit(b, c -> c.invokestatic(ClassDesc.of("lib.L"), "value", toInt).putstatic(ClassDesc.of("g.Uses"), "n", ConstantDescs.CD_int));
+        });
+        // Its initializer runs a class whose weave is uncertain, and swallows the abort.
+        byte[] spoils = cls("g.Spoils", b -> clinit(b, c -> c.trying(
+                t -> t.invokestatic(ClassDesc.of("g.Unsure"), "value", toInt).pop(), k -> k.catching(THROWABLE, h -> h.pop()))));
+        byte[] inner = zip(Map.of("g/Uses.class", uses, "g/Spoils.class", spoils, "g/Unsure.class", number("g.Unsure", 3)));
+        byte[] library = zip(Map.of("lib/L.class", number("lib.L", 7)));
+        String innerSha = Hashes.sha256(inner), librarySha = Hashes.sha256(library);
+        byte[] bundler = zip(Map.of("META-INF/versions.list", (innerSha + "\t1\t1/s.jar").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "META-INF/versions/1/s.jar", inner, "META-INF/libraries/l.jar", library));
+        Path dir = Files.createTempDirectory("decaf-island-jar");
+        Path bundled = Files.write(dir.resolve("bundler.jar"), bundler), bare = Files.write(dir.resolve("inner.jar"), inner);
+        String text = head().replace(SHA, innerSha) + "library META-INF/libraries/l.jar %s\nclass g.Uses\nclass g.Spoils\nclass g.Unsure\n";
+        IslandSet set = IslandSet.parse(text.formatted(librarySha));
+        check(ClassShapes.named(uses).contains("lib/L"), "a class names the library class its code calls");
+        check(GameJar.open(IslandSet.parse(text.formatted(SHA)), bundled, dir.resolve("bad")).jar() == null, "a library with another hash means no island");
+        try (GameJar alone = GameJar.open(set, bare, dir.resolve("none")).jar()) {
+            check(alone.has("g/Uses") && alone.libraryClass("lib/L") == null, "the inner jar alone has no library");
+        }
+        try (GameJar jar = GameJar.open(set, bundled, dir.resolve("cache")).jar()) {
+            decaf.rt.mixin.Weaving plain = (decaf.rt.mixin.Weaving) java.lang.reflect.Proxy.newProxyInstance(IslandSelfTest.class.getClassLoader(),
+                    new Class<?>[] {decaf.rt.mixin.Weaving.class}, (p, m, a) -> m.getName().equals("weave") ? a[1] : null);
+            IslandLoader loader = new IslandLoader(set, jar, null, plain, n -> null, IslandSelfTest.class.getClassLoader(), false);
+            loader.excluded(Set.of("g.Unsure"));
+            check(Class.forName("g.Uses", true, loader).getField("n").getInt(null) == 7 && "LIBRARY".equals(loader.defined().get("lib.L")),
+                    "the bundler's library class runs: " + loader.defined());
+            IslandHits.reset();
+            long before = IslandHits.mark();
+            Class.forName("g.Spoils", true, loader);
+            check(IslandHits.mark() > before && "EDGE uncertain".equals(loader.defined().get("g.Unsure")), "an uncertain weave aborts (P1-3)");
+            check("g.Spoils".equals(IslandHits.spoiled()), "an abort swallowed by an initializer spoils the island: " + IslandHits.spoiled());
+            IslandHits.reset();
+            loader.seal();
+            try {
+                loader.wovenMod("m.Late");
+                checks++; // no mod jar has it: nothing to weave
+            } catch (IllegalStateException late) {
+                throw new AssertionError(late);
+            }
+        }
     }
 }

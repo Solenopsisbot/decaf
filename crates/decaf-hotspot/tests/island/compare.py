@@ -8,6 +8,8 @@ oracle and the creativecore section) and `fingerprint.sha256` (SHA-256 and line 
 `== fingerprint` section; the section itself lists game-class member signatures and is not
 committed). A candidate line passes when it is identical, or when it is `<step> => COUNTED <name>`
 for an expected value line with the same step: an aborted, counted call is never a wrong answer.
+A line `SECTION <name> COUNTED <why>` stands for a whole
+section whose operands were all counted: every expected line of that section counts.
 Any other difference fails. With the two optional files it also compares, class by class, which
 Mixins merged into each island class: the island's woven classes against the real launch's export,
 both listed by tools/islandtools/ExportList.java (S2: values alone can miss a missing Mixin). Prints one
@@ -16,6 +18,22 @@ summary line per check and exits 0 only when nothing differs.
 import hashlib
 import sys
 from pathlib import Path
+
+
+def whole_sections(values: list[str], expected: list[str]) -> list[str]:
+    """`values` with each `SECTION <name> COUNTED <why>` as one counted line per expected line."""
+    out = []
+    for line in values:
+        name, counted, why = line.removeprefix("SECTION ").partition(" COUNTED ")
+        head = f"SECTION {name}"
+        if not line.startswith("SECTION ") or not counted or head not in expected:
+            out.append(line)
+            continue
+        for want in expected[expected.index(head) + 1 :]:
+            if want.startswith("SECTION "):
+                break
+            out.append(f"{want.split(' => ')[0]} => COUNTED {why}")
+    return out
 
 
 def main() -> int:
@@ -31,6 +49,7 @@ def main() -> int:
     values, fingerprint = cand[:fp_at], cand[fp_at:]
     if values and values[-1] == "":
         values.pop()
+    values = whole_sections(values, expected)
     identical = counted = different = 0
     first = None
     for i in range(max(len(values), len(expected))):

@@ -4,12 +4,15 @@
 #   tests/island/run.sh <work dir> [control]
 #
 # control: none (default), nomixin, nolithium, nocreativecore, notweaker, badjar, noconfig,
-# brokenmixin, failedweave, badinject, singleton, edgeinit (controls.sh says what each must show).
+# brokenmixin, failedweave, badinject, singleton, edgeinit, noshims,
+# innerjar (after a run with the bundler), pluginwrite, uncertaingame, uncertainmod, uncertainbox
+# (controls.sh says what each must show).
 #
 # Needs the player's game jar (DECAF_ISLAND_GAME_JAR, default ~/.cache/server-26.3.jar: the
 # vanilla bundler or its inner jar), the pack (DECAF_ISLAND_PACK, its jars directory), the Mixin
-# and ASM jars plus fabric-loader-0.20.1.jar (DECAF_ISLAND_LIBS), the server's libraries
-# (DECAF_ISLAND_GAMELIBS) and JDK 25.0.5 (DECAF_ISLAND_JDK). Without the game jar it says so and
+# and ASM jars plus fabric-loader-0.20.1.jar (DECAF_ISLAND_LIBS), the server's libraries to
+# compile against (DECAF_ISLAND_GAMELIBS), the real launch's parent class path
+# (DECAF_ISLAND_LAUNCH: shims.jar and libs/*.jar, pinned by p198/launch-parent.txt) and JDK 25.0.5 (DECAF_ISLAND_JDK). Without the game jar it says so and
 # exits 0: the jar never leaves the player's machine, so runners without it skip this check.
 # The JVM runs under `unshare -rn` with an empty environment, Decaf's lowmem flags and a tmpdir
 # inside the work dir. Nothing here downloads anything or contacts any service.
@@ -22,6 +25,7 @@ JDK=${DECAF_ISLAND_JDK:-$HOME/coding/hj-scratch/jdk25/jdk-25.0.5+8/bin}
 GAME=${DECAF_ISLAND_GAME_JAR:-$HOME/.cache/server-26.3.jar}
 PACK=${DECAF_ISLAND_PACK:-$HOME/scratch-realpack/jars}
 LIBDIR=${DECAF_ISLAND_LIBS:-$HOME/scratch-realpack/lib}
+LAUNCH=${DECAF_ISLAND_LAUNCH:-$HOME/scratch-realpack/launch}
 GAMELIBS=${DECAF_ISLAND_GAMELIBS:-$HOME/scratch-realpack/run/srv-common/libraries}
 if [ ! -f "$GAME" ] || [ ! -d "$PACK" ]; then
   echo "island check skipped: no game jar ($GAME) or pack ($PACK) on this machine"
@@ -32,6 +36,12 @@ mkdir -p "$work"
 work=$(cd "$work" && pwd)
 LIBS=$(ls "$LIBDIR"/*.jar | grep -v fabric-loader | tr '\n' ':')
 RESOLVER_CP=$LIBDIR/fabric-loader-0.20.1.jar:$(ls "$LIBDIR"/asm-*9.10.1.jar | tr '\n' ':' | sed 's/:$//')
+# As the launcher builds it: Decaf's runtime, the shims, then the launch's libraries. The harness
+# refuses any other (IslandHarness.parentKey), and the island closes under a parent with no shims.
+PARENT=$LAUNCH/shims.jar:$(LC_ALL=C; ls "$LAUNCH"/libs/*.jar | paste -sd:)
+case $control in
+  noshims) PARENT=$(ls "$LAUNCH"/libs/*.jar | paste -sd:) ;;
+esac
 GLIBS=$(find "$GAMELIBS" -name '*.jar' | sort | tr '\n' ':')
 
 # Compile once per work dir: Decaf's runtime (as scripts/build.sh does), the harness, the oracle.
@@ -74,6 +84,12 @@ case $control in
   brokenmixin) props+=("-Disland.breakShadow=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin:parts") ;;
   failedweave) props+=("-Disland.breakShadow=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubePointRangeMixin:parts" -Disland.breakKeepRequired=true) ;;
   badinject) props+=("-Disland.breakInject=net.caffeinemc.mods.lithium.mixin.shapes.precompute_shape_arrays.CubeVoxelShapeMixin:onConstructed") ;;
+  noshims) props+=("-Disland.foreignParent=true") ;;
+  innerjar) GAME=$work/cache/server-$(awk '$1=="game-jar-sha256"{print $2}' "$crate/data/island/shapes-26.3.txt").jar ;;
+  pluginwrite) props+=("-Disland.pluginWrites=net.caffeinemc.mods.lithium.mixin.IslandControlPlugin:net.minecraft.SharedConstants:IS_RUNNING_IN_IDE") ;;
+  uncertaingame) props+=("-Disland.uncertain=net.minecraft.nbt.CompoundTag,net.minecraft.nbt.NbtAccounter,net.minecraft.util.ExtraCodecs\$TagOrElementLocation") ;;
+  uncertainmod) props+=("-Disland.uncertain=net.caffeinemc.mods.lithium.common.shapes.VoxelShapeSimpleCube") ;;
+  uncertainbox) props+=("-Disland.uncertain=net.minecraft.world.phys.AABB") ;;
   singleton|edgeinit) ;;
   *) echo "unknown control $control" >&2; exit 2 ;;
 esac
@@ -105,7 +121,7 @@ timeout 900 env -i PATH=/usr/bin:/bin HOME="$run/home" unshare -rn "$JDK/java" $
   -Disland.resolverCp="$RESOLVER_CP" -Disland.pack="$PACK" -Disland.inputs="$here/p198" -Disland.nested="$work/nested" \
   -Disland.oracle="$work/build/oracle" -Disland.out="$run/island" -Disland.configInputs="$here/p198/config" \
   -Disland.expected="${EXPECTED_DIR%/}/values.txt" -Doracle.creativecore=true -Doracle.fingerprint="$run/fingerprint-classes.txt" "${props[@]}" \
-  -cp "$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt:$LIBS$GLIBS" islandharness.IslandHarness \
+  -cp "$work/build/stub:$work/build/audit:$work/build/harness:$work/build/rt:$PARENT" islandharness.IslandHarness \
   >"$run/out.log" 2>"$run/err.log" </dev/null
 rc=$?
 set -e

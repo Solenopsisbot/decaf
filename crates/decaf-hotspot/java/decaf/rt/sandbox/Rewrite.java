@@ -177,6 +177,94 @@ public final class Rewrite {
     }
 
     /**
+     * Whether {@code element} reaches JVM state this rewrite models, guards, counts or refuses, as
+     * text naming the action and the member, or null ({@link IslandGate}: the island runs bytes
+     * this pass never saw). Everything {@link #needs} answers for that reason is here; what it
+     * leaves out only protects Decaf's own objects, which island code never holds: the
+     * placeholder checks, the {@code getClass} of a stand-in stream and the text of a modelled
+     * thread (making either is gated here). {@code receivers} (internal names) are the classes an
+     * instance the code calls can have. {@code game} asks for the game's own code, which H6 never
+     * rewrites: only a JDK member it models, guards or refuses is JVM state there. One it merely
+     * counts, and what it says about a mod's use of a library, answers in the island as it does
+     * in the real game.
+     */
+    String gated(CodeElement element, Set<String> receivers, boolean game) {
+        return switch (element) {
+            case FieldInstruction f when consoleField(f) || deniedField(f) || guardedLibraryField(f) ->
+                    "H6 field " + f.owner().asInternalName().replace('/', '.') + "." + f.name().stringValue();
+            case LoadConstantInstruction c when unsafeConstant(c.constantValue())
+                    || StandardSystemPropertyScan.constant(c.constantValue()) -> "H6 constant " + c.constantValue();
+            // A library the launch's mod loader takes from a mod jar: the island's parent has another copy.
+            case InvokeInstruction i when LibraryPolicy.family(i.owner().asInternalName()) != null
+                    && !LibraryPolicy.library(i.owner().asInternalName()) ->
+                    "library " + i.owner().asInternalName().replace('/', '.') + ", which a mod jar provides";
+            case InvokeInstruction i when handleConversion(i) || memoryPrinterConstructor(i) ->
+                    "H6 GUARD " + i.owner().asInternalName().replace('/', '.') + "." + i.name().stringValue();
+            case InvokeInstruction i -> describe(site(i), receivers, game);
+            case InvokeDynamicInstruction i when deniedBootstrap(i) ->
+                    "H6 bootstrap " + i.bootstrapMethod().owner().descriptorString() + "." + i.bootstrapMethod().methodName();
+            case InvokeDynamicInstruction i -> describe(lambdaSite(i), receivers, game);
+            default -> null;
+        };
+    }
+
+    private String describe(Site site, Set<String> receivers, boolean game) {
+        if (site == null || site.action == Action.PASS) return null;
+        if (game && (site.action == Action.COUNT || !Policy.jdk(site.owner))) return null;
+        String member = site.owner.replace('/', '.') + "." + site.name;
+        // Asked of the class itself, and the same for every loader but the boot loader's: the GUARD
+        // is for Decaf's Mixin service class (Policy.serviceClassExact), which nothing here holds.
+        if (member.equals("java.lang.Class.desiredAssertionStatus")) return null;
+        if (site.action != Action.SELECT) return "H6 " + site.action + " " + member;
+        // The boundary would decide by the receiver's class. Every class that can be one is known
+        // here, so the site is gated when a subtype of the call's owner selects a gated method.
+        for (String c : receivers) {
+            if (!subtype(c, site.owner)) continue;
+            String declaring = selected(c, site.name + site.descriptor);
+            if (declaring == null) continue;
+            Action action = Policy.direct(declaring, site.name, site.descriptor);
+            if (action != Action.PASS && !(game && action == Action.COUNT)) return "H6 " + action + " " + declaring.replace('/', '.') + "." + site.name + " (selected by " + c.replace('/', '.') + ")";
+        }
+        return null;
+    }
+
+    private boolean subtype(String type, String of) {
+        if (of.equals("java/lang/Object")) return true;
+        Set<String> seen = new HashSet<>(), dependencies = new HashSet<>();
+        List<String> queue = new ArrayList<>(List.of(type));
+        for (int i = 0; i < queue.size(); i++) {
+            String c = queue.get(i);
+            if (c.equals(of)) return true;
+            if (!seen.add(c)) continue;
+            Shape shape = shape(c, dependencies);
+            if (shape.superclass != null) queue.add(shape.superclass);
+            queue.addAll(shape.interfaces);
+        }
+        return false;
+    }
+
+    /** The class whose body an instance of {@code type} runs for {@code key}, or null: superclasses first, then interfaces. */
+    private String selected(String type, String key) {
+        Set<String> dependencies = new HashSet<>();
+        List<String> interfaces = new ArrayList<>();
+        for (String c = type; c != null; ) {
+            Shape shape = shape(c, dependencies);
+            if (shape.methods.contains(key)) return shape.selecting.contains(key) ? null : c;
+            interfaces.addAll(shape.interfaces);
+            c = shape.superclass;
+        }
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < interfaces.size(); i++) {
+            if (!seen.add(interfaces.get(i))) continue;
+            Shape shape = shape(interfaces.get(i), dependencies);
+            // A default's owner (an abstract declaration selects nothing, and is gated or not alike).
+            if (shape.methods.contains(key)) return interfaces.get(i);
+            interfaces.addAll(shape.interfaces);
+        }
+        return null;
+    }
+
+    /**
      * H6 ("File streams" in docs/hotspot/sandbox.md): the superclass of the class this thread is
      * rewriting. In a direct subclass of a modelled JDK stream class, a constructor call on that
      * class may be the {@code super(...)} call, which must stay on the JDK class, so the pass

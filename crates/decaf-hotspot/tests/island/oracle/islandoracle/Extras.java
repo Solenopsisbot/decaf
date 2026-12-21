@@ -359,6 +359,10 @@ final class Extras {
             }
         }
         section("creativecore-join", () -> {
+            if (cc.isEmpty()) { // never in a real launch: the island counted every creation above
+                out.append("SECTION creativecore-join COUNTED no operand\n");
+                return;
+            }
             for (int i = 0; i < 300; i++) {
                 int x = cc.get(cr.nextInt(cc.size()));
                 int y = cr.nextBoolean() ? cc.get(cr.nextInt(cc.size())) : cr.nextInt(regs.size());
