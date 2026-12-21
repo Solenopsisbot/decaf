@@ -431,8 +431,12 @@ A second reason stands behind that one: `Bridge.islandSelection` leaves out 18 M
 applies (lithium's, c2me's, packetfixer's), because the host's index does not follow the config
 plugins' decisions yet. Lane M1 also covers this. With both rules switched off in a throwaway runtime, and
 the three classes M1 may leave uncertain marked so, the same launch opens: PARTIAL, 509 of 509
-entries, 212 fewer counted shape calls (220 to 8; the 8 were the varargs `Shapes.or`, which round 5
-routes too), 12 more registrations, none lost. "What an open island costs" below has its start-up cost.
+entries, and no counted shape call is left (220 without the island; 8 before round 5 routed the varargs
+`Shapes.or`). Those 8 were one call in each of eight mods. With it answered they run on: 2429 more
+registrations, none lost, and Macaw's bridges and roofs finish their entrypoints. The other six
+(AdventureZ, CobbleFurnies, Waystones, Macaw's stairs, furniture and windows) stop at the next thing
+Decaf does not know, mostly a block's `stateDefinition`. The launch's total count rises with the code
+that now runs (3923 to 18250, chiefly block state and `Vec3` calls). "What an open island costs" below has its start-up cost.
 
 ### What a closed island costs (I2 round 3)
 
@@ -558,6 +562,11 @@ The closed medians are 30.7 s cold and 19.3 s warm. The cold build takes 2.6 s (
 and storing it 0.26 s; much of the extra CPU time is the pack pass's threads and the compiler's.
 On two cores only (`taskset`, three rounds each) the extra is +3.7 s cold (0.2) and +0.06 s warm. A
 warm start spends about 65 ms on the key, the file and its hash.
+
+These pairs ran on the host binary from before the varargs route, so all runs did the same mod work
+and the difference is the island's own cost. With the route the eight mods above do much more, and the
+same warm start takes about 24 s (three runs). A profile of it puts the island's calls at 7 of 491 CPU
+samples, about 0.1 s.
 
 ### The door (`bridge/island.rs`)
 
