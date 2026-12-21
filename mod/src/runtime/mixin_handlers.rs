@@ -2377,6 +2377,146 @@ mod tests {
         }
     }
 
+    /// The two pack handlers on `BlockStateBase` that only F-2's flag stopped,
+    /// in the shape javap shows. balm's `getDestroyProgress` reaches
+    /// `Array.newInstance` through the initializer of its event class; wover's
+    /// `onExplosionHit` reaches a public-field listing through three class
+    /// initializers, a record's `equals` and a switch on `Class` labels. The
+    /// controls take the same routes to code that can reach a block state.
+    #[test]
+    fn the_packs_block_state_handlers_are_not_reflective() {
+        let Some(classes) = javac_release(
+            "21",
+            "block-state-handlers",
+            &[
+                (
+                    "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java",
+                    "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<R> extends CallbackInfo { public void setReturnValue(R r) {} }",
+                ),
+                (
+                    "demo/Events.java",
+                    "package demo;\n\
+                     import java.util.function.Function;\n\
+                     public class Events {\n\
+                       public interface DigSpeed { float speed(float f); }\n\
+                       public static final ArrayEvent<DigSpeed> DIG_SPEED = createArrayBacked(DigSpeed.class, all -> f -> { for (DigSpeed d : all) { f = d.speed(f); } return f; });\n\
+                       static <T> ArrayEvent<T> createArrayBacked(Class<? super T> type, Function<T[], T> factory) { return new ArrayEvent<>(type, factory); }\n\
+                       public static final class ArrayEvent<T> {\n\
+                         private final T[] handlers;\n\
+                         private final T invoker;\n\
+                         @SuppressWarnings(\"unchecked\")\n\
+                         ArrayEvent(Class<? super T> type, Function<T[], T> factory) { handlers = (T[]) java.lang.reflect.Array.newInstance(type, 0); invoker = factory.apply(handlers); }\n\
+                         public T invoker() { return invoker; }\n\
+                       }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Codecs.java",
+                    "package demo;\n\
+                     import java.lang.reflect.*;\n\
+                     import java.util.*;\n\
+                     public class Codecs {\n\
+                       static final Object SOUNDS = Constants.SOUNDS.byName;\n\
+                       static void touch() { }\n\
+                       static final class Constants { static final Names<String> SOUNDS = Names.of(Locale.class, String.class); }\n\
+                       static final class Names<T> {\n\
+                         final Map<String, T> byName = new LinkedHashMap<>();\n\
+                         static <T> Names<T> of(Class<?> holder, Class<T> type) {\n\
+                           Names<T> names = new Names<>();\n\
+                           for (Field f : holder.getFields()) {\n\
+                             if (!Modifier.isStatic(f.getModifiers()) || f.getType() != type) { continue; }\n\
+                             try { T value = type.cast(f.get(null)); names.byName.put(f.getName().toLowerCase(Locale.ROOT), value); }\n\
+                             catch (IllegalAccessException e) { throw new IllegalStateException(e); }\n\
+                           }\n\
+                           return names;\n\
+                         }\n\
+                       }\n\
+                     }\n",
+                ),
+                (
+                    "demo/HomeLogic.java",
+                    "package demo;\n\
+                     public class HomeLogic {\n\
+                       record Ref(Object registry, Object id) {}\n\
+                       sealed interface Button permits Close, Back {}\n\
+                       static final class Close implements Button {}\n\
+                       static final class Back implements Button {}\n\
+                       static void onBedExploded(Object state) { Codecs.touch(); reserved(null, null); icon(null); }\n\
+                       static boolean reserved(Ref a, Ref b) { return a.equals(b); }\n\
+                       static int icon(Button b) { return switch (b) { case Close c -> 1; case Back c -> 2; }; }\n\
+                     }\n",
+                ),
+                (
+                    "demo/Pokes.java",
+                    "package demo;\n\
+                     public class Pokes {\n\
+                       static final Object GRAPH = poke(null);\n\
+                       static void touch() { }\n\
+                       static Object poke(Object state) { try { return state.getClass().getDeclaredField(\"graph\").get(state); } catch (Exception e) { return null; } }\n\
+                     }\n",
+                ),
+                (
+                    "demo/StateMixin.java",
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.*;\n\
+                     @Mixin(net.minecraft.Target.class)\n\
+                     public abstract class StateMixin {\n\
+                       @Inject(method = \"getDestroyProgress\", at = @At(\"RETURN\"), cancellable = true)\n\
+                       public void digSpeed(CallbackInfoReturnable<Float> cir) { cir.setReturnValue(Events.DIG_SPEED.invoker().speed(1f)); }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void bedExploded(CallbackInfo ci) { HomeLogic.onBedExploded(this); }\n\
+                       private record Seen(Object state, int n) { }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void nestedRecord(CallbackInfo ci) { new Seen(this, 1).hashCode(); }\n\
+                       @Inject(method = \"onExplosionHit\", at = @At(\"HEAD\"))\n\
+                       private void pokesInClinit(CallbackInfo ci) { Pokes.touch(); }\n\
+                     }\n",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .iter()
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let s = summary(&classes, "demo/StateMixin");
+        for (name, reached) in [
+            ("digSpeed", &["java/lang/reflect/Array#newInstance"][..]),
+            (
+                "bedExploded",
+                &[
+                    "java/lang/Class#getFields",
+                    "java/lang/reflect/Field#get",
+                    "java/lang/reflect/Field#getModifiers",
+                    "java/lang/reflect/Field#getName",
+                    "java/lang/reflect/Field#getType",
+                    "java/lang/reflect/Modifier#isStatic",
+                    "java/lang/runtime/ObjectMethods#bootstrap",
+                    "java/lang/runtime/SwitchBootstraps#typeSwitch",
+                ],
+            ),
+            // A record nested in the Mixin: its own methods name their fields.
+            (
+                "nestedRecord",
+                &["java/lang/runtime/ObjectMethods#bootstrap"],
+            ),
+        ] {
+            let e = &member(&s, name).effects;
+            assert!(!e.reflective(), "{name}: {:?}", e.reflection);
+            // The route was followed to its end, not cut short.
+            assert_eq!(
+                e.harmless_reflection.iter().collect::<Vec<_>>(),
+                reached,
+                "{name}"
+            );
+            assert!(!e.may_write("graph", "Ljava/lang/Object;"), "{name}");
+        }
+        assert!(member(&s, "pokesInClinit").effects.reflective());
+    }
+
     /// A dynamic constant runs an unknown bootstrap: javac writes one for a
     /// pattern switch that mixes enum constants with other types (an
     /// `EnumDesc` label), and that switch is then not pinned either.
