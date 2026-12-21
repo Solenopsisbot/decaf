@@ -317,9 +317,14 @@ The core tiers' flagged JDK calls, all members together, are:
 
 ## Regression tests and interpretation
 
-Run from `crates/decaf-hotspot` with the runtime compiled, the pinned resolver class path,
+`crates/decaf-hotspot/scripts/gate_fabric_api_audit.sh` runs the real launches in arcbox. It leaves
+out two tests by name, because they need the overlay built from the client jar (`shims.md`), which
+stays local.
+
+To run them by hand, start from `crates/decaf-hotspot` with the runtime compiled, the pinned resolver class path,
 `DECAF_FABRIC_API_JAR`, `DECAF_MODMETA_SHIMS` and `DECAF_FABRIC_CP` set as for the real
-launch. Explicit ignored tests fail on missing inputs.
+launch. Explicit ignored tests fail on missing inputs. The client tests also need
+`DECAF_FABRIC_LOADER_JAR`, `DECAF_CLIENT_MODS` and `DECAF_LATTICE_JAR`.
 
 ```
 unset DECAF_AUDIT_MINIMAL_CP
@@ -329,8 +334,21 @@ unshare -rn env -u RUSTC_WRAPPER cargo test --offline --test fabric_api_audit --
 ```
 
 The baseline checks all 17 counts and exactly eleven vetoes. An early probe sorts between
-lookup and biome. It asserts the answer for an absent file and zero file counts, before
-the next independent setter. A counted System writer supplies a prior-unknown control.
+lookup and biome. A counted System writer supplies a prior-unknown control.
+
+Every launch with Fabric API opens with the file root unknown, so the early probe's file read is
+counted too. Real Fabric API has callbacks in `Bootstrap.bootStrap()`, which Decaf counts instead
+of running. Four of them hook the end of a game class initializer that the bootstrap reaches:
+`EntityDataSerializersMixin#storeVanillaHandlers`, `BlocksMixin#initShapeCache`,
+`IngredientMixin#injectCodec` and `TheEndBiomeSourceMixin#modifyCodec`. The tests check those four.
+The report's cause names `TheEndBiomeSourceMixin#clearLookup`. That is the first callback Decaf's
+pass counts, not the first the game runs: it hooks `TheEndBiomeSource.create`, which a production
+server first calls when it decodes world presets, after the `main` entrypoints. A config plugin's
+counted write comes before all of these, because Fabric selects Mixins before the bootstrap.
+
+What the audit decides shows in the ladder (`--fabric-epoch-ladder`): the first entrypoint that
+tries to set the epoch. A vetoed lookup entry is that entrypoint. An exempt one makes no attempt.
+
 Separate cases cover a duplicate class, a second declaration, a server method declaration,
 repeated stages, a client and server without the weaver, a plugin with no applying mixins,
 a targeting mixin, escape alone, set, set then remove via an alias, and repacking the outer
@@ -339,8 +357,8 @@ factory. The test establishes conservative history handling and makes no dump-wr
 The embedder fixture retains old loaders across alternating plain launches, with one woven
 launch per JVM, and replaces a prepared root in an independent process.
 
-The full-library baseline expects `DynamicRegistries.register` first. The deliberately
-repeated `main,main` control invokes each of the 17 audited members twice. All 34 calls
+The full-library baseline expects `DynamicRegistries.register` as the first entrypoint
+attempt. The deliberately repeated `main,main` control invokes each of the 17 audited members twice. All 34 calls
 count and take the ordinary epoch path. There is exactly one initializer failure.
 In the pinned biome module (SHA-256 `defe40b4…9d74`), `BiomeModifiersImpl` registers
 `fabric:add_features` first. Its `registerType` calls `TYPES.putIfAbsent` and throws
@@ -356,9 +374,9 @@ and unescaped property tables. Keep the loader references live and rerun the cha
 child for each order. The standalone result only covers the woven-first order.
 
 When testing without the Mojang libraries, set `DECAF_AUDIT_MINIMAL_CP=1` explicitly. This
-requires the separate `Identifier.CODEC` first event and the two known failures in biome
+requires `Identifier.CODEC` as the first entrypoint attempt and the two known failures in biome
 and mod protocol (missing codec answer and Brigadier). It cannot establish a full-library
-launch. In either setting standalone r20 requires lookup first in the property case.
+launch. In either setting the property case requires lookup as the first entrypoint attempt.
 
 On `7e7bd8fe1` the codec model covers `ExtraCodecs#idResolverCodec`, the previous suspect
 in `BiomeModifiersImpl`. The first recorded transition in 14 of the 29 standalone traces
@@ -371,8 +389,8 @@ state known throughout.
 
 On the combined tree a plugin setting the protected dump key records
 `java/util/Properties#setProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object; Other`
-as the first epoch transition. The setter counts once. Removal through a retained Map
-alias also counts once. The plugin discards those results, since consuming a placeholder
+as the cause of the root mark the launch opens with. The setter counts once. Removal
+through a retained Map alias also counts once. The plugin discards those results, since consuming a placeholder
 would stop the launch before the audited entries. The real-input fixture checks each
 of the 17 entries and the later `Files.exists` count. A separate test forces
 `CombinedInvokerFactory` to initialize after the write. Its tainted String read
