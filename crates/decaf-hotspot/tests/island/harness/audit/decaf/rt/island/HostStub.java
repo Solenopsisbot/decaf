@@ -10,7 +10,7 @@ import java.util.TreeSet;
 
 /**
  * Test-only: what {@code islandharness.LaunchHarness} answers in place of the Rust host. {@code Denative}
- * points the three natives {@link LaunchIsland} calls at the methods of the same name here.
+ * points the three natives {@link LaunchIsland} calls, and {@code Counted.changed}, at the methods of the same name here.
  */
 public final class HostStub {
     private HostStub() {}
@@ -26,6 +26,11 @@ public final class HostStub {
         List<String> names = List.of(classes);
         if (storing != null && names.contains("net.minecraft.SharedConstants")) throw storing;
         return names.stream().map(c -> c + "\t" + String.join(",", new TreeSet<>(selection.getOrDefault(c, Set.of())))).toArray(String[]::new);
+    }
+
+    /** No host, no counted call. */
+    public static String[] changed() {
+        return new String[0];
     }
 
     public static String[] fileSha256s(String[] paths) throws IOException {

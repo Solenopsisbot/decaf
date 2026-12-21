@@ -165,6 +165,8 @@ public final class IslandHarness {
 
         // I2: classes whose weave this run calls uncertain, put in as a counted selection would.
         for (String name : csv(System.getProperty("island.uncertain", ""))) uncertain(weaving).add(name);
+        // The classes a config plugin's unknown decision may have changed ("?": any class).
+        for (String name : csv(System.getProperty("island.selectionUncertain", ""))) live(weaving, "selectionTargets").add(name);
 
         // The neighbour rule's audit rows: Decaf's own Configs.auditRow for every Mixin a common or
         // server list declares (a superset of the real selection).
@@ -383,10 +385,15 @@ public final class IslandHarness {
                 c -> c.iconst_1().putstatic(java.lang.constant.ClassDesc.of(w[1]), w[2], java.lang.constant.ConstantDescs.CD_boolean).return_()));
     }
 
-    /** The weaver's live uncertain set (reflection). */
-    @SuppressWarnings("unchecked")
+    /** The weaver's live uncertain set. */
     static Set<String> uncertain(Weaving weaving) throws ReflectiveOperationException {
-        java.lang.reflect.Field f = weaving.getClass().getDeclaredField("uncertain");
+        return live(weaving, "uncertain");
+    }
+
+    /** One of the weaver's live sets of class names (reflection). */
+    @SuppressWarnings("unchecked")
+    static Set<String> live(Weaving weaving, String field) throws ReflectiveOperationException {
+        java.lang.reflect.Field f = weaving.getClass().getDeclaredField(field);
         f.setAccessible(true);
         return (Set<String>) f.get(weaving);
     }

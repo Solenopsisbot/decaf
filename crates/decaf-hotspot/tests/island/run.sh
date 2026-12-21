@@ -5,7 +5,7 @@
 #
 # control: none (default), nomixin, nolithium, nocreativecore, notweaker, badjar, noconfig,
 # brokenmixin, failedweave, badinject, singleton, edgeinit, noshims,
-# innerjar (after a run with the bundler), pluginwrite, uncertaingame, uncertainmod, uncertainbox
+# innerjar (after a run with the bundler), pluginwrite, uncertaingame, uncertainmod, uncertainbox, unsuregame, unsureall
 # (controls.sh says what each must show). launch: the launch's own steps and caches instead
 # (LaunchHarness), kept in <work dir>/launch-cache.
 #
@@ -52,10 +52,10 @@ if [ ! -f "$work/build/ok" ]; then
   rm -rf "$work/build"; mkdir -p "$work/build"/{rt,stub,audit,harness,oracle,gamejar}
   find "$crate/java" -name '*.java' -not -path '*/fixtures/*' > "$work/build/srcs"
   "$JDK/javac" --release 25 -nowarn -cp "$LIBS$GLIBS" -d "$work/build/rt" @"$work/build/srcs" 2>&1 | grep -v '^Note:' || true
-  # No Rust host here: rewrite the runtime's natives (four answer 0 or null, the two refusal logs
+  # No Rust host here: rewrite the runtime's natives (four answer 0 or null, four go to HostStub, the two refusal logs
   # and the console print to stderr, every other one throws).
   "$JDK/java" "$here/harness/tools/Denative.java" "$work/build/rt" "$work/build/stub" \
-    decaf/rt/mixin/Counted#total decaf/rt/sandbox/Boundary#refusalCount \
+    decaf/rt/mixin/Counted#total host:decaf/rt/mixin/Counted#changed decaf/rt/sandbox/Boundary#refusalCount \
     decaf/rt/sandbox/Boundary#model decaf/rt/sandbox/Boundary#refusalAt \
     log:decaf/rt/sandbox/Boundary#logRefusal log:decaf/rt/sandbox/Boundary#logRaised \
     console:decaf/rt/sandbox/Boundary#writeConsole \
@@ -98,6 +98,10 @@ case $control in
   pluginwrite) props+=("-Disland.pluginWrites=net.caffeinemc.mods.lithium.mixin.IslandControlPlugin:net.minecraft.SharedConstants:IS_RUNNING_IN_IDE") ;;
   uncertaingame) props+=("-Disland.uncertain=net.minecraft.nbt.CompoundTag,net.minecraft.nbt.NbtAccounter,net.minecraft.util.ExtraCodecs\$TagOrElementLocation") ;;
   uncertainmod) props+=("-Disland.uncertain=net.caffeinemc.mods.lithium.common.shapes.VoxelShapeSimpleCube") ;;
+  # What the weaver could not decide (M1): the Mixins may be there or not, so here they are not.
+  unsuregame) props+=("-Disland.selectionUncertain=net.minecraft.nbt.CompoundTag,net.minecraft.util.ExtraCodecs\$TagOrElementLocation" \
+    "-Disland.dropMixins=access.INbtCompound,perf.tag_id_caching.TagOrElementLocationMixin") ;;
+  unsureall) props+=("-Disland.selectionUncertain=?") ;;
   uncertainbox) props+=("-Disland.uncertain=net.minecraft.world.phys.AABB") ;;
   singleton|edgeinit) ;;
   launch) props+=("-Disland.cache=$work/launch-cache") ;;

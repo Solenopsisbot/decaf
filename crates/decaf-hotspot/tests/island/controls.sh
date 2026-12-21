@@ -214,6 +214,8 @@ check innerjar 'neither the launch.s class path nor the declared game jar has li
 check pluginwrite 'mod class net\.caffeinemc\.mods\.lithium\.mixin\.IslandControlPlugin writes guard field net\.minecraft\.SharedConstants\.IS_RUNNING_IN_IDE'
 check uncertainbox 'the host converts values into net\.minecraft\.world\.phys\.AABB, whose weave is uncertain'
 
+check unsureall 'selection is uncertain for every island class'
+
 # Classes with an uncertain weave leave the island PARTIAL: a call that runs one counts, every other
 # answer is still the real one.
 partial() { # control, what the replay must say, a regular expression one reason must match
@@ -229,6 +231,9 @@ partial() { # control, what the replay must say, a regular expression one reason
 }
 # No shape call runs these three (the 198's own uncertain island classes under M1's per-plugin rule).
 partial uncertaingame "$(grep -o 'EXACT: [^;]*' <<<"$(grep -o 'ROUTE-REPLAY EXACT[^;]*' <<<"$out")")" 'the weave of net\.minecraft\.nbt\.CompoundTag is uncertain'
+# Two of them again, by what M1 really reports: which Mixins they have is not known, and the weaver
+# has fewer than the declared selection. That excludes the classes; it is no disagreement.
+partial unsuregame "$(grep -o 'EXACT: [^;]*' <<<"$(grep -o 'ROUTE-REPLAY EXACT[^;]*' <<<"$out")")" 'the weave of net\.minecraft\.nbt\.CompoundTag is uncertain .a config plugin'
 # Shapes' own initializer makes a VoxelShapeSimpleCube, so everything counts.
 partial uncertainmod 'ALL-COUNTED: 0 identical' 'the weave of net\.caffeinemc\.mods\.lithium\.common\.shapes\.VoxelShapeSimpleCube is uncertain'
 exit $fail

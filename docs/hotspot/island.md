@@ -108,10 +108,14 @@ One status per launch. **OPEN** only when every rule holds:
    target context is made (a missing shadow) from the context itself. One that fails in a later
    pass (an `@Inject` refused in the pre-inject pass) stays in the context's mixins, with its main-pass
    members already merged, so only the subtraction of the suppressed failures shows it. None was left out of the weave, no
-   island class is in the weaver's uncertain set, and selection itself made no counted call.
+   island class is in the weaver's uncertain set. A class whose selection is uncertain
+   (`Weaving.selectionUncertain`: a config plugin's decision about it is not known) is left out of the
+   island instead, with its subtypes: a call that runs it counts, and the island is at most PARTIAL.
+   All of them uncertain closes it.
 5. **The weave is Decaf's declared selection** (S2 rule 1). `Island.Declared.selection` gives, per
    island class, the Mixins Decaf's own selected-Mixin computation weaves into it
-   (`selected_mixins_targeting`, linked Mixins included). The applied set must equal it, class by
+   (`HostContext::mixin_selection`: linked Mixins and the plugins' real decisions included; no
+   answer before those are known). The applied set must equal it, class by
    class, in both directions. S2 found a hand-made set that missed a Mixin while every value
    still matched, so the set is never written by hand.
 6. **Plugin state is declared** (S2 rule 2). If an island Mixin's config has a plugin, its
@@ -235,8 +239,9 @@ The gate's surface is the island's. `SHAPE_GEOMETRY_CLASSES` covers the 21 geome
 `world/phys/shapes` plus `AABB`, and all 22 are `class` lines here, as is `Direction$Axis`. The
 `Block` helpers `box`/`cube`/`column` are the `Block` slice. `Util.make` and `Util.pauseInIde`
 (`UTIL_CALLEES`) are the `Util` slice and its identity. The gate and the island read the same
-selection: the gate reads `selected_mixins_targeting`, and so must `Island.Declared.selection`
-(rule 5). So "blocked" means exactly "a Mixin the island weaves may change this answer", and an
+selection: the gate reads `selected_mixins_targeting`, whose index follows the plugins' decisions
+once the launch hands them over, and `Island.Declared.selection` the same index through
+`mixin_selection` (rule 5). So "blocked" means exactly "a Mixin the island weaves may change this answer", and an
 OPEN island has those Mixins applied, as real Fabric would.
 
 **The change I2 makes.** Turn the gate's yes/no into a route, decided in one place
@@ -321,7 +326,7 @@ rule change and needs its own revert proof. The other route is to grow the islan
   through the H6 rewrites as `ModClassLoader`'s classes do. I1 defines them unrewritten (no live
   call reaches them).
 - **The declared selection.** In a launch, `Declared.selection` comes from the host's
-  `selected_mixins_targeting` (P9's branch) for every island class. `plugins` comes from the
+  `HostContext::mixin_selection` for every island class. `plugins` comes from the
   weaver's config documents, `configInputs` from the launch's declared `--fabric-config` files,
   and `launchKey` from the launch's own key.
 - **Mutable statics in handlers.** Calls that go through a handler edge abort. A finer I2 could read
@@ -398,8 +403,8 @@ The steps (`decaf-hotspot/src/loader/island.rs`, `java/decaf/rt/island/LaunchIsl
 3. `Entrypoints.open` calls `LaunchIsland.build` after the weaver's config selection (plugins
    included) and before entrypoint slot 0. `Island.build` gets the weaver's audit rows and
    `Declared`. That holds:
-   - the selection: Decaf's own `selected_mixins_targeting` per island class, through
-     `Bridge.islandSelection`, so the weaver's applied set is checked against Decaf's computation,
+   - the selection: Decaf's own `HostContext::mixin_selection` per island class, through
+     `Bridge.islandSelection` (after `Counted.decided` handed the plugins' decisions over), so the weaver's applied set is checked against Decaf's computation,
      not a hand list;
    - each selected Mixin's config plugin (`Weaving.plugins`, null when unknown, which closes);
    - the declared config files;
@@ -546,16 +551,11 @@ reaches. The rows hold the host's selection on each, the weaver's on the mod cla
 Mixins left out of the weave, the uncertain marks, and one digest of every Mixin that applies on this
 side with its targets (a Mixin a plugin adds anywhere decides whether the pack pass may skip its
 class). The build's weaver runs in island mode and a warm start's does not, so the rows are
-written to be the same in both: a Mixin that targets island classes and others is
-"left out" in both, and the weaver's uncertain marks are not compared on the classes only the
-island-mode weaver weaves. On the 198 a cold and a warm start give equal rows.
-
-*The one gap* is a listed Mixin on an island class whose config has a plugin: a warm start's Mixin
-never asks that plugin, and the host answers from its own sessions, not from the launch's
-plugins, until M1's decisions reach it. Until then such an island is not stored at all
-(`Selections.decidedByPlugin`; the summary's `not_stored` says so), so every start builds it, and the
-build compares the weave itself. `tests/island/decision.sh` runs a real plugin that changes its mind
-by the clock.
+written to be the same in both: a Mixin that targets island classes and others is "left out" in
+both, and the uncertain mark is `selectionUncertain`'s answer, which does not depend on what is
+woven. All of it follows the config plugins' real decisions: Mixin asks each plugin about
+every listed Mixin, woven or not. `tests/island/decision.sh` runs a real plugin that changes its mind
+by the clock, about an island class and about `Block`.
 
 **What else keeps an island out of the cache**: a file of the key whose size, time or file id changed
 between its hash and the end of the build (`LaunchIsland.unchanged`; a warm start with such a file

@@ -98,16 +98,17 @@ tests/island/decision.sh <work>        # a plugin changes its mind between real 
 | innerjar | the inner jar in place of the bundler | library classes the game names are nowhere (authlib) |
 | pluginwrite | one more class in lithium's Mixin package, no Mixin, writing `SharedConstants.IS_RUNNING_IN_IDE` | a mod class writes the guard field |
 | uncertainbox | `AABB`'s weave uncertain | the host converts values into it |
+| unsureall | every class's selection uncertain (a count no plugin answers for) | nothing is left to open |
 
-Two more leave the island PARTIAL, and no answer may be wrong: `uncertaingame` (`CompoundTag`,
+Three more leave the island PARTIAL, and no answer may be wrong: `uncertaingame` (`CompoundTag`,
 `NbtAccounter`, `ExtraCodecs$TagOrElementLocation` uncertain: the replay is as exact as without) and
 `uncertainmod` (lithium's `VoxelShapeSimpleCube` uncertain: `Shapes`' initializer makes one, so
-every call counts).
+every call counts), and `unsuregame` (`CompoundTag`'s and `TagOrElementLocation`'s selections uncertain and
+one Mixin of each not woven: as exact as without, and no "not applied" reason).
 
 **decision.sh** needs a linked `decaf-hotspot` and its runtime jar. It builds a mod whose config
 plugin decides by the clock, starts the binary before and after the moment, and expects the island to
-close when the decision changed. Its header says what waits for M1's decisions
-(`HOST_DECISIONS=1`).
+close, count the calls and lose its stored file when the decision changed.
 
 ## What is committed, and where it came from
 
