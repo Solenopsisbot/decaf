@@ -81,8 +81,9 @@ const BLOCK_HELPERS: &[&str] = &["box", "cube", "column"];
 const DIRECTION_AXIS: &str = "net/minecraft/core/Direction$Axis";
 /// `Util`: `pauseInIde` (the `join`/`joinUnoptimized` `IllegalArgumentException` path and
 /// `ArrayVoxelShape`'s constructor throw) and `make` (`Shapes.<clinit>`). Only Mixins that may
-/// touch those two are asked: `Util` itself never comes into the shape models.
-const UTIL: &str = "net/minecraft/Util";
+/// touch those two are asked: `Util` itself never comes into the shape models. (26.3 has it in
+/// `util`; `tests/pinned_class_names.rs` checks every class name here against the game's own.)
+const UTIL: &str = "net/minecraft/util/Util";
 const UTIL_CALLEES: &[&str] = &["pauseInIde", "make"];
 const BLOCK_BEHAVIOUR: &str = "net/minecraft/world/level/block/state/BlockBehaviour";
 const BLOCK_STATE_CLASSES: &[&str] = &[
@@ -644,8 +645,17 @@ mod tests {
                 "util-pause",
                 "UtilHook",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
-@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilHook {
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilHook {
   @Inject(method = \"pauseInIde\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
+                ([F, F, F, F, F], T),
+            ),
+            // So does one on `Util.make`, which `Shapes.<clinit>` builds `BLOCK` with.
+            (
+                "util-make",
+                "UtilMake",
+                "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilMake {
+  @Inject(method = \"make(Ljava/util/function/Supplier;)Ljava/lang/Object;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
                 ([F, F, F, F, F], T),
             ),
             // One on another `Util` member does not.
@@ -653,7 +663,7 @@ mod tests {
                 "util-other",
                 "UtilOther",
                 "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
-@Mixin(targets = \"net.minecraft.Util\") public abstract class UtilOther {
+@Mixin(targets = \"net.minecraft.util.Util\") public abstract class UtilOther {
   @Inject(method = \"getMillis\", at = @At(\"HEAD\")) private static void head(Object ci) {} }",
                 ([T, T, T, T, T], F),
             ),
