@@ -1541,10 +1541,12 @@ impl HostContext<'_, '_> {
     /// selected for `class` (internal name), config plugins' decisions included, each with
     /// whether that is certain. `None` when the launch installed no decisions
     /// ([`HostSession::follow_launch_mixin_decisions`]): then nothing is known here, which is not
-    /// the same as an empty list. A class with a mixin that is not certain, or for which
+    /// the same as an empty list. Sorted by name, so the same selection gives the same rows whatever
+    /// order the jars were indexed in and whether or not the weaver keeps the mixin. A class with a mixin that is not certain, or for which
     /// `Weaving.selectionUncertain` is true, has no exact selection.
     pub fn mixin_selection(&self, class: &str) -> Option<Vec<SelectedMixin>> {
-        let selected = self.runtime.mixin_selection(class)?;
+        let mut selected = self.runtime.mixin_selection(class)?;
+        selected.sort();
         Some(
             selected
                 .into_iter()

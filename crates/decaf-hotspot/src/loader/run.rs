@@ -52,6 +52,28 @@ fn epoch_ladder_json(
     })
 }
 
+/// M1: what the host's own Mixin index follows (`Counted.decided`), for the report: how many of the
+/// launch's plugin decisions it holds and knows, and its selection of each class asked for
+/// (`--mixin-selection`), as `[mixin, certain]` rows. Null when the launch handed none over and the
+/// index still reads the interpreter's plugin sessions.
+fn host_index(state: &mut bridge::State, classes: &[String]) -> serde_json::Value {
+    let context = state.model_context();
+    let Some((mixins, known)) = context.launch_mixin_decision_counts() else {
+        return serde_json::Value::Null;
+    };
+    let mut index = json!({"mixins": mixins, "known": known});
+    for class in classes {
+        let rows: Vec<_> = context
+            .mixin_selection(&class.replace('.', "/"))
+            .into_iter()
+            .flatten()
+            .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
+            .collect();
+        index["selection"][class.as_str()] = json!(rows);
+    }
+    index
+}
+
 /// The declared launch's checks before and after opening: the temporary directory's identity
 /// (`NettyTemp.verify`) and every input `recorded` right after the JVM was created
 /// (`declared_launch.rs`), unchanged.
@@ -607,10 +629,9 @@ pub(crate) fn run<'vm>(
             // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
             // it has none and still reads the interpreter's plugin sessions.
             if report["mixin"].is_object() {
-                let counts = bridge::try_with(|s| s.model_context().launch_mixin_decision_counts())
-                    .map_err(|e| format!("{e:?}"))?;
                 report["mixin"]["host_index"] =
-                    json!(counts.map(|(mixins, known)| json!({"mixins": mixins, "known": known})));
+                    bridge::try_with(|s| host_index(s, &args.mixin_selection))
+                        .map_err(|e| format!("{e:?}"))?;
             }
             report["entrypoint_stages"] =
                 json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());

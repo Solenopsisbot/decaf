@@ -10603,6 +10603,98 @@ fn host_index_follows_a_plugins_own_mixins() {
     }
 }
 
+/// The host's Mixin selection of one class (`HostContext::mixin_selection`), as the I2 island
+/// asks it: the same launch gives the same rows cold and warm, for a mixin Decaf weaves and for
+/// one it leaves out alike. Mixin asks the plugin about both, once per target in the config's
+/// order, as on Fabric, so a plugin whose answers depend on its own state still answers exactly.
+/// A changed config file that changes the plugin's decision changes the rows; an unknown
+/// decision lists the mixin as uncertain and never drops it.
+#[test]
+fn the_hosts_selection_is_the_same_cold_and_warm() {
+    let work = work("selection-rows");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    // `SEED` decides DeclinedMixin; KeptMixin's answer is that DeclinedMixin was asked first.
+    let on_load = r#"try {
+        seed = java.nio.file.Files.readString(java.nio.file.Path.of("config", "options.properties"));
+    } catch (java.io.IOException e) { throw new AssertionError(e); }"#;
+    let should_apply = r#"asked++;
+        if (seed.equals("counted") && Math.random() == 2) return true;
+        if (mixin.endsWith("DeclinedMixin")) return seed.equals("on");
+        return mixin.endsWith("OnlyMixin") || asked == 2;"#;
+    let plug = plugin(on_load, should_apply).replace(
+        "public void onLoad(",
+        "private String seed; private int asked;\n    public void onLoad(",
+    );
+    let mut sources: Vec<(&str, &str)> = vec![
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plug),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ];
+    sources.extend(DECIDED_MIXINS);
+    rt.compile(&sources);
+    let jar = rt.jar(
+        "rows.jar",
+        json!({"schemaVersion":1,"id":"rows","version":"1","mixins":["rows.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/Plug",
+            "demo/mixin/OnlyMixin",
+            "demo/mixin/DeclinedMixin",
+            "demo/mixin/KeptMixin",
+        ],
+        vec![(
+            "rows.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["DeclinedMixin","KeptMixin","OnlyMixin"]}"#.to_vec(),
+        )],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    let selection = |seed: &str| {
+        let (report, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            &opts,
+            &[
+                "--fabric-config",
+                &format!("options.properties={seed}"),
+                "--mixin-selection",
+                "net.minecraft.server.MinecraftServer,net.minecraft.server.level.ServerLevel,demo.Target,demo.Observe",
+            ],
+        );
+        report["mixin"]["host_index"]["selection"].clone()
+    };
+    let rows = |declined: Value, certain: bool| {
+        json!({
+            "net.minecraft.server.MinecraftServer": declined,
+            "net.minecraft.server.level.ServerLevel": [["demo.mixin.KeptMixin", certain]],
+            "demo.Target": [["demo.mixin.OnlyMixin", certain]],
+            "demo.Observe": [],
+        })
+    };
+    let applied = rows(json!([["demo.mixin.DeclinedMixin", true]]), true);
+    let cold = selection("on");
+    assert_eq!(cold, applied);
+    let warm = selection("on");
+    assert_eq!(warm.to_string(), cold.to_string());
+    // The plugin's input changed, with the same jar and caches.
+    assert_eq!(selection("off"), rows(json!([]), true));
+    assert_eq!(selection("on"), applied);
+    // Decided after a counted call: listed, and not certain, though the answer was "no".
+    let unknown = rows(json!([["demo.mixin.DeclinedMixin", false]]), false);
+    assert_eq!(selection("counted"), unknown);
+    assert_eq!(selection("counted").to_string(), unknown.to_string());
+}
+
 /// The plugin's answer about a mixin Decaf leaves out of the weave uses a counted value, so
 /// Decaf refuses inside `shouldApplyMixin`: thrown out of it, or caught by the plugin itself.
 /// Before M1 the plugin was never asked about that mixin. The ask (`Decisions.ask`) makes the

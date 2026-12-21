@@ -456,7 +456,12 @@ real Mixin selected for one class: each name with `certain`, false when the plug
 unknown decision, so real Fabric may apply it or leave it out. It is `None`, not an empty list, while the launch
 has installed no decisions. It is computed from the jars' own annotations and configs, with only the plugin
 answers taken from the JVM, so a caller can check the weaver's applied set against it, as the I2 island does. It
-covers the mixins a plugin's `getMixins` named in this run. It says nothing about mixins this run never saw, so a
+covers the mixins a plugin's `getMixins` named in this run, and a mixin Decaf leaves out of the weave as well as one
+it weaves: Mixin asks the plugin about both during selection (`Decisions.askOnly`), once per target and in the
+configs' order, as on Fabric. So nothing is asked again at query time, a plugin whose answer depends on its own
+state is still exact, and the rows (sorted by name) do not depend on what the launch weaves or on a warm cache. An
+input that changes a plugin's decision changes them (`the_hosts_selection_is_the_same_cold_and_warm`). `run
+--mixin-selection CLASS,...` reports them under `mixin.host_index.selection`. It says nothing about mixins this run never saw, so a
 caller that needs the exact set asks both: every mixin `certain`, and `Weaving.selectionUncertain(class)` false.
 
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
