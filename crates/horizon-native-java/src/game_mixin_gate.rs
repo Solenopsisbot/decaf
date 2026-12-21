@@ -639,11 +639,6 @@ const SELF_CONSTRUCTING: &[&str] = &[
 ///   `WallBlock.<clinit>` copies `UP`, the four sides and `WATERLOGGED` and builds its maps
 ///   and shapes with `Map.of`, Guava, `Block.column`/`boxZ` and `Shapes.rotateHorizontal`.
 ///   Neither runs an own method or lambda, nor constructs its own class.
-/// * `FenceBlock`, whose subclasses' state definitions P3's `mixed_sources` refuses while it is
-///   in the pack map (farmersdelight's `RopeFenceConnectionMixin` handler on `connectsTo`, a
-///   weaver-only selection, stopped mcwfences' `FenceHitbox` at `stateDefinition`). It declares
-///   no static field and has no `<clinit>` (javap), so the reach is empty. The statics read
-///   through it are `CrossCollisionBlock`'s, judged on that class.
 /// * `Direction`, whose `EnumProperty` answers P3's `created/enums.rs` refuses while the class
 ///   is in the pack map. `<clinit>` constructs the six constants and runs `$values`, `values`
 ///   (the codec's supplier), `get3DDataValue`/`get2DDataValue` and `getAxis` (the id maps and
@@ -656,7 +651,6 @@ const SELF_CONSTRUCTING: &[&str] = &[
 const PINNED_REACH: &[(&str, bool, &[(&str, &str)])] = &[
     ("net/minecraft/world/level/block/TurtleEggBlock", false, &[]),
     ("net/minecraft/world/level/block/WallBlock", false, &[]),
-    ("net/minecraft/world/level/block/FenceBlock", false, &[]),
     (
         DIRECTION,
         true,

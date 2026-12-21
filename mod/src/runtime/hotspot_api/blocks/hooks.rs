@@ -697,6 +697,10 @@ mod tests {
             "package net.minecraft.world.level.block; public abstract class HorizontalDirectionalBlock extends Block {}",
         ),
         (
+            "net/minecraft/world/level/block/FenceBlock.java",
+            "package net.minecraft.world.level.block; public class FenceBlock extends Block { public boolean connectsTo() { return false; } }",
+        ),
+        (
             "net/minecraft/world/level/block/DirectionalBlock.java",
             "package net.minecraft.world.level.block; public abstract class DirectionalBlock extends Block {}",
         ),
@@ -1080,6 +1084,35 @@ mod tests {
                 super::super::bases::fields(host, &mixed, base).is_none(),
                 "{} copies its FACING from {source}, whose <clinit> a selected handler runs in",
                 base.class
+            );
+        }
+    }
+
+    /// farmersdelight's `RopeFenceConnectionMixin` handles
+    /// `FenceBlock.connectsTo`. FenceBlock has no `<clinit>` and no static of
+    /// its own (javap 26.3), so its five property fields are still the ones
+    /// it inherits; a Mixin that adds a `NORTH` shadows one.
+    #[test]
+    fn a_gameplay_mixin_keeps_the_inherited_fence_properties() {
+        for (body, kept) in [
+            (
+                "@Inject(method = \"connectsTo\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { }",
+                true,
+            ),
+            ("private static Object NORTH;", false),
+        ] {
+            let Some(mut session) =
+                probe_session("net.minecraft.world.level.block.FenceBlock", body)
+            else {
+                return;
+            };
+            let ctx = session.enter();
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed("net/minecraft/world/level/block/FenceBlock"), kept);
+            assert_eq!(
+                super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
+                kept
             );
         }
     }

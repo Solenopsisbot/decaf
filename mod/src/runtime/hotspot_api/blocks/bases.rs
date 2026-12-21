@@ -249,6 +249,9 @@ const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
         "net/minecraft/world/level/block/CrossCollisionBlock",
         &[("lambda$static$0", "(Ljava/util/Map$Entry;)Z")],
     ),
+    // No `<clinit>` and no static field of its own (javap -p, w1220-p1b):
+    // FenceBlock.NORTH and the rest resolve to CrossCollisionBlock's.
+    ("net/minecraft/world/level/block/FenceBlock", &[]),
     ("net/minecraft/world/level/block/PipeBlock", &[]),
     ("net/minecraft/world/level/block/BaseEntityBlock", &[]),
     ("net/minecraft/world/level/block/AbstractChestBlock", &[]),
