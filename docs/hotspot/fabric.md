@@ -1052,6 +1052,8 @@ The test is `#[ignore]`d because its inputs are external, so neither `cargo test
 - the test fails;
 - the output says `skipped:`.
 
+The launch registers three rows, bundle-api's component and predicate types and Runes' sound, and then Runes stops at its recipe. `RuneCraftingRecipe.<clinit>` calls `Ingredient.CODEC.fieldOf`, and Fabric API's `IngredientMixin#injectCodec` replaces that codec at the end of `Ingredient.<clinit>`. Decaf has no model of the replacement, so it counts the read and refuses the first use. The test pinned 17 registrations before Decaf counted codecs of classes a selected Mixin changes; the serializer among them was built on vanilla's ingredient codec, which no Fabric API launch has. The other 14 rows return when Decaf answers Fabric API's codec, and until then this test doesn't cover Runes' menu, altar and items.
+
 ### Native stack
 
 Release Runes passed **3/3 at `-Xss1m` and 3/3 at `-Xss512k`** with the shared H3 surface and H1 VM. Every run completed three entrypoints and reproduced all 17 interpreter registrations. H3's follow-up starts the VM on a Rust worker with a 32 MiB native stack. These results exercise the Java stack options on that runtime. The H1 base before this worker change separately passed 3/3 at each size with the full H3 surface. Earlier focused and spike-corpus tests also passed at both sizes and with the full lowmem profile. Diagnostic repeats on the original launcher confirmed 1,024 KiB and 512 KiB on the attached launcher thread. The observed 1 MiB segfault occurred only in the unoptimized build. H1 supplies the debug `-Xss4m` guard.

@@ -361,7 +361,8 @@ The generated `equals` and `hashCode` call the host model. The inherited
 `feature_flag_set_static_identity` with the pinned shims and check both class files
 before changing either pin.
 
-The Runes test checks menu registration before the altar is constructed.
+The Runes test checked menu registration before the altar is constructed, until its launch began to stop
+at Fabric API's ingredient codec ([fabric.md](fabric.md), `gate_runes.sh`).
 In the ordered 195-input replay,
 CreativeCore registered `creativecore:container` and then failed to load
 `ArgumentTypeInfosAccessor`. Easy Anvils reached a lookup on the unknown registry

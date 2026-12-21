@@ -21,7 +21,7 @@ use std::process::Command;
 
 #[test]
 #[ignore = "requires external Runes jar, runtime libraries and matching generated shims"]
-fn runes_registers_its_menu_block_and_items() {
+fn runes_stops_at_fabric_apis_ingredient_codec() {
     // `--include-ignored` runs this without the external inputs; say why instead of failing.
     let (Some(jar), Some(cp)) = (
         std::env::var_os("RUNES_JAR"),
@@ -112,21 +112,22 @@ fn runes_registers_its_menu_block_and_items() {
         );
     }
     // bundle-api registers its component and predicate types exactly, then stops on a game
-    // value Decaf counts. Runes registers its crafting sound, recipe type and recipe serializer,
-    // menu, crafting altar and items. In Runes 1.3.2, FabricMod.onInitialize offsets 9..20
-    // call registerBlocks, registerItems and BundleApiCompat.register in order. The first two
-    // register RuneCraftingBlock.INSTANCE, its ITEM and the RuneItems.entries list. The last
-    // registers the three pouches when the nested bundle-api is present.
+    // value Decaf counts. Runes registers its crafting sound and stops at its recipe.
     //
-    // The recipe type and serializer (hotspot-merge-gm21, r21's exact registries with codecs-r3's
-    // recipe codecs): `RunesMod.registerRecipeType()` is `RuneCrafting.registerRecipe()`, which
-    // is `Registry.register(BuiltInRegistries.RECIPE_TYPE, ID, RuneCraftingRecipe.TYPE)` then
-    // `Registry.register(BuiltInRegistries.RECIPE_SERIALIZER, ID, RuneCraftingRecipe.SERIALIZER)`,
-    // with no condition (javap, same jar). `RuneCraftingRecipe.<clinit>` builds `SERIALIZER`
-    // from the recipe codecs codecs-r3 answers, so both registrations are made, as in the real
-    // game. The next call, `registerScreenHandler()`, reads `RuneCraftingScreenHandler
-    // .HANDLER_TYPE`, whose `<clinit>` is `new MenuType(supplier, FeatureFlags.VANILLA_SET)`:
-    // the pinned Fabric shim now carries that static set through to the menu registration.
+    // The stop (hotspot-integration-1221a, F1's codec gate). `FabricMod.onInitialize` calls
+    // `registerSounds()`, then `registerRecipeType()`, which is `RuneCrafting.registerRecipe()`.
+    // That reads `RuneCraftingRecipe.TYPE` before its first `Registry.register`, so
+    // `RuneCraftingRecipe.<clinit>` runs first, and its `MAP_CODEC` starts at
+    // `Recipe$CommonInfo.MAP_CODEC` and then calls `Ingredient.CODEC.fieldOf("base")` (javap, same
+    // jar). With Fabric API in the launch that is not vanilla's codec: `IngredientMixin#injectCodec`
+    // (fabric-recipe-api-v1, `Ingredient.<clinit>` TAIL) replaces the field with
+    // `Codec.either(CustomIngredientImpl.CODEC.dispatch("fabric:type", ..), CODEC).xmap(..)`. Decaf
+    // has no model of that codec, so the read is counted and its first use refuses.
+    //
+    // Until then this test pinned 14 more rows: the recipe type and serializer, the menu, the
+    // altar's block and item, six stones and three pouches. The real game makes all of them, but
+    // here the serializer was built on vanilla's ingredient codec, which the real one is not, with
+    // nothing counted. They come back when Decaf answers Fabric API's ingredient codec.
     //
     // The sound (gamemodels r21, review F3): `BuiltInRegistries.SOUND_EVENT` crosses as its
     // exact `MappedRegistry` since r21, so the registration that real 26.3 + Fabric makes is
@@ -134,8 +135,7 @@ fn runes_registers_its_menu_block_and_items() {
     // `FabricMod.onInitialize` calls `RunesMod.registerSounds()` first, which is
     // `Registry.register(BuiltInRegistries.SOUND_EVENT, RuneCrafting.ID, RuneCrafting.SOUND)`
     // with no condition, and `RuneCrafting.<clinit>` makes `ID` `runes:crafting` and `SOUND`
-    // `SoundEvent.createVariableRangeEvent(ID)`. Only `registerRecipeType()`, next, reaches the
-    // counted `Recipe$CommonInfo#MAP_CODEC`. Fabric does not freeze the built-in registries
+    // `SoundEvent.createVariableRangeEvent(ID)`. Fabric does not freeze the built-in registries
     // before `main` entrypoints, so the real game holds `runes:crafting` there too.
     // History (bisected in realpack-r11, docs/hotspot/scale.md): the test last passed on
     // 940334306. d575d19aa (the session bridge, 2026-12-04) refused bundle-api's use of a
@@ -174,45 +174,6 @@ fn runes_registers_its_menu_block_and_items() {
                 None
             ),
             ("minecraft:sound_event", "runes:crafting", false, None),
-            ("minecraft:recipe_type", "runes:crafting", false, None),
-            ("minecraft:recipe_serializer", "runes:crafting", false, None),
-            ("minecraft:menu", "runes:crafting", false, None),
-            (
-                "minecraft:block",
-                "runes:crafting_altar",
-                true,
-                Some("block")
-            ),
-            ("minecraft:item", "runes:crafting_altar", true, Some("item")),
-            ("minecraft:item", "runes:arcane_stone", true, Some("item")),
-            ("minecraft:item", "runes:fire_stone", true, Some("item")),
-            ("minecraft:item", "runes:frost_stone", true, Some("item")),
-            ("minecraft:item", "runes:healing_stone", true, Some("item")),
-            (
-                "minecraft:item",
-                "runes:lightning_stone",
-                true,
-                Some("item")
-            ),
-            ("minecraft:item", "runes:soul_stone", true, Some("item")),
-            (
-                "minecraft:item",
-                "runes:small_rune_pouch",
-                true,
-                Some("item")
-            ),
-            (
-                "minecraft:item",
-                "runes:medium_rune_pouch",
-                true,
-                Some("item")
-            ),
-            (
-                "minecraft:item",
-                "runes:large_rune_pouch",
-                true,
-                Some("item")
-            ),
         ],
         "{report}"
     );
@@ -222,16 +183,6 @@ fn runes_registers_its_menu_block_and_items() {
         .iter()
         .map(|f| f.as_str().unwrap())
         .collect();
-    // The menu, flag set and facing field cross without a counted answer.
-    assert!(
-        !calls.iter().any(|row| {
-            let key = row[0].as_str().unwrap();
-            key.starts_with("net/minecraft/world/flag/FeatureFlags#VANILLA_SET")
-                || key.starts_with("net/minecraft/world/inventory/MenuType#<init>")
-                || key.starts_with("net/minecraft/world/level/block/state/properties/BlockStateProperties#HORIZONTAL_FACING")
-        }),
-        "{report}"
-    );
     assert!(
         failed.iter().all(|f| !f.contains("NoSuchMethodError")),
         "{report}"
@@ -241,7 +192,11 @@ fn runes_registers_its_menu_block_and_items() {
             .iter()
             .map(|f| f.split(": ").next().unwrap())
             .collect::<Vec<_>>(),
-        ["main com.github.theredbrain.fabric.FabricMod"],
+        [
+            "main com.github.theredbrain.fabric.FabricMod",
+            "main net.runes.fabric.FabricMod",
+            "main net.runes.fabric.compat.jei.JeiRecipeSync",
+        ],
         "{report}"
     );
     // bundle-api clears StreamCodec#apply + ByteBufCodecs.list() (codecs-r4) and the full
@@ -256,31 +211,36 @@ fn runes_registers_its_menu_block_and_items() {
         ),
         "{report}"
     );
+    // Runes stops at the first use of Fabric API's ingredient codec, counted at its one read.
+    let codec =
+        "net/minecraft/world/item/crafting/Ingredient#CODECLcom/mojang/serialization/Codec;";
+    assert!(calls.contains(&json!([codec, 1])), "{report}");
+    assert_eq!(
+        failed[1],
+        format!(
+            "main net.runes.fabric.FabricMod: com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;: unknown value from counted host call {codec} was used"
+        ),
+        "{report}"
+    );
+    // The JEI sync passes `RuneCrafting.RECIPE_SERIALIZER`, which only `registerRecipe` sets, to
+    // `RecipeSynchronization.synchronizeRecipeSerializer`. After the stop above it is still null,
+    // and Fabric API's own null check throws.
+    assert!(
+        failed[2].starts_with(
+            "main net.runes.fabric.compat.jei.JeiRecipeSync: java.lang.NullPointerException: serializer can't be null!"
+        ),
+        "{report}"
+    );
     assert_eq!(report["bridge_refusals"], json!([]), "{report}");
     assert_eq!(report["bridge_poisoned"], Value::Null, "{report}");
     assert_eq!(report["outside_context_refusals"], 0, "{report}");
     assert_eq!(report["reentrant_bridge_refusals"], 0, "{report}");
-    // No Registry.register invocation is counted. Export of the altar item's
-    // description id remains incomplete and is counted separately.
-    assert!(calls.contains(&json!([
-        "net/minecraft/core/Registry#register minecraft:item: the declaration cannot carry the item's description id",
-        1
-    ])), "{report}");
+    // No Registry.register invocation is counted.
     assert!(
         !calls.iter().any(|c| c[0]
             .as_str()
             .unwrap()
             .starts_with("net/minecraft/core/Registry#register(")),
-        "{report}"
-    );
-    // Runes' JEI sync now finds its serializer registered (it threw `serializer can't be null!`
-    // while `registerRecipe` stopped first) and hands it to Fabric API's
-    // `RecipeSynchronization`, a counted call, so it runs to the end.
-    assert!(
-        calls.contains(&json!([
-            "net/fabricmc/fabric/api/recipe/v1/sync/RecipeSynchronization#synchronizeRecipeSerializer(Lnet/minecraft/world/item/crafting/RecipeSerializer;)V",
-            1
-        ])),
         "{report}"
     );
 }
