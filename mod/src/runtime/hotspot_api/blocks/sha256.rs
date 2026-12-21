@@ -96,10 +96,10 @@ pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     message[length..].copy_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
 
     let mut state = INITIAL;
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
-        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let (w15, w2) = (words[i - 15], words[i - 2]);
@@ -130,8 +130,8 @@ pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
         }
     }
     let mut digest = [0; 32];
-    for (out, word) in digest.chunks_exact_mut(4).zip(state) {
-        out.copy_from_slice(&word.to_be_bytes());
+    for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *out = word.to_be_bytes();
     }
     digest
 }
