@@ -7,7 +7,8 @@
 # For an island class (Shapes, a listed Mixin the plugin starts to apply) and for a slice (Block, a
 # Mixin the plugin starts to add): a cold start before the change builds the island and answers; a
 # warm start before it uses the stored one; a start after it must close the island, count the
-# mod's calls and leave no stored file.
+# mod's calls and leave no stored file. Each once with the mod alone and once behind an empty mod: the
+# host links a launch's first jar by its own path.
 #
 # Needs a linked decaf-hotspot (DECAF_ISLAND_BIN), its runtime jar (DECAF_ISLAND_RT) and shims with
 # facts.txt (DECAF_ISLAND_SHIMS), the player's game jar, and what run.sh needs. Skips (exit 0)
@@ -53,7 +54,7 @@ start() { # name, label; prints: status cached|built, the mod's line, counted ca
     TMPDIR="$dir/jtmp" DECAF_JVM_PROFILE=lowmem DECAF_CACHE_DIR="$dir/$1/cache" DECAF_FABRIC_RESOLVER_CP="$RESOLVER" \
     ${DECAF_NIGHTCONFIG_JAR:+DECAF_NIGHTCONFIG_JAR="$DECAF_NIGHTCONFIG_JAR"} \
     unshare -rn "$BIN" run --kind fabric --cp "$CP" --facts "$SHIMS/facts.txt" --report-file "$report" \
-    --fabric-game-jar "$GAME" "$dir/$1/decision.jar" > "$log" 2>&1 < /dev/null
+    --fabric-game-jar "$GAME" "${before[@]}" "$dir/$1/decision.jar" > "$log" 2>&1 < /dev/null
   python3 - "$report" <<'P'
 import json, re, sys
 try:
@@ -67,8 +68,11 @@ P
   echo "files=$(find "$dir/$1/cache" -path '*/classes/*.bin' | wc -l)"
 }
 fail=0
-for case in 'island "ShapesMixin" -' 'slice - BlockMixin'; do
+mkdir -p "$dir/empty"; echo '{"schemaVersion":1,"id":"aaempty","version":"1.0.0"}' > "$dir/empty/fabric.mod.json"
+"$JDK/jar" -cf "$dir/empty.jar" -C "$dir/empty" .
+for case in 'island "ShapesMixin" -' 'slice - BlockMixin' 'island-second "ShapesMixin" -' 'slice-second - BlockMixin'; do
   read -r name listed added <<<"$case"
+  before=(); [[ "$name" == *-second ]] && before=("$dir/empty.jar")
   [ "$listed" = - ] && listed=; [ "$added" = - ] && added=
   build "$name" "$listed" "$added" "${DECISION_SECONDS:-60}" || { echo "FAIL $name: the mod does not compile"; fail=1; continue; }
   cold=$(start "$name" cold); warm=$(start "$name" warm)
