@@ -12,8 +12,8 @@ pub(crate) const LEVEL_RESOURCE: &str = "level-resource/";
 pub(crate) const GAME_RULE: &str = "game-rule/";
 const ITEM: &str = "game/item/";
 const BLOCK: &str = "game/block/";
-const BLOCK_STATE: &str = "game/block-state/";
-const DEFAULT_BLOCK_STATE: &str = "game/default-block-state/";
+pub(crate) const BLOCK_STATE: &str = "game/block-state/";
+pub(crate) const DEFAULT_BLOCK_STATE: &str = "game/default-block-state/";
 
 /// The coordinates of a `block-pos/x,y,z` key.
 pub(crate) fn block_pos(key: &str) -> Option<[i32; 3]> {

@@ -52,7 +52,9 @@ pub use order::{ListenerOrder, PhaseOrdering, dispatch_order};
 
 use crate::{
     ExecutionBudget, HostInvocation, MethodRef, NativeError, NativeJar, StdHost, Value, arg_count,
-    component_value, expect_ref, facade_server, return_desc, stable_hash, uuid_value,
+    component_value, expect_ref, facade_server, return_desc,
+    server_values::{BLOCK_STATE, DEFAULT_BLOCK_STATE},
+    stable_hash, uuid_value,
 };
 
 pub use crate::facade_server::{GameRuleValue, ServerFacts};
@@ -1847,7 +1849,7 @@ fn level_marker(id: &str) -> Value {
 
 /// A `BlockState` value for a firing's block: its block id (`minecraft:stone`).
 fn block_state_marker(block: &str) -> Value {
-    marker(format!("game/block-state/{block}"))
+    marker(format!("{BLOCK_STATE}{block}"))
 }
 
 /// A `Block` value: a block id (`minecraft:stone`).
@@ -2121,6 +2123,48 @@ impl StdHost {
         Some(answer)
     }
 
+    /// What a state of `block` answers from its block id alone, or `None`
+    /// when that does not decide it. An embedder that runs selected game
+    /// Mixins asks `HostContext::block_state_answer_hooked` first.
+    ///
+    /// javap 26.3:
+    /// * `BlockStateBase.getBlock` returns the state's `owner`: the registered
+    ///   `Block` object. For a mod's block that is the object the mod
+    ///   registered, not a second handle for its id.
+    /// * `isAir` returns the flag `BlockStateBase.<init>` copied from the
+    ///   block's `Properties.isAir`, which only `Properties.air()` sets.
+    ///   `Blocks.<clinit>` calls it for exactly `AIR`, `VOID_AIR` and
+    ///   `CAVE_AIR`. `air()` is public, so a mod's block may be air too.
+    fn block_state_answer(&self, block: &str, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        match (r.name.as_str(), r.descriptor.as_str()) {
+            ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => Some(
+                self.registered_block(block)
+                    .unwrap_or_else(|| block_marker(block)),
+            ),
+            ("is", "(Lnet/minecraft/world/level/block/Block;)Z") => match args.first()? {
+                Value::Ref(None) => Some(Value::Int(0)),
+                arg => {
+                    if let Some(other) = crate::game_object::text(arg)
+                        .and_then(|value| value.strip_prefix("game/block/"))
+                    {
+                        Some(Value::Int(i32::from(other == block)))
+                    } else {
+                        (matches!(arg, Value::Ref(Some(handle)) if handle.starts_with("obj/"))
+                            && block.starts_with("minecraft:"))
+                        .then_some(Value::Int(0))
+                    }
+                }
+            },
+            ("isAir", "()Z") => match block {
+                "minecraft:air" | "minecraft:void_air" | "minecraft:cave_air" => {
+                    Some(Value::Int(1))
+                }
+                _ => crate::vanilla_blocks::is_vanilla_id(block).then_some(Value::Int(0)),
+            },
+            _ => None,
+        }
+    }
+
     /// Answer one instance call whose receiver is a façade marker, or `None`
     /// when the receiver is not one (the host's usual surface answers it).
     /// A façade call the surface does not model is an error, so the caller
@@ -2202,58 +2246,29 @@ impl StdHost {
                 _ => Err(NativeError::UnknownHostCall(r.clone())),
             });
         }
-        // A `BlockState` value: its block, and whether that is the `Block` a
-        // callback names (`state.is(Blocks.STONE)`).
-        if let Some(block) = text.strip_prefix("game/block-state/") {
-            return Some(match (r.name.as_str(), r.descriptor.as_str()) {
-                ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => {
-                    Ok(block_marker(block))
+        // A `BlockState` value known by its block id: a firing's block (its
+        // properties unknown), or a block's canonical default state
+        // (`Blocks.X.defaultBlockState()`). Both answer alike what the block
+        // alone decides. A model gap in a firing's state counts, so one
+        // missing value does not fail the rest of the listener.
+        if let Some(block) = text.strip_prefix(BLOCK_STATE) {
+            return Some(match self.block_state_answer(block, r, args) {
+                Some(answer) => Ok(answer),
+                None if matches!(
+                    (r.name.as_str(), r.descriptor.as_str()),
+                    ("is", "(Lnet/minecraft/world/level/block/Block;)Z") | ("isAir", "()Z")
+                ) =>
+                {
+                    self.unknown_host_call(r)
                 }
-                ("is", "(Lnet/minecraft/world/level/block/Block;)Z") => {
-                    let other = args
-                        .first()
-                        .and_then(crate::game_object::text)
-                        .and_then(|value| value.strip_prefix("game/block/"));
-                    Ok(Value::Int(i32::from(other == Some(block))))
-                }
-                ("isAir", "()Z") => Ok(Value::Int(i32::from(block == "minecraft:air"))),
-                _ => Err(NativeError::UnknownHostCall(r.clone())),
+                None => Err(NativeError::UnknownHostCall(r.clone())),
             });
         }
-        // A canonical default `BlockState` (`Blocks.X.defaultBlockState()`):
-        // its block is known; for vanilla (`minecraft:`) blocks `is`/`isAir` are
-        // exact against vanilla `Blocks.*` (`AIR`, `CAVE_AIR`, `VOID_AIR`);
-        // property reads/writes and unknown mod-block comparisons stay counted.
-        if let Some(block) = text.strip_prefix("game/default-block-state/") {
-            return Some(match (r.name.as_str(), r.descriptor.as_str()) {
-                ("getBlock", "()Lnet/minecraft/world/level/block/Block;") => {
-                    Ok(block_marker(block))
-                }
-                ("is", "(Lnet/minecraft/world/level/block/Block;)Z") => match args.first() {
-                    Some(Value::Ref(None)) => Ok(Value::Int(0)),
-                    Some(arg) => {
-                        if let Some(other) = crate::game_object::text(arg)
-                            .and_then(|value| value.strip_prefix("game/block/"))
-                        {
-                            Ok(Value::Int(i32::from(other == block)))
-                        } else if matches!(arg, Value::Ref(Some(handle)) if handle.starts_with("obj/"))
-                            && block.starts_with("minecraft:")
-                        {
-                            Ok(Value::Int(0))
-                        } else {
-                            Err(NativeError::UnknownHostCall(r.clone()))
-                        }
-                    }
-                    None => Err(NativeError::UnknownHostCall(r.clone())),
-                },
-                ("isAir", "()Z") if block.starts_with("minecraft:") => {
-                    Ok(Value::Int(i32::from(matches!(
-                        block,
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ))))
-                }
-                _ => Err(NativeError::UnknownHostCall(r.clone())),
-            });
+        if let Some(block) = text.strip_prefix(DEFAULT_BLOCK_STATE) {
+            return Some(
+                self.block_state_answer(block, r, args)
+                    .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
+            );
         }
         // A `Block` value: `defaultBlockState()` yields its canonical vanilla
         // default state handle; `toString`, `equals` and `hashCode` are the
@@ -2263,7 +2278,7 @@ impl StdHost {
                 && r.descriptor == "()Lnet/minecraft/world/level/block/state/BlockState;"
                 && r.owner.starts_with("net/minecraft/world/level/block/")
             {
-                return Some(Ok(marker(format!("game/default-block-state/{block_id}"))));
+                return Some(Ok(marker(format!("{DEFAULT_BLOCK_STATE}{block_id}"))));
             }
             return Some(Err(NativeError::UnknownHostCall(r.clone())));
         }
@@ -4062,6 +4077,74 @@ mod tests {
             .unwrap();
         assert!(read.is_ok(), "{read:?}");
         assert_eq!(host.unknown_host_call_count(), before + 1);
+    }
+
+    /// w1220 P3 follow-up: both block-state handles answer the 26.3 flag and
+    /// owner (javap, see `block_state_answer`): all three air blocks are air,
+    /// a mod's block may be (counted or refused), and `getBlock` on a mod's
+    /// block is the object it registered.
+    #[test]
+    fn review_p3_block_state_handles_answer_what_the_block_decides() {
+        let call = |name: &str, descriptor: &str| MethodRef {
+            owner: "net/minecraft/world/level/block/state/BlockState".into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let air = call("isAir", "()Z");
+        let get = call("getBlock", "()Lnet/minecraft/world/level/block/Block;");
+        let is = call("is", "(Lnet/minecraft/world/level/block/Block;)Z");
+        let ours = Value::Host(crate::HostRef::new(
+            crate::HostKind::JarObject,
+            "demo/ModBlock#0",
+        ));
+        for prefix in [BLOCK_STATE, DEFAULT_BLOCK_STATE] {
+            let mut host = StdHost::with_counted_history();
+            host.record_observed_registry("minecraft:block", "demo:gas".into(), ours.clone());
+            let state = |id: &str| marker(format!("{prefix}{id}"));
+            for (id, expected) in [
+                ("minecraft:air", 1),
+                ("minecraft:void_air", 1),
+                ("minecraft:cave_air", 1),
+                ("minecraft:stone", 0),
+                ("minecraft:structure_void", 0),
+            ] {
+                let answer = host.game_event_call(&air, &state(id), &[]);
+                assert_eq!(
+                    answer.unwrap().unwrap(),
+                    Value::Int(expected),
+                    "{prefix}{id}"
+                );
+            }
+            let block = host.game_event_call(&get, &state("minecraft:stone"), &[]);
+            assert_eq!(block.unwrap().unwrap(), block_marker("minecraft:stone"));
+            let block = host.game_event_call(&get, &state("demo:gas"), &[]);
+            assert_eq!(block.unwrap().unwrap(), ours, "{prefix}");
+            assert_eq!(host.unknown_host_call_count(), 0);
+            // 26.3's own `is` overload is still not modelled.
+            let erased = call("is", "(Ljava/lang/Object;)Z");
+            let answer = host.game_event_call(
+                &erased,
+                &state("minecraft:stone"),
+                &[block_marker("minecraft:stone")],
+            );
+            assert!(matches!(answer, Some(Err(NativeError::UnknownHostCall(_)))));
+            // Not decided by the id: a mod block's flag, and a mod block
+            // compared with an object that may be that very block.
+            for (member, id, args) in [
+                (&air, "demo:gas", vec![]),
+                (&air, "minecraft:not_a_block", vec![]),
+                (&is, "demo:gas", vec![ours.clone()]),
+            ] {
+                let before = host.unknown_host_call_count();
+                let answer = host.game_event_call(member, &state(id), &args).unwrap();
+                assert!(
+                    matches!(answer, Err(NativeError::UnknownHostCall(_)))
+                        || host.unknown_host_call_count() == before + 1,
+                    "{prefix}{id} {}: {answer:?}",
+                    member.name
+                );
+            }
+        }
     }
 
     /// A firing that names the block and the position lets a block-break
