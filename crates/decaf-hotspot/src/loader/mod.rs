@@ -1,3 +1,5 @@
+/// F1-B: Fabric API's bootstrap callbacks nothing can observe without a count.
+mod bootstrap_unobservable;
 /// wave-1220 P2: the roots of Fabric Loader 0.20.1's built-in containers.
 pub(crate) mod builtin_roots;
 pub mod exact;

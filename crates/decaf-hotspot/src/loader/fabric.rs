@@ -1696,6 +1696,7 @@ fn resolve(
             sources: providers.iter().collect(),
         }],
         &ExecutionBudget::UNBOUNDED,
+        &super::bootstrap_unobservable::callbacks(&providers, &urls),
     );
     // H7: static state that exists before the entrypoint checks came from bootstrap. What
     // the checks add came from interpreted config plugins, which the real Mixin reruns in

@@ -66,7 +66,7 @@ pub use block_use::{
 };
 mod bootstrap_mixins;
 pub use bootstrap_mixins::{
-    BootstrapUnit, run_bootstrap_injectors, run_selected_bootstrap_injectors,
+    BootstrapUnit, UnobservableCallback, run_bootstrap_injectors, run_selected_bootstrap_injectors,
 };
 mod boxed;
 pub mod brigadier;

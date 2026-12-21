@@ -193,6 +193,21 @@ public abstract class IdMixin {
 }"#,
             ));
             json!({"mixins":["IdMixin"]})
+        } else if let Some(field) = body.strip_prefix("accessor:") {
+            // A static getter of a private game field: `<binary owner>#<field>`, a `Map`.
+            let (owner, field) = field.split_once('#').unwrap();
+            sources.push(write(
+                &src.join("fx/mixin/MapAccessor.java"),
+                &r#"package fx.mixin;
+@org.spongepowered.asm.mixin.Mixin(targets = "OWNER", remap = false)
+public interface MapAccessor {
+    @org.spongepowered.asm.mixin.gen.Accessor("FIELD")
+    static java.util.Map<?, ?> map() { throw new AssertionError(); }
+}"#
+                .replace("OWNER", owner)
+                .replace("FIELD", field),
+            ));
+            json!({"mixins":["MapAccessor"]})
         } else if body == "mixin" {
             sources.push(write(&src.join("fx/mixin/LookupMixin.java"), r#"package fx.mixin;
 @org.spongepowered.asm.mixin.Mixin(targets = "net.fabricmc.fabric.impl.lookup.ApiLookupImpl", remap = false)
@@ -2882,6 +2897,133 @@ public class Ids implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoi
             "{label}: {}",
             r["unknown_host_calls"]
         );
+    }
+}
+
+/// F1-B: five of Fabric API's bootstrap callbacks change only what a mod can't read without a
+/// count (`loader/bootstrap_unobservable.rs`), so a launch counts none of them. Two halves:
+///
+/// * they are left out for the pinned modules only. With one byte changed in each module all
+///   five are counted again (revert: `callbacks` ignoring the digest);
+/// * the reads the proofs name are counted, each on its own. If one of them gets a model, the
+///   model has to know what the callback did, and this fails.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn fabric_api_bootstrap_callbacks_are_counted_at_the_read() {
+    if minimal() {
+        return;
+    }
+    const CALLBACKS: [&str; 5] = [
+        "net/minecraft/world/entity/ai/behavior/GiveGiftToHero#<clinit>",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#<clinit>*",
+        "net/fabricmc/fabric/mixin/object/builder/EntityDataSerializersMixin#storeVanillaHandlers(",
+        "net/fabricmc/fabric/mixin/recipe/ingredient/IngredientMixin#injectCodec(",
+        "net/fabricmc/fabric/mixin/biome/TheEndBiomeSourceMixin#modifyCodec(",
+    ];
+    const READS: [&str; 12] = [
+        "net/minecraft/world/item/crafting/Ingredient#CODEC",
+        "net/minecraft/world/item/crafting/Ingredient#CONTENTS_STREAM_CODEC",
+        "net/minecraft/world/level/biome/TheEndBiomeSource#CODEC",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#getSupplier(",
+        "net/minecraft/world/entity/ai/attributes/DefaultAttributes#hasSupplier(",
+        "net/minecraft/network/syncher/EntityDataSerializers#registerSerializer(",
+        "net/minecraft/network/syncher/EntityDataSerializers#getSerializer(",
+        "net/fabricmc/fabric/api/registry/VillagerInteractionRegistries#registerGiftLootTable(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricDefaultAttributeRegistry#register(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#register(",
+        "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#get(",
+        "net/fabricmc/fabric/api/recipe/v1/ingredient/CustomIngredientSerializer#get(",
+    ];
+    let source = r#"package fx;
+import net.fabricmc.fabric.api.object.builder.v1.entity.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.ai.attributes.*;
+public class Reads {
+    static Object kept;
+    public static void probe() {
+        Identifier id = Identifier.fromNamespaceAndPath("reads", "x");
+        for (Runnable read : new Runnable[] {
+                () -> kept = net.minecraft.world.item.crafting.Ingredient.CODEC,
+                () -> kept = net.minecraft.world.item.crafting.Ingredient.CONTENTS_STREAM_CODEC,
+                () -> kept = net.minecraft.world.level.biome.TheEndBiomeSource.CODEC,
+                () -> kept = DefaultAttributes.getSupplier(null),
+                () -> DefaultAttributes.hasSupplier(null),
+                () -> net.minecraft.network.syncher.EntityDataSerializers.registerSerializer(null),
+                () -> kept = net.minecraft.network.syncher.EntityDataSerializers.getSerializer(0),
+                () -> net.fabricmc.fabric.api.registry.VillagerInteractionRegistries
+                        .registerGiftLootTable(null, null),
+                () -> FabricDefaultAttributeRegistry.register(null, (AttributeSupplier) null),
+                () -> FabricEntityDataRegistry.register(id, null),
+                () -> kept = FabricEntityDataRegistry.get(id),
+                () -> kept = net.fabricmc.fabric.api.recipe.v1.ingredient.CustomIngredientSerializer.get(id)}) {
+            // Each on its own: a placeholder may refuse its use.
+            try { read.run(); } catch (Throwable refused) { }
+        }
+    }
+}"#;
+    let i = inputs();
+    let mut changed = fs::read(&i.api).unwrap();
+    for (class, from, to) in [
+        (
+            "GiveGiftToHeroAccessor",
+            "fabric_getGifts",
+            "fabric_getGiftz",
+        ),
+        ("DefaultAttributesAccessor", "getRegistry", "getRegistrz"),
+        ("IngredientMixin", "onHeadEquals", "onHeadEqualz"),
+        ("TheEndBiomeSourceMixin", "clearLookup", "clearLookuq"),
+    ] {
+        let next = renamed_member(&changed, class, from, to);
+        assert_ne!(next, changed, "{class}");
+        changed = next;
+    }
+    let w = tempfile::tempdir().unwrap();
+    let other = w.path().join("fabric-api-changed.jar");
+    fs::write(&other, &changed).unwrap();
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "reads",
+        None,
+        Some(("fx/Reads.java", source)),
+        json!({"main":["fx.Reads::probe"]}),
+    );
+    for (label, api, left_out) in [("pinned", &i.api, true), ("changed", &other, false)] {
+        let main = launch_report(&i, w.path(), label, api, &probe, "main");
+        let counted = |key: &str| {
+            main.report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0].as_str().unwrap().starts_with(key))
+        };
+        for key in CALLBACKS {
+            assert_eq!(counted(key), !left_out, "{label} {key}: {}", main.report);
+        }
+        let missed: Vec<_> = READS.iter().filter(|key| !counted(key)).collect();
+        assert!(missed.is_empty(), "{label} {missed:?}: {}", main.report);
+    }
+    // A mod's own accessor to either replaced map is refused before it hands the map out.
+    for field in [
+        "net.minecraft.world.entity.ai.behavior.GiveGiftToHero#GIFTS",
+        "net.minecraft.world.entity.ai.attributes.DefaultAttributes#SUPPLIERS",
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "reads",
+            Some(&format!("accessor:{field}")),
+            Some((
+                "fx/Own.java",
+                "package fx; public class Own { public static void probe() { fx.mixin.MapAccessor.map(); } }",
+            )),
+            json!({"main":["fx.Own::probe"]}),
+        );
+        let main = launch_report(&i, w.path(), "accessor", &i.api, &probe, "main");
+        let failed = main.report["failed"].to_string();
+        eprintln!("{field}: {failed}");
+        assert!(failed.contains("main fx.Own: "), "{field}: {}", main.report);
     }
 }
 

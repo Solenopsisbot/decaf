@@ -188,6 +188,33 @@ fn decide(
     }
 }
 
+/// A counted callback the embedder proved changes nothing a mod can read without a count
+/// (F1-B; the proofs are decaf-hotspot's `loader/bootstrap_unobservable.rs`, which pins the bytes
+/// of the module that declares it). The pass neither runs it nor counts it.
+///
+/// It only holds for a callback that is alone in its class: another mod's callback into the same
+/// initializer could read what this one left, so a shared target counts as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnobservableCallback {
+    /// The declaring mod's loader id.
+    pub mod_id: &'static str,
+    /// The Mixin class (internal name) and its handler.
+    pub mixin: &'static str,
+    pub handler: &'static str,
+    /// Whether the callback calls, reads or hashes game members. A selected Mixin may hook those
+    /// with any file effect, so the file epoch is still set, as for every hooked answer
+    /// (`game_mixin_hooks.rs`).
+    pub reaches_game: bool,
+}
+
+impl UnobservableCallback {
+    fn is(&self, entry: &Pending) -> bool {
+        self.mod_id == entry.owner
+            && self.mixin == entry.plan.callback.owner
+            && self.handler == entry.plan.callback.name
+    }
+}
+
 /// One jar of the pass: the jar whose runtime runs the callbacks, its host, and the jars whose
 /// mixins apply on that host (the jar itself, then any jar linked into the same host as a loaded
 /// mod, as the probe's `--link`). Each source's nested jars join it.
@@ -433,7 +460,7 @@ pub fn run_bootstrap_injectors(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
 ) -> Vec<String> {
-    run_bootstrap(units, budget, true)
+    run_bootstrap(units, budget, true, &[])
 }
 
 /// Bootstrap a complete list of already selected Fabric providers.
@@ -446,20 +473,24 @@ pub fn run_bootstrap_injectors(
 /// `game_mixin_hooks.rs`). Until the embedder settles the hooks they are unknown, so an
 /// uncounted game answer in the pass sets the file epoch, which the embedder then holds past
 /// its own selection (`StdHost::defer_file_epoch_past_selection`) like a counted callback's.
+///
+/// `unobservable`: the callbacks the embedder proved it may leave out ([`UnobservableCallback`]).
 pub fn run_selected_bootstrap_injectors(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
+    unobservable: &[UnobservableCallback],
 ) -> Vec<String> {
     for unit in units.iter_mut() {
         unit.host.enforce_game_mixin_hooks();
     }
-    run_bootstrap(units, budget, false)
+    run_bootstrap(units, budget, false, unobservable)
 }
 
 fn run_bootstrap(
     units: &mut [BootstrapUnit<'_>],
     budget: &ExecutionBudget,
     include_nested: bool,
+    unobservable: &[UnobservableCallback],
 ) -> Vec<String> {
     let fresh: Vec<bool> = units
         .iter_mut()
@@ -486,6 +517,20 @@ fn run_bootstrap(
             .any(|entry| units[entry.unit].host.mixin_side() == side)
     };
     let unordered = on(MixinSide::Client) && on(MixinSide::Server);
+    // F1-B: a proven callback, alone in its class, is left out: at most the epoch is set, after
+    // the counted ones below, so the first mark still names a counted callback if there is one.
+    let mut reached: Vec<(usize, MethodRef)> = Vec::new();
+    pending.retain(|entry| {
+        let proof = unobservable
+            .iter()
+            .find(|proof| proof.is(entry) && owners_by_target[&entry.plan.target.owner].len() == 1);
+        if let Some(proof) = proof
+            && proof.reaches_game
+        {
+            reached.push((entry.unit, entry.plan.callback.clone()));
+        }
+        proof.is_none()
+    });
     let (mut run, counted): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|entry| {
         entry.position.is_some()
             && !unordered
@@ -501,6 +546,11 @@ fn run_bootstrap(
             entry.plan.target.owner, entry.plan.target.name
         ));
         host.set_file_epoch(&entry.plan.callback, OperandTier::Other);
+    }
+    for (unit, callback) in reached {
+        units[unit]
+            .host
+            .set_file_epoch(&callback, OperandTier::Other);
     }
     // The global finish order; stable, so one class's callbacks keep Mixin's apply order and one
     // mod's callbacks on several hosts run in unit order.
