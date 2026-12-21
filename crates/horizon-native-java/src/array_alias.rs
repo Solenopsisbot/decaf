@@ -544,6 +544,37 @@ fn flow(
     Ok(holds)
 }
 
+/// Whether `method` keeps every array a `source` call hands it to itself: it only reads, casts
+/// or compares the array, never stores into it, keeps it, returns it or passes it on. False when
+/// it calls no source or the dataflow cannot follow it.
+pub(crate) fn kept_local(
+    file: &ClassFile,
+    method: &crate::Method,
+    source: &dyn Fn(&MethodRef) -> bool,
+) -> bool {
+    let Some(code) = method.code.as_deref() else {
+        return false;
+    };
+    let (name, descriptor) = (method.name.to_string(), method.descriptor.to_string());
+    flow(
+        file,
+        (&name, &descriptor, method.access & 0x0008 != 0),
+        code,
+        &BTreeSet::new(),
+        &mut |site| match site {
+            Site::Get(_) => Ok(false),
+            Site::Call {
+                callee,
+                receiver: false,
+                arguments,
+                ..
+            } if arguments.is_empty() => Ok(source(callee)),
+            _ => Err("it leaves the method".into()),
+        },
+    )
+    .is_ok_and(|held| held)
+}
+
 /// Apply the instruction at `pc`.
 fn step(
     file: &ClassFile,

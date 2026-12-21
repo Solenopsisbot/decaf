@@ -1298,6 +1298,13 @@ mod tests {
                  private void h(CallbackInfo ci) { Object o = this; int kind = switch (o) { case Resettable r -> 1; case String s -> 2; default -> 3; }; }",
                 false,
             ),
+            // Proved: wover's codec names, read from a class's public fields.
+            (
+                "StateHolder",
+                "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { for (java.lang.reflect.Field f : Counter.class.getFields()) { f.get(null); } }",
+                false,
+            ),
             // `Array.set` stores into an array the summary cannot name.
             (
                 "StateHolder",

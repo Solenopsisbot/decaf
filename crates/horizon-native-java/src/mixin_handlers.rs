@@ -186,7 +186,8 @@ pub struct Effects {
     pub reflection: BTreeSet<String>,
     /// Members of the reflection and handle packages the closure uses that
     /// reach nothing it does not name ([`HARMLESS_REFLECTION`] and the pinned
-    /// bootstraps of [`Walk::dynamic`]). Kept for diagnostics: they say nothing
+    /// bootstraps of [`Walk::dynamic`]), or only `public` fields, to read
+    /// ([`lists_public_fields`]). Kept for diagnostics: they say nothing
     /// about completeness, which [`Effects::opaque`] alone answers.
     pub harmless_reflection: BTreeSet<String>,
     /// Why the closure is incomplete. Empty only when every path was followed.
@@ -200,6 +201,8 @@ impl Effects {
 
     /// Whether the closure can reach a field or method it does not name, so
     /// [`Self::reads`], [`Self::writes`] and [`Self::calls`] do not bound it.
+    /// One exception: a read of `public` fields it does not name leaves this
+    /// false and the closure incomplete ([`lists_public_fields`]).
     pub fn reflective(&self) -> bool {
         !self.reflection.is_empty()
     }
@@ -711,6 +714,85 @@ fn harmless_reflection(callee: &crate::MethodRef) -> bool {
         .any(|&(o, n, d)| o == callee.owner && n == callee.name && d == callee.descriptor)
 }
 
+/// What a method that lists a class's public fields ([`lists_public_fields`]) does with
+/// them: `(owner, name, descriptor)`, JDK 25 source. `getFields` answers only `public`
+/// members; the metadata getters read the `Field` object itself; `get` reads the field.
+const PUBLIC_FIELD_READS: &[(&str, &str, &str)] = &[
+    (
+        "java/lang/Class",
+        "getFields",
+        "()[Ljava/lang/reflect/Field;",
+    ),
+    (FIELD, "getName", "()Ljava/lang/String;"),
+    (FIELD, "getType", "()Ljava/lang/Class;"),
+    (FIELD, "getModifiers", "()I"),
+    (FIELD, "get", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+    ("java/lang/reflect/Modifier", "isPublic", "(I)Z"),
+    ("java/lang/reflect/Modifier", "isStatic", "(I)Z"),
+    ("java/lang/reflect/Modifier", "isFinal", "(I)Z"),
+];
+
+const FIELD: &str = "java/lang/reflect/Field";
+
+fn public_field_read(callee: &crate::MethodRef) -> bool {
+    PUBLIC_FIELD_READS
+        .iter()
+        .any(|&(o, n, d)| o == callee.owner && n == callee.name && d == callee.descriptor)
+}
+
+/// Whether every `Field` `method` can hold came from its own `Class.getFields()` calls, so
+/// each is a `public` field: a constant-holder scan (wover's `WoverCodecs$Names.of`). Reading
+/// one gives the code nothing a plain `getfield` anywhere in the pack could not, whatever
+/// class it is merged into: no private or `protected` state, and no store.
+///
+/// The method may take no `Field`, read none from a field, be answered one by any other call,
+/// cast to one or make an array of them, and the `getFields` array must stay in the method and
+/// be stored into by nobody ([`crate::array_alias::kept_local`]): the verifier lets a `Field`
+/// into the method in no other way (JVMS 4.10.1).
+fn lists_public_fields(file: &ClassFile, method: &crate::Method) -> bool {
+    let holds = |text: &str| text.contains(FIELD);
+    let Some(code) = method.code.as_deref() else {
+        return false;
+    };
+    if crate::descriptor_arguments(&method.descriptor)
+        .iter()
+        .any(|a| holds(a))
+    {
+        return false;
+    }
+    let lister = |m: &crate::MethodRef| m.owner == "java/lang/Class" && m.name == "getFields";
+    let mut pc = 0;
+    while pc < code.len() {
+        let Some(len) = crate::reference_identity::instruction_length(code, pc) else {
+            return false;
+        };
+        let index = || Some(u16::from_be_bytes([*code.get(pc + 1)?, *code.get(pc + 2)?]));
+        let brings_one = match code[pc] {
+            0xb2 | 0xb4 => index()
+                .and_then(|i| file.field_ref_cached(i).ok())
+                .is_none_or(|f| holds(&f.descriptor)),
+            0xb6..=0xb9 => index()
+                .and_then(|i| file.method_site(i).ok())
+                .is_none_or(|s| {
+                    holds(crate::return_desc(&s.method.descriptor)) && !lister(&s.method)
+                }),
+            0xba => index()
+                .and_then(|i| file.invoke_dynamic_descriptor(i).ok())
+                .is_none_or(|d| holds(crate::return_desc(&d))),
+            // checkcast, anewarray, multianewarray.
+            0xc0 | 0xbd | 0xc5 => index()
+                .and_then(|i| crate::class_name(&file.pool, i).ok())
+                .is_none_or(|c| holds(&c)),
+            _ => false,
+        };
+        if brings_one {
+            return false;
+        }
+        pc += len;
+    }
+    crate::array_alias::kept_local(file, method, &lister)
+}
+
 const SWITCH_BOOTSTRAPS: &str = "java/lang/runtime/SwitchBootstraps";
 const OBJECT_METHODS: &str = "java/lang/runtime/ObjectMethods";
 
@@ -1007,6 +1089,7 @@ impl Walk<'_, '_> {
                 .insert(format!("no code for {class}#{name}{descriptor}"));
             return;
         };
+        let lists_fields = std::cell::OnceCell::new();
         let mut pc = 0usize;
         while pc < code.len() {
             let op = code[pc];
@@ -1052,7 +1135,28 @@ impl Walk<'_, '_> {
                         return;
                     };
                     let callee = site.method.clone();
-                    self.call(mixin, op, &callee, effects, queue);
+                    if public_field_read(&callee)
+                        && *lists_fields.get_or_init(|| lists_public_fields(&file, method))
+                    {
+                        effects.calls.insert(CallKey {
+                            opcode: op,
+                            owner: Owner::Class(callee.owner.clone()),
+                            name: callee.name.clone(),
+                            descriptor: callee.descriptor.clone(),
+                        });
+                        effects
+                            .harmless_reflection
+                            .insert(format!("{}#{}", callee.owner, callee.name));
+                        if callee.name == "get" {
+                            // The field's class is unknown, and so is the
+                            // initializer a static read runs.
+                            effects.opaque.insert(format!(
+                                "{class}#{name} reads public fields it does not name"
+                            ));
+                        }
+                    } else {
+                        self.call(mixin, op, &callee, effects, queue);
+                    }
                 }
                 0xba => {
                     let Some(i) = index() else {
@@ -2164,6 +2268,14 @@ mod tests {
                        static int pair(Pair p) { return p.hashCode(); }\n\
                        static int loose(Loose p) { return p.hashCode(); }\n\
                        static Object field(Object o) throws Exception { return o.getClass().getDeclaredField(\"graph\"); }\n\
+                       static Object listed(Class<?> c) throws Exception { Object last = null; for (Field f : c.getFields()) { if (Modifier.isStatic(f.getModifiers()) && f.getType() == c) { last = f.get(null); f.getName(); } } return last; }\n\
+                       static Object given(Field f, Class<?> c) throws Exception { Field[] own = c.getFields(); return f.get(own.length == 0 ? null : own[0].get(null)); }\n\
+                       static Object cast(Object f, Class<?> c) throws Exception { return c.getFields().length + ((Field) f).getName() + ((Field) f).get(null); }\n\
+                       static Object swapped(Object f, Class<?> c) throws Exception { Object[] all = c.getFields(); Field[] own = c.getFields(); all[0] = f; return own[0].get(null); }\n\
+                       static Object fetched(Class<?> c) throws Exception { c.getFields(); return c.getField(\"x\").get(null); }\n\
+                       static Object handed(Class<?> c) throws Exception { Field[] all = c.getFields(); swap(all); return all[0].get(null); }\n\
+                       static void swap(Object[] all) { }\n\
+                       static void stored(Class<?> c) throws Exception { for (Field f : c.getFields()) { f.set(null, null); } }\n\
                        static Object call(Method m) throws Exception { return m.invoke(null); }\n\
                        static Object updater() { return java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(Uses.class, Object.class, \"slot\"); }\n\
                        static Object handles() { return java.lang.invoke.MethodHandles.lookup(); }\n\
@@ -2186,6 +2298,13 @@ mod tests {
                        void pair() { Uses.pair(null); }\n\
                        void loose() { Uses.loose(null); }\n\
                        void field() throws Exception { Uses.field(null); }\n\
+                       void listed() throws Exception { Uses.listed(String.class); }\n\
+                       void given() throws Exception { Uses.given(null, null); }\n\
+                       void cast() throws Exception { Uses.cast(null, null); }\n\
+                       void swapped() throws Exception { Uses.swapped(null, null); }\n\
+                       void fetched() throws Exception { Uses.fetched(null); }\n\
+                       void handed() throws Exception { Uses.handed(null); }\n\
+                       void stored() throws Exception { Uses.stored(null); }\n\
                        void call() throws Exception { Uses.call(null); }\n\
                        void updater() { Uses.updater(); }\n\
                        void handles() { Uses.handles(); }\n\
@@ -2226,12 +2345,24 @@ mod tests {
         // `Number` may answer.
         let numbers = &member(&s, "numbers").effects;
         assert!(!numbers.reflective() && !numbers.complete());
+        // wover's shape: every field it reads is a public one, but whose
+        // initializer that runs is not known.
+        let listed = &member(&s, "listed").effects;
+        assert!(!listed.reflective(), "{:?}", listed.reflection);
+        assert!(!listed.complete());
         // A component of any other type answers with its own hashCode.
         let loose = &member(&s, "loose").effects;
         assert!(!loose.reflective() && !loose.complete());
         for (name, why) in [
             ("set", "java/lang/reflect/Array#set"),
             ("field", "java/lang/Class#getDeclaredField"),
+            // A `Field` that may not be from the method's own `getFields`.
+            ("given", "java/lang/reflect/Field#get"),
+            ("cast", "java/lang/reflect/Field#get"),
+            ("swapped", "java/lang/reflect/Field#get"),
+            ("fetched", "java/lang/reflect/Field#get"),
+            ("handed", "java/lang/reflect/Field#get"),
+            ("stored", "java/lang/reflect/Field#set"),
             ("call", "java/lang/reflect/Method#invoke"),
             (
                 "updater",
