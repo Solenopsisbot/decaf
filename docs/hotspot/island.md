@@ -463,6 +463,12 @@ before the passes were skipped.
   stamp and both 64 KiB ends match), in `<island cache>/digests`. Smaller files, and Fabric's
   per-launch copies of nested jars, are hashed every start.
 
+Measured on the 198 (cytonic, paired and interleaved server starts, `--fabric-game-jar` against
+the base without I2): a warm start of a closed island differs by -0.29 s on average (10 pairs,
+standard error 0.19), with the counts, registrations and, from the second warm start, the
+rewrite-cache hits of base. A cold closed start costs 0.95 s more (4 pairs, standard error 0.23).
+The entry cache has only run in the harness so far, since no real launch has opened the island.
+
 **Not cached: the weave of an island that may open.** The weave is the check that every selected
 Mixin applied, and running it through the launch's Mixin also leaves Mixin's own class state as a
 weave leaves it, which later mod weaves may read. Skipping it would trade a second of start time
@@ -543,6 +549,11 @@ reads state the launch may not share. The walk:
   results) print `COUNTED`. A probe asks the door for a member that is not an open entry
   (`Mth.floor`) and must be counted. A CLOSED island (bad jar hash, missing tweaker) installs
   nothing and every line counts.
+- `controls.sh` also checks round 3's rules: `shim-probe` (no island class is a kept target, a shim
+  load does not count, another uncertain class's load does) and the entry cache (a first run
+  fills it, a second takes 509 of 509 open entries from it with the same island key and an exact
+  oracle replay, and another launch key misses). `IslandSelfTest` checks the cache files, and
+  `loader::island::tests` the host's file hashes.
 - `voxel_shape_gate`'s tests: the route under no report, CLOSED, OPEN without the entry, OPEN and
   PARTIAL with it, host-shape and island operands, and `dispatch` counting every non-Model route;
   the value conversions.

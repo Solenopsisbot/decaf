@@ -215,6 +215,8 @@ public final class IslandHarness {
                 }
             }
         };
+        // I2 round 3: another launch key with nothing else changed (the entry cache must miss).
+        launch.append(System.getProperty("island.launchSalt", ""));
         Island.Declared declared = new Island.Declared(selection, plugins, configInputs,
                 Boolean.getBoolean("island.noLaunchKey") ? null : sha256(launch.toString().getBytes(StandardCharsets.UTF_8)),
                 Boolean.getBoolean("island.noModClasses") ? null : modFiles);
@@ -230,6 +232,10 @@ public final class IslandHarness {
         Weaving weaving = Weaving.open(mods, mods, "SERVER", rows.toArray(String[]::new), island.names(), island.tweakedBytes());
         if (weaving == null) throw new IllegalStateException("Mixin is not on the class path");
         if (weaving.failure() == null) weaving.start();
+
+        // I2 round 3: the launch's own entry cache, off unless a run asks for it (controls.sh).
+        String entryCache = System.getProperty("island.entryCache");
+        if (entryCache != null) island.entryCache(decaf.rt.island.LaunchEntryCache.in(Path.of(entryCache)));
 
         // The neighbour rule's audit rows: Decaf's own Configs.auditRow for every Mixin a common or
         // server list declares (a superset of the real selection).

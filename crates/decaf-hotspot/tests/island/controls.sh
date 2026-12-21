@@ -59,6 +59,27 @@ else
 fi
 echo "none: $(grep -o 'status=[A-Z]*' <<<"$out") key ${key:0:16}, $(grep -c '^reason' "$base.island") reasons"
 
+# I2 round 3: the entry cache on the real pack, through the launch's own files. A first run fills
+# it and judges for itself; a second run takes the result from it and must decide the same (the
+# island key covers status, entry count and open list) and answer the oracle the same; another
+# launch key must judge again.
+cache=$work/entry-cache; rm -rf "$cache"
+entry_run() { # label, properties
+  local o; o=$(ISLAND_PROPS="-Disland.entryCache=$cache $2" bash "$here/run.sh" "$work" none 2>&1)
+  echo "$1 $(grep -o 'status=[A-Z]*' <<<"$o") $(grep -o 'key=[0-9a-f]*' <<<"$o" | head -1) route=$(grep -o 'ROUTE-REPLAY [A-Z-]*' <<<"$o" | cut -d' ' -f2) cached=[$(grep -o '^entries-from-cache .*' "$base.island")] files=$(ls "$cache" | wc -l)"
+}
+judged=$(grep -c '^entry ' "$base.island"); opened=$(grep -c '^entry open ' "$base.island")
+fill=$(entry_run fill ""); hit=$(entry_run hit ""); miss=$(entry_run miss "-Disland.launchSalt=x")
+if [ "$fill" = "fill status=OPEN key=$key route=EXACT cached=[] files=1" ] \
+    && [ "$hit" = "hit status=OPEN key=$key route=EXACT cached=[entries-from-cache $judged open $opened] files=1" ] \
+    && [[ "$miss" == "miss status=OPEN key="*" route=EXACT cached=[] files=2" ]] && [[ "$miss" != *"key=$key"* ]]; then
+  echo "EXACT: entry cache: fill, hit ($judged entries, $opened open, same key) and miss on another launch key"
+else
+  printf 'FAIL entry cache: %s\n' "$fill" "$hit" "$miss"; fail=1
+fi
+# The controls compare their reasons with the plain run's report.
+bash "$here/run.sh" "$work" none >/dev/null 2>&1
+
 check() { # control, a regular expression its own reason must match
   local control=$1 want=$2 cout ckey
   cout=$(bash "$here/run.sh" "$work" "$control" 2>&1)

@@ -46,7 +46,7 @@ if [ ! -f "$work/build/ok" ]; then
     decaf/rt/sandbox/Boundary#model decaf/rt/sandbox/Boundary#refusalAt \
     log:decaf/rt/sandbox/Boundary#logRefusal log:decaf/rt/sandbox/Boundary#logRaised \
     console:decaf/rt/sandbox/Boundary#writeConsole
-  "$JDK/javac" --release 25 -cp "$work/build/rt:$LIBS" -d "$work/build/audit" "$here"/harness/audit/decaf/rt/mixin/impl/AuditRows.java
+  "$JDK/javac" --release 25 -cp "$work/build/rt:$LIBS" -d "$work/build/audit" "$here"/harness/audit/decaf/rt/mixin/impl/AuditRows.java "$here"/harness/audit/decaf/rt/island/LaunchEntryCache.java
   "$JDK/javac" --release 25 -cp "$work/build/audit:$work/build/rt:$LIBS$GLIBS" -d "$work/build/harness" "$here"/harness/islandharness/*.java "$here/tools/islandtools/ExportList.java"
   # The oracle compiles against the game's API (the inner jar, read in place; nothing is copied out).
   inner=$GAME
