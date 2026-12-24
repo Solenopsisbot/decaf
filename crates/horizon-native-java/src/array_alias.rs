@@ -13,8 +13,9 @@
 //! The launcher feeds every class of every jar on the mod class path to [`PackScan::add`]
 //! (`decaf-hotspot` `mixin::game`: nested jars, libraries and Fabric API's own modules included,
 //! straight from the jars). [`PackScan::never_stored`] then follows the array from the accessor
-//! through the whole pack, as a fixpoint over a per-method dataflow ([`flow`]) in which each
-//! local and stack word either may be the array or cannot be. The array may only:
+//! and from the game field behind it, which a class tweaker or access widener can open to any
+//! mod, through the whole pack, as a fixpoint over a per-method dataflow ([`flow`]) in which
+//! each local and stack word either may be the array or cannot be. The array may only:
 //!
 //! * be read (`aaload`, `arraylength`), compared, cast, or tested;
 //! * be handed to a JDK method pinned as reading only ([`READERS`]), or cloned (a new array);
@@ -76,6 +77,8 @@ pub struct ArrayAccessor {
     pub name: String,
     /// `()[L...;`
     pub descriptor: String,
+    /// The target field it reads; empty when the summary does not name one.
+    pub field: String,
 }
 
 impl ArrayAccessor {
@@ -93,6 +96,10 @@ impl ArrayAccessor {
 #[derive(Debug)]
 pub struct PackScan {
     arrays: Vec<String>,
+    /// Methods whose every declaration is asked for ([`Self::declaring`]), by name and descriptor.
+    watched: BTreeSet<(String, String)>,
+    /// Watched names a lambda implements, with the first class seen to.
+    lambdas: BTreeMap<String, String>,
     classes: Vec<ClassFile>,
     /// Every class some Mixin of the pack targets.
     mixed: BTreeSet<String>,
@@ -106,11 +113,47 @@ impl PackScan {
     pub fn new(arrays: impl IntoIterator<Item = String>) -> Self {
         Self {
             arrays: arrays.into_iter().collect(),
+            watched: BTreeSet::new(),
+            lambdas: BTreeMap::new(),
             classes: Vec::new(),
             mixed: BTreeSet::new(),
             seen: 0,
             unread: None,
         }
+    }
+
+    /// Also keep every class whose constant pool names one of `methods`, for [`Self::declaring`].
+    pub fn watch(mut self, methods: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.watched.extend(methods);
+        self
+    }
+
+    /// Every class of the pack that declares `name` with `descriptor`, a watched method. An error
+    /// when the scan is not complete, or when a lambda somewhere implements a method of that
+    /// name, whose body is under another.
+    pub(crate) fn declaring(
+        &self,
+        name: &str,
+        descriptor: &str,
+    ) -> Result<Vec<&ClassFile>, String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        if !self
+            .watched
+            .iter()
+            .any(|(n, d)| n == name && d == descriptor)
+        {
+            return Err(format!("no scan looked for {name}{descriptor}"));
+        }
+        if let Some(class) = self.lambdas.get(name) {
+            return Err(format!("{class} implements {name} by a lambda"));
+        }
+        Ok(self
+            .classes
+            .iter()
+            .filter(|file| file.method(name, descriptor).is_some())
+            .collect())
     }
 
     /// One `.class` entry of a jar. Bytes that do not start with the class file magic define no
@@ -120,7 +163,7 @@ impl PackScan {
         if !bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
             return;
         }
-        let (mut mixin, mut names_array) = (false, false);
+        let (mut mixin, mut names_array, mut names_watched) = (false, false, false);
         let read = pool_texts(bytes, |text| {
             mixin |= text == MIXIN.as_bytes();
             // Most texts have no `[`: ask that first, the pack has some 88,000 classes.
@@ -129,12 +172,13 @@ impl PackScan {
                     .arrays
                     .iter()
                     .any(|array| text.windows(array.len()).any(|w| w == array.as_bytes()));
+            names_watched |= self.watched.iter().any(|(name, _)| name.as_bytes() == text);
         });
         if read.is_none() {
             self.fail(format!("unreadable constant pool in {name}"));
             return;
         }
-        if !mixin && !names_array {
+        if !mixin && !names_array && !names_watched {
             return;
         }
         let Ok(file) = ClassFile::parse(bytes) else {
@@ -148,7 +192,16 @@ impl PackScan {
         {
             self.mixed.extend(crate::mixin_target_owners(tag));
         }
-        if names_array {
+        if names_watched {
+            for index in (0u16..).take(file.pool.len()) {
+                if let Ok(name) = file.invoke_dynamic_name(index)
+                    && self.watched.iter().any(|(n, _)| *n == name)
+                {
+                    self.lambdas.insert(name, file.name.to_string());
+                }
+            }
+        }
+        if names_array || names_watched {
             self.classes.push(file);
         }
     }
@@ -162,6 +215,7 @@ impl PackScan {
     pub fn merge(&mut self, other: PackScan) {
         self.classes.extend(other.classes);
         self.mixed.extend(other.mixed);
+        self.lambdas.extend(other.lambdas);
         self.seen += other.seen;
         if let Some(why) = other.unread {
             self.fail(why);
@@ -182,8 +236,13 @@ impl PackScan {
             .array()
             .filter(|a| self.arrays.iter().any(|known| known == a))
             .ok_or_else(|| format!("{} is not an array type it follows", accessor.descriptor))?;
+        if accessor.field.is_empty() {
+            return Err("the accessor's field is unknown".into());
+        }
         let mut carried = Carried {
             array,
+            // Read by name where a tweaker opened it, or through a `@Shadow`.
+            fields: BTreeSet::from([(accessor.field.clone(), array.to_owned())]),
             results: BTreeSet::from([(accessor.name.clone(), accessor.descriptor.clone())]),
             ..Default::default()
         };
@@ -285,8 +344,8 @@ impl PackScan {
         method: &str,
     ) -> Result<bool, String> {
         match site {
-            Site::Get(field) => Ok(carried.has_field(&field.name, &field.descriptor)),
-            Site::Put(field) => {
+            Site::Get { field, .. } => Ok(carried.has_field(&field.name, &field.descriptor)),
+            Site::Put { field, .. } => {
                 if field.descriptor != carried.array {
                     return Err(format!(
                         "kept in {}#{} as {}",
@@ -414,11 +473,19 @@ impl Carried<'_> {
 }
 
 /// An instruction the pack fixpoint judges: it reads or writes a member, calls, or returns.
-enum Site<'s> {
-    /// A field read (any field: the answer says whether it yields the array).
-    Get(&'s MethodRef),
-    /// The array stored in a field.
-    Put(&'s MethodRef),
+pub(crate) enum Site<'s> {
+    /// A field read (any field: the answer says whether it yields the array), with whether the
+    /// array is the object it reads from (never an array, but [`crate::plugin_edits`] follows a
+    /// class instance).
+    Get {
+        field: &'s MethodRef,
+        receiver: bool,
+    },
+    /// The array stored in a field, or a field stored in it (`receiver`).
+    Put {
+        field: &'s MethodRef,
+        receiver: bool,
+    },
     /// The array returned.
     Return,
     /// A call, with whether the array is its receiver and which arguments are it.
@@ -484,7 +551,7 @@ impl Frame {
 /// Follow the array through one method. `parameters` are the argument indices that hold it on
 /// entry, `judge` decides each [`Site`] and answers whether the instruction's result is the
 /// array. Answers whether any frame held it; an error says how it may be stored into or escape.
-fn flow(
+pub(crate) fn flow(
     file: &ClassFile,
     (name, descriptor, is_static): (&str, &str, bool),
     code: &[u8],
@@ -562,7 +629,7 @@ pub(crate) fn kept_local(
         code,
         &BTreeSet::new(),
         &mut |site| match site {
-            Site::Get(_) => Ok(false),
+            Site::Get { .. } => Ok(false),
             Site::Call {
                 callee,
                 receiver: false,
@@ -665,14 +732,13 @@ fn step(
         0xb2..=0xb5 => {
             let field = file.field_ref_cached(u2(1)?).map_err(|_| lost())?;
             let size = words(&field.descriptor);
-            if matches!(op, 0xb3 | 0xb5) && frame.drop(size).ok_or_else(lost)? {
-                judge(Site::Put(field))?;
-            }
-            if op >= 0xb4 {
-                frame.pop().ok_or_else(lost)?;
+            let value = matches!(op, 0xb3 | 0xb5) && frame.drop(size).ok_or_else(lost)?;
+            let receiver = op >= 0xb4 && frame.pop().ok_or_else(lost)?;
+            if matches!(op, 0xb3 | 0xb5) && (value || receiver) {
+                judge(Site::Put { field, receiver })?;
             }
             if matches!(op, 0xb2 | 0xb4) {
-                let array = judge(Site::Get(field))?;
+                let array = judge(Site::Get { field, receiver })?;
                 frame.push(size);
                 if array {
                     *frame.stack.last_mut().ok_or_else(lost)? = true;
@@ -769,6 +835,11 @@ mod tests {
             "net/minecraft/Sink.java",
             "package net.minecraft; public class Sink { public static void take(Property[] p) {} }",
         ),
+        // A game class with the field, as javac sees it once a tweaker made it public.
+        (
+            "net/minecraft/Holds.java",
+            "package net.minecraft; public class Holds { public Property[] graph; public Property[] other; }",
+        ),
         (
             "demo/KeysAccess.java",
             "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.gen.*;\n\
@@ -821,6 +892,7 @@ mod tests {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
             descriptor: format!("(){PROPERTY}"),
+            field: "graph".into(),
         }
     }
 
@@ -839,6 +911,11 @@ mod tests {
             "public class Own { static Property[] make(KeysAccess a) { Property[] p = new Property[2]; p[0] = null; Property[] c = java.util.Arrays.copyOf(a.keys(), 3); c[1] = null; return p; } }",
         );
         assert_eq!(judge(&[("demo/Own.java", &own)]), Some(Ok(())));
+        // Another field of the same type is another array.
+        let other = body(
+            "public class Other { static void f(Holds h) { h.other[0] = null; } static int n(Holds h) { return h.graph.length; } }",
+        );
+        assert_eq!(judge(&[("demo/Other.java", &other)]), Some(Ok(())));
     }
 
     /// Every way out of the proof, each through its own rule.
@@ -921,6 +998,12 @@ mod tests {
                 "Impl",
                 "public class Impl implements java.util.function.Supplier<Property[]> { KeysAccess a; public Property[] get() { return a.keys(); } }",
                 "returned from a method that may override another",
+            ),
+            // The game's own field, opened by a class tweaker: read by name, no accessor.
+            (
+                "Opened",
+                "public class Opened { static void f(Holds h) { h.graph[0] = null; } }",
+                "stores an element into it",
             ),
             // Mixins woven into code that holds the array.
             (

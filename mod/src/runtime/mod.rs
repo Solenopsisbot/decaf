@@ -304,8 +304,11 @@ pub use live_menu::{
 mod method_handles;
 mod mixin_class_loading;
 pub use array_alias::{ArrayAccessor, PackScan};
-pub use game_mixin_gate::{GameMixins, SelectedMixin, SelectedRow, Selection};
+pub use game_mixin_gate::{
+    CAPTURED_GAME_VERSION, GameMixins, SelectedMixin, SelectedRow, Selection,
+};
 pub use mixin_class_loading::pack_mixin_targets;
+pub use plugin_edits::{PluginConfigs, PluginEdit};
 mod mixin_extras;
 pub mod mixin_handlers;
 mod mixin_plugins;
@@ -337,6 +340,7 @@ mod optionull;
 mod owned_class;
 mod pack_order;
 mod parked_threads;
+mod plugin_edits;
 mod pure_jdk;
 mod reachable_taint;
 mod recipe_serializer;
@@ -10299,10 +10303,10 @@ impl StdHost {
             ITEM_PROPERTIES_CLASS | BLOCK_PROPERTIES_CLASS => {
                 let item = r.owner == ITEM_PROPERTIES_CLASS;
                 // w1220-p1b (review P2-1): a selected game Mixin that may run in or reshape this
-                // builder method makes it code real Fabric runs and Decaf does not
-                // (`game_mixin_gate`). The call is counted and the builder loses its row, so
-                // every later call on it is counted too (review15 F1).
-                if !self.game_method_exact(&r.owner, &r.name, &r.descriptor) {
+                // builder method, or one it runs in turn, makes it code real Fabric runs and Decaf
+                // does not (`game_mixin_gate`). The call is counted and the builder loses its row,
+                // so every later call on it is counted too (review15 F1).
+                if !self.game_builder_exact(r) {
                     if item {
                         self.item_property_builders.remove(marker);
                     } else {
@@ -12434,11 +12438,12 @@ impl Host for StdHost {
             && (!matches!(
                 r.owner.as_str(),
                 bootstrap_constants::SOUND_TYPE | bootstrap_constants::MAP_COLOR
-            ) || matches!(r.name.as_str(), "ICE" | "WATER")
-                || (!self.is_neoforge_game_classes()
-                    && !self.linked_classes.contains_key(&r.owner)
-                    && self.pack_mixin_configs(&r.owner).is_empty()
-                    && self.game_static_exact(&r.owner, &r.name, &r.descriptor)))
+            ) || (self.game_static_exact(&r.owner, &r.name, &r.descriptor)
+                // `ICE` and `WATER` were answered before the captured table, on every host.
+                && (matches!(r.name.as_str(), "ICE" | "WATER")
+                    || (!self.is_neoforge_game_classes()
+                        && !self.linked_classes.contains_key(&r.owner)
+                        && self.pack_mixin_configs(&r.owner).is_empty()))))
         {
             return Ok(value);
         }
@@ -12554,6 +12559,7 @@ impl Host for StdHost {
             && Self::captured_property_type(&r.name)
                 .is_some_and(|class| r.descriptor == format!("L{class};"))
             && self.game_class_statics_exact(&r.owner)
+            && self.game_property_values_exact()
         {
             if Self::typed_property_class(&r.name).is_some() {
                 return Ok(Value::Host(HostRef::new(
@@ -14581,6 +14587,20 @@ impl Host for StdHost {
             (BLOCK_PROPERTIES_CLASS, "of" | "ofFullCopy" | "ofLegacyCopy", descriptor)
                 if descriptor.ends_with(BLOCK_PROPERTIES_DESC) =>
             {
+                // w1220-p1b: as for the setters, a selected game Mixin on the factory, on the
+                // constructor behind it or on `ofLegacyCopy` under `ofFullCopy` makes the builder
+                // one Decaf does not know. The call is counted and the builder gets no row, so
+                // every later call on it is counted too. Asked before the null check below, which
+                // a handler could run ahead of.
+                if !self.game_builder_exact(r) {
+                    let marker = format!("block/properties/{}", self.next_property_builder);
+                    self.next_property_builder = self
+                        .next_property_builder
+                        .checked_add(1)
+                        .ok_or_else(|| allocation_numbers_exhausted(BLOCK_PROPERTIES_CLASS))?;
+                    self.unknown_host_call(r)?;
+                    return Ok(Value::Ref(Some(marker)));
+                }
                 // MC 26.3 `ofFullCopy` calls `ofLegacyCopy` (offset 1), which reads
                 // `block.properties` (offset 8), throwing a helpful NPE on `null`.
                 if r.name != "of" && matches!(args.first(), None | Some(Value::Ref(None))) {
@@ -73203,10 +73223,12 @@ mod vendored_block_item_tags_26_3_tsv;
 mod vendored_bootstrap_clinit_order_26_3_txt;
 #[path = "bootstrap_clinit_order_26_3_client.txt.rs"]
 mod vendored_bootstrap_clinit_order_26_3_client_txt;
+#[path = "builder_calls_26_3.tsv.rs"]
+mod vendored_builder_calls_26_3_tsv;
 #[path = "clinit_inputs_26_3.tsv.rs"]
 mod vendored_clinit_inputs_26_3_tsv;
-#[path = "declared_methods_26_3.tsv.rs"]
-mod vendored_declared_methods_26_3_tsv;
+#[path = "clinit_methods_26_3.tsv.rs"]
+mod vendored_clinit_methods_26_3_tsv;
 #[path = "fabric_server_bootstrap_classes_26_3.txt.rs"]
 mod vendored_fabric_server_bootstrap_classes_26_3_txt;
 #[path = "game_rules_dedicated_oracle.tsv.rs"]

@@ -11,10 +11,12 @@
 //!   `Pending` (a HotSpot launch whose selection is not read yet) counts every gated answer;
 //!   `Selected` holds one [`SelectedMixin`] per selected game-target Mixin, summarized from its
 //!   bytecode by [`mixin_handlers::summarize`]. The HotSpot launcher installs it
-//!   (`decaf-hotspot` `mixin::game`) from the weaver's own `filtered_game_mixins`, the selection
-//!   Mixin made from Fabric's configs after every config plugin ran, together with the
-//!   session runtime's own selection (w1220-p3's `Runtime::selected_mixins_targeting`, which
-//!   also lists woven Mixins Decaf cannot run): a Mixin either one selects is gated on.
+//!   (`decaf-hotspot` `mixin::game`) from the weaver's own `filtered_game_mixins`, the game
+//!   Mixins of Fabric's configs before any config plugin's `shouldApplyMixin` is asked (a
+//!   superset of what real Mixin applies: the weaver never applies one, so it never asks),
+//!   together with the session runtime's own selection (w1220-p3's
+//!   `Runtime::selected_mixins_targeting`, which also lists woven Mixins Decaf cannot run): a
+//!   Mixin either one selects is gated on.
 //! * [`StdHost::game_static_exact`]: may a selected handler change the value of `static final`
 //!   `owner.field`? Owners with a pinned fact table ([`FACTS`]) get a per-handler proof; any
 //!   other owner gets [`statics_kept`]: P3's `keeps_declared_statics` against the class's
@@ -23,7 +25,9 @@
 //!   accessors, add `@Unique` members or initialize its own fields, or that adds an
 //!   interface, makes the answer count.
 //! * [`StdHost::game_method_exact`]: may a selected handler run in, replace or reshape
-//!   `owner.name(descriptor)` (the builder setters, `TagKey#hashCode`)?
+//!   `owner.name(descriptor)` (`TagKey#hashCode`)?
+//! * [`StdHost::game_builder_exact`]: the same for a method of the block or item `Properties`
+//!   builder and every method of the builder it runs in turn ([`BUILDER_CALLS`]).
 //!
 //! # The static-field proof
 //!
@@ -51,14 +55,20 @@
 //! `hotspot_api/blocks/hooks.rs`. At `TAIL`/`RETURN` every store has happened: the remaining
 //! write path is `Unsafe`/JNI through code the walk could not follow (report residual R1).
 //!
+//! A handler off the dataflow by its instruction (`@ModifyVariable` at a named call) still writes a
+//! local of `<clinit>`: that is harmless only because neither class with facts stores a local
+//! there (javap of 26.3: no `*store` in `Blocks.<clinit>` or `BlockPos.<clinit>`). A class whose
+//! `<clinit>` keeps a value in a local needs its own rule before it gets facts.
+//!
 //! The proof covers the owner's own classes: what the value's *factory* class does (`TagKey`,
 //! `ResourceKey`, `Identifier`) is the same exposure the earlier `Registries.*` answers have
-//! (report residual R2).
+//! (report residual R2). A Mixin's refmap is not read either: 26.3 ships its own names, so a
+//! refmap can only spell out a selector the annotation already gives.
 use crate::array_alias::{ArrayAccessor, PackScan};
 use crate::mixin_handlers::{
     self, CallKey, ClinitReach, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
 };
-use crate::{Annotation, AnnotationValue, ClassFile, MethodRef, NativeError, StdHost, Value};
+use crate::{Annotation, AnnotationValue, ClassFile, Cp, MethodRef, NativeError, StdHost, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -71,6 +81,55 @@ use std::sync::{Arc, OnceLock};
 /// the comma-separated fields the row applies to.
 const FACTS: &str = include_str!("clinit_inputs_26_3.tsv");
 
+/// The game version every captured 26.3 table of this crate was read from: the inner server jar
+/// with sha256 `a362163e...` (the `*_26_3.*` files, [`PINNED_REACH`], P3's pinned reaches). A
+/// launch of another version must recapture them first; `decaf-hotspot`'s `real::MINECRAFT`, the
+/// only version it launches, is tested against this.
+pub const CAPTURED_GAME_VERSION: &str = "26.3";
+
+/// For each method of the two `Properties` builders that runs others of its own class, those it
+/// runs in turn: `owner \t name \t descriptor \t callee name \t callee descriptor`, closed over
+/// the own `invoke*` sites and the own `LambdaMetafactory` handles (javap `-v -p` of the 26.3
+/// server, JDK 25: `hj-scratch/w1220-p1b/capture/builder_calls.py`). `strength(F)` runs
+/// `strength(FF)`, `destroyTime` and `explosionResistance`; `of` runs the constructor. The
+/// lambdas are listed too, though the stored functions run later: a handler on one changes what
+/// the builder holds.
+const BUILDER_CALLS: &str = include_str!("builder_calls_26_3.tsv");
+
+/// (owner, name, descriptor) → the own methods it runs, from [`BUILDER_CALLS`].
+type BuilderCalls =
+    BTreeMap<(&'static str, &'static str, &'static str), Vec<(&'static str, &'static str)>>;
+
+fn builder_calls<'m>(
+    owner: &'m str,
+    name: &'m str,
+    descriptor: &'m str,
+) -> &'m [(&'static str, &'static str)] {
+    static TABLE: OnceLock<BuilderCalls> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let mut out = BuilderCalls::new();
+            for line in BUILDER_CALLS.lines() {
+                let mut row = line.split('\t');
+                if let (
+                    Some(owner),
+                    Some(name),
+                    Some(descriptor),
+                    Some(callee),
+                    Some(callee_desc),
+                ) = (row.next(), row.next(), row.next(), row.next(), row.next())
+                {
+                    out.entry((owner, name, descriptor))
+                        .or_default()
+                        .push((callee, callee_desc));
+                }
+            }
+            out
+        })
+        .get(&(owner, name, descriptor))
+        .map_or(&[], Vec::as_slice)
+}
+
 const CLINIT: &str = "<clinit>";
 /// The package of the block state graph classes ([`Selection::array_accessors`]).
 const STATE_CLASSES: &str = "net/minecraft/world/level/block/state/";
@@ -82,6 +141,7 @@ const DEFINITIONS: &str = "Lcom/llamalad7/mixinextras/expression/Definitions;";
 const EXPRESSION: &str = "Lcom/llamalad7/mixinextras/expression/Expression;";
 const EXPRESSIONS: &str = "Lcom/llamalad7/mixinextras/expression/Expressions;";
 const UNIQUE: &str = "Lorg/spongepowered/asm/mixin/Unique;";
+const IMPLEMENTS: &str = "Lorg/spongepowered/asm/mixin/Implements;";
 /// MixinExtras sugar (`LocalRef`, `Share`): a handler that calls into it may write the target
 /// method's locals.
 const SUGAR: &str = "com/llamalad7/mixinextras/sugar/";
@@ -118,10 +178,12 @@ pub struct Selection {
     arrays_kept: BTreeSet<ArrayAccessor>,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
     refused: std::sync::Mutex<BTreeSet<String>>,
+    /// [`StdHost::game_property_values_exact`]'s answer, once asked.
+    property_values: OnceLock<bool>,
 }
 
 /// One selected Mixin: its handler summary and the annotation facts the summary does not keep.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SelectedMixin {
     pub mod_id: String,
     pub summary: Arc<MixinSummary>,
@@ -133,6 +195,13 @@ pub struct SelectedMixin {
     /// Per target with a pinned [`ClinitReach`] ([`clinit_reach`]): P3's
     /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_own_fields`].
     statics_kept: BTreeMap<String, bool>,
+}
+
+impl SelectedMixin {
+    /// Drop what was proved about the targets' statics.
+    pub(crate) fn forget_statics(&mut self) {
+        self.statics_kept.clear();
+    }
 }
 
 /// A method or field a point or a definition names, with the owner and descriptor it gives.
@@ -440,13 +509,24 @@ impl Selection {
                     ))
                 })
                 .collect();
-            let selected = Arc::new(SelectedMixin {
+            let mut selected = SelectedMixin {
                 mod_id: mod_id.to_owned(),
                 summary,
                 expressions,
                 unique,
                 statics_kept,
-            });
+            };
+            // `@Implements` adds an interface and merges its prefixed methods under other names
+            // than the summary gives them. The class file keeps the annotation only by name here
+            // (it is not a run-time one), so naming its type at all counts.
+            if lookup(mixin).is_some_and(|file| {
+                file.pool
+                    .iter()
+                    .any(|entry| matches!(entry, Cp::Utf8(text) if text.as_str() == IMPLEMENTS))
+            }) {
+                selected = selected.opaque("@Implements is not followed".into());
+            }
+            let selected = Arc::new(selected);
             for target in targets {
                 by_target
                     .entry(target.to_owned())
@@ -460,6 +540,7 @@ impl Selection {
             late: AtomicBool::new(false),
             arrays_kept: BTreeSet::new(),
             refused: Default::default(),
+            property_values: OnceLock::new(),
         }
     }
 
@@ -478,6 +559,10 @@ impl Selection {
                         mixin: m.summary.mixin.clone(),
                         name: member.name.clone(),
                         descriptor: member.descriptor.clone(),
+                        field: match member.selectors.as_slice() {
+                            [Selector::Exact { name, .. }] => name.clone(),
+                            _ => String::new(),
+                        },
                     };
                     if member.role == Role::Accessor && accessor.array().is_some() {
                         out.insert(accessor);
@@ -511,6 +596,29 @@ impl Selection {
             seen.insert(Arc::as_ptr(mixin));
         }
         seen.len()
+    }
+
+    /// Every selected Mixin's internal name, once.
+    pub(crate) fn mixins(&self) -> BTreeSet<&str> {
+        self.by_target
+            .values()
+            .flatten()
+            .map(|m| m.summary.mixin.as_str())
+            .collect()
+    }
+
+    /// Ask `replacement` about each Mixin on each target, and put its answer in that one place.
+    pub(crate) fn replace_mixins(
+        &mut self,
+        mut replacement: impl FnMut(&str, &Arc<SelectedMixin>) -> Option<Arc<SelectedMixin>>,
+    ) {
+        for (target, mixins) in &mut self.by_target {
+            for mixin in mixins {
+                if let Some(other) = replacement(target, mixin) {
+                    *mixin = other;
+                }
+            }
+        }
     }
 
     /// The selected Mixins that target `class`.
@@ -615,12 +723,16 @@ fn statics_kept(m: &SelectedMixin, class: &str) -> bool {
         || (class_safe(m) && m.summary.interfaces.is_empty())
 }
 
-/// Every method (name, descriptor) the 26.3 server's classes declare, for the captured
-/// statics' owners w1220-p3 pinned no reach for (tag classes, worldgen key holders,
-/// `MapColor`, `SoundType`): javap `-p -s` (`hj-scratch/w1220-p1b/capture/reach.py`).
-const DECLARED_METHODS: &str = include_str!("declared_methods_26_3.tsv");
+/// The own methods (name, descriptor) `<clinit>` runs, itself first, for the captured statics'
+/// owners w1220-p3 pinned no reach for (tag classes, worldgen key holders, `MapColor`,
+/// `SoundType`): closed over the own `invoke*` sites and `LambdaMetafactory` handles (javap `-v
+/// -p` of the 26.3 server, JDK 25: `hj-scratch/w1220-p1b/capture/clinit_methods.py`, which also
+/// lists what they call in other classes: the key factories, codec builders and DFU, none of
+/// which calls back into these classes). `Noises.<clinit>` runs only `createKey`, so a handler
+/// on `Noises.instantiate` (tectonic) leaves its keys as declared.
+const CLINIT_METHODS: &str = include_str!("clinit_methods_26_3.tsv");
 
-/// The [`DECLARED_METHODS`] classes whose own code constructs them: javap `-c -p` of every
+/// The [`CLINIT_METHODS`] classes whose own code constructs them: javap `-c -p` of every
 /// method of each has `new` of the class itself only in these two (`hj-scratch/w1220-p1b/
 /// capture/reach.py` notes). No other one's `<clinit>` can run a Mixin's merged initializer.
 const SELF_CONSTRUCTING: &[&str] = &[
@@ -824,9 +936,8 @@ fn keeps_with_own_fields(s: &MixinSummary, statics_unshadowed: bool, reach: &Cli
 }
 
 /// What `class`'s `<clinit>` may run of itself: w1220-p3's javap-pinned fact for the block
-/// classes property sources name, else [`PINNED_REACH`], else every method the class declares
-/// (a superset, [`DECLARED_METHODS`]) and construction when its code constructs it
-/// ([`SELF_CONSTRUCTING`]), else nothing known.
+/// classes property sources name, else [`PINNED_REACH`], else the class's [`CLINIT_METHODS`] and
+/// construction when its code constructs it ([`SELF_CONSTRUCTING`]), else nothing known.
 fn clinit_reach(class: &str) -> Option<ClinitReach> {
     if let Some(reach) = crate::hotspot_api::blocks::game_clinit_reach(class) {
         return Some(reach);
@@ -835,7 +946,7 @@ fn clinit_reach(class: &str) -> Option<ClinitReach> {
     {
         return Some(ClinitReach::pinned(methods, *instantiates));
     }
-    let rows: Vec<(&str, &str)> = DECLARED_METHODS
+    let rows: Vec<(&str, &str)> = CLINIT_METHODS
         .lines()
         .filter_map(|line| {
             let mut row = line.split('\t');
@@ -884,6 +995,26 @@ fn point_misses(
     }
 }
 
+/// Whether `member` stores no field but the Mixin's own added ones, and calls no method of the
+/// target or of a superclass that builds `fact`'s value.
+fn keeps_receiver(s: &MixinSummary, member: &MemberSummary, fact: &FieldFact) -> bool {
+    let own_class = |owner: &Owner| match owner {
+        Owner::Target => true,
+        Owner::Class(owner) => {
+            s.targets.iter().any(|t| t == owner)
+                || fact.super_producers.iter().any(|(class, _)| class == owner)
+        }
+    };
+    let e = &member.effects;
+    !e.calls.iter().any(|c| own_class(&c.owner))
+        && e.writes.iter().all(|f| {
+            f.owner == Owner::Target
+                && s.added_fields
+                    .iter()
+                    .any(|(n, d)| *n == f.name && *d == f.descriptor)
+        })
+}
+
 fn injector_static_safe(
     m: &SelectedMixin,
     member: &MemberSummary,
@@ -912,7 +1043,12 @@ fn injector_static_safe(
                 .all(|p| matches!(p, Point::Tail | Point::Return))
     };
     if plain_inject(member, kind) {
-        return !member.effects.reflective() && ((!elsewhere && at_end(member)) || bounded(member));
+        if elsewhere {
+            // In a producer the object is still being built (`BlockPos.<init>`): the handler must
+            // not store one of its fields, named or through an accessor or a method of its class.
+            return bounded(member) && keeps_receiver(&m.summary, member, fact);
+        }
+        return !member.effects.reflective() && (at_end(member) || bounded(member));
     }
     if elsewhere || !bounded(member) {
         return false;
@@ -1180,6 +1316,33 @@ impl StdHost {
                 }
                 false
             }
+        }
+    }
+
+    /// [`Self::game_method_exact`] for a method of a `Properties` builder and every method of the
+    /// builder it runs in turn ([`BUILDER_CALLS`]): a handler on `explosionResistance` changes
+    /// what `strength` leaves behind, one on the constructor what `of` does.
+    pub fn game_builder_exact(&self, r: &MethodRef) -> bool {
+        self.game_method_exact(&r.owner, &r.name, &r.descriptor)
+            && builder_calls(&r.owner, &r.name, &r.descriptor)
+                .iter()
+                .all(|(name, descriptor)| self.game_method_exact(&r.owner, name, descriptor))
+    }
+
+    /// Whether no selected game Mixin on a class `BlockStateProperties.<clinit>` builds its values
+    /// from (the property enums, `Direction$Plane`, ...) may change them: P3's rule for the state
+    /// graphs (`mixed_sources`), here for a direct read of a property static. Worked out once per
+    /// selection. `Absent`: true; `Pending`: false.
+    pub(crate) fn game_property_values_exact(&self) -> bool {
+        match &*self.game_mixins {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => *selection.property_values.get_or_init(|| {
+                crate::hotspot_api::blocks::property_value_classes()
+                    .iter()
+                    .flat_map(|class| selection.on(class))
+                    .all(|m| crate::hotspot_api::blocks::keeps_property_values(&m.summary))
+            }),
         }
     }
 
@@ -2175,6 +2338,300 @@ mod tests {
                 .block_property_builders
                 .contains_key("block-properties#gate")
         );
+    }
+
+    /// One Mixin on `target` (dotted) with `body`, under the imports the handlers below need.
+    fn mixin(name: &str, target: &str, body: &str) -> (String, String) {
+        (
+            format!("demo/{name}.java"),
+            format!(
+                "package demo;\n\
+                 import org.spongepowered.asm.mixin.*;\n\
+                 import org.spongepowered.asm.mixin.gen.Accessor;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 @Mixin(targets = \"{target}\")\n\
+                 {body}\n"
+            ),
+        )
+    }
+
+    /// `strength(F)` runs `strength(FF)`, which runs `destroyTime` and `explosionResistance`; the
+    /// item builder's `food` runs `component`; `of` runs the constructor and `ofFullCopy`
+    /// `ofLegacyCopy`. A handler on the inner method counts the outer one, and nothing else.
+    #[test]
+    fn a_handler_on_a_nested_builder_method_counts_the_method_that_runs_it() {
+        let block = "net.minecraft.world.level.block.state.BlockBehaviour$Properties";
+        let item = "net/minecraft/world/item/Item$Properties";
+        let hook = |name: &str, target: &str, method: &str, at: &str| {
+            mixin(
+                name,
+                target,
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"{at}\"), cancellable = {}) private void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}",
+                    method != "<init>"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("Blast", block, "explosionResistance", "HEAD"),
+            hook("Made", block, "<init>", "TAIL"),
+            hook(
+                "Component",
+                "net.minecraft.world.item.Item$Properties",
+                "component",
+                "HEAD",
+            ),
+        ]) else {
+            return;
+        };
+        let call = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let own = |arguments: &str| format!("({arguments})L{PROPS};");
+        let blast = host(&classes, &[("demo/Blast", PROPS)]);
+        for (name, arguments, exact) in [
+            ("explosionResistance", "F", false),
+            ("strength", "F", false),
+            ("strength", "FF", false),
+            ("instabreak", "", false),
+            ("destroyTime", "F", true),
+            ("noCollision", "", true),
+        ] {
+            assert_eq!(
+                blast.game_builder_exact(&call(PROPS, name, &own(arguments))),
+                exact,
+                "{name}({arguments})"
+            );
+        }
+        assert!(blast.game_builder_exact(&call(PROPS, "of", &own(""))));
+
+        let component = host(&classes, &[("demo/Component", item)]);
+        let food = format!("(Lnet/minecraft/world/food/FoodProperties;)L{item};");
+        assert!(!component.game_builder_exact(&call(item, "food", &food)));
+        assert!(StdHost::new().game_builder_exact(&call(item, "food", &food)));
+    }
+
+    /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and
+    /// `ofFullCopy` also runs `ofLegacyCopy`: a handler on `<init>` or `ofLegacyCopy` counts the
+    /// factory and leaves the builder untracked so later setters count too.
+    #[test]
+    fn a_handler_on_block_properties_factories_or_ctor_counts_them() {
+        let block = "net.minecraft.world.level.block.state.BlockBehaviour$Properties";
+        let hook = |name: &str, method: &str, at: &str| {
+            mixin(
+                name,
+                block,
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"{at}\"), cancellable = {}) private void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}",
+                    method != "<init>"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("Made", "<init>", "TAIL"),
+            hook("LegacyCopy", "ofLegacyCopy", "HEAD"),
+        ]) else {
+            return;
+        };
+        let call = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let own = |arguments: &str| format!("({arguments})L{PROPS};");
+        let copy = own("Lnet/minecraft/world/level/block/state/BlockBehaviour;");
+
+        // A handler on `ofLegacyCopy` counts `ofLegacyCopy` and `ofFullCopy`, not `of`.
+        let legacy = host(&classes, &[("demo/LegacyCopy", PROPS)]);
+        assert!(legacy.game_builder_exact(&call(PROPS, "of", &own(""))));
+        assert!(!legacy.game_builder_exact(&call(PROPS, "ofLegacyCopy", &copy)));
+        assert!(!legacy.game_builder_exact(&call(PROPS, "ofFullCopy", &copy)));
+
+        // The factories: the call is counted once and the builder has no row, so a later setter
+        // on it counts too.
+        let made = [("demo/Made", PROPS)];
+        for (name, descriptor, argument) in [
+            ("of", own(""), None),
+            (
+                "ofLegacyCopy",
+                copy.clone(),
+                Some(Value::Ref(Some("block".into()))),
+            ),
+            ("ofFullCopy", copy, Some(Value::Ref(Some("block".into())))),
+        ] {
+            let factory = call(PROPS, name, &descriptor);
+            let arguments: Vec<Value> = argument.into_iter().collect();
+            let mut deltas = Vec::new();
+            for host in [&mut StdHost::new(), &mut host(&classes, &made)] {
+                let before = host.unknown_host_call_count();
+                let answer = host.invoke(&factory, &arguments).unwrap();
+                deltas.push(host.unknown_host_call_count() - before);
+                let Value::Ref(Some(marker)) = &answer else {
+                    panic!("{name}: {answer:?}");
+                };
+                let tracked = host.block_property_builders.contains_key(marker);
+                assert_eq!(tracked, deltas.len() == 1, "{name}");
+                if !tracked {
+                    let before = host.unknown_host_call_count();
+                    host.invoke_instance(
+                        &call(PROPS, "strength", &own("F")),
+                        &answer,
+                        &[Value::Float(1.0)],
+                    )
+                    .unwrap();
+                    assert!(host.unknown_host_call_count() > before, "{name}");
+                }
+            }
+            assert_eq!(deltas[1], deltas[0] + 1, "{name}");
+        }
+    }
+
+    /// `Noises.<clinit>` runs `createKey` alone (javap): tectonic's handler on `instantiate`
+    /// leaves the keys as declared, one on `createKey` does not.
+    #[test]
+    fn a_handler_on_a_method_clinit_never_runs_keeps_the_keys() {
+        let noises = "net/minecraft/world/level/levelgen/Noises";
+        let body = |name: &str, method: &str| {
+            mixin(
+                name,
+                "net.minecraft.world.level.levelgen.Noises",
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            body("Instantiate", "instantiate"),
+            body("CreateKey", "createKey"),
+        ]) else {
+            return;
+        };
+        let key = "Lnet/minecraft/resources/ResourceKey;";
+        for (name, counted) in [("demo/Instantiate", 0), ("demo/CreateKey", 1)] {
+            let mut host = host(&classes, &[(name, noises)]);
+            assert_eq!(
+                get(&mut host, noises, "CLAY_BANDS_OFFSET", key).1,
+                counted,
+                "{name}"
+            );
+        }
+    }
+
+    /// `MapColor.ICE` and `WATER` were answered before the captured colours, but ask the same
+    /// gate.
+    #[test]
+    fn ice_and_water_count_under_a_mixin_on_map_color() {
+        let Some(classes) = classes(&[]) else {
+            return;
+        };
+        let map_color = "net/minecraft/world/level/material/MapColor";
+        for field in ["ICE", "WATER"] {
+            for (mut host, counted) in [
+                (StdHost::new(), 0),
+                (host(&classes, &[("demo/MutableColor", map_color)]), 1),
+            ] {
+                assert_eq!(
+                    get(&mut host, map_color, field, &format!("L{map_color};")).1,
+                    counted,
+                    "{field}"
+                );
+            }
+        }
+    }
+
+    /// `BlockStateProperties.<clinit>` names each enum property's values with
+    /// `getSerializedName`: a Mixin that overwrites it on one of those enums counts a direct read
+    /// of the property statics and of the aliases copied from them, one that adds a method does
+    /// not.
+    #[test]
+    fn a_mixin_on_a_property_enum_counts_the_property_statics() {
+        let half = "net/minecraft/world/level/block/state/properties/DoubleBlockHalf";
+        let dotted = half.replace('/', ".");
+        let Some(classes) = classes(&[
+            mixin(
+                "Renamed",
+                &dotted,
+                "public class Renamed { @Overwrite public String getSerializedName() { return \"x\"; } }",
+            ),
+            mixin(
+                "Added",
+                &dotted,
+                "public class Added { public int demo$ordinal() { return 1; } }",
+            ),
+        ]) else {
+            return;
+        };
+        let properties = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+        let boolean = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
+        for (name, kept) in [("demo/Added", true), ("demo/Renamed", false)] {
+            let mut host = host(&classes, &[(name, half)]);
+            assert_eq!(host.game_property_values_exact(), kept, "{name}");
+            for owner in [properties, "net/minecraft/world/level/block/WallBlock"] {
+                assert_eq!(
+                    get(&mut host, owner, "WATERLOGGED", boolean).1,
+                    usize::from(!kept),
+                    "{name} {owner}"
+                );
+            }
+        }
+    }
+
+    /// A plain `@Inject` in `BlockPos.<init>` that sets a coordinate through an accessor of
+    /// `Vec3i` changes `BlockPos.ZERO`; one that only reads does not.
+    #[test]
+    fn a_constructor_handler_that_writes_through_an_accessor_counts_zero() {
+        let Some(classes) = classes(&[
+            mixin(
+                "VecAccess",
+                "net.minecraft.core.Vec3i",
+                "public interface VecAccess { @Accessor(\"x\") void demo$x(int x); }",
+            ),
+            mixin(
+                "PosWrite",
+                "net.minecraft.core.BlockPos",
+                "public class PosWrite { @Inject(method = \"<init>(III)V\", at = @At(\"RETURN\")) private void init(int x, int y, int z, CallbackInfo ci) { ((VecAccess) (Object) this).demo$x(7); } }",
+            ),
+            mixin(
+                "PosRead",
+                "net.minecraft.core.BlockPos",
+                "public class PosRead { @Unique private int seen; @Inject(method = \"<init>(III)V\", at = @At(\"RETURN\")) private void init(int x, int y, int z, CallbackInfo ci) { this.seen = x; } }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, kept) in [("demo/PosRead", true), ("demo/PosWrite", false)] {
+            let host = host(&classes, &[(name, BLOCK_POS)]);
+            assert_eq!(
+                host.game_static_exact(BLOCK_POS, "ZERO", "Lnet/minecraft/core/BlockPos;"),
+                kept,
+                "{name}"
+            );
+        }
+    }
+
+    /// `@Implements` merges prefixed methods under names the summary does not give: the Mixin may
+    /// do anything.
+    #[test]
+    fn an_implements_mixin_is_not_followed() {
+        let Some(classes) = classes(&[
+            (
+                "org/spongepowered/asm/mixin/Implements.java".to_owned(),
+                "package org.spongepowered.asm.mixin; public @interface Implements { String[] value(); }"
+                    .to_owned(),
+            ),
+            mixin(
+                "Soft",
+                "net.minecraft.world.level.block.state.BlockBehaviour$Properties",
+                "@Implements(\"x\") public class Soft { @Unique public int demo$size() { return 1; } }",
+            ),
+        ]) else {
+            return;
+        };
+        assert!(!host(&classes, &[("demo/Soft", PROPS)]).game_class_exact(PROPS));
+        assert!(host(&classes, &[("demo/BlockId", PROPS)]).game_class_exact(PROPS));
     }
 
     /// The shapes the 198 pack selects on the two Properties builders (fabric-item-api's

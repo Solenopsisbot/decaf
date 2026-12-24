@@ -2529,6 +2529,19 @@ impl<H: Host> Runtime<'_, H> {
         out
     }
 
+    /// Every loaded jar's Mixin configs, the primary jar's first: the ones
+    /// [`Self::selected_game_mixins`] selects by. For [`crate::plugin_edits`], which asks for each
+    /// Mixin's config plugin.
+    pub(crate) fn mixin_configs(&self) -> Vec<crate::MixinConfig> {
+        let linked = self.linked.mixin_config_sets().iter();
+        self.mixin_index
+            .configs
+            .iter()
+            .chain(linked.flat_map(|set| &set.configs))
+            .cloned()
+            .collect()
+    }
+
     /// Declared vanilla classes of a game handle (using host override when running under
     /// `GameHookHost`, falling back to `game_object::declared_types`).
     pub(crate) fn game_handle_types(&self, key: &str) -> Vec<String> {

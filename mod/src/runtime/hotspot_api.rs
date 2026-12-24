@@ -1790,6 +1790,11 @@ impl HostContext<'_, '_> {
         self.runtime.selected_game_mixins()
     }
 
+    /// w1220-p1b: every loaded jar's Mixin configs, for [`crate::runtime::Selection::plugin_configs`].
+    pub fn mixin_configs(&self) -> Vec<crate::runtime::MixinConfig> {
+        self.runtime.mixin_configs()
+    }
+
     /// Install the same live level, clock and server facts used by game listeners.
     pub fn set_game_event_firing(&mut self, firing: Option<events::EventFiring>) {
         self.runtime.host.set_game_event_firing(firing);

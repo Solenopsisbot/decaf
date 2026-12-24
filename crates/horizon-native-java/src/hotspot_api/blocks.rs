@@ -548,9 +548,21 @@ fn properties_argument(ctor: &MethodRef) -> usize {
 /// selection, P3's `keeps_declared_statics`).
 pub(crate) fn vanilla_static_alias(host: &StdHost, field: &MethodRef) -> Option<Value> {
     let mixed = |class: &str| {
-        !host.pack_mixin_configs(class).is_empty() || !host.game_class_statics_exact(class)
+        !host.pack_mixin_configs(class).is_empty()
+            || !host.game_class_statics_exact(class)
+            || (class == PROPERTIES && !host.game_property_values_exact())
     };
     bases::alias(host, &mixed, field)
+}
+
+/// w1220-p1b: the classes `BlockStateProperties.<clinit>` builds its values from, and whether a
+/// selected Mixin on one keeps them, for the host's selected-Mixin gate (`game_mixin_gate`).
+pub(crate) fn property_value_classes() -> &'static [&'static str] {
+    bases::PROPERTY_VALUE_CLASSES
+}
+
+pub(crate) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummary) -> bool {
+    bases::keeps_property_values(summary)
 }
 
 /// w1220-p1b: [`bases`]' javap-pinned `ClinitReach` for a game class, for the host's

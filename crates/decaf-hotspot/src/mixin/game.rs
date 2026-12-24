@@ -7,18 +7,21 @@
 //!
 //! * [`pend`] before the loader opens: until the selection is read, every gated answer counts;
 //! * [`install`] once `Entrypoints.open` has run Mixin's selection (every config plugin's
-//!   `onLoad`, `getMixins` and `shouldApplyMixin`; `MixinWeaver.start`): the weaver's
-//!   `filtered_game_mixins` (mod → mixin → game targets, the rows `Configs.gameTarget` records
-//!   for left-out and plugin-selected mixins alike) together with the session runtime's own
-//!   selection (w1220-p3's `selected_mixins_targeting` over every jar's configs, the index
-//!   P3's block proofs read). A Mixin either one selects is gated on. The weaver's rows are
-//!   real Mixin's own decision, so they also cover what the runtime index misses (linked
-//!   Mixins, P3 review P1-3; plugin-added ones). Each is summarized from the mods' own jar
-//!   bytes, never from Decaf's shim rewrite of a Fabric API class ([`class_file`]).
+//!   `onLoad` and `getMixins`; `MixinWeaver.start`): the weaver's `filtered_game_mixins` (mod →
+//!   mixin → game targets, the rows `Configs.gameTarget` records for left-out and plugin-added
+//!   mixins alike) together with the session runtime's own selection (w1220-p3's
+//!   `selected_mixins_targeting` over every jar's configs, the index P3's block proofs read). A
+//!   Mixin either one selects is gated on. The weaver's rows are taken before any plugin's
+//!   `shouldApplyMixin`, so they hold at least what real Mixin applies, what the runtime index
+//!   misses included (linked Mixins, P3 review P1-3; plugin-added ones). Each is summarized from
+//!   the mods' own jar bytes, never from Decaf's shim rewrite of a Fabric API class
+//!   ([`class_file`]).
 //!
-//! A selected accessor that hands out a state graph's array (ferritecore's `StateHolderAccess`)
-//! also needs a proof over every class of the launch, not only the Mixins: [`scan_arrays`] reads
-//! them all once, and only when such an accessor is selected.
+//! Two questions need every class of the launch, not only the Mixins: whether anything stores into
+//! the array a selected accessor hands out (ferritecore's `StateHolderAccess`), and whether a
+//! config plugin's `preApply` or `postApply` changes a target itself
+//! (`horizon_native_java::Selection::judge_plugins`), when it passes the target to an
+//! overridable method. [`scan_pack`] reads the classes once for both, and only when one is asked.
 //!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
@@ -26,7 +29,10 @@
 //!
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
-use horizon_native_java::{ClassFile, GameMixins, PackScan, SelectedRow, Selection};
+use horizon_native_java::{
+    ArrayAccessor, ClassFile, GameMixins, MixinConfig, PackScan, PluginConfigs, PluginEdit,
+    SelectedRow, Selection,
+};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
 use serde_json::Value;
@@ -51,11 +57,12 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
             // No real Mixin in this launch (no config rows): nothing is selected.
             None => Vec::new(),
         };
-        let runtime = crate::bridge::try_with(|s| s.backend.model_context().selected_game_mixins())
-            .map_err(|e| format!("runtime selection: {e:?}"))?;
-        let mut selection = build(env, rows, &runtime)?;
-        scan_arrays(&mut selection, paths);
-        Ok(selection)
+        let (runtime, configs) = crate::bridge::try_with(|s| {
+            let context = s.backend.model_context();
+            (context.selected_game_mixins(), context.mixin_configs())
+        })
+        .map_err(|e| format!("runtime selection: {e:?}"))?;
+        build(env, rows, &runtime, &configs, paths)
     })();
     let result = selection.and_then(|selection| {
         crate::bridge::try_with(|s| {
@@ -136,8 +143,10 @@ impl<'e, 'j> Classes<'e, 'j> {
         }
     }
 
-    /// `name` (internal), read on first use; `None` when no mod jar has it (or a read
-    /// failed, which [`Self::error`] then reports and [`build`] fails on).
+    /// `name` (internal), read on first use; `None` when no mod jar has it or its bytes cannot be
+    /// read or parsed: the summaries that asked are then incomplete and their gates stay closed.
+    /// ([`class_file`] has no error of its own today; one would fail [`build`] through
+    /// [`Self::error`].)
     fn get(&self, name: &str) -> Option<&ClassFile> {
         if let Some(file) = self.files.borrow().get(name) {
             return self.pin(file);
@@ -171,20 +180,20 @@ impl<'e, 'j> Classes<'e, 'j> {
 /// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for
 /// from the mods' own jars ([`class_file`]): the bytes real Fabric weaves and runs. Neither the
 /// session runtime's copy nor the loader's resource (both can be Decaf's shim rewrite). A
-/// class no mod jar has stays unresolved, and the gates on it stay closed. One line reports
-/// the work, for the launch timing.
+/// class no mod jar has stays unresolved, and the gates on it stay closed. Then settle the two
+/// questions that need the whole pack (module docs), each Mixin's config plugins from `configs`.
+/// One line reports the work, for the launch timing.
 fn build(
     env: &mut JNIEnv,
     rows: Vec<SelectedRow>,
     runtime: &BTreeMap<String, BTreeSet<String>>,
+    configs: &[MixinConfig],
+    paths: &[String],
 ) -> Result<Selection, String> {
     let started = std::time::Instant::now();
     let classes = Classes::new(env);
     let lookup = |name: &str| classes.get(name);
-    let selection = Selection::build(rows, runtime, &lookup);
-    if let Some(error) = classes.error.borrow_mut().take() {
-        return Err(error);
-    }
+    let mut selection = Selection::build(rows, runtime, &lookup);
     eprintln!(
         "decaf: game mixin gate: {} mixins summarized from {} classes, {} ms ({} ms reading)",
         selection.mixin_count(),
@@ -192,30 +201,39 @@ fn build(
         started.elapsed().as_millis(),
         classes.read_time.get().as_millis()
     );
+    let accessors = selection.array_accessors();
+    let plugins = selection.plugin_configs(configs, &lookup);
+    let scan = scan_pack(&accessors, &plugins, paths);
+    if !accessors.is_empty() {
+        report_arrays(&mut selection, &accessors, &scan);
+    }
+    report_plugins(&selection.judge_plugins(&plugins, &lookup, &scan));
+    if let Some(error) = classes.error.borrow_mut().take() {
+        return Err(error);
+    }
     Ok(selection)
 }
 
-/// Prove that nothing in the launch stores into the arrays the selected state-graph accessors
-/// hand out (`horizon_native_java::array_alias`), from every class of every jar in `paths`: the
-/// jars the loader reads mod classes from, Fabric API's and the libraries' included, so no
-/// package is left out. An accessor it cannot prove keeps every block's graph counted. One line
-/// reports the work, and why each unproved accessor is.
-fn scan_arrays(selection: &mut Selection, paths: &[String]) {
-    let accessors = selection.array_accessors();
-    if accessors.is_empty() {
-        return;
-    }
+/// Every class of every jar in `paths` that can name an array one of `accessors` hands out or a
+/// method the `plugins` pass a target to: the jars the loader reads mod classes from, Fabric
+/// API's and the libraries' included, so no package is left out. Reads nothing when neither
+/// asks. One line reports the work.
+fn scan_pack(accessors: &[ArrayAccessor], plugins: &PluginConfigs, paths: &[String]) -> PackScan {
     let started = std::time::Instant::now();
     let arrays: BTreeSet<String> = accessors
         .iter()
         .filter_map(|a| a.array().map(str::to_owned))
         .collect();
+    let empty = || PackScan::new(arrays.iter().cloned()).watch(plugins.watched());
+    if accessors.is_empty() && plugins.watched().next().is_none() {
+        return empty();
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let whole = std::sync::Mutex::new(PackScan::new(arrays.iter().cloned()));
+    let whole = std::sync::Mutex::new(empty());
     let worker = || {
-        let mut scan = PackScan::new(arrays.iter().cloned());
+        let mut scan = empty();
         while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            if let Err(error) = scan_jar(&mut scan, path) {
+            if let Err(error) = scan_jar(&mut scan, path, paths) {
                 scan.fail(format!("{path}: {error}"));
             }
         }
@@ -233,14 +251,23 @@ fn scan_arrays(selection: &mut Selection, paths: &[String]) {
         worker();
     });
     let whole = whole.into_inner().unwrap_or_else(|p| p.into_inner());
-    let unproved = selection.prove_arrays(&whole);
     eprintln!(
-        "decaf: game mixin gate: {} of {} state arrays accessors hand out are never stored into \
-         ({} classes, {} ms)",
-        accessors.len() - unproved.len(),
-        accessors.len(),
+        "decaf: game mixin gate: {} classes scanned, {} ms",
         whole.classes_seen(),
         started.elapsed().as_millis()
+    );
+    whole
+}
+
+/// Prove that nothing in the launch stores into the arrays the selected state-graph accessors
+/// hand out (`horizon_native_java::array_alias`). An accessor it cannot prove keeps every block's
+/// graph counted. One line says how many are proved, and one why each other one is not.
+fn report_arrays(selection: &mut Selection, accessors: &[ArrayAccessor], scan: &PackScan) {
+    let unproved = selection.prove_arrays(scan);
+    eprintln!(
+        "decaf: game mixin gate: {} of {} state arrays accessors hand out are never stored into",
+        accessors.len() - unproved.len(),
+        accessors.len()
     );
     for (accessor, why) in unproved {
         eprintln!(
@@ -250,8 +277,29 @@ fn scan_arrays(selection: &mut Selection, paths: &[String]) {
     }
 }
 
-/// Add every class of the jar at `path` to `scan`.
-fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
+/// One line per config plugin that may change a target itself, with the first Mixin it does it
+/// under and why.
+fn report_plugins(edits: &[PluginEdit]) {
+    let mut seen: BTreeMap<&Option<String>, (usize, &PluginEdit)> = BTreeMap::new();
+    for edit in edits {
+        seen.entry(&edit.plugin).or_insert((0, edit)).0 += 1;
+    }
+    for (plugin, (count, first)) in seen {
+        eprintln!(
+            "decaf: game mixin gate: {} may change {count} game targets itself, first {} under {}: \
+             {}",
+            plugin.as_deref().unwrap_or("an unknown config's plugin"),
+            first.target,
+            first.mixin,
+            first.why
+        );
+    }
+}
+
+/// Add every class of the jar at `path` to `scan`. A jar its manifest's `Class-Path` names is one
+/// the loader also reads classes from (`JarIndex`): one that exists and is not in `paths` is an
+/// error, since nothing scans it.
+fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<(), String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
@@ -259,6 +307,17 @@ fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
     for index in 0..jar.len() {
         let mut entry = jar.by_index(index).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+            bytes.clear();
+            entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            for other in class_path(&bytes) {
+                let other = std::path::Path::new(path).with_file_name(&other);
+                if other.exists() && !paths.iter().any(|p| std::path::Path::new(p) == other) {
+                    return Err(format!("class path jar {} is not scanned", other.display()));
+                }
+            }
+            continue;
+        }
         if !name.ends_with(".class") {
             continue;
         }
@@ -267,6 +326,20 @@ fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
         scan.add(&name, &bytes);
     }
     Ok(())
+}
+
+/// The entries of a manifest's `Class-Path`, its continuation lines joined (JAR File
+/// Specification: a line over 72 bytes goes on in the next one after a space).
+fn class_path(manifest: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(manifest)
+        .replace("\r\n", "\n")
+        .replace("\n ", "");
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Class-Path"))
+        .flat_map(|(_, value)| value.split_whitespace())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The bytes of `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.
@@ -333,8 +406,56 @@ fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String>
 
 #[cfg(test)]
 mod tests {
-    use super::rows;
+    use super::{class_path, rows, scan_jar};
+    use horizon_native_java::PackScan;
     use serde_json::json;
+
+    /// Every `*_26_3` table and pinned reach the host's gated answers read describes one game
+    /// version. Launching another needs them recaptured (`CAPTURED_GAME_VERSION`'s docs).
+    #[test]
+    fn the_captured_tables_are_the_launched_game_versions() {
+        assert_eq!(
+            horizon_native_java::CAPTURED_GAME_VERSION,
+            crate::loader::real::MINECRAFT
+        );
+    }
+
+    #[test]
+    fn class_path_entries_are_read_across_continuation_lines() {
+        let manifest = b"Manifest-Version: 1.0\r\nClass-Path: one.jar tw\r\n o.jar\r\n  three.jar\r\nMain-Class: X\r\n";
+        assert_eq!(class_path(manifest), ["one.jar", "two.jar", "three.jar"]);
+        assert!(class_path(b"Manifest-Version: 1.0\n").is_empty());
+    }
+
+    /// The loader reads classes from a jar the manifest names; the pack scan must not miss one.
+    /// Most names are a build's leftovers with no file behind them.
+    #[test]
+    fn a_class_path_jar_nothing_scans_is_an_error() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("decaf-class-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod.jar");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(
+            "META-INF/MANIFEST.MF",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"Manifest-Version: 1.0\nClass-Path: gone.jar helper.jar\n")
+            .unwrap();
+        zip.finish().unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let helper = dir.join("helper.jar");
+        let scan = |paths: &[String]| scan_jar(&mut PackScan::new([]), &path, paths);
+        let _ = std::fs::remove_file(&helper);
+        assert_eq!(scan(std::slice::from_ref(&path)), Ok(()));
+        std::fs::write(&helper, b"").unwrap();
+        let error = scan(std::slice::from_ref(&path)).unwrap_err();
+        assert!(error.contains("helper.jar is not scanned"), "{error}");
+        let both = [path.clone(), helper.to_str().unwrap().to_owned()];
+        assert_eq!(scan(&both), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rows_read_the_weavers_game_mixins_with_internal_names() {
