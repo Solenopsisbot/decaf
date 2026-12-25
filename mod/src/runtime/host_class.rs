@@ -94,7 +94,13 @@ pub(crate) fn table_is_interface(name: &str) -> Option<bool> {
     if is_primitive(name) || name.starts_with('[') {
         return Some(false);
     }
-    crate::runtime::jdk_closure::class(name).map(|row| row.is_interface)
+    if let Some(row) = crate::runtime::jdk_closure::class(name) {
+        return Some(row.is_interface);
+    }
+    // The generated `object_members` rows list every public non-interface
+    // class of each exported package, so a row proves the class is not an
+    // interface even when the smaller hierarchy table has no entry.
+    crate::runtime::jdk_closure::object_members(name).map(|_| false)
 }
 
 /// The `Class` handle `value` is: its name ([`class_name`]).

@@ -69,7 +69,228 @@ fn npe(message: Option<&str>) -> NativeError {
     }
 }
 
+/// `NoSuchMethodException` for a reserved method name rejected by Java's
+/// `Lookup.checkMethodName` before member resolution.
+fn illegal_lookup_name(name: &str) -> NativeError {
+    NativeError::UncaughtException {
+        class: "java/lang/NoSuchMethodException".into(),
+        message: Some(format!("illegal method name: {name}")),
+        frame: None,
+    }
+}
+
+/// The invocation kind Java's `NoSuchMethodException` names: static lookups
+/// use `invokeStatic`; virtual lookups use `invokeInterface` only when the
+/// owner is known to be an interface.
+fn lookup_kind(wanted_static: bool, interface: Option<bool>) -> Option<&'static str> {
+    if wanted_static {
+        return Some("Static");
+    }
+    match interface {
+        Some(true) => Some("Interface"),
+        Some(false) => Some("Virtual"),
+        None => None,
+    }
+}
+
+/// The Java 25 `NoSuchMethodException` message for a definite lookup miss,
+/// including the method type and invocation kind. `None` when the message
+/// cannot be produced exactly (for example a nested jar class whose simple
+/// name is not readable here); callers count the lookup instead.
+fn no_such_lookup_method(
+    class: &str,
+    name: &str,
+    descriptor: &str,
+    kind: &str,
+) -> Option<NativeError> {
+    lookup_method_failure(
+        "java/lang/NoSuchMethodException",
+        class,
+        name,
+        descriptor,
+        kind,
+    )
+}
+
+/// The Java 25 `IllegalAccessException` for a lookup that resolves to a member
+/// of the wrong kind (a static/virtual mismatch or an `Object` instance method
+/// found by `findStatic`). Its message uses the same "no such method" text as
+/// the `NoSuchMethodException` miss.
+fn illegal_access_lookup_method(
+    class: &str,
+    name: &str,
+    descriptor: &str,
+    kind: &str,
+) -> Option<NativeError> {
+    lookup_method_failure(
+        "java/lang/IllegalAccessException",
+        class,
+        name,
+        descriptor,
+        kind,
+    )
+}
+
+fn lookup_method_failure(
+    error_class: &str,
+    class: &str,
+    name: &str,
+    descriptor: &str,
+    kind: &str,
+) -> Option<NativeError> {
+    let signature = host_invoke::method_type_text(descriptor)?;
+    Some(NativeError::UncaughtException {
+        class: error_class.into(),
+        message: Some(format!(
+            "no such method: {}.{name}{signature}/invoke{kind}",
+            class.replace('/', ".")
+        )),
+        frame: None,
+    })
+}
+
+/// The Java 25 `NoSuchMethodException` message for a definite constructor
+/// miss, including the constructor type and invocation kind.
+fn no_such_constructor(class: &str, descriptor: &str) -> Option<NativeError> {
+    let signature = host_invoke::method_type_text(descriptor)?;
+    Some(NativeError::UncaughtException {
+        class: "java/lang/NoSuchMethodException".into(),
+        message: Some(format!(
+            "no such constructor: {}.<init>{signature}/newInvokeSpecial",
+            class.replace('/', ".")
+        )),
+        frame: None,
+    })
+}
+
+/// `java.lang.Object`'s 12 declared methods (JDK 25), as `(name, descriptor)`.
+/// A virtual miss on a held class whose lookup type is one of these can resolve
+/// on `Object`; a miss on any other name cannot.
+const OBJECT_DECLARED_METHODS: &[(&str, &str)] = &[
+    ("equals", "(Ljava/lang/Object;)Z"),
+    ("toString", "()Ljava/lang/String;"),
+    ("hashCode", "()I"),
+    ("getClass", "()Ljava/lang/Class;"),
+    ("notify", "()V"),
+    ("notifyAll", "()V"),
+    ("wait", "()V"),
+    ("wait", "(J)V"),
+    ("wait", "(JI)V"),
+    ("clone", "()Ljava/lang/Object;"),
+    ("finalize", "()V"),
+    ("wait0", "(J)V"),
+];
+
 impl<H: Host> Runtime<'_, H> {
+    /// Whether a lookup that misses on this held class would continue into a
+    /// supertype or superinterface that is not held, or declares a matching
+    /// method of its own (so the miss is not certain). Superinterfaces matter
+    /// for both lookup kinds: static methods are not inherited from them, but
+    /// a superinterface's non-static method still resolves during `findStatic`
+    /// (and is rejected as the wrong kind), so an unheld superinterface may
+    /// declare one.
+    fn has_unheld_supertype(
+        &self,
+        file: &crate::runtime::ClassFile,
+        wanted_static: bool,
+        method_name: &str,
+        descriptor: &str,
+    ) -> bool {
+        let mut pending: Vec<String> = Vec::new();
+        if !file.super_name.is_empty() {
+            pending.push(file.super_name.clone());
+        }
+        pending.extend(file.interfaces().iter().cloned());
+        let mut seen = std::collections::HashSet::new();
+        while let Some(super_name) = pending.pop() {
+            if !seen.insert(super_name.clone()) {
+                continue;
+            }
+            if let Some(parent) = self.class(&super_name) {
+                let parent_is_interface = crate::runtime::jdk_model::class_access_flags(parent)
+                    .is_some_and(|flags| flags & 0x0200 != 0);
+                // A method declared on a held supertype may be the answer; the
+                // bounded runtime cannot build that inherited handle, so count.
+                // Static and private interface methods are not inherited.
+                if parent.methods.iter().any(|method| {
+                    method.name == method_name
+                        && method.descriptor == descriptor
+                        && (!parent_is_interface
+                            || (!method.is_static() && method.access & 0x0002 == 0))
+                }) {
+                    return true;
+                }
+                if !parent.super_name.is_empty() {
+                    pending.push(parent.super_name.clone());
+                }
+                pending.extend(parent.interfaces().iter().cloned());
+            } else if super_name == "java/lang/Object" {
+                // Object has no static methods. Its declared instance methods
+                // are handled as the wrong kind by findStatic; for virtual
+                // lookups they are the only names that can make the miss
+                // uncertain. An interface owner resolves only Object's public
+                // methods: protected clone/finalize and private wait0 are a
+                // plain miss, not an uncertain inherited lookup.
+                let interface = crate::runtime::jdk_model::class_access_flags(file)
+                    .is_some_and(|flags| flags & 0x0200 != 0);
+                if !wanted_static
+                    && OBJECT_DECLARED_METHODS.iter().any(|(name, desc)| {
+                        *name == method_name
+                            && *desc == descriptor
+                            && (!interface
+                                || !matches!(method_name, "clone" | "finalize" | "wait0"))
+                    })
+                {
+                    return true;
+                }
+            } else {
+                // Any other supertype is not held, including host-modelled JDK
+                // and game types whose class files are not in this jar.
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `Lookup` can definitely access `class`: a primitive type, a
+    /// held class with `ACC_PUBLIC`, or an unheld JDK class proven public and
+    /// exported. The generated `object_members` table holds every public
+    /// non-interface class of an exported package; the explicit interface rows
+    /// are all public exported interfaces. Any other class (a package-private
+    /// JDK type, a game or library type) is not proven accessible, so callers
+    /// count instead of guessing an error.
+    fn lookup_target_is_accessible(&self, class: &str) -> bool {
+        if crate::runtime::host_class::is_primitive(class) {
+            return true;
+        }
+        if let Some(file) = self.class(class) {
+            return crate::runtime::jdk_model::class_access_flags(file)
+                .is_some_and(|flags| flags & 0x0001 != 0);
+        }
+        crate::runtime::jdk_closure::object_members(class).is_some()
+            || crate::runtime::jdk_closure::class(class).is_some_and(|row| row.is_interface)
+    }
+
+    /// Whether a full-privilege lookup recorded on one held class can reach
+    /// `class` through package access: a different class in the same runtime
+    /// package (both held in this jar) is accessible through the lookup's
+    /// `PACKAGE` mode, even when it is not the recorded lookup target.
+    fn lookup_package_target_is_accessible(&self, value: &Value, class: &str) -> bool {
+        let Some(target) = host_invoke::lookup_class(value) else {
+            return false;
+        };
+        if self.class(class).is_none() || self.class(&target).is_none() {
+            return false;
+        }
+        match (target.rsplit_once('/'), class.rsplit_once('/')) {
+            (Some((target_package, _)), Some((class_package, _))) => {
+                target_package == class_package
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// The proxy and method-handle calls this module answers, or `None`.
     pub(super) fn invoke_reflect_proxy(
         &mut self,
@@ -516,91 +737,211 @@ impl<H: Host> Runtime<'_, H> {
             // method the model holds becomes a handle; anything else is the
             // JDK's `NoSuchMethodException` (a caller probing `valueOf` on a
             // JDK type takes its fallback), since the bounded runtime cannot
-            // bind a JDK method to a handle.
+            // bind a JDK method to a handle. A library type the runtime holds
+            // no class file for (not a host-modelled type) has no method table
+            // here, so the lookup is counted instead of reporting a miss.
             (
                 "java/lang/invoke/MethodHandles$Lookup",
                 "findStatic" | "findVirtual",
                 "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
             ) => {
-                let class = args
-                    .first()
-                    .and_then(crate::runtime::host_class::class_name)
-                    .map(str::to_owned);
-                let name = args.get(1).and_then(expect_ref).cloned();
-                let (Some(class), Some(name)) = (class, name) else {
+                // `checkSymbolicClass(refc)` runs first: a null class is a
+                // NullPointerException, and an opaque operand is counted.
+                let class = match args.first() {
+                    Some(Value::Ref(None)) | None => return Err(npe(None)),
+                    Some(value) => match crate::runtime::host_class::class_name(value) {
+                        Some(class) => class.replace('.', "/"),
+                        None => return self.host.unknown_operand_call(r).map(Some),
+                    },
+                };
+                // When the lookup modes or the target class are not proven
+                // accessible, count the lookup instead of guessing
+                // NullPointerException/NoSuchMethod; this check runs before
+                // the MethodType and name checks.
+                let lookup_mode = receiver.and_then(host_invoke::lookup_mode);
+                let target_accessible = self.lookup_target_is_accessible(&class)
+                    || (lookup_mode == Some("full")
+                        && receiver.is_some_and(|value| {
+                            host_invoke::lookup_has_target(value, &class)
+                                || self.lookup_package_target_is_accessible(value, &class)
+                        }));
+                if !matches!(lookup_mode, Some("public" | "full")) || !target_accessible {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
+                // `Objects.requireNonNull(type)` runs before the method name
+                // is inspected; a null type is a NullPointerException.
+                let Some(type_value) = args.get(2) else {
                     return Err(npe(None));
                 };
-                let class = class.replace('.', "/");
+                if matches!(type_value, Value::Ref(None)) {
+                    return Err(npe(None));
+                }
+                let Some(descriptor) = host_invoke::method_type_of(type_value).map(str::to_owned)
+                else {
+                    // A non-null type we cannot read (an opaque operand): count.
+                    return self.host.unknown_operand_call(r).map(Some);
+                };
+                // `checkMethodName`: a null name is a NullPointerException and
+                // a reserved `<...>` name a NoSuchMethodException; an opaque
+                // operand is counted.
+                let name = match args.get(1) {
+                    Some(Value::Ref(None)) | None => return Err(npe(None)),
+                    Some(value) => match expect_ref(value) {
+                        Some(name) => name.clone(),
+                        None => return self.host.unknown_operand_call(r).map(Some),
+                    },
+                };
+                if name.starts_with('<') {
+                    // `Lookup.checkMethodName` rejects reserved names such as
+                    // `<init>` and `<clinit>` before member resolution.
+                    return Err(illegal_lookup_name(&name));
+                }
                 let wanted_static = r.name == "findStatic";
-                let descriptor = args
-                    .get(2)
-                    .and_then(host_invoke::method_type_of)
-                    .map(str::to_owned);
-                let found = self.class(&class).and_then(|file| {
-                    file.methods
-                        .iter()
-                        .find(|method| {
-                            method.name == name
-                                && method.is_static() == wanted_static
-                                && descriptor
-                                    .as_deref()
-                                    .is_none_or(|descriptor| method.descriptor == descriptor)
-                        })
-                        .map(|method| method.descriptor.clone())
-                });
-                let kind = if wanted_static { "static" } else { "virtual" };
-                match found {
-                    Some(descriptor) => Ok(method_handles::direct_handle(
-                        kind,
+                let Some(file) = self.class(&class) else {
+                    if !self.host.models_class(&class) {
+                        // A library type (including primitives and arrays)
+                        // whose method table the model does not hold: count
+                        // the lookup rather than guess Java's answer.
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
+                    let Some(kind) =
+                        lookup_kind(wanted_static, crate::runtime::host_class::table_is_interface(&class))
+                    else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    return no_such_lookup_method(&class, &name, &descriptor, kind)
+                        .map(Err)
+                        .unwrap_or_else(|| self.host.unknown_operand_call(r).map(Some));
+                };
+                let interface =
+                    crate::runtime::jdk_model::class_access_flags(file).map(|flags| flags & 0x0200 != 0);
+                let mut matching = false;
+                let mut wrong_kind = false;
+                for method in &file.methods {
+                    if method.name == name && method.descriptor == descriptor {
+                        if method.is_static() == wanted_static {
+                            matching = true;
+                            break;
+                        }
+                        wrong_kind = true;
+                    }
+                }
+                if matching {
+                    return Ok(method_handles::direct_handle(
+                        if wanted_static { "static" } else { "virtual" },
                         &class,
                         &name,
                         &descriptor,
-                    )),
-                    None => Err(NativeError::UncaughtException {
-                        class: "java/lang/NoSuchMethodException".into(),
-                        message: Some(format!(
-                            "no such method: {}.{name}",
-                            class.replace('/', ".")
-                        )),
-                        frame: None,
-                    }),
+                    ));
                 }
+                // Java resolves the same-class member and rejects its kind
+                // with IllegalAccessException carrying the "no such method"
+                // text. `Object`'s instance methods do the same on findStatic,
+                // but an interface owner only resolves Object's public methods:
+                // protected clone/finalize and private wait0 are a plain miss
+                // (NoSuchMethodException).
+                let object_method_on_static = wanted_static
+                    && OBJECT_DECLARED_METHODS
+                        .iter()
+                        .any(|(object_name, object_desc)| {
+                            *object_name == name && *object_desc == descriptor
+                        })
+                    && (interface != Some(true)
+                        || !matches!(name.as_str(), "clone" | "finalize" | "wait0"));
+                if wrong_kind || object_method_on_static {
+                    let Some(kind) = lookup_kind(wanted_static, interface) else {
+                        return self.host.unknown_operand_call(r).map(Some);
+                    };
+                    return illegal_access_lookup_method(&class, &name, &descriptor, kind)
+                        .map(Err)
+                        .unwrap_or_else(|| self.host.unknown_operand_call(r).map(Some));
+                }
+                if self.has_unheld_supertype(file, wanted_static, &name, &descriptor) {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
+                let Some(kind) = lookup_kind(wanted_static, interface) else {
+                    return self.host.unknown_operand_call(r).map(Some);
+                };
+                no_such_lookup_method(&class, &name, &descriptor, kind)
+                    .map(Err)
+                    .unwrap_or_else(|| self.host.unknown_operand_call(r).map(Some))
             }
             (
                 "java/lang/invoke/MethodHandles$Lookup",
                 "findConstructor",
                 "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
             ) => {
-                let Some(class) = args
-                    .first()
-                    .and_then(crate::runtime::host_class::class_name)
-                    .map(|c| c.replace('.', "/"))
-                else {
-                    return Err(npe(None));
+                // A null class is a NullPointerException; an opaque operand is
+                // counted instead of guessed.
+                let class = match args.first() {
+                    Some(Value::Ref(None)) | None => return Err(npe(None)),
+                    Some(value) => match crate::runtime::host_class::class_name(value) {
+                        Some(class) => class.replace('.', "/"),
+                        None => return self.host.unknown_operand_call(r).map(Some),
+                    },
                 };
-                // A constructor's type returns `void`; the descriptor matches
-                // `<init>` exactly.
-                let descriptor = args
+                // Java 25 rejects an array owner before inspecting the
+                // method type, so `findConstructor(String[].class, null)` is a
+                // NoSuchMethodException rather than a NullPointerException.
+                if class.starts_with('[') {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NoSuchMethodException".into(),
+                        message: Some(format!(
+                            "no constructor for array class: {}",
+                            class.replace('/', ".")
+                        )),
+                        frame: None,
+                    });
+                }
+                // Accessibility runs before inspecting the MethodType. Count
+                // when the lookup modes or target class are not proven
+                // accessible, instead of guessing NullPointerException or a
+                // definite constructor miss.
+                let lookup_mode = receiver.and_then(host_invoke::lookup_mode);
+                let target_accessible = self.lookup_target_is_accessible(&class)
+                    || (lookup_mode == Some("full")
+                        && receiver.is_some_and(|value| {
+                            host_invoke::lookup_has_target(value, &class)
+                                || self.lookup_package_target_is_accessible(value, &class)
+                        }));
+                if !matches!(lookup_mode, Some("public" | "full")) || !target_accessible {
+                    return self.host.unknown_operand_call(r).map(Some);
+                }
+                // A null constructor type is a NullPointerException before any
+                // class or name check.
+                if matches!(args.get(1), Some(Value::Ref(None))) {
+                    return Err(npe(None));
+                }
+                let Some(descriptor) = args
                     .get(1)
                     .and_then(host_invoke::method_type_of)
-                    .map(str::to_owned);
-                let found = descriptor.as_deref().is_some_and(|descriptor| {
-                    self.class(&class)
-                        .is_some_and(|file| file.method("<init>", descriptor).is_some())
-                });
-                match (found, descriptor) {
-                    (true, Some(descriptor)) => Ok(method_handles::direct_handle(
+                    .map(str::to_owned)
+                else {
+                    return self.host.unknown_operand_call(r).map(Some);
+                };
+                let Some(file) = self.class(&class) else {
+                    if !self.host.models_class(&class) {
+                        // A primitive type or library type whose constructor
+                        // table the model does not hold: count the lookup.
+                        // (Arrays already returned above.)
+                        return self.host.unknown_operand_call(r).map(Some);
+                    }
+                    return no_such_constructor(&class, &descriptor)
+                        .map(Err)
+                        .unwrap_or_else(|| self.host.unknown_operand_call(r).map(Some));
+                };
+                let found = file.method("<init>", &descriptor).is_some();
+                if found {
+                    return Ok(method_handles::direct_handle(
                         "new",
                         &class,
                         "<init>",
                         &descriptor,
-                    )),
-                    _ => Err(NativeError::UncaughtException {
-                        class: "java/lang/NoSuchMethodException".into(),
-                        message: Some(format!("no such constructor: {}", class.replace('/', "."))),
-                        frame: None,
-                    }),
+                    ));
                 }
+                no_such_constructor(&class, &descriptor)
+                    .map(Err)
+                    .unwrap_or_else(|| self.host.unknown_operand_call(r).map(Some))
             }
             // `MethodType.methodType(rtype, ptypes...)` as its descriptor, so a
             // lookup can match a method exactly.
