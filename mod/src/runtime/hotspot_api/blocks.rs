@@ -592,7 +592,7 @@ impl HostContext<'_, '_> {
             if selected.is_empty() {
                 return self.runtime.mixin_woven_into(class);
             }
-            let lookup = |name: &str| self.runtime.class(name);
+            let lookup = |name: &str| self.runtime.mixin_class(name);
             // What the class's <clinit> runs of itself: pinned for the game
             // classes property sources name, every declared method for a
             // class Decaf holds, and no fact (any Mixin mixes) otherwise.
@@ -612,23 +612,35 @@ impl HostContext<'_, '_> {
         }
     }
 
+    /// Whether a Mixin on a single [`bases::PROPERTY_VALUE_CLASSES`] class may
+    /// change the values BlockStateProperties or `EnumProperty` builds from it.
+    pub(super) fn property_value_class_mixed(&self, class: &str) -> bool {
+        if !self.runtime.host.pack_mixin_configs(class).is_empty() {
+            return true;
+        }
+        let Some(selected) = self.judged_mixins(class) else {
+            return true;
+        };
+        let lookup = |name: &str| self.runtime.mixin_class(name);
+        let method_exact = |owner: &str, name: &str, desc: &str| {
+            self.runtime.host.game_method_exact(owner, name, desc)
+        };
+        // An index entry with no class Mixin behind it is not readable here.
+        (selected.is_empty() && self.runtime.mixin_woven_into(class))
+            || selected.iter().any(|mixin| {
+                !bases::keeps_property_values(
+                    &crate::runtime::mixin_handlers::summarize(mixin, &lookup),
+                    &method_exact,
+                )
+            })
+    }
+
     /// Whether a Mixin on a class BlockStateProperties builds its values from
     /// ([`bases::PROPERTY_VALUE_CLASSES`]) may change those values.
     fn property_values_mixed(&self) -> bool {
-        let lookup = |name: &str| self.runtime.class(name);
-        bases::PROPERTY_VALUE_CLASSES.iter().any(|&class| {
-            if !self.runtime.host.pack_mixin_configs(class).is_empty() {
-                return true;
-            }
-            let Some(selected) = self.judged_mixins(class) else {
-                return true;
-            };
-            // An index entry with no class Mixin behind it is not readable here.
-            (selected.is_empty() && self.runtime.mixin_woven_into(class))
-                || selected.iter().any(|mixin| {
-                    !bases::keeps_property_values(&crate::runtime::mixin_handlers::summarize(mixin, &lookup))
-                })
-        })
+        bases::PROPERTY_VALUE_CLASSES
+            .iter()
+            .any(|&class| self.property_value_class_mixed(class))
     }
 
     pub fn block_declaration(

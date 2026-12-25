@@ -330,12 +330,17 @@ const PROPERTY_VALUE_METHODS: &[&str] = &[
 /// values BlockStateProperties builds as the game's own: a readable summary
 /// with no `@Mutable` and no accessor setter; no handler, overwrite or merged
 /// method that may select one of [`PROPERTY_VALUE_METHODS`] (an unresolved
-/// selector may); its own initializers complete and non-reflective; and no
-/// member storing a field of the target (other than one the Mixin adds) or
-/// an array element read from one. A Lithium-style overwrite of an
-/// unrelated method (`getOpposite`) keeps them.
-pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummary) -> bool {
-    use crate::mixin_handlers::{FieldKey, Owner, Role};
+/// selector may), except a non-cancellable `RETURN`/`TAIL` `@Inject` on
+/// `<init>` that caches pure `Vec3i` getter values into the Mixin's own added
+/// fields (lithium's `fast_blockpos/DirectionMixin`); its own initializers
+/// complete and non-reflective; and no member storing a field of the target
+/// (other than one the Mixin adds) or an array element read from one. A
+/// Lithium-style overwrite of an unrelated method (`getOpposite`) keeps them.
+pub(super) fn keeps_property_values(
+    summary: &crate::mixin_handlers::MixinSummary,
+    method_exact: &dyn Fn(&str, &str, &str) -> bool,
+) -> bool {
+    use crate::mixin_handlers::{FieldKey, Owner, Point, Role, Selector};
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
@@ -345,6 +350,44 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
             .iter()
             .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
         Owner::Class(owner) => summary.targets.contains(owner),
+    };
+    let safe_init_cache = |member: &crate::mixin_handlers::MemberSummary| {
+        let Role::Injector(kind) = &member.role else {
+            return false;
+        };
+        let effects = &member.effects;
+        crate::game_mixin_gate::plain_inject(member, kind)
+            && !member.selectors.is_empty()
+            && member
+                .selectors
+                .iter()
+                .all(|s| matches!(s, Selector::Exact { name, .. } if name == "<init>"))
+            && !member.points.is_empty()
+            && member
+                .points
+                .iter()
+                .all(|p| matches!(p, Point::Return | Point::Tail))
+            && effects.complete()
+            && effects.initializes.is_empty()
+            && !effects.reflective()
+            && !effects.array_stores
+            && effects.instances.is_empty()
+            && effects
+                .writes
+                .iter()
+                .all(|f| matches!(&f.owner, Owner::Target) && !target_field(f))
+            && !effects.reads.iter().any(target_field)
+            && effects.calls.iter().all(|call| {
+                // javap 26.3: `Vec3i.getX/getY/getZ()I` are pure field reads;
+                // lithium's `math/fast_blockpos/DirectionMixin` caches them in
+                // its own added fields at `Direction.<init>` RETURN.
+                matches!(
+                    (&call.owner, call.name.as_str(), call.descriptor.as_str()),
+                    (Owner::Class(owner), "getX" | "getY" | "getZ", "()I")
+                        if owner == "net/minecraft/core/Vec3i"
+                            && method_exact(owner, &call.name, &call.descriptor)
+                )
+            })
     };
     summary.members.iter().all(|member| {
         let effects = &member.effects;
@@ -361,11 +404,14 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
             Role::Initializer | Role::StaticInitializer => {
                 effects.complete() && !effects.reflective()
             }
-            _ => !member.selectors.iter().any(|selector| {
-                PROPERTY_VALUE_METHODS
-                    .iter()
-                    .any(|name| selector.may_select(name))
-            }),
+            _ => {
+                safe_init_cache(member)
+                    || !member.selectors.iter().any(|selector| {
+                        PROPERTY_VALUE_METHODS
+                            .iter()
+                            .any(|name| selector.may_select(name))
+                    })
+            }
         }
     })
 }
@@ -454,7 +500,89 @@ mod tests {
             }],
             opaque: None,
         };
-        assert!(super::keeps_property_values(&summary(false)));
-        assert!(!super::keeps_property_values(&summary(true)));
+        assert!(super::keeps_property_values(&summary(false), &|_, _, _| {
+            true
+        }));
+        assert!(!super::keeps_property_values(&summary(true), &|_, _, _| {
+            true
+        }));
+    }
+
+    #[test]
+    fn init_return_cache_keeps_property_values_only_when_pure() {
+        use crate::mixin_handlers::{CallKey, FieldKey, Owner};
+        let mk =
+            |point: Point, cancellable: bool, call_name: &str, writes_own: bool| MixinSummary {
+                mixin: "demo/DirectionMixin".into(),
+                targets: vec!["net/minecraft/core/Direction".into()],
+                interfaces: Vec::new(),
+                added_fields: vec![("offsetX".into(), "I".into())],
+                mutable: Vec::new(),
+                members: vec![MemberSummary {
+                    name: "reinit".into(),
+                    descriptor: "()V".into(),
+                    access: 0,
+                    role: Role::Injector("Inject".into()),
+                    selectors: vec![Selector::Exact {
+                        name: "<init>".into(),
+                        descriptor: None,
+                    }],
+                    points: vec![point],
+                    cancellable,
+                    effects: Effects {
+                        writes: [FieldKey {
+                            owner: Owner::Target,
+                            name: if writes_own { "offsetX" } else { "name" }.into(),
+                            descriptor: "I".into(),
+                        }]
+                        .into(),
+                        calls: [CallKey {
+                            opcode: 0xb6,
+                            owner: Owner::Class("net/minecraft/core/Vec3i".into()),
+                            name: call_name.into(),
+                            descriptor: "()I".into(),
+                        }]
+                        .into(),
+                        ..Effects::default()
+                    },
+                }],
+                opaque: None,
+            };
+        assert!(super::keeps_property_values(
+            &mk(Point::Return, false, "getX", true),
+            &|_, _, _| true
+        ));
+        assert!(!super::keeps_property_values(
+            &mk(Point::Return, false, "getX", true),
+            &|_, _, _| false
+        ));
+        assert!(!super::keeps_property_values(
+            &mk(Point::Head, false, "getX", true),
+            &|_, _, _| true
+        ));
+        assert!(!super::keeps_property_values(
+            &mk(Point::Return, true, "getX", true),
+            &|_, _, _| true
+        ));
+        assert!(!super::keeps_property_values(
+            &mk(Point::Return, false, "mutate", true),
+            &|_, _, _| true
+        ));
+        assert!(!super::keeps_property_values(
+            &mk(Point::Return, false, "getX", false),
+            &|_, _, _| true
+        ));
+        let mut with_opaque = mk(Point::Return, false, "getX", true);
+        with_opaque.members[0]
+            .effects
+            .opaque
+            .insert("unresolved class demo/Helper".into());
+        assert!(!super::keeps_property_values(&with_opaque, &|_, _, _| true));
+        let mut with_init = mk(Point::Return, false, "getX", true);
+        with_init.members[0]
+            .effects
+            .initializes
+            .insert("demo/Helper".into());
+        assert!(!super::keeps_property_values(&with_init, &|_, _, _| true));
     }
 }

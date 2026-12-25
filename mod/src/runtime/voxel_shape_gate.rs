@@ -206,7 +206,7 @@ fn may_touch(class: &ClassFile, names: &[&str]) -> bool {
 impl<H: Host> Runtime<'_, H> {
     fn selected_mixin_class(&self, mixin: &str) -> Option<&ClassFile> {
         let internal = mixin.replace('.', "/");
-        self.class(&internal)
+        self.mixin_class(&internal)
     }
 
     /// Whether any selected Mixin on one of `classes` is more than an accessor interface

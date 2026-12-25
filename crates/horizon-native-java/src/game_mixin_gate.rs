@@ -581,7 +581,7 @@ fn bounded(member: &MemberSummary) -> bool {
 
 /// A non-cancellable `@Inject` that touches no target-method local: it cannot change a value
 /// on the stack or in a local, nor skip the rest of the method.
-fn plain_inject(member: &MemberSummary, kind: &str) -> bool {
+pub(crate) fn plain_inject(member: &MemberSummary, kind: &str) -> bool {
     kind == "Inject"
         && !member.cancellable
         && !member

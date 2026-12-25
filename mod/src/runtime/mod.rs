@@ -25491,6 +25491,11 @@ pub struct LinkedClassTable {
     /// (platform classes are excluded from [`Self::classes`], so this preserves exact
     /// membership for [`Self::in_any_mixin_config_jar`]).
     platform_mixin_config_classes: BTreeSet<String>,
+    /// Platform-package `@Mixin` classes shipped by linked jars with Mixin configs (e.g.
+    /// Fabric API's `net/fabricmc/fabric/mixin/*`). Excluded from [`Self::classes`] so they
+    /// never shadow platform models during interpretation, yet indexed into
+    /// `selected_game_mixins` / `mixin_selection` and readable by static Mixin gates.
+    platform_mixins: BTreeMap<Arc<str>, jar_classes::JarClass>,
     /// Monotonic identity bumped on every mutation; `0` for an empty table.
     cache_id: u64,
     /// The names in [`Self::classes`] whose class carries a `@Mixin` annotation, each with
@@ -25660,6 +25665,12 @@ impl LinkedClassTable {
                 if is_platform_class(name) {
                     if has_configs {
                         self.platform_mixin_config_classes.insert(name.to_string());
+                        if class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                            self.platform_mixins
+                                .entry(Arc::clone(name))
+                                .or_insert_with(|| class.clone());
+                            mixin_classes.insert(Arc::clone(name));
+                        }
                     }
                     continue;
                 }
@@ -25695,7 +25706,7 @@ impl LinkedClassTable {
             )?;
             let mut mixin_classes = BTreeSet::new();
             if has_configs {
-                for name in jar.classes.keys() {
+                for (name, class) in jar.classes.slots() {
                     if let Some(entry) = self.classes.get_mut(&**name) {
                         entry.in_mixin_config_jar = true;
                         if entry.class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
@@ -25714,6 +25725,12 @@ impl LinkedClassTable {
                         }
                     } else {
                         self.platform_mixin_config_classes.insert(name.to_string());
+                        if class.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR) {
+                            self.platform_mixins
+                                .entry(Arc::clone(name))
+                                .or_insert_with(|| class.clone());
+                            mixin_classes.insert(Arc::clone(name));
+                        }
                     }
                 }
             }
@@ -25944,6 +25961,13 @@ impl LinkedClassTable {
         if let Some(compact) = self.compact_classes.as_mut() {
             slept += compact.make_dormant();
         }
+        for slot in self.platform_mixins.values_mut() {
+            if slot.peek().is_some()
+                && let Some(dormant) = slot.dormant()
+            {
+                *slot = dormant;
+            }
+        }
         slept
     }
 
@@ -26042,8 +26066,24 @@ impl LinkedClassTable {
                     }
                 }
             }
+            for (name, slot) in &self.platform_mixins {
+                details.entry(name.to_string()).or_insert_with(|| {
+                    interface_mixins::inspect_mixin_class_own(slot.get()).map(Arc::new)
+                });
+            }
             Arc::new(details)
         })
+    }
+
+    /// A platform-package `@Mixin` class (e.g. Fabric API's `net/fabricmc/fabric/mixin/*`),
+    /// kept out of [`Self::classes`] so it never shadows platform models yet stays inspectable
+    /// by static Mixin gates.
+    pub(crate) fn platform_mixin(&self, name: &str) -> Option<&ClassFile> {
+        self.platform_mixins.get(name).map(|slot| slot.get())
+    }
+
+    pub(crate) fn platform_mixin_slot(&self, name: &str) -> Option<&jar_classes::JarClass> {
+        self.platform_mixins.get(name)
     }
 
     /// Whether any linked jar declares `name`.
@@ -26378,6 +26418,12 @@ pub fn rehome_after_resolve_with(
         .iter()
         .cloned()
         .collect();
+    let mut extracted_platform_mixins = Vec::with_capacity(old_linked.platform_mixins.len());
+    for (name, slot) in &old_linked.platform_mixins {
+        let name_idx = strings.push(name);
+        let extracted = slot.extract_for_rehome(&mut sources, &mut strings);
+        extracted_platform_mixins.push((name_idx, extracted));
+    }
     let new_mixin_annotated: std::sync::OnceLock<Arc<LinkedMixinDetails>> =
         if let Some(existing) = old_linked.mixin_annotated.get() {
             let copied: LinkedMixinDetails = existing
@@ -26627,6 +26673,15 @@ pub fn rehome_after_resolve_with(
             },
         )
         .collect();
+    let new_platform_mixins: BTreeMap<Arc<str>, jar_classes::JarClass> = extracted_platform_mixins
+        .into_iter()
+        .map(|(name_idx, extracted)| {
+            (
+                Arc::from(strings.get(name_idx)),
+                jar_classes::JarClass::from_rehomed(extracted, &strings),
+            )
+        })
+        .collect();
     host.linked_classes = Arc::new(LinkedClassTable {
         metadata_only: linked_metadata_only,
         classes: new_linked_classes,
@@ -26640,6 +26695,7 @@ pub fn rehome_after_resolve_with(
         data_layers: new_data_layers,
         mixin_configs: new_mixin_configs,
         platform_mixin_config_classes: new_platform_mixin_classes,
+        platform_mixins: new_platform_mixins,
         cache_id: linked_cache_id,
         mixin_annotated: new_mixin_annotated,
         linked_meta: interface_mixins::LinkedMetaMemo::default(),
@@ -33530,6 +33586,14 @@ impl<H: Host> Runtime<'_, H> {
                 self.linked.get(name)
             }
         })
+    }
+
+    /// Resolve a `@Mixin` class for static Mixin-gate inspection: [`Self::class`] first, then
+    /// platform-package Mixins (`net/fabricmc/fabric/mixin/*`) kept out of the interpreted
+    /// class path.
+    pub(crate) fn mixin_class(&self, name: &str) -> Option<&ClassFile> {
+        self.class(name)
+            .or_else(|| self.linked.platform_mixin(name))
     }
 
     /// [`Self::class`]'s class, unparsed (lazyparse): the same lookup, so a reader that

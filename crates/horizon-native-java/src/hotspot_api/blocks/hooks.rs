@@ -135,22 +135,69 @@ impl BlockHooks {
         if !file.meta.reparsable {
             return None;
         }
-        let (_, annotations) = member_annotation_values(file).ok()?;
+        let (field_annotations, annotations) = member_annotation_values(file).ok()?;
         let soft = mixin_handlers::SoftImplements::of(file);
         for m in &file.methods {
             if m.name == "<init>" {
-                // A plain super call contributes no field initializer.
+                // A plain super call, plus optional constant initializers of the
+                // Mixin's own added non-static fields (Mixin merges those into the
+                // target's `<init>`, e.g. lithium's `BlockStateBaseMixin` cache fields).
+                if !file
+                    .exception_handlers(&m.name, &m.descriptor)
+                    .ok()?
+                    .is_empty()
+                {
+                    return None;
+                }
                 let code = m.code.as_deref()?;
-                let (loads, call) = code.split_at_checked(code.len().checked_sub(4)?)?;
-                let [0xb7, hi, lo, 0xb1] = call else {
+                let mut pc = 0;
+                if code.get(pc) != Some(&0x2a) {
+                    return None;
+                }
+                while code.get(pc).is_some_and(|b| matches!(b, 0x2a..=0x2d)) {
+                    pc += 1;
+                }
+                let [0xb7, hi, lo] = *code.get(pc..pc + 3)? else {
                     return None;
                 };
-                let site = file.method_site(u16::from_be_bytes([*hi, *lo])).ok()?;
-                if loads.first() != Some(&0x2a)
-                    || !loads.iter().all(|b| matches!(b, 0x2a..=0x2d))
-                    || site.method.owner != file.super_name
-                    || site.method.name != "<init>"
-                {
+                let site = file.method_site(u16::from_be_bytes([hi, lo])).ok()?;
+                if site.method.owner != file.super_name || site.method.name != "<init>" {
+                    return None;
+                }
+                pc += 3;
+                while pc + 1 < code.len() {
+                    if code.get(pc) != Some(&0x2a) {
+                        return None;
+                    }
+                    pc += 1;
+                    pc += match *code.get(pc)? {
+                        0x01..=0x0f => 1,
+                        0x10 => 2,
+                        0x11 => 3,
+                        _ => return None,
+                    };
+                    let [0xb5, fhi, flo] = *code.get(pc..pc + 3)? else {
+                        return None;
+                    };
+                    let field = file.field_ref(u16::from_be_bytes([fhi, flo])).ok()?;
+                    let own_instance = field.owner == file.name
+                        && file.fields.iter().any(|f| {
+                            f.access & 0x0008 == 0
+                                && f.name == field.name
+                                && f.descriptor == field.descriptor
+                        });
+                    let shadow = field_annotations
+                        .get(&format!("{}|{}", field.name, field.descriptor))
+                        .is_some_and(|tags| {
+                            tags.iter()
+                                .any(|a| a.descriptor == "Lorg/spongepowered/asm/mixin/Shadow;")
+                        });
+                    if !own_instance || shadow {
+                        return None;
+                    }
+                    pc += 3;
+                }
+                if code.get(pc..) != Some(&[0xb1]) {
                     return None;
                 }
                 continue;
@@ -162,9 +209,19 @@ impl BlockHooks {
                 .iter()
                 .any(|a| a.descriptor == "Lorg/spongepowered/asm/mixin/Shadow;")
             {
-                // Covers @Overwrite and unannotated methods merged by name,
-                // or by the name an `@Implements` prefix leaves.
-                self.selector(&m.name);
+                if m.name == "<clinit>" {
+                    // A Mixin's own static initializer on a graph or property class may
+                    // mutate static graph/property state. On `Block` or a `Block` subclass,
+                    // `<clinit>` runs once before any instance exists and is checked by
+                    // `bodies` (own added static caches only, e.g. c2me/lithium shape caches).
+                    if GRAPH_CLASSES.contains(&target) || PROPERTY_CLASSES.contains(&target) {
+                        self.graph = true;
+                    }
+                } else {
+                    // Covers @Overwrite and unannotated methods merged by name,
+                    // or by the name an `@Implements` prefix leaves.
+                    self.selector(&m.name);
+                }
                 for replaced in soft.selectors(&m.name, &m.descriptor) {
                     match replaced {
                         mixin_handlers::Selector::Exact { name, .. } => self.selector(&name),
@@ -230,7 +287,7 @@ impl BlockHooks {
     ///   affect neither the stored graph nor its default: the store overwrites
     ///   anything earlier, and a later write needs the first rule.
     fn bodies(&mut self, ctx: &HostContext<'_, '_>, mixin: &str, chain_registers: bool) -> bool {
-        let lookup = |name: &str| ctx.runtime.class(name);
+        let lookup = |name: &str| ctx.runtime.mixin_class(name);
         let summary = mixin_handlers::summarize(mixin, &lookup);
         if summary.opaque.is_some()
             || summary.mutable.iter().any(|(name, desc)| {
@@ -259,6 +316,33 @@ impl BlockHooks {
                 self.guarded = None;
             }
             if member.role == Role::Shadow || member.role == Role::Accessor {
+                continue;
+            }
+            if member.role == Role::StaticInitializer {
+                // A Mixin's own `<clinit>` (admitted by `inspect` only on non-graph,
+                // non-property targets) must be non-reflective, store no vanilla target
+                // or graph/property field, and never build a state definition.
+                let writes_game = effects.writes.iter().any(|field| match &field.owner {
+                    mixin_handlers::Owner::Target => !summary
+                        .added_fields
+                        .iter()
+                        .any(|(n, d)| *n == field.name && *d == field.descriptor),
+                    mixin_handlers::Owner::Class(owner) => {
+                        summary.targets.contains(owner)
+                            || GRAPH_CLASSES.contains(&owner.as_str())
+                            || PROPERTY_CLASSES.contains(&owner.as_str())
+                    }
+                });
+                if effects.reflective()
+                    || writes_game
+                    || effects.may_call("createBlockStateDefinition")
+                    || effects.calls.iter().any(|call| {
+                        call.name == "<init>"
+                            && matches!(&call.owner, mixin_handlers::Owner::Class(o) if o == BUILDER || o == DEFINITION)
+                    })
+                {
+                    return false;
+                }
                 continue;
             }
             let points: &[Point] = if member.points.is_empty() {
@@ -827,7 +911,7 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
     if !property && !GRAPH_CLASSES.contains(&target) {
         return true;
     }
-    let lookup = |name: &str| ctx.runtime.class(name);
+    let lookup = |name: &str| ctx.runtime.mixin_class(name);
     let summary = mixin_handlers::summarize(mixin, &lookup);
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
@@ -835,14 +919,25 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
     // The body rule (see above): non-reflective where read, storing no field
     // of the target (other than one the Mixin adds), of another target or of
     // a graph class, and reading no array field of them.
+    // javap 26.3: `BlockBehaviour$BlockStateBase.isRandomlyTicking:Z` is a
+    // random-tick cache flag declared on `BlockStateBase` itself, never read by
+    // the state graph (`StateHolder`/`StateDefinition` declare no such field);
+    // Fabric API's `content/registry/BlockBehaviourBlockStateBaseMixin` refreshes it.
+    let non_graph_cache = |owner: &str, field: &mixin_handlers::FieldKey| {
+        owner == STATE_BASE && field.name == "isRandomlyTicking" && field.descriptor == "Z"
+    };
     let game_field = |field: &mixin_handlers::FieldKey| match &field.owner {
         // A field the Mixin adds itself is not the game's.
-        mixin_handlers::Owner::Target => !summary
-            .added_fields
-            .iter()
-            .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
+        mixin_handlers::Owner::Target => {
+            !non_graph_cache(target, field)
+                && !summary
+                    .added_fields
+                    .iter()
+                    .any(|(name, desc)| *name == field.name && *desc == field.descriptor)
+        }
         mixin_handlers::Owner::Class(owner) => {
-            summary.targets.contains(owner) || GRAPH_CLASSES.contains(&owner.as_str())
+            !non_graph_cache(owner, field)
+                && (summary.targets.contains(owner) || GRAPH_CLASSES.contains(&owner.as_str()))
         }
     };
     let body_kept = |effects: &mixin_handlers::Effects| {
@@ -875,8 +970,8 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, mixin: &str) -> bo
                 _ => !returns.starts_with("Ljava/util/"),
             }
         }
-        // The Mixin's own constructor, a plain super call (`inspect`), adds
-        // nothing to the target's; its body is still read.
+        // The Mixin's own constructor (a plain super call plus optional own
+        // constant field stores, `inspect`) is still checked by `body_kept`.
         Role::Initializer => body_kept(&member.effects),
         _ if property => false,
         _ => body_kept(&member.effects),
@@ -1078,7 +1173,7 @@ impl HostContext<'_, '_> {
 
     /// `None` while the launch's selection is not known.
     fn state_answer_changed(&self, answer: &StateAnswer) -> Option<bool> {
-        let lookup = |name: &str| self.runtime.class(name);
+        let lookup = |name: &str| self.runtime.mixin_class(name);
         let judge =
             |target: &str, changes: &dyn Fn(&mixin_handlers::MixinSummary, &str) -> bool| {
                 Some(self.judged_mixins(target)?.iter().any(|mixin| {
@@ -1141,7 +1236,7 @@ impl HostContext<'_, '_> {
                 }
                 if self
                     .runtime
-                    .class(name)
+                    .mixin_class(name)
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
                     || !hooks.bodies(self, name, chain_registers)
@@ -2548,8 +2643,8 @@ mod tests {
             let mut session = session_linking(&jar, host);
             session.host_mut().install_game_mixins(launch.clone());
             if let Some(row) = decisions {
-                let rows: Vec<String> = Some(format!("demo.Probe\t{row}"))
-                    .filter(|_| !row.is_empty())
+                let rows: Vec<String> = (!row.is_empty())
+                    .then(|| format!("demo.Probe\t{row}"))
                     .into_iter()
                     .collect();
                 session.follow_launch_mixin_decisions(LaunchMixinDecisions::parse(&rows).unwrap());

@@ -135,7 +135,12 @@ impl HostContext<'_, '_> {
             return None;
         }
         let owner = literal.key();
-        if !self.state_mixins_verified(owner)
+        let owner_mixins_ok = if owner == DIRECTION {
+            !self.property_value_class_mixed(DIRECTION)
+        } else {
+            self.state_mixins_verified(owner)
+        };
+        if !owner_mixins_ok
             || self.runtime.mixin_woven_into(REPRESENTABLE)
             || !self.runtime.host.pack_mixin_configs(owner).is_empty()
             || !self

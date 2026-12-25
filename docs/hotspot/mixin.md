@@ -494,7 +494,10 @@ as soon as `Weaving.start` returned (`Counted.decided`, `HostSession::follow_lau
 on every launch kind. (Until M1 round 2 the CLI launcher did it after `plan.open`, too late for the island, which
 found 18 applied mixins missing.) The index covers every jar of the launch. The first one is not linked while Decaf
 resolves the pack, and until M1 round 2 its mixins were missing from every question below;
-`StdHost::link_first_jars_mixins` adds its classes and configs once resolve is done. The runtime Mixin index then answers those mixins from them instead of the interpreter's plugin sessions, which run each plugin on its jar
+`StdHost::link_first_jars_mixins` adds its classes and configs once resolve is done, and platform-package `@Mixin`
+classes (`net/fabricmc/fabric/mixin/*`, kept out of the interpreted linked class table so they never shadow platform
+models) are recorded onto the selected-only list so `selected_game_mixins` and the static block/shape gates see every
+Mixin real Fabric weaves. The runtime Mixin index then answers those mixins from them instead of the interpreter's plugin sessions, which run each plugin on its jar
 alone: a known apply or decline answers exactly; an unknown one never removes what the sessions keep and puts what
 they leave out on the selected-only list, so `selected_mixins_targeting` (P3, P9, I1, I2's proofs) never misses a
 mixin real Mixin may weave. The index caches key on the decisions' generation, and the session drops the index it

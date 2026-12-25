@@ -80,8 +80,7 @@ impl HostContext<'_, '_> {
         self.runtime.only_class_mixins(target)
             && selected.iter().all(|name| {
                 self.runtime
-                    .linked
-                    .get(name)
+                    .mixin_class(name)
                     .is_some_and(|file| handlers_only(file, target))
             })
     }

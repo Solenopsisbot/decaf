@@ -1335,6 +1335,11 @@ struct MixinRegistration {
     is_primary: bool,
     /// True when the primary jar has no readable Mixin config at all.
     primary_has_no_configs: bool,
+    /// True for platform-package `@Mixin` classes (e.g. Fabric API's
+    /// `net/fabricmc/fabric/mixin/*`): tracked in `unrunnable_by_target` so
+    /// `selected_mixins_targeting` / `selected_game_mixins` / `mixin_selection` see them,
+    /// while never entering interpreted `by_target` or `interface_by_target` dispatch.
+    is_platform_mixin: bool,
 }
 
 /// Outcome of [`Runtime::game_handle_put_field`].
@@ -2435,6 +2440,7 @@ impl<H: Host> Runtime<'_, H> {
                 let reg = MixinRegistration {
                     is_primary: true,
                     primary_has_no_configs,
+                    is_platform_mixin: false,
                 };
                 primary.register_class(
                     class,
@@ -3965,13 +3971,20 @@ impl LinkedMixinIndex {
                         continue;
                     }
                     // `!host.models_class(class_name) && linked.contains_key(class_name)`:
-                    // identical to `Runtime::has_class` for any non-primary class.
-                    if host.models_class(class_name) || !linked.contains_key(class_name) {
+                    // identical to `Runtime::has_class` for any non-primary class. Platform
+                    // `@Mixin` classes (e.g. Fabric API's `net/fabricmc/fabric/mixin/*`) are
+                    // still tracked in `unrunnable_by_target` so `selected_game_mixins()` and
+                    // `mixin_selection()` agree with real Mixin.
+                    let platform_mixin = linked.platform_mixin_slot(class_name).is_some();
+                    if !platform_mixin
+                        && (host.models_class(class_name) || !linked.contains_key(class_name))
+                    {
                         continue;
                     }
                     index.register_linked(
                         annotated[class_name].as_ref(),
                         memo,
+                        platform_mixin,
                         |target| match launch.and_then(|d| d.verdict(class_name, target)) {
                             // M1: the launch's real Mixin decided for this mixin. When its
                             // decision is not known, the sessions' answer stands and the
@@ -4003,12 +4016,15 @@ impl LinkedMixinIndex {
         // Non-config-listed linked mixin classes' shadow metadata.
         let unconfigured = !require_config;
         for (class_name, own) in annotated {
-            if !seen_mixins.insert(class_name.as_str()) {
+            if !seen_mixins.insert(class_name.as_str())
+                || linked.platform_mixin_slot(class_name).is_some()
+            {
                 continue;
             }
             index.register_linked(
                 own.as_ref(),
                 memo,
+                false,
                 |_target| unconfigured,
                 |_target| false,
                 linked_lookup,
@@ -4022,6 +4038,7 @@ impl LinkedMixinIndex {
         &mut self,
         own: Option<&std::sync::Arc<MixinClassDetails>>,
         memo: &LinkedMetaMemo,
+        is_platform_mixin: bool,
         config_active_for_target: impl Fn(&str) -> bool,
         config_uncertain_for_target: impl Fn(&str) -> bool,
         lookup: impl Fn(&str) -> Option<&'a ClassFile>,
@@ -4029,6 +4046,24 @@ impl LinkedMixinIndex {
         let Some(own) = own else {
             return;
         };
+        if is_platform_mixin {
+            let reg = MixinRegistration {
+                is_primary: false,
+                primary_has_no_configs: false,
+                is_platform_mixin: true,
+            };
+            place_mixin(
+                &mut self.by_target,
+                &mut self.interface_by_target,
+                &mut self.unrunnable_by_target,
+                own,
+                reg,
+                config_active_for_target,
+                config_uncertain_for_target,
+                |_target| false,
+            );
+            return;
+        }
         let mut recorded_deps: Vec<String> = Vec::new();
         let (chain_fields, extends_game_class) =
             superclass_chain_with_deps(&own.super_name, lookup, |dep| {
@@ -4045,6 +4080,7 @@ impl LinkedMixinIndex {
         let reg = MixinRegistration {
             is_primary: false,
             primary_has_no_configs: false,
+            is_platform_mixin: false,
         };
         let active_interface_targets = place_mixin(
             &mut self.by_target,
@@ -4133,7 +4169,9 @@ fn place_mixin(
         let is_external_host_game_target =
             !is_jar_local(target) && is_host_modelled_game_target(target);
         let config_active = config_active_for_target(target);
-        let (include_in_by_target, include_in_interface_dispatch) = if reg.is_primary {
+        let (include_in_by_target, include_in_interface_dispatch) = if reg.is_platform_mixin {
+            (false, false)
+        } else if reg.is_primary {
             if is_external_host_game_target && is_interface_injection {
                 // Host-game-object interface-injection Mixins are always strictly
                 // config-, side-, and plugin-gated and require a runnable no-arg initialiser.
@@ -4159,10 +4197,11 @@ fn place_mixin(
             )
         };
 
-        // Selected but not applied: Decaf cannot run its initializer, or (M1) its plugin's
-        // decision in the launch is not known, so real Mixin may apply it.
+        // Selected but not applied: Decaf cannot run its initializer, it is a platform-package
+        // Mixin kept out of interpreted dispatch, or (M1) its plugin's decision in the launch is
+        // not known, so real Mixin may apply it.
         if !include_in_by_target
-            && ((config_active && details.unrunnable_initializer)
+            && ((config_active && (details.unrunnable_initializer || reg.is_platform_mixin))
                 || config_uncertain_for_target(target))
         {
             let mixins = unrunnable_by_target.entry(target.clone()).or_default();
