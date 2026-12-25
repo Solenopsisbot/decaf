@@ -3321,6 +3321,11 @@ pub trait Host {
         None
     }
 
+    /// Whether `marker` is a reversed view whose list takes writes.
+    fn reversed_view_modifiable(&self, _marker: &str) -> bool {
+        false
+    }
+
     /// The collection a `List.reversed()` view reads, by the view's marker.
     fn reversed_view_source(&self, _marker: &str) -> Option<String> {
         None
@@ -10241,6 +10246,12 @@ impl Host for StdHost {
         self.unmodifiable_collections.get(marker).cloned().flatten()
     }
 
+    fn reversed_view_modifiable(&self, marker: &str) -> bool {
+        self.reversed_views
+            .get(marker)
+            .is_some_and(|(_, modifiable)| *modifiable)
+    }
+
     fn reversed_view_source(&self, marker: &str) -> Option<String> {
         self.reversed_views
             .get(marker)
@@ -10713,7 +10724,11 @@ impl Host for StdHost {
         kind: &str,
         values: Vec<Value>,
     ) -> Option<Value> {
-        Some(self.unmodifiable_from(owner, name, kind, values))
+        let made = self.unmodifiable_from(owner, name, kind, values);
+        if (owner, name) == ("java/util/List", "of") {
+            self.jdk_list_of.extend(expect_ref(&made).cloned());
+        }
+        Some(made)
     }
 
     fn empty_mutable_collection(&mut self, kind: &str) -> Option<Value> {
@@ -15764,13 +15779,13 @@ impl Host for StdHost {
                 // search (#558).
                 if matches!(argument, Value::Ref(None))
                     && expect_ref(receiver).is_some_and(|marker| {
-                        matches!(
-                            jar_object::collection_class(marker),
-                            "java/util/ImmutableCollections$List12"
-                                | "java/util/ImmutableCollections$SubList"
-                        ) || (jar_object::collection_class(marker)
-                            == "java/util/ImmutableCollections$ListN"
-                            && self.is_jdk_list_of(marker))
+                        jar_object::collection_class(marker)
+                            == "java/util/ImmutableCollections$List12"
+                            || (matches!(
+                                jar_object::collection_class(marker),
+                                "java/util/ImmutableCollections$ListN"
+                                    | "java/util/ImmutableCollections$SubList"
+                            ) && self.is_jdk_list_of(marker))
                     })
                 {
                     return Err(NativeError::UncaughtException {
@@ -15805,7 +15820,15 @@ impl Host for StdHost {
             (owner, "containsAll", "(Ljava/util/Collection;)Z")
                 if is_collection_owner(owner) && !is_map_owner(owner) =>
             {
-                let source = host_collection_values(self, Self::argument(r, args, 0)?)?;
+                let source = Self::argument(r, args, 0)?;
+                if matches!(source, Value::Ref(None)) {
+                    return Err(NativeError::UncaughtException {
+                        class: "java/lang/NullPointerException".into(),
+                        message: None,
+                        frame: None,
+                    });
+                }
+                let source = host_collection_values(self, source)?;
                 let values = host_collection_values(self, receiver)?;
                 Ok(Value::Int(
                     source
@@ -15818,13 +15841,13 @@ impl Host for StdHost {
                 let raw = Self::argument(r, args, 0)?;
                 if matches!(raw, Value::Ref(None))
                     && expect_ref(receiver).is_some_and(|marker| {
-                        matches!(
-                            jar_object::collection_class(marker),
-                            "java/util/ImmutableCollections$List12"
-                                | "java/util/ImmutableCollections$SubList"
-                        ) || (jar_object::collection_class(marker)
-                            == "java/util/ImmutableCollections$ListN"
-                            && self.is_jdk_list_of(marker))
+                        jar_object::collection_class(marker)
+                            == "java/util/ImmutableCollections$List12"
+                            || (matches!(
+                                jar_object::collection_class(marker),
+                                "java/util/ImmutableCollections$ListN"
+                                    | "java/util/ImmutableCollections$SubList"
+                            ) && self.is_jdk_list_of(marker))
                     })
                 {
                     return Err(NativeError::UncaughtException {
@@ -15854,13 +15877,13 @@ impl Host for StdHost {
                 let raw = Self::argument(r, args, 0)?;
                 if matches!(raw, Value::Ref(None))
                     && expect_ref(receiver).is_some_and(|marker| {
-                        matches!(
-                            jar_object::collection_class(marker),
-                            "java/util/ImmutableCollections$List12"
-                                | "java/util/ImmutableCollections$SubList"
-                        ) || (jar_object::collection_class(marker)
-                            == "java/util/ImmutableCollections$ListN"
-                            && self.is_jdk_list_of(marker))
+                        jar_object::collection_class(marker)
+                            == "java/util/ImmutableCollections$List12"
+                            || (matches!(
+                                jar_object::collection_class(marker),
+                                "java/util/ImmutableCollections$ListN"
+                                    | "java/util/ImmutableCollections$SubList"
+                            ) && self.is_jdk_list_of(marker))
                     })
                 {
                     return Err(NativeError::UncaughtException {
@@ -18188,6 +18211,19 @@ fn expect_ref(value: &Value) -> Option<&String> {
 
 fn expect_string(value: &Value) -> &str {
     expect_ref(value).map_or("", String::as_str)
+}
+
+/// The name a reflective member lookup was asked for: `null` is Java's
+/// `NullPointerException`.
+fn member_name(value: &Value) -> Result<&str, NativeError> {
+    if matches!(value, Value::Ref(None)) {
+        return Err(NativeError::UncaughtException {
+            class: "java/lang/NullPointerException".into(),
+            message: None,
+            frame: None,
+        });
+    }
+    Ok(expect_string(value))
 }
 
 /// Whether the process default locale can change the case mapping of an ASCII
@@ -31538,6 +31574,14 @@ impl<H: Host> Runtime<'_, H> {
                 )? {
                     return Ok(Some(value));
                 }
+                // `List::of`, `Set::of`, `Map::of`: the direct call's factory
+                // (a varargs array is its elements, duplicates and `null`
+                // are checked, `Set.of`/`Map.of` are laid out).
+                if matches!(callback.target.name.as_str(), "of" | "ofEntries" | "copyOf")
+                    && let Some(value) = self.immutable_factory(&callback.target, &values)?
+                {
+                    return Ok(Some(value));
+                }
                 // A library the interpreter models (Guava, proxies, the JDK
                 // shapes in `library_dispatch`) answers a method reference
                 // to it the way it answers the direct call.
@@ -31639,6 +31683,11 @@ impl<H: Host> Runtime<'_, H> {
             {
                 return box_callback_result(self, &receiver, value, &callback.target.descriptor)
                     .map(Some);
+            }
+            // `map::get` on a `Map.of`, `set::contains` on a `Set.of`: the
+            // direct call's lookup (`immutable_collections.rs`).
+            if let Some(value) = self.invoke_lookup_reference(&callback.target, &receiver, &rest)? {
+                return Ok(Some(value));
             }
             jdk_model::unbox_for_descriptor(&callback.target.descriptor, &mut rest);
             // `Collection::size` on a jar object runs the object's own body
@@ -33913,7 +33962,7 @@ impl<H: Host> Runtime<'_, H> {
             && r.descriptor == "(Ljava/lang/String;)Ljava/lang/reflect/Field;"
         {
             let class = reflection_class_name(receiver, r)?.to_owned();
-            let name = expect_string(StdHost::argument(r, args, 0)?).to_owned();
+            let name = member_name(StdHost::argument(r, args, 0)?)?.to_owned();
             // The field is what the class files say; a name no held class
             // declares throws as on the JVM, and a search that reaches a
             // class the runtime does not hold hands out a field it did not
@@ -33979,7 +34028,7 @@ impl<H: Host> Runtime<'_, H> {
             && r.descriptor.ends_with(")Ljava/lang/reflect/Method;")
         {
             let class = reflection_class_name(receiver, r)?;
-            let name = expect_string(StdHost::argument(r, args, 0)?);
+            let name = member_name(StdHost::argument(r, args, 0)?)?;
             let parameter_types = self.parameter_types(args);
             let descriptor = self.reflected_descriptor(class, name, &parameter_types);
             // `getMethod` searches the public methods of the class, its
@@ -34021,8 +34070,17 @@ impl<H: Host> Runtime<'_, H> {
                     host_reflect::MethodLookup::Unknown => {}
                 }
             }
-            // The lookup could not settle the declaring class: `class` is only
-            // the class it was asked on.
+            // The lookup could not settle whether the method exists, or which
+            // class declares it: Java may throw `NoSuchMethodException` here, so
+            // the lookup itself is counted (#741), whether or not the handle is
+            // ever read. It is counted under its own name, so the handle is
+            // kept (its reads are counted one by one). `class` is only the
+            // class it was asked on.
+            self.host.unknown_operand_call(&MethodRef {
+                owner: r.owner.clone(),
+                name: format!("{}<unsettled>", r.name),
+                descriptor: r.descriptor.clone(),
+            })?;
             return Ok(Some(self.reflected_method_unsettled(
                 class,
                 name,
@@ -34328,6 +34386,12 @@ impl<H: Host> Runtime<'_, H> {
             let method = receiver.and_then(host_reflect::method_of).ok_or_else(|| {
                 NativeError::Metadata("malformed java/lang/reflect/Method handle".into())
             })?;
+            // Java may never have made this handle (`<unsettled>` lookup): no jar
+            // body runs for it. Without a jar class only a loader method the
+            // host models is answered below, as its direct call is.
+            if method.unsettled && self.class(&method.class).is_some() {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             let (owner, name, descriptor) = (
                 method.class.as_str(),
                 method.name.as_str(),
@@ -34469,6 +34533,11 @@ impl<H: Host> Runtime<'_, H> {
         parameters: &[Value],
     ) -> Option<String> {
         if parameters.is_empty() {
+            // A constructor of a class the runtime does not hold is still
+            // named by its (empty) parameter list, as one with parameters is.
+            if self.class(class).is_none() && name == "<init>" {
+                return Some("()".to_owned());
+            }
             return self.class(class).and_then(|file| {
                 file.methods
                     .iter()

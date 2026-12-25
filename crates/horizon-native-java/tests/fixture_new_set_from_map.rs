@@ -210,6 +210,72 @@ fn identity_map_view_order_and_bulk_calls_are_counted() {
     assert!(misses.is_empty(), "{misses:#?}");
 }
 
+/// #752: `contains`/`containsAll` on an `IdentityHashMap`'s own `keySet`,
+/// `values` and `entrySet`, and through the synchronized and unmodifiable views
+/// over them, compare with `==`, never the elements' `equals`.
+#[test]
+fn identity_map_views_look_up_by_identity() {
+    let fixture = fixture();
+    for method in [
+        "identityViewKeys",
+        "identityViewValues",
+        "identityViewEntries",
+        "identityViewEqualsAndRefused",
+        "identityViewForeignElements",
+        "identityViewContainsAllNull",
+        "identityUnmodifiableLookups",
+        "identityUnmodifiableString",
+        "identityReferenceLookups",
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        assert_eq!(
+            fixture.text_on(&mut host, method),
+            expected(method),
+            "{method}"
+        );
+        assert_eq!(
+            host.unknown_host_calls(),
+            Vec::<(String, usize)>::new(),
+            "{method} must be answered with no unknown host call"
+        );
+    }
+    for (method, call) in [
+        ("identityViewSyncRemove", "java/util/Set#remove"),
+        ("identityViewSyncAdd", "java/util/Set#add"),
+        (
+            "identityViewSyncCollection",
+            "java/util/Collections#synchronizedCollection",
+        ),
+        (
+            "identityViewUnmodifiableCollection",
+            "java/util/Collections#unmodifiableCollection",
+        ),
+        ("identityViewUnknownString", "java/util/Set#contains"),
+        ("identityViewEntryFirst", "java/util/Set#containsAll"),
+        ("identityViewEntryThenOther", "java/util/Set#containsAll"),
+        ("identityViewEntryThenNull", "java/util/Set#containsAll"),
+        ("identityViewEntryInSetOf", "java/util/Set#containsAll"),
+        ("identityViewEntryInHashSet", "java/util/Set#containsAll"),
+        ("identityReferenceString", "java/util/IdentityHashMap#get"),
+        ("identityReferenceStringKeySet", "java/util/Set#contains"),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let result = fixture.jar.invoke_method_with_args(
+            "demo/Probe",
+            method,
+            "()Ljava/lang/String;",
+            None,
+            &[],
+            &mut host,
+        );
+        let counted = host.unknown_host_calls();
+        assert!(
+            counted.iter().any(|(name, _)| name.starts_with(call)),
+            "{method} ({result:?}) must be counted as {call}: {counted:?}"
+        );
+    }
+}
+
 #[test]
 fn unsupported_map_implementations_are_counted() {
     let fixture = fixture();

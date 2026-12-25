@@ -1381,6 +1381,10 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.note_identity_token_table_len(len)
     }
 
+    fn reversed_view_modifiable(&self, marker: &str) -> bool {
+        self.inner.reversed_view_modifiable(marker)
+    }
+
     fn reversed_view_source(&self, marker: &str) -> Option<String> {
         self.inner.reversed_view_source(marker)
     }

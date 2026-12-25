@@ -937,6 +937,21 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// The key and value a `new SimpleEntry`/`SimpleImmutableEntry` holds.
+    pub(crate) fn simple_entry_parts(&self, value: &Value) -> Option<(Value, Value)> {
+        let marker = crate::runtime::jar_object::instance_key(value)?;
+        let class = crate::runtime::jar_object::marker_class(marker)?;
+        if class != host_map_entry::SIMPLE_ENTRY && class != host_map_entry::SIMPLE_IMMUTABLE_ENTRY
+        {
+            return None;
+        }
+        let part = |name: &str| {
+            let field = format!("{marker}|{class}#{name}Ljava/lang/Object;");
+            self.fields.get(&field).cloned().unwrap_or(Value::Ref(None))
+        };
+        Some((part("key"), part("value")))
+    }
+
     /// `AbstractMap.SimpleEntry` and `SimpleImmutableEntry`, the entries
     /// library code builds itself (DazzleConf's `mapEntryOf`). The key and
     /// value live in the object's own `key`/`value` fields; `getKey`,

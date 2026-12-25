@@ -419,11 +419,40 @@ fn uri_equals(
 ) -> Result<Option<bool>, NativeError> {
     Ok(match uri_text(other) {
         // One text parses to equal components; two texts may still be equal (`HTTP://a` and
-        // `http://a`, `%7e` and `%7E`): counted.
+        // `http://a`, `%7e` and `%7E`): counted, unless a component differs even ignoring
+        // case.
         Some(theirs) if theirs == handle.key() => Some(true),
+        Some(theirs) if uri_texts_differ(handle.key(), theirs) => Some(false),
         Some(_) => None,
         None => Some(false),
     })
+}
+
+/// Whether two URI texts differ, ignoring ASCII case, in a component
+/// `URI.equals` compares as text: the scheme, an opaque URI's scheme-specific
+/// part, the path, the query or the fragment. The authority is left out (a
+/// port compares as a number).
+fn uri_texts_differ(a: &str, b: &str) -> bool {
+    let (Some(x), Some(y)) = (uri_parts(a), uri_parts(b)) else {
+        return false;
+    };
+    let differs = |x: Option<&str>, y: Option<&str>| match (x, y) {
+        (Some(x), Some(y)) => !x.eq_ignore_ascii_case(y),
+        (x, y) => x.is_some() != y.is_some(),
+    };
+    let specific = |text: &str| {
+        let text = text.split_once('#').map_or(text, |(before, _)| before);
+        text.split_once(':')
+            .map_or(String::new(), |(_, rest)| rest.to_ascii_lowercase())
+    };
+    differs(x.scheme, y.scheme)
+        || x.opaque != y.opaque
+        || differs(x.fragment, y.fragment)
+        || if x.opaque {
+            specific(a) != specific(b)
+        } else {
+            differs(x.path, y.path) || differs(x.query, y.query)
+        }
 }
 
 pub(crate) const URI_METHODS: Methods = Methods {

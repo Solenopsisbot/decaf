@@ -1056,7 +1056,8 @@ fn member_hash(member: Option<Member>) -> Option<i32> {
 }
 
 /// `equals` of two members of one kind: the same declaring class, name and
-/// types is `true`; two read members that differ are `false`; anything else
+/// types is `true`; members of different names, constructors of different
+/// classes, and two read members that differ are `false`; anything else
 /// rests on a lookup the runtime could not read (unknown).
 fn member_equals(this: Option<Member>, other: Option<Member>) -> Option<bool> {
     let Some(other) = other else {
@@ -1066,6 +1067,21 @@ fn member_equals(this: Option<Member>, other: Option<Member>) -> Option<bool> {
     let this = this?;
     if this.identity() == other.identity() {
         return Some(true);
+    }
+    // No two members of different names are equal, whichever class declares
+    // them; a constructor is never inherited.
+    if this.name != other.name || (this.name == "<init>" && this.class != other.class) {
+        return Some(false);
+    }
+    // Nor two executables of different parameter types.
+    let parameters = |member: &Member| {
+        let descriptor = member.descriptor.as_deref()?;
+        Some(descriptor.strip_prefix('(')?.split_once(')')?.0.to_owned())
+    };
+    if let (Some(this), Some(other)) = (parameters(&this), parameters(&other))
+        && this != other
+    {
+        return Some(false);
     }
     (this.access.is_some() && other.access.is_some()).then_some(false)
 }

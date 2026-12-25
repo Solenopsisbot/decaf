@@ -751,6 +751,9 @@ impl crate::runtime::StdHost {
         let from = super::expect_int(r, Self::argument(r, args, 0)?)?;
         let to = super::expect_int(r, Self::argument(r, args, 1)?)?;
         let target_marker = self.synchronized_target(marker).to_owned();
+        if let Some((base, _)) = self.reversed_views.get(&target_marker).cloned() {
+            return self.reversed_sub_list(r, &target_marker, &base, from, to);
+        }
         let repeated = self.repeated_collections.get(&target_marker).cloned();
         let values = self
             .mutable_collections
@@ -828,7 +831,9 @@ impl crate::runtime::StdHost {
         let immutable_jdk = self.jdk_list_of.contains(&target_marker);
         let immutable_owned = matches!(
             storage_parent_class.as_str(),
-            "java/util/Collections$EmptyList"
+            "java/util/ImmutableCollections$ListN"
+                | "java/util/ImmutableCollections$SubList"
+                | "java/util/Collections$EmptyList"
                 | "java/util/Collections$SingletonList"
                 | "java/util/Collections$CopiesList"
                 | "java/util/AbstractList$RandomAccessSubList"
@@ -860,7 +865,12 @@ impl crate::runtime::StdHost {
             } else {
                 "java/util/Collections$SynchronizedList"
             }
-        } else if immutable_jdk {
+        } else if immutable_jdk
+            || matches!(
+                parent_class.as_str(),
+                "java/util/ImmutableCollections$ListN" | "java/util/ImmutableCollections$SubList"
+            )
+        {
             "java/util/ImmutableCollections$SubList"
         } else if parent_class == "java/util/Collections$CopiesList" {
             // CopiesList overrides subList and returns another CopiesList,

@@ -32,6 +32,8 @@ use super::*;
 
 const LINKED_VIEW: &str = "java/util/LinkedList$ReverseOrderLinkedListView";
 const RANDOM_ACCESS_VIEW: &str = "java/util/ReverseOrderListView$Rand";
+/// A reversed view's `subList`, which JDK 25 does not make `RandomAccess`.
+const SUB_VIEW: &str = "java/util/ReverseOrderListView";
 
 fn no_such_element() -> NativeError {
     NativeError::UncaughtException {
@@ -59,6 +61,12 @@ pub(crate) fn supertypes(class: &str) -> &'static [&'static str] {
             "java/lang/Iterable",
             "java/util/RandomAccess",
         ],
+        SUB_VIEW => &[
+            "java/util/List",
+            "java/util/SequencedCollection",
+            "java/util/Collection",
+            "java/lang/Iterable",
+        ],
         LINKED_VIEW => &[
             "java/util/LinkedList",
             "java/util/AbstractSequentialList",
@@ -85,6 +93,52 @@ impl StdHost {
             host_collection_values(self, &crate::jar_object::stored_value(base)).ok()?;
         values.reverse();
         Some(values)
+    }
+
+    /// `reversed.subList(from, to)`: Java's is the reversed view of the
+    /// list's own `subList`, so it searches, refuses writes and rejects
+    /// `null` as that sub-list does.
+    pub(crate) fn reversed_sub_list(
+        &mut self,
+        r: &MethodRef,
+        view: &str,
+        base: &str,
+        from: i32,
+        to: i32,
+    ) -> Result<Value, NativeError> {
+        let size = self.reversed_view_values(view).map_or(0, |v| v.len()) as i32;
+        if from < 0 || to > size || from > to {
+            return Err(NativeError::UncaughtException {
+                class: "java/lang/IndexOutOfBoundsException".into(),
+                message: Some(format!(
+                    "Range [{from}, {to}) out of bounds for length {size}"
+                )),
+                frame: None,
+            });
+        }
+        let base = crate::jar_object::stored_value(base);
+        let Some(marker) = expect_ref(&base).cloned() else {
+            return self.unknown_host_call(r);
+        };
+        let range = [Value::Int(size - to), Value::Int(size - from)];
+        let made = self.sub_list(r, &marker, &range)?;
+        let Some(made) = expect_ref(&made).cloned() else {
+            return self.unknown_host_call(r);
+        };
+        let modifiable = !self.unmodifiable_collections.contains_key(&made);
+        if modifiable {
+            // The sub-list is its list's own, linked as `list.subList` links
+            // one (`mod_count.rs`): a `set` shows through, and a structural
+            // change is seen.
+            let link = crate::mod_count::SubListLink::new(
+                &marker,
+                (size - to) as usize,
+                (to - from) as usize,
+                Host::mod_stamp(self, &marker),
+            );
+            Host::store_sub_list_link(self, &made, Some(link));
+        }
+        Ok(self.reversed_view_of(SUB_VIEW, &made, modifiable))
     }
 
     /// A sequenced member on a list, or `None` for anything else.
@@ -208,6 +262,7 @@ impl StdHost {
             "java/util/ArrayList"
             | "java/util/ImmutableCollections$ListN"
             | "java/util/ImmutableCollections$List12"
+            | "java/util/ImmutableCollections$SubList"
             | "java/util/Collections$EmptyList"
             | "java/util/Collections$SingletonList"
             | "com/google/common/collect/RegularImmutableList"
@@ -215,6 +270,10 @@ impl StdHost {
             _ => return None,
         };
         let modifiable = !self.unmodifiable_collections.contains_key(marker);
+        Some(self.reversed_view_of(view, marker, modifiable))
+    }
+
+    fn reversed_view_of(&mut self, view: &str, marker: &str, modifiable: bool) -> Value {
         let view_marker = crate::jar_object::collection_key_for(
             view,
             crate::jar_object::CollectionFamily::Reversed,
@@ -225,7 +284,7 @@ impl StdHost {
             .insert(view_marker.clone(), (marker.to_owned(), modifiable));
         // A view of its own (#156 P14c): `list.reversed() == list.reversed()`
         // is false, as each call makes a new `ReverseOrderListView`.
-        Some(crate::jar_object::collection(view_marker))
+        crate::jar_object::collection(view_marker)
     }
 
     /// A member of a reversed view: a mutator maps onto its list, and

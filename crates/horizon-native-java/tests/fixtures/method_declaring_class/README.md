@@ -17,6 +17,12 @@ A lookup that cannot tell whether the method exists at all (`String.class.getDec
 `getName` is counted like `getDeclaringClass`, so Horizon never prints a name Java would have thrown for
 (`jdkUnsettledDeclared`, `jdkUnsettledNullParameter`; counted rows, so `java25.txt` has no line for them).
 
+The lookup itself is counted too, as `Class#getMethod<unsettled>`/`getDeclaredMethod<unsettled>` (#741): a mod that
+only asks whether the lookup throws (`jdkUnsettledUnread`, `jdkUnsettledNullUnread`) would otherwise skip its
+`catch` in a run that looks clean. It runs no code, so identity collections stay known (`jdkUnsettledKeepsIdentity`).
+`invoke` on such a handle runs nothing and is counted (`jdkUnsettledInvoke`). A `null` member name is the
+`NullPointerException` of Java, before any search (`nullMemberNames`).
+
 `demo/Probe.java` is the only class the test ships. Each public static `String` method is one row, `name=<result>`;
 `main` prints them in the order of `java25.txt`, the raw output, unedited.
 

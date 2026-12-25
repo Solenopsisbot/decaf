@@ -761,13 +761,10 @@ impl StdHost {
                     .next()
                     .unwrap_or_default()
                     .to_lowercase();
-                let list_copy = r.owner == "java/util/List";
                 let owner = r.owner.clone();
                 return Some(self.elements(&copy).map(|values| {
                     let made = self.unmodifiable_from(&owner, "copyOf", &kind, values);
-                    if list_copy {
-                        self.mark_jdk_list_of(&made);
-                    }
+                    self.mark_jdk_list_of(&made);
                     made
                 }));
             }
@@ -843,9 +840,9 @@ impl StdHost {
         Some(Ok(made))
     }
 
-    /// Remember a JDK `List12`/`ListN` (`List.of`, `List.copyOf`): its
-    /// `indexOf`/`lastIndexOf`/`contains` start with
-    /// `Objects.requireNonNull(o)` (`list_equality.rs`).
+    /// Remember a JDK `List.of`/`copyOf` collection (and `copyOf`'s sets and
+    /// maps): its lookups reject `null` (`list_equality.rs`,
+    /// `immutable_collections.rs`).
     fn mark_jdk_list_of(&mut self, list: &Value) {
         if let Some(marker) = expect_ref(list) {
             self.jdk_list_of.insert(marker.clone());

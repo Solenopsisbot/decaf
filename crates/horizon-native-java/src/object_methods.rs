@@ -824,6 +824,12 @@ impl<H: Host> Runtime<'_, H> {
                 if let Some(path) = self.file_path(a) {
                     return Ok(self.file_path(b) == Some(path));
                 }
+                // `AbstractMap.equals` between two host maps whose keys and values
+                // the host compares as Java does (`list_equality.rs`).
+                if let (Some(left), Some(right)) = (self.exact_map_rows(a), self.exact_map_rows(b))
+                {
+                    return Ok(left == right);
+                }
                 // A JDK object a jar built (`new BigDecimal(..)`), or a jar object whose chain
                 // leaves the jar at a JDK class: identity only where Java 25's table shows the
                 // class keeps `Object.equals`; otherwise the JDK skeleton's body (a map
@@ -1733,7 +1739,10 @@ impl<H: Host> Runtime<'_, H> {
             let equal = self.java_equals(receiver, other)?;
             return Ok(Some(Value::Int(i32::from(equal))));
         }
-        self.invoke_list_equality(r, opcode, receiver, args)
+        if let Some(answer) = self.invoke_list_equality(r, opcode, receiver, args)? {
+            return Ok(Some(answer));
+        }
+        self.invoke_content_search(r, opcode, receiver, args)
     }
 }
 

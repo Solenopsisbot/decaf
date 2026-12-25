@@ -229,6 +229,76 @@ public final class Probe {
     }
   }
 
+  public static class Param { }
+
+  public static class Takes {
+    public String take(Param p, int n) { return "take"; }
+  }
+
+  public static class TakesSub extends Takes { }
+
+  // A lookup on program classes by program parameter types is settled.
+  public static String programParameterTypes() throws Exception {
+    String out = of(TakesSub.class.getMethod("take", Param.class, int.class)) + "|"
+        + of(Takes.class.getDeclaredMethod("take", Param.class, int.class));
+    try { TakesSub.class.getMethod("take", Param.class); } catch (NoSuchMethodException e) { out += "|no-public"; }
+    try { TakesSub.class.getDeclaredMethod("take", Param.class, int.class); } catch (NoSuchMethodException e) { out += "|not-declared"; }
+    return out;
+  }
+
+  // The branch a mod takes on a lookup it never reads.
+  public static String jdkUnsettledUnread() {
+    try {
+      String.class.getDeclaredMethod("getClass");
+      return "found";
+    } catch (NoSuchMethodException e) {
+      return "fallback";
+    }
+  }
+
+  public static String jdkUnsettledNullUnread() {
+    try {
+      String.class.getMethod("valueOf", (Class<?>) null);
+      return "found";
+    } catch (NoSuchMethodException e) {
+      return "fallback";
+    }
+  }
+
+  // A lookup runs no code, so identity collections stay known after it.
+  public static String jdkUnsettledKeepsIdentity() {
+    java.util.IdentityHashMap<Object, String> map = new java.util.IdentityHashMap<>();
+    Object key = new Object();
+    map.put(key, "kept");
+    try { String.class.getDeclaredMethod("getClass"); } catch (NoSuchMethodException e) { }
+    return map.get(key);
+  }
+
+  // A `null` member name is refused before any search.
+  interface Lookup { Object run() throws ReflectiveOperationException; }
+  static String refused(Lookup lookup) {
+    try { lookup.run(); return "found"; }
+    catch (NullPointerException | ReflectiveOperationException e) { return e.getClass().getSimpleName(); }
+  }
+  public static String nullMemberNames() {
+    return refused(() -> Probe.class.getMethod(null)) + "," + refused(() -> Probe.class.getDeclaredMethod(null))
+        + "," + refused(() -> String.class.getMethod(null)) + "," + refused(() -> String.class.getDeclaredMethod(null))
+        + "," + refused(() -> Probe.class.getField(null)) + "," + refused(() -> Probe.class.getDeclaredField(null));
+  }
+
+  static final StringBuilder ran = new StringBuilder();
+  static final class Getter extends java.util.ArrayList<Object> {
+    public String get(String s) { ran.append("ran"); return s; }
+  }
+
+  // No method takes a `null` parameter type: nothing is there to invoke.
+  public static String jdkUnsettledInvoke() {
+    ran.setLength(0);
+    try { Getter.class.getMethod("get", (Class<?>) null).invoke(new Getter(), "s"); }
+    catch (ReflectiveOperationException e) { }
+    return "<" + ran + ">";
+  }
+
   public static void main(String[] args) throws Exception {
     System.out.println("viaGetMethod=" + viaGetMethod());
     System.out.println("covariant=" + covariant());
@@ -249,5 +319,8 @@ public final class Probe {
     System.out.println("jdkNoSuchMethod=" + jdkNoSuchMethod());
     System.out.println("jdkClassMethod=" + jdkClassMethod());
     System.out.println("jdkSuperclassMethod=" + jdkSuperclassMethod());
+    System.out.println("programParameterTypes=" + programParameterTypes());
+    System.out.println("nullMemberNames=" + nullMemberNames());
+    System.out.println("jdkUnsettledInvoke=" + jdkUnsettledInvoke());
   }
 }

@@ -43,6 +43,8 @@ fn settled_lookups_report_the_class_they_found_the_method_in() {
         "jdkValueTypes",
         "jdkNoSuchMethod",
         "jdkDeclared",
+        "programParameterTypes",
+        "nullMemberNames",
     ] {
         let mut host = fixture.jar.seed_host(StdHost::new());
         assert_eq!(fixture.text_on(&mut host, row), expected(row), "{row}");
@@ -123,4 +125,48 @@ fn unsettled_lookups_count_the_name_they_would_have_read() {
             );
         }
     }
+}
+
+// #741: the lookup itself is counted when the runtime cannot tell whether the
+// method exists, so a mod's `catch (NoSuchMethodException e)` branch is never
+// skipped in a run that looks clean. Java takes that branch in both rows.
+#[test]
+fn unsettled_lookups_are_counted_even_when_the_handle_is_never_read() {
+    let fixture = fixture();
+    for (row, lookup) in [
+        ("jdkUnsettledUnread", "getDeclaredMethod"),
+        ("jdkUnsettledNullUnread", "getMethod"),
+        ("jdkUnsettledKeepsIdentity", "getDeclaredMethod"),
+    ] {
+        let mut host = fixture.jar.seed_host(StdHost::new());
+        let text = fixture.text_on(&mut host, row);
+        let call = format!(
+            "java/lang/Class#{lookup}<unsettled>\
+             (Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"
+        );
+        assert_eq!(host.unknown_host_calls(), vec![(call, 1)], "{row}");
+        // Only the lookup is counted: the identity map is still known.
+        if row == "jdkUnsettledKeepsIdentity" {
+            assert_eq!(text, "kept");
+        }
+    }
+}
+
+// A handle from an unsettled lookup may be one Java never made: `invoke`
+// runs no body through it and is counted.
+#[test]
+fn unsettled_method_handles_invoke_nothing() {
+    let fixture = fixture();
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    assert_eq!(
+        fixture.text_on(&mut host, "jdkUnsettledInvoke"),
+        expected("jdkUnsettledInvoke")
+    );
+    let counted = host.unknown_host_calls();
+    assert!(
+        counted.iter().any(
+            |(call, count)| call.starts_with("java/lang/reflect/Method#invoke") && *count == 1
+        ),
+        "{counted:?}"
+    );
 }
