@@ -423,6 +423,25 @@ final class FabricClassLoader extends ModClassLoader {
         return weaving == null ? null : weaving.generate(name);
     }
 
+    @Override
+    public boolean hasExcludedMixins() {
+        return weaving != null && weaving.hasExcludedMixins();
+    }
+
+    @Override
+    public void noteLateMixinConfig() {
+        if (weaving != null) {
+            weaving.noteLateConfig();
+        } else {
+            // Launch started with zero Mixin configs, then code called Mixins.addConfiguration.
+            try {
+                decaf.rt.mixin.Counted.decided(new String[] {"*\tglobal"});
+            } catch (UnsatisfiedLinkError ignored) {
+                // No native bridge in standalone Java probe.
+            }
+        }
+    }
+
     int[] refusedCounts() {
         int[] result = new int[counts.length()];
         for (int i = 0; i < result.length; i++) result[i] = counts.get(i);

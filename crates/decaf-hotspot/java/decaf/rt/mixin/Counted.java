@@ -24,10 +24,10 @@ public final class Counted {
     public static native String[] changed();
 
     /**
-     * M1: hand the host the launch's plugin decisions ({@link Weaving#pluginDecisions} rows; none
-     * when no config has a plugin), so its runtime Mixin index follows them from now on. The
-     * launch calls it once, as soon as selection succeeded and before anything asks the index
-     * which mixins a class has. Dispatch thread only.
+     * M1: hand the host the launch's Mixin selection ({@link Weaving#pluginDecisions} rows; an
+     * empty array when the launch declares no Mixin configs; null to clear the host's selection),
+     * so its runtime Mixin index follows them from now on. Called after selection succeeds, and
+     * again if a late config is added or selected afterwards.
      */
     public static native void decided(String[] rows);
 }

@@ -2574,21 +2574,115 @@ impl<H: Host> Runtime<'_, H> {
         all
     }
 
-    /// M1: [`Self::selected_mixins_targeting`] with whether each mixin's selection on `class` is
-    /// certain, or `None` when the launch's real Mixin did not hand over its plugin decisions
-    /// (without them a plugin config's mixins may be missing). Not certain: the decision of the
-    /// config plugin that controls the mixin is not known, so real Mixin may apply it or not.
-    pub(crate) fn mixin_selection(&self, class: &str) -> Option<Vec<(String, bool)>> {
+    /// M1: [`Self::selected_mixins_targeting`] (plus interface-injection Mixins and any
+    /// handover-only target rows) with per-mixin and per-class certainty, or `None` when the
+    /// launch did not hand over a selection (or cleared it). Answers alone without asking Java,
+    /// including when `mixins` is empty.
+    pub(crate) fn mixin_selection(
+        &self,
+        class: &str,
+    ) -> Option<crate::hotspot_api::ClassMixinSelection> {
         let launch = self.mixin_index.launch.as_deref()?;
-        Some(
-            self.selected_mixins_targeting(class)
-                .into_iter()
-                .map(|mixin| {
-                    let certain = launch.verdict(&mixin, class) != Some(LaunchVerdict::Uncertain);
-                    (mixin, certain)
-                })
-                .collect(),
-        )
+        let index = self.runtime_mixin_index();
+        let mut entries: BTreeMap<String, bool> = BTreeMap::new();
+        let mut insert = |mixin: String, certain: bool| {
+            entries
+                .entry(mixin)
+                .and_modify(|prev| *prev &= certain)
+                .or_insert(certain);
+        };
+        for mixin in self.selected_mixins_targeting(class).into_iter().chain(
+            index
+                .interface_mixins_targeting(class)
+                .iter()
+                .map(|active| active.mixin.clone()),
+        ) {
+            let certain = !launch.all_uncertain()
+                && launch.verdict(&mixin, class) != Some(LaunchVerdict::Uncertain);
+            insert(mixin, certain);
+        }
+        for (mixin, certain) in launch.mixins_targeting(class) {
+            insert(mixin, certain);
+        }
+        let mixins: Vec<crate::hotspot_api::SelectedMixin> = entries
+            .into_iter()
+            .map(|(name, certain)| crate::hotspot_api::SelectedMixin { name, certain })
+            .collect();
+        let complete = !launch.all_uncertain() && !launch.uncertain_targets().contains(class);
+        let certain = complete && mixins.iter().all(|m| m.certain);
+        Some(crate::hotspot_api::ClassMixinSelection {
+            mixins,
+            certain,
+            complete,
+        })
+    }
+
+    /// M1: the launch's whole Mixin selection across every target (including interface-injection
+    /// Mixins, unrunnable/uncertain Mixins, and handover-only targets), plus launch-wide and
+    /// target-level uncertainty. `None` when the launch did not hand over a selection (or cleared
+    /// it). `selection.for_class(c)` is identical to [`Self::mixin_selection(c)`].
+    pub(crate) fn launch_mixin_selection(&self) -> Option<crate::hotspot_api::MixinSelection> {
+        let launch = self.mixin_index.launch.as_deref()?;
+        let index = self.runtime_mixin_index();
+        let linked = &index.linked;
+        let mut targets: BTreeSet<String> = linked
+            .by_target
+            .keys()
+            .chain(index.by_target_override.keys())
+            .chain(linked.unrunnable_by_target.keys())
+            .chain(index.unrunnable_primary.keys())
+            .chain(linked.interface_by_target.keys())
+            .chain(index.interface_by_target_override.keys())
+            .cloned()
+            .collect();
+        let mut launch_by_target: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+        for (mixin, mixin_targets, certain) in launch.iter_mixins() {
+            for target in mixin_targets {
+                targets.insert(target.clone());
+                launch_by_target
+                    .entry(target.as_str())
+                    .or_default()
+                    .push((mixin, certain));
+            }
+        }
+        let mut by_target: BTreeMap<String, Vec<crate::hotspot_api::SelectedMixin>> =
+            BTreeMap::new();
+        for target in targets {
+            let mut entries: BTreeMap<String, bool> = BTreeMap::new();
+            let mut insert = |mixin: String, certain: bool| {
+                entries
+                    .entry(mixin)
+                    .and_modify(|prev| *prev &= certain)
+                    .or_insert(certain);
+            };
+            for mixin in self.selected_mixins_targeting(&target).into_iter().chain(
+                index
+                    .interface_mixins_targeting(&target)
+                    .iter()
+                    .map(|active| active.mixin.clone()),
+            ) {
+                let certain = !launch.all_uncertain()
+                    && launch.verdict(&mixin, &target) != Some(LaunchVerdict::Uncertain);
+                insert(mixin, certain);
+            }
+            if let Some(from_launch) = launch_by_target.get(target.as_str()) {
+                for &(mixin, certain) in from_launch {
+                    insert(mixin.to_owned(), certain);
+                }
+            }
+            if !entries.is_empty() {
+                let mixins = entries
+                    .into_iter()
+                    .map(|(name, certain)| crate::hotspot_api::SelectedMixin { name, certain })
+                    .collect();
+                by_target.insert(target, mixins);
+            }
+        }
+        Some(crate::hotspot_api::MixinSelection {
+            by_target,
+            all_uncertain: launch.all_uncertain(),
+            uncertain_targets: launch.uncertain_targets().clone(),
+        })
     }
 
     /// Declared vanilla classes of a game handle (using host override when running under
@@ -2647,6 +2741,11 @@ impl<H: Host> Runtime<'_, H> {
 
     pub(super) fn has_game_member_mixins(&self) -> bool {
         self.runtime_mixin_index().has_any_meta()
+            || self
+                .mixin_index
+                .launch
+                .as_deref()
+                .is_some_and(|launch| !launch.is_empty())
     }
 
     /// Only the opaque builder store can use this exception. In particular
@@ -3960,7 +4059,8 @@ impl LinkedMixinIndex {
             }
         }
 
-        // Non-config-listed linked mixin classes' shadow metadata.
+        // Non-config-listed linked mixin classes' shadow metadata (plus M1 companions and
+        // late-added configs named in `LaunchMixinDecisions`).
         let unconfigured = !require_config;
         for (class_name, own) in annotated {
             if !seen_mixins.insert(class_name.as_str()) {
@@ -3969,8 +4069,15 @@ impl LinkedMixinIndex {
             index.register_linked(
                 own.as_ref(),
                 memo,
-                |_target| unconfigured,
-                |_target| false,
+                |target| match launch.and_then(|d| d.verdict(class_name, target)) {
+                    Some(LaunchVerdict::Applies) => true,
+                    Some(LaunchVerdict::Declined) => false,
+                    Some(LaunchVerdict::Uncertain) | None => unconfigured,
+                },
+                |target| {
+                    launch.and_then(|d| d.verdict(class_name, target))
+                        == Some(LaunchVerdict::Uncertain)
+                },
                 linked_lookup,
             );
         }

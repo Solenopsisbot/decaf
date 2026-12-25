@@ -85,6 +85,18 @@ struct Runtime {
     work: PathBuf,
 }
 
+fn collect_class_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_class_files(root, &path, out);
+        } else {
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            out.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+}
+
 impl Runtime {
     fn new(work: &Work) -> Option<Self> {
         let libs = mixin_libs()?;
@@ -94,29 +106,46 @@ impl Runtime {
         for dir in [&classes, &fixture, &tmp] {
             fs::create_dir(dir).unwrap();
         }
-        let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
-        // The game's logging binding (decaf.rt.logging.impl) compiles against the logging jars
-        // fetch_logging.sh puts next to Mixin, as scripts/build.sh compiles it. Without them a
-        // test that serves the logging APIs to its mods fails in GameLogging, not on NOP answers.
-        let parent = parent_library_jars(&libs);
-        let logging = ["log4j-core-", "log4j-slf4j2-impl-"].iter().all(|prefix| {
-            parent.iter().any(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(prefix))
-            })
+        static COMPILED_RT: std::sync::OnceLock<Vec<(PathBuf, Vec<u8>)>> =
+            std::sync::OnceLock::new();
+        let cached = COMPILED_RT.get_or_init(|| {
+            let staging = self::work("rt-cache");
+            let out_dir = staging.0.join("rt");
+            fs::create_dir(&out_dir).unwrap();
+            let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("java/decaf/rt");
+            // The game's logging binding (decaf.rt.logging.impl) compiles against the logging jars
+            // fetch_logging.sh puts next to Mixin, as scripts/build.sh compiles it. Without them a
+            // test that serves the logging APIs to its mods fails in GameLogging, not on NOP answers.
+            let parent = parent_library_jars(&libs);
+            let logging = ["log4j-core-", "log4j-slf4j2-impl-"].iter().all(|prefix| {
+                parent.iter().any(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(prefix))
+                })
+            });
+            let dirs = ["", "sandbox", "fabric", "mixin", "mixin/impl", "logging"];
+            let sources: Vec<PathBuf> = dirs
+                .into_iter()
+                .chain(logging.then_some("logging/impl"))
+                .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
+                .collect();
+            let compile_cp = if logging { &parent } else { &libs };
+            let libs_cp = class_path(&compile_cp.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+            javac(&["-cp", &libs_cp], &sources, &out_dir);
+            let mut files = Vec::new();
+            collect_class_files(&out_dir, &out_dir, &mut files);
+            files
         });
-        let dirs = ["", "sandbox", "fabric", "mixin", "mixin/impl", "logging"];
-        let sources: Vec<PathBuf> = dirs
-            .into_iter()
-            .chain(logging.then_some("logging/impl"))
-            .flat_map(|dir| fs::read_dir(rt.join(dir)).unwrap())
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
-            .collect();
-        let compile_cp = if logging { &parent } else { &libs };
-        let libs_cp = class_path(&compile_cp.iter().map(PathBuf::as_path).collect::<Vec<_>>());
-        javac(&["-cp", &libs_cp], &sources, &classes);
+        for (rel, bytes) in cached {
+            let dest = classes.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&dest, bytes).unwrap();
+        }
         let facts = work.0.join("facts.txt");
         fs::write(&facts, "").unwrap();
         Some(Runtime {
@@ -10524,7 +10553,7 @@ fn plugin_declined_game_mixin_leaves_the_selected_set() {
     // The host's own index follows both decisions (`Counted.decided`).
     assert_eq!(
         mixin["host_index"],
-        json!({"mixins": 2, "known": 2}),
+        json!({"mixins": 2, "known": 2, "all_uncertain": false, "uncertain_targets": []}),
         "{report}"
     );
     assert_eq!(
@@ -10607,9 +10636,10 @@ fn host_index_follows_a_plugins_own_mixins() {
         let Some(report) = decided_launch_of(name, plug, r#"["KeptMixin"]"#) else {
             return;
         };
+        let all_uncertain = known == 0;
         assert_eq!(
             report["mixin"]["host_index"],
-            json!({"mixins": 2, "known": known}),
+            json!({"mixins": 2, "known": known, "all_uncertain": all_uncertain, "uncertain_targets": []}),
             "{name}: {report}"
         );
     }
@@ -10695,10 +10725,10 @@ fn the_hosts_selection_is_the_same_cold_and_warm() {
     };
     let rows = |declined: Value, certain: bool| {
         json!({
-            "net.minecraft.server.MinecraftServer": declined,
-            "net.minecraft.server.level.ServerLevel": [["demo.mixin.KeptMixin", certain]],
-            "demo.Target": [["demo.mixin.OnlyMixin", certain]],
-            "demo.Observe": [],
+            "net.minecraft.server.MinecraftServer": {"certain": certain, "complete": true, "mixins": declined},
+            "net.minecraft.server.level.ServerLevel": {"certain": certain, "complete": true, "mixins": [["demo.mixin.KeptMixin", certain]]},
+            "demo.Target": {"certain": certain, "complete": true, "mixins": [["demo.mixin.OnlyMixin", certain]]},
+            "demo.Observe": {"certain": true, "complete": true, "mixins": []},
         })
     };
     let selection = |seed: &str| selection_of(&[&lead, &jar], seed);
@@ -11047,4 +11077,898 @@ fn mixin_members_plugins_call_answer_exactly_in_the_jvm() {
     );
     assert!(!counted(&report, "demo/Target"), "{report}");
     assert!(!counted(&report, "other/Thing"), "{report}");
+}
+
+/// P1-1(a) + P2-2: a config added in code (`Mixins.addConfiguration`) during selection, with NO
+/// plugin and ZERO counted calls, must STILL hand over its selected Mixin AND make every class
+/// (targeted and untargeted alike) uncertain in `--mixin-selection`.
+#[test]
+fn late_config_during_selection_marks_every_class_uncertain_and_lists_its_mixins() {
+    let work = work("p1-1-late-onload");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let plug = plugin(
+        r#"org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");"#,
+        "return true;",
+    );
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plug),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ]);
+    // Mod id sorts after `mixinextras` so `Mixins.addConfiguration` runs on the last config in
+    // Mixin's selection iterator (no ConcurrentModificationException in sponge-mixin).
+    let jar = rt.jar(
+        "late-onload-sel.jar",
+        json!({"schemaVersion":1,"id":"zlate","version":"1","mixins":["declared.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/Plug",
+            "demo/mixin/OnlyMixin",
+        ],
+        vec![
+            (
+                "declared.mixins.json",
+                br#"{"required":true,"package":"demo.none","plugin":"demo.Plug","mixins":[]}"#
+                    .to_vec(),
+            ),
+            (
+                "late.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","mixins":["OnlyMixin"]}"#.to_vec(),
+            ),
+        ],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let (report, _, _) = rt.run_output(
+        &work.0,
+        &[&jar],
+        "main",
+        &parent,
+        "",
+        &["--mixin-selection", "demo.Target,demo.Observe"],
+    );
+    let mixin = &report["mixin"];
+    assert_eq!(observed(&report), "count=42", "{report}");
+    assert!(
+        mixin["selection_global"]
+            .as_str()
+            .is_some_and(|why| why.contains("late.mixins.json")),
+        "expected selection_global naming late.mixins.json: {report}"
+    );
+    assert_eq!(
+        mixin["selection_tainted"]["untargeted"], true,
+        "expected untargeted uncertain on Java side: {report}"
+    );
+    let host_index = &mixin["host_index"];
+    assert_eq!(
+        host_index["all_uncertain"], true,
+        "expected host_index.all_uncertain == true: {report}"
+    );
+    assert_eq!(
+        host_index["selection"]["demo.Target"],
+        json!({"certain": false, "complete": false, "mixins": [["demo.mixin.OnlyMixin", false]]}),
+        "expected late plugin-less mixin listed and uncertain: {report}"
+    );
+    assert_eq!(
+        host_index["selection"]["demo.Observe"],
+        json!({"certain": false, "complete": false, "mixins": []}),
+        "expected untargeted class uncertain even with empty rows: {report}"
+    );
+}
+
+/// P1-1(b) + P2-2: a config added via `Mixins.addConfiguration` after selection — both from
+/// `preLaunch` before `main` loads a class (`reselect()`) and from `main` with no later class load
+/// — must mark every class uncertain in `--mixin-selection`.
+#[test]
+fn late_config_from_entrypoint_marks_selection_uncertain() {
+    let work = work("p1-1-late-entry");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let api = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[api], &rt.classes);
+    rt.compile(&[
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+        (
+            "demo/EarlyAdd.java",
+            r#"package demo; public class EarlyAdd {
+                public static void onPreLaunch() {
+                    org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
+                }
+            }"#,
+        ),
+        (
+            "demo/TailAdd.java",
+            r#"package demo; public class TailAdd {
+                public static void run() {
+                    org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
+                }
+            }"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "late-entry-sel.jar",
+        json!({"schemaVersion":1,"id":"lateep","version":"1","mixins":["declared.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.EarlyAdd::onPreLaunch"],
+                              "main":["demo.Observe::run"],
+                              "tail":["demo.TailAdd::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/EarlyAdd",
+            "demo/TailAdd",
+            "demo/mixin/OnlyMixin",
+        ],
+        vec![
+            (
+                "declared.mixins.json",
+                br#"{"required":true,"package":"demo.none","mixins":[]}"#.to_vec(),
+            ),
+            (
+                "late.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","mixins":["OnlyMixin"]}"#.to_vec(),
+            ),
+        ],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+
+    // Case 1: preLaunch adds config, then main loads Target (reselect() runs).
+    let (prelaunch, _, _) = rt.run_output(
+        &work.0,
+        &[&jar],
+        "preLaunch,main",
+        &parent,
+        "",
+        &["--mixin-selection", "demo.Target,demo.Observe"],
+    );
+    assert_eq!(observed(&prelaunch), "count=42", "{prelaunch}");
+    assert_eq!(
+        prelaunch["mixin"]["host_index"]["all_uncertain"], true,
+        "preLaunch reselect must mark all_uncertain: {prelaunch}"
+    );
+    assert_eq!(
+        prelaunch["mixin"]["host_index"]["selection"]["demo.Target"],
+        json!({"certain": false, "complete": false, "mixins": [["demo.mixin.OnlyMixin", false]]}),
+        "preLaunch reselect must hand over late mixin: {prelaunch}"
+    );
+    assert_eq!(
+        prelaunch["mixin"]["host_index"]["selection"]["demo.Observe"],
+        json!({"certain": false, "complete": false, "mixins": []}),
+        "preLaunch reselect must mark untargeted uncertain: {prelaunch}"
+    );
+
+    // Case 2: entrypoint adds config and returns with no later class load (reselect() never runs).
+    let (tail, _, _) = rt.run_output(
+        &work.0,
+        &[&jar],
+        "tail",
+        &parent,
+        "",
+        &["--mixin-selection", "demo.Target,demo.Observe"],
+    );
+    assert_eq!(
+        tail["mixin"]["selection_tainted"]["untargeted"], true,
+        "late addConfiguration with no following load must mark selectionUncertain: {tail}"
+    );
+    assert_eq!(
+        tail["mixin"]["host_index"]["all_uncertain"], true,
+        "late addConfiguration with no following load must mark host_index.all_uncertain: {tail}"
+    );
+    assert_eq!(
+        tail["mixin"]["host_index"]["selection"]["demo.Observe"],
+        json!({"certain": false, "complete": false, "mixins": []}),
+        "late addConfiguration with no following load must mark classes uncertain: {tail}"
+    );
+}
+
+/// P1-1(c) + P3: a plugin-less config's mixins are handed over in `host_index`, AND a launch
+/// with zero Mixin configs installs an empty selection (empty list, certain), not `None`.
+#[test]
+fn empty_selection_and_pluginless_config_handover() {
+    let work = work("p1-1-pluginless-empty");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut sources: Vec<(&str, &str)> = vec![
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ];
+    sources.extend(DECIDED_MIXINS);
+    rt.compile(&sources);
+
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+
+    // Case 1: launch with ZERO Mixin configs -> selection is empty & certain, NOT None.
+    let empty_jar = rt.jar(
+        "no-mixins.jar",
+        json!({"schemaVersion":1,"id":"nomix","version":"1",
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &["demo/Target", "demo/Observe"],
+        vec![],
+    );
+    let (empty_report, _, _) = rt.run_output(
+        &work.0,
+        &[&empty_jar],
+        "main",
+        &parent,
+        "",
+        &["--mixin-selection", "demo.Target"],
+    );
+    assert!(empty_report["mixin"].is_null(), "{empty_report}");
+    assert_eq!(
+        empty_report["mixin_host_index"]["all_uncertain"], false,
+        "0-config launch must install empty certain selection, not None: {empty_report}"
+    );
+    assert_eq!(
+        empty_report["mixin_host_index"]["selection"]["demo.Target"],
+        json!({"certain": true, "complete": true, "mixins": []}),
+        "0-config launch must report empty certain selection: {empty_report}"
+    );
+
+    // Case 2: plugin-less config with both mod-target and game-target mixins -> handed over.
+    let plain_jar = rt.jar(
+        "plain-mixins.jar",
+        json!({"schemaVersion":1,"id":"plainmix","version":"1","mixins":["plain.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/mixin/OnlyMixin",
+            "demo/mixin/KeptMixin",
+        ],
+        vec![(
+            "plain.mixins.json",
+            br#"{"package":"demo.mixin","mixins":["OnlyMixin","KeptMixin"]}"#.to_vec(),
+        )],
+    );
+    let (plain_report, _, _) = rt.run_output(
+        &work.0,
+        &[&plain_jar],
+        "main",
+        &parent,
+        "",
+        &[
+            "--mixin-selection",
+            "demo.Target,net.minecraft.server.level.ServerLevel,demo.Observe",
+        ],
+    );
+    let host_index = &plain_report["mixin"]["host_index"];
+    assert_eq!(
+        host_index["mixins"], 2,
+        "plugin-less config mixins must be handed over: {plain_report}"
+    );
+    assert_eq!(host_index["known"], 2, "{plain_report}");
+    assert_eq!(host_index["all_uncertain"], false, "{plain_report}");
+    assert_eq!(
+        host_index["selection"]["demo.Target"],
+        json!({"certain": true, "complete": true, "mixins": [["demo.mixin.OnlyMixin", true]]}),
+        "{plain_report}"
+    );
+    assert_eq!(
+        host_index["selection"]["net.minecraft.server.level.ServerLevel"],
+        json!({"certain": true, "complete": true, "mixins": [["demo.mixin.KeptMixin", true]]}),
+        "{plain_report}"
+    );
+    assert_eq!(
+        host_index["selection"]["demo.Observe"],
+        json!({"certain": true, "complete": true, "mixins": []}),
+        "{plain_report}"
+    );
+}
+
+/// P2-1(a): a plugin whose `acceptTargets` is not provably empty (`[RETURN]`) sees shrunk
+/// target sets whenever Decaf leaves mixins out (`configs.excluded > 0`). Its decisions are
+/// unknown (tainted), and if its `getMixins()` is not provably constantly null, every class
+/// becomes uncertain. When `configs.excluded == 0`, `acceptTargets` sees every target and stays
+/// trusted.
+#[test]
+fn accept_targets_with_excluded_mixins_taints_plugin_and_get_mixins_taints_globally() {
+    let work = work("p2-1-accept-targets");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let b = plugin("", "return true;").replace("package demo;", "package other;");
+    let accept_body = "public void acceptTargets(Set<String> mine, Set<String> others) { if (others != null) others.size(); }";
+    let plug_listed = plugin("", DECLINE).replace(
+        "public void acceptTargets(Set<String> mine, Set<String> others) {}",
+        accept_body,
+    );
+    let plug_dynamic = plug_listed.replace(
+        "public List<String> getMixins() { return null; }",
+        "public List<String> getMixins() { return Math.max(1, 2) == 2 ? null : List.of(\"Unseen\"); }",
+    );
+    assert_ne!(plug_listed, plugin("", DECLINE));
+    assert_ne!(plug_dynamic, plug_listed);
+
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let query = "demo.Target,other.Thing,net.minecraft.server.MinecraftServer,demo.Observe";
+
+    let run_case = |label: &str, plug_src: &str, a_mixins: &str| {
+        let mut sources: Vec<(&str, &str)> = vec![
+            ("demo/Target.java", COUNT_TARGET),
+            ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+            ("demo/Plug.java", plug_src),
+            ("demo/Observe.java", OBSERVE),
+            (
+                "other/Thing.java",
+                "package other; public class Thing { public static int count() { return 5; } }",
+            ),
+            (
+                "other/mixin/ThingMixin.java",
+                r#"package other.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(other.Thing.class)
+public class ThingMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+            ),
+            ("other/Plug.java", &b),
+        ];
+        sources.extend(DECIDED_MIXINS);
+        rt.compile(&sources);
+        let first = rt.jar(
+            &format!("a-{label}.jar"),
+            json!({"schemaVersion":1,"id":"amod","version":"1","mixins":["a.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &[
+                "demo/Target",
+                "demo/mixin/OnlyMixin",
+                "demo/mixin/DeclinedMixin",
+                "demo/Plug",
+                "demo/Observe",
+            ],
+            vec![(
+                "a.mixins.json",
+                format!(r#"{{"package":"demo.mixin","plugin":"demo.Plug","mixins":{a_mixins}}}"#)
+                    .into_bytes(),
+            )],
+        );
+        let second = rt.jar(
+            &format!("b-{label}.jar"),
+            json!({"schemaVersion":1,"id":"bmod","version":"1","mixins":["b.mixins.json"]}),
+            &["other/Thing", "other/mixin/ThingMixin", "other/Plug"],
+            vec![(
+                "b.mixins.json",
+                br#"{"package":"other.mixin","plugin":"other.Plug","mixins":["ThingMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        rt.run_output(
+            &work.0,
+            &[&first, &second],
+            "main",
+            &parent,
+            "",
+            &["--mixin-selection", query],
+        )
+        .0
+    };
+
+    // Case 1: excluded > 0, non-empty acceptTargets, getMixins() == null -> only demo.Plug tainted.
+    let scoped = run_case("scoped", &plug_listed, r#"["OnlyMixin","DeclinedMixin"]"#);
+    let mixin = &scoped["mixin"];
+    assert_eq!(mixin["left_to_h5a"], 1, "{scoped}");
+    assert!(
+        mixin["plugin_decisions"]["verdicts"]["demo.Plug"]
+            .as_str()
+            .is_some_and(|why| why.contains("acceptTargets")),
+        "expected demo.Plug verdict naming acceptTargets: {scoped}"
+    );
+    assert_eq!(
+        mixin["plugin_decisions"]["verdicts"]["other.Plug"],
+        Value::Null,
+        "other.Plug must stay trusted: {scoped}"
+    );
+    assert_eq!(mixin["selection_global"], Value::Null, "{scoped}");
+    assert_eq!(mixin["host_index"]["all_uncertain"], false, "{scoped}");
+    assert_eq!(
+        mixin["host_index"]["selection"]["net.minecraft.server.MinecraftServer"],
+        json!({"certain": false, "complete": true, "mixins": [["demo.mixin.DeclinedMixin", false]]}),
+        "tainted plugin must not drop DeclinedMixin: {scoped}"
+    );
+    assert_eq!(
+        mixin["host_index"]["selection"]["demo.Target"],
+        json!({"certain": false, "complete": true, "mixins": [["demo.mixin.OnlyMixin", false]]}),
+        "{scoped}"
+    );
+    assert_eq!(
+        mixin["host_index"]["selection"]["other.Thing"],
+        json!({"certain": true, "complete": true, "mixins": [["other.mixin.ThingMixin", true]]}),
+        "unrelated plugin target must remain certain: {scoped}"
+    );
+    assert_eq!(
+        mixin["host_index"]["selection"]["demo.Observe"],
+        json!({"certain": true, "complete": true, "mixins": []}),
+        "{scoped}"
+    );
+
+    // Case 2: excluded > 0, non-empty acceptTargets, non-constantly-null getMixins() -> global.
+    let global = run_case("global", &plug_dynamic, r#"["OnlyMixin","DeclinedMixin"]"#);
+    let mixin = &global["mixin"];
+    assert!(
+        mixin["selection_global"]
+            .as_str()
+            .is_some_and(|why| why.contains("acceptTargets") && why.contains("getMixins")),
+        "expected global taint naming acceptTargets and getMixins: {global}"
+    );
+    assert_eq!(
+        mixin["selection_tainted"]["untargeted"], true,
+        "expected untargeted uncertain on Java side: {global}"
+    );
+    assert_eq!(
+        mixin["host_index"]["all_uncertain"], true,
+        "expected host_index.all_uncertain == true: {global}"
+    );
+    assert_eq!(
+        mixin["host_index"]["selection"]["other.Thing"],
+        json!({"certain": false, "complete": false, "mixins": [["other.mixin.ThingMixin", false]]}),
+        "{global}"
+    );
+    assert_eq!(
+        mixin["host_index"]["selection"]["demo.Observe"],
+        json!({"certain": false, "complete": false, "mixins": []}),
+        "{global}"
+    );
+
+    // Case 3: excluded == 0, same non-empty acceptTargets -> saw every target, trusted.
+    let exact = run_case("exact", &plug_dynamic, r#"["OnlyMixin"]"#);
+    let mixin = &exact["mixin"];
+    assert_eq!(mixin["left_to_h5a"], 0, "{exact}");
+    assert_eq!(
+        mixin["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null, "other.Plug": null}),
+        "{exact}"
+    );
+    assert_eq!(mixin["selection_global"], Value::Null, "{exact}");
+    assert_eq!(mixin["host_index"]["all_uncertain"], false, "{exact}");
+    assert_eq!(
+        mixin["host_index"]["selection"]["demo.Target"],
+        json!({"certain": true, "complete": true, "mixins": [["demo.mixin.OnlyMixin", true]]}),
+        "{exact}"
+    );
+}
+
+/// P2-1(b): `IMixinConfig.getTargets()` counts when Decaf left mixins out (`configs.excluded > 0`)
+/// and passes cleanly when no mixins were excluded (`configs.excluded == 0`).
+#[test]
+fn imixin_config_get_targets_counts_only_when_mixins_excluded() {
+    let work = work("p2-1-get-targets");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let plug = plugin("", "return true;").replace(
+        "public void preApply(String t, ClassNode n, String m, IMixinInfo i) {}",
+        "public void preApply(String t, ClassNode n, String m, IMixinInfo i) { if (i.getConfig().getTargets().isEmpty()) throw new AssertionError(\"empty targets\"); }",
+    );
+    let mut sources: Vec<(&str, &str)> = vec![
+        ("demo/Target.java", COUNT_TARGET),
+        ("demo/Observe.java", OBSERVE),
+        ("demo/Plug.java", &plug),
+        ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+    ];
+    sources.extend(DECIDED_MIXINS);
+    rt.compile(&sources);
+
+    let key = "org/spongepowered/asm/mixin/extensibility/IMixinConfig#getTargets()Ljava/util/Set;";
+
+    // Case 1: excluded > 0 -> IMixinConfig#getTargets counts (placeholder refuses use on weave).
+    let excluded_jar = rt.jar(
+        "excluded.jar",
+        json!({"schemaVersion":1,"id":"gt","version":"1","mixins":["gt.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/Plug",
+            "demo/mixin/OnlyMixin",
+            "demo/mixin/DeclinedMixin",
+        ],
+        vec![(
+            "gt.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin","DeclinedMixin"]}"#.to_vec(),
+        )],
+    );
+    let excluded = rt.launch(&[&excluded_jar], "main", true, "");
+    assert_eq!(excluded["mixin"]["left_to_h5a"], 1, "{excluded}");
+    assert!(
+        excluded["unknown_host_calls"].to_string().contains(key),
+        "expected IMixinConfig#getTargets to be counted when excluded > 0: {excluded}"
+    );
+    assert_eq!(
+        excluded["mixin"]["failed_transformations"], 1,
+        "using counted IMixinConfig#getTargets placeholder must refuse weave: {excluded}"
+    );
+    assert!(
+        counted(&excluded, "demo/Target"),
+        "woven target whose preApply called IMixinConfig#getTargets must count on load: {excluded}"
+    );
+
+    // Case 2: excluded == 0 -> IMixinConfig#getTargets passes cleanly without counting.
+    let exact_jar = rt.jar(
+        "exact.jar",
+        json!({"schemaVersion":1,"id":"gt","version":"1","mixins":["gt.mixins.json"],
+               "entrypoints":{"main":["demo.Observe::run"]}}),
+        &[
+            "demo/Target",
+            "demo/Observe",
+            "demo/Plug",
+            "demo/mixin/OnlyMixin",
+        ],
+        vec![(
+            "gt.mixins.json",
+            br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin"]}"#.to_vec(),
+        )],
+    );
+    let exact = rt.launch(&[&exact_jar], "main", true, "");
+    assert_eq!(observed(&exact), "count=42", "{exact}");
+    assert_eq!(exact["mixin"]["left_to_h5a"], 0, "{exact}");
+    assert!(
+        !exact["unknown_host_calls"].to_string().contains(key),
+        "IMixinConfig#getTargets must not count when excluded == 0: {exact}"
+    );
+    assert!(!counted(&exact, "demo/Target"), "{exact}");
+}
+
+/// P2-3(a): a plugin requesting the bytes (`IClassBytecodeProvider.getClassNode`) of a game class
+/// that Decaf answers from a shim or cannot find must be counted and taint only that plugin (not
+/// globally, and without touching mod-class reads such as ferritecore/conditional-mixin/neruina).
+#[test]
+fn plugin_reading_game_class_bytes_counts_and_taints_only_that_plugin() {
+    let work = work("p2-3-game-bytes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mc = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer {}",
+    );
+    javac(&[], &[mc], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x0021 net/minecraft/server/MinecraftServer java/lang/Object\n",
+    )
+    .unwrap();
+
+    let b = plugin("", "return true;").replace("package demo;", "package other;");
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let query = "demo.Target,other.Thing,net.minecraft.server.MinecraftServer";
+
+    let run_case = |label: &str, should_apply: &str| {
+        let plug = plugin("", should_apply);
+        let mut sources: Vec<(&str, &str)> = vec![
+            ("demo/Target.java", COUNT_TARGET),
+            ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+            ("demo/Plug.java", &plug),
+            ("demo/Observe.java", OBSERVE),
+            (
+                "other/Thing.java",
+                "package other; public class Thing { public static int count() { return 5; } }",
+            ),
+            (
+                "other/mixin/ThingMixin.java",
+                r#"package other.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(other.Thing.class)
+public class ThingMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+            ),
+            ("other/Plug.java", &b),
+        ];
+        sources.extend(DECIDED_MIXINS);
+        rt.compile(&sources);
+        let first = rt.jar(
+            &format!("a-{label}.jar"),
+            json!({"schemaVersion":1,"id":"amod","version":"1","mixins":["a.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &[
+                "demo/Target",
+                "demo/mixin/OnlyMixin",
+                "demo/mixin/DeclinedMixin",
+                "demo/Plug",
+                "demo/Observe",
+            ],
+            vec![(
+                "a.mixins.json",
+                br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin","DeclinedMixin"]}"#.to_vec(),
+            )],
+        );
+        let second = rt.jar(
+            &format!("b-{label}.jar"),
+            json!({"schemaVersion":1,"id":"bmod","version":"1","mixins":["b.mixins.json"]}),
+            &["other/Thing", "other/mixin/ThingMixin", "other/Plug"],
+            vec![(
+                "b.mixins.json",
+                br#"{"package":"other.mixin","plugin":"other.Plug","mixins":["ThingMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        rt.run_output(
+            &work.0,
+            &[&first, &second],
+            "main",
+            &parent,
+            "",
+            &["--mixin-selection", query],
+        )
+        .0
+    };
+
+    let key = "org/spongepowered/asm/service/IClassBytecodeProvider#getClassNode(";
+
+    // Case 1: shimmed game class -> counted, taints only demo.Plug.
+    let shim_read = run_case(
+        "shim",
+        r#"try { org.spongepowered.asm.service.MixinService.getService().getBytecodeProvider().getClassNode("net.minecraft.server.MinecraftServer", false); }
+           catch (Exception e) { throw new AssertionError(e); }
+           return !mixin.endsWith("DeclinedMixin");"#,
+    );
+    assert!(
+        shim_read["unknown_host_calls"].to_string().contains(key),
+        "expected getClassNode on shimmed game class to count: {shim_read}"
+    );
+    assert_eq!(
+        shim_read["mixin"]["selection_global"],
+        Value::Null,
+        "getClassNode count must attribute per-plugin, not globally: {shim_read}"
+    );
+    assert_eq!(
+        shim_read["mixin"]["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": "counted in its own window", "other.Plug": null}),
+        "{shim_read}"
+    );
+    assert_eq!(
+        shim_read["mixin"]["host_index"]["selection"]["net.minecraft.server.MinecraftServer"],
+        json!({"certain": false, "complete": true, "mixins": [["demo.mixin.DeclinedMixin", false]]}),
+        "{shim_read}"
+    );
+    assert_eq!(
+        shim_read["mixin"]["host_index"]["selection"]["other.Thing"],
+        json!({"certain": true, "complete": true, "mixins": [["other.mixin.ThingMixin", true]]}),
+        "{shim_read}"
+    );
+
+    // Case 2: absent game class -> counted, taints only demo.Plug.
+    let absent_read = run_case(
+        "absent",
+        r#"try { org.spongepowered.asm.service.MixinService.getService().getBytecodeProvider().getClassNode("net.minecraft.server.AbsentGameClass", false); }
+           catch (ClassNotFoundException ignored) {}
+           catch (Exception e) { throw new AssertionError(e); }
+           return !mixin.endsWith("DeclinedMixin");"#,
+    );
+    assert!(
+        absent_read["unknown_host_calls"].to_string().contains(key),
+        "expected getClassNode on absent game class to count: {absent_read}"
+    );
+    assert_eq!(
+        absent_read["mixin"]["selection_global"],
+        Value::Null,
+        "{absent_read}"
+    );
+    assert_eq!(
+        absent_read["mixin"]["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": "counted in its own window", "other.Plug": null}),
+        "{absent_read}"
+    );
+
+    // Case 3: mod class -> NOT counted, stays trusted & certain.
+    let mod_read = run_case(
+        "mod",
+        r#"try { org.spongepowered.asm.service.MixinService.getService().getBytecodeProvider().getClassNode("demo.Target", false); }
+           catch (Exception e) { throw new AssertionError(e); }
+           return !mixin.endsWith("DeclinedMixin");"#,
+    );
+    assert!(
+        !mod_read["unknown_host_calls"].to_string().contains(key),
+        "getClassNode on a mod class must not count: {mod_read}"
+    );
+    assert_eq!(
+        mod_read["mixin"]["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null, "other.Plug": null}),
+        "{mod_read}"
+    );
+    assert_eq!(
+        mod_read["mixin"]["host_index"]["selection"]["net.minecraft.server.MinecraftServer"],
+        json!({"certain": true, "complete": true, "mixins": []}),
+        "{mod_read}"
+    );
+}
+
+/// P2-3(b): a plugin looking up a game class via `Class.forName`, `IClassProvider.findClass`, or
+/// `ClassLoader.loadClass` when answered from a shim or missing must be counted and taint only
+/// that plugin, while `net.fabricmc.api.EnvType` and mod classes stay uncounted.
+#[test]
+fn plugin_class_lookup_on_game_class_counts_and_taints_only_that_plugin() {
+    let work = work("p2-3-game-lookup");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mc = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer {}",
+    );
+    let env_type = write(
+        &work.0.join("shims/net/fabricmc/api/EnvType.java"),
+        "package net.fabricmc.api; public enum EnvType { CLIENT, SERVER }",
+    );
+    javac(&[], &[mc, env_type], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x0021 net/minecraft/server/MinecraftServer java/lang/Object\n\
+         C 0x4031 net/fabricmc/api/EnvType java/lang/Enum\n",
+    )
+    .unwrap();
+
+    let b = plugin("", "return true;").replace("package demo;", "package other;");
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let query = "other.Thing,net.minecraft.server.MinecraftServer";
+
+    let run_case = |label: &str, should_apply: &str| {
+        let plug = plugin("", should_apply);
+        let mut sources: Vec<(&str, &str)> = vec![
+            ("demo/Target.java", COUNT_TARGET),
+            ("demo/mixin/OnlyMixin.java", COUNT_MIXIN),
+            ("demo/Plug.java", &plug),
+            ("demo/Observe.java", OBSERVE),
+            (
+                "other/Thing.java",
+                "package other; public class Thing { public static int count() { return 5; } }",
+            ),
+            (
+                "other/mixin/ThingMixin.java",
+                r#"package other.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(other.Thing.class)
+public class ThingMixin {
+    @Inject(method = "count()I", at = @At("HEAD"), cancellable = true)
+    private static void count(CallbackInfoReturnable<Integer> cir) { cir.setReturnValue(42); }
+}"#,
+            ),
+            ("other/Plug.java", &b),
+        ];
+        sources.extend(DECIDED_MIXINS);
+        rt.compile(&sources);
+        let first = rt.jar(
+            &format!("a-{label}.jar"),
+            json!({"schemaVersion":1,"id":"amod","version":"1","mixins":["a.mixins.json"],
+                   "entrypoints":{"main":["demo.Observe::run"]}}),
+            &[
+                "demo/Target",
+                "demo/mixin/OnlyMixin",
+                "demo/mixin/DeclinedMixin",
+                "demo/Plug",
+                "demo/Observe",
+            ],
+            vec![(
+                "a.mixins.json",
+                br#"{"package":"demo.mixin","plugin":"demo.Plug","mixins":["OnlyMixin","DeclinedMixin"]}"#.to_vec(),
+            )],
+        );
+        let second = rt.jar(
+            &format!("b-{label}.jar"),
+            json!({"schemaVersion":1,"id":"bmod","version":"1","mixins":["b.mixins.json"]}),
+            &["other/Thing", "other/mixin/ThingMixin", "other/Plug"],
+            vec![(
+                "b.mixins.json",
+                br#"{"package":"other.mixin","plugin":"other.Plug","mixins":["ThingMixin"]}"#
+                    .to_vec(),
+            )],
+        );
+        rt.run_output(
+            &work.0,
+            &[&first, &second],
+            "main",
+            &parent,
+            "",
+            &["--mixin-selection", query],
+        )
+        .0
+    };
+
+    for (label, body, expected_key) in [
+        (
+            "forname-shim",
+            r#"try { Class.forName("net.minecraft.server.MinecraftServer", false, Plug.class.getClassLoader()); }
+               catch (ClassNotFoundException e) { throw new AssertionError(e); }
+               return !mixin.endsWith("DeclinedMixin");"#,
+            "java/lang/Class#forName(",
+        ),
+        (
+            "forname-absent",
+            r#"try { Class.forName("net.minecraft.server.AbsentGameClass", false, Plug.class.getClassLoader()); }
+               catch (ClassNotFoundException ignored) {}
+               return !mixin.endsWith("DeclinedMixin");"#,
+            "java/lang/Class#forName(",
+        ),
+        (
+            "findclass-shim",
+            r#"try { org.spongepowered.asm.service.MixinService.getService().getClassProvider().findClass("net.minecraft.server.MinecraftServer", false); }
+               catch (ClassNotFoundException e) { throw new AssertionError(e); }
+               return !mixin.endsWith("DeclinedMixin");"#,
+            "org/spongepowered/asm/service/IClassProvider#findClass(",
+        ),
+        (
+            "loadclass-shim",
+            r#"try { Plug.class.getClassLoader().loadClass("net.minecraft.server.MinecraftServer"); }
+               catch (ClassNotFoundException e) { throw new AssertionError(e); }
+               return !mixin.endsWith("DeclinedMixin");"#,
+            "java/lang/ClassLoader#loadClass(",
+        ),
+    ] {
+        let report = run_case(label, body);
+        assert!(
+            report["unknown_host_calls"]
+                .to_string()
+                .contains(expected_key),
+            "{label}: expected {expected_key} in unknown_host_calls: {report}"
+        );
+        assert_eq!(
+            report["mixin"]["selection_global"],
+            Value::Null,
+            "{label}: must taint per-plugin, not globally: {report}"
+        );
+        assert_eq!(
+            report["mixin"]["plugin_decisions"]["verdicts"],
+            json!({"demo.Plug": "counted in its own window", "other.Plug": null}),
+            "{label}: {report}"
+        );
+        assert_eq!(
+            report["mixin"]["host_index"]["selection"]["net.minecraft.server.MinecraftServer"],
+            json!({"certain": false, "complete": true, "mixins": [["demo.mixin.DeclinedMixin", false]]}),
+            "{label}: {report}"
+        );
+        assert_eq!(
+            report["mixin"]["host_index"]["selection"]["other.Thing"],
+            json!({"certain": true, "complete": true, "mixins": [["other.mixin.ThingMixin", true]]}),
+            "{label}: {report}"
+        );
+    }
+
+    // Fabric Loader API (`net.fabricmc.api.EnvType`, like collective) and mod classes stay uncounted.
+    let allowed = run_case(
+        "allowed",
+        r#"try {
+               Class.forName("net.fabricmc.api.EnvType", false, Plug.class.getClassLoader());
+               Class.forName("demo.Target", false, Plug.class.getClassLoader());
+           } catch (ClassNotFoundException e) { throw new AssertionError(e); }
+           return !mixin.endsWith("DeclinedMixin");"#,
+    );
+    assert_eq!(
+        allowed["mixin"]["plugin_decisions"]["verdicts"],
+        json!({"demo.Plug": null, "other.Plug": null}),
+        "EnvType and mod class lookups must not count: {allowed}"
+    );
+    assert_eq!(
+        allowed["mixin"]["host_index"]["selection"]["net.minecraft.server.MinecraftServer"],
+        json!({"certain": true, "complete": true, "mixins": []}),
+        "{allowed}"
+    );
 }

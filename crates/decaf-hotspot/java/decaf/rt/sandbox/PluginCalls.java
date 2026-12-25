@@ -38,6 +38,14 @@ public final class PluginCalls {
     /** Counts on each thread that {@link #effectOnly} found no code can read. */
     private static final ThreadLocal<long[]> EFFECT_ONLY = ThreadLocal.withInitial(() -> new long[1]);
 
+    /** Nesting depth of active plugin windows on this thread ({@link #inWindow}). */
+    private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+
+    /** Whether this thread is currently inside a Mixin config plugin window ({@link #enter}/{@link #exit}). */
+    static boolean inWindow() {
+        return DEPTH.get()[0] > 0;
+    }
+
     /**
      * Make a counted call that answers nothing and whose only unknown is a file it marked
      * unknown, such as {@code FileStreams.store}. No later code can tell the difference without
@@ -70,6 +78,7 @@ public final class PluginCalls {
 
     /** A plugin window of class {@code plugin} (binary name) starts on this thread. */
     public static void enter(String plugin) {
+        DEPTH.get()[0]++;
         Listener current = listener;
         if (current != null) current.enter(plugin);
     }
@@ -82,6 +91,8 @@ public final class PluginCalls {
 
     /** The window {@link #enter} last opened on this thread ends (normally or by a throw). */
     public static void exit() {
+        int[] depth = DEPTH.get();
+        if (depth[0] > 0) depth[0]--;
         Listener current = listener;
         if (current != null) current.exit();
     }

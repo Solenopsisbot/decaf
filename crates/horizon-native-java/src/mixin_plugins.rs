@@ -88,90 +88,202 @@ struct PluginSession {
     answers: BTreeMap<(String, String), Result<bool, String>>,
 }
 
-/// M1 (docs/hotspot/mixin.md, "Plugin decisions"): what the launch's real Mixin decided for
-/// each mixin a config with a plugin lists on this side. On HotSpot the JVM runs Fabric's
-/// Mixin, which asks every plugin about every listed mixin with the whole pack loaded; the
-/// sessions above run each plugin on its jar alone, so a plugin that applies a compat mixin
-/// only when another mod is present declines it here and applies it there. When a launch
-/// installs these ([`crate::StdHost::set_launch_mixin_decisions`]), the runtime Mixin index
-/// follows them instead of the sessions: a known decision answers exactly, and a mixin whose
-/// plugin's decision is not known (it ran after a counted call) is treated as selected but not
-/// applied, so proofs that read [`crate::Runtime::selected_mixins_targeting`] never miss it.
+/// One mixin's selection decision handed over from the launch's real Mixin (`LaunchMixinDecisions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LaunchMixinDecision {
+    /// Known decision: the exact set of targets (internal names) Mixin kept for this mixin.
+    /// An empty set means Mixin declined the mixin for every target.
+    Known(BTreeSet<String>),
+    /// Unknown decision: Mixin's selection of this mixin may differ from real Fabric's.
+    /// Holds any targets (internal names) the JVM observed for this mixin so refmap-remapped
+    /// or companion targets are never lost; real Fabric may apply or decline it.
+    Uncertain(BTreeSet<String>),
+}
+
+/// M1 (docs/hotspot/mixin.md, "Plugin decisions"): what the launch's real Mixin selected on this
+/// side — every mixin Mixin selected (plugin configs, plugin-less configs, companions and late
+/// configs), plus launch-wide uncertainty (`all_uncertain`) and target-level uncertainty
+/// (`uncertain_targets`, even for targets with no mixin rows).
+///
+/// On HotSpot the JVM runs Fabric's Mixin with the whole pack loaded; the sessions above run each
+/// plugin on its jar alone. When a launch installs these
+/// ([`crate::StdHost::set_launch_mixin_decisions`]), the runtime Mixin index follows them instead
+/// of the sessions: a known decision answers exactly, an uncertain mixin is treated as selected
+/// but not applied, and [`crate::hotspot_api::HostContext::mixin_selection`] /
+/// [`crate::hotspot_api::HostContext::launch_mixin_selection`] answer alone without asking Java.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchMixinDecisions {
-    /// Mixin (internal name) → the targets (internal names) Mixin kept after the plugin
-    /// answered, or `None` when the decision is not known.
-    mixins: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// Mixin (internal name) → the launch's decision for that mixin.
+    mixins: BTreeMap<String, LaunchMixinDecision>,
+    /// True when every class (targeted or not) may have unseen Mixins.
+    all_uncertain: bool,
+    /// Target classes (internal names) marked uncertain in the handover (including targets
+    /// that have no mixin rows).
+    uncertain_targets: BTreeSet<String>,
 }
 
 /// One [`LaunchMixinDecisions`] answer for a `(mixin, target)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaunchVerdict {
-    /// The plugin kept the target: Mixin applies the mixin there.
+    /// Mixin kept the target: real Mixin applies the mixin there.
     Applies,
-    /// The plugin declined the target (or the mixin): Mixin never applies it there.
+    /// Mixin declined the target (or the mixin): real Mixin never applies it there.
     Declined,
-    /// The plugin's decision is not known: the mixin may apply.
+    /// The decision is not known: real Mixin may apply or leave it out.
     Uncertain,
 }
 
 impl LaunchMixinDecisions {
-    /// Parse the JVM's rows (`Weaving.pluginDecisions`): `mixin \t known \t targets`, with
-    /// the mixin and its targets as binary names, `known` `1` or `0`, and the targets
-    /// comma-separated, `-` when Mixin never prepared the mixin. A mixin listed twice with
-    /// different answers is not known.
+    /// Parse the JVM's rows (`Weaving.pluginDecisions`):
+    /// - `*\tglobal`: launch-wide uncertainty (every class, targeted or not, is uncertain);
+    /// - `?\t<target>`: target-level uncertainty for `<target>` (binary name), even with no rows;
+    /// - `<mixin>\t<known>\t<targets>`: per-mixin decision (`mixin` and `targets` binary names,
+    ///   `known` `1` or `0`, `targets` comma-separated, `-` when Mixin never prepared the mixin
+    ///   or targets were not sent).
+    ///
+    /// A mixin listed twice with different answers becomes uncertain with the union of targets.
     pub fn parse(rows: &[String]) -> Result<Self, String> {
-        let mut mixins: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+        let mut mixins: BTreeMap<String, LaunchMixinDecision> = BTreeMap::new();
+        let mut all_uncertain = false;
+        let mut uncertain_targets: BTreeSet<String> = BTreeSet::new();
         for row in rows {
             let mut fields = row.split('\t');
-            let (Some(mixin), Some(known), Some(targets), None) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
+            let Some(first) = fields.next() else {
+                return Err(format!("malformed plugin decision row {row:?}"));
+            };
+            if first == "*" {
+                match (fields.next(), fields.next()) {
+                    (Some("global"), None) => {
+                        all_uncertain = true;
+                        continue;
+                    }
+                    _ => return Err(format!("malformed plugin decision row {row:?}")),
+                }
+            }
+            if first == "?" {
+                match (fields.next(), fields.next()) {
+                    (Some(target), None) if !target.is_empty() => {
+                        uncertain_targets.insert(target.replace('.', "/"));
+                        continue;
+                    }
+                    _ => return Err(format!("malformed plugin decision row {row:?}")),
+                }
+            }
+            let (Some(known), Some(targets), None) = (fields.next(), fields.next(), fields.next())
             else {
                 return Err(format!("malformed plugin decision row {row:?}"));
             };
-            if mixin.is_empty() || !matches!(known, "0" | "1") {
+            if first.is_empty() || !matches!(known, "0" | "1") {
                 return Err(format!("malformed plugin decision row {row:?}"));
             }
-            let decided = (known == "1" && targets != "-").then(|| {
-                targets
-                    .split(',')
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.replace('.', "/"))
-                    .collect::<BTreeSet<_>>()
-            });
-            let key = mixin.replace('.', "/");
-            match mixins.get(&key).map(|previous| *previous == decided) {
-                Some(true) => {}
-                Some(false) => {
-                    mixins.insert(key, None);
+            let parse_targets = |raw: &str| -> BTreeSet<String> {
+                if raw == "-" || raw.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    raw.split(',')
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.replace('.', "/"))
+                        .collect()
+                }
+            };
+            let decided = if known == "1" && targets != "-" {
+                LaunchMixinDecision::Known(parse_targets(targets))
+            } else {
+                LaunchMixinDecision::Uncertain(parse_targets(targets))
+            };
+            let key = first.replace('.', "/");
+            match mixins.get_mut(&key) {
+                Some(previous) if *previous == decided => {}
+                Some(previous) => {
+                    let mut merged = match previous {
+                        LaunchMixinDecision::Known(set) | LaunchMixinDecision::Uncertain(set) => {
+                            std::mem::take(set)
+                        }
+                    };
+                    match decided {
+                        LaunchMixinDecision::Known(set) | LaunchMixinDecision::Uncertain(set) => {
+                            merged.extend(set);
+                        }
+                    }
+                    *previous = LaunchMixinDecision::Uncertain(merged);
                 }
                 None => {
                     mixins.insert(key, decided);
                 }
             }
         }
-        Ok(Self { mixins })
+        Ok(Self {
+            mixins,
+            all_uncertain,
+            uncertain_targets,
+        })
     }
 
-    /// Whether the launch answered for no mixin at all (no selected config has a plugin).
+    /// Whether the handover carries no mixins and no uncertainty flags (a clean empty launch).
     pub(crate) fn is_empty(&self) -> bool {
-        self.mixins.is_empty()
+        self.mixins.is_empty() && !self.all_uncertain && self.uncertain_targets.is_empty()
     }
 
     /// How many mixins the launch answered for, and how many of those are known.
+    /// When `all_uncertain` is set, no mixin decision is certain (`known == 0`).
     pub fn counts(&self) -> (usize, usize) {
-        let known = self.mixins.values().filter(|d| d.is_some()).count();
+        let known = if self.all_uncertain {
+            0
+        } else {
+            self.mixins
+                .values()
+                .filter(|d| matches!(d, LaunchMixinDecision::Known(_)))
+                .count()
+        };
         (self.mixins.len(), known)
     }
 
+    /// Whether the launch selection is globally uncertain (every class may have unseen Mixins).
+    pub fn all_uncertain(&self) -> bool {
+        self.all_uncertain
+    }
+
+    /// Target classes (internal names) explicitly marked uncertain in the handover (even if they
+    /// have no mixin rows).
+    pub fn uncertain_targets(&self) -> &BTreeSet<String> {
+        &self.uncertain_targets
+    }
+
     /// The answer for `mixin` at `target` (internal names), or `None` when the launch named
-    /// no decision for the mixin (its config has no plugin, or it is a companion): the
-    /// config gates answer as before.
+    /// no decision for the mixin: the config gates answer as before.
     pub(crate) fn verdict(&self, mixin: &str, target: &str) -> Option<LaunchVerdict> {
         Some(match self.mixins.get(mixin)? {
-            None => LaunchVerdict::Uncertain,
-            Some(kept) if kept.contains(target) => LaunchVerdict::Applies,
-            Some(_) => LaunchVerdict::Declined,
+            LaunchMixinDecision::Uncertain(_) => LaunchVerdict::Uncertain,
+            LaunchMixinDecision::Known(kept) if kept.contains(target) => LaunchVerdict::Applies,
+            LaunchMixinDecision::Known(_) => LaunchVerdict::Declined,
+        })
+    }
+
+    /// Mixins that the launch explicitly recorded as targeting `class` (internal name), each
+    /// paired with whether its selection on `class` is certain (`false` under `all_uncertain`
+    /// or `Uncertain`). Covers refmap-remapped, companion, or late-config targets that jar
+    /// annotation scans alone might not place on `class`.
+    pub(crate) fn mixins_targeting(&self, class: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for (mixin, decision) in &self.mixins {
+            match decision {
+                LaunchMixinDecision::Known(targets) if targets.contains(class) => {
+                    out.push((mixin.clone(), !self.all_uncertain));
+                }
+                LaunchMixinDecision::Uncertain(targets) if targets.contains(class) => {
+                    out.push((mixin.clone(), false));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every `(mixin, targets, certain)` recorded in the handover.
+    pub(crate) fn iter_mixins(&self) -> impl Iterator<Item = (&str, &BTreeSet<String>, bool)> {
+        self.mixins.iter().map(|(mixin, decision)| match decision {
+            LaunchMixinDecision::Known(targets) => (mixin.as_str(), targets, !self.all_uncertain),
+            LaunchMixinDecision::Uncertain(targets) => (mixin.as_str(), targets, false),
         })
     }
 }

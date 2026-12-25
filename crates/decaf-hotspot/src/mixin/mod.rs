@@ -91,10 +91,19 @@ extern "system" fn counted_changed(mut env: JNIEnv<'_>, _: JClass<'_>) -> jobjec
 }
 
 /// M1: `Counted.decided` (docs/hotspot/mixin.md, "The host's index"): the model session's Mixin
-/// index answers plugin configs from the launch's real selection from here on. Rows the host
-/// cannot read refuse the launch.
+/// index follows the launch's real selection from here on (or clears it when `rows` is null).
+/// Rows the host cannot read refuse the launch. Uses `try_with_context` so late `reselect()` or
+/// `Mixins.addConfiguration` from a supervised worker thread can also update or invalidate the
+/// host's selection.
 extern "system" fn counted_decided<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, rows: JObjectArray<'l>) {
     crate::bridge::worker_boundary(&mut env, (), |env| {
+        if rows.is_null() {
+            if let Err(fail) = crate::bridge::try_with_context(|s| s.clear_launch_mixin_decisions())
+            {
+                crate::bridge::reject(env, fail);
+            }
+            return;
+        }
         let decisions = match string_array(env, &rows)
             .and_then(|rows| horizon_native_java::LaunchMixinDecisions::parse(&rows))
         {
@@ -105,7 +114,9 @@ extern "system" fn counted_decided<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, rows:
                 return;
             }
         };
-        if let Err(fail) = crate::bridge::try_with(|s| s.follow_launch_mixin_decisions(decisions)) {
+        if let Err(fail) =
+            crate::bridge::try_with_context(|s| s.follow_launch_mixin_decisions(decisions))
+        {
             crate::bridge::reject(env, fail);
         }
     })

@@ -1526,36 +1526,133 @@ impl Drop for BackingAllocation {
     }
 }
 
-/// One Mixin real Mixin selected for a class ([`HostContext::mixin_selection`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One Mixin real Mixin selected for a class ([`ClassMixinSelection`], [`MixinSelection`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SelectedMixin {
     /// The mixin class, as an internal name.
     pub name: String,
-    /// Whether real Mixin selects it there for sure. False when the decision of the config
-    /// plugin that controls it is not known: real Fabric may apply it or leave it out.
+    /// Whether real Mixin selects it on that target for sure. False when the decision of the
+    /// config plugin that controls it is not known, or when the launch selection as a whole is
+    /// uncertain: real Fabric may apply it or leave it out.
     pub certain: bool,
+}
+
+/// M1 (docs/hotspot/mixin.md, "Asking which mixins a class has"): the launch's real Mixin
+/// selection for one target class ([`HostContext::mixin_selection`], [`MixinSelection::for_class`]).
+///
+/// Answers alone without asking the JVM, even when `mixins` is empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassMixinSelection {
+    /// Mixins real Mixin selected (or may select) for this class, sorted by internal name.
+    pub mixins: Vec<SelectedMixin>,
+    /// Whether `mixins` is the exact set real Fabric selects for this class.
+    ///
+    /// `false` when `complete` is `false` (global uncertainty or target-level uncertainty without
+    /// full mixin rows) or when any entry in `mixins` has `certain == false`.
+    pub certain: bool,
+    /// Whether `mixins` is a complete upper bound (superset) of every Mixin real Fabric may weave
+    /// into this class.
+    ///
+    /// `false` when the launch is globally uncertain (`all_uncertain`) or this class is in
+    /// `uncertain_targets` (an uncertain target with no full mixin rows). `true` when every Mixin
+    /// real Fabric may weave into this class is present in `mixins` (even if some entries have
+    /// `certain == false`).
+    pub complete: bool,
+}
+
+/// M1 (docs/hotspot/mixin.md, "Asking which mixins a class has"): the launch's whole Mixin
+/// selection ([`HostContext::launch_mixin_selection`]), serving both whole-launch consumers
+/// (P1b/P3 `mixin::game::install`) and per-class queries ([`Self::for_class`]) from one unified
+/// type without asking the JVM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MixinSelection {
+    /// Target class (internal name) → selected Mixins on that target, sorted by internal name.
+    /// Includes interface-injection Mixins and unrunnable/uncertain Mixins.
+    pub by_target: BTreeMap<String, Vec<SelectedMixin>>,
+    /// True when every class (even one not in `by_target` or `uncertain_targets`) may have unseen
+    /// Mixins (e.g., an unattributed count, a counted Mixin member, a tainted plugin whose
+    /// `getMixins` is not constantly null, a config added via `Mixins.addConfiguration`, or a
+    /// late reselection).
+    pub all_uncertain: bool,
+    /// Target classes (internal names) explicitly marked uncertain in the handover (including
+    /// targets that have no rows in `by_target`).
+    pub uncertain_targets: BTreeSet<String>,
+}
+
+impl MixinSelection {
+    /// Per-class selection view, identical to [`HostContext::mixin_selection`].
+    pub fn for_class(&self, class: &str) -> ClassMixinSelection {
+        let mixins = self.by_target.get(class).cloned().unwrap_or_default();
+        let complete = !self.all_uncertain && !self.uncertain_targets.contains(class);
+        let certain = complete && mixins.iter().all(|m| m.certain);
+        ClassMixinSelection {
+            mixins,
+            certain,
+            complete,
+        }
+    }
+
+    /// Whether `class` (internal name) has an exact selection (`self.for_class(class).certain`).
+    pub fn is_certain(&self, class: &str) -> bool {
+        !self.all_uncertain
+            && !self.uncertain_targets.contains(class)
+            && self
+                .by_target
+                .get(class)
+                .is_none_or(|ms| ms.iter().all(|m| m.certain))
+    }
+
+    /// Whether `by_target.get(class)` is a complete upper bound of every Mixin real Fabric may
+    /// weave into `class` (`self.for_class(class).complete`).
+    pub fn is_complete(&self, class: &str) -> bool {
+        !self.all_uncertain && !self.uncertain_targets.contains(class)
+    }
+
+    /// Uncertain target classes that have no mixin rows in `by_target`.
+    pub fn uncertain_targets_without_rows(&self) -> BTreeSet<String> {
+        self.uncertain_targets
+            .iter()
+            .filter(|t| !self.by_target.contains_key(t.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Whole-launch view inverted by mixin: `mixin -> { target -> certain }`.
+    pub fn by_mixin(&self) -> BTreeMap<String, BTreeMap<String, bool>> {
+        let mut out: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+        for (target, mixins) in &self.by_target {
+            let target_ok = !self.all_uncertain && !self.uncertain_targets.contains(target);
+            for mixin in mixins {
+                let entry = out.entry(mixin.name.clone()).or_default();
+                let certain = mixin.certain && target_ok;
+                entry
+                    .entry(target.clone())
+                    .and_modify(|prev| *prev &= certain)
+                    .or_insert(certain);
+            }
+        }
+        out
+    }
 }
 
 impl HostContext<'_, '_> {
     /// M1 (docs/hotspot/mixin.md, "Asking which mixins a class has"): the Mixins real Mixin
-    /// selected for `class` (internal name), config plugins' decisions included, each with
-    /// whether that is certain. `None` when the launch installed no decisions
-    /// ([`HostSession::follow_launch_mixin_decisions`]): then nothing is known here, which is not
-    /// the same as an empty list. Sorted by name, so the same selection gives the same rows whatever
-    /// order the jars were indexed in and whether or not the weaver keeps the mixin. A class with a mixin that is not certain, or for which
-    /// `Weaving.selectionUncertain` is true, has no exact selection.
-    pub fn mixin_selection(&self, class: &str) -> Option<Vec<SelectedMixin>> {
-        let mut selected = self.runtime.mixin_selection(class)?;
-        selected.sort();
-        Some(
-            selected
-                .into_iter()
-                .map(|(name, certain)| SelectedMixin { name, certain })
-                .collect(),
-        )
+    /// selected for `class` (internal name), config plugins' decisions and launch/target
+    /// uncertainty included. `None` when the launch installed no selection (or cleared it):
+    /// then nothing is known here, which is not the same as an empty list. Answers alone without
+    /// asking the JVM, even when `mixins` is empty.
+    pub fn mixin_selection(&self, class: &str) -> Option<ClassMixinSelection> {
+        self.runtime.mixin_selection(class)
     }
 
-    /// M1: how many mixins the launch's plugin decisions name, and how many of those are known,
+    /// M1 (docs/hotspot/mixin.md, "Asking which mixins a class has"): the launch's complete Mixin
+    /// selection across all targets (with per-mixin certainty, `all_uncertain`, and
+    /// `uncertain_targets`), or `None` when the launch installed no selection (or cleared it).
+    pub fn launch_mixin_selection(&self) -> Option<MixinSelection> {
+        self.runtime.launch_mixin_selection()
+    }
+
+    /// M1: how many mixins the launch's handover names, and how many of those are known,
     /// or `None` when the launch installed none (see [`Self::mixin_selection`]).
     pub fn launch_mixin_decision_counts(&self) -> Option<(usize, usize)> {
         self.runtime
@@ -1682,13 +1779,20 @@ impl HostSession {
     }
 
     /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): from now on the runtime Mixin index
-    /// answers plugin configs from the launch's real Mixin selection
-    /// ([`crate::LaunchMixinDecisions`]), read from the JVM once Mixin has selected. The
-    /// session's runtime was built before; it drops its index so the next question builds
-    /// one under the new decisions (and their cache key).
+    /// answers from the launch's real Mixin selection ([`crate::LaunchMixinDecisions`]), read
+    /// from the JVM once Mixin has selected. The session's runtime drops its index so the next
+    /// question builds one under the new decisions (and their cache key).
     pub fn follow_launch_mixin_decisions(&mut self, decisions: crate::LaunchMixinDecisions) {
         let runtime = self.runtime.as_deref_mut().expect("open model session");
         runtime.host.set_launch_mixin_decisions(decisions);
+        runtime.mixin_index.follow_launch_decisions(&*runtime.host);
+    }
+
+    /// M1: clear installed launch Mixin decisions, returning `mixin_selection` and
+    /// `launch_mixin_selection` to `None`.
+    pub fn clear_launch_mixin_decisions(&mut self) {
+        let runtime = self.runtime.as_deref_mut().expect("open model session");
+        runtime.host.clear_launch_mixin_decisions();
         runtime.mixin_index.follow_launch_decisions(&*runtime.host);
     }
 

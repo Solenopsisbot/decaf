@@ -1643,8 +1643,14 @@ public final class Boundary {
                 boolean mixinLookup = internal(DecafNames.element(lk.lookupClass())).startsWith("org/spongepowered/asm/mixin/");
                 // Re-review 2 B3: `findClass` resolves a name in the lookup class's loader, where
                 // Decaf's runtime is parent-first: by any spelling, refused.
-                if (name.equals("findClass") && args[1] instanceof String className && DecafNames.unsupportedLookup(className)) {
-                    throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                if (name.equals("findClass") && args[1] instanceof String className) {
+                    if (DecafNames.unsupportedLookup(className)) {
+                        throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                    }
+                    if (PluginCalls.inWindow()
+                            && gameClassLookup(lookup.lookupClass().getClassLoader(), className)) {
+                        countInert(owner, name, desc);
+                    }
                 }
                 if (!mixinLookup && name.equals("unreflect") && args[1] instanceof Method method
                         && method.getDeclaringClass() == Class.class && GameMixins.query(method.getName())) {
@@ -1811,8 +1817,15 @@ public final class Boundary {
                 // runtime (parent-first, FabricClassLoader), arrays through their element. Knot
                 // has no such class. Any name argument counts (`findClass(module, name)`).
                 for (int i = isStatic ? 0 : 1; i < args.length; i++) {
-                    if (args[i] instanceof String className && DecafNames.unsupportedLookup(className)) {
-                        throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                    if (args[i] instanceof String className) {
+                        if (DecafNames.unsupportedLookup(className)) {
+                            throw Bridge.refuse(owner + "#" + name + desc + " " + className);
+                        }
+                        // P2-3: count a plugin looking up a game class answered from a shim or absent.
+                        if (PluginCalls.inWindow()
+                                && gameClassLookup(lookup.lookupClass().getClassLoader(), className)) {
+                            countInert(owner, name, desc);
+                        }
                     }
                 }
             } else if (owner.equals("java/lang/invoke/MethodType")) {
@@ -1905,6 +1918,34 @@ public final class Boundary {
             } else if (FileStreams.modelledClass(owner) != null) {
                 // H6 ("File streams"): only a modelled stream answers, from its overrides.
                 if (!isStatic && !FileStreams.modelled(receiver)) return counted(owner, name, desc, result);
+            } else if (isStatic && owner.equals("org/spongepowered/asm/mixin/Mixins")
+                    && (name.equals("addConfiguration") || name.equals("addConfigurations"))) {
+                // P1-1: after Mixins.addConfiguration/addConfigurations runs outside selection,
+                // mark the launch selection uncertain immediately even if no later class loads.
+                Object answer = originalArray.invokeExact(args);
+                if (decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mcl) {
+                    mcl.noteLateMixinConfig();
+                }
+                return answer;
+            } else if (!isStatic && owner.equals("org/spongepowered/asm/mixin/extensibility/IMixinConfig")
+                    && name.equals("getTargets") && desc.equals("()Ljava/util/Set;")) {
+                // P2-1: when Decaf left mixins out of the weave (configs.excluded > 0),
+                // IMixinConfig.getTargets() returns fewer targets than Fabric. Count file-inertly.
+                if (decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mcl
+                        && mcl.hasExcludedMixins()) {
+                    return countedInert(owner, name, desc, result);
+                }
+            } else if (!isStatic && name.equals("getClassNode")
+                    && (owner.equals("org/spongepowered/asm/service/IClassBytecodeProvider")
+                        || owner.equals(Policy.MIXIN_SERVICE))) {
+                // P2-3: count a request for game-class bytes that Decaf answers from a shim or
+                // cannot find (leaving mod classes, real parent libraries, and Decaf refusals alone).
+                if (receiver != null && isMixinServiceClass(receiver.getClass())
+                        && args.length > 1 && args[1] instanceof String className
+                        && !DecafNames.isDecafName(className) && !DecafNames.unsupportedMixinBytes(className)
+                        && gameOrShimBytes(lookup.lookupClass().getClassLoader(), className)) {
+                    countInert(owner, name, desc);
+                }
             } else if (owner.equals("org/apache/commons/lang3/SystemUtils")) {
                 String key = switch (name) {
                     case "getJavaHome", "getJavaHomePath" -> "java.home";
@@ -3037,6 +3078,68 @@ public final class Boundary {
      * which leaves the file model's epoch alone ({@code sandbox.rs}, {@code count_file_inert}).
      */
     static native int countFileInert(String owner, String name, String desc);
+
+    /**
+     * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in
+     * Minecraft's or Fabric API's jar rather than in a mod jar. Excludes Fabric Loader API
+     * ({@code net/fabricmc/api/}, {@code net/fabricmc/loader/}), which Decaf serves verbatim.
+     */
+    private static boolean isGameClassName(String internal) {
+        return internal.startsWith("net/minecraft/")
+                || internal.startsWith("com/mojang/")
+                || internal.startsWith("net/fabricmc/fabric/");
+    }
+
+    /**
+     * P2-3: whether a request for class bytes ({@code getClassNode}, {@code getResourceAsStream})
+     * of {@code className} is answered from a Decaf shim or cannot be found for a game class (not
+     * already proven absent on this side). Real mod classes, JDK classes, and real parent
+     * libraries (e.g. {@code com/mojang/brigadier/*}) answer {@code false}.
+     */
+    static boolean gameOrShimBytes(ClassLoader loader, String className) {
+        if (className == null || className.isEmpty()) return false;
+        ModClassLoader mcl = loader instanceof ModClassLoader m ? m
+                : decaf.rt.Driver.loader instanceof ModClassLoader m ? m : null;
+        if (mcl == null) return false;
+        String internal = DecafNames.normalized(DecafNames.element(className).replace('.', '/'));
+        if (mcl.isAbsentOnSide(internal)) return false;
+        if (mcl.isShim(internal)) return true;
+        return isGameClassName(internal) && mcl.getResource(internal + ".class") == null;
+    }
+
+    /**
+     * P2-3: whether a class lookup ({@code findClass}, {@code Class.forName},
+     * {@code ClassLoader.loadClass}, {@code Lookup.findClass}) of {@code className} resolves a
+     * game class from a shim or misses an unshimmed game class (not proven absent on this side).
+     * Excludes Fabric Loader API ({@code net/fabricmc/api/*}, {@code net/fabricmc/loader/*}).
+     */
+    static boolean gameClassLookup(ClassLoader loader, String className) {
+        if (className == null || className.isEmpty()) return false;
+        ModClassLoader mcl = loader instanceof ModClassLoader m ? m
+                : decaf.rt.Driver.loader instanceof ModClassLoader m ? m : null;
+        if (mcl == null) return false;
+        String internal = DecafNames.normalized(DecafNames.element(className).replace('.', '/'));
+        if (!isGameClassName(internal) || mcl.isAbsentOnSide(internal)) return false;
+        if (mcl.isShim(internal)) return true;
+        return mcl.getResource(internal + ".class") == null;
+    }
+
+    /**
+     * File-inert {@link #count} that still notifies {@link PluginCalls} so a read-only Mixin
+     * query counted during selection attributes to its plugin window without poisoning the file
+     * model's epoch for unrelated mods.
+     */
+    static int countInert(String owner, String name, String desc) {
+        PluginCalls.counted(owner + "#" + name + desc);
+        int shape = countFileInert(owner, name, desc);
+        if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
+        return shape;
+    }
+
+    /** {@link #counted(String, String, String, Class)} through {@link #countInert}. */
+    static Object countedInert(String owner, String name, String desc, Class<?> result) {
+        return neutral(countInert(owner, name, desc), owner, name, desc, result);
+    }
 
     /** {@link #counted(String, String, String, Class)} through {@link #countFileInert}. */
     static Object countedFileInert(String owner, String name, String desc, Class<?> result) {

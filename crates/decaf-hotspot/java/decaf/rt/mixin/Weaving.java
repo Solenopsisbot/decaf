@@ -108,15 +108,28 @@ public interface Weaving {
     default String[] gameFileHooks() { return new String[]{"?"}; }
 
     /**
-     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): one row per mixin a config with a plugin
-     * lists on this side, and per mixin the plugin's {@code getMixins} named ({@code mixin \t known \t targets}: binary names, {@code known} 1 when
-     * Decaf trusts the plugin's decisions, the targets Mixin kept comma-separated, {@code -}
-     * when it never prepared the mixin), or null before selection succeeded. The host's
-     * runtime Mixin index follows these instead of its own plugin sessions
-     * ({@link Counted#decided}).
+     * M1 (docs/hotspot/mixin.md, "Plugin decisions"): one row per mixin Mixin selected on this
+     * side (plugin configs, plugin-less configs, companions and late configs), plus launch-wide
+     * ({@code *\tglobal}) and target-level ({@code ?\t<target>}) uncertainty rows, or null before
+     * selection succeeded. The host's runtime Mixin index follows these ({@link Counted#decided}).
      */
     default String[] pluginDecisions() {
         return null;
+    }
+
+    /**
+     * P1-1: a mod called {@code Mixins.addConfiguration}/{@code addConfigurations} after
+     * {@link #start} finished. Mark the selection uncertain and update the host immediately, even
+     * if no further class loads trigger {@code reselect()}.
+     */
+    default void noteLateConfig() {}
+
+    /**
+     * P2-1: whether Decaf left any listed mixins out of the weave ({@code configs.excluded > 0}),
+     * so target sets such as {@code IMixinConfig.getTargets()} are smaller than on real Fabric.
+     */
+    default boolean hasExcludedMixins() {
+        return false;
     }
 
     /**

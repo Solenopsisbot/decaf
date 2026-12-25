@@ -53,23 +53,57 @@ fn epoch_ladder_json(
 }
 
 /// M1: what the host's own Mixin index follows (`Counted.decided`), for the report: how many of the
-/// launch's plugin decisions it holds and knows, and its selection of each class asked for
-/// (`--mixin-selection`), as `[mixin, certain]` rows. Null when the launch handed none over and the
-/// index still reads the interpreter's plugin sessions.
+/// launch's selection rows it holds and knows, whether the launch is globally uncertain, any
+/// target-level uncertain classes, and the selection of each class asked for (`--mixin-selection`;
+/// `"*"` dumps every class in `by_target`). Null when the launch handed none over (or cleared it).
 fn host_index(state: &mut bridge::State, classes: &[String]) -> serde_json::Value {
     let context = state.model_context();
-    let Some((mixins, known)) = context.launch_mixin_decision_counts() else {
+    let Some(selection) = context.launch_mixin_selection() else {
         return serde_json::Value::Null;
     };
-    let mut index = json!({"mixins": mixins, "known": known});
+    let (mixins, known) = context.launch_mixin_decision_counts().unwrap_or((0, 0));
+    let mut index = json!({
+        "mixins": mixins,
+        "known": known,
+        "all_uncertain": selection.all_uncertain,
+        "uncertain_targets": selection
+            .uncertain_targets
+            .iter()
+            .map(|t| t.replace('/', "."))
+            .collect::<Vec<_>>(),
+    });
+    let dump_all = classes.iter().any(|c| c == "*");
+    if dump_all {
+        let mut map = serde_json::Map::new();
+        for target in selection.by_target.keys() {
+            let sel = selection.for_class(target);
+            let rows: Vec<_> = sel
+                .mixins
+                .iter()
+                .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
+                .collect();
+            map.insert(
+                target.replace('/', "."),
+                json!({"certain": sel.certain, "complete": sel.complete, "mixins": rows}),
+            );
+        }
+        index["selection"] = serde_json::Value::Object(map);
+    }
     for class in classes {
-        let rows: Vec<_> = context
-            .mixin_selection(&class.replace('.', "/"))
-            .into_iter()
-            .flatten()
+        if class == "*" {
+            continue;
+        }
+        let sel = selection.for_class(&class.replace('.', "/"));
+        let rows: Vec<_> = sel
+            .mixins
+            .iter()
             .map(|mixin| json!([mixin.name.replace('/', "."), mixin.certain]))
             .collect();
-        index["selection"][class.as_str()] = json!(rows);
+        index["selection"][class.as_str()] = json!({
+            "certain": sel.certain,
+            "complete": sel.complete,
+            "mixins": rows,
+        });
     }
     index
 }
@@ -627,9 +661,15 @@ pub(crate) fn run<'vm>(
             // H7: what the real Mixin wove, or null when it did not run.
             report["mixin"] = crate::mixin::summary(env)?.into();
             // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
-            // it has none and still reads the interpreter's plugin sessions.
+            // it has none and still reads the interpreter's plugin sessions. When no Mixin configs
+            // ran (`report["mixin"]` is null) and `--mixin-selection` was requested, expose the
+            // empty host selection under `mixin_host_index` without changing `report["mixin"]`.
             if report["mixin"].is_object() {
                 report["mixin"]["host_index"] =
+                    bridge::try_with(|s| host_index(s, &args.mixin_selection))
+                        .map_err(|e| format!("{e:?}"))?;
+            } else if !args.mixin_selection.is_empty() {
+                report["mixin_host_index"] =
                     bridge::try_with(|s| host_index(s, &args.mixin_selection))
                         .map_err(|e| format!("{e:?}"))?;
             }

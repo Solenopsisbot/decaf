@@ -82,10 +82,11 @@ final class Configs {
     record Selected(String path, String modId, int compat, byte[] document, int woven, int excluded, boolean askedAll) {}
 
     /**
-     * A mixin that applies on this side but that Decaf leaves out of the weave. M1: when its
-     * config has a plugin ({@code plugin} not null) and Decisions is installed it is served to
-     * Mixin anyway, only so that Mixin asks the plugin about it ({@link Decisions#askOnly});
-     * {@link #settle} replays every row, with the targets the plugin kept when that is known.
+     * A mixin that applies on this side but that Decaf leaves out of the weave. M1 (P1-1): when
+     * {@link Decisions#installed()} is true it is served to Mixin anyway ({@link Decisions#askOnly}),
+     * so Mixin asks any plugin ({@code plugin} not null) and records Mixin's own refmap-remapped
+     * declared targets for plugin and plugin-less configs alike; {@link #settle} replays every
+     * row, with the targets the plugin kept when that is known.
      */
     record LeftOut(String modId, String name, boolean required, String config, String plugin) {}
 
@@ -125,7 +126,7 @@ final class Configs {
     // A plugin can reject individual targets or edit them in pre/postApply.
     // Game targets filtered before shouldApplyMixin have no exact plugin decision.
     final Set<String> opaqueMixins = new LinkedHashSet<>();
-    private final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
+    final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
     private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
     private boolean incomplete;
     int woven;
@@ -218,9 +219,11 @@ final class Configs {
                 plugin = null;
             }
         }
-        // M1: with the pinned edits in place, a left-out mixin of a plugin's config is served
-        // too, so Mixin asks the plugin about it as Fabric's Mixin does (Decisions).
-        boolean asking = plugin != null && Decisions.installed();
+        // M1 (P1-1): with the pinned edits in place, every left-out mixin on this side (plugin
+        // configs and plugin-less configs alike) is served as askOnly, so Mixin asks any plugin
+        // and records Mixin's own refmap-remapped declared targets (Decisions.declared) without
+        // resolving or weaving game targets.
+        boolean asking = Decisions.installed();
         boolean required = config.get("required") instanceof JsonElement r && r.isJsonPrimitive() && r.getAsBoolean();
         int keptHere = 0, droppedHere = 0;
         for (String list : LIST_KEYS) {

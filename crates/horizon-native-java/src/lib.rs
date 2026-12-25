@@ -457,6 +457,7 @@ pub(crate) use host_optional::{
 pub use host_optional::{optional_present, optional_wrap};
 pub(crate) use host_path::{path_text, path_value, unix_normal};
 pub use host_ref::{HostKind, HostRef};
+pub use hotspot_api::{ClassMixinSelection, MixinSelection, SelectedMixin};
 pub use java_nbt::{MAX_DEPTH as NBT_MAX_DEPTH, Nbt, NbtCompound};
 pub use level_sound::{
     EntitySoundFacts, LevelSoundEffect, SoundHolderKind, SoundRecord, SoundSeed, SoundSide,
@@ -6741,10 +6742,6 @@ impl StdHost {
     /// on the new generation; a runtime that already holds one rebuilds it with
     /// [`HostSession::follow_launch_mixin_decisions`](crate::hotspot_api::HostSession::follow_launch_mixin_decisions).
     pub fn set_launch_mixin_decisions(&mut self, decisions: mixin_plugins::LaunchMixinDecisions) {
-        // Process-wide, so two hosts sharing a jar's caches never share a generation.
-        static NEXT_LAUNCH_MIXIN_GENERATION: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        // Decisions that name no mixin change no answer: caches built without them stay valid.
         let same = decisions.is_empty()
             && self
                 .launch_mixin_decisions
@@ -6754,8 +6751,27 @@ impl StdHost {
         if same {
             return;
         }
-        self.launch_mixin_generation =
-            NEXT_LAUNCH_MIXIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.launch_mixin_generation = Self::next_launch_mixin_generation();
+    }
+
+    /// M1: clear installed launch decisions (for example when selection is invalidated or
+    /// failed), returning `mixin_selection` / `launch_mixin_selection` to `None`.
+    pub fn clear_launch_mixin_decisions(&mut self) {
+        let was_empty = self
+            .launch_mixin_decisions
+            .as_ref()
+            .is_none_or(|before| before.is_empty());
+        self.launch_mixin_decisions = None;
+        if !was_empty {
+            self.launch_mixin_generation = Self::next_launch_mixin_generation();
+        }
+    }
+
+    fn next_launch_mixin_generation() -> u64 {
+        // Process-wide, so two hosts sharing a jar's caches never share a generation.
+        static NEXT_LAUNCH_MIXIN_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        NEXT_LAUNCH_MIXIN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The decisions [`Self::set_launch_mixin_decisions`] installed, if any.
@@ -6773,14 +6789,20 @@ impl StdHost {
     /// M1 (docs/hotspot/mixin.md, "The host's index"): link the classes and Mixin configs of the
     /// launch's first jar, which seeded this host and is linked nowhere else. An embedding VM's
     /// model session runs over an empty jar, so without this its Mixin index misses every mixin
-    /// of that one mod. Its resources, services and mod entry are already the host's own. Answers
-    /// how many classes it added; a jar with no Mixin config is left alone.
+    /// of that one mod (including `@Mixin` classes loaded by a late config or companion). Its
+    /// resources, services and mod entry are already the host's own. Answers how many classes it
+    /// added; a jar with neither Mixin configs nor `@Mixin` classes is left alone.
     pub fn link_first_jars_mixins(
         &mut self,
         id: impl Into<String>,
         jar: &NativeJar,
     ) -> Result<usize, NativeError> {
-        if jar.mixin_configs().is_empty() {
+        let has_mixins = !jar.mixin_configs().is_empty()
+            || jar
+                .classes
+                .slots()
+                .any(|(_, slot)| slot.has_annotation(MIXIN_ANNOTATION_DESCRIPTOR));
+        if !has_mixins {
             return Ok(0);
         }
         Arc::make_mut(&mut self.linked_classes).link_jar_parts(id, jar, None)

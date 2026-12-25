@@ -386,6 +386,11 @@ public class ModClassLoader extends URLClassLoader {
         return false;
     }
 
+    /** Public view of {@link #absentOnSide} for sandbox lookup guards (P2-3). */
+    public final boolean isAbsentOnSide(String name) {
+        return absentOnSide(name);
+    }
+
     protected final boolean hasSurface(String digest) {
         return fullFields != null && fullFields.hasSurface(digest);
     }
@@ -648,6 +653,17 @@ public class ModClassLoader extends URLClassLoader {
     protected byte[] generateClass(String name) {
         return null;
     }
+
+    /** P2-1: whether the launch's active Mixin weaver left any listed mixins out of the weave. */
+    public boolean hasExcludedMixins() {
+        return false;
+    }
+
+    /**
+     * P1-1: called after {@code Mixins.addConfiguration}/{@code addConfigurations} runs in mod
+     * code, so any late config marks the launch's selection uncertain immediately.
+     */
+    public void noteLateMixinConfig() {}
 
     byte[] transform(byte[] bytes) {
         return transform(bytes, RewriteCache.key(null, bytes));

@@ -102,6 +102,10 @@ final class Models {
             // Re-review 2 B3: Decaf's runtime is parent-first in every loader a mod reaches, so a
             // `decaf.` name, an array of one included, would answer a class Knot does not have.
             if (DecafNames.unsupportedLookup(binaryName)) throw Bridge.refuse(owner + "#" + name + desc + " " + binaryName);
+            // P2-3: count a plugin looking up a game class answered from a shim or absent.
+            if (PluginCalls.inWindow() && Boundary.gameClassLookup(loader, binaryName)) {
+                Boundary.countInert(owner, name, desc);
+            }
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
             // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
@@ -587,6 +591,10 @@ final class Models {
         if (binaryName != null && DecafNames.unsupportedLookup(binaryName)) {
             throw Bridge.refuse("Mixin service findClass " + binaryName);
         }
+        // P2-3: count a lookup of a game class answered from a shim or absent.
+        if (binaryName != null && Boundary.gameClassLookup(loader, binaryName)) {
+            Boundary.countInert(owner, "findClass", desc);
+        }
         Class<?> type = args.length == 2 ? loader.loadClass(binaryName) : Class.forName(binaryName, false, loader);
         if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, "findClass", desc, Class.class);
         return args.length == 3 && (boolean) args[2] && type.getClassLoader() == loader
@@ -613,6 +621,12 @@ final class Models {
             }
         }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
+            if (PluginCalls.inWindow() && path != null && path.endsWith(".class")) {
+                String rel = path.startsWith("/") ? path.substring(1) : path;
+                if (Boundary.gameOrShimBytes(loader, rel.substring(0, rel.length() - 6))) {
+                    Boundary.countInert("java/lang/ClassLoader", name, "(Ljava/lang/String;)Ljava/io/InputStream;");
+                }
+            }
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
             if (bytes == null) return null;

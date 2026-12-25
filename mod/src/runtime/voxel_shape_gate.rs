@@ -210,25 +210,44 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// Whether any selected Mixin on one of `classes` is more than an accessor interface
-    /// ([`only_adds_accessors`]). An unreadable Mixin class counts as more.
+    /// ([`only_adds_accessors`]), or the launch selection is incomplete for one of `classes`
+    /// (`all_uncertain` or `uncertain_targets`). An unreadable Mixin class counts as more.
     fn any_rewriting_mixin(&self, classes: &[&str]) -> bool {
         classes.iter().any(|class| {
-            self.selected_mixins_targeting(class).iter().any(|mixin| {
-                !self
-                    .selected_mixin_class(mixin)
-                    .is_some_and(only_adds_accessors)
-            })
+            if let Some(sel) = self.mixin_selection(class) {
+                !sel.complete
+                    || sel.mixins.iter().any(|mixin| {
+                        !self
+                            .selected_mixin_class(&mixin.name)
+                            .is_some_and(only_adds_accessors)
+                    })
+            } else {
+                self.selected_mixins_targeting(class).iter().any(|mixin| {
+                    !self
+                        .selected_mixin_class(mixin)
+                        .is_some_and(only_adds_accessors)
+                })
+            }
         })
     }
 
     /// Whether any selected Mixin on one of `classes` may change a member named in `names`
-    /// ([`may_touch`]). An unreadable Mixin class counts as one that may.
+    /// ([`may_touch`]), or the launch selection is incomplete for one of `classes`. An unreadable
+    /// Mixin class counts as one that may.
     fn any_mixin_touching(&self, classes: &[&str], names: &[&str]) -> bool {
         classes.iter().any(|class| {
-            self.selected_mixins_targeting(class).iter().any(|mixin| {
-                self.selected_mixin_class(mixin)
-                    .is_none_or(|file| may_touch(file, names))
-            })
+            if let Some(sel) = self.mixin_selection(class) {
+                !sel.complete
+                    || sel.mixins.iter().any(|mixin| {
+                        self.selected_mixin_class(&mixin.name)
+                            .is_none_or(|file| may_touch(file, names))
+                    })
+            } else {
+                self.selected_mixins_targeting(class).iter().any(|mixin| {
+                    self.selected_mixin_class(mixin)
+                        .is_none_or(|file| may_touch(file, names))
+                })
+            }
         })
     }
 
@@ -915,10 +934,24 @@ class HookBase { }
                     certain: !tag.starts_with("m1-unknown"),
                 })
                 .collect();
+            let want_certain = want.iter().all(|m| m.certain);
             assert_eq!(
                 session.enter().mixin_selection(SHAPES),
-                Some(want),
+                Some(crate::runtime::hotspot_api::ClassMixinSelection {
+                    mixins: want.clone(),
+                    certain: want_certain,
+                    complete: true,
+                }),
                 "{tag}: with certainty"
+            );
+            let whole = session
+                .enter()
+                .launch_mixin_selection()
+                .expect("installed selection");
+            assert_eq!(
+                whole.for_class(SHAPES),
+                session.enter().mixin_selection(SHAPES).unwrap(),
+                "{tag}: whole vs per-class"
             );
         }
     }
@@ -939,19 +972,137 @@ class HookBase { }
         host.link_jar("demo", &jar).unwrap();
         let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
         assert_eq!(session.enter().mixin_selection(SHAPES), None);
+        assert_eq!(session.enter().launch_mixin_selection(), None);
         let generation = session.host_mut().launch_mixin_generation();
         session.follow_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
         assert_eq!(session.host_mut().launch_mixin_generation(), generation);
         assert_eq!(
             session.enter().mixin_selection(SHAPES),
-            Some(vec![crate::runtime::hotspot_api::SelectedMixin {
-                name: "demo/mx/ShapesHook".to_owned(),
+            Some(crate::runtime::hotspot_api::ClassMixinSelection {
+                mixins: vec![crate::runtime::hotspot_api::SelectedMixin {
+                    name: "demo/mx/ShapesHook".to_owned(),
+                    certain: true,
+                }],
                 certain: true,
-            }])
+                complete: true,
+            })
         );
         assert_eq!(
             session.enter().mixin_selection("demo/Untargeted"),
-            Some(Vec::new())
+            Some(crate::runtime::hotspot_api::ClassMixinSelection {
+                mixins: Vec::new(),
+                certain: true,
+                complete: true,
+            })
         );
+    }
+
+    /// P2-2 + P1-1: `mixin_selection` and `launch_mixin_selection` answer alone without Java:
+    /// - `*\tglobal` marks every class (including untargeted empty rows) uncertain and incomplete;
+    /// - `?\t<target>` marks a target uncertain and incomplete even with zero mixin rows;
+    /// - a non-config-listed mixin (companion or late config) named in the handover is returned;
+    /// - `clear_launch_mixin_decisions()` returns both queries to `None`.
+    #[test]
+    fn m1_unified_selection_carries_uncertainty_and_unlisted_mixins() {
+        const HOOK: &str = "package demo.mx; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*;
+@Mixin(targets = \"net.minecraft.world.phys.shapes.Shapes\") public abstract class ShapesHook {
+  @Inject(method = \"create(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;\", at = @At(\"HEAD\")) private static void head(Object ci) {} }";
+        // Jar has NO mixin config (simulating a companion or late-added config).
+        let Some(jar) = mixin_jar_config("m1-p2-2-unlisted", "ShapesHook", HOOK, None) else {
+            eprintln!("w1220-shape-gate: no javac, mixin cases skipped");
+            return;
+        };
+        let mut host = StdHost::new().with_environment_type("SERVER");
+        host.link_first_jars_mixins("demo", &jar).unwrap();
+        let mut session = HostSession::new(empty_jar(), host, Arc::new(Routes::default()));
+
+        // Case 1: target-level uncertainty on a class with NO rows, plus a known unlisted mixin.
+        let decisions = crate::runtime::LaunchMixinDecisions::parse(&[
+            "demo.mx.ShapesHook\t1\tnet.minecraft.world.phys.shapes.Shapes".into(),
+            "?\tnet.minecraft.world.level.Level".into(),
+        ])
+        .unwrap();
+        session.follow_launch_mixin_decisions(decisions);
+        let whole = session.enter().launch_mixin_selection().unwrap();
+        assert!(!whole.all_uncertain);
+        assert_eq!(
+            whole.uncertain_targets_without_rows(),
+            std::collections::BTreeSet::from(["net/minecraft/world/level/Level".to_owned()])
+        );
+        // Unlisted mixin IS returned on Shapes (certain & complete).
+        let shapes_sel = session.enter().mixin_selection(SHAPES).unwrap();
+        assert_eq!(shapes_sel, whole.for_class(SHAPES));
+        assert!(shapes_sel.certain && shapes_sel.complete);
+        assert_eq!(
+            shapes_sel.mixins,
+            vec![crate::runtime::hotspot_api::SelectedMixin {
+                name: "demo/mx/ShapesHook".to_owned(),
+                certain: true,
+            }]
+        );
+        // Target with NO rows in `by_target` is STILL uncertain and incomplete!
+        let level_sel = session
+            .enter()
+            .mixin_selection("net/minecraft/world/level/Level")
+            .unwrap();
+        assert_eq!(
+            level_sel,
+            whole.for_class("net/minecraft/world/level/Level")
+        );
+        assert!(level_sel.mixins.is_empty());
+        assert!(!level_sel.certain && !level_sel.complete);
+        // Untargeted clean class is certain and complete with empty list.
+        let clean = session.enter().mixin_selection("demo/Clean").unwrap();
+        assert!(clean.mixins.is_empty() && clean.certain && clean.complete);
+
+        // Zero-row uncertain target (`?\tShapes`) must also close the shape answer gate.
+        let shapes_create = MethodRef {
+            owner: SHAPES.into(),
+            name: "create".into(),
+            descriptor: "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;".into(),
+        };
+        let target_unc =
+            crate::runtime::LaunchMixinDecisions::parse(&[format!("?\t{}", SHAPES.replace('/', "."))])
+                .unwrap();
+        session.follow_launch_mixin_decisions(target_unc);
+        assert!(
+            !session.enter().shape_answer_open(&shapes_create),
+            "zero-row uncertain target on Shapes must block shape answers"
+        );
+
+        // Case 2: launch-wide uncertainty (`*\tglobal`) makes every class uncertain.
+        let global = crate::runtime::LaunchMixinDecisions::parse(&[
+            "*\tglobal".into(),
+            "demo.mx.ShapesHook\t0\tnet.minecraft.world.phys.shapes.Shapes".into(),
+        ])
+        .unwrap();
+        session.follow_launch_mixin_decisions(global);
+        assert_eq!(session.enter().launch_mixin_decision_counts(), Some((1, 0)));
+        assert!(
+            !session.enter().shape_answer_open(&shapes_create),
+            "global uncertainty must block shape answers"
+        );
+        let whole_g = session.enter().launch_mixin_selection().unwrap();
+        assert!(whole_g.all_uncertain);
+        let shapes_g = session.enter().mixin_selection(SHAPES).unwrap();
+        assert_eq!(shapes_g, whole_g.for_class(SHAPES));
+        assert!(!shapes_g.certain && !shapes_g.complete);
+        assert_eq!(
+            shapes_g.mixins,
+            vec![crate::runtime::hotspot_api::SelectedMixin {
+                name: "demo/mx/ShapesHook".to_owned(),
+                certain: false,
+            }]
+        );
+        let untargeted_g = session.enter().mixin_selection("demo/Clean").unwrap();
+        assert_eq!(untargeted_g, whole_g.for_class("demo/Clean"));
+        assert!(untargeted_g.mixins.is_empty());
+        assert!(!untargeted_g.certain && !untargeted_g.complete);
+
+        // Case 3: clearing returns both queries to `None`.
+        session.clear_launch_mixin_decisions();
+        assert_eq!(session.enter().mixin_selection(SHAPES), None);
+        assert_eq!(session.enter().launch_mixin_selection(), None);
+        assert_eq!(session.enter().launch_mixin_decision_counts(), None);
     }
 }

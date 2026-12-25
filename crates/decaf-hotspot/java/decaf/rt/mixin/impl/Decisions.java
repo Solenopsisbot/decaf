@@ -62,8 +62,8 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
  * nothing counted fed it. {@link PluginCalls} brackets every plugin callback and plugin
  * class load; {@link Window} attributes each count made during selection to the plugin whose
  * window it fell in. A count outside every window makes every decision unknown. A plugin's
- * decisions are unknown when a window of a plugin that shares its code or state counted
- * ({@link #known}).
+ * decisions are unknown when a window of a plugin that shares its code or state counted, or
+ * saw shrunk {@code acceptTargets} while Decaf left mixins out ({@link #verdicts}).
  */
 public final class Decisions {
     private Decisions() {}
@@ -412,11 +412,26 @@ public final class Decisions {
             return decaf.rt.mixin.Counted.total();
         }
 
+        /**
+         * Read-only Mixin queries that observe Decaf-only approximations (shrunk targets, shim
+         * bytes, game-class lookups) without mutating Mixin's shared state: counting one taints
+         * only the calling plugin's window (and plugins sharing its jars), never all mods globally.
+         */
+        private static boolean readOnlyMixinQuery(String member) {
+            return member.startsWith("org/spongepowered/asm/mixin/extensibility/IMixinConfig#getTargets(")
+                    || member.startsWith("org/spongepowered/asm/mixin/transformer/MixinConfig#getTargets(")
+                    || member.startsWith("org/spongepowered/asm/service/IClassBytecodeProvider#getClassNode(")
+                    || member.startsWith("org/spongepowered/asm/service/IClassProvider#findClass(")
+                    || member.startsWith("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot#getClassNode(")
+                    || member.startsWith("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot#findClass(");
+        }
+
         @Override
         public void counted(String member) {
             if (!selecting()) return;
             String plugin = plugins.isEmpty() ? "" : plugins.peek();
-            if (member.startsWith("org/spongepowered/") || member.startsWith("com/llamalad7/mixinextras/")) {
+            if ((member.startsWith("org/spongepowered/") || member.startsWith("com/llamalad7/mixinextras/"))
+                    && !readOnlyMixinQuery(member)) {
                 String row = member + (plugin.isEmpty() ? "" : " in " + plugin);
                 if (!mixinCounts.contains(row)) mixinCounts.add(row);
             }
@@ -467,16 +482,19 @@ public final class Decisions {
      * <ul>
      *   <li>both edits are installed, so Mixin asked the plugin about every listed mixin;</li>
      *   <li>no count fell outside a plugin window during selection;</li>
-     *   <li>no window of a plugin whose {@link #jars} meet this plugin's counted. The tainted
-     *       jars are the counted plugins' {@link #jars}: their own code and state, a shared
-     *       base class's, and every class first loaded while they ran.</li>
+     *   <li>when Decaf left mixins out ({@code configs.excluded > 0}), the plugin's
+     *       {@code acceptTargets} is provably empty ({@code [RETURN]});</li>
+     *   <li>no window of a plugin whose {@link #jars} meet this plugin's counted, refused an
+     *       ask-only query, or had shrunk {@code acceptTargets} sets. The tainted jars are those
+     *       plugins' {@link #jars}: their own code and state, a shared base class's, and every
+     *       class first loaded while they ran.</li>
      * </ul>
      * Residual (docs): a plugin that reads a static of a class loaded earlier, by an untainted
      * window, which a counted window of a plugin from an unrelated jar then wrote.
      */
-    static Map<String, String> verdicts(Set<String> plugins) {
+    static Map<String, String> verdicts(Set<String> plugins, Set<String> shrunkTargetsPlugins) {
         Map<String, String> out = new LinkedHashMap<>();
-        Map<String, String> tainted = tainted(plugins);
+        Map<String, String> tainted = tainted(plugins, shrunkTargetsPlugins);
         for (String plugin : plugins) {
             String why;
             if (!installed) why = "not asked (sponge-mixin build is not the audited one)";
@@ -488,23 +506,27 @@ public final class Decisions {
     }
 
     /**
-     * The plugins (of {@code plugins}) whose code or state a count during selection may have
-     * changed, each with why: its own window counted, Decaf refused while it answered an
-     * ask-only question ({@link #ask}), its hierarchy is unreadable, or it shares a jar
-     * ({@link #jars}) with one of those. Whether or not the edits are installed: the windows
-     * are {@link PluginCalls}', not the edits'. Meaningful only when {@link #globalTaint} is
-     * null.
+     * The plugins (of {@code plugins}) whose code or state a count during selection or shrunk
+     * {@code acceptTargets} sets (P2-1) may have changed, each with why: its own window counted,
+     * Decaf refused while it answered an ask-only question ({@link #ask}), its
+     * {@code acceptTargets} is not provably empty while Decaf left mixins out, its hierarchy is
+     * unreadable, or it shares a jar ({@link #jars}) with one of those. Whether or not the edits
+     * are installed: the windows are {@link PluginCalls}', not the edits'. Meaningful only when
+     * {@link #globalTaint} is null.
      */
-    static Map<String, String> tainted(Set<String> plugins) {
+    static Map<String, String> tainted(Set<String> plugins, Set<String> shrunkTargetsPlugins) {
         Set<String> jars = new TreeSet<>();
         for (String plugin : window.counted.keySet()) jars.addAll(jars(plugin));
         for (String plugin : refusedAsks.keySet()) jars.addAll(jars(plugin));
+        for (String plugin : shrunkTargetsPlugins) jars.addAll(jars(plugin));
         Map<String, String> out = new LinkedHashMap<>();
         for (String plugin : plugins) {
             String why = null;
             if (window.counted.containsKey(plugin)) why = "counted in its own window";
             else if (refusedAsks.containsKey(plugin)) why = "refused while asked about " + refusedAsks.get(plugin);
-            else {
+            else if (shrunkTargetsPlugins.contains(plugin)) {
+                why = "acceptTargets saw fewer targets (mixins left to H5a)";
+            } else {
                 Set<String> mine = jars(plugin);
                 if (mine.contains("?")) why = "plugin hierarchy unreadable";
                 else for (String jar : mine) {

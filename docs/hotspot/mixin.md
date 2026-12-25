@@ -308,7 +308,7 @@ then. The set holds:
 
 | Matches Fabric Loader 0.20.1 | Differs, and how it is handled |
 |---|---|
-| Mixin, ASM and MixinExtras versions and bytes | Mixin receives mixins whose targets are all mod (or absent) classes, plus the two [client accessor proxies](#target-classes). Each config is served with its `mixins`/`client`/`server` lists filtered (`Configs.java`). Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set. |
+| Mixin, ASM and MixinExtras versions and bytes | Mixin receives mixins whose targets are all mod (or absent) classes, plus the two [client accessor proxies](#target-classes), and under M1 every other listed mixin on this side for ask-only selection. Everything else in the config is unchanged: package, plugin, refmap, priority, `required`, injector defaults. **Consequence:** a plugin's `acceptTargets` sees the reduced target set; while any mixin is excluded (`configs.excluded > 0`), any plugin whose `acceptTargets` is not provably empty (`[RETURN]`) is marked uncertain and `IMixinConfig.getTargets()` counts. |
 | Config order, `fabric-modId`, `fabric-compat` | A mixin that targets a mod class *and* a game class is left to H5a. Every load of its mod target counts (`unwoven_targets`); a `required` config's target loaded during selection is refused, as Fabric fails it. A mixin into a game library (Gson, Guava, fastutil, netty, JOML, LWJGL) is left out too, and its target counts (`unwoven_library_targets`): phase 2b. |
 | Side selection of configs and of `client`/`server` lists | A plugin's `getMixins()` extras bypass the filter. Their mod targets are kept targets. A game target there is inert: no game class is ever defined by the mod loader. When such a mixin also targets a game or library class, Decaf weaves only its mod targets, so those count on every load, and a library target Knot would weave counts once. |
 | Builtin MixinExtras 0.5.5 config at its mod-id place, compat 10000 | A mod set in which Fabric would resolve another MixinExtras (a newer nested copy, a `depends` range without 0.5.5) is refused before the JVM starts. |
@@ -382,22 +382,29 @@ serving only what it weaves):
   refusals (each still counts in the verdict) and counts (`selectionCounted`), and Mixin is told "apply", which
   for an ask-only mixin resolves nothing (`refused_ask_about_a_left_out_mixin_keeps_every_target`).
 
-With the edits in place, `Configs` serves every listed mixin of a plugin's config on this side; the left-out ones
-only so that Mixin asks (`Decisions.askOnly`). Everything else about them is unchanged: they stay left to H5a
-(`left_to_h5a`), and until Mixin has asked, every listed target is assumed, as before.
+With the edits in place, `Configs` serves every listed mixin on this side (plugin configs and
+plugin-less configs alike); the left-out ones only so that Mixin asks any plugin and records
+Mixin's own refmap-remapped declared targets (`Decisions.askOnly`). Everything else about them is
+unchanged: they stay left to H5a (`left_to_h5a`), and until Mixin has asked, every listed target
+is assumed, as before.
 
 **Trusting the answer.** A plugin decides from its code and its inputs, and every host answer Decaf gives is exact
-under the declared launch or counted. So a decision is known exactly when no count fed it. `PluginCalls` brackets
+under the declared launch or counted. So a decision is known exactly when no count or shrunk input fed it. `PluginCalls` brackets
 every plugin callback and plugin class load (`ModThreads.pushPluginOrigin`/`loadPluginClass`, and the
 constructor above); while `start()` selects, `Decisions.Window` attributes each count to the window it falls in.
 A plugin's decisions are unknown when:
 - the edits are not installed;
 - any count fell outside every plugin window during selection (all plugins unknown);
-- its own window counted;
+- its own window counted (including a request for shim/missing game-class bytes via `getClassNode`
+  or a plugin lookup of a shim/missing game class via `Class.forName`/`findClass`/`loadClass`,
+  which count file-inertly and attribute only to the calling plugin's window);
 - Decaf refused something while it answered about a mixin served only to ask (above);
-- it shares a jar with a plugin whose window counted or was refused. A plugin's jars are its class's jar, its superclasses'
-  (a library base plugin's statics are shared by every subclass: c2me's modules) and the jars of the mod classes
-  its windows loaded first.
+- Decaf left mixins out (`configs.excluded > 0`) and the plugin's `acceptTargets` is not provably
+  empty (`[RETURN]`), because `myTargets`/`otherTargets` omit left-out mixins' targets
+  (`IMixinConfig.getTargets()` also counts in the same case);
+- it shares a jar with a plugin whose window counted, was refused, or saw shrunk `acceptTargets`.
+  A plugin's jars are its class's jar, its superclasses' (a library base plugin's statics are
+  shared by every subclass: c2me's modules) and the jars of the mod classes its windows loaded first.
 
 One count is not an input: `Properties.store` into a model file (`PluginCalls.effectOnly`). It answers nothing, and
 what it leaves unknown is one file's date line, which nothing can observe without a read that counts in its own
@@ -409,6 +416,8 @@ modernfix's plugin stays unknown on the 198, from one call: `Files.exists` of
 file is outside the game directory, in the launching user's home, and the declared launch records nothing about
 that directory's contents, so either answer would be a guess. A launch input that declares the file (or its
 absence) would settle it; the island class it blocks is `ExtraCodecs$TagOrElementLocation`.
+Ksyxis' `KPlugin` also stays unknown because its `shouldApplyMixin` reads game-class bytecode via
+`IClassBytecodeProvider.getClassNode(target, ...)`, which Decaf can only answer from a shim or miss.
 
 The residual is a plugin that reads a static of a class an untainted window loaded earlier, which a counted window
 of a plugin from an unrelated jar then wrote; it is the same shape as the plugin-state residual above.
@@ -424,45 +433,48 @@ selection makes uncertain the candidates of the plugins it is attributed to ("Co
 
 **Counts during selection, per plugin.** Before M1 any count while Mixin selected made every class any kept mixin
 may target uncertain (`selection_counted`), and the I1/I2 island closed on it in every real launch. The windows
-above attribute each count, so a count makes uncertain only the targets of mixins a tainted plugin controls
+above attribute each count, so taint makes uncertain only the targets of mixins a tainted plugin controls
 (`MixinWeaver.selectionTaint`): its configs' listed mixins (their mod targets before it answered) and every mixin
 Mixin selected in those configs, its `getMixins` companions included. A plugin is tainted when its own window
-counted, Decaf refused while it answered an ask-only question, or it shares a jar with one of those
-(`Decisions.tainted`, the same jars as above). Every candidate is still uncertain, as before, when the count
+counted, Decaf refused while it answered an ask-only question, its `acceptTargets` is non-empty while
+`configs.excluded > 0`, or it shares a jar with one of those
+(`Decisions.tainted`, the same jars as above). Every class is still uncertain, as before, when taint
 cannot be attributed (`selection_global` in the report says why):
 - a count outside every plugin window (Mixin's own code, a load no plugin made);
-- a counted call of a Mixin or MixinExtras member (`Boundary.count` reports every count to `PluginCalls`):
-  it acts on the one Mixin every config shares, an option write for example;
+- a counted call of a Mixin or MixinExtras state-mutating member (`Boundary.count` reports every count to `PluginCalls`):
+  it acts on the one Mixin every config shares, an option write for example (pure read-only Mixin queries
+  such as `IMixinConfig#getTargets`, `IClassBytecodeProvider#getClassNode`, and `IClassProvider#findClass`
+  attribute only to the calling plugin's window);
 - a config Mixin did not hold when selection started, one a mod added with `Mixins.addConfiguration` during
-  selection: whose code added it is not known. A served config's `"parent"` is not one of these: Mixin registers
-  it together with the config, from its JSON (every c2me config names `c2me.mixins.json`).
+  selection or afterwards (from `preLaunch` or any entrypoint, whether or not anything was counted and
+  whether or not a later class load triggers `reselect()`). A served config's `"parent"` is not one of these:
+  Mixin registers it together with the config, from its JSON (every c2me config names `c2me.mixins.json`).
 - a tainted plugin whose `getMixins` is not constantly null (its own body or the inherited default): on Fabric it
   might name companions this run never saw, whose targets nothing here knows. Every tainted plugin on the 198
   answers a constant null.
 
-**Asking about one class.** `Weaving.selectionUncertain(name)` is the supported question for anything that has to
-trust the selection on one class, as the I2 island does for each island class. False means the set of mixins
-selected for that class is exactly real Fabric's; it does not say that Decaf applies them exactly. The class may
-be a mod's, a game's or a library's, woven or not: for game and library classes the answer covers every target
-the tainted plugins' mixins name, which `selection_tainted.targets` (woven candidates only) does not. It is true
-for every class before `start()` returned, after a failure, under a global taint, and once a config was selected
-after `start()`. A caller that asks per class needs no `selection_counted` check. The report's
-`selection_tainted.uncertain` lists the classes it is true for, and `untargeted` is its answer for a class no
-known mixin targets (`selection_uncertain_answers_per_class_for_game_targets_too`).
+**Asking about one class or the whole launch.** `HostContext::mixin_selection(class)` and
+`HostContext::launch_mixin_selection()` (`horizon-native-java`, `hotspot_api`; from a native,
+`s.backend.model_context().mixin_selection(..)` / `launch_mixin_selection()`) answer alone without
+asking the JVM (`Weaving.selectionUncertain`):
+- `mixin_selection(class) -> Option<ClassMixinSelection>` returns `None` only before a launch installs
+  its selection (or after `clear_launch_mixin_decisions`). A launch with zero Mixin configs installs an
+  empty certain selection (`mixins: []`, `certain: true`, `complete: true`), not `None`.
+- `ClassMixinSelection { mixins: Vec<SelectedMixin>, certain: bool, complete: bool }`: `complete` is
+  `false` when `all_uncertain` is set or `class` is in `uncertain_targets` (even with zero mixin rows);
+  `certain` is `complete && mixins.iter().all(|m| m.certain)`.
+- `launch_mixin_selection() -> Option<MixinSelection>` carries `by_target`, `all_uncertain`, and
+  `uncertain_targets` (plus `for_class`, `is_certain`, `is_complete`, `uncertain_targets_without_rows`,
+  `by_mixin`), serving whole-launch consumers (P1b/P3 `mixin::game::install`) and per-class callers
+  (I2, P3 `blocks/selected.rs`) from one unified type.
 
-**Asking which mixins a class has.** `HostContext::mixin_selection(class)` (`horizon-native-java`,
-`hotspot_api`; from a native, `s.backend.model_context().mixin_selection(..)`) is the host's list of the Mixins
-real Mixin selected for one class: each name with `certain`, false when the plugin that controls the mixin has an
-unknown decision, so real Fabric may apply it or leave it out. It is `None`, not an empty list, while the launch
-has installed no decisions. It is computed from the jars' own annotations and configs, with only the plugin
-answers taken from the JVM, so a caller can check the weaver's applied set against it, as the I2 island does. It
-covers the mixins a plugin's `getMixins` named in this run, and a mixin Decaf leaves out of the weave as well as one
-it weaves: Mixin asks the plugin about both during selection (`Decisions.askOnly`), once per target and in the
-configs' order, as on Fabric. So nothing is asked again at query time, a plugin whose answer depends on its own
-state is still exact, and the rows (sorted by name) do not depend on what the launch weaves or on a warm cache. An
-input that changes a plugin's decision changes them (`the_hosts_selection_is_the_same_cold_and_warm`). `run
---mixin-selection CLASS,...` reports them under `mixin.host_index.selection`. It says nothing about mixins this run never saw, so a
-caller that needs the exact set asks both: every mixin `certain`, and `Weaving.selectionUncertain(class)` false.
+It covers every mixin Mixin selected: plugin configs, plugin-less configs, `getMixins` companions,
+late-added configs (marked uncertain on `reselect()` and immediately upon `Mixins.addConfiguration`),
+and left-out game mixins as well as woven mod mixins. Nothing is asked again at query time, rows
+(sorted by internal name) do not depend on what the launch weaves or on a warm cache, and an input
+that changes a plugin's decision changes them (`the_hosts_selection_is_the_same_cold_and_warm`).
+`run --mixin-selection CLASS,...` (or `--mixin-selection "*"` for every target in `by_target`)
+reports them under `mixin.host_index.selection` (or `mixin_host_index` for 0-config launches).
 
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
@@ -474,18 +486,25 @@ the host model or the bridge makes has no Java call site; `Counted.changed` name
 The residual is the decisions' one: a plugin that reads a static of a class loaded earlier which a tainted plugin
 from an unrelated jar then wrote.
 
-**The host's index.** `Weaving.pluginDecisions` exports one row per listed mixin of a plugin's config, and per
-mixin its `getMixins` named (known or not, and the kept targets). `Entrypoints.open` hands them to the model session
-as soon as `Weaving.start` returned (`Counted.decided`, `HostSession::follow_launch_mixin_decisions`,
-`StdHost::set_launch_mixin_decisions`), before the deferred handlers, before the island is built and before slot 0,
-on every launch kind. (Until M1 round 2 the CLI launcher did it after `plan.open`, too late for the island, which
-found 18 applied mixins missing.) The index covers every jar of the launch. The first one is not linked while Decaf
-resolves the pack, and until M1 round 2 its mixins were missing from every question below;
-`StdHost::link_first_jars_mixins` adds its classes and configs once resolve is done. The runtime Mixin index then answers those mixins from them instead of the interpreter's plugin sessions, which run each plugin on its jar
-alone: a known apply or decline answers exactly; an unknown one never removes what the sessions keep and puts what
-they leave out on the selected-only list, so `selected_mixins_targeting` (P3, P9, I1, I2's proofs) never misses a
-mixin real Mixin may weave. The index caches key on the decisions' generation, and the session drops the index it
-built before. The game-hook tier's own model (`active_host_mixin_targets`) still reads the sessions.
+**The host's index.** `Weaving.pluginDecisions` exports:
+- `*\tglobal` whenever the selection is globally uncertain;
+- one row per selected mixin (`<mixin>\t<1|0>\t<targets>`), covering plugin configs, plugin-less
+  configs, `getMixins` companions, and late-added configs;
+- `?\t<target>` for any uncertain target not already covered by an uncertain mixin row (including
+  targets with no mixin rows at all).
+
+`Entrypoints.open` hands them to the model session as soon as `Weaving.start` returns (and hands over
+an empty array `new String[0]` when a launch has zero Mixin configs; `MixinWeaver.reselect()` and
+`MixinWeaver.noteLateConfig()` re-publish immediately on late `Mixins.addConfiguration`), via
+`Counted.decided` (`HostSession::follow_launch_mixin_decisions`, `StdHost::set_launch_mixin_decisions`),
+before the deferred handlers, before the island is built and before slot 0, on every launch kind.
+The index covers every jar of the launch (`StdHost::link_first_jars_mixins` links jars that carry
+`@Mixin` classes even when they declare no mixin config JSON of their own). The runtime Mixin index
+then answers those mixins from the handover instead of the interpreter's plugin sessions: a known apply
+or decline answers exactly; an unknown one never removes what the sessions keep and puts what they
+leave out on the selected-only list, so `selected_mixins_targeting` never misses a mixin real Mixin
+may weave. The index caches key on the decisions' generation, and the session drops the index it built
+before. The game-hook tier's own model (`active_host_mixin_targets`) still reads the sessions.
 
 The launch summary's `mixin.plugin_decisions` holds whether the edits are installed, each plugin's verdict
 (`null` when trusted, else why not), the counts per window and outside them, and the listed mixins a known
@@ -684,8 +703,12 @@ What a mod reaches, member by member:
   `Lookup.findClass` lookups and to resolution of class and method descriptors. Any other provider receiver is
   counted.
 - **Bytecode.** All three `getClassNode` overloads read mod classes through `Service.classBytes`. That common
-  path refuses the service and logger by resource path, including dotted and internal names. The service's
-  `getLogger` bytecode calls Decaf's `Service.logger` where Knot calls `MixinLogger.get`.
+  path refuses the service and logger by resource path, including dotted and internal names. When called from
+  inside a config plugin window for a game class that Decaf answers from a shim or cannot find, `getClassNode`
+  (and `getResourceAsStream("*.class")`) counts file-inertly so the plugin's decisions are marked uncertain rather
+  than trusting an answer based on shim bytes; plugin-window lookups of shim/missing game classes via
+  `Class.forName`, `IClassProvider#findClass`, `ClassLoader.loadClass`, and `Lookup.findClass` count the same way.
+  The service's `getLogger` bytecode calls Decaf's `Service.logger` where Knot calls `MixinLogger.get`.
 - **Counted.**
   - `findAgentClass`: Knot loads from its own app class path, which Decaf does not have. `getClassPath` too.
   - `isClassLoaded`: Knot asks its class loader; Decaf's owners only approximate it.
