@@ -234,7 +234,7 @@ fn host_alias_path(field: &MethodRef) -> &'static [&'static str] {
 /// `<clinit>` (javap -c -p -v of the 26.3 server classes, JDK 25): the
 /// `invokedynamic` lambdas it creates and own methods it invokes. None of
 /// these constructs its own class there.
-const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
+pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (
         PROPERTIES,
         &[
@@ -315,7 +315,10 @@ pub(super) const PROPERTY_VALUE_CLASSES: &[&str] = &[
 
 /// The methods of [`PROPERTY_VALUE_CLASSES`] that building the properties
 /// runs (the javap facts above), and the initializers that make the values.
-const PROPERTY_VALUE_METHODS: &[&str] = &[
+/// `$values` builds every enum's `$VALUES` array (Fabric enum-extension Mixins
+/// hook it).
+pub(super) const PROPERTY_VALUE_METHODS: &[&str] = &[
+    "$values",
     "values",
     "getSerializedName",
     "test",
@@ -326,20 +329,30 @@ const PROPERTY_VALUE_METHODS: &[&str] = &[
     "<init>",
 ];
 
+/// Pure getter methods that a plain non-cancellable `<init>` `RETURN`/`TAIL`
+/// `@Inject` may call while caching values in its own added fields (lithium's
+/// `fast_blockpos.DirectionMixin` caches `vector.getX()/getY()/getZ()`).
+pub(super) const PURE_CTOR_CALLS: &[(&str, &str, &str)] = &[
+    ("net/minecraft/core/Vec3i", "getX", "()I"),
+    ("net/minecraft/core/Vec3i", "getY", "()I"),
+    ("net/minecraft/core/Vec3i", "getZ", "()I"),
+];
+
 /// Whether a selected Mixin on a [`PROPERTY_VALUE_CLASSES`] class leaves the
 /// values BlockStateProperties builds as the game's own: a readable summary
 /// with no `@Mutable` and no accessor setter; no handler, overwrite or merged
 /// method that may select one of [`PROPERTY_VALUE_METHODS`] (an unresolved
-/// selector may), except a plain non-cancellable `@Inject` on `<init>` (no
-/// MixinExtras sugar) whose bounded closure writes only the Mixin's own added
-/// fields and calls no method of the target (lithium's
-/// `fast_blockpos.DirectionMixin`, matching
-/// `game_mixin_gate::keeps_with_own_fields`); its own initializers complete and
-/// non-reflective; and no member storing a field of the target (other than one
-/// the Mixin adds) or an array element read from one. A Lithium-style overwrite
-/// of an unrelated method (`getOpposite`) keeps them.
+/// selector may), except a plain non-cancellable `@Inject` at `RETURN`/`TAIL`
+/// of `<init>` whose bounded closure does no array stores, initializes no
+/// other class, reads and writes only the Mixin's own added fields, and calls
+/// only [`PURE_CTOR_CALLS`] (lithium's `fast_blockpos.DirectionMixin`); its
+/// own initializers bounded, without array stores or mod instances, writing
+/// only added fields and calling no target method; and no member storing a
+/// field of the target (other than one the Mixin adds) or an array element
+/// read from one. A Lithium-style overwrite of an unrelated method
+/// (`getOpposite`) keeps them.
 pub(super) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::MixinSummary) -> bool {
-    use crate::runtime::mixin_handlers::{CallKey, FieldKey, Owner, Role};
+    use crate::runtime::mixin_handlers::{CallKey, FieldKey, Owner, Point, Role};
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
@@ -361,6 +374,17 @@ pub(super) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::Mi
         Owner::Target => true,
         Owner::Class(owner) => summary.targets.contains(owner),
     };
+    let pure_ctor_call = |call: &CallKey| {
+        matches!(
+            &call.owner,
+            Owner::Class(owner)
+                if PURE_CTOR_CALLS.contains(&(
+                    owner.as_str(),
+                    call.name.as_str(),
+                    call.descriptor.as_str(),
+                ))
+        )
+    };
     summary.members.iter().all(|member| {
         let effects = &member.effects;
         if effects.cut
@@ -374,19 +398,29 @@ pub(super) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::Mi
             Role::Accessor => !member.descriptor.ends_with(")V"),
             // Named for where they are merged: judged by their bodies.
             Role::Initializer | Role::StaticInitializer => {
-                effects.complete() && !effects.reflective()
+                effects.complete()
+                    && !effects.reflective()
+                    && effects.instances.is_empty()
+                    && !effects.array_stores
+                    && effects.writes.iter().all(added)
+                    && !effects.calls.iter().any(target_call)
             }
             role => {
                 let plain_ctor_inject = matches!(role, Role::Injector(kind) if kind == "Inject")
                     && !member.cancellable
-                    && !effects.calls.iter().any(|c| {
-                        matches!(&c.owner, Owner::Class(o) if o.starts_with("com/llamalad7/mixinextras/sugar/"))
-                    })
+                    && !member.points.is_empty()
+                    && member
+                        .points
+                        .iter()
+                        .all(|p| matches!(p, Point::Return | Point::Tail))
                     && effects.complete()
                     && !effects.reflective()
                     && effects.instances.is_empty()
+                    && !effects.array_stores
+                    && effects.initializes.is_empty()
                     && effects.writes.iter().all(added)
-                    && !effects.calls.iter().any(target_call);
+                    && effects.reads.iter().all(added)
+                    && effects.calls.iter().all(pure_ctor_call);
                 !member.selectors.iter().any(|selector| {
                     PROPERTY_VALUE_METHODS.iter().any(|&name| {
                         selector.may_select(name) && !(name == "<init>" && plain_ctor_inject)
@@ -483,5 +517,152 @@ mod tests {
         };
         assert!(super::keeps_property_values(&summary(false)));
         assert!(!super::keeps_property_values(&summary(true)));
+    }
+
+    /// Review P1-4: `$values` enum extension, unsafe `<init>` injections (non-allowlisted calls,
+    /// static/external field reads, array stores, `HEAD` point), and unsafe `Initializer` /
+    /// `StaticInitializer` bodies are all rejected while Lithium's `DirectionMixin` shape
+    /// (`RETURN` calling `Vec3i.getX/Y/Z` and writing only its own added fields) is admitted.
+    #[test]
+    fn keeps_property_values_rejects_enum_extension_and_impure_ctor_injects() {
+        use crate::runtime::mixin_handlers::{CallKey, FieldKey, Owner};
+
+        let base = |member: MemberSummary| MixinSummary {
+            mixin: "demo/DirMixin".into(),
+            targets: vec!["net/minecraft/core/Direction".into()],
+            interfaces: Vec::new(),
+            added_fields: vec![("offsetX".into(), "I".into())],
+            mutable: Vec::new(),
+            members: vec![member],
+            opaque: None,
+        };
+        let ctor_inject = |points: Vec<Point>, effects: Effects| {
+            base(MemberSummary {
+                name: "reinit".into(),
+                descriptor: "()V".into(),
+                access: 0,
+                role: Role::Injector("Inject".into()),
+                selectors: vec![Selector::Exact {
+                    name: "<init>".into(),
+                    descriptor: None,
+                }],
+                points,
+                cancellable: false,
+                effects,
+            })
+        };
+
+        // Lithium's exact shape: `@Inject(method = "<init>", at = @At("RETURN"))` calling
+        // `Vec3i#getX/Y/Z()I` and writing only its own added field `offsetX`.
+        let lithium = ctor_inject(
+            vec![Point::Return],
+            Effects {
+                writes: [FieldKey {
+                    owner: Owner::Target,
+                    name: "offsetX".into(),
+                    descriptor: "I".into(),
+                }]
+                .into(),
+                calls: [CallKey {
+                    opcode: 0xb6,
+                    owner: Owner::Class("net/minecraft/core/Vec3i".into()),
+                    name: "getX".into(),
+                    descriptor: "()I".into(),
+                }]
+                .into(),
+                ..Effects::default()
+            },
+        );
+        assert!(super::keeps_property_values(&lithium));
+
+        // 1. `$values` enum extension (`@ModifyReturnValue` or `@Inject`).
+        let enum_ext = base(MemberSummary {
+            name: "extend".into(),
+            descriptor: "([Lnet/minecraft/core/Direction;)[Lnet/minecraft/core/Direction;".into(),
+            access: 0,
+            role: Role::Injector("ModifyReturnValue".into()),
+            selectors: vec![Selector::Exact {
+                name: "$values".into(),
+                descriptor: None,
+            }],
+            points: vec![Point::Return],
+            cancellable: false,
+            effects: Effects::default(),
+        });
+        assert!(!super::keeps_property_values(&enum_ext));
+
+        // 2. Non-allowlisted call (e.g., `Vec3i#setX`, `System#setProperty`).
+        let mut bad_call = lithium.clone();
+        bad_call.members[0].effects.calls.insert(CallKey {
+            opcode: 0xb6,
+            owner: Owner::Class("net/minecraft/core/Vec3i".into()),
+            name: "setX".into(),
+            descriptor: "(I)Lnet/minecraft/core/Vec3i;".into(),
+        });
+        assert!(!super::keeps_property_values(&bad_call));
+
+        // 3. Reading a static field of another game class (re-entrant `<clinit>`).
+        let mut bad_read = lithium.clone();
+        bad_read.members[0].effects.reads.insert(FieldKey {
+            owner: Owner::Class("net/minecraft/core/Direction$Plane".into()),
+            name: "HORIZONTAL".into(),
+            descriptor: "Lnet/minecraft/core/Direction$Plane;".into(),
+        });
+        assert!(!super::keeps_property_values(&bad_read));
+
+        // 4. Direct array store inside `<init>` (e.g., mutating `faces[0]` in `Direction$Plane`).
+        let mut bad_array = lithium.clone();
+        bad_array.members[0].effects.array_stores = true;
+        assert!(!super::keeps_property_values(&bad_array));
+
+        // 5. `@At("HEAD")` instead of `RETURN`/`TAIL`.
+        let head_inject = ctor_inject(vec![Point::Head], Effects::default());
+        assert!(!super::keeps_property_values(&head_inject));
+
+        // 6. `Role::Initializer` or `Role::StaticInitializer` with target call / array store /
+        //    mod instance / external field write.
+        for role in [Role::Initializer, Role::StaticInitializer] {
+            for bad_effects in [
+                Effects {
+                    instances: ["demo/Obj".into()].into(),
+                    ..Effects::default()
+                },
+                Effects {
+                    array_stores: true,
+                    ..Effects::default()
+                },
+                Effects {
+                    calls: [CallKey {
+                        opcode: 0xb6,
+                        owner: Owner::Target,
+                        name: "values".into(),
+                        descriptor: "()[Lnet/minecraft/core/Direction;".into(),
+                    }]
+                    .into(),
+                    ..Effects::default()
+                },
+                Effects {
+                    writes: [FieldKey {
+                        owner: Owner::Class("demo/Other".into()),
+                        name: "x".into(),
+                        descriptor: "I".into(),
+                    }]
+                    .into(),
+                    ..Effects::default()
+                },
+            ] {
+                let s = base(MemberSummary {
+                    name: "<clinit>".into(),
+                    descriptor: "()V".into(),
+                    access: 0,
+                    role: role.clone(),
+                    selectors: Vec::new(),
+                    points: Vec::new(),
+                    cancellable: false,
+                    effects: bad_effects,
+                });
+                assert!(!super::keeps_property_values(&s), "{role:?}");
+            }
+        }
     }
 }

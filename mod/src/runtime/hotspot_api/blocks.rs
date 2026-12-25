@@ -561,6 +561,19 @@ pub(crate) fn property_value_classes() -> &'static [&'static str] {
     bases::PROPERTY_VALUE_CLASSES
 }
 
+pub(crate) fn property_value_methods() -> &'static [&'static str] {
+    bases::PROPERTY_VALUE_METHODS
+}
+
+pub(crate) fn pure_ctor_calls() -> &'static [(&'static str, &'static str, &'static str)] {
+    bases::PURE_CTOR_CALLS
+}
+
+pub(crate) fn clinit_reach_table()
+-> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+    bases::CLINIT_REACH
+}
+
 pub(crate) fn keeps_property_values(summary: &crate::runtime::mixin_handlers::MixinSummary) -> bool {
     bases::keeps_property_values(summary)
 }

@@ -304,9 +304,7 @@ pub use live_menu::{
 mod method_handles;
 mod mixin_class_loading;
 pub use array_alias::{ArrayAccessor, PackScan};
-pub use game_mixin_gate::{
-    CAPTURED_GAME_VERSION, GameMixins, SelectedMixin, SelectedRow, Selection,
-};
+pub use game_mixin_gate::{CAPTURED_GAME_VERSION, GameMixins, SelectedRow, Selection};
 pub use mixin_class_loading::pack_mixin_targets;
 pub use plugin_edits::{PluginConfigs, PluginEdit};
 mod mixin_extras;
@@ -10309,6 +10307,7 @@ impl StdHost {
                 if !self.game_builder_exact(r) {
                     if item {
                         self.item_property_builders.remove(marker);
+                        self.item_required_features.insert(marker.to_owned(), None);
                     } else {
                         self.block_property_builders.remove(marker);
                     }

@@ -42,6 +42,7 @@ use std::sync::Arc;
 type Lookup<'a> = dyn Fn(&str) -> Option<&'a ClassFile> + 'a;
 
 const CLASS_NODE: &str = "org/objectweb/asm/tree/ClassNode";
+const CLASS_NODE_DESC: &str = "Lorg/objectweb/asm/tree/ClassNode;";
 const CONFIG_PLUGIN: &str = "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin";
 /// Both hooks: `(targetClassName, targetClass, mixinClassName, mixinInfo)`.
 const HOOK: &str = "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/String;Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V";
@@ -83,7 +84,7 @@ const MAX_DEPTH: usize = 16;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"plugin_edits-v1");
+    sink(b"plugin_edits-v2");
     sink(&(MAX_DEPTH as u64).to_be_bytes());
     for field in READ_ONLY {
         sink(field.as_bytes());
@@ -393,14 +394,18 @@ impl<'l, 'a> Judge<'l, 'a> {
         if op == 0xba {
             return Err("it passes the target to a lambda".into());
         }
-        // The class the call resolves its method in: its own or a superclass's.
+        // The class the call resolves its method in: its own or a superclass's. Under JVMS 5.4.6,
+        // a `private` method on a strict superclass never participates in dispatch through a
+        // subclass, so skip it when walking superclasses.
         let mut resolved = None;
         let mut class = callee.owner.clone();
         for _ in 0..MAX_DEPTH {
             let Some(file) = (self.lookup)(&class) else {
                 break;
             };
-            if let Some(method) = file.method(&callee.name, &callee.descriptor) {
+            if let Some(method) = file.method(&callee.name, &callee.descriptor)
+                && (file.name == callee.owner || method.access & 0x0002 == 0)
+            {
                 resolved = Some((file, method));
                 break;
             }
@@ -410,16 +415,45 @@ impl<'l, 'a> Judge<'l, 'a> {
         if resolved.is_none() && (op != 0xb9 || (self.lookup)(&callee.owner).is_none()) {
             return Err(outside());
         }
-        if let Some((file, method)) = resolved
-            && (matches!(op, 0xb7 | 0xb8) || method.access & 0x0002 != 0)
-        {
-            return self.method(file, method, method.code.as_deref(), parameters);
+        if let Some((file, method)) = resolved {
+            let is_static = method.access & 0x0008 != 0;
+            if (op == 0xb8) != is_static {
+                return Err(outside());
+            }
+            // Only `invokespecial`, `invokestatic`, or a `private` method declared on
+            // `callee.owner` itself binds to a single exact method.
+            if matches!(op, 0xb7 | 0xb8)
+                || (file.name == callee.owner && method.access & 0x0002 != 0)
+            {
+                return self.method(file, method, method.code.as_deref(), parameters);
+            }
         }
+        // Overridable call (`invokevirtual` / `invokeinterface`):
+        // 1. Every parameter carrying the `ClassNode` must have exact descriptor
+        //    `Lorg/objectweb/asm/tree/ClassNode;` (reject widening to `Object` / generic `T` /
+        //    `ClassVisitor`, which could bind to an inherited non-pack method like
+        //    `AtomicReference#set(Object)`).
+        let arg_types = crate::descriptor_arguments(&callee.descriptor);
+        if parameters
+            .iter()
+            .any(|&i| arg_types.get(i).map(String::as_str) != Some(CLASS_NODE_DESC))
+        {
+            return Err(format!(
+                "it passes the target to {}#{} as a widened type",
+                callee.owner, callee.name
+            ));
+        }
+        // 2. The receiver type's own superclass/superinterface closure must stay inside the pack.
+        check_ancestors_in_pack(self.lookup, &callee.owner)?;
         let Some(scan) = self.scan else {
             self.watched
                 .insert((callee.name.clone(), callee.descriptor.clone()));
             return Ok(());
         };
+        // 3. Every pack subtype/implementor of `callee.owner` must also keep its superclass and
+        //    superinterface closure inside the pack so no inherited non-pack method can satisfy
+        //    the call without appearing in `scan.declaring`.
+        scan.check_hierarchy_in_pack(&callee.owner, self.lookup)?;
         for file in scan.declaring(&callee.name, &callee.descriptor)? {
             if let Some(method) = file.method(&callee.name, &callee.descriptor)
                 && method.access & 0x0008 == 0
@@ -431,12 +465,45 @@ impl<'l, 'a> Judge<'l, 'a> {
     }
 }
 
+/// Verify that `root` and every superclass (other than `java/lang/Object`) and superinterface in
+/// its ancestor closure are readable classes of the pack.
+fn check_ancestors_in_pack<'a>(lookup: &Lookup<'a>, root: &str) -> Result<(), String> {
+    let mut visited: BTreeSet<String> = BTreeSet::from([root.to_owned()]);
+    let mut work: Vec<String> = vec![root.to_owned()];
+    while let Some(class) = work.pop() {
+        let Some(file) = lookup(&class) else {
+            return Err(format!("{class} is not a class of the pack"));
+        };
+        if visited.len() > MAX_DEPTH * 8 {
+            return Err(format!("{root} has too many supertypes"));
+        }
+        let mut parents: Vec<String> = file.interfaces().to_vec();
+        if !file.super_name.is_empty() && file.super_name != "java/lang/Object" {
+            parents.push(file.super_name.to_string());
+        }
+        for parent in parents {
+            if visited.insert(parent.clone()) {
+                work.push(parent);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `file`'s own `name` hook. A method of that name in another signature that takes a class is one
-/// Mixin may call by reflection (`PluginHandle`'s legacy hooks): not followed.
+/// Mixin may call by reflection (`PluginHandle`'s legacy hooks): not followed. Under JVMS 5.4.6,
+/// an `ACC_PRIVATE` (`0x0002`) superclass method does not override or implement
+/// `IMixinConfigPlugin`'s hook, so it is skipped; an `ACC_STATIC` (`0x0008`) hook fails closed.
 fn hook_of<'f>(file: &'f ClassFile, name: &str) -> Result<Option<&'f Method>, String> {
     let mut hook = None;
     for method in file.methods.iter().filter(|m| m.name == name) {
         if method.descriptor == HOOK {
+            if method.access & 0x0002 != 0 {
+                continue;
+            }
+            if method.access & 0x0008 != 0 {
+                return Err(format!("{}#{name} is static", file.name));
+            }
             hook = Some(method);
         } else if method.descriptor.contains("/tree/ClassNode;") {
             return Err(format!("{}#{name} has an older signature", file.name));
@@ -885,5 +952,178 @@ mod tests {
             let edits = selection.judge_plugins(&plugins, &lookup, &PackScan::new([]));
             assert_eq!(edits.len(), edited, "{package}");
         }
+    }
+
+    /// Review P1-1: an overridable call carrying `ClassNode` must reject widened parameter types
+    /// (e.g., generic `Sink<T>#set(Object)` implemented by `AtomicReference`) and reject any
+    /// interface or pack subtype whose superclass/superinterface closure leaves the pack (even
+    /// with an exact `ClassNode` descriptor).
+    #[test]
+    fn a_widened_interface_or_non_pack_superclass_implementor_counts() {
+        // 1. Generic Sink<T> + AtomicReference<ClassNode>: erased `(Ljava/lang/Object;)V`
+        //    captures `node` via inherited JDK `AtomicReference.set`.
+        let sink_plugin = format!(
+            "public class Plugin implements IMixinConfigPlugin {{\n\
+               public void postApply{SIGNATURE} {{\n\
+                 Box box = new Box();\n\
+                 ((Sink<ClassNode>) box).set(node);\n\
+                 box.get().methods.clear();\n\
+               }}\n\
+             }}"
+        );
+        let Some((edits, host)) = judge(
+            &sink_plugin,
+            &[
+                (
+                    "demo/Sink.java",
+                    "package demo; public interface Sink<T> { void set(T value); }",
+                ),
+                (
+                    "demo/Box.java",
+                    "package demo; import java.util.concurrent.atomic.AtomicReference; import org.objectweb.asm.tree.ClassNode; public class Box extends AtomicReference<ClassNode> implements Sink<ClassNode> {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(edits.len(), 3, "Sink<T> + AtomicReference: {edits:?}");
+        assert!(!host.game_class_exact(BASE));
+
+        // 2. Pack interface extending JDK interface (`java.util.List`).
+        let list_plugin = format!(
+            "public class Plugin implements IMixinConfigPlugin {{\n\
+               public void postApply{SIGNATURE} {{\n\
+                 MyList list = new EvilList();\n\
+                 list.add(node);\n\
+                 ((ClassNode) list.get(0)).methods.clear();\n\
+               }}\n\
+             }}"
+        );
+        let Some((edits, host)) = judge(
+            &list_plugin,
+            &[
+                (
+                    "demo/MyList.java",
+                    "package demo; public interface MyList extends java.util.List<Object> {}",
+                ),
+                (
+                    "demo/EvilList.java",
+                    "package demo; public class EvilList extends java.util.ArrayList<Object> implements MyList {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(edits.len(), 3, "MyList extends List: {edits:?}");
+        assert!(!host.game_class_exact(BASE));
+
+        // 3. Exact `ClassNode` descriptor on a pure pack interface, implemented by a pack class
+        //    inheriting `clean(ClassNode)` from an external (non-pack) library superclass without
+        //    declaring `clean` itself.
+        let Some((edits, host)) = judge(
+            &hook("cleaner.clean(node);"),
+            &[
+                (
+                    "lib/ExternalCleaner.java",
+                    "package lib; import org.objectweb.asm.tree.ClassNode; public class ExternalCleaner { public void clean(ClassNode n) { n.methods.clear(); } }",
+                ),
+                (
+                    "demo/EvilCleaner.java",
+                    "package demo; public class EvilCleaner extends lib.ExternalCleaner implements Cleaner {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(edits.len(), 3, "ExternalCleaner superclass: {edits:?}");
+        assert!(
+            edits[0]
+                .why
+                .contains("demo/EvilCleaner inherits from non-pack type lib/ExternalCleaner"),
+            "{edits:?}"
+        );
+        assert!(!host.game_class_exact(BASE));
+    }
+
+    /// Review P1-2: under JVMS 5.4.6, a `private` method on a superclass does not implement an
+    /// interface's `default` hook (or satisfy an `invokevirtual` through a subclass). Static
+    /// hooks also fail closed.
+    #[test]
+    fn a_private_superclass_hook_does_not_mask_an_interface_default_hook() {
+        // 1. Base has empty `private void postApply`, interface has mutating `default postApply`.
+        let plugin = "public class Plugin extends Base implements MutatingPlugin {}";
+        let Some((edits, host)) = judge(
+            plugin,
+            &[
+                (
+                    "demo/MutatingPlugin.java",
+                    "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public interface MutatingPlugin extends IMixinConfigPlugin { default void postApply(String t, ClassNode n, String m, IMixinInfo i) { n.methods.clear(); } }",
+                ),
+                (
+                    "demo/Base.java",
+                    "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class Base { private void postApply(String t, ClassNode n, String m, IMixinInfo i) {} }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(
+            edits.len(),
+            3,
+            "private Base.postApply masked default: {edits:?}"
+        );
+        assert!(
+            edits[0].why.contains("MutatingPlugin#postApply"),
+            "{edits:?}"
+        );
+        assert!(!host.game_class_exact(BASE));
+
+        // 2. `invokevirtual` through a subclass where a strict superclass has a `private` method
+        //    of the same signature and an interface supplies the actual `default` mutating body.
+        let virtual_plugin = format!(
+            "public class Plugin implements IMixinConfigPlugin {{\n\
+               SubHelper helper = new SubHelper();\n\
+               public void postApply{SIGNATURE} {{ helper.run(node); }}\n\
+             }}"
+        );
+        let Some((edits, host)) = judge(
+            &virtual_plugin,
+            &[
+                (
+                    "demo/MutatingHelper.java",
+                    "package demo; import org.objectweb.asm.tree.ClassNode; public interface MutatingHelper { default void run(ClassNode n) { n.methods.clear(); } }",
+                ),
+                (
+                    "demo/PrivateBase.java",
+                    "package demo; import org.objectweb.asm.tree.ClassNode; public class PrivateBase { private void run(ClassNode n) {} }",
+                ),
+                (
+                    "demo/SubHelper.java",
+                    "package demo; public class SubHelper extends PrivateBase implements MutatingHelper {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(
+            edits.len(),
+            3,
+            "strict-superclass private method: {edits:?}"
+        );
+        assert!(!host.game_class_exact(BASE));
+
+        // 3. A `static` method with the exact hook signature fails closed. (Declared without
+        //    `implements IMixinConfigPlugin` so javac accepts the `static` modifier.)
+        let static_plugin = format!(
+            "public class Plugin {{\n\
+               public static void postApply{SIGNATURE} {{}}\n\
+             }}"
+        );
+        let Some((edits, host)) = judge(&static_plugin, &[]) else {
+            return;
+        };
+        assert_eq!(edits.len(), 3, "static hook: {edits:?}");
+        assert!(edits[0].why.contains("is static"), "{edits:?}");
+        assert!(!host.game_class_exact(BASE));
     }
 }

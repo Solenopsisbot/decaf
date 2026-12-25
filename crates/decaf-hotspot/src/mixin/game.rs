@@ -28,8 +28,8 @@
 //! and gate policy constant (`Selection::feed_cache_schema`), whether the mod class loader is
 //! present, the content SHA-256 of every jar in `paths` in classpath order (`file_digest::cached`,
 //! with its racy-git rule), the weaver rows, the runtime selection and every loaded `MixinConfig`.
-//! Any absent manifest `Class-Path` sibling jars are re-checked on hit, and any corrupt or
-//! mismatched cache file is ignored and rebuilt.
+//! Every manifest `Class-Path` entry (both absent and resolved-in-`paths`) is re-checked on hit,
+//! and any corrupt or mismatched cache file is ignored and rebuilt.
 //!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
@@ -52,7 +52,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SERVICE: &str = "decaf/rt/mixin/impl/Service";
-const CACHE_MAGIC: &[u8; 8] = b"DCGC0002";
+const CACHE_MAGIC: &[u8; 8] = b"DCGC0003";
+
+/// One manifest `Class-Path` token recorded for cache validation: `(jar_idx, token,
+/// resolved_path_idx)` where `resolved_path_idx` is `None` if the sibling file was absent during
+/// the build, or `Some(idx)` if it existed and matched `paths[idx]`.
+type ManifestClassPath = (u32, String, Option<u32>);
 
 /// Mark the selection unknown: every gated answer counts until [`install`].
 pub(crate) fn pend() -> Result<(), String> {
@@ -283,7 +288,8 @@ fn build_or_load<'a>(
     let mut selection = Selection::build(rows, runtime, lookup);
     let accessors = selection.array_accessors();
     let plugins = selection.plugin_configs(configs, lookup);
-    let (scan, absent_class_paths) = scan_pack(&accessors, &plugins, paths, cache_state.is_some());
+    let (scan, manifest_class_paths) =
+        scan_pack(&accessors, &plugins, paths, cache_state.is_some());
     if !accessors.is_empty() {
         report_arrays(&mut selection, &accessors, &scan);
     }
@@ -302,9 +308,9 @@ fn build_or_load<'a>(
     }
     if let Some((cache_dir, key)) = &cache_state
         && scan.is_complete()
-        && let Some(absent) = absent_class_paths
+        && let Some(class_paths) = manifest_class_paths
     {
-        let _ = store_cached(cache_dir, key, &absent, &edits, &selection);
+        let _ = store_cached(cache_dir, key, &class_paths, &edits, &selection);
     }
     Ok((selection, false))
 }
@@ -412,7 +418,7 @@ fn compute_cache_key(
     let jar_digests = hash_paths(digests_dir, paths)?;
 
     let mut h = Sha256::new();
-    hash_field(&mut h, b"decaf-game-mixin-cache-v1");
+    hash_field(&mut h, b"decaf-game-mixin-cache-v2");
     hash_field(&mut h, &exe_digest);
     Selection::feed_cache_schema(|chunk| hash_field(&mut h, chunk));
     hash_field(&mut h, &[u8::from(loader_present)]);
@@ -509,20 +515,35 @@ fn load_cached(
         return None;
     }
     let mut pos = 40;
-    let absent_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
-    if absent_len > body.len().saturating_sub(pos) / 8 {
+    let cp_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
+    if cp_len > body.len().saturating_sub(pos) / 9 {
         return None;
     }
-    for _ in 0..absent_len {
+    for _ in 0..cp_len {
         let jar_idx = usize::try_from(read_u32(body, &mut pos)?).ok()?;
         let entry = read_str(body, &mut pos)?;
+        let resolved_idx = match read_slice(body, &mut pos, 1)?[0] {
+            0 => None,
+            1 => Some(usize::try_from(read_u32(body, &mut pos)?).ok()?),
+            _ => return None,
+        };
         let jar_path = paths.get(jar_idx)?;
         if entry.contains(':') || entry.contains('%') {
             return None;
         }
         let target = Path::new(jar_path).with_file_name(&entry);
-        if target.exists() && !paths.iter().any(|p| Path::new(p) == target) {
-            return None;
+        match resolved_idx {
+            None => {
+                if target.exists() {
+                    return None;
+                }
+            }
+            Some(idx) => {
+                let expected = paths.get(idx)?;
+                if !target.exists() || Path::new(expected) != target {
+                    return None;
+                }
+            }
         }
     }
     let edits_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
@@ -559,7 +580,7 @@ fn load_cached(
 fn store_cached(
     cache_dir: &Path,
     key: &[u8; 32],
-    absent_class_paths: &[(u32, String)],
+    manifest_class_paths: &[ManifestClassPath],
     edits: &[PluginEdit],
     selection: &Selection,
 ) -> std::io::Result<()> {
@@ -570,11 +591,18 @@ fn store_cached(
     buf.extend_from_slice(key);
     put_u32(
         &mut buf,
-        u32::try_from(absent_class_paths.len()).map_err(std::io::Error::other)?,
+        u32::try_from(manifest_class_paths.len()).map_err(std::io::Error::other)?,
     );
-    for (jar_idx, entry) in absent_class_paths {
+    for (jar_idx, entry, resolved_idx) in manifest_class_paths {
         put_u32(&mut buf, *jar_idx);
         put_str(&mut buf, entry);
+        match resolved_idx {
+            None => buf.push(0),
+            Some(idx) => {
+                buf.push(1);
+                put_u32(&mut buf, *idx);
+            }
+        }
     }
     put_u32(
         &mut buf,
@@ -610,14 +638,14 @@ fn store_cached(
 /// Every class of every jar in `paths` that can name an array one of `accessors` hands out or a
 /// method the `plugins` pass a target to: the jars the loader reads mod classes from, Fabric
 /// API's and the libraries' included, so no package is left out. Reads nothing when neither
-/// asks (unless `need_manifests` asks for absent `Class-Path` tokens for caching). One line
-/// reports the work.
+/// asks (unless `need_manifests` asks for `Class-Path` tokens for caching). One line reports the
+/// work.
 fn scan_pack(
     accessors: &[ArrayAccessor],
     plugins: &PluginConfigs,
     paths: &[String],
     need_manifests: bool,
-) -> (PackScan, Option<Vec<(u32, String)>>) {
+) -> (PackScan, Option<Vec<ManifestClassPath>>) {
     let started = std::time::Instant::now();
     let arrays: BTreeSet<String> = accessors
         .iter()
@@ -625,17 +653,17 @@ fn scan_pack(
         .collect();
     let empty = || PackScan::new(arrays.iter().cloned()).watch(plugins.watched());
     if accessors.is_empty() && plugins.watched().next().is_none() {
-        let absent = need_manifests
-            .then(|| collect_absent_class_paths(paths))
+        let manifests = need_manifests
+            .then(|| collect_manifest_class_paths(paths))
             .flatten();
-        return (empty(), absent);
+        return (empty(), manifests);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let whole = std::sync::Mutex::new(empty());
-    let absent_all = std::sync::Mutex::new(Some(Vec::<(u32, String)>::new()));
+    let manifests_all = std::sync::Mutex::new(Some(Vec::<ManifestClassPath>::new()));
     let worker = || {
         let mut scan = empty();
-        let mut local_absent = Vec::new();
+        let mut local_manifests = Vec::new();
         let mut cacheable = true;
         while let Some(path) = {
             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -644,11 +672,13 @@ fn scan_pack(
             let (idx, path) = path;
             match scan_jar(&mut scan, path, paths) {
                 Ok(entries) => {
-                    for entry in entries {
-                        if entry.contains(':') || entry.contains('%') {
-                            cacheable = false;
-                        } else if let Ok(i) = u32::try_from(idx) {
-                            local_absent.push((i, entry));
+                    for (entry, resolved) in entries {
+                        let resolved_u32 = match resolved {
+                            None => Some(None),
+                            Some(r) => u32::try_from(r).ok().map(Some),
+                        };
+                        if let (Ok(i), Some(r)) = (u32::try_from(idx), resolved_u32) {
+                            local_manifests.push((i, entry, r));
                         } else {
                             cacheable = false;
                         }
@@ -661,11 +691,11 @@ fn scan_pack(
             }
         }
         whole.lock().unwrap_or_else(|p| p.into_inner()).merge(scan);
-        let mut guard = absent_all.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = manifests_all.lock().unwrap_or_else(|p| p.into_inner());
         if !cacheable {
             *guard = None;
         } else if let Some(all) = guard.as_mut() {
-            all.extend(local_absent);
+            all.extend(local_manifests);
         }
     };
     std::thread::scope(|scope| {
@@ -680,10 +710,12 @@ fn scan_pack(
         worker();
     });
     let whole = whole.into_inner().unwrap_or_else(|p| p.into_inner());
-    let mut absent = absent_all.into_inner().unwrap_or_else(|p| p.into_inner());
+    let mut manifests = manifests_all
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
     if !whole.is_complete() {
-        absent = None;
-    } else if let Some(list) = absent.as_mut() {
+        manifests = None;
+    } else if let Some(list) = manifests.as_mut() {
         list.sort();
         list.dedup();
     }
@@ -692,15 +724,16 @@ fn scan_pack(
         whole.classes_seen(),
         started.elapsed().as_millis()
     );
-    (whole, absent)
+    (whole, manifests)
 }
 
 /// Read only `META-INF/MANIFEST.MF` from every jar in `paths` when full class scanning was not
-/// needed, collecting absent `Class-Path` entries for cache validation. Returns `None` if any
-/// jar fails to read or names an existing sibling jar outside `paths` (uncacheable).
-fn collect_absent_class_paths(paths: &[String]) -> Option<Vec<(u32, String)>> {
+/// needed, collecting all `Class-Path` entries (both absent and resolved-in-`paths`) for cache
+/// validation. Returns `None` if any jar fails to read, uses a URL scheme/escape, or names an
+/// existing sibling jar outside `paths` (uncacheable).
+fn collect_manifest_class_paths(paths: &[String]) -> Option<Vec<ManifestClassPath>> {
     use std::io::Read as _;
-    let per_jar = |idx: usize| -> Option<Vec<(u32, String)>> {
+    let per_jar = |idx: usize| -> Option<Vec<ManifestClassPath>> {
         let path = &paths[idx];
         let jar_idx = u32::try_from(idx).ok()?;
         let file = std::fs::File::open(path).ok()?;
@@ -712,7 +745,7 @@ fn collect_absent_class_paths(paths: &[String]) -> Option<Vec<(u32, String)>> {
                 manifest_indices.push(i);
             }
         }
-        let mut absent = Vec::new();
+        let mut entries = Vec::new();
         let mut bytes = Vec::new();
         for i in manifest_indices {
             bytes.clear();
@@ -724,15 +757,14 @@ fn collect_absent_class_paths(paths: &[String]) -> Option<Vec<(u32, String)>> {
                 }
                 let target = Path::new(path).with_file_name(&other);
                 if target.exists() {
-                    if !paths.iter().any(|p| Path::new(p) == target) {
-                        return None;
-                    }
+                    let pos = paths.iter().position(|p| Path::new(p) == target)?;
+                    entries.push((jar_idx, other, Some(u32::try_from(pos).ok()?)));
                 } else {
-                    absent.push((jar_idx, other));
+                    entries.push((jar_idx, other, None));
                 }
             }
         }
-        Some(absent)
+        Some(entries)
     };
     let workers = crate::loader::fabric::resolve_worker_count(paths.len());
     let mut out = Vec::new();
@@ -820,15 +852,20 @@ fn report_plugins(edits: &[PluginEdit]) {
 }
 
 /// Add every class of the jar at `path` to `scan`. A jar its manifest's `Class-Path` names is one
-/// the loader also reads classes from (`JarIndex`): one that exists and is not in `paths` is an
-/// error, since nothing scans it. Returns the absent `Class-Path` tokens declared in this jar's
-/// manifest for cache validation.
-fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<Vec<String>, String> {
+/// the loader also reads classes from (`JarIndex`): one that uses URL schemes/escapes (`:`/`%`)
+/// or exists outside `paths` is an error, since nothing scans it. Returns every `Class-Path`
+/// token declared in this jar's manifest together with its resolved index in `paths` (or `None`
+/// when absent) for cache validation.
+fn scan_jar(
+    scan: &mut PackScan,
+    path: &str,
+    paths: &[String],
+) -> Result<Vec<(String, Option<usize>)>, String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    let mut absent = Vec::new();
+    let mut entries = Vec::new();
     for index in 0..jar.len() {
         let mut entry = jar.by_index(index).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -836,16 +873,24 @@ fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<Vec<Str
             bytes.clear();
             entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
             for other in class_path(&bytes) {
+                if other.contains(':') || other.contains('%') {
+                    return Err(format!(
+                        "class path entry {other:?} uses a URL scheme or escape"
+                    ));
+                }
                 let target = std::path::Path::new(path).with_file_name(&other);
                 if target.exists() {
-                    if !paths.iter().any(|p| std::path::Path::new(p) == target) {
+                    if let Some(pos) = paths.iter().position(|p| std::path::Path::new(p) == target)
+                    {
+                        entries.push((other, Some(pos)));
+                    } else {
                         return Err(format!(
                             "class path jar {} is not scanned",
                             target.display()
                         ));
                     }
                 } else {
-                    absent.push(other);
+                    entries.push((other, None));
                 }
             }
             continue;
@@ -857,7 +902,7 @@ fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<Vec<Str
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         scan.add(&name, &bytes);
     }
-    Ok(absent)
+    Ok(entries)
 }
 
 /// The entries of a manifest's `Class-Path`, its continuation lines joined (JAR File
@@ -926,12 +971,13 @@ fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String>
     });
     match read {
         Ok(data) => Ok(data.and_then(|data| ClassFile::parse(&data).ok())),
-        Err(_) => {
-            // An unreadable resource: no class.
+        Err(error) => {
+            // A transient JNI failure must not be cached as an absent/opaque class: surface the
+            // error so `build_or_load` skips caching and leaves the host `Pending`.
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            Ok(None)
+            Err(format!("reading {name}.class from mod loader: {error}"))
         }
     }
 }
@@ -1140,13 +1186,41 @@ mod tests {
         let _ = std::fs::remove_file(&helper);
         assert_eq!(
             scan(std::slice::from_ref(&path)),
-            Ok(vec!["gone.jar".into(), "helper.jar".into()])
+            Ok(vec![("gone.jar".into(), None), ("helper.jar".into(), None)])
         );
         std::fs::write(&helper, b"").unwrap();
         let error = scan(std::slice::from_ref(&path)).unwrap_err();
         assert!(error.contains("helper.jar is not scanned"), "{error}");
         let both = [path.clone(), helper.to_str().unwrap().to_owned()];
-        assert_eq!(scan(&both), Ok(vec!["gone.jar".into()]));
+        assert_eq!(
+            scan(&both),
+            Ok(vec![
+                ("gone.jar".into(), None),
+                ("helper.jar".into(), Some(1))
+            ])
+        );
+        // Review P1-3 (Bug B): percent-encoded or URL-scheme Class-Path entries must fail closed
+        // in `scan_jar` because `URLClassLoader`/`JarIndex` decodes them.
+        for bad_entry in ["my%20lib.jar", "file:lib.jar"] {
+            let bad_jar = dir.join(format!("bad-{}.jar", bad_entry.len()));
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&bad_jar).unwrap());
+            zip.start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(format!("Manifest-Version: 1.0\nClass-Path: {bad_entry}\n").as_bytes())
+                .unwrap();
+            zip.finish().unwrap();
+            let bad_path = bad_jar.to_str().unwrap().to_owned();
+            let err = scan_jar(
+                &mut PackScan::new([]),
+                &bad_path,
+                std::slice::from_ref(&bad_path),
+            )
+            .unwrap_err();
+            assert!(err.contains("URL scheme or escape"), "{bad_entry}: {err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1588,5 +1662,120 @@ mod tests {
         )
         .unwrap();
         assert!(!hit_rows, "changed weaver rows must invalidate cache");
+    }
+
+    /// Review P1-3 (Bug A): when Run 1 has `Class-Path: helper.jar` resolved inside `paths`
+    /// (`["dirA/mod-a.jar", "dirA/helper.jar"]`), relocating the exact same jar bytes into
+    /// `["dirB/mod-a.jar", "dirB/sub/helper.jar"]` with an unscanned `dirB/helper.jar` on disk
+    /// must NOT get a false cache hit and must fail closed on the unscanned sibling.
+    #[test]
+    fn relocated_present_manifest_class_path_invalidates_cache_and_fails_closed() {
+        let Some(raw) = compile_classes(&[
+            (
+                "demo/mixin/PropsMixin.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Unique public int demo$tag() { return 1; } }",
+            ),
+            (
+                "demo/Cleaner.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; public interface Cleaner { void clean(ClassNode n); }",
+            ),
+            (
+                "demo/Plugin.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class Plugin implements IMixinConfigPlugin { Cleaner c; public void postApply(String t, ClassNode n, String m, IMixinInfo i) { c.clean(n); } }",
+            ),
+        ]) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("dirA");
+        let dir_b = tmp.path().join("dirB");
+        let dir_b_sub = dir_b.join("sub");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b_sub).unwrap();
+        let cache = tmp.path().join("cache");
+
+        // Run 1: both `mod-a.jar` and its `Class-Path: helper.jar` sit in `dirA` and are in `paths`.
+        let a_mod = dir_a.join("mod-a.jar");
+        let a_helper = dir_a.join("helper.jar");
+        write_jar(
+            &a_mod,
+            Some("Manifest-Version: 1.0\nClass-Path: helper.jar\n"),
+            &raw,
+        );
+        write_jar(&a_helper, Some("Manifest-Version: 1.0\n"), &BTreeMap::new());
+        let parsed = parse_demo_classes(&raw);
+        let paths_a = vec![
+            a_mod.to_str().unwrap().to_owned(),
+            a_helper.to_str().unwrap().to_owned(),
+        ];
+        let selected_rows = vec![SelectedRow {
+            mod_id: "demo".into(),
+            mixin: "demo/mixin/PropsMixin".into(),
+            targets: vec![PROPS.into()],
+        }];
+        let runtime = BTreeMap::new();
+        let configs = vec![demo_config("demo.mixin", Some("demo.Plugin"))];
+
+        let (sel1, hit1) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths_a,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit1);
+        assert!(sel1.plugin_edits_harmless(PROPS, "demo/mixin/PropsMixin"));
+
+        // Warm hit on identical `dirA` layout.
+        let (_, hit_a_warm) = build_or_load(
+            &|n| panic!("unexpected read of {n}"),
+            || (0, Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths_a,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit_a_warm);
+
+        // Run 2: copy exact same bytes to `dirB/mod-a.jar` and `dirB/sub/helper.jar`, AND place an
+        // unscanned `dirB/helper.jar` next to `dirB/mod-a.jar`. Same ordered jar digests, different
+        // manifest `Class-Path` target -> must miss cache and fail closed!
+        let b_mod = dir_b.join("mod-a.jar");
+        let b_sub_helper = dir_b_sub.join("helper.jar");
+        let b_unscanned = dir_b.join("helper.jar");
+        std::fs::copy(&a_mod, &b_mod).unwrap();
+        std::fs::copy(&a_helper, &b_sub_helper).unwrap();
+        std::fs::write(&b_unscanned, b"evil unscanned jar").unwrap();
+        let paths_b = vec![
+            b_mod.to_str().unwrap().to_owned(),
+            b_sub_helper.to_str().unwrap().to_owned(),
+        ];
+
+        let (sel2, hit2) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows,
+            &runtime,
+            &configs,
+            &paths_b,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(
+            !hit2,
+            "relocated present Class-Path with unscanned sibling must not hit cache"
+        );
+        assert!(
+            sel2.is_opaque(PROPS, "demo/mixin/PropsMixin"),
+            "unscanned Class-Path sibling must fail scan closed and mark Mixin opaque"
+        );
     }
 }

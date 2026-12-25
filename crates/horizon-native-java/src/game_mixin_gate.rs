@@ -184,9 +184,9 @@ pub struct Selection {
 
 /// One selected Mixin: its handler summary and the annotation facts the summary does not keep.
 #[derive(Clone, Debug)]
-pub struct SelectedMixin {
-    pub mod_id: String,
-    pub summary: Arc<MixinSummary>,
+pub(crate) struct SelectedMixin {
+    pub(crate) mod_id: String,
+    pub(crate) summary: Arc<MixinSummary>,
     /// Per member with a MixinExtras expression: every member its definitions name, or `None`
     /// when an expression may match anything else (literals, operators, `new`, captures).
     expressions: BTreeMap<(String, String), Option<Vec<Target>>>,
@@ -518,13 +518,10 @@ impl Selection {
             };
             // `@Implements` adds an interface and merges its prefixed methods under other names
             // than the summary gives them. The class file keeps the annotation only by name here
-            // (it is not a run-time one), so naming its type at all counts.
-            if lookup(mixin).is_some_and(|file| {
-                file.pool
-                    .iter()
-                    .any(|entry| matches!(entry, Cp::Utf8(text) if text.as_str() == IMPLEMENTS))
-            }) {
-                selected = selected.opaque("@Implements is not followed".into());
+            // (it is not a run-time one), so naming its type at all—on this Mixin or on any
+            // super-Mixin in its superclass chain—counts, as does an unreadable super-Mixin.
+            if let Some(reason) = implements_or_unread_super_mixin(mixin, lookup) {
+                selected = selected.opaque(reason);
             }
             let selected = Arc::new(selected);
             for target in targets {
@@ -621,9 +618,33 @@ impl Selection {
         }
     }
 
-    /// The selected Mixins that target `class`.
-    pub fn on(&self, class: &str) -> &[Arc<SelectedMixin>] {
+    /// The selected Mixins that target `class`. Crate-private so external callers cannot observe
+    /// per-member `Effects` pruned by [`Self::to_bytes`]/[`Self::from_bytes`].
+    pub(crate) fn on(&self, class: &str) -> &[Arc<SelectedMixin>] {
         self.by_target.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `mixin` (internal name) is selected on `target` (internal name) and marked opaque
+    /// (unreadable class/super-Mixin, `@Implements`, or a config plugin that may edit `target`).
+    /// Cache-invariant across [`Self::to_bytes`]/[`Self::from_bytes`].
+    pub fn is_opaque(&self, target: &str, mixin: &str) -> bool {
+        self.on(target)
+            .iter()
+            .any(|m| m.summary.mixin == mixin && m.summary.opaque.is_some())
+    }
+
+    /// Whether `mixin` (internal name) was judged on `target` (internal name) in this settled
+    /// selection and remained non-opaque (no unreadable class, `@Implements`, or config plugin
+    /// bytecode edit). Fails closed (`false`) if `mixin` is not in this selection for `target`
+    /// or is opaque. Cache-invariant across [`Self::to_bytes`]/[`Self::from_bytes`].
+    pub fn plugin_edits_harmless(&self, target: &str, mixin: &str) -> bool {
+        self.on(target).iter().any(|m| m.summary.mixin == mixin) && !self.is_opaque(target, mixin)
+    }
+
+    /// Whether any selected Mixin on `target` (internal name) is opaque. Cache-invariant across
+    /// [`Self::to_bytes`]/[`Self::from_bytes`].
+    pub fn has_opaque_mixin(&self, target: &str) -> bool {
+        self.on(target).iter().any(|m| m.summary.opaque.is_some())
     }
 
     pub fn rows(&self) -> impl Iterator<Item = &SelectedRow> {
@@ -634,7 +655,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v3");
+        sink(b"game-mixin-selection-v4");
         sink(CAPTURED_GAME_VERSION.as_bytes());
         sink(FACTS.as_bytes());
         sink(BUILDER_CALLS.as_bytes());
@@ -648,11 +669,26 @@ impl Selection {
                 sink(desc.as_bytes());
             }
         }
+        for &(class, methods) in crate::hotspot_api::blocks::clinit_reach_table() {
+            sink(class.as_bytes());
+            for &(name, desc) in methods {
+                sink(name.as_bytes());
+                sink(desc.as_bytes());
+            }
+        }
         for class in SELF_CONSTRUCTING {
             sink(class.as_bytes());
         }
         for class in crate::hotspot_api::blocks::property_value_classes() {
             sink(class.as_bytes());
+        }
+        for method in crate::hotspot_api::blocks::property_value_methods() {
+            sink(method.as_bytes());
+        }
+        for &(owner, name, desc) in crate::hotspot_api::blocks::pure_ctor_calls() {
+            sink(owner.as_bytes());
+            sink(name.as_bytes());
+            sink(desc.as_bytes());
         }
         crate::mixin_handlers::feed_cache_schema(&mut sink);
         crate::array_alias::feed_cache_schema(&mut sink);
@@ -661,12 +697,19 @@ impl Selection {
 
     /// Encode this settled selection into a compact, deterministic binary form for persistent
     /// warm-launch caching ([`Self::from_bytes`]).
+    ///
+    /// Note: [`Self::from_bytes`] returns a settled, gate-only projection whose per-member
+    /// `Effects` are pruned to gate-observable witnesses; every [`StdHost`] gate query,
+    /// `pack_targets`, [`Self::rows`], [`Self::mixin_count`], [`Self::is_opaque`],
+    /// [`Self::plugin_edits_harmless`], and [`Self::has_opaque_mixin`] answers identically, but
+    /// [`Self::array_accessors`]/[`Self::prove_arrays`]/[`Self::judge_plugins`] must run before
+    /// encoding, never on a decoded projection.
     pub fn to_bytes(&self) -> Vec<u8> {
         codec::encode(self)
     }
 
-    /// Decode a selection written by [`Self::to_bytes`], or `None` on any format mismatch,
-    /// truncation or malformed record.
+    /// Decode a settled, gate-only selection projection written by [`Self::to_bytes`], or `None`
+    /// on any format mismatch, truncation or malformed record.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         codec::decode(bytes)
     }
@@ -703,6 +746,55 @@ impl Selection {
         }
         out
     }
+}
+
+/// Check `mixin` and every super-Mixin up its `super_name` chain for `@Implements` (whose
+/// prefixed interface methods the summary does not follow) or an unreadable non-game/non-JDK
+/// superclass (e.g., a missing super-Mixin jar).
+fn implements_or_unread_super_mixin<'a>(
+    mixin: &str,
+    lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+) -> Option<String> {
+    let mut current = mixin;
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        if !seen.insert(current.to_owned()) {
+            return Some(format!("super-Mixin cycle at {current}"));
+        }
+        let Some(file) = lookup(current) else {
+            if current == mixin {
+                return None;
+            }
+            if current == "java/lang/Object"
+                || current.starts_with("net/minecraft/")
+                || current.starts_with("com/mojang/")
+                || current.starts_with("java/")
+                || current.starts_with("javax/")
+                || current.starts_with("jdk/")
+                || current.starts_with("sun/")
+            {
+                return None;
+            }
+            return Some(format!("super-Mixin {current} is not readable"));
+        };
+        if file
+            .pool
+            .iter()
+            .any(|entry| matches!(entry, Cp::Utf8(text) if text.as_str() == IMPLEMENTS))
+        {
+            return Some(if current == mixin {
+                "@Implements is not followed".into()
+            } else {
+                format!("super-Mixin {current} uses @Implements")
+            });
+        }
+        let super_name = file.super_name.as_str();
+        if super_name.is_empty() || super_name == "java/lang/Object" {
+            return None;
+        }
+        current = super_name;
+    }
+    Some(format!("super-Mixin hierarchy of {mixin} is too deep"))
 }
 
 /// A member's effects are bounded: every path followed, no reflection, no mod object made.
@@ -1362,12 +1454,18 @@ impl StdHost {
 
     /// [`Self::game_method_exact`] for a method of a `Properties` builder and every method of the
     /// builder it runs in turn ([`BUILDER_CALLS`]): a handler on `explosionResistance` changes
-    /// what `strength` leaves behind, one on the constructor what `of` does.
+    /// what `strength` leaves behind, one on the constructor what `of` does, and on
+    /// `Item$Properties` one on `<clinit>` or its static lambdas changes the builder's defaults.
     pub fn game_builder_exact(&self, r: &MethodRef) -> bool {
-        self.game_method_exact(&r.owner, &r.name, &r.descriptor)
-            && builder_calls(&r.owner, &r.name, &r.descriptor)
-                .iter()
-                .all(|(name, descriptor)| self.game_method_exact(&r.owner, name, descriptor))
+        let method_and_callees = |name: &str, descriptor: &str| {
+            self.game_method_exact(&r.owner, name, descriptor)
+                && builder_calls(&r.owner, name, descriptor)
+                    .iter()
+                    .all(|(callee, desc)| self.game_method_exact(&r.owner, callee, desc))
+        };
+        method_and_callees(&r.name, &r.descriptor)
+            && (r.owner != "net/minecraft/world/item/Item$Properties"
+                || method_and_callees(CLINIT, "()V"))
     }
 
     /// Whether no selected game Mixin on a class `BlockStateProperties.<clinit>` builds its values
@@ -2675,7 +2773,8 @@ mod tests {
     }
 
     /// `@Implements` merges prefixed methods under names the summary does not give: the Mixin may
-    /// do anything.
+    /// do anything, whether `@Implements` sits on the Mixin itself or on a super-Mixin (review
+    /// P2-3). An unreadable non-game/non-JDK super-Mixin also fails closed.
     #[test]
     fn an_implements_mixin_is_not_followed() {
         let Some(classes) = classes(&[
@@ -2689,11 +2788,198 @@ mod tests {
                 "net.minecraft.world.level.block.state.BlockBehaviour$Properties",
                 "@Implements(\"x\") public class Soft { @Unique public int demo$size() { return 1; } }",
             ),
+            (
+                "demo/SuperSoft.java".to_owned(),
+                "package demo; import org.spongepowered.asm.mixin.*; @Implements(\"x\") public abstract class SuperSoft { @Unique public int demo$size() { return 1; } }".to_owned(),
+            ),
+            mixin(
+                "SubSoft",
+                "net.minecraft.world.level.block.state.BlockBehaviour$Properties",
+                "public class SubSoft extends SuperSoft {}",
+            ),
+            (
+                "demo/UnreadSuper.java".to_owned(),
+                "package demo; public abstract class UnreadSuper {}".to_owned(),
+            ),
+            mixin(
+                "SubUnread",
+                "net.minecraft.world.level.block.state.BlockBehaviour$Properties",
+                "public class SubUnread extends UnreadSuper {}",
+            ),
         ]) else {
             return;
         };
         assert!(!host(&classes, &[("demo/Soft", PROPS)]).game_class_exact(PROPS));
+        assert!(!host(&classes, &[("demo/SubSoft", PROPS)]).game_class_exact(PROPS));
         assert!(host(&classes, &[("demo/BlockId", PROPS)]).game_class_exact(PROPS));
+        // Drop `demo/UnreadSuper` from lookup: extending an unread super-Mixin fails closed.
+        let mut without_super = classes.clone();
+        without_super.remove("demo/UnreadSuper");
+        assert!(!host(&without_super, &[("demo/SubUnread", PROPS)]).game_class_exact(PROPS));
+    }
+
+    /// Review P2-2: `Item$Properties.<clinit>` and its static lambdas (`lambda$static$0/1`) are
+    /// gated by `game_builder_exact` on every `Item$Properties` builder call.
+    #[test]
+    fn item_properties_clinit_and_static_lambdas_gate_builder_calls() {
+        let item = "net/minecraft/world/item/Item$Properties";
+        let item_dotted = "net.minecraft.world.item.Item$Properties";
+        let Some(classes) = classes(&[
+            mixin(
+                "ItemClinit",
+                item_dotted,
+                "public class ItemClinit { @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true) private static void hook(CallbackInfo ci) {} }",
+            ),
+            mixin(
+                "ItemLambda",
+                item_dotted,
+                "public class ItemLambda { @Inject(method = \"lambda$static$0\", at = @At(\"HEAD\"), cancellable = true) private static void hook(CallbackInfo ci) {} }",
+            ),
+        ]) else {
+            return;
+        };
+        let call = |name: &str, descriptor: &str| MethodRef {
+            owner: item.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let stacks = call("stacksTo", &format!("(I)L{item};"));
+        let init = call("<init>", "()V");
+        assert!(StdHost::new().game_builder_exact(&stacks));
+        for name in ["demo/ItemClinit", "demo/ItemLambda"] {
+            let mixed = host(&classes, &[(name, item)]);
+            assert!(!mixed.game_builder_exact(&stacks), "{name} stacksTo");
+            assert!(!mixed.game_builder_exact(&init), "{name} <init>");
+        }
+    }
+
+    /// Review P1-5: when `game_builder_exact` fails on an `Item$Properties` setter (e.g.,
+    /// `spawnEgg` under a `component` hook), `property_builder_call` must clear
+    /// `item_required_features` for that builder so stale `FEATURE_VANILLA_SET` is never
+    /// retained or copied to an `Item`.
+    #[test]
+    fn a_hooked_item_builder_setter_clears_required_features() {
+        let item_props = "net/minecraft/world/item/Item$Properties";
+        let item_class = "net/minecraft/world/item/Item";
+        let Some(classes) = classes(&[mixin(
+            "ComponentHook",
+            "net.minecraft.world.item.Item$Properties",
+            "public class ComponentHook { @Inject(method = \"component\", at = @At(\"HEAD\"), cancellable = true) private void hook(CallbackInfo ci) {} }",
+        )]) else {
+            return;
+        };
+        let mut h = host(&classes, &[("demo/ComponentHook", item_props)]);
+        let builder = Value::Host(HostRef::new(
+            crate::HostKind::JarObject,
+            "item-properties#p1-5",
+        ));
+        let call = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        // `<init>` is unhooked and records `Some(FEATURE_VANILLA_SET)`.
+        h.property_builder_call(&call(item_props, "<init>", "()V"), &builder, &[])
+            .unwrap();
+        assert_eq!(
+            h.item_required_features_mask(&builder),
+            Some(crate::host_creative_tab::FEATURE_VANILLA_SET)
+        );
+        // `spawnEgg` runs `component` (transitively in `builder_calls_26_3.tsv`), so
+        // `game_builder_exact` fails: it must count and clear `item_required_features` to `None`.
+        let spawn_egg = call(
+            item_props,
+            "spawnEgg",
+            &format!("(Lnet/minecraft/world/entity/EntityType;)L{item_props};"),
+        );
+        let before = h.unknown_host_call_count();
+        let out = h
+            .property_builder_call(&spawn_egg, &builder, &[Value::Ref(Some("entity".into()))])
+            .unwrap();
+        assert_eq!(out, Some(builder.clone()));
+        assert_eq!(h.unknown_host_call_count(), before + 1);
+        assert_eq!(h.item_required_features_mask(&builder), None);
+        assert_eq!(
+            h.item_required_features.get("item-properties#p1-5"),
+            Some(&None)
+        );
+        // `new Item(props)` must also count and leave the item without stale `FEATURE_VANILLA_SET`.
+        let item_obj = Value::Host(HostRef::new(crate::HostKind::JarObject, "item#p1-5"));
+        let before_item = h.unknown_host_call_count();
+        h.property_builder_call(
+            &call(item_class, "<init>", &format!("(L{item_props};)V")),
+            &item_obj,
+            std::slice::from_ref(&builder),
+        )
+        .unwrap();
+        assert_eq!(h.unknown_host_call_count(), before_item + 1);
+        assert_eq!(h.item_required_features_mask(&item_obj), None);
+    }
+
+    /// Review P1-4 (javac bytecode): `$values` enum extension and impure `<init>` injections on
+    /// `Direction` count `BlockStateProperties`, while Lithium's `DirectionMixin` shape
+    /// (`@Inject(method = "<init>", at = @At("RETURN"))` calling `Vec3i.getX/Y/Z` and writing
+    /// only added fields) keeps `BlockStateProperties` exact.
+    #[test]
+    fn enum_extension_and_impure_direction_ctor_injects_count_properties() {
+        let Some(classes) = classes(&[
+            (
+                "net/minecraft/core/Vec3i.java".to_owned(),
+                "package net.minecraft.core; public class Vec3i { public int getX() { return 0; } public int getY() { return 0; } public int getZ() { return 0; } public Vec3i setX(int x) { return this; } }".to_owned(),
+            ),
+            (
+                "net/minecraft/core/Direction$Plane.java".to_owned(),
+                "package net.minecraft.core; public class Direction$Plane { public static Direction$Plane HORIZONTAL; }".to_owned(),
+            ),
+            mixin(
+                "LithiumDir",
+                "net.minecraft.core.Direction",
+                "public class LithiumDir { private int offsetX, offsetY, offsetZ; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void reinit(net.minecraft.core.Vec3i v, CallbackInfo ci) { this.offsetX = v.getX(); this.offsetY = v.getY(); this.offsetZ = v.getZ(); } }",
+            ),
+            mixin(
+                "DirValuesExt",
+                "net.minecraft.core.Direction",
+                "public class DirValuesExt { @Inject(method = \"$values\", at = @At(\"RETURN\")) private static void extend(CallbackInfo ci) {} }",
+            ),
+            mixin(
+                "DirMutateVec",
+                "net.minecraft.core.Direction",
+                "public class DirMutateVec { private int offsetX; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void reinit(net.minecraft.core.Vec3i v, CallbackInfo ci) { v.setX(1); this.offsetX = 1; } }",
+            ),
+            mixin(
+                "DirHead",
+                "net.minecraft.core.Direction",
+                "public class DirHead { private int offsetX; @Inject(method = \"<init>\", at = @At(\"HEAD\")) private void reinit(CallbackInfo ci) { this.offsetX = 1; } }",
+            ),
+            mixin(
+                "DirStaticRead",
+                "net.minecraft.core.Direction",
+                "public class DirStaticRead { private int offsetX; @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void reinit(CallbackInfo ci) { Object p = net.minecraft.core.Direction$Plane.HORIZONTAL; this.offsetX = p == null ? 0 : 1; } }",
+            ),
+            mixin(
+                "DirArrayStore",
+                "net.minecraft.core.Direction",
+                "public class DirArrayStore { @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void reinit(Object[] arr, CallbackInfo ci) { arr[0] = null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        assert!(
+            host(&classes, &[("demo/LithiumDir", DIRECTION)]).game_property_values_exact(),
+            "Lithium DirectionMixin shape must stay exact"
+        );
+        for bad in [
+            "demo/DirValuesExt",
+            "demo/DirMutateVec",
+            "demo/DirHead",
+            "demo/DirStaticRead",
+            "demo/DirArrayStore",
+        ] {
+            assert!(
+                !host(&classes, &[(bad, DIRECTION)]).game_property_values_exact(),
+                "{bad} must count BlockStateProperties"
+            );
+        }
     }
 
     /// The shapes the 198 pack selects on the two Properties builders (fabric-item-api's
@@ -2974,6 +3260,28 @@ mod tests {
         );
         assert_eq!(decoded.pack_targets(), original.pack_targets());
         assert_eq!(decoded.arrays_kept, original.arrays_kept);
+        // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
+        for (target, mixin_name, want_opaque, want_harmless) in [
+            (BLOCK_POS, "demo/Shared", true, false),
+            (wall, "demo/Shared", false, true),
+            (PROPS, "demo/Soft", true, false),
+            (DIRECTION, "demo/DirSteps", false, true),
+            (DIRECTION, "demo/Missing", false, false),
+        ] {
+            assert_eq!(original.is_opaque(target, mixin_name), want_opaque);
+            assert_eq!(decoded.is_opaque(target, mixin_name), want_opaque);
+            assert_eq!(
+                original.plugin_edits_harmless(target, mixin_name),
+                want_harmless
+            );
+            assert_eq!(
+                decoded.plugin_edits_harmless(target, mixin_name),
+                want_harmless
+            );
+        }
+        assert!(decoded.has_opaque_mixin(BLOCK_POS));
+        assert!(decoded.has_opaque_mixin(PROPS));
+        assert!(!decoded.has_opaque_mixin(DIRECTION));
 
         let mut host_a = StdHost::new();
         host_a.install_game_mixins(GameMixins::Selected(Arc::new(original)));

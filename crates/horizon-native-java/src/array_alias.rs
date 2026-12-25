@@ -71,7 +71,7 @@ const MAX_ROUNDS: usize = 64;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"array_alias-v1");
+    sink(b"array_alias-v2");
     sink(&(MAX_STEPS as u64).to_be_bytes());
     sink(&(MAX_ROUNDS as u64).to_be_bytes());
     for &(owner, name, desc) in READERS {
@@ -115,6 +115,10 @@ pub struct PackScan {
     classes: Vec<ClassFile>,
     /// Every class some Mixin of the pack targets.
     mixed: BTreeSet<String>,
+    /// Direct non-`java/lang/Object` superclasses and superinterfaces of every class in the pack,
+    /// populated when [`Self::watched`] is non-empty so [`Self::check_hierarchy_in_pack`] can find
+    /// pack implementors that inherit a watched method from outside the pack without declaring it.
+    parents: BTreeMap<String, BTreeSet<String>>,
     /// Classes read, for the launch's log.
     seen: usize,
     /// Why the scan cannot prove anything: a class or jar that could not be read.
@@ -129,6 +133,7 @@ impl PackScan {
             lambdas: BTreeMap::new(),
             classes: Vec::new(),
             mixed: BTreeSet::new(),
+            parents: BTreeMap::new(),
             seen: 0,
             unread: None,
         }
@@ -168,6 +173,73 @@ impl PackScan {
             .collect())
     }
 
+    /// Whether `root` and every transitive subtype of `root` in the pack have their entire
+    /// superclass and superinterface closure inside the pack (`lookup` answers every ancestor other
+    /// than `java/lang/Object`). Fails closed if the scan is incomplete or any subtype inherits
+    /// from a non-pack class or interface (which could supply a watched method without the subtype
+    /// declaring it).
+    pub(crate) fn check_hierarchy_in_pack<'a>(
+        &self,
+        root: &str,
+        lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+    ) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        if lookup(root).is_none() {
+            return Err(format!("{root} is not a class of the pack"));
+        }
+        // Reverse map: direct parent -> direct pack subtypes.
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (child, supers) in &self.parents {
+            for parent in supers {
+                children
+                    .entry(parent.as_str())
+                    .or_default()
+                    .push(child.as_str());
+            }
+        }
+        let mut subtypes: BTreeSet<&str> = BTreeSet::from([root]);
+        let mut queue: Vec<&str> = vec![root];
+        while let Some(current) = queue.pop() {
+            if let Some(direct) = children.get(current) {
+                for &sub in direct {
+                    if subtypes.insert(sub) {
+                        queue.push(sub);
+                    }
+                }
+            }
+        }
+        for sub in subtypes {
+            let mut visited: BTreeSet<String> = BTreeSet::from([sub.to_owned()]);
+            let mut up: Vec<String> = vec![sub.to_owned()];
+            while let Some(class) = up.pop() {
+                let mut direct_parents: BTreeSet<String> = BTreeSet::new();
+                if let Some(scanned) = self.parents.get(&class) {
+                    direct_parents.extend(scanned.iter().cloned());
+                }
+                if let Some(file) = lookup(&class) {
+                    if !file.super_name.is_empty() && file.super_name != "java/lang/Object" {
+                        direct_parents.insert(file.super_name.to_string());
+                    }
+                    direct_parents.extend(file.interfaces().iter().cloned());
+                }
+                for parent in direct_parents {
+                    if parent.is_empty() || parent == "java/lang/Object" {
+                        continue;
+                    }
+                    if lookup(&parent).is_none() {
+                        return Err(format!("{sub} inherits from non-pack type {parent}"));
+                    }
+                    if visited.insert(parent.clone()) {
+                        up.push(parent);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// One `.class` entry of a jar. Bytes that do not start with the class file magic define no
     /// class. A class with a constant pool or structure this cannot read fails the proof.
     pub fn add(&mut self, name: &str, bytes: &[u8]) {
@@ -175,8 +247,9 @@ impl PackScan {
         if !bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
             return;
         }
+        let need_hierarchy = !self.watched.is_empty();
         let (mut mixin, mut names_array, mut names_watched) = (false, false, false);
-        let read = pool_texts(bytes, |text| {
+        let read = scan_pool_and_hierarchy(bytes, need_hierarchy, |text| {
             mixin |= text == MIXIN.as_bytes();
             // Most texts have no `[`: ask that first, the pack has some 88,000 classes.
             names_array |= text.contains(&b'[')
@@ -186,9 +259,14 @@ impl PackScan {
                     .any(|array| text.windows(array.len()).any(|w| w == array.as_bytes()));
             names_watched |= self.watched.iter().any(|(name, _)| name.as_bytes() == text);
         });
-        if read.is_none() {
+        let Some(hierarchy) = read else {
             self.fail(format!("unreadable constant pool in {name}"));
             return;
+        };
+        if let Some((this_class, parents)) = hierarchy
+            && !parents.is_empty()
+        {
+            self.parents.entry(this_class).or_default().extend(parents);
         }
         if !mixin && !names_array && !names_watched {
             return;
@@ -228,6 +306,9 @@ impl PackScan {
         self.classes.extend(other.classes);
         self.mixed.extend(other.mixed);
         self.lambdas.extend(other.lambdas);
+        for (class, supers) in other.parents {
+            self.parents.entry(class).or_default().extend(supers);
+        }
         self.seen += other.seen;
         if let Some(why) = other.unread {
             self.fail(why);
@@ -802,8 +883,14 @@ fn step(
 }
 
 /// Call `each` with every `CONSTANT_Utf8` of a class file's constant pool (JVMS 4.4), or `None`
-/// for a pool this cannot walk to its end.
-fn pool_texts(bytes: &[u8], mut each: impl FnMut(&[u8])) -> Option<()> {
+/// for a pool this cannot walk to its end. When `need_hierarchy` is true, also reads `this_class`,
+/// `super_class` (excluding `java/lang/Object`) and `interfaces` right after the pool without
+/// parsing fields, methods or code.
+fn scan_pool_and_hierarchy(
+    bytes: &[u8],
+    need_hierarchy: bool,
+    mut each: impl FnMut(&[u8]),
+) -> Option<Option<(String, Vec<String>)>> {
     let u2 = |at: usize| {
         Some(usize::from(u16::from_be_bytes([
             *bytes.get(at)?,
@@ -811,12 +898,26 @@ fn pool_texts(bytes: &[u8], mut each: impl FnMut(&[u8])) -> Option<()> {
         ])))
     };
     let count = u2(8)?;
+    let mut utf8: Vec<Option<&[u8]>> = if need_hierarchy {
+        vec![None; count]
+    } else {
+        Vec::new()
+    };
+    let mut classes: Vec<usize> = if need_hierarchy {
+        vec![0; count]
+    } else {
+        Vec::new()
+    };
     let (mut index, mut at) = (1, 10);
     while index < count {
         at += match *bytes.get(at)? {
             1 => {
                 let len = u2(at + 1)?;
-                each(bytes.get(at + 3..at + 3 + len)?);
+                let text = bytes.get(at + 3..at + 3 + len)?;
+                each(text);
+                if need_hierarchy {
+                    utf8[index] = Some(text);
+                }
                 3 + len
             }
             3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 5,
@@ -825,13 +926,49 @@ fn pool_texts(bytes: &[u8], mut each: impl FnMut(&[u8])) -> Option<()> {
                 index += 1;
                 9
             }
-            7 | 8 | 16 | 19 | 20 => 3,
+            7 => {
+                if need_hierarchy {
+                    classes[index] = u2(at + 1)?;
+                }
+                3
+            }
+            8 | 16 | 19 | 20 => 3,
             15 => 4,
             _ => return None,
         };
         index += 1;
     }
-    (at <= bytes.len()).then_some(())
+    if at > bytes.len() {
+        return None;
+    }
+    if !need_hierarchy {
+        return Some(None);
+    }
+    let class_name = |pool_idx: usize| -> Option<String> {
+        let name_idx = *classes.get(pool_idx)?;
+        let raw = (*utf8.get(name_idx)?)?;
+        std::str::from_utf8(raw).ok().map(str::to_owned)
+    };
+    // access_flags(2), this_class(2), super_class(2), interfaces_count(2)
+    let _access = u2(at)?;
+    let this_idx = u2(at + 2)?;
+    let super_idx = u2(at + 4)?;
+    let iface_count = u2(at + 6)?;
+    let this_class = class_name(this_idx)?;
+    let mut parents = Vec::with_capacity(iface_count + usize::from(super_idx != 0));
+    if super_idx != 0 {
+        let sup = class_name(super_idx)?;
+        if sup != "java/lang/Object" {
+            parents.push(sup);
+        }
+    }
+    let mut cursor = at + 8;
+    for _ in 0..iface_count {
+        let iface_idx = u2(cursor)?;
+        cursor += 2;
+        parents.push(class_name(iface_idx)?);
+    }
+    Some(Some((this_class, parents)))
 }
 
 #[cfg(test)]
