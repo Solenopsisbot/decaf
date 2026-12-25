@@ -118,9 +118,16 @@ public interface Weaving {
     }
 
     /**
-     * P1-1: a mod called {@code Mixins.addConfiguration}/{@code addConfigurations} after
-     * {@link #start} finished. Mark the selection uncertain and update the host immediately, even
-     * if no further class loads trigger {@code reselect()}.
+     * P2-5: atomically snapshot {@link #pluginDecisions} and hand it over to the host via
+     * {@link Counted#decided}, serialized against {@link #noteLateConfig} and {@code reselect()}.
+     */
+    default void publishDecisions() {}
+
+    /**
+     * P1-1 / P2-5: a mod called {@code Mixins.addConfiguration}/{@code addConfigurations} during
+     * or after {@link #start}. Record the late call if selection is still running (so {@link #start}
+     * sets {@code selectionGlobal}), or mark the selection uncertain and update the host
+     * immediately, even if no further class loads trigger {@code reselect()}.
      */
     default void noteLateConfig() {}
 

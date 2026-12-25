@@ -93,6 +93,8 @@ final class Configs {
     final List<LeftOut> leftOut = new ArrayList<>();
     /** M1: each mixin listed on this side by a config with a plugin, with that plugin's class. */
     final Map<String, String> pluginOf = new LinkedHashMap<>();
+    /** P1-2: each non-MixinExtras config path declaring a plugin class -> that plugin's class name. */
+    final Map<String, String> configPlugin = new LinkedHashMap<>();
     /** M1: mixins whose targets {@link #settle} replaced with a known plugin decision. */
     final Set<String> settled = new LinkedHashSet<>();
     /** M1: per mod id, the listed mixins a known plugin decision removed (no target kept). */
@@ -127,6 +129,7 @@ final class Configs {
     // Game targets filtered before shouldApplyMixin have no exact plugin decision.
     final Set<String> opaqueMixins = new LinkedHashSet<>();
     final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
+    private final Map<String, Set<String>> hardTargets = new LinkedHashMap<>();
     private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
     private boolean incomplete;
     int woven;
@@ -215,6 +218,9 @@ final class Configs {
             plugin = config.get("plugin").getAsString();
             if (!plugin.isEmpty()) {
                 decaf.rt.sandbox.ModThreads.registerPluginMods(loader, plugin, List.of(modId));
+                if (!MIXINEXTRAS_CONFIG.equals(path)) {
+                    configPlugin.put(path, plugin);
+                }
             } else {
                 plugin = null;
             }
@@ -877,8 +883,11 @@ final class Configs {
                     for (AnnotationValue value : array.values()) {
                         if (value instanceof AnnotationValue.OfClass type) {
                             String descriptor = type.className().stringValue();
-                            if (descriptor.startsWith("L") && descriptor.endsWith(";"))
-                                out.add(descriptor.substring(1, descriptor.length() - 1).replace('/', '.'));
+                            if (descriptor.startsWith("L") && descriptor.endsWith(";")) {
+                                String binary = descriptor.substring(1, descriptor.length() - 1).replace('/', '.');
+                                hardTargets.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(binary);
+                                out.add(binary);
+                            }
                         } else if (value instanceof AnnotationValue.OfString text) {
                             softTargets.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(text.stringValue());
                             out.add(text.stringValue().replace('/', '.'));
@@ -889,5 +898,34 @@ final class Configs {
             }
             return null;
         });
+    }
+
+    /**
+     * P1-1: binary targets of {@code mixin} with {@code @Mixin(targets = "...")} string targets
+     * remapped through each declaring config's {@link IReferenceMapper}, matching
+     * {@code MixinInfo.DeclaredTarget.of}. Returns null if the mixin class is unreadable, or if
+     * it has soft string targets whose declaring config mapper is unavailable (fail closed).
+     */
+    List<String> remappedTargets(String mixin, Map<String, IReferenceMapper> mappers) {
+        List<String> raw = targets(mixin);
+        if (raw == null) return null;
+        Set<String> soft = softTargets.get(mixin);
+        if (soft == null || soft.isEmpty()) return raw;
+        Set<String> configsForMixin = declaringConfigs.get(mixin);
+        if (mappers == null || configsForMixin == null || configsForMixin.isEmpty()) return null;
+        Set<String> out = new LinkedHashSet<>(hardTargets.getOrDefault(mixin, Set.of()));
+        String ref = mixin.replace('.', '/');
+        for (String path : configsForMixin) {
+            IReferenceMapper mapper = mappers.get(path);
+            if (mapper == null) return null;
+            for (String target : soft) {
+                String mapped = mapper.isDefault() ? target
+                        : (mapper instanceof IClassReferenceMapper classes
+                                ? classes.remapClassName(ref, target) : mapper.remap(ref, target));
+                if (mapped == null || mapped.isBlank()) return null;
+                out.add(mapped.replace('/', '.'));
+            }
+        }
+        return List.copyOf(out);
     }
 }

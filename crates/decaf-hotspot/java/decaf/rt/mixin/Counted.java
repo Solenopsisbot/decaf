@@ -11,7 +11,19 @@ package decaf.rt.mixin;
  * {@code crate::mixin::register}, which {@code loader::fabric::Plan::open} calls.
  */
 public final class Counted {
+    private static volatile boolean bound;
+
     private Counted() {}
+
+    /** Called by {@code crate::mixin::register} once native methods are bound in this JVM. */
+    static void markBound() {
+        bound = true;
+    }
+
+    /** Whether {@code crate::mixin::register} has bound the native methods in this JVM. */
+    public static boolean isBound() {
+        return bound;
+    }
 
     /** Counted calls so far in this launch. */
     public static native long total();

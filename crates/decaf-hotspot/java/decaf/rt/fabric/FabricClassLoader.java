@@ -432,13 +432,9 @@ final class FabricClassLoader extends ModClassLoader {
     public void noteLateMixinConfig() {
         if (weaving != null) {
             weaving.noteLateConfig();
-        } else {
+        } else if (decaf.rt.mixin.Counted.isBound()) {
             // Launch started with zero Mixin configs, then code called Mixins.addConfiguration.
-            try {
-                decaf.rt.mixin.Counted.decided(new String[] {"*\tglobal"});
-            } catch (UnsatisfiedLinkError ignored) {
-                // No native bridge in standalone Java probe.
-            }
+            decaf.rt.mixin.Counted.decided(new String[] {"*\tglobal"});
         }
     }
 

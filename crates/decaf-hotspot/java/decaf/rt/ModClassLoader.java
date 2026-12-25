@@ -416,6 +416,13 @@ public class ModClassLoader extends URLClassLoader {
             phase = type.getClassLoader() == this ? Scale.LOOKUP : Scale.PARENT;
             return type;
         } catch (ClassNotFoundException e) {
+            // P1-2: if a plugin window fails to load a game class or absent Fabric Loader internal
+            // class (direct bytecode ldc/reference or dynamic loadClass), count file-inertly inside
+            // the window immediately so Decisions.window taints the plugin before Counted.decided.
+            if (!absentOnSide(name) && decaf.rt.sandbox.PluginCalls.inWindow()
+                    && decaf.rt.sandbox.Boundary.countMissingPluginLoad(name)) {
+                throw e;
+            }
             synchronized (missing) {
                 if (missing.size() < 65_536) missing.add(name);
             }

@@ -89,7 +89,7 @@ public final class DecafNames {
         return namesType(descriptor, DecafNames::unsupportedLookup);
     }
 
-    private static boolean namesType(String descriptor, java.util.function.Predicate<String> refused) {
+    static boolean namesType(String descriptor, java.util.function.Predicate<String> refused) {
         for (int i = descriptor.indexOf('L'); i >= 0; i = descriptor.indexOf('L', i + 1)) {
             int end = descriptor.indexOf(';', i);
             if (end < 0) return false;

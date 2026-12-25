@@ -230,7 +230,7 @@ final class Models {
             return Boundary.counted(owner, name, desc, name.equals("getResource") ? URL.class : java.io.InputStream.class);
         }
         if (owner.endsWith("ClassLoader") || owner.equals("java/lang/Class") || args.length > 0 &&
-                args[0] instanceof ClassLoader) return resource(loader, name, args);
+                args[0] instanceof ClassLoader) return resource(loader, owner, name, desc, args);
         if (args[0] instanceof File file) {
             // Review round 6 (R5-H6): only an exact `java.io.File` is answered. JDK 25's `File`
             // members read its private `path` field, but a mod's subclass may override
@@ -601,10 +601,25 @@ final class Models {
                 ? Class.forName(binaryName, true, loader) : type;
     }
 
-    private static Object resource(ClassLoader loader, String name, Object[] args) {
+    private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         String path = (String) args[args.length - 1];
+        Class<?> type = args.length > 0 && args[0] instanceof Class<?> c ? c : null;
+        if (PluginCalls.inWindow() && path != null && !name.equals("resources")) {
+            String resolved = path;
+            if (type != null) {
+                Class<?> base = DecafNames.element(type);
+                if (resolved.startsWith("/")) resolved = resolved.substring(1);
+                else if (!base.getPackageName().isEmpty())
+                    resolved = base.getPackageName().replace('.', '/') + "/" + resolved;
+            }
+            if (resolved.endsWith(".class")) {
+                String rel = resolved.startsWith("/") ? resolved.substring(1) : resolved;
+                if (Boundary.gameOrShimBytes(loader, rel.substring(0, rel.length() - 6))) {
+                    Boundary.countInert(owner, name, desc);
+                }
+            }
+        }
         if (name.equals("getResource")) {
-            Class<?> type = args[0] instanceof Class<?> c ? c : null;
             Object receiver = type == null ? args[0] : type.getClassLoader();
             if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
                 // Class.resolveName strips one leading slash or prefixes the package.
@@ -621,12 +636,6 @@ final class Models {
             }
         }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
-            if (PluginCalls.inWindow() && path != null && path.endsWith(".class")) {
-                String rel = path.startsWith("/") ? path.substring(1) : path;
-                if (Boundary.gameOrShimBytes(loader, rel.substring(0, rel.length() - 6))) {
-                    Boundary.countInert("java/lang/ClassLoader", name, "(Ljava/lang/String;)Ljava/io/InputStream;");
-                }
-            }
             byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                     "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
             if (bytes == null) return null;

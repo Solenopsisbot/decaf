@@ -57,7 +57,10 @@ pub fn register(env: &mut JNIEnv) -> Result<(), String> {
             },
         ],
     )
-    .map_err(|e| format!("RegisterNatives (mixin): {e}"))
+    .map_err(|e| format!("RegisterNatives (mixin): {e}"))?;
+    env.call_static_method("decaf/rt/mixin/Counted", "markBound", "()V", &[])
+        .map_err(|e| format!("Counted.markBound: {e}"))?;
+    Ok(())
 }
 
 extern "system" fn counted_total(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {

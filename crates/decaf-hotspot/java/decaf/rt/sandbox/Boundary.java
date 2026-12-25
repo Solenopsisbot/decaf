@@ -614,11 +614,29 @@ public final class Boundary {
         return receiver != null && receiver.getClass() == expected;
     }
 
+    private static boolean isShimmedGameClass(Class<?> target) {
+        if (target == null) return false;
+        target = DecafNames.element(target);
+        if (target.isPrimitive()) return false;
+        String internal = internal(target);
+        return isGameClassName(internal)
+                && decaf.rt.Driver.loader instanceof ModClassLoader mcl
+                && mcl.isShim(internal);
+    }
+
+    private static boolean classReflectionDenied(String name, Class<?> target) {
+        if (target == null) return false;
+        if (!Policy.serviceClassExact(name) && isMixinServiceClass(target)) return true;
+        return Policy.hiddenClassShape(name) && target.isHidden()
+                && decaf.rt.DfuCodecs.isUnverifiedHiddenClass(target);
+    }
+
+    private static boolean classReflectionPluginGameShape(String name, Class<?> target) {
+        return PluginCalls.inWindow() && Policy.hiddenClassShape(name) && isShimmedGameClass(target);
+    }
+
     private static boolean classReflectionPasses(String name, Class<?> target) {
-        if (target == null) return true;
-        if (!Policy.serviceClassExact(name) && isMixinServiceClass(target)) return false;
-        return !Policy.hiddenClassShape(name) || !target.isHidden()
-                || !decaf.rt.DfuCodecs.isUnverifiedHiddenClass(target);
+        return !classReflectionDenied(name, target) && !classReflectionPluginGameShape(name, target);
     }
 
     private static boolean noUnverifiedHidden() {
@@ -1624,6 +1642,13 @@ public final class Boundary {
                                 // and passes. Calling it runs no mod code.
                                 return counted(owner, name, desc, result);
                             }
+                        } else if (decision.action == Action.GUARD
+                                && member.getDeclaringClass() == Class.class
+                                && member instanceof Method selected && !Modifier.isStatic(selected.getModifiers())
+                                && target instanceof Class<?> cls
+                                && !classReflectionDenied(selected.getName(), cls)
+                                && classReflectionPluginGameShape(selected.getName(), cls)) {
+                            countInert("java/lang/Class", selected.getName(), descriptor(selected));
                         } else {
                             // A counted reflective call may be any member: it sets the epoch
                             // (review round 5: reflection is on no allow-list).
@@ -1829,8 +1854,14 @@ public final class Boundary {
                     }
                 }
             } else if (owner.equals("java/lang/invoke/MethodType")) {
-                if (args[0] instanceof String descriptor && DecafNames.unsupportedDescriptor(descriptor)) {
-                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                if (args[0] instanceof String descriptor) {
+                    if (DecafNames.unsupportedDescriptor(descriptor)) {
+                        throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                    }
+                    if (PluginCalls.inWindow()
+                            && descriptorGameClassLookup(lookup.lookupClass().getClassLoader(), descriptor)) {
+                        countInert(owner, name, desc);
+                    }
                 }
             } else if (name.equals("resolveConstantDesc") && owner.startsWith("java/lang/constant/")) {
                 // A class or method type descriptor resolves every class it names; the other
@@ -1842,8 +1873,14 @@ public final class Boundary {
                         && !(receiver instanceof String || receiver instanceof Number)) {
                     throw Bridge.refuse(owner + "#" + name + desc);
                 }
-                if (descriptor != null && DecafNames.unsupportedDescriptor(descriptor)) {
-                    throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                if (descriptor != null) {
+                    if (DecafNames.unsupportedDescriptor(descriptor)) {
+                        throw Bridge.refuse(owner + "#" + name + desc + " " + descriptor);
+                    }
+                    if (PluginCalls.inWindow()
+                            && descriptorGameClassLookup(lookup.lookupClass().getClassLoader(), descriptor)) {
+                        countInert(owner, name, desc);
+                    }
                 }
             } else if (receiver instanceof Class<?> target && name.equals("newInstance")) {
                 if (action(target, "<init>", "()V") != Action.PASS || shim(target)) {
@@ -1851,8 +1888,11 @@ public final class Boundary {
                 }
             } else if (receiver instanceof Class<?> target) {
                 if (GameMixins.query(name)) GameMixins.observe(name, target, args.length > 1 ? args[1] : null);
-                if (!classReflectionPasses(name, target)) {
+                if (classReflectionDenied(name, target)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+                if (classReflectionPluginGameShape(name, target)) {
+                    countInert(owner, name, desc);
                 }
             } else if (owner.startsWith("java/util/logging/")) {
                 // realpack-r6 NB1 (JulErrors): a handler still holding the JDK's ErrorManager
@@ -3091,9 +3131,10 @@ public final class Boundary {
     }
 
     /**
-     * P2-3: whether a request for class bytes ({@code getClassNode}, {@code getResourceAsStream})
-     * of {@code className} is answered from a Decaf shim or cannot be found for a game class (not
-     * already proven absent on this side). Real mod classes, JDK classes, and real parent
+     * P2-3: whether a request for class bytes ({@code getClassNode}, {@code getResourceAsStream},
+     * {@code getResource}, {@code getResources}, {@code getSystemResource*}) of {@code className}
+     * is answered from a Decaf shim or cannot be found for a game or Fabric Loader internal class
+     * (not already proven absent on this side). Real mod classes, JDK classes, and real parent
      * libraries (e.g. {@code com/mojang/brigadier/*}) answer {@code false}.
      */
     static boolean gameOrShimBytes(ClassLoader loader, String className) {
@@ -3104,14 +3145,16 @@ public final class Boundary {
         String internal = DecafNames.normalized(DecafNames.element(className).replace('.', '/'));
         if (mcl.isAbsentOnSide(internal)) return false;
         if (mcl.isShim(internal)) return true;
-        return isGameClassName(internal) && mcl.getResource(internal + ".class") == null;
+        return (isGameClassName(internal) || internal.startsWith("net/fabricmc/loader/"))
+                && mcl.getResource(internal + ".class") == null;
     }
 
     /**
-     * P2-3: whether a class lookup ({@code findClass}, {@code Class.forName},
+     * P2-3 / P1-2: whether a class lookup ({@code findClass}, {@code Class.forName},
      * {@code ClassLoader.loadClass}, {@code Lookup.findClass}) of {@code className} resolves a
-     * game class from a shim or misses an unshimmed game class (not proven absent on this side).
-     * Excludes Fabric Loader API ({@code net/fabricmc/api/*}, {@code net/fabricmc/loader/*}).
+     * game class from a shim or misses an unshimmed game or Fabric Loader internal class (not
+     * proven absent on this side). Present Fabric Loader API classes ({@code net/fabricmc/api/*},
+     * present {@code net/fabricmc/loader/*}) are served verbatim and answer {@code false}.
      */
     static boolean gameClassLookup(ClassLoader loader, String className) {
         if (className == null || className.isEmpty()) return false;
@@ -3119,9 +3162,33 @@ public final class Boundary {
                 : decaf.rt.Driver.loader instanceof ModClassLoader m ? m : null;
         if (mcl == null) return false;
         String internal = DecafNames.normalized(DecafNames.element(className).replace('.', '/'));
-        if (!isGameClassName(internal) || mcl.isAbsentOnSide(internal)) return false;
-        if (mcl.isShim(internal)) return true;
-        return mcl.getResource(internal + ".class") == null;
+        if (mcl.isAbsentOnSide(internal)) return false;
+        if (isGameClassName(internal)) {
+            return mcl.isShim(internal) || mcl.getResource(internal + ".class") == null;
+        }
+        return internal.startsWith("net/fabricmc/loader/") && mcl.getResource(internal + ".class") == null;
+    }
+
+    /** P2-1: whether a JVM descriptor names any class matching {@link #gameClassLookup}. */
+    static boolean descriptorGameClassLookup(ClassLoader loader, String descriptor) {
+        return DecafNames.namesType(descriptor, type -> gameClassLookup(loader, type));
+    }
+
+    /**
+     * P1-2: when {@link ModClassLoader#loadClass} fails with {@code ClassNotFoundException} inside
+     * a Mixin config plugin window for an unshimmed game class or absent Fabric Loader internal
+     * class (direct bytecode {@code ldc}/reference or dynamic lookup), count file-inertly inside
+     * the window immediately so {@code Decisions.window} attributes it before {@code Counted.decided}.
+     */
+    public static boolean countMissingPluginLoad(String binaryName) {
+        if (binaryName == null || binaryName.isEmpty()) return false;
+        ModClassLoader mcl = decaf.rt.Driver.loader instanceof ModClassLoader m ? m : null;
+        if (mcl == null) return false;
+        String internal = DecafNames.normalized(DecafNames.element(binaryName).replace('.', '/'));
+        if (mcl.isAbsentOnSide(internal)) return false;
+        if (!isGameClassName(internal) && !internal.startsWith("net/fabricmc/loader/")) return false;
+        countInert(internal, "<load>", "()V");
+        return true;
     }
 
     /**

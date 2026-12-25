@@ -395,14 +395,22 @@ constructor above); while `start()` selects, `Decisions.Window` attributes each 
 A plugin's decisions are unknown when:
 - the edits are not installed;
 - any count fell outside every plugin window during selection (all plugins unknown);
-- its own window counted (including a request for shim/missing game-class bytes via `getClassNode`
-  or a plugin lookup of a shim/missing game class via `Class.forName`/`findClass`/`loadClass`,
-  which count file-inertly and attribute only to the calling plugin's window);
+- its own window counted (including a request for shim/missing game-class or absent Fabric Loader
+  internal class bytes via `getClassNode` or `Class`/`ClassLoader` resource lookups, a lookup via
+  `Class.forName`/`findClass`/`loadClass`/`Lookup.findClass`, direct bytecode resolution failing
+  in `ModClassLoader.loadClass`, descriptor resolution via `MethodType.fromMethodDescriptorString`
+  or `ClassDesc`/`MethodTypeDesc.resolveConstantDesc`, or reflective shape inspection on shimmed
+  game class literals, all of which count file-inertly and attribute only to the calling plugin's
+  window);
+- `PluginHandle.<init>` caught an initialization failure and dropped the declared plugin to `null`;
 - Decaf refused something while it answered about a mixin served only to ask (above);
 - Decaf left mixins out (`configs.excluded > 0`) and the plugin's `acceptTargets` is not provably
   empty (`[RETURN]`), because `myTargets`/`otherTargets` omit left-out mixins' targets
-  (`IMixinConfig.getTargets()` also counts in the same case);
-- it shares a jar with a plugin whose window counted, was refused, or saw shrunk `acceptTargets`.
+  (`IMixinConfig.getTargets()` also counts in the same case; when `configs.excluded == 0`, targets
+  removed from `myTargets` by `acceptTargets` are subtracted from the handed-over selection via
+  `MixinConfig.mixinMapping`);
+- it shares a jar with a plugin whose window counted, failed to initialize, was refused, or saw
+  shrunk `acceptTargets`.
   A plugin's jars are its class's jar, its superclasses' (a library base plugin's statics are
   shared by every subclass: c2me's modules) and the jars of the mod classes its windows loaded first.
 
@@ -436,9 +444,9 @@ may target uncertain (`selection_counted`), and the I1/I2 island closed on it in
 above attribute each count, so taint makes uncertain only the targets of mixins a tainted plugin controls
 (`MixinWeaver.selectionTaint`): its configs' listed mixins (their mod targets before it answered) and every mixin
 Mixin selected in those configs, its `getMixins` companions included. A plugin is tainted when its own window
-counted, Decaf refused while it answered an ask-only question, its `acceptTargets` is non-empty while
-`configs.excluded > 0`, or it shares a jar with one of those
-(`Decisions.tainted`, the same jars as above). Every class is still uncertain, as before, when taint
+counted, failed to initialize (`getPlugin() == null`), Decaf refused while it answered an ask-only
+question, its `acceptTargets` is non-empty while `configs.excluded > 0`, or it shares a jar with
+one of those (`Decisions.tainted`, the same jars as above). Every class is still uncertain, as before, when taint
 cannot be attributed (`selection_global` in the report says why):
 - a count outside every plugin window (Mixin's own code, a load no plugin made);
 - a counted call of a Mixin or MixinExtras state-mutating member (`Boundary.count` reports every count to `PluginCalls`):
@@ -451,7 +459,8 @@ cannot be attributed (`selection_global` in the report says why):
   Mixin registers it together with the config, from its JSON (every c2me config names `c2me.mixins.json`).
 - a tainted plugin whose `getMixins` is not constantly null (its own body or the inherited default): on Fabric it
   might name companions this run never saw, whose targets nothing here knows. Every tainted plugin on the 198
-  answers a constant null.
+  server and early launches answers a constant null; on the 198 client launch, `IMBlockerMixinPlugin` fails
+  `<clinit>` (`getPlugin() == null`) and has a dynamic `getMixins()`, so client fails closed globally.
 
 **Asking about one class or the whole launch.** `HostContext::mixin_selection(class)` and
 `HostContext::launch_mixin_selection()` (`horizon-native-java`, `hotspot_api`; from a native,

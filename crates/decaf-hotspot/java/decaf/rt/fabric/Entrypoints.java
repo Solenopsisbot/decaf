@@ -143,8 +143,7 @@ public final class Entrypoints {
             // M1: the host's Mixin index follows the launch's selection before anything asks it
             // (the deferred handlers below, and whatever checks the selection before slot 0).
             // Null when selection failed: the launch reports that, and nothing is installed.
-            String[] decisions = loader.weaving.pluginDecisions();
-            if (decisions != null) decaf.rt.mixin.Counted.decided(decisions);
+            loader.weaving.publishDecisions();
             // realpack-r16: the deferred async-write handlers config selection queued
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {
@@ -154,15 +153,11 @@ public final class Entrypoints {
                     // A handler's failure is counted inside; nothing escapes but a VM error.
                 }
             }
-        } else if (mixinRows.length == 0) {
+        } else if (mixinRows.length == 0 && decaf.rt.mixin.Counted.isBound()) {
             // P3: a launch with zero declared Mixin configs has a known empty selection, not None.
             // Standalone Java test probes (LoaderProbe, fabric_entrypoints, TransferSessions) call
-            // Entrypoints.open with no JNI bridge registered; skip when Counted.decided is unbound.
-            try {
-                decaf.rt.mixin.Counted.decided(new String[0]);
-            } catch (UnsatisfiedLinkError ignored) {
-                // No native bridge in standalone Java probe.
-            }
+            // Entrypoints.open with no JNI bridge registered, so Counted.isBound() is false there.
+            decaf.rt.mixin.Counted.decided(new String[0]);
         }
     }
 

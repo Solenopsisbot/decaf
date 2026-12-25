@@ -85,6 +85,8 @@ public final class Decisions {
     static final Set<String> askOnly = Collections.synchronizedSet(new LinkedHashSet<>());
     /** Mixin class name -> its declared targets (binary names) after the plugin answered. */
     private static final Map<String, Decided> decided = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** P1-1: mixin class name -> remapped target binary names Mixin asked shouldApplyMixin about. */
+    private static final Map<String, Set<String>> askedTargets = Collections.synchronizedMap(new LinkedHashMap<>());
     /** Mixins whose declared targets could not be read: their decision is unknown. */
     private static final Set<String> unreadable = Collections.synchronizedSet(new LinkedHashSet<>());
     /** Plugin class -> the first ask-only mixin Decaf refused something while it answered about. */
@@ -240,6 +242,10 @@ public final class Decisions {
      * plugin's own and fails the selection, as on Fabric.
      */
     public static boolean ask(IMixinConfigPlugin plugin, String target, String mixin) {
+        if (target != null && mixin != null) {
+            askedTargets.computeIfAbsent(mixin, k -> Collections.synchronizedSet(new LinkedHashSet<>()))
+                    .add(target.replace('/', '.'));
+        }
         if (!askOnly.contains(mixin)) return plugin.shouldApplyMixin(target, mixin);
         int before = decaf.rt.sandbox.Boundary.refusalCount();
         Throwable thrown = null;
@@ -310,6 +316,15 @@ public final class Decisions {
         if (unreadable.contains(mixin)) return null;
         Decided d = decided.get(mixin);
         return d == null ? null : d.targets();
+    }
+
+    /** P1-1: the remapped target binary names Mixin passed to {@code shouldApplyMixin} for {@code mixin}. */
+    static Set<String> asked(String mixin) {
+        Set<String> targets = askedTargets.get(mixin);
+        if (targets == null) return Set.of();
+        synchronized (targets) {
+            return Set.copyOf(targets);
+        }
     }
 
     /** The mixins of config {@code config} whose declared targets Mixin read, companions included. */
@@ -492,9 +507,10 @@ public final class Decisions {
      * Residual (docs): a plugin that reads a static of a class loaded earlier, by an untainted
      * window, which a counted window of a plugin from an unrelated jar then wrote.
      */
-    static Map<String, String> verdicts(Set<String> plugins, Set<String> shrunkTargetsPlugins) {
+    static Map<String, String> verdicts(Set<String> plugins, Set<String> shrunkTargetsPlugins,
+            Set<String> failedPlugins) {
         Map<String, String> out = new LinkedHashMap<>();
-        Map<String, String> tainted = tainted(plugins, shrunkTargetsPlugins);
+        Map<String, String> tainted = tainted(plugins, shrunkTargetsPlugins, failedPlugins);
         for (String plugin : plugins) {
             String why;
             if (!installed) why = "not asked (sponge-mixin build is not the audited one)";
@@ -506,24 +522,28 @@ public final class Decisions {
     }
 
     /**
-     * The plugins (of {@code plugins}) whose code or state a count during selection or shrunk
-     * {@code acceptTargets} sets (P2-1) may have changed, each with why: its own window counted,
-     * Decaf refused while it answered an ask-only question ({@link #ask}), its
+     * The plugins (of {@code plugins}) whose code or state a count during selection, a failed
+     * plugin initialization (P1-2: {@code getPlugin() == null}), or shrunk {@code acceptTargets}
+     * sets (P2-1) may have changed, each with why: its own window counted, Decaf refused while it
+     * answered an ask-only question ({@link #ask}), its initialization failed, its
      * {@code acceptTargets} is not provably empty while Decaf left mixins out, its hierarchy is
      * unreadable, or it shares a jar ({@link #jars}) with one of those. Whether or not the edits
      * are installed: the windows are {@link PluginCalls}', not the edits'. Meaningful only when
      * {@link #globalTaint} is null.
      */
-    static Map<String, String> tainted(Set<String> plugins, Set<String> shrunkTargetsPlugins) {
+    static Map<String, String> tainted(Set<String> plugins, Set<String> shrunkTargetsPlugins,
+            Set<String> failedPlugins) {
         Set<String> jars = new TreeSet<>();
         for (String plugin : window.counted.keySet()) jars.addAll(jars(plugin));
         for (String plugin : refusedAsks.keySet()) jars.addAll(jars(plugin));
         for (String plugin : shrunkTargetsPlugins) jars.addAll(jars(plugin));
+        for (String plugin : failedPlugins) jars.addAll(jars(plugin));
         Map<String, String> out = new LinkedHashMap<>();
         for (String plugin : plugins) {
             String why = null;
             if (window.counted.containsKey(plugin)) why = "counted in its own window";
             else if (refusedAsks.containsKey(plugin)) why = "refused while asked about " + refusedAsks.get(plugin);
+            else if (failedPlugins.contains(plugin)) why = "plugin failed to initialize (getPlugin() == null)";
             else if (shrunkTargetsPlugins.contains(plugin)) {
                 why = "acceptTargets saw fewer targets (mixins left to H5a)";
             } else {

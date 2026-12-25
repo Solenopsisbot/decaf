@@ -42,7 +42,7 @@ public final class PluginCalls {
     private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 
     /** Whether this thread is currently inside a Mixin config plugin window ({@link #enter}/{@link #exit}). */
-    static boolean inWindow() {
+    public static boolean inWindow() {
         return DEPTH.get()[0] > 0;
     }
 
