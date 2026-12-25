@@ -330,20 +330,35 @@ const PROPERTY_VALUE_METHODS: &[&str] = &[
 /// values BlockStateProperties builds as the game's own: a readable summary
 /// with no `@Mutable` and no accessor setter; no handler, overwrite or merged
 /// method that may select one of [`PROPERTY_VALUE_METHODS`] (an unresolved
-/// selector may); its own initializers complete and non-reflective; and no
-/// member storing a field of the target (other than one the Mixin adds) or
-/// an array element read from one. A Lithium-style overwrite of an
-/// unrelated method (`getOpposite`) keeps them.
+/// selector may), except a plain non-cancellable `@Inject` on `<init>` (no
+/// MixinExtras sugar) whose bounded closure writes only the Mixin's own added
+/// fields and calls no method of the target (lithium's
+/// `fast_blockpos.DirectionMixin`, matching
+/// `game_mixin_gate::keeps_with_own_fields`); its own initializers complete and
+/// non-reflective; and no member storing a field of the target (other than one
+/// the Mixin adds) or an array element read from one. A Lithium-style overwrite
+/// of an unrelated method (`getOpposite`) keeps them.
 pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummary) -> bool {
-    use crate::mixin_handlers::{FieldKey, Owner, Role};
+    use crate::mixin_handlers::{CallKey, FieldKey, Owner, Role};
     if summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
-    let target_field = |field: &FieldKey| match &field.owner {
-        Owner::Target => !summary
-            .added_fields
-            .iter()
-            .any(|(name, desc)| *name == field.name && *desc == field.descriptor),
+    let added = |field: &FieldKey| {
+        field.owner == Owner::Target
+            && summary
+                .added_fields
+                .iter()
+                .any(|(name, desc)| *name == field.name && *desc == field.descriptor)
+    };
+    let target_field = |field: &FieldKey| {
+        !added(field)
+            && match &field.owner {
+                Owner::Target => true,
+                Owner::Class(owner) => summary.targets.contains(owner),
+            }
+    };
+    let target_call = |call: &CallKey| match &call.owner {
+        Owner::Target => true,
         Owner::Class(owner) => summary.targets.contains(owner),
     };
     summary.members.iter().all(|member| {
@@ -354,18 +369,30 @@ pub(super) fn keeps_property_values(summary: &crate::mixin_handlers::MixinSummar
         {
             return false;
         }
-        match member.role {
+        match &member.role {
             Role::Shadow | Role::Invoker => true,
             Role::Accessor => !member.descriptor.ends_with(")V"),
             // Named for where they are merged: judged by their bodies.
             Role::Initializer | Role::StaticInitializer => {
                 effects.complete() && !effects.reflective()
             }
-            _ => !member.selectors.iter().any(|selector| {
-                PROPERTY_VALUE_METHODS
-                    .iter()
-                    .any(|name| selector.may_select(name))
-            }),
+            role => {
+                let plain_ctor_inject = matches!(role, Role::Injector(kind) if kind == "Inject")
+                    && !member.cancellable
+                    && !effects.calls.iter().any(|c| {
+                        matches!(&c.owner, Owner::Class(o) if o.starts_with("com/llamalad7/mixinextras/sugar/"))
+                    })
+                    && effects.complete()
+                    && !effects.reflective()
+                    && effects.instances.is_empty()
+                    && effects.writes.iter().all(added)
+                    && !effects.calls.iter().any(target_call);
+                !member.selectors.iter().any(|selector| {
+                    PROPERTY_VALUE_METHODS.iter().any(|&name| {
+                        selector.may_select(name) && !(name == "<init>" && plain_ctor_inject)
+                    })
+                })
+            }
         }
     })
 }
