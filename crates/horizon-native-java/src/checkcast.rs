@@ -965,6 +965,17 @@ impl<H: Host> Runtime<'_, H> {
         Verdict::Unknown
     }
 
+    /// Whether the classes held make `class` a `wanted` interface, a "no" included; `None`
+    /// when its chain leaves what is known. Unlike `is_instance`, this takes the "no" of the
+    /// class files as they stand: it is for how a library reflects on them.
+    pub(crate) fn held_classes_implement(&self, class: &str, wanted: &str) -> Option<bool> {
+        match self.hierarchy_verdict(class, wanted, Some(true)) {
+            Verdict::Yes => Some(true),
+            Verdict::No => Some(false),
+            Verdict::Unknown => None,
+        }
+    }
+
     /// Whether `interface`'s superinterfaces reach one the runtime does not
     /// hold that could still extend `target`: one outside the JDK and the
     /// platforms (an absent jar's), or any unheld one when `target` is

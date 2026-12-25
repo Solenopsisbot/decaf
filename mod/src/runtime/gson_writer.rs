@@ -11,10 +11,18 @@ enum Scope {
     DanglingName = 4,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Strictness {
+pub(crate) enum Strictness {
     LegacyStrict,
     Strict,
     Lenient,
+}
+
+/// The writer options `Gson.toJson(JsonElement, JsonWriter)` sets on the writer for the
+/// duration of the call and puts back afterwards.
+pub(crate) struct CallOptions {
+    pub(crate) html_safe: bool,
+    pub(crate) serialize_nulls: bool,
+    pub(crate) strictness: Strictness,
 }
 
 #[derive(Clone)]
@@ -23,7 +31,9 @@ pub(crate) struct State {
     stack: Vec<Scope>,
     deferred_name: Option<String>,
     formatting: host_gson::Style,
-    formatting_value: Value,
+    /// The `FormattingStyle` object `getFormattingStyle` answers; `None` when the writer's
+    /// `Gson` was not built here, so which object that is is not known.
+    formatting_value: Option<Value>,
     strictness: Strictness,
     strictness_value: Value,
     html_safe: bool,
@@ -40,7 +50,7 @@ impl State {
             target,
             stack: vec![Scope::EmptyDocument],
             deferred_name: None,
-            formatting_value: host_gson::formatting_style(&style, Some("COMPACT")),
+            formatting_value: Some(host_gson::formatting_style(&style, Some("COMPACT"))),
             formatting: style,
             strictness: Strictness::LegacyStrict,
             strictness_value: strictness_value("LEGACY_STRICT"),
@@ -58,22 +68,59 @@ impl State {
             lenient: self.strictness == Strictness::Lenient,
         }
     }
+    pub(crate) fn strictness_kind(&self) -> Strictness {
+        self.strictness
+    }
+    /// Swap the options one `Gson.toJson(JsonElement, JsonWriter)` call runs with in, and
+    /// return the writer's own, to be swapped back when the call ends (normally or by an
+    /// exception): Gson sets its `htmlSafe`, `serializeNulls` and strictness on the writer and
+    /// restores them in a `finally`.
+    pub(crate) fn replace_call_options(&mut self, options: CallOptions) -> CallOptions {
+        let previous = CallOptions {
+            html_safe: self.html_safe,
+            serialize_nulls: self.serialize_nulls,
+            strictness: self.strictness,
+        };
+        self.html_safe = options.html_safe;
+        self.serialize_nulls = options.serialize_nulls;
+        if options.strictness != self.strictness {
+            self.strictness = options.strictness;
+            self.strictness_value = strictness_value(match options.strictness {
+                Strictness::LegacyStrict => "LEGACY_STRICT",
+                Strictness::Strict => "STRICT",
+                Strictness::Lenient => "LENIENT",
+            });
+        }
+        previous
+    }
+    /// The strictness a writer is opened with (`Gson.newJsonWriter` gives it the `Gson`'s).
+    pub(crate) fn set_strictness_kind(&mut self, strictness: Strictness) {
+        self.set_strictness_name(match strictness {
+            Strictness::LegacyStrict => "LEGACY_STRICT",
+            Strictness::Strict => "STRICT",
+            Strictness::Lenient => "LENIENT",
+        });
+    }
+    pub(crate) fn has_deferred_name(&self) -> bool {
+        self.deferred_name.is_some()
+    }
     pub(crate) fn base_depth(&self) -> usize {
         self.stack.len().saturating_sub(1)
     }
-    pub(crate) fn formatting_value(&self) -> Value {
+    pub(crate) fn formatting_value(&self) -> Option<Value> {
         self.formatting_value.clone()
     }
     pub(crate) fn strictness_value(&self) -> Value {
         self.strictness_value.clone()
     }
-    pub(crate) fn apply_tree_style(&mut self, style: &TreeStyle) {
+    /// `object` is the `FormattingStyle` the writer is handed, when it is known.
+    pub(crate) fn apply_tree_style(&mut self, style: &TreeStyle, object: Option<Value>) {
         self.formatting = host_gson::Style {
             newline: style.newline.clone(),
             indent: style.indent.clone(),
             space_after_separators: style.space_after_separators,
         };
-        self.formatting_value = host_gson::formatting_style(&self.formatting, None);
+        self.formatting_value = object;
         self.html_safe = style.html_safe;
         self.serialize_nulls = style.serialize_nulls;
     }
@@ -103,7 +150,7 @@ impl State {
             host_gson::formatting_style(&style, None)
         };
         self.formatting = style;
-        self.formatting_value = value;
+        self.formatting_value = Some(value);
         Ok(())
     }
     pub(crate) fn set_formatting_style(&mut self, value: &Value) -> Result<(), NativeError> {
@@ -111,7 +158,7 @@ impl State {
             return Err(null_pointer());
         };
         self.formatting = style;
-        self.formatting_value = value.clone();
+        self.formatting_value = Some(value.clone());
         Ok(())
     }
     pub(crate) fn set_lenient(&mut self, b: bool) {
@@ -291,12 +338,19 @@ impl State {
     pub(crate) fn bool_value(&mut self, b: bool) -> Result<String, NativeError> {
         self.raw(if b { "true" } else { "false" })
     }
-    pub(crate) fn skip_null_member(&mut self) {
-        self.deferred_name = None;
-    }
-
     pub(crate) fn null_value(&mut self) -> Result<String, NativeError> {
         if self.deferred_name.is_some() && !self.serialize_nulls {
+            self.deferred_name = None;
+            return Ok(String::new());
+        }
+        self.raw("null")
+    }
+    /// The `null` of a `JsonNull` that `Gson.toJson(JsonElement, JsonWriter)` writes: Gson writes
+    /// with its own `serializeNulls`, not the writer's, so an object member's `null` and its
+    /// name are skipped when that Gson does not serialize nulls; an array element (or a
+    /// top-level value) is always `null`.
+    pub(crate) fn tree_null(&mut self, serialize_nulls: bool) -> Result<String, NativeError> {
+        if self.deferred_name.is_some() && !serialize_nulls {
             self.deferred_name = None;
             return Ok(String::new());
         }
@@ -308,44 +362,52 @@ impl State {
             None => self.null_value(),
         }
     }
-    pub(crate) fn number_value(&mut self, v: &Value) -> Result<Option<String>, NativeError> {
-        // Gson's primitive and Number overloads call writeDeferredName before
-        // validating the value. A rejected number therefore consumes the name
-        // and leaves the object in its dangling-name state.
-        let mut out = self.write_deferred_name()?;
+    /// The text to write and, for a number Gson rejects, the exception to raise after writing
+    /// it: Gson writes a pending name before it looks at the number.
+    pub(crate) fn number_value(
+        &mut self,
+        v: &Value,
+    ) -> Result<Option<(String, Option<NativeError>)>, NativeError> {
+        // `value((Number) null)` is `nullValue()`, which may drop the name instead.
         if matches!(v, Value::Ref(None)) {
-            out.push_str(&self.before_value()?);
-            out.push_str("null");
-            return Ok(Some(out));
+            return Ok(Some((self.null_value()?, None)));
         }
         let Some(text) = number_text(v) else {
             return Ok(None);
         };
-        if !self.is_lenient() && matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") {
-            return Err(illegal_argument(&format!(
-                "Numeric values must be finite, but was {text}"
-            )));
+        let non_finite = matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity");
+        let mut out = self.write_deferred_name()?;
+        if non_finite && !self.is_lenient() {
+            let refusal =
+                illegal_argument(&format!("Numeric values must be finite, but was {text}"));
+            return Ok(Some((out, Some(refusal))));
         }
-        if !matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") && !valid_number(&text) {
-            return Err(illegal_argument(&format!(
+        if !non_finite && !valid_number(&text) {
+            let refusal = illegal_argument(&format!(
                 "String created by {} is not a valid JSON number: {text}",
                 number_class(v)
-            )));
+            ));
+            return Ok(Some((out, Some(refusal))));
         }
         out.push_str(&self.before_value()?);
         out.push_str(&text);
-        Ok(Some(out))
+        Ok(Some((out, None)))
     }
     pub(crate) fn raw_tree(&mut self, text: String) -> Result<String, NativeError> {
         self.raw(&text)
     }
-    pub(crate) fn close_document(&mut self) -> Result<(), NativeError> {
+    /// `JsonWriter.close`: `out` is closed, then an unfinished document throws and leaves the
+    /// writer as it was. Writing on is only possible when closing `out` does nothing
+    /// (`out_stays_open`: a `StringWriter`); otherwise the writer is left closed.
+    pub(crate) fn close_document(&mut self, out_stays_open: bool) -> Result<(), NativeError> {
         let incomplete = self.stack.len() > 1
             || self
                 .stack
                 .last()
                 .is_some_and(|s| *s != Scope::NonemptyDocument);
-        self.stack.clear();
+        if !(incomplete && out_stays_open) {
+            self.stack.clear();
+        }
         if incomplete {
             Err(NativeError::UncaughtException {
                 class: "java/io/IOException".into(),

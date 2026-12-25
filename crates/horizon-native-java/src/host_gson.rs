@@ -43,6 +43,10 @@ pub(crate) fn formatting_style(style: &Style, constant: Option<&str>) -> Value {
         Some(name) => Value::Ref(Some(name.to_owned())),
         None => Value::Long(NEXT_STYLE.fetch_add(1, Ordering::Relaxed) as i64),
     };
+    handle_of(style, id)
+}
+
+fn handle_of(style: &Style, id: Value) -> Value {
     Value::Host(HostRef::of_values(
         HostKind::FormattingStyle,
         &[
@@ -52,6 +56,29 @@ pub(crate) fn formatting_style(style: &Style, constant: Option<&str>) -> Value {
             Value::Int(i32::from(style.space_after_separators)),
         ],
     ))
+}
+
+/// Which object a `FormattingStyle` handle is: its constant's name or its serial.
+pub(crate) fn style_id(value: &Value) -> Option<String> {
+    let Value::Host(handle) = value else {
+        return None;
+    };
+    if handle.kind() != HostKind::FormattingStyle {
+        return None;
+    }
+    match handle.values()?.first()? {
+        Value::Ref(Some(name)) => Some(name.clone()),
+        Value::Long(serial) => Some(serial.to_string()),
+        _ => None,
+    }
+}
+
+/// The handle of the object [`style_id`] named `id`, whose fields are `style`.
+pub(crate) fn formatting_style_of_id(style: &Style, id: &str) -> Value {
+    let id = id
+        .parse()
+        .map_or_else(|_| Value::Ref(Some(id.to_owned())), Value::Long);
+    handle_of(style, id)
 }
 
 /// The fields of a `FormattingStyle` handle, `None` for any other value.

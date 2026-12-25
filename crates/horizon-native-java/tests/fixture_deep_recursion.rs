@@ -6,6 +6,8 @@
 //! enum constants, whose `public static` constant fields are the enum again, without end. Gson
 //! writes an enum by its constant's `@SerializedName` value or `name()` (`EnumTypeAdapter`), and
 //! `@SerializedName` names a field's key and the alternates it reads.
+//! A map key that is an enum is written by `toString()`, not by that name, unless the `Gson` was
+//! built with `enableComplexMapKeySerialization`.
 //!
 //! A jar's own recursion is bounded by the thread's stack (`frame_bound.rs`) and caught as Java's
 //! `StackOverflowError`. That bound nests far fewer frames than HotSpot's default stack, so a

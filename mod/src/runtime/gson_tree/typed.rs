@@ -694,7 +694,7 @@ impl<H: Host> Runtime<'_, H> {
 
     /// A field's declared type: its generic `Signature` when it has one, else
     /// its erased descriptor.
-    fn gson_field_type(&self, class: &str, name: &str, descriptor: &str) -> GenericType {
+    pub(crate) fn gson_field_type(&self, class: &str, name: &str, descriptor: &str) -> GenericType {
         let erased = || GenericType::Class(crate::runtime::erased_field_type(descriptor));
         let Some(file) = self.class(class) else {
             return erased();

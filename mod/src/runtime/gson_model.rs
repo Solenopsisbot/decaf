@@ -226,6 +226,12 @@ impl Formatting {
 #[derive(Clone)]
 pub(super) struct GsonStyle {
     formatting: Formatting,
+    /// Which `FormattingStyle` object the `Gson` holds (`host_gson::style_id`), the one
+    /// `newJsonWriter` hands its writer; `None` for a `Gson` that was not built here.
+    formatting_id: Option<String>,
+    /// Set for one typed `toJson` declared as a raw collection interface, never recorded:
+    /// the value written is then not adapted by its class's type arguments.
+    raw_root: bool,
     html_safe: bool,
     serialize_nulls: bool,
     naming: Naming,
@@ -239,6 +245,11 @@ pub(super) struct GsonStyle {
     /// STRICT rejects non-finite numeric values while still accepting the
     /// regular JSON number grammar.
     strict: bool,
+    /// The strictness the builder set (`setLenient`, `setStrictness`), kept apart from
+    /// `strict` because `Gson.toJson(JsonElement, JsonWriter)` tells "never set" from every
+    /// explicit value: unset keeps the writer's own, and a `LEGACY_STRICT` writer becomes
+    /// `LENIENT`.
+    set_strictness: SetStrictness,
     /// An option that changes the output is set but cannot be applied here, so
     /// the writer must not produce text.
     counted: bool,
@@ -248,6 +259,8 @@ impl Default for GsonStyle {
     fn default() -> Self {
         Self {
             formatting: Formatting::default(),
+            formatting_id: Some("COMPACT".into()),
+            raw_root: false,
             html_safe: true,
             serialize_nulls: false,
             naming: Naming::Identity,
@@ -256,8 +269,44 @@ impl Default for GsonStyle {
             special_floats: false,
             long_strings: false,
             strict: false,
+            set_strictness: SetStrictness::Unset,
             counted: false,
         }
+    }
+}
+
+/// What the builder said about the strictness of the `Gson` it creates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetStrictness {
+    /// `setLenient` and `setStrictness` were never called.
+    Unset,
+    Lenient,
+    LegacyStrict,
+    Strict,
+    /// `setStrictness` was given a constant this model does not know.
+    Unknown,
+}
+
+impl SetStrictness {
+    fn index(self) -> u8 {
+        match self {
+            Self::Unset => 0,
+            Self::Lenient => 1,
+            Self::LegacyStrict => 2,
+            Self::Strict => 3,
+            Self::Unknown => 4,
+        }
+    }
+
+    fn from_index(index: u8) -> Option<Self> {
+        Some(match index {
+            0 => Self::Unset,
+            1 => Self::Lenient,
+            2 => Self::LegacyStrict,
+            3 => Self::Strict,
+            4 => Self::Unknown,
+            _ => return None,
+        })
     }
 }
 
@@ -266,11 +315,12 @@ impl GsonStyle {
     /// runtime's own encoding, hex text and digits.
     fn key(&self) -> String {
         format!(
-            "newline={};indent={};space={};html={};nulls={};\
-             naming={};mods={};nonexec={};special={};longs={};strict={};counted={}",
+            "newline={};indent={};space={};id={};html={};nulls={};\
+             naming={};mods={};nonexec={};special={};longs={};strict={};wstrict={};counted={}",
             hex(&self.formatting.newline),
             hex(&self.formatting.indent),
             u8::from(self.formatting.space_after_separators),
+            self.formatting_id.as_deref().unwrap_or("?"),
             u8::from(self.html_safe),
             u8::from(self.serialize_nulls),
             self.naming.index(),
@@ -279,6 +329,7 @@ impl GsonStyle {
             u8::from(self.special_floats),
             u8::from(self.long_strings),
             u8::from(self.strict),
+            self.set_strictness.index(),
             u8::from(self.counted),
         )
     }
@@ -296,6 +347,7 @@ impl GsonStyle {
                 "newline" => style.formatting.newline = unhex(value)?,
                 "indent" => style.formatting.indent = unhex(value)?,
                 "space" => style.formatting.space_after_separators = flag(value)?,
+                "id" => style.formatting_id = (value != "?").then(|| value.to_owned()),
                 "html" => style.html_safe = flag(value)?,
                 "nulls" => style.serialize_nulls = flag(value)?,
                 "naming" => style.naming = Naming::from_index(value.parse().ok()?),
@@ -304,11 +356,28 @@ impl GsonStyle {
                 "special" => style.special_floats = flag(value)?,
                 "longs" => style.long_strings = flag(value)?,
                 "strict" => style.strict = flag(value)?,
+                "wstrict" => style.set_strictness = SetStrictness::from_index(value.parse().ok()?)?,
                 "counted" => style.counted = flag(value)?,
                 _ => return None,
             }
         }
         Some(style)
+    }
+
+    /// The `FormattingStyle` object the `Gson` holds, when it is known.
+    pub(crate) fn formatting_object(&self) -> Option<Value> {
+        let id = self.formatting_id.as_deref()?;
+        let style = crate::runtime::host_gson::Style {
+            newline: self.formatting.newline.clone(),
+            indent: self.formatting.indent.clone(),
+            space_after_separators: self.formatting.space_after_separators,
+        };
+        Some(crate::runtime::host_gson::formatting_style_of_id(&style, id))
+    }
+
+    /// This write's declared type is a raw collection interface ([`Self::raw_root`]).
+    pub(crate) fn declare_raw_root(&mut self) {
+        self.raw_root = true;
     }
 
     /// The writer options `Gson.toJson` applies to a `JsonElement`
@@ -321,6 +390,41 @@ impl GsonStyle {
             html_safe: self.html_safe,
             serialize_nulls: self.serialize_nulls,
             lenient: false,
+        }
+    }
+
+    /// The strictness `Gson.toJson(JsonElement, JsonWriter)` leaves a writer with for the call,
+    /// given the strictness the writer had: this `Gson`'s own when the builder set one, else
+    /// the writer's, with `LEGACY_STRICT` turned into `LENIENT` for backward compatibility
+    /// (`GsonStyle` rows `jsonWriterStrictness*` of `fixture_gson_tojson_element`). `None`
+    /// when the builder was given a strictness this model does not know.
+    pub(super) fn call_strictness(
+        &self,
+        writer: super::gson_writer::Strictness,
+    ) -> Option<super::gson_writer::Strictness> {
+        use super::gson_writer::Strictness;
+        match self.set_strictness {
+            SetStrictness::Unset => Some(match writer {
+                Strictness::LegacyStrict => Strictness::Lenient,
+                other => other,
+            }),
+            SetStrictness::Lenient => Some(Strictness::Lenient),
+            SetStrictness::LegacyStrict => Some(Strictness::LegacyStrict),
+            SetStrictness::Strict => Some(Strictness::Strict),
+            SetStrictness::Unknown => None,
+        }
+    }
+
+    /// The strictness `Gson.newJsonWriter(Writer)` gives the writer it opens: the builder's when it
+    /// set one, else `LEGACY_STRICT` (rows `newWriter*` of `fixture_gson_tojson_element`).
+    /// `None` when the builder was given a strictness this model does not know.
+    pub(super) fn factory_strictness(&self) -> Option<super::gson_writer::Strictness> {
+        use super::gson_writer::Strictness;
+        match self.set_strictness {
+            SetStrictness::Unset | SetStrictness::LegacyStrict => Some(Strictness::LegacyStrict),
+            SetStrictness::Lenient => Some(Strictness::Lenient),
+            SetStrictness::Strict => Some(Strictness::Strict),
+            SetStrictness::Unknown => None,
         }
     }
 
@@ -567,6 +671,7 @@ impl<H: Host> Runtime<'_, H> {
                         };
                         let mut style = self.gson_style(&marker);
                         style.formatting = formatting;
+                        style.formatting_id = args.first().and_then(crate::runtime::host_gson::style_id);
                         self.set_gson_style(&marker, style);
                     }
                     "setLongSerializationPolicy" => {
@@ -600,6 +705,7 @@ impl<H: Host> Runtime<'_, H> {
             ("setPrettyPrinting", "()Lcom/google/gson/GsonBuilder;") => {
                 let mut style = self.gson_style(&marker);
                 style.formatting = Formatting::pretty();
+                style.formatting_id = Some("PRETTY".into());
                 self.set_gson_style(&marker, style);
                 answer()
             }
@@ -682,6 +788,7 @@ impl<H: Host> Runtime<'_, H> {
             ("setLenient", "()Lcom/google/gson/GsonBuilder;") => {
                 let mut style = self.gson_style(&marker);
                 style.strict = false;
+                style.set_strictness = SetStrictness::Lenient;
                 self.set_gson_style(&marker, style);
                 answer()
             }
@@ -706,6 +813,18 @@ impl<H: Host> Runtime<'_, H> {
                             .or_else(|| Some(!constant.contains("LENIENT")))
                     })
                     .unwrap_or(true);
+                style.set_strictness =
+                    match args.first().and_then(expect_ref).and_then(|constant| {
+                        self.enum_constants
+                            .get(constant)
+                            .map(|(name, _)| name.as_str())
+                            .or_else(|| constant.strip_prefix("enum/com/google/gson/Strictness/"))
+                    }) {
+                        Some("LENIENT") => SetStrictness::Lenient,
+                        Some("LEGACY_STRICT") => SetStrictness::LegacyStrict,
+                        Some("STRICT") => SetStrictness::Strict,
+                        _ => SetStrictness::Unknown,
+                    };
                 self.set_gson_style(&marker, style);
                 answer()
             }
@@ -780,14 +899,22 @@ impl<H: Host> Runtime<'_, H> {
             .get(&format!("{marker}|{STYLE_FIELD}"))
             .and_then(crate::runtime::host_gson::options_key)
             .and_then(GsonStyle::from_key)
-            .unwrap_or_default()
+            // No record: the default options, held in objects that are not known.
+            .unwrap_or_else(|| GsonStyle {
+                formatting_id: None,
+                ..GsonStyle::default()
+            })
     }
 
     /// The style a builder or `Gson` receiver carries, or Gson's default.
     pub(crate) fn gson_style_of(&self, receiver: Option<&Value>) -> GsonStyle {
-        receiver
-            .and_then(expect_ref)
-            .map_or_else(GsonStyle::default, |marker| self.gson_style(marker))
+        receiver.and_then(expect_ref).map_or_else(
+            || GsonStyle {
+                formatting_id: None,
+                ..GsonStyle::default()
+            },
+            |marker| self.gson_style(marker),
+        )
     }
 
     pub(super) fn set_gson_style(&mut self, marker: &str, style: GsonStyle) {
@@ -806,7 +933,7 @@ impl<H: Host> Runtime<'_, H> {
         style: &GsonStyle,
         depth: usize,
     ) -> Result<Option<String>, NativeError> {
-        self.gson_to_json_mode(value, style, depth, false)
+        self.gson_to_json_mode(value, style, depth, false, &Held::object())
     }
 
     /// The tree adapter uses the same bounded reflection model as the writer,
@@ -819,7 +946,7 @@ impl<H: Host> Runtime<'_, H> {
         style: &GsonStyle,
         depth: usize,
     ) -> Result<Option<String>, NativeError> {
-        self.gson_to_json_mode(value, style, depth, true)
+        self.gson_to_json_mode(value, style, depth, true, &Held::object())
     }
 
     fn gson_to_json_mode(
@@ -828,6 +955,7 @@ impl<H: Host> Runtime<'_, H> {
         style: &GsonStyle,
         depth: usize,
         tree_mode: bool,
+        held: &Held,
     ) -> Result<Option<String>, NativeError> {
         // One level of a nested value (#250): Gson recurses through a cycle until a
         // `StackOverflowError`, and so does this writer.
@@ -843,6 +971,15 @@ impl<H: Host> Runtime<'_, H> {
         if let Some(text) = self.gson_tree_json(value, &style.tree_style(), depth)? {
             return Ok(text);
         }
+        // What Gson picks for a program object's own class, ahead of its fields. A raw
+        // collection root is written by the declared type's adapter instead.
+        if !(depth == 0 && style.raw_root) {
+            match self.gson_class_adapter(value) {
+                ClassAdapter::Reflective => {}
+                ClassAdapter::Null => return Ok(Some("null".into())),
+                ClassAdapter::Unmodelled => return Ok(None),
+            }
+        }
         let text = match value {
             Value::Ref(None) | Value::Void => Some("null".to_owned()),
             // Arrays are reflected as JSON arrays, preserving primitive and
@@ -851,7 +988,8 @@ impl<H: Host> Runtime<'_, H> {
                 // `array` borrows the runtime (a `Cow` over the backing since #338),
                 // so own the elements before the writer takes `&mut self`.
                 let values = self.array(value)?.into_owned();
-                self.gson_array_text(&values, style, depth, tree_mode)?
+                let component = held.component_of(value);
+                self.gson_array_text(&values, style, depth, tree_mode, &component)?
             }
             // A host model's object (`Optional`): Gson reflects its private
             // fields, which JDK 25's module system refuses; not answered.
@@ -894,17 +1032,33 @@ impl<H: Host> Runtime<'_, H> {
                 // One EnumTypeAdapter name path serves values and map keys.
                 if let Some(name) = self.gson_enum_text(value) {
                     Some(format!("\"{}\"", style.escape(&name)))
-                } else if let Some(kind) = gson_marker_kind(self.host, value, tree_mode) {
+                } else if gson_marker_kind(self.host, value, tree_mode).is_some() {
+                    let Some(kind) = self.gson_collection_kind(value, tree_mode) else {
+                        return Ok(None);
+                    };
                     let values = runtime_collection_values(self.host, value)?;
-                    if kind == "map" {
-                        self.gson_object_text(&values, style, depth, tree_mode)?
+                    // A raw collection root's elements are `Object`s.
+                    let element = if values.is_empty() || (depth == 0 && style.raw_root) {
+                        Some(Held::object())
                     } else {
-                        self.gson_array_text(&values, style, depth, tree_mode)?
+                        self.gson_element_held(held, value)
+                    };
+                    match element {
+                        None => None,
+                        Some(element) if kind == "map" => {
+                            self.gson_object_text(&values, style, depth, tree_mode, &element)?
+                        }
+                        Some(element) => {
+                            self.gson_array_text(&values, style, depth, tree_mode, &element)?
+                        }
                     }
                 } else if let Some(class) = crate::runtime::jar_object::object_class(value)
                     && self.class(class).is_some()
                 {
-                    self.gson_fields_text(class, marker, style, depth, tree_mode)?
+                    self.gson_fields_text(class, marker, style, depth, tree_mode, held)?
+                } else if is_runtime_object(value) {
+                    // The marker names an object, not its text: Java writes something else.
+                    None
                 } else {
                     // A plain `String` value (and a marker the runtime only
                     // models as text) is a JSON string.
@@ -915,12 +1069,386 @@ impl<H: Host> Runtime<'_, H> {
         Ok(text)
     }
 
+    /// Whether `Gson` writes `value`, a `class` declared as `declared`, as it writes it alone:
+    /// under a program class or interface it is a subtype of, the declared adapter is
+    /// reflective (or a collection's, as the value's own is), so the runtime class's is taken.
+    fn gson_takes_runtime_adapter(&self, value: &Value, class: &str, declared: &str) -> bool {
+        // A JDK declared type can have an adapter of its own (`Number`).
+        let (Some(file), Some(wanted)) = (self.class(class), self.class(declared)) else {
+            return false;
+        };
+        // `@JsonAdapter` is not modelled.
+        if self.gson_class_json_adapter(file).is_some()
+            || host_ref::ClassHierarchy::is_instance(self, class, declared) != Some(true)
+        {
+            return false;
+        }
+        // A runtime class Gson excludes is written `null` whatever is declared. A declared
+        // one keeps its `null`-writing adapter over the runtime class's reflective one.
+        match (
+            self.gson_excluded(class, file),
+            self.gson_excluded(declared, wanted),
+        ) {
+            (Some(true), _) => return true,
+            (Some(false), Some(false)) => {}
+            _ => return false,
+        }
+        if self.gson_class_json_adapter(wanted).is_some() {
+            return false;
+        }
+        // The reflective adapter reads JDK superclass fields too (a `Thread`'s throw); these
+        // have none, and a collection or map is not written by its fields.
+        plain_superclass(self.gson_jdk_superclass(file))
+            || gson_marker_kind(self.host, value, false).is_some()
+    }
+
+    /// The first superclass of `file`'s class that the jar does not hold.
+    fn gson_jdk_superclass<'a>(&'a self, file: &'a ClassFile) -> &'a str {
+        let mut top = file;
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            let Some(next) = self.class(&top.super_name) else {
+                break;
+            };
+            top = next;
+        }
+        &top.super_name
+    }
+
+    /// Binds the type variables of `class<args>`'s superclasses, up to `target`'s own
+    /// (the first of the pair) or, with no `target`, up to the arguments given to the JDK
+    /// superclass or, under `Object`, the JDK interface where the program's classes end (the
+    /// second). `None` when a signature cannot be read.
+    fn gson_type_walk(
+        &self,
+        class: &str,
+        args: &[GenericType],
+        target: Option<&str>,
+    ) -> Option<(Bindings, Vec<GenericType>)> {
+        let parameters = |file: &ClassFile| {
+            file.class_signature()
+                .map(|signature| type_parameter_names(&signature))
+                .unwrap_or_default()
+        };
+        let mut current = class.to_owned();
+        // `current`'s type variables, as `args` or the subclass below it bound them.
+        let mut bound: Bindings = parameters(self.class(class)?)
+            .into_iter()
+            .zip(args.iter().cloned())
+            .collect();
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            if target == Some(current.as_str()) {
+                return Some((bound, Vec::new()));
+            }
+            let file = self.class(&current)?;
+            let passed = match file.class_signature() {
+                None => Vec::new(),
+                Some(signature) => {
+                    let scope = crate::runtime::reflect_generic::class_scope(&current, Some(file));
+                    match crate::runtime::reflect_generic::parse_class_signature(&signature, scope)?.0 {
+                        GenericType::Parameterized { args, .. } => args,
+                        _ => Vec::new(),
+                    }
+                }
+            };
+            let passed: Vec<GenericType> = passed
+                .iter()
+                .map(|argument| bind_variables(argument, &current, &bound))
+                .collect();
+            let parent = file.super_name.clone();
+            let Some(parent_file) = self.class(&parent) else {
+                if parent != "java/lang/Object" {
+                    return Some((Vec::new(), passed));
+                }
+                return Some((Vec::new(), self.gson_interface_arguments(&current, &bound)?));
+            };
+            bound = parameters(parent_file).into_iter().zip(passed).collect();
+            current = parent;
+        }
+        None
+    }
+
+    /// The arguments the program type `class`, whose superclass is `Object`, gives the JDK
+    /// collection or map interface it extends; none when it extends none. `None` when only a
+    /// further program interface could say.
+    fn gson_interface_arguments(&self, class: &str, bound: &Bindings) -> Option<Vec<GenericType>> {
+        let file = self.class(class)?;
+        if let Some(signature) = file.class_signature() {
+            let scope = crate::runtime::reflect_generic::class_scope(class, Some(file));
+            for interface in crate::runtime::reflect_generic::parse_class_signature(&signature, scope)?.1 {
+                if let GenericType::Parameterized { raw, args, .. } = interface
+                    && raw.starts_with("java/util/")
+                {
+                    return Some(
+                        args.iter()
+                            .map(|argument| bind_variables(argument, class, bound))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let program_collection = file.interface_names().iter().any(|interface| {
+            self.class(interface).is_some()
+                && (self.held_classes_implement(interface, "java/util/Collection") != Some(false)
+                    || self.held_classes_implement(interface, "java/util/Map") != Some(false))
+        });
+        (!program_collection).then(Vec::new)
+    }
+
+    /// The element (for a map, value) type argument the program class `class<args>` gives the
+    /// JDK collection it extends; `Object` when it gives none, `None` when it cannot be read.
+    fn gson_element_argument(&self, class: &str, args: &[GenericType]) -> Option<GenericType> {
+        let (_, passed) = self.gson_type_walk(class, args, None)?;
+        Some(passed.last().cloned().unwrap_or_else(object_type))
+    }
+
+    /// The type a collection or map `value` held as `held` writes its elements (a map's
+    /// values) under: that of the adapter Gson takes, the value's own class's or `held`'s.
+    fn gson_element_held(&self, held: &Held, value: &Value) -> Option<Held> {
+        let class = crate::runtime::jar_object::object_class(value).filter(|c| self.class(c).is_some());
+        let (raw, args) = held.raw().unwrap_or(("java/lang/Object", &[]));
+        let walked = match class {
+            Some(class) if held.takes_runtime_class() && class != raw => {
+                Some(self.gson_element_argument(class, &[])?)
+            }
+            _ if self.class(raw).is_some() => Some(self.gson_element_argument(raw, args)?),
+            _ => None,
+        };
+        Some(match walked {
+            Some(ty) => Held {
+                element: true,
+                ..Held::of(ty)
+            },
+            None => Held::of(args.last().cloned().unwrap_or_else(object_type)),
+        })
+    }
+
+    /// Whether Gson's `Excluder` gives `class` its `null`-writing adapter: an anonymous or
+    /// local class that is neither static (a local record, enum or interface is), an enum,
+    /// a collection nor a map. `None` when the last two cannot be told.
+    fn gson_excluded(&self, class: &str, file: &ClassFile) -> Option<bool> {
+        if !file.is_local_or_anonymous()
+            || file
+                .nested_access_flags()
+                .is_some_and(|flags| flags & 0x0008 != 0)
+            || self.gson_enum_declaring_class(class).is_some()
+        {
+            return Some(false);
+        }
+        let is = |wanted| self.held_classes_implement(class, wanted);
+        match (is("java/util/Collection"), is("java/util/Map")) {
+            (Some(true), _) | (_, Some(true)) => Some(false),
+            (Some(false), Some(false)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The adapter Gson takes for a program object by its own class.
+    fn gson_class_adapter(&self, value: &Value) -> ClassAdapter {
+        let class = crate::runtime::jar_object::object_class(value).or_else(|| {
+            expect_ref(value)?
+                .strip_prefix("enum/")?
+                .rsplit_once('/')
+                .map(|(class, _)| class)
+        });
+        let Some((class, file)) = class.and_then(|class| Some((class, self.class(class)?))) else {
+            return ClassAdapter::Reflective;
+        };
+        // The collection and map factories come before the `@JsonAdapter` one.
+        if gson_marker_kind(self.host, value, false).is_some() {
+            return ClassAdapter::Reflective;
+        }
+        match self.gson_excluded(class, file) {
+            Some(true) => ClassAdapter::Null,
+            Some(false) if self.gson_class_json_adapter(file).is_none() => ClassAdapter::Reflective,
+            _ => ClassAdapter::Unmodelled,
+        }
+    }
+
+    /// The `@JsonAdapter` among `annotations` that has a say in writing. One naming a class
+    /// that is only a `JsonDeserializer` writes, `null` included, as if it were not there.
+    fn gson_write_adapter<'a>(&self, annotations: &'a [Annotation]) -> Option<&'a Annotation> {
+        annotations.iter().find(|annotation| {
+            annotation.descriptor == JSON_ADAPTER && !self.gson_only_reads(annotation)
+        })
+    }
+
+    fn gson_class_json_adapter<'a>(&self, file: &'a ClassFile) -> Option<&'a Annotation> {
+        self.gson_write_adapter(&file.annotations)
+    }
+
+    fn gson_only_reads(&self, annotation: &Annotation) -> bool {
+        let Some(crate::runtime::AnnotationValue::String(descriptor)) = annotation.values.get("value")
+        else {
+            return false;
+        };
+        // Only the plain case: an `Object` subclass whose one interface is `JsonDeserializer`.
+        descriptor
+            .strip_prefix('L')
+            .and_then(|name| name.strip_suffix(';'))
+            .and_then(|name| self.class(name))
+            .is_some_and(|adapter| {
+                adapter.super_name == "java/lang/Object"
+                    && adapter.interface_names() == ["com/google/gson/JsonDeserializer"]
+            })
+    }
+
+    /// Whether a `null` declared as `name` is written `null`: only a `@JsonAdapter` with
+    /// `nullSafe = false` sees it. A program type the jar does not hold is not known.
+    fn gson_null_stays_null(&self, name: &str) -> bool {
+        if name.starts_with('[')
+            || ["java/", "javax/", "com/google/gson/"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            return true;
+        }
+        self.class(name)
+            .is_some_and(|file| !self.gson_adapter_sees_null(name, file))
+    }
+
+    fn gson_adapter_sees_null(&self, name: &str, file: &ClassFile) -> bool {
+        self.gson_class_json_adapter(file)
+            .is_some_and(|annotation| !null_safe(annotation))
+            && host_ref::ClassHierarchy::is_instance(self, name, "java/util/Collection")
+                != Some(true)
+            && host_ref::ClassHierarchy::is_instance(self, name, "java/util/Map") != Some(true)
+    }
+
+    /// Whether Gson writes `value`, held under `held`, as its own class writes it there.
+    /// Gson asks the held type's adapter for a `null`. For a value it takes the adapter of
+    /// the value's class only under a class or a type variable, and then keeps the held one
+    /// over a reflective runtime one when it is `Excluder`'s, a `@JsonAdapter`'s or a JDK
+    /// class's own; under a parameterised type or a wildcard it keeps the held one.
+    fn gson_held_writes_as_runtime(&self, held: &Held, value: &Value, tree_mode: bool) -> bool {
+        let Some((raw, _)) = held.raw() else {
+            return true;
+        };
+        if matches!(value, Value::Ref(None)) {
+            return if held.element {
+                self.gson_null_stays_null(raw)
+            } else {
+                self.class(raw)
+                    .is_none_or(|file| !self.gson_adapter_sees_null(raw, file))
+            };
+        }
+        if raw == "java/lang/Object"
+            || raw.starts_with('[')
+            || crate::runtime::gson_tree::is_json_element(value)
+        {
+            return true;
+        }
+        // An element of a program collection declared as a program class.
+        if held.element && matches!(held.ty, GenericType::Class(_)) && self.class(raw).is_some() {
+            // Gson's own adapters (boxes, `String`, enums) win over the declared one.
+            if !matches!(value, Value::Host(_)) || self.gson_enum_text(value).is_some() {
+                return true;
+            }
+            return crate::runtime::jar_object::object_class(value)
+                .is_some_and(|class| self.gson_takes_runtime_adapter(value, class, raw));
+        }
+        let class = crate::runtime::jar_object::object_class(value);
+        let program = class.and_then(|class| Some((class, self.class(class)?)));
+        let collection = gson_marker_kind(self.host, value, tree_mode).is_some();
+        if !held.takes_runtime_class() {
+            if collection {
+                // A collection adapter writes what it iterates; its elements are asked in turn.
+                return raw.starts_with("java/util/")
+                    || raw.starts_with("com/google/common/collect/")
+                    || raw.starts_with("it/unimi/dsi/fastutil/")
+                    || self.held_classes_implement(raw, "java/util/Collection") == Some(true)
+                    || self.held_classes_implement(raw, "java/util/Map") == Some(true);
+            }
+            if class == Some(raw)
+                || self.gson_value_is_of(value, raw)
+                || class
+                    .and_then(|class| self.gson_enum_declaring_class(class))
+                    .as_deref()
+                    == Some(raw)
+            {
+                return true;
+            }
+            // Another program class: the held type's reflective adapter writes only the held
+            // class's fields, and nothing for an interface.
+            let Some((class, file)) = program else {
+                return false;
+            };
+            let held_is_reflective = match self.class(raw) {
+                Some(wanted) => {
+                    self.gson_excluded(raw, wanted) == Some(false)
+                        && self.gson_class_json_adapter(wanted).is_none()
+                }
+                None => self.gson_jdk_superclass(file) == "java/lang/Object",
+            };
+            return held_is_reflective
+                && matches!(self.gson_class_adapter(value), ClassAdapter::Reflective)
+                && self.gson_serialized_fields(class) == self.gson_serialized_fields(raw);
+        }
+        // An adapter that is not reflective (a collection's, an enum's, `Excluder`'s) wins
+        // over the held type's, and a `@JsonAdapter` of the value's class is counted anyway.
+        let Some((class, file)) = program else {
+            return true;
+        };
+        if collection
+            || class == raw
+            || self.gson_enum_declaring_class(class).is_some()
+            || !matches!(self.gson_class_adapter(value), ClassAdapter::Reflective)
+        {
+            return true;
+        }
+        if raw == "java/lang/Number" || OWN_ADAPTER_CLASSES.contains(&raw) {
+            return false;
+        }
+        match self.class(raw) {
+            Some(wanted) => {
+                self.gson_excluded(raw, wanted) == Some(false)
+                    && self.gson_class_json_adapter(wanted).is_none()
+            }
+            // A JDK interface is reflective. A program collection's element is also asked
+            // for a superclass the reflective adapter cannot read (a `Thread`'s).
+            None => !held.element || plain_superclass(self.gson_jdk_superclass(file)),
+        }
+    }
+
+    /// Whether `value`, which is no program object, is exactly of the class `raw`.
+    fn gson_value_is_of(&self, value: &Value, raw: &str) -> bool {
+        match value {
+            Value::Boxed(boxed) => {
+                boxed.class() == raw
+                    || (raw == "java/lang/Number"
+                        && !matches!(boxed, Boxed::Boolean(_) | Boxed::Character(_)))
+            }
+            Value::Long(_) => matches!(raw, "java/lang/Long" | "java/lang/Number"),
+            Value::Float(_) => matches!(raw, "java/lang/Double" | "java/lang/Number"),
+            Value::Ref(Some(_)) if crate::runtime::jar_object::spells_key(value) => {
+                raw == "java/lang/String"
+            }
+            Value::Ref(Some(marker)) => match marker.strip_prefix("enum/") {
+                Some(constant) => constant
+                    .rsplit_once('/')
+                    .is_some_and(|(class, _)| class == raw),
+                None => raw == "java/lang/String" && !is_runtime_object(value),
+            },
+            _ => false,
+        }
+    }
+
+    /// The fields of `class` the reflective adapter can write, by name.
+    fn gson_serialized_fields(&self, class: &str) -> Vec<(String, String)> {
+        self.gson_fields(class)
+            .into_iter()
+            // `static` and `transient` fields are excluded.
+            .filter(|(_, _, _, access)| access & (0x0008 | 0x0080) == 0)
+            .map(|(declaring, name, _, _)| (declaring, name))
+            .collect()
+    }
+
     fn gson_array_text(
         &mut self,
         values: &[Value],
         style: &GsonStyle,
         depth: usize,
         tree_mode: bool,
+        element: &Held,
     ) -> Result<Option<String>, NativeError> {
         if values.is_empty() {
             return Ok(Some("[]".into()));
@@ -934,7 +1462,11 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
             out.push_str(&style.line(depth + 1));
-            let Some(text) = self.gson_to_json_mode(value, style, depth + 1, tree_mode)? else {
+            if !self.gson_held_writes_as_runtime(element, value, tree_mode) {
+                return Ok(None);
+            }
+            let Some(text) = self.gson_to_json_mode(value, style, depth + 1, tree_mode, element)?
+            else {
                 return Ok(None);
             };
             out.push_str(&text);
@@ -950,6 +1482,7 @@ impl<H: Host> Runtime<'_, H> {
         style: &GsonStyle,
         depth: usize,
         tree_mode: bool,
+        element: &Held,
     ) -> Result<Option<String>, NativeError> {
         if !values.len().is_multiple_of(2) {
             return Err(NativeError::Metadata(
@@ -965,7 +1498,14 @@ impl<H: Host> Runtime<'_, H> {
             let (key, value) = (pair[0].clone(), pair[1].clone());
             // Gson's map adapter writes the name, then `JsonWriter.nullValue()` (and the tree
             // writer's `put`) drops that deferred name unless `serializeNulls`: the entry is gone.
-            if !style.serialize_nulls() && matches!(value, Value::Ref(None)) {
+            // The value type's adapter is asked first, for a `null` too.
+            if !self.gson_held_writes_as_runtime(element, &value, tree_mode) {
+                return Ok(None);
+            }
+            let Some(key_text) = self.gson_map_key_text(&key)? else {
+                return Ok(None);
+            };
+            if !style.serialize_nulls() && self.gson_writes_null(&value) {
                 continue;
             }
             if !first {
@@ -976,14 +1516,13 @@ impl<H: Host> Runtime<'_, H> {
             }
             first = false;
             out.push_str(&style.line(depth + 1));
-            let Some(key_text) = self.gson_map_key_text(&key) else {
-                return Ok(None);
-            };
             out.push('"');
             out.push_str(&style.escape(&key_text));
             out.push('"');
             out.push_str(style.colon());
-            let Some(text) = self.gson_to_json_mode(&value, style, depth + 1, tree_mode)? else {
+            let Some(text) =
+                self.gson_to_json_mode(&value, style, depth + 1, tree_mode, element)?
+            else {
                 return Ok(None);
             };
             out.push_str(&text);
@@ -1009,11 +1548,24 @@ impl<H: Host> Runtime<'_, H> {
         style: &GsonStyle,
         depth: usize,
         tree_mode: bool,
+        held: &Held,
     ) -> Result<Option<String>, NativeError> {
         if tree_mode && self.class(class).is_some_and(ClassFile::is_record) {
             return Ok(None);
         }
-        let mut members: Vec<(String, Value)> = Vec::new();
+        // Gson resolves a field's type variables against the type it took the adapter for:
+        // the held parameterised one, or else the value's own class.
+        let (context, args) = match held.raw() {
+            Some((raw, args))
+                if !args.is_empty()
+                    && self.class(raw).is_some()
+                    && (raw == class || !held.takes_runtime_class()) =>
+            {
+                (raw, args)
+            }
+            _ => (class, [].as_slice()),
+        };
+        let mut members: Vec<(String, Value, Held)> = Vec::new();
         for (declaring, name, descriptor, access) in self.gson_fields(class) {
             if !style.includes_field(access) {
                 continue;
@@ -1031,7 +1583,35 @@ impl<H: Host> Runtime<'_, H> {
                     .cloned()
             }
             .unwrap_or_else(|| Value::default_for(&descriptor));
-            if !style.serialize_nulls() && matches!(value, Value::Ref(None)) {
+            // The field's own `@JsonAdapter` writes it; only a `nullSafe` one leaves a
+            // `null` to `JsonWriter.nullValue`.
+            let annotations = self
+                .class(&declaring)
+                .map(|file| file.field_annotations(&name, &descriptor))
+                .unwrap_or_default();
+            let mut declared = self.gson_field_type(&declaring, &name, &descriptor);
+            if has_variables(&declared) {
+                let bound = self
+                    .gson_type_walk(context, args, Some(&declaring))
+                    .map(|(bound, _)| bound)
+                    .unwrap_or_default();
+                declared = bind_variables(&declared, &declaring, &bound);
+            }
+            let declared = Held::of(declared);
+            match self.gson_write_adapter(&annotations) {
+                Some(annotation)
+                    if !matches!(value, Value::Ref(None)) || !null_safe(annotation) =>
+                {
+                    return Ok(None);
+                }
+                Some(_) => {}
+                None => {
+                    if !self.gson_held_writes_as_runtime(&declared, &value, tree_mode) {
+                        return Ok(None);
+                    }
+                }
+            }
+            if !style.serialize_nulls() && self.gson_writes_null(&value) {
                 continue;
             }
             let name = if tree_mode {
@@ -1039,13 +1619,13 @@ impl<H: Host> Runtime<'_, H> {
             } else {
                 style.field_name(&name)
             };
-            members.push((name, primitive_box(&descriptor, value)));
+            members.push((name, primitive_box(&descriptor, value), declared));
         }
         if members.is_empty() {
             return Ok(Some("{}".into()));
         }
         let mut out = String::from("{");
-        for (index, (name, value)) in members.iter().enumerate() {
+        for (index, (name, value, declared)) in members.iter().enumerate() {
             if index > 0 {
                 out.push(',');
                 if style.formatting.space_after_separators && style.formatting.newline.is_empty() {
@@ -1057,7 +1637,9 @@ impl<H: Host> Runtime<'_, H> {
             out.push_str(&style.escape(name));
             out.push('"');
             out.push_str(style.colon());
-            let Some(text) = self.gson_to_json_mode(value, style, depth + 1, tree_mode)? else {
+            let Some(text) =
+                self.gson_to_json_mode(value, style, depth + 1, tree_mode, declared)?
+            else {
                 return Ok(None);
             };
             out.push_str(&text);
@@ -1065,6 +1647,13 @@ impl<H: Host> Runtime<'_, H> {
         out.push_str(&style.line(depth));
         out.push('}');
         Ok(Some(out))
+    }
+
+    /// Whether Gson writes `value` with `nullValue`, which drops a member's name unless
+    /// nulls are serialized.
+    fn gson_writes_null(&self, value: &Value) -> bool {
+        matches!(value, Value::Ref(None))
+            || matches!(self.gson_class_adapter(value), ClassAdapter::Null)
     }
 
     fn gson_enum_name(&self, class: &str, name: &str) -> Option<String> {
@@ -1091,7 +1680,7 @@ impl<H: Host> Runtime<'_, H> {
     /// (Probe$Split) when it reads the constant field annotation.
     fn gson_enum_declaring_class(&self, class: &str) -> Option<String> {
         let mut current = class.to_owned();
-        loop {
+        for _ in 0..MAX_SUPERCLASS_WALK {
             let file = self.class(&current)?;
             if file.super_name == "java/lang/Enum" {
                 return Some(current);
@@ -1101,6 +1690,7 @@ impl<H: Host> Runtime<'_, H> {
             }
             current = file.super_name.clone();
         }
+        None
     }
 
     fn gson_enum_text(&self, value: &Value) -> Option<String> {
@@ -1120,13 +1710,52 @@ impl<H: Host> Runtime<'_, H> {
             .or(Some(name))
     }
 
-    fn gson_map_key_text(&self, key: &Value) -> Option<String> {
-        if let Some(marker) = expect_ref(key)
-            && (marker.starts_with("enum/") || self.enum_constants.contains_key(marker))
-        {
-            return self.gson_enum_text(key);
+    /// A map key as Gson names it: `String.valueOf(key)`, so an enum constant by its
+    /// `toString` and not by its `@SerializedName`. `None` when that text is not known.
+    fn gson_map_key_text(&mut self, key: &Value) -> Result<Option<String>, NativeError> {
+        match key {
+            Value::Host(_) => self.java_text(key, "Ljava/lang/Object;", GSON, "toJson"),
+            Value::Ref(Some(marker)) if marker.starts_with("enum/") => {
+                self.java_text(key, "Ljava/lang/Object;", GSON, "toJson")
+            }
+            Value::Ref(Some(_)) if is_runtime_object(key) => Ok(None),
+            _ => Ok(Some(value_text(key))),
         }
-        Some(value_text(key))
+    }
+
+    /// Whether Gson writes the collection `value` as a `"map"` or a `"list"`. A program class
+    /// is what its supertypes make it (`new HashMap<>() {{ … }}` is a map). `None` when they do
+    /// not say, or when the class hands Gson another view of itself than the one the host holds.
+    fn gson_collection_kind(&self, value: &Value, tree_mode: bool) -> Option<&'static str> {
+        let kind = gson_marker_kind(self.host, value, tree_mode)?;
+        let Some(class) =
+            crate::runtime::jar_object::object_class(value).filter(|class| self.class(class).is_some())
+        else {
+            return Some(kind);
+        };
+        let is = |wanted| self.held_classes_implement(class, wanted) == Some(true);
+        let (kind, view, descriptor) = if is("java/util/Collection") {
+            ("list", "iterator", "()Ljava/util/Iterator;")
+        } else if is("java/util/Map") {
+            ("map", "entrySet", "()Ljava/util/Set;")
+        } else {
+            return None;
+        };
+        let mut current = class;
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            let Some(file) = self.class(current) else {
+                return Some(kind);
+            };
+            if file
+                .methods
+                .iter()
+                .any(|method| method.name == view && method.descriptor == descriptor)
+            {
+                return None;
+            }
+            current = &file.super_name;
+        }
+        None
     }
 
     fn gson_field_name(
@@ -1223,6 +1852,201 @@ fn not_a_supported_adapter(class: &str) -> NativeError {
 /// The non-executable JSON prefix one `Gson` writes.
 pub(super) fn non_executable_prefix(style: &GsonStyle) -> Option<&'static str> {
     style.non_executable().then_some(NON_EXECUTABLE_PREFIX)
+}
+
+/// The JDK and library objects the runtime holds as one fixed text each.
+const OBJECT_MARKERS: &[&str] = &[
+    "charset/UTF-8",
+    "charset/US-ASCII",
+    "charset/ISO-8859-1",
+    "charset/UTF-16",
+    "charset/UTF-16BE",
+    "charset/UTF-16LE",
+    "org/apache/commons/lang3/tuple/ImmutablePair#nullPair",
+    "classloader/bootstrap",
+    "runtime/bootstrap",
+    "file-system/default",
+    "container-level-access/null",
+];
+
+/// Whether an untyped write holds an object here, not a `String`: an allocated object the
+/// writer cannot reflect over, a `StringBuilder`'s or a `Stream`'s text marker, or one of
+/// [`OBJECT_MARKERS`].
+fn is_runtime_object(value: &Value) -> bool {
+    match value {
+        Value::Host(_) => true,
+        Value::Ref(Some(text)) => {
+            text.starts_with("string-builder/")
+                || crate::runtime::stream_pipeline::is_stream_marker(text)
+                || OBJECT_MARKERS.contains(&text.as_str())
+        }
+        _ => false,
+    }
+}
+
+const GSON: &str = "com/google/gson/Gson";
+const JSON_ADAPTER: &str = "Lcom/google/gson/annotations/JsonAdapter;";
+
+/// JDK classes a program class can extend that Gson writes with an adapter of their own.
+const OWN_ADAPTER_CLASSES: &[&str] = &[
+    "java/math/BigDecimal",
+    "java/math/BigInteger",
+    "java/sql/Date",
+    "java/sql/Time",
+    "java/sql/Timestamp",
+    "java/util/BitSet",
+    "java/util/Calendar",
+    "java/util/Date",
+    "java/util/GregorianCalendar",
+    "java/util/concurrent/atomic/AtomicBoolean",
+    "java/util/concurrent/atomic/AtomicInteger",
+    "java/util/concurrent/atomic/AtomicIntegerArray",
+    "java/util/concurrent/atomic/AtomicLong",
+];
+
+/// A superclass whose fields do not stop the reflective adapter.
+fn plain_superclass(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/Object" | "java/lang/Record" | "java/lang/Number"
+    )
+}
+
+/// A class's type variables, by name, and what each is bound to.
+type Bindings = Vec<(String, GenericType)>;
+
+fn object_type() -> GenericType {
+    GenericType::Class("java/lang/Object".into())
+}
+
+/// Whether `declared` names a type variable.
+fn has_variables(declared: &GenericType) -> bool {
+    match declared {
+        GenericType::Class(_) => false,
+        GenericType::Variable { .. } => true,
+        GenericType::Parameterized { args, .. } => args.iter().any(has_variables),
+        GenericType::Wildcard { upper, lower } => upper.iter().chain(lower).any(has_variables),
+        GenericType::Array(component) => has_variables(component),
+    }
+}
+
+/// `declared`, written in class `declaring`, with its variables as `bound` gives them. Gson
+/// reads a variable nothing binds as `Object`, whatever its bound.
+fn bind_variables(declared: &GenericType, declaring: &str, bound: &Bindings) -> GenericType {
+    let bind = |inner: &GenericType| bind_variables(inner, declaring, bound);
+    match declared {
+        GenericType::Class(_) => declared.clone(),
+        GenericType::Variable { name, declaration } => bound
+            .iter()
+            .find(|(variable, _)| {
+                variable == name
+                    && matches!(declaration, Some(TypeDeclaration::Class(class)) if class == declaring)
+            })
+            .map_or_else(object_type, |(_, given)| given.clone()),
+        GenericType::Parameterized { raw, owner, args } => GenericType::Parameterized {
+            raw: raw.clone(),
+            owner: owner.clone(),
+            args: args.iter().map(bind).collect(),
+        },
+        GenericType::Wildcard { upper, lower } => GenericType::Wildcard {
+            upper: upper.iter().map(bind).collect(),
+            lower: lower.iter().map(bind).collect(),
+        },
+        GenericType::Array(component) => GenericType::Array(Box::new(bind(component))),
+    }
+}
+
+/// The declared type Gson holds a value under, which picks the adapter that writes it.
+struct Held {
+    ty: GenericType,
+    /// An array's component: Gson wraps its adapter with the component's raw class, so the
+    /// value's own class is asked whatever `ty` is.
+    component: bool,
+    /// An element of a program class that extends a JDK collection.
+    element: bool,
+}
+
+impl Held {
+    fn of(ty: GenericType) -> Self {
+        Self {
+            ty,
+            component: false,
+            element: false,
+        }
+    }
+
+    fn object() -> Self {
+        Self::of(object_type())
+    }
+
+    /// The raw class and type arguments (a wildcard's: its upper bound's); `None` for an
+    /// array of a generic type.
+    fn raw(&self) -> Option<(&str, &[GenericType])> {
+        fn of(ty: &GenericType) -> Option<(&str, &[GenericType])> {
+            match ty {
+                GenericType::Class(name) => Some((name, &[])),
+                GenericType::Parameterized { raw, args, .. } => Some((raw, args)),
+                GenericType::Wildcard { upper, .. } => {
+                    upper.first().map_or(Some(("java/lang/Object", &[])), of)
+                }
+                GenericType::Variable { .. } => Some(("java/lang/Object", &[])),
+                GenericType::Array(_) => None,
+            }
+        }
+        of(&self.ty)
+    }
+
+    /// Whether Gson asks the value's own class for an adapter. Not under a parameterised
+    /// type, a wildcard or an array (which it holds as a generic array type).
+    fn takes_runtime_class(&self) -> bool {
+        self.component
+            || self.raw().is_some_and(|(raw, _)| raw == "java/lang/Object")
+            || matches!(&self.ty, GenericType::Class(name) if !name.starts_with('['))
+    }
+
+    /// The component an array `value` held here is written with: the declared one for a
+    /// declared array, else that of the array's own class.
+    fn component_of(&self, value: &Value) -> Self {
+        let declared = match &self.ty {
+            GenericType::Array(component) => Some((**component).clone()),
+            GenericType::Class(name) => name.strip_prefix('[').map(|component| {
+                let component = component
+                    .strip_prefix('L')
+                    .and_then(|name| name.strip_suffix(';'))
+                    .unwrap_or(component);
+                GenericType::Class(component.to_owned())
+            }),
+            _ => None,
+        };
+        let runtime = || crate::runtime::value_class::array_component(value).map(GenericType::Class);
+        let ty = if self.component {
+            runtime().or(declared)
+        } else {
+            declared.or_else(runtime)
+        };
+        Self {
+            component: true,
+            ..Self::of(ty.unwrap_or_else(object_type))
+        }
+    }
+}
+
+/// Which adapter a program object's own class gets.
+enum ClassAdapter {
+    /// Reflection over its fields, or an adapter this writer already models.
+    Reflective,
+    /// `Excluder`'s: `JsonWriter.nullValue`.
+    Null,
+    /// A `@JsonAdapter`'s, which is not run: the write is counted.
+    Unmodelled,
+}
+
+/// `@JsonAdapter.nullSafe`, `true` unless written `false`.
+fn null_safe(annotation: &Annotation) -> bool {
+    !matches!(
+        annotation.values.get("nullSafe"),
+        Some(crate::runtime::AnnotationValue::Bool(false))
+    )
 }
 
 /// Whether one marker is a collection this host can read, and its shape.

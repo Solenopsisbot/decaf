@@ -91,6 +91,12 @@ impl ClassFile {
 }
 
 impl ClassFile {
+    /// Whether this class's own `InnerClasses` row names no outer class.
+    pub(crate) fn is_local_or_anonymous(&self) -> bool {
+        self.nesting_attributes()
+            .is_some_and(|nesting| nesting.own_row() == Some(None))
+    }
+
     /// The class's `EnclosingMethod` class, and its own `InnerClasses` rows as
     /// `(inner, outer)` names (`outer` is `None` for a local or anonymous
     /// class). `None` when the class file is unreadable.
