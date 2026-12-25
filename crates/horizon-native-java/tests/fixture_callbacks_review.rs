@@ -27,7 +27,9 @@ const CB: &str = include_str!("fixtures/callbacks_review/lib/Cb.java");
 const CB2: &str = include_str!("fixtures/callbacks_review/lib/Cb2.java");
 const ORACLE: &str = include_str!("fixtures/callbacks_review/java25.txt");
 
-/// The calls a case counts. Every other case counts nothing.
+/// The calls a case counts. Every other case counts nothing. A lambda of `lib.Cb`
+/// or `lib.Cb2` counts that interface's `<clinit>`: whether Java runs one (it has a
+/// default method) is unknown (#716).
 const COUNTED: &[(&str, &[&str])] = &[
     (
         "forgeComposite",
@@ -39,11 +41,17 @@ const COUNTED: &[(&str, &[&str])] = &[
     ),
     (
         "forgeUnknownSam",
-        &["java/lang/String#<checkcast>(Ljava/lang/Object;)Ljava/lang/String;"],
+        &[
+            "java/lang/String#<checkcast>(Ljava/lang/Object;)Ljava/lang/String;",
+            "lib/Cb#<clinit>()V",
+        ],
     ),
     (
         "forgeUnknownSamCharSeq",
-        &["java/lang/CharSequence#<checkcast>(Ljava/lang/Object;)Ljava/lang/CharSequence;"],
+        &[
+            "java/lang/CharSequence#<checkcast>(Ljava/lang/Object;)Ljava/lang/CharSequence;",
+            "lib/Cb#<clinit>()V",
+        ],
     ),
     (
         "forgeKnownSam",
@@ -51,11 +59,17 @@ const COUNTED: &[(&str, &[&str])] = &[
     ),
     (
         "unkInstanceRunnable",
-        &["java/lang/Runnable#<instanceof>(Ljava/lang/Object;)Z"],
+        &[
+            "java/lang/Runnable#<instanceof>(Ljava/lang/Object;)Z",
+            "lib/Cb#<clinit>()V",
+        ],
     ),
     (
         "unkCastNumber",
-        &["java/lang/Number#<checkcast>(Ljava/lang/Object;)Ljava/lang/Number;"],
+        &[
+            "java/lang/Number#<checkcast>(Ljava/lang/Object;)Ljava/lang/Number;",
+            "lib/Cb#<clinit>()V",
+        ],
     ),
     (
         "serIsInstance",
@@ -66,9 +80,14 @@ const COUNTED: &[(&str, &[&str])] = &[
         &["java/lang/Object#getClass()Ljava/lang/Class;"],
     ),
     ("hashTwice", &["java/lang/Runnable#hashCode()I"]),
+    ("unkSwitchNoString", &["lib/Cb#<clinit>()V"]),
+    ("unkSwitch", &["lib/Cb#<clinit>()V"]),
     (
         "unkSuperRunnable",
-        &["java/lang/Runnable#<instanceof>(Ljava/lang/Object;)Z"],
+        &[
+            "java/lang/Runnable#<instanceof>(Ljava/lang/Object;)Z",
+            "lib/Cb2#<clinit>()V",
+        ],
     ),
 ];
 

@@ -25,10 +25,12 @@ fn jar() -> NativeJar {
     );
     let jp = root.join("p.jar");
     let mut z = zip::ZipWriter::new(fs::File::create(&jp).unwrap());
-    z.start_file("FilesProbe.class", SimpleFileOptions::default())
-        .unwrap();
-    z.write_all(&fs::read(root.join("classes/FilesProbe.class")).unwrap())
-        .unwrap();
+    // The nested interface too: a lambda over an interface the jar lacks counts its `<clinit>`.
+    for class in ["FilesProbe.class", "FilesProbe$RunnableWithIo.class"] {
+        z.start_file(class, SimpleFileOptions::default()).unwrap();
+        z.write_all(&fs::read(root.join("classes").join(class)).unwrap())
+            .unwrap();
+    }
     z.finish().unwrap();
     NativeJar::from_path(&jp).unwrap()
 }

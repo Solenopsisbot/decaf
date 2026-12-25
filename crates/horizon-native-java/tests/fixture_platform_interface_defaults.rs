@@ -22,7 +22,8 @@
 //! `ext/Opaque` is compiled but not shipped: a platform interface the runtime
 //! can read nothing of, as a game's or a loader's is. A selection it could
 //! change is counted, not guessed; one it cannot (it sits above the jar's
-//! declaring interface) stays exact.
+//! declaring interface) stays exact. A class implementing it also counts its
+//! `<clinit>` once: whether Java runs one (it has a default method) is unknown.
 
 #[path = "support/scratch.rs"]
 mod scratch;
@@ -488,6 +489,10 @@ fn fixture(test: &str) -> Fixture {
     Fixture::build_with_lib(test, &sources, &extra)
 }
 
+/// The initializer of the unreadable `ext/Opaque`, counted when a class that
+/// implements it is initialized (#716).
+const OPAQUE_CLINIT: &str = "ext/Opaque#<clinit>()V";
+
 /// `demo.Probe.<method>()` on the runtime, with nothing counted, and equal to
 /// Java 25's answer.
 fn exact(test: &str, method: &str) -> String {
@@ -508,10 +513,10 @@ fn exact(test: &str, method: &str) -> String {
     text
 }
 
-/// `demo.Probe.<method>()` on the runtime, which must count exactly the call
-/// `counted` (`owner#name descriptor`) once, whatever it answers. Returns Java
-/// 25's answer, which the runtime cannot know.
-fn counted(test: &str, method: &str, counted: &str) -> String {
+/// `demo.Probe.<method>()` on the runtime, which must count exactly the calls
+/// `counted` (`owner#name descriptor`) once each, whatever it answers. Returns
+/// Java 25's answer, which the runtime cannot know.
+fn counted(test: &str, method: &str, counted: &[&str]) -> String {
     let fixture = fixture(test);
     let mut host = fixture.jar.seed_host(StdHost::new());
     let result = fixture
@@ -524,17 +529,18 @@ fn counted(test: &str, method: &str, counted: &str) -> String {
             &mut host,
         )
         .unwrap();
-    let mut expected = vec![(counted.to_owned(), 1)];
+    let mut expected: Vec<(String, usize)> =
+        counted.iter().map(|call| ((*call).to_owned(), 1)).collect();
     if matches!(&result, horizon_native_java::Value::Host(handle) if handle.kind() == horizon_native_java::HostKind::UnknownValue)
     {
         expected.push((
             "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;".into(),
             1,
         ));
-        expected.sort();
     } else {
         assert!(matches!(result, horizon_native_java::Value::Ref(Some(_))));
     }
+    expected.sort();
     assert_eq!(host.unknown_host_calls(), expected, "{method}");
     jdk_answers()[method].clone()
 }
@@ -650,17 +656,26 @@ fn an_abstract_object_method_redeclaration_through_the_interface_counts() {
         counted(
             "pid-object-interface",
             "objectMethodOnInterface",
-            "demo/Probe$Named#equals(Ljava/lang/Object;)Z"
+            &["demo/Probe$Named#equals(Ljava/lang/Object;)Z"]
         ),
         "true"
     );
 }
 
 /// An unreadable interface above the jar's declaring interface cannot change
-/// the selection: exact, nothing counted.
+/// the selection: the answer is Java's, and only its `<clinit>` is counted.
 #[test]
 fn an_unknown_interface_above_the_declaring_one_stays_exact() {
-    assert_eq!(exact("pid-covered", "coveredUnknown"), "covered|covered");
+    let fixture = fixture("pid-covered");
+    let mut host = fixture.jar.seed_host(StdHost::new());
+    let text = fixture.text_on(&mut host, "coveredUnknown");
+    assert_eq!(text, "covered|covered");
+    assert_eq!(jdk_answers()["coveredUnknown"], text);
+    assert_eq!(
+        host.unknown_host_calls(),
+        [(OPAQUE_CLINIT.to_owned(), 1)],
+        "coveredUnknown"
+    );
 }
 
 /// An unreadable interface beside the jar's default could hold a conflicting
@@ -672,7 +687,10 @@ fn an_unknown_interface_beside_a_jar_default_counts() {
         counted(
             "pid-unknown-jar",
             "unknownBesideJarDefault",
-            "demo/Probe$OpaqueQuack#quack()Ljava/lang/String;"
+            &[
+                "demo/Probe$OpaqueQuack#quack()Ljava/lang/String;",
+                OPAQUE_CLINIT
+            ]
         ),
         "quack"
     );
@@ -686,7 +704,10 @@ fn an_unknown_interface_beside_a_jdk_default_counts() {
         counted(
             "pid-unknown-jdk",
             "unknownBesideJdkDefault",
-            "demo/Probe$OpaqueBag#forEach(Ljava/util/function/Consumer;)V"
+            &[
+                "demo/Probe$OpaqueBag#forEach(Ljava/util/function/Consumer;)V",
+                OPAQUE_CLINIT
+            ]
         ),
         "ab"
     );
@@ -700,7 +721,7 @@ fn an_unknown_interface_beside_an_abstract_method_counts() {
         counted(
             "pid-unknown-abstract",
             "unknownBesideAbstract",
-            "lib/PB#who()Ljava/lang/String;"
+            &["lib/PB#who()Ljava/lang/String;", OPAQUE_CLINIT]
         ),
         "java.lang.AbstractMethodError: Receiver class demo.Probe$OpaqueAbstract does not define or inherit an implementation of the resolved method 'abstract java.lang.String who()' of interface lib.PB."
     );
@@ -718,7 +739,7 @@ fn an_abstract_method_without_any_default_counts() {
         counted(
             "pid-abstract-no-defaults",
             "abstractWithoutDefaults",
-            "lib/PB#who()Ljava/lang/String;"
+            &["lib/PB#who()Ljava/lang/String;"]
         ),
         "java.lang.AbstractMethodError: Receiver class demo.Probe$OnlyAbstract does not define or inherit an implementation of the resolved method 'abstract java.lang.String who()' of interface lib.PB."
     );

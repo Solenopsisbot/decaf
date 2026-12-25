@@ -136,8 +136,19 @@ impl<H: Host> Runtime<'_, H> {
     /// `throw value`, as an error carrying `origin` (the `athrow`
     /// instruction) or a fresh tag; the object is filed under it.
     pub(crate) fn throw_object(&mut self, value: &Value, origin: Option<String>) -> NativeError {
-        let class = self.throwable_class(value);
         let message = self.thrown_text(value);
+        self.throw_filed(value, message, origin)
+    }
+
+    /// [`Self::throw_object`] with the message `value` was built with, for a
+    /// throwable the runtime builds itself on a host that may record none.
+    pub(crate) fn throw_filed(
+        &mut self,
+        value: &Value,
+        message: Option<String>,
+        origin: Option<String>,
+    ) -> NativeError {
+        let class = self.throwable_class(value);
         let origin = unique_origin(
             &origin.unwrap_or_else(|| format!("throw of {}", class.replace('/', "."))),
         );
@@ -262,7 +273,11 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `this.<name>()` on a jar throwable: its own override, else the JDK
     /// body above.
-    fn throwable_member(&mut self, receiver: &Value, name: &str) -> Result<Value, NativeError> {
+    pub(crate) fn throwable_member(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+    ) -> Result<Value, NativeError> {
         let r = MethodRef {
             owner: "java/lang/Throwable".into(),
             name: name.into(),

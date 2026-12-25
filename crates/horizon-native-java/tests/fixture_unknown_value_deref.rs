@@ -393,7 +393,8 @@ fn a_custom_counting_host_cannot_expose_a_neutral_reference() {
     let fixture = fixture();
     for (method, owner, producer, count) in [
         ("run", "java/lang/Class", "getDeclaredMethods", 1),
-        ("field", "unknown/Holder", "value", 2),
+        // The omitted class's `<clinit>` (#716), its constructor, the field.
+        ("field", "unknown/Holder", "value", 3),
         ("staticField", "unknown/Holder", "staticValue", 1),
     ] {
         let mut host = CountingHost::default();

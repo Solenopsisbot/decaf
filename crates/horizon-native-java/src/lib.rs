@@ -10992,9 +10992,9 @@ impl Host for StdHost {
 
     fn record_throwable(&mut self, marker: &str, message: Option<String>) {
         // A throw the runtime raised carries no cause (its `getCause()` is
-        // `null`), except the initializer error that wraps the `<clinit>`
-        // throw, whose cause this host never held: left unrecorded, counted.
-        if !marker.starts_with("java/lang/ExceptionInInitializerError#") {
+        // `null`), except those whose cause this host never held
+        // ([`has_unheld_cause`]): left unrecorded, counted.
+        if !has_unheld_cause(marker) {
             // The message row alone establishes that default; only an
             // explicit cause needs another copy of the allocation key.
             self.throwable_causes.remove(marker);
@@ -13773,7 +13773,18 @@ impl Host for StdHost {
                         _ => None,
                     })
                 };
-                self.throwable_messages.insert(marker.clone(), message);
+                // `Throwable(Throwable)` over a cause whose message was never
+                // recorded has an unknown message too, so none is recorded.
+                let unknown_text = r.descriptor == "(Ljava/lang/Throwable;)V"
+                    && cause
+                        .as_ref()
+                        .and_then(jar_object::instance_key)
+                        .is_some_and(|cause| !self.throwable_messages.contains_key(cause));
+                if unknown_text {
+                    self.throwable_messages.remove(&marker);
+                } else {
+                    self.throwable_messages.insert(marker.clone(), message);
+                }
                 self.throwable_causes.insert(marker.clone(), cause);
                 return Ok(Value::Void);
             }
@@ -13788,12 +13799,11 @@ impl Host for StdHost {
                 return self.unknown_host_call(r);
             }
             // The cause is its own record: a throw the runtime raised has its
-            // message but, for an `ExceptionInInitializerError`, a cause the
-            // host never held (#257's review), so that one is counted.
+            // message but may have a cause the host never held
+            // (`has_unheld_cause`), so that one is counted.
             if (r.name.as_str(), r.descriptor.as_str()) == ("getCause", "()Ljava/lang/Throwable;")
                 && !self.throwable_causes.contains_key(&marker)
-                && (!self.throwable_messages.contains_key(&marker)
-                    || marker.starts_with("java/lang/ExceptionInInitializerError#"))
+                && (!self.throwable_messages.contains_key(&marker) || has_unheld_cause(&marker))
             {
                 return self.unknown_host_call(r);
             }
@@ -19446,6 +19456,15 @@ fn is_throwable_owner(owner: &str) -> bool {
 
 fn is_throwable_marker(marker: &str) -> bool {
     jar_object::marker_class(marker).is_some_and(is_throwable_owner)
+}
+
+/// Whether a throw the runtime raised has a cause in Java that the host does not
+/// hold: the `<clinit>` throw an `ExceptionInInitializerError` wraps (#257's
+/// review), and the `ExceptionInInitializerError` or `ClassNotFoundException`
+/// behind a `NoClassDefFoundError`. A constructor the jar calls records its own.
+fn has_unheld_cause(marker: &str) -> bool {
+    marker.starts_with("java/lang/ExceptionInInitializerError#")
+        || marker.starts_with("java/lang/NoClassDefFoundError#")
 }
 
 fn wrapped_cause_key(class: &str, message: &Option<String>) -> String {
@@ -30907,17 +30926,24 @@ impl<H: Host> Runtime<'_, H> {
             };
             plan
         };
-        if self.has_class(&plan.target.owner) {
-            self.ensure_initialized(&plan.target.owner)?;
-        }
         let target = MethodRef {
             owner: plan.target.owner.clone(),
             name: plan.target.name.clone(),
             descriptor: plan.target.descriptor.clone(),
         };
+        // A static field member is the `getstatic` or `putstatic` Mixin generates, so it
+        // initializes as one does (#716). A static invoker's call initializes itself.
+        let mut trigger = class_init::StaticTrigger::default();
+        if plan.static_target && plan.kind != MixinAccessorKind::Invoker {
+            trigger = self.initialize_for_static(&target.owner, &target, false)?;
+        } else if self.has_class(&target.owner) {
+            self.ensure_initialized(&target.owner)?;
+        }
         match plan.kind {
             MixinAccessorKind::Getter => {
-                let value = if plan.static_target {
+                let value = if trigger.omitted {
+                    None
+                } else if plan.static_target {
                     self.stored_static(&target)?
                 } else {
                     receiver
@@ -30939,9 +30965,10 @@ impl<H: Host> Runtime<'_, H> {
                         {
                             self.host.get_field(receiver, &target)?
                         } else {
-                            self.host_static_field(&target)?
+                            let answer = self.host_static_field(&target);
+                            self.settle_static_access(&trigger, answer)?
                         };
-                        if value != Value::Ref(None) {
+                        if value != Value::Ref(None) && !trigger.omitted {
                             if plan.static_target {
                                 {
                                     self.fields.remove(reachable_taint::STATICS_SCANNED);
@@ -30966,7 +30993,8 @@ impl<H: Host> Runtime<'_, H> {
             }
             MixinAccessorKind::Setter => {
                 if !self.has_class(&target.owner) {
-                    self.host.unknown_operand_call(&target)?;
+                    let counted = self.host.unknown_operand_call(&target);
+                    self.settle_static_access(&trigger, counted)?;
                 }
                 let value = args.first().cloned().unwrap_or(Value::Void);
                 if plan.static_target {
@@ -30989,7 +31017,12 @@ impl<H: Host> Runtime<'_, H> {
                             .invoke(&target.owner, &target.name, &target.descriptor, None, args)
                             .map(Some);
                     }
-                    return self.host.invoke(&target, args).map(Some);
+                    // The generated call runs code outside every jar and taints as a
+                    // direct call does: the jar member around it must not hide that.
+                    let before = self.host.counted_unknown_calls();
+                    let result = self.host.invoke(&target, args);
+                    self.taint_thrown_call(&target, false, true, None, args, before);
+                    return result.map(Some);
                 }
                 let Some(receiver) = receiver else {
                     return Ok(None);
@@ -31006,7 +31039,10 @@ impl<H: Host> Runtime<'_, H> {
                         .map(Some);
                 }
                 self.note_string_intern(&target, Some(receiver));
-                self.invoke_host_instance(&target, receiver, args).map(Some)
+                let before = self.host.counted_unknown_calls();
+                let result = self.invoke_host_instance(&target, receiver, args);
+                self.taint_thrown_call(&target, false, true, Some(receiver), args, before);
+                result.map(Some)
             }
         }
     }
@@ -31024,7 +31060,7 @@ impl<H: Host> Runtime<'_, H> {
         desc: &str,
         at: usize,
     ) -> Result<(Value, bool), NativeError> {
-        let resolved_owner = self.field_owner(symbolic);
+        let resolved_owner = self.static_field_owner(symbolic);
         let field: std::borrow::Cow<'_, MethodRef> = if resolved_owner == symbolic.owner {
             std::borrow::Cow::Borrowed(symbolic)
         } else {
@@ -31055,7 +31091,7 @@ impl<H: Host> Runtime<'_, H> {
         // Reading a static field initializes its declaring class first, exactly as
         // the JVM does. Without this a jar's `ItemInit.HANGING_POT_ITEM` read from
         // another class's `<clinit>` sees an unset field and answers null.
-        self.ensure_initialized(&init)?;
+        let trigger = self.initialize_for_static(&init, &target, merged.is_some())?;
         let outcome = self.dispatch_field_anchor(&target, false, None, class, method, desc, at)?;
         let modified =
             outcome != AnchorOutcome::Normal && target.descriptor.starts_with(['L', '[']);
@@ -31077,7 +31113,9 @@ impl<H: Host> Runtime<'_, H> {
                 {
                     value
                 } else {
-                    match self.static_fields.get(&Self::static_field_key(&target)) {
+                    // An omitted class's static is never read back (`class_init.rs`).
+                    let key = Self::static_field_key(&target);
+                    match self.static_fields.get(&key).filter(|_| !trigger.omitted) {
                         Some(value) => value.clone(),
                         // A field a jar class declares and nothing assigned yet holds the
                         // JVM default; only a static of a class the jar does not declare is
@@ -31092,7 +31130,10 @@ impl<H: Host> Runtime<'_, H> {
                             self.static_constant(&target.owner, &target.name, &target.descriptor)?
                                 .unwrap_or_else(|| Value::default_for(&target.descriptor))
                         }
-                        None => self.host_static_field(&target)?,
+                        None => {
+                            let answer = self.host_static_field(&target);
+                            self.settle_static_access(&trigger, answer)?
+                        }
                     }
                 }
             }
@@ -31127,7 +31168,7 @@ impl<H: Host> Runtime<'_, H> {
         at: usize,
     ) -> Result<(), NativeError> {
         let field = MethodRef {
-            owner: self.field_owner(symbolic),
+            owner: self.static_field_owner(symbolic),
             ..symbolic.clone()
         };
         // `through_shadow`: the write names a target's own field (which a host-modelled
@@ -31178,11 +31219,20 @@ impl<H: Host> Runtime<'_, H> {
                 }
             }
         }
-        self.ensure_initialized(&init)?;
+        // A judged write that does not go through a shadow is a merged slot's.
+        let trigger =
+            self.initialize_for_static(&init, &target, write.is_some() && !through_shadow)?;
         let outcome =
             self.dispatch_field_anchor(&target, true, Some(&value), class, method, desc, at)?;
         if outcome != AnchorOutcome::Normal {
             return Ok(());
+        }
+        // A write to an omitted class's static, also through a jar class that inherits
+        // it, is counted as a read of it is; the value is kept only so that later taint
+        // reaches it. A shadow or a merged slot (`write` set) is not such a write.
+        if write.is_none() && trigger.omitted {
+            let counted = self.host.unknown_operand_call(&target);
+            self.settle_static_access(&trigger, counted)?;
         }
         if !through_shadow || self.has_class(&target.owner) {
             {
@@ -31575,6 +31625,10 @@ impl<H: Host> Runtime<'_, H> {
             // zero-argument `Supplier` (`HashMap::new`) has no values at all,
             // so this comes before the receiver split below.
             if callback.target.name == "<init>" {
+                // The reference initializes the class as `new` does (#716), and
+                // `LambdaMetafactory`'s code runs `new` before it checks or
+                // unboxes an argument.
+                self.ensure_initialized(&callback.target.owner)?;
                 method_ref_null_check(&callback.target.descriptor, None, &values)?;
                 // `REF_newInvokeSpecial` has the same linkage-time argument
                 // adaptation as every other LambdaMetafactory target.  A
@@ -31826,6 +31880,8 @@ impl<H: Host> Runtime<'_, H> {
         let (receiver, mut target_args) = if target_is_static {
             (None, callback.captures.clone())
         } else if callback.target.name == "<init>" {
+            // `new` first, as above: the initializer runs before a null argument throws.
+            self.ensure_initialized(&callback.target.owner)?;
             let object = self.new_object(&callback.target.owner);
             constructed = Some(object.clone());
             (Some(object), callback.captures.clone())
@@ -34077,6 +34133,13 @@ impl<H: Host> Runtime<'_, H> {
                 self.reflected_constructor(class, descriptor.as_deref()),
             ));
         }
+        // Java parses all of an element's annotations on the first reflective
+        // read, whichever it asks for (`annotation_values.rs`).
+        if let Some(receiver) = receiver
+            && annotation_values::is_annotation_read(r)
+        {
+            self.initialize_reflected_annotations(receiver)?;
+        }
         // Reflection arrays and repeatable annotations are answered from the
         // held class file. Unknown JDK/game classes fall through and remain counted.
         if matches!(
@@ -34226,6 +34289,9 @@ impl<H: Host> Runtime<'_, H> {
             let (descriptor, access) =
                 declared.ok_or_else(|| NativeError::MissingMethod(format!("{class}#{name}")))?;
             let key = if access & 8 != 0 {
+                // `f::get` reaches here past the direct call's model: the accessor
+                // still initializes the declaring class.
+                self.ensure_initialized(class)?;
                 format!("{class}#{name}{descriptor}")
             } else {
                 // An instance field lives under the receiver's marker, so the
@@ -44245,6 +44311,9 @@ impl<H: Host> Runtime<'_, H> {
                     for marker in file.lambda_marker_interfaces(index) {
                         interfaces.push(',');
                         interfaces.push_str(&marker);
+                    }
+                    if target.is_some() {
+                        invoke_or_catch!(at, self.initialize_lambda_interfaces(&interfaces));
                     }
                     // HotSpot links each `invokedynamic` instruction once: the
                     // site is the instruction (`at`), not its constant, which
@@ -59189,8 +59258,16 @@ mandatory = true
             }
             other => panic!("nullThrow reported {other:?}"),
         }
+        // `demo/Plain` is in no jar, so its `<clinit>` is counted (#716): a host
+        // that takes counted calls reaches the throw.
         let error = jar
-            .invoke_method("demo/Throws", "otherThrow", "()V", None, &mut host)
+            .invoke_method(
+                "demo/Throws",
+                "otherThrow",
+                "()V",
+                None,
+                &mut StdHost::new(),
+            )
             .expect_err("athrow must not return a neutral value");
         match &error {
             NativeError::UncaughtException { class, message, .. } => {
