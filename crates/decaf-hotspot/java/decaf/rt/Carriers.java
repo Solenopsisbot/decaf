@@ -343,6 +343,29 @@ public final class Carriers {
         }
     }
 
+    // Wave 2 Lane W2-D (bridge/item_values.rs): FoodProperties, FoodProperties$Builder,
+    // FoodConstants, Foods, Consumable, Consumable$Builder, Consumables, ItemUseAnimation, and
+    // PlaySoundConsumeEffect keep the mod's references and exact 26.3 fields in Java, so each
+    // pinned fdcd7c055 shim shape is verified by digest.
+    static boolean isFoodValueSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/world/food/FoodProperties", "a52b6cc3caeb5f50df729110ffd0d7c08228ab9bcccb4cfef94f0cb4edbfbc8e"},
+                {"net/minecraft/world/food/FoodProperties$Builder", "76cf2103f83c06755d2df5b8ca6f87627ebad3d1f78c615a91c7fd1389e29806"},
+                {"net/minecraft/world/food/FoodConstants", "4b2ec3b41249443cf28e9599f3d23d440da55480a4c81f9f70fa170ff998c120"},
+                {"net/minecraft/world/food/Foods", "060a3f461866c2fc4ecf8002c8ee08f5087c9c2b8d6af40b070528481850efca"},
+                {"net/minecraft/world/item/component/Consumable", "5f73837a90f6cd5740ca4ce8684a1ec49032ea182eefcb6261683ade97fc1e82"},
+                {"net/minecraft/world/item/component/Consumable$Builder", "f2070c838a3f01277840d2bace7f2b22385ec5a29c2d24d06695434e32294a00"},
+                {"net/minecraft/world/item/component/Consumables", "10825354505f4b07306f3383d1e0287a28d88644ffe0a58221a5e02c90ec4ecf"},
+                {"net/minecraft/world/item/ItemUseAnimation", "4c78421091f4b0c4421ca7e7105d691de15ca704d575e588ed85a3bedc3fe859"},
+                {"net/minecraft/world/item/consume_effects/PlaySoundConsumeEffect", "450f7f5a0b731d739a7640db237a8d16150a45693eab3c2031676c29d249f581"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     private static boolean pinnedSurface(String[][] pins) throws Exception {
         for (String[] pin : pins) {
             var cls = load(pin[0]);

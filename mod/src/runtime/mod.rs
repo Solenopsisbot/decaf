@@ -175,6 +175,7 @@ pub use io_epoch::ladder as epoch_ladder;
 pub use io_epoch::{FILES_WRITE_LINE_SOURCES, JDK_DATA_CLASSES, OperandTier, option_allowed};
 mod bootstrap_constants;
 mod food_builder;
+pub mod food_properties;
 mod host_array;
 mod host_attachment;
 mod host_brigadier;
@@ -13192,6 +13193,9 @@ impl Host for StdHost {
         if let Some(value) = recipe_models::static_call(self, r, args) {
             return value;
         }
+        if let Some(value) = food_properties::static_call(r, args) {
+            return value;
+        }
         if let Some(value) = java_numbers::static_call(r, args) {
             return value;
         }
@@ -20763,6 +20767,29 @@ fn item_component_effect(descriptor: &str, args: &[Value]) -> SetterEffect {
             };
             SetterEffect::Writes {
                 writes: vec![(LORE_SETTING.into(), lore)],
+                unknown: 0,
+            }
+        }
+        // `component(DataComponents.FOOD, value)` / `component(DataComponents.CONSUMABLE, value)`:
+        // `null` removes the component (empty marker); any unmodelled non-null value overwrites
+        // earlier recorded food/consumable values with `?` so stale values never linger.
+        Some("minecraft:food") => {
+            let text = match value {
+                Some(Value::Ref(None)) => String::new(),
+                _ => food_properties::FOOD_UNKNOWN.to_owned(),
+            };
+            SetterEffect::Writes {
+                writes: vec![(food_properties::FOOD_SETTING.into(), text)],
+                unknown: 0,
+            }
+        }
+        Some("minecraft:consumable") => {
+            let text = match value {
+                Some(Value::Ref(None)) => String::new(),
+                _ => food_properties::CONSUMABLE_UNKNOWN.to_owned(),
+            };
+            SetterEffect::Writes {
+                writes: vec![(food_properties::CONSUMABLE_SETTING.into(), text)],
                 unknown: 0,
             }
         }
