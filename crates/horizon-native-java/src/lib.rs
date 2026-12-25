@@ -98,6 +98,7 @@ pub use dfu_codec::DfuCodecResult;
 mod dfu_either;
 mod dfu_pair;
 mod dfu_pair_ops;
+pub mod entity_builder;
 mod entity_registration;
 mod entrypoint_role;
 mod enum_collections;
@@ -5301,6 +5302,7 @@ pub struct StdHost {
     /// FML's `InterModComms` queues, shared with the other jars of a game (`neoforge_imc.rs`).
     imc: neoforge_imc::ImcHandle,
     entity_registration: entity_registration::State,
+    entity_builder: entity_builder::State,
     tool_material: tool_material::State,
     /// one table per host; a conflict between two jars' registrations is not detected
     fabric_block_api: fabric_block_api::State,
@@ -5690,6 +5692,7 @@ impl StdHost {
             brigadier: Default::default(),
             imc: neoforge_imc::ImcHandle::default(),
             entity_registration: entity_registration::State::default(),
+            entity_builder: entity_builder::State::default(),
             tool_material: tool_material::State::default(),
             fabric_block_api: fabric_block_api::State::default(),
             fabric_flammable: fabric_flammable::State::default(),
@@ -9217,6 +9220,7 @@ impl StdHost {
         if registry == "minecraft:entity_type" {
             let _ = self.entity_registration.register_entity_type(&value);
         }
+        self.entity_builder.note_registered(registry, &value);
         Some(match holder_return {
             Some(holder) => self.block_entity_holder(registry, &value).unwrap_or(holder),
             None => value,
@@ -12392,6 +12396,9 @@ impl Host for StdHost {
         {
             return value;
         }
+        if let Some(value) = entity_builder::static_field(&mut self.entity_builder, r, None) {
+            return value;
+        }
         self.record(r, None, &[]);
         // A codec constant of a class the selected Mixin plan targets may not
         // be vanilla's: counted, with a placeholder that names nothing
@@ -12818,20 +12825,30 @@ impl Host for StdHost {
             return fabric_version::parse_client(args, next_object).map(Ok);
         }
         let mut numbers = jar_object::Numbers::new(next_object);
-        let answer = match receiver {
-            None => entity_registration::static_call(
-                &mut self.entity_registration,
-                r,
-                args,
-                Some(&mut numbers),
-            ),
-            Some(receiver) => entity_registration::instance_call(
-                &mut self.entity_registration,
-                r,
-                receiver,
-                args,
-                Some(&mut numbers),
-            ),
+        let answer = if let Some(answer) =
+            self.entity_builder_allocating_call(r, receiver, args, &mut numbers)
+        {
+            Some(answer)
+        } else {
+            let answer = match receiver {
+                None => entity_registration::static_call(
+                    &mut self.entity_registration,
+                    r,
+                    args,
+                    Some(&mut numbers),
+                ),
+                Some(receiver) => entity_registration::instance_call(
+                    &mut self.entity_registration,
+                    r,
+                    receiver,
+                    args,
+                    Some(&mut numbers),
+                ),
+            };
+            if let Some(Ok(ref value)) = answer {
+                self.entity_builder_observe_registration_call(r, receiver, args, value);
+            }
+            answer
         };
         if let Some(class) = numbers.take_exhausted() {
             self.note_allocation_numbers_exhausted(&class);
@@ -12853,6 +12870,9 @@ impl Host for StdHost {
                     r,
                     Some(&mut numbers),
                 )
+            })
+            .or_else(|| {
+                entity_builder::static_field(&mut self.entity_builder, r, Some(&mut numbers))
             });
         if let Some(class) = numbers.take_exhausted() {
             self.note_allocation_numbers_exhausted(&class);
@@ -12870,7 +12890,10 @@ impl Host for StdHost {
             &mut self.entity_registration,
             owner,
             Some(&mut numbers),
-        );
+        )
+        .or_else(|| {
+            entity_builder::enum_values(&mut self.entity_builder, owner, Some(&mut numbers))
+        });
         if let Some(class) = numbers.take_exhausted() {
             self.note_allocation_numbers_exhausted(&class);
         }
@@ -13050,6 +13073,9 @@ impl Host for StdHost {
         }
         // No allocator on this path (`Host::allocating_call` has it): only what needs no new
         // object is answered.
+        if let Some(value) = self.entity_builder_static_call_no_alloc(r, args) {
+            return value;
+        }
         if let Some(value) =
             entity_registration::static_call(&mut self.entity_registration, r, args, None)
         {
@@ -14726,6 +14752,9 @@ impl Host for StdHost {
         if let Some(value) =
             tool_material::instance_call(&mut self.tool_material, r, receiver, args)
         {
+            return value;
+        }
+        if let Some(value) = self.entity_builder_instance_call_no_alloc(r, receiver, args) {
             return value;
         }
         if let Some(value) = entity_registration::instance_call(

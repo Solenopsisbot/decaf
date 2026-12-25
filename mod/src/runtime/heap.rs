@@ -586,6 +586,7 @@ impl StdHost {
         self.vec2.root_texts(out);
         self.tool_material.root_texts(out);
         self.entity_registration.root_texts(out);
+        self.entity_builder.root_texts(out);
         // Seeded `Level.random` handles kept per dimension (`level_sound.rs`).
         for held in self.level_sound.level_random_handles.values() {
             value(held, out);
@@ -953,7 +954,7 @@ fn heap_entries(heap: &JavaHeap, host: &StdHost) -> usize {
 }
 
 /// The tables [`heap_entries`] counts, by name.
-fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 26] {
+fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize); 27] {
     [
         ("fields", heap.fields.len()),
         ("arrays", heap.arrays.len()),
@@ -975,6 +976,7 @@ fn heap_entry_counts(heap: &JavaHeap, host: &StdHost) -> [(&'static str, usize);
             "entity_registration",
             host.entity_registration.entry_count(),
         ),
+        ("entity_builder", host.entity_builder.entry_count()),
         ("tool_material", host.tool_material.entry_count()),
         ("vec2", host.vec2.entry_count()),
         ("guava_tables", host.guava_tables.entry_count()),
@@ -2386,6 +2388,7 @@ pub(crate) fn collect(heap: &mut JavaHeap, host: &mut StdHost, extra: &[String])
         host.component_states.retain(|key, _| keep(key));
         host.map_entries.retain(keep);
         host.entity_registration.retain_keys(keep);
+        host.entity_builder.retain_keys(keep);
         host.tool_material.retain_keys(keep);
         host.vec2.retain_keys(keep);
         host.prune_keyed_tables(keep);
@@ -3792,6 +3795,7 @@ mod tests {
             "brigadier",
             "imc",
             "entity_registration",
+            "entity_builder",
             "tool_material",
             "fabric_block_api",
             "fabric_flammable",
