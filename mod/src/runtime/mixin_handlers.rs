@@ -752,6 +752,23 @@ const PUBLIC_FIELD_READS: &[(&str, &str, &str)] = &[
 
 const FIELD: &str = "java/lang/reflect/Field";
 
+/// Feed every policy constant of this module into the persistent selection cache key.
+pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
+    sink(b"mixin_handlers-v1");
+    sink(&(MAX_CLOSURE as u64).to_be_bytes());
+    sink(&(MAX_REFLECTIVE_CLOSURE as u64).to_be_bytes());
+    for &(owner, name, desc) in HARMLESS_REFLECTION {
+        sink(owner.as_bytes());
+        sink(name.as_bytes());
+        sink(desc.as_bytes());
+    }
+    for &(owner, name, desc) in PUBLIC_FIELD_READS {
+        sink(owner.as_bytes());
+        sink(name.as_bytes());
+        sink(desc.as_bytes());
+    }
+}
+
 fn public_field_read(callee: &crate::runtime::MethodRef) -> bool {
     PUBLIC_FIELD_READS
         .iter()

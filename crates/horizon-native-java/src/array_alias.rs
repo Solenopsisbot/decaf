@@ -69,6 +69,18 @@ const MAX_STEPS: usize = 200_000;
 /// The most rounds of the pack fixpoint: each adds at least one carrying member.
 const MAX_ROUNDS: usize = 64;
 
+/// Feed every policy constant of this module into the persistent selection cache key.
+pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
+    sink(b"array_alias-v1");
+    sink(&(MAX_STEPS as u64).to_be_bytes());
+    sink(&(MAX_ROUNDS as u64).to_be_bytes());
+    for &(owner, name, desc) in READERS {
+        sink(owner.as_bytes());
+        sink(name.as_bytes());
+        sink(desc.as_bytes());
+    }
+}
+
 /// One accessor method that hands out a game object's array.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArrayAccessor {
@@ -224,6 +236,11 @@ impl PackScan {
 
     pub fn classes_seen(&self) -> usize {
         self.seen
+    }
+
+    /// Whether every jar and class handed to this scan was read cleanly.
+    pub fn is_complete(&self) -> bool {
+        self.unread.is_none()
     }
 
     /// Whether nothing in the pack can store into the array `accessor` hands out (module docs).

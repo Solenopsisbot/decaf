@@ -24,10 +24,15 @@ pub(crate) fn field_id(field: &str) -> Option<String> {
 /// Whether `id` is one of 26.3's 1,286 block registry entries: the 878 the `Blocks` fields
 /// hold, plus the 408 [`COLLECTION_IDS`] no field holds.
 pub(crate) fn is_vanilla_id(id: &str) -> bool {
-    FIELDS
-        .iter()
-        .any(|field| field_id(field).as_deref() == Some(id))
-        || COLLECTION_IDS.lines().any(|line| line == id)
+    static IDS: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            FIELDS
+                .iter()
+                .filter_map(|field| field_id(field))
+                .chain(COLLECTION_IDS.lines().map(str::to_owned))
+                .collect()
+        });
+    IDS.contains(id)
 }
 
 /// The 408 registered 26.3 blocks no `public static final Block` of `Blocks` holds, sorted:

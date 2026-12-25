@@ -46,19 +46,28 @@ pub(crate) const LEVEL_DIMENSION_FIELDS: &[(&str, &str)] = &[
 /// `minecraft:dimension`.
 const CAPTURED_KEYS: &str = crate::runtime::vendored_resource_keys_26_3_tsv::VENDORED_DATA;
 
+type KeyRows =
+    std::collections::HashMap<(&'static str, &'static str), (&'static str, &'static str)>;
+
+/// [`CAPTURED_KEYS`] by `(owner, field)`: read on every worldgen key static a mod touches.
+static CAPTURED_KEY_FIELDS: std::sync::LazyLock<KeyRows> = std::sync::LazyLock::new(|| {
+    CAPTURED_KEYS
+        .lines()
+        .filter_map(|line| {
+            let mut row = line.split('\t');
+            Some(((row.next()?, row.next()?), (row.next()?, row.next()?)))
+        })
+        .collect()
+});
+
 fn captured_key(owner: &str, field: &str) -> Option<(&'static str, &'static str)> {
-    CAPTURED_KEYS.lines().find_map(|line| {
-        let mut row = line.split('\t');
-        (row.next()? == owner && row.next()? == field).then_some(())?;
-        Some((row.next()?, row.next()?))
-    })
+    CAPTURED_KEY_FIELDS.get(&(owner, field)).copied()
 }
 
 fn is_captured_key(registry: &str, location: &str) -> bool {
-    CAPTURED_KEYS.lines().any(|line| {
-        let mut row = line.split('\t').skip(2);
-        row.next() == Some(registry) && row.next() == Some(location)
-    })
+    static KEYS: std::sync::LazyLock<std::collections::HashSet<(&'static str, &'static str)>> =
+        std::sync::LazyLock::new(|| CAPTURED_KEY_FIELDS.values().copied().collect());
+    KEYS.contains(&(registry, location))
 }
 
 fn captured(name: &str) -> Option<&'static str> {

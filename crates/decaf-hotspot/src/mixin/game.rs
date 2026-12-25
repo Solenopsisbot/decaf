@@ -23,6 +23,14 @@
 //! (`horizon_native_java::Selection::judge_plugins`), when it passes the target to an
 //! overridable method. [`scan_pack`] reads the classes once for both, and only when one is asked.
 //!
+//! Warm launches reuse a settled [`Selection`] from `<cache>/game-mixins/<sha256>.bin` (unless
+//! `DECAF_GAME_MIXIN_CACHE=off`), keyed by the SHA-256 of the running binary, every captured table
+//! and gate policy constant (`Selection::feed_cache_schema`), whether the mod class loader is
+//! present, the content SHA-256 of every jar in `paths` in classpath order (`file_digest::cached`,
+//! with its racy-git rule), the weaver rows, the runtime selection and every loaded `MixinConfig`.
+//! Any absent manifest `Class-Path` sibling jars are re-checked on hit, and any corrupt or
+//! mismatched cache file is ignored and rebuilt.
+//!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
 //! earlier answers were given without it.
@@ -36,11 +44,15 @@ use horizon_native_java::{
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SERVICE: &str = "decaf/rt/mixin/impl/Service";
+const CACHE_MAGIC: &[u8; 8] = b"DCGC0002";
 
 /// Mark the selection unknown: every gated answer counts until [`install`].
 pub(crate) fn pend() -> Result<(), String> {
@@ -62,7 +74,27 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
             (context.selected_game_mixins(), context.mixin_configs())
         })
         .map_err(|e| format!("runtime selection: {e:?}"))?;
-        build(env, rows, &runtime, &configs, paths)
+        let loader_present = has_loader(env);
+        let classes = Classes::new(env);
+        let lookup = |name: &str| classes.get(name);
+        let cache = cache_root();
+        let (selection, _) = build_or_load(
+            &lookup,
+            || {
+                (
+                    classes.files.borrow().len(),
+                    classes.read_time.get(),
+                    classes.error.borrow_mut().take(),
+                )
+            },
+            loader_present,
+            rows,
+            &runtime,
+            &configs,
+            paths,
+            cache.as_deref(),
+        )?;
+        Ok(selection)
     })();
     let result = selection.and_then(|selection| {
         crate::bridge::try_with(|s| {
@@ -118,9 +150,42 @@ fn rows(summary: &Value) -> Result<Vec<SelectedRow>, String> {
     Ok(out)
 }
 
+/// Base directory for the persistent selection cache (`DECAF_CACHE_DIR` or
+/// `~/.cache/decaf/hotspot`), or `None` when `DECAF_GAME_MIXIN_CACHE=off`.
+fn cache_root() -> Option<PathBuf> {
+    if std::env::var_os("DECAF_GAME_MIXIN_CACHE").is_some_and(|v| v == "off") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("DECAF_CACHE_DIR") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/decaf/hotspot"))
+}
+
+fn has_loader(env: &mut JNIEnv) -> bool {
+    let present = env.with_local_frame(4, |env| {
+        let loader = env
+            .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
+            .l()?;
+        Ok::<_, jni::errors::Error>(!loader.is_null())
+    });
+    match present {
+        Ok(v) => v,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            false
+        }
+    }
+}
+
 /// The classes the summaries ask for, each read from the mods' jars ([`class_file`]) the first
-/// time it is asked for and kept for the rest of [`build`]. One pass over the selection then
-/// walks each Mixin's closure once. (Reading the closures round by round, rebuilding the
+/// time it is asked for and kept for the rest of [`build_or_load`]. One pass over the selection
+/// then walks each Mixin's closure once. (Reading the closures round by round, rebuilding the
 /// selection after each round, walked every pending closure again per round: 24 rounds, and
 /// `mixin_handlers::summarize`'s 4,096-entry cache is smaller than the 198 client's 4,290
 /// Mixins, so the client's `open_ms` went from 2.1 s to 38 s.)
@@ -145,7 +210,7 @@ impl<'e, 'j> Classes<'e, 'j> {
 
     /// `name` (internal), read on first use; `None` when no mod jar has it or its bytes cannot be
     /// read or parsed: the summaries that asked are then incomplete and their gates stay closed.
-    /// ([`class_file`] has no error of its own today; one would fail [`build`] through
+    /// ([`class_file`] has no error of its own today; one would fail [`build_or_load`] through
     /// [`Self::error`].)
     fn get(&self, name: &str) -> Option<&ClassFile> {
         if let Some(file) = self.files.borrow().get(name) {
@@ -177,48 +242,382 @@ impl<'e, 'j> Classes<'e, 'j> {
     }
 }
 
-/// Summarize `rows` and the `runtime` selection, reading every class the summaries ask for
-/// from the mods' own jars ([`class_file`]): the bytes real Fabric weaves and runs. Neither the
-/// session runtime's copy nor the loader's resource (both can be Decaf's shim rewrite). A
-/// class no mod jar has stays unresolved, and the gates on it stay closed. Then settle the two
-/// questions that need the whole pack (module docs), each Mixin's config plugins from `configs`.
-/// One line reports the work, for the launch timing.
-fn build(
-    env: &mut JNIEnv,
+/// Load a cached settled [`Selection`] when `cache_root` is enabled and every input matches,
+/// else build it fresh from `lookup` and `paths` and publish the cache entry atomically.
+/// Answers `(selection, cache_hit)`.
+#[allow(clippy::too_many_arguments)]
+fn build_or_load<'a>(
+    lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+    stats: impl FnOnce() -> (usize, std::time::Duration, Option<String>),
+    loader_present: bool,
     rows: Vec<SelectedRow>,
     runtime: &BTreeMap<String, BTreeSet<String>>,
     configs: &[MixinConfig],
     paths: &[String],
-) -> Result<Selection, String> {
+    cache_root: Option<&Path>,
+) -> Result<(Selection, bool), String> {
     let started = std::time::Instant::now();
-    let classes = Classes::new(env);
-    let lookup = |name: &str| classes.get(name);
-    let mut selection = Selection::build(rows, runtime, &lookup);
-    eprintln!(
-        "decaf: game mixin gate: {} mixins summarized from {} classes, {} ms ({} ms reading)",
-        selection.mixin_count(),
-        classes.files.borrow().len(),
-        started.elapsed().as_millis(),
-        classes.read_time.get().as_millis()
-    );
+    let cache_state = cache_root.and_then(|root| {
+        let digests_dir = root.join("file-digests");
+        let cache_dir = root.join("game-mixins");
+        let key = compute_cache_key(&digests_dir, loader_present, &rows, runtime, configs, paths)?;
+        Some((cache_dir, key))
+    });
+    let key_ms = started.elapsed().as_millis();
+    if let Some((cache_dir, key)) = &cache_state {
+        let load_started = std::time::Instant::now();
+        if let Some((selection, edits)) = load_cached(cache_dir, key, paths) {
+            eprintln!(
+                "decaf: game mixin gate: cache hit ({} mixins, {} ms: key {} ms, load {} ms)",
+                selection.mixin_count(),
+                started.elapsed().as_millis(),
+                key_ms,
+                load_started.elapsed().as_millis()
+            );
+            report_plugins(&edits);
+            return Ok((selection, true));
+        }
+    }
+
+    let build_started = std::time::Instant::now();
+    let mut selection = Selection::build(rows, runtime, lookup);
     let accessors = selection.array_accessors();
-    let plugins = selection.plugin_configs(configs, &lookup);
-    let scan = scan_pack(&accessors, &plugins, paths);
+    let plugins = selection.plugin_configs(configs, lookup);
+    let (scan, absent_class_paths) = scan_pack(&accessors, &plugins, paths, cache_state.is_some());
     if !accessors.is_empty() {
         report_arrays(&mut selection, &accessors, &scan);
     }
-    report_plugins(&selection.judge_plugins(&plugins, &lookup, &scan));
-    if let Some(error) = classes.error.borrow_mut().take() {
+    let edits = selection.judge_plugins(&plugins, lookup, &scan);
+    report_plugins(&edits);
+    let (classes_read, read_time, error) = stats();
+    eprintln!(
+        "decaf: game mixin gate: {} mixins summarized from {} classes, {} ms ({} ms reading)",
+        selection.mixin_count(),
+        classes_read,
+        build_started.elapsed().as_millis(),
+        read_time.as_millis()
+    );
+    if let Some(error) = error {
         return Err(error);
     }
-    Ok(selection)
+    if let Some((cache_dir, key)) = &cache_state
+        && scan.is_complete()
+        && let Some(absent) = absent_class_paths
+    {
+        let _ = store_cached(cache_dir, key, &absent, &edits, &selection);
+    }
+    Ok((selection, false))
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hash_field(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
+fn hash_opt_str(h: &mut Sha256, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            hash_field(h, &[1]);
+            hash_field(h, s.as_bytes());
+        }
+        None => hash_field(h, &[0]),
+    }
+}
+
+fn hash_opt_i32(h: &mut Sha256, v: Option<i32>) {
+    match v {
+        Some(v) => {
+            hash_field(h, &[1]);
+            hash_field(h, &v.to_be_bytes());
+        }
+        None => hash_field(h, &[0]),
+    }
+}
+
+/// Content SHA-256 of every jar in `paths`, in exact classpath order, using
+/// [`crate::file_digest::cached`] across worker threads.
+fn hash_paths(digests_dir: &Path, paths: &[String]) -> Option<Vec<[u8; 32]>> {
+    if paths.is_empty() {
+        return Some(Vec::new());
+    }
+    let workers = crate::loader::fabric::resolve_worker_count(paths.len());
+    if workers <= 1 || paths.len() < 4 {
+        return paths
+            .iter()
+            .map(|p| crate::file_digest::cached(digests_dir, Path::new(p)).ok())
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<[u8; 32]>>> = (0..paths.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let worker = || {
+        while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(path) = paths.get(idx) else {
+                break;
+            };
+            match crate::file_digest::cached(digests_dir, Path::new(path)) {
+                Ok(digest) => {
+                    *results[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(digest);
+                }
+                Err(_) => {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let _ = std::thread::Builder::new()
+                .name("decaf-mixin-hash".into())
+                .spawn_scoped(scope, worker);
+        }
+        worker();
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().ok().flatten())
+        .collect()
+}
+
+/// Cryptographic key covering every input that determines a launch's settled [`Selection`]:
+/// binary digest, gate schema/captured tables, loader presence, ordered jar SHA-256 digests,
+/// weaver rows, runtime selection, and loaded Mixin configs.
+fn compute_cache_key(
+    digests_dir: &Path,
+    loader_present: bool,
+    rows: &[SelectedRow],
+    runtime: &BTreeMap<String, BTreeSet<String>>,
+    configs: &[MixinConfig],
+    paths: &[String],
+) -> Option<[u8; 32]> {
+    std::fs::create_dir_all(digests_dir).ok()?;
+    let exe = std::env::current_exe().ok()?;
+    let exe_digest = crate::file_digest::cached(digests_dir, &exe).ok()?;
+    let jar_digests = hash_paths(digests_dir, paths)?;
+
+    let mut h = Sha256::new();
+    hash_field(&mut h, b"decaf-game-mixin-cache-v1");
+    hash_field(&mut h, &exe_digest);
+    Selection::feed_cache_schema(|chunk| hash_field(&mut h, chunk));
+    hash_field(&mut h, &[u8::from(loader_present)]);
+
+    hash_field(&mut h, &(jar_digests.len() as u64).to_be_bytes());
+    for digest in &jar_digests {
+        hash_field(&mut h, digest);
+    }
+
+    hash_field(&mut h, &(rows.len() as u64).to_be_bytes());
+    for row in rows {
+        hash_field(&mut h, row.mod_id.as_bytes());
+        hash_field(&mut h, row.mixin.as_bytes());
+        hash_field(&mut h, &(row.targets.len() as u64).to_be_bytes());
+        for target in &row.targets {
+            hash_field(&mut h, target.as_bytes());
+        }
+    }
+
+    hash_field(&mut h, &(runtime.len() as u64).to_be_bytes());
+    for (mixin, targets) in runtime {
+        hash_field(&mut h, mixin.as_bytes());
+        hash_field(&mut h, &(targets.len() as u64).to_be_bytes());
+        for target in targets {
+            hash_field(&mut h, target.as_bytes());
+        }
+    }
+
+    hash_field(&mut h, &(configs.len() as u64).to_be_bytes());
+    for cfg in configs {
+        hash_field(&mut h, cfg.path.as_bytes());
+        hash_opt_str(&mut h, cfg.package.as_deref());
+        for list in [&cfg.mixins, &cfg.client, &cfg.server] {
+            hash_field(&mut h, &(list.len() as u64).to_be_bytes());
+            for item in list {
+                hash_field(&mut h, item.as_bytes());
+            }
+        }
+        hash_field(&mut h, &[u8::from(cfg.required)]);
+        hash_opt_i32(&mut h, cfg.priority);
+        hash_opt_i32(&mut h, cfg.mixin_priority);
+        hash_opt_str(&mut h, cfg.plugin.as_deref());
+        hash_opt_str(&mut h, cfg.refmap.as_deref());
+    }
+
+    Some(h.finalize().into())
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_u32(out, u32::try_from(s.len()).expect("string overflow"));
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        read_slice(bytes, pos, 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let len = usize::try_from(read_u32(bytes, pos)?).ok()?;
+    let raw = read_slice(bytes, pos, len)?;
+    std::str::from_utf8(raw).ok().map(str::to_owned)
+}
+
+fn load_cached(
+    cache_dir: &Path,
+    key: &[u8; 32],
+    paths: &[String],
+) -> Option<(Selection, Vec<PluginEdit>)> {
+    let path = cache_dir.join(format!("{}.bin", hex_digest(key)));
+    let bytes = std::fs::read(path).ok()?;
+    // Minimum size: magic(8) + key(32) + absent_len(4) + edits_len(4) + payload_len(4) + sha256(32)
+    if bytes.len() < 84 || &bytes[..8] != CACHE_MAGIC {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - 32];
+    let checksum = &bytes[bytes.len() - 32..];
+    if Sha256::digest(body).as_slice() != checksum {
+        return None;
+    }
+    if &body[8..40] != key {
+        return None;
+    }
+    let mut pos = 40;
+    let absent_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
+    if absent_len > body.len().saturating_sub(pos) / 8 {
+        return None;
+    }
+    for _ in 0..absent_len {
+        let jar_idx = usize::try_from(read_u32(body, &mut pos)?).ok()?;
+        let entry = read_str(body, &mut pos)?;
+        let jar_path = paths.get(jar_idx)?;
+        if entry.contains(':') || entry.contains('%') {
+            return None;
+        }
+        let target = Path::new(jar_path).with_file_name(&entry);
+        if target.exists() && !paths.iter().any(|p| Path::new(p) == target) {
+            return None;
+        }
+    }
+    let edits_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
+    if edits_len > body.len().saturating_sub(pos) / 13 {
+        return None;
+    }
+    let mut edits = Vec::with_capacity(edits_len);
+    for _ in 0..edits_len {
+        let has_plugin = read_slice(body, &mut pos, 1)?[0];
+        let plugin = match has_plugin {
+            0 => None,
+            1 => Some(read_str(body, &mut pos)?),
+            _ => return None,
+        };
+        let mixin = read_str(body, &mut pos)?;
+        let target = read_str(body, &mut pos)?;
+        let why = read_str(body, &mut pos)?;
+        edits.push(PluginEdit {
+            plugin,
+            mixin,
+            target,
+            why,
+        });
+    }
+    let payload_len = usize::try_from(read_u32(body, &mut pos)?).ok()?;
+    let payload = read_slice(body, &mut pos, payload_len)?;
+    if pos != body.len() {
+        return None;
+    }
+    let selection = Selection::from_bytes(payload)?;
+    Some((selection, edits))
+}
+
+fn store_cached(
+    cache_dir: &Path,
+    key: &[u8; 32],
+    absent_class_paths: &[(u32, String)],
+    edits: &[PluginEdit],
+    selection: &Selection,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(cache_dir)?;
+    let payload = selection.to_bytes();
+    let mut buf = Vec::with_capacity(84 + payload.len());
+    buf.extend_from_slice(CACHE_MAGIC);
+    buf.extend_from_slice(key);
+    put_u32(
+        &mut buf,
+        u32::try_from(absent_class_paths.len()).map_err(std::io::Error::other)?,
+    );
+    for (jar_idx, entry) in absent_class_paths {
+        put_u32(&mut buf, *jar_idx);
+        put_str(&mut buf, entry);
+    }
+    put_u32(
+        &mut buf,
+        u32::try_from(edits.len()).map_err(std::io::Error::other)?,
+    );
+    for edit in edits {
+        match &edit.plugin {
+            Some(plugin) => {
+                buf.push(1);
+                put_str(&mut buf, plugin);
+            }
+            None => buf.push(0),
+        }
+        put_str(&mut buf, &edit.mixin);
+        put_str(&mut buf, &edit.target);
+        put_str(&mut buf, &edit.why);
+    }
+    put_u32(
+        &mut buf,
+        u32::try_from(payload.len()).map_err(std::io::Error::other)?,
+    );
+    buf.extend_from_slice(&payload);
+    let checksum = Sha256::digest(&buf);
+    buf.extend_from_slice(&checksum);
+
+    let dest = cache_dir.join(format!("{}.bin", hex_digest(key)));
+    let mut stage = tempfile::NamedTempFile::new_in(cache_dir)?;
+    stage.write_all(&buf)?;
+    stage.persist(dest).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Every class of every jar in `paths` that can name an array one of `accessors` hands out or a
 /// method the `plugins` pass a target to: the jars the loader reads mod classes from, Fabric
 /// API's and the libraries' included, so no package is left out. Reads nothing when neither
-/// asks. One line reports the work.
-fn scan_pack(accessors: &[ArrayAccessor], plugins: &PluginConfigs, paths: &[String]) -> PackScan {
+/// asks (unless `need_manifests` asks for absent `Class-Path` tokens for caching). One line
+/// reports the work.
+fn scan_pack(
+    accessors: &[ArrayAccessor],
+    plugins: &PluginConfigs,
+    paths: &[String],
+    need_manifests: bool,
+) -> (PackScan, Option<Vec<(u32, String)>>) {
     let started = std::time::Instant::now();
     let arrays: BTreeSet<String> = accessors
         .iter()
@@ -226,18 +625,48 @@ fn scan_pack(accessors: &[ArrayAccessor], plugins: &PluginConfigs, paths: &[Stri
         .collect();
     let empty = || PackScan::new(arrays.iter().cloned()).watch(plugins.watched());
     if accessors.is_empty() && plugins.watched().next().is_none() {
-        return empty();
+        let absent = need_manifests
+            .then(|| collect_absent_class_paths(paths))
+            .flatten();
+        return (empty(), absent);
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let whole = std::sync::Mutex::new(empty());
+    let absent_all = std::sync::Mutex::new(Some(Vec::<(u32, String)>::new()));
     let worker = || {
         let mut scan = empty();
-        while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            if let Err(error) = scan_jar(&mut scan, path, paths) {
-                scan.fail(format!("{path}: {error}"));
+        let mut local_absent = Vec::new();
+        let mut cacheable = true;
+        while let Some(path) = {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            paths.get(idx).map(|p| (idx, p))
+        } {
+            let (idx, path) = path;
+            match scan_jar(&mut scan, path, paths) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if entry.contains(':') || entry.contains('%') {
+                            cacheable = false;
+                        } else if let Ok(i) = u32::try_from(idx) {
+                            local_absent.push((i, entry));
+                        } else {
+                            cacheable = false;
+                        }
+                    }
+                }
+                Err(error) => {
+                    cacheable = false;
+                    scan.fail(format!("{path}: {error}"));
+                }
             }
         }
         whole.lock().unwrap_or_else(|p| p.into_inner()).merge(scan);
+        let mut guard = absent_all.lock().unwrap_or_else(|p| p.into_inner());
+        if !cacheable {
+            *guard = None;
+        } else if let Some(all) = guard.as_mut() {
+            all.extend(local_absent);
+        }
     };
     std::thread::scope(|scope| {
         for _ in 1..crate::loader::fabric::resolve_worker_count(paths.len()) {
@@ -251,12 +680,106 @@ fn scan_pack(accessors: &[ArrayAccessor], plugins: &PluginConfigs, paths: &[Stri
         worker();
     });
     let whole = whole.into_inner().unwrap_or_else(|p| p.into_inner());
+    let mut absent = absent_all.into_inner().unwrap_or_else(|p| p.into_inner());
+    if !whole.is_complete() {
+        absent = None;
+    } else if let Some(list) = absent.as_mut() {
+        list.sort();
+        list.dedup();
+    }
     eprintln!(
         "decaf: game mixin gate: {} classes scanned, {} ms",
         whole.classes_seen(),
         started.elapsed().as_millis()
     );
-    whole
+    (whole, absent)
+}
+
+/// Read only `META-INF/MANIFEST.MF` from every jar in `paths` when full class scanning was not
+/// needed, collecting absent `Class-Path` entries for cache validation. Returns `None` if any
+/// jar fails to read or names an existing sibling jar outside `paths` (uncacheable).
+fn collect_absent_class_paths(paths: &[String]) -> Option<Vec<(u32, String)>> {
+    use std::io::Read as _;
+    let per_jar = |idx: usize| -> Option<Vec<(u32, String)>> {
+        let path = &paths[idx];
+        let jar_idx = u32::try_from(idx).ok()?;
+        let file = std::fs::File::open(path).ok()?;
+        let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+        let mut manifest_indices = Vec::new();
+        for i in 0..jar.len() {
+            let name = jar.name_for_index(i)?.ok()?;
+            if name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+                manifest_indices.push(i);
+            }
+        }
+        let mut absent = Vec::new();
+        let mut bytes = Vec::new();
+        for i in manifest_indices {
+            bytes.clear();
+            let mut entry = jar.by_index(i).ok()?;
+            entry.read_to_end(&mut bytes).ok()?;
+            for other in class_path(&bytes) {
+                if other.contains(':') || other.contains('%') {
+                    return None;
+                }
+                let target = Path::new(path).with_file_name(&other);
+                if target.exists() {
+                    if !paths.iter().any(|p| Path::new(p) == target) {
+                        return None;
+                    }
+                } else {
+                    absent.push((jar_idx, other));
+                }
+            }
+        }
+        Some(absent)
+    };
+    let workers = crate::loader::fabric::resolve_worker_count(paths.len());
+    let mut out = Vec::new();
+    if workers <= 1 || paths.len() < 4 {
+        for idx in 0..paths.len() {
+            out.extend(per_jar(idx)?);
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let merged = std::sync::Mutex::new(Vec::new());
+        let worker = || {
+            let mut local = Vec::new();
+            while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= paths.len() {
+                    break;
+                }
+                match per_jar(idx) {
+                    Some(items) => local.extend(items),
+                    None => {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            merged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(local);
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new()
+                    .name("decaf-manifests".into())
+                    .spawn_scoped(scope, worker);
+            }
+            worker();
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        out = merged.into_inner().unwrap_or_else(|p| p.into_inner());
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
 }
 
 /// Prove that nothing in the launch stores into the arrays the selected state-graph accessors
@@ -298,12 +821,14 @@ fn report_plugins(edits: &[PluginEdit]) {
 
 /// Add every class of the jar at `path` to `scan`. A jar its manifest's `Class-Path` names is one
 /// the loader also reads classes from (`JarIndex`): one that exists and is not in `paths` is an
-/// error, since nothing scans it.
-fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<(), String> {
+/// error, since nothing scans it. Returns the absent `Class-Path` tokens declared in this jar's
+/// manifest for cache validation.
+fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<Vec<String>, String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
+    let mut absent = Vec::new();
     for index in 0..jar.len() {
         let mut entry = jar.by_index(index).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
@@ -311,9 +836,16 @@ fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<(), Str
             bytes.clear();
             entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
             for other in class_path(&bytes) {
-                let other = std::path::Path::new(path).with_file_name(&other);
-                if other.exists() && !paths.iter().any(|p| std::path::Path::new(p) == other) {
-                    return Err(format!("class path jar {} is not scanned", other.display()));
+                let target = std::path::Path::new(path).with_file_name(&other);
+                if target.exists() {
+                    if !paths.iter().any(|p| std::path::Path::new(p) == target) {
+                        return Err(format!(
+                            "class path jar {} is not scanned",
+                            target.display()
+                        ));
+                    }
+                } else {
+                    absent.push(other);
                 }
             }
             continue;
@@ -325,7 +857,7 @@ fn scan_jar(scan: &mut PackScan, path: &str, paths: &[String]) -> Result<(), Str
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         scan.add(&name, &bytes);
     }
-    Ok(())
+    Ok(absent)
 }
 
 /// The entries of a manifest's `Class-Path`, its continuation lines joined (JAR File
@@ -406,9 +938,168 @@ fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String>
 
 #[cfg(test)]
 mod tests {
-    use super::{class_path, rows, scan_jar};
-    use horizon_native_java::PackScan;
+    use super::{build_or_load, class_path, rows, scan_jar};
+    use horizon_native_java::{
+        ClassFile, GameMixins, Host, MethodRef, MixinConfig, PackScan, SelectedRow, StdHost, Value,
+    };
     use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const PROPS: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+    const STATE_HOLDER: &str = "net/minecraft/world/level/block/state/StateHolder";
+    const BASE_TARGET: &str = "net/minecraft/world/level/block/Block";
+
+    /// Locate JDK `javac` so cache tests compile real Mixin/plugin classes into jars.
+    fn find_javac() -> Option<PathBuf> {
+        if let Some(home) = std::env::var_os("JAVA_HOME") {
+            let p = PathBuf::from(home).join("bin/javac");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(home) = java_locator::locate_java_home() {
+            let p = PathBuf::from(home).join("bin/javac");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| PathBuf::from("javac"))
+    }
+
+    const MIXIN_STUBS: &[(&str, &str)] = &[
+        (
+            "org/spongepowered/asm/mixin/Mixin.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/Shadow.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Shadow {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/Unique.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Unique {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/gen/Accessor.java",
+            "package org.spongepowered.asm.mixin.gen; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Accessor { String value() default \"\"; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/At.java",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface At { String value(); String target() default \"\"; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/Inject.java",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method() default {}; At[] at() default {}; boolean cancellable() default false; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
+            "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo {}",
+        ),
+        (
+            "org/objectweb/asm/tree/ClassNode.java",
+            "package org.objectweb.asm.tree; import java.util.*; public class ClassNode { public String name; public List<Object> methods; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/extensibility/IMixinInfo.java",
+            "package org.spongepowered.asm.mixin.extensibility; public interface IMixinInfo {}",
+        ),
+        (
+            "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin.java",
+            "package org.spongepowered.asm.mixin.extensibility; public interface IMixinConfigPlugin { default void preApply(String t, org.objectweb.asm.tree.ClassNode n, String m, IMixinInfo i) {} default void postApply(String t, org.objectweb.asm.tree.ClassNode n, String m, IMixinInfo i) {} }",
+        ),
+        (
+            "net/minecraft/world/level/block/state/properties/Property.java",
+            "package net.minecraft.world.level.block.state.properties; public class Property {}",
+        ),
+    ];
+
+    fn compile_classes(sources: &[(&str, &str)]) -> Option<BTreeMap<String, Vec<u8>>> {
+        let javac = find_javac()?;
+        let tmp = tempfile::tempdir().ok()?;
+        let src = tmp.path().join("src");
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&src).ok()?;
+        std::fs::create_dir_all(&out).ok()?;
+        let mut files = Vec::new();
+        for &(rel, body) in MIXIN_STUBS.iter().chain(sources.iter()) {
+            let path = src.join(rel);
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            std::fs::write(&path, body).ok()?;
+            files.push(path);
+        }
+        let status = std::process::Command::new(javac)
+            .arg("-d")
+            .arg(&out)
+            .args(&files)
+            .status()
+            .ok()?;
+        assert!(
+            status.success(),
+            "javac failed compiling cache test fixture"
+        );
+        let mut classes = BTreeMap::new();
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("class") {
+                    let rel = p.strip_prefix(root).unwrap().to_str().unwrap();
+                    let name = rel.strip_suffix(".class").unwrap().replace('\\', "/");
+                    out.insert(name, std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        walk(&out, &out, &mut classes);
+        Some(classes)
+    }
+
+    fn write_jar(path: &Path, manifest: Option<&str>, classes: &BTreeMap<String, Vec<u8>>) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        if let Some(m) = manifest {
+            zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+            zip.write_all(m.as_bytes()).unwrap();
+        }
+        for (name, bytes) in classes {
+            if name.starts_with("demo/") {
+                zip.start_file(format!("{name}.class"), opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn parse_demo_classes(raw: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, ClassFile> {
+        raw.iter()
+            .filter(|(name, _)| name.starts_with("demo/"))
+            .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+            .collect()
+    }
+
+    fn demo_config(package: &str, plugin: Option<&str>) -> MixinConfig {
+        MixinConfig {
+            path: "demo.mixins.json".into(),
+            package: Some(package.into()),
+            mixins: Vec::new(),
+            client: Vec::new(),
+            server: Vec::new(),
+            required: false,
+            priority: None,
+            mixin_priority: None,
+            plugin: plugin.map(str::to_owned),
+            refmap: None,
+        }
+    }
 
     /// Every `*_26_3` table and pinned reach the host's gated answers read describes one game
     /// version. Launching another needs them recaptured (`CAPTURED_GAME_VERSION`'s docs).
@@ -431,7 +1122,6 @@ mod tests {
     /// Most names are a build's leftovers with no file behind them.
     #[test]
     fn a_class_path_jar_nothing_scans_is_an_error() {
-        use std::io::Write as _;
         let dir = std::env::temp_dir().join(format!("decaf-class-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mod.jar");
@@ -448,12 +1138,15 @@ mod tests {
         let helper = dir.join("helper.jar");
         let scan = |paths: &[String]| scan_jar(&mut PackScan::new([]), &path, paths);
         let _ = std::fs::remove_file(&helper);
-        assert_eq!(scan(std::slice::from_ref(&path)), Ok(()));
+        assert_eq!(
+            scan(std::slice::from_ref(&path)),
+            Ok(vec!["gone.jar".into(), "helper.jar".into()])
+        );
         std::fs::write(&helper, b"").unwrap();
         let error = scan(std::slice::from_ref(&path)).unwrap_err();
         assert!(error.contains("helper.jar is not scanned"), "{error}");
         let both = [path.clone(), helper.to_str().unwrap().to_owned()];
-        assert_eq!(scan(&both), Ok(()));
+        assert_eq!(scan(&both), Ok(vec!["gone.jar".into()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -478,5 +1171,422 @@ mod tests {
         );
         assert!(rows(&json!({})).unwrap().is_empty());
         assert!(rows(&json!({"filtered_game_mixins": {"m": ["x"]}})).is_err());
+    }
+
+    /// Warm launches hit the disk cache without reading any Mixin classes or scanning jars, and
+    /// produce identical gate decisions across builder setters, class checks, pack map, and
+    /// proved array accessors.
+    #[test]
+    fn warm_cache_hits_with_identical_gate_decisions() {
+        let Some(raw) = compile_classes(&[
+            (
+                "demo/mixin/PropsMixin.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Unique public int demo$tag() { return 1; } }",
+            ),
+            (
+                "demo/mixin/StateAccess.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.gen.*; import net.minecraft.world.level.block.state.properties.Property; @Mixin(targets = \"net.minecraft.world.level.block.state.StateHolder\") public interface StateAccess { @Accessor(\"propertyKeys\") Property[] demo$keys(); }",
+            ),
+            (
+                "demo/ReadOnlyPlugin.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class ReadOnlyPlugin implements IMixinConfigPlugin { public void postApply(String t, ClassNode n, String m, IMixinInfo i) { if (n != null) System.out.println(n.name); } }",
+            ),
+        ]) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mod.jar");
+        let cache = tmp.path().join("cache");
+        write_jar(&jar, Some("Manifest-Version: 1.0\n"), &raw);
+        let parsed = parse_demo_classes(&raw);
+        let paths = vec![jar.to_str().unwrap().to_owned()];
+        let selected_rows = vec![
+            SelectedRow {
+                mod_id: "demo".into(),
+                mixin: "demo/mixin/PropsMixin".into(),
+                targets: vec![PROPS.into()],
+            },
+            SelectedRow {
+                mod_id: "demo".into(),
+                mixin: "demo/mixin/StateAccess".into(),
+                targets: vec![STATE_HOLDER.into()],
+            },
+        ];
+        let runtime = BTreeMap::new();
+        let configs = vec![demo_config("demo.mixin", Some("demo.ReadOnlyPlugin"))];
+
+        // Cold build: misses cache, summarizes classes, scans jars, and writes the cache file.
+        let cold_reads = std::cell::Cell::new(0usize);
+        let lookup = |name: &str| {
+            cold_reads.set(cold_reads.get() + 1);
+            parsed.get(name)
+        };
+        let (cold, cold_hit) = build_or_load(
+            &lookup,
+            || (cold_reads.get(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!cold_hit);
+        assert!(cold_reads.get() > 0);
+        assert_eq!(
+            std::fs::read_dir(cache.join("game-mixins"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // Warm build: panicking lookup proves zero class reads happen on a cache hit.
+        let panic_lookup = |name: &str| -> Option<&ClassFile> {
+            panic!("warm cache hit must not read class {name}");
+        };
+        let (warm, warm_hit) = build_or_load(
+            &panic_lookup,
+            || (0, Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(warm_hit);
+        assert_eq!(warm.mixin_count(), cold.mixin_count());
+        assert_eq!(warm.to_bytes(), cold.to_bytes());
+
+        let mut host_cold = StdHost::new();
+        host_cold.install_game_mixins(GameMixins::Selected(Arc::new(cold)));
+        let mut host_warm = StdHost::new();
+        host_warm.install_game_mixins(GameMixins::Selected(Arc::new(warm)));
+
+        let strength = MethodRef {
+            owner: PROPS.into(),
+            name: "strength".into(),
+            descriptor: format!("(F)L{PROPS};"),
+        };
+        assert!(host_cold.game_builder_exact(&strength));
+        assert_eq!(
+            host_warm.game_builder_exact(&strength),
+            host_cold.game_builder_exact(&strength)
+        );
+        assert_eq!(
+            host_warm.game_class_exact(PROPS),
+            host_cold.game_class_exact(PROPS)
+        );
+        assert_eq!(
+            host_warm.game_class_statics_exact(PROPS),
+            host_cold.game_class_statics_exact(PROPS)
+        );
+        assert_eq!(
+            host_warm.game_class_statics_exact(STATE_HOLDER),
+            host_cold.game_class_statics_exact(STATE_HOLDER)
+        );
+        assert!(!host_warm.note_game_mixin_rows(&selected_rows));
+    }
+
+    /// Modifying a jar's Mixin or config plugin on disk invalidates the cache immediately and
+    /// flips the host gate to refuse/count the affected builder call or target class.
+    #[test]
+    fn modifying_a_jar_or_mixin_invalidates_cache_and_counts_properly() {
+        let Some(benign_raw) = compile_classes(&[
+            (
+                "demo/mixin/PropsMixin.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Unique public int demo$tag() { return 1; } }",
+            ),
+            (
+                "demo/Plugin.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class Plugin implements IMixinConfigPlugin { public void postApply(String t, ClassNode n, String m, IMixinInfo i) {} }",
+            ),
+        ]) else {
+            return;
+        };
+        let Some(hooked_mixin_raw) = compile_classes(&[
+            (
+                "demo/mixin/PropsMixin.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Inject(method = \"explosionResistance\", at = @At(\"HEAD\"), cancellable = true) private void hook(CallbackInfo ci) {} }",
+            ),
+            (
+                "demo/Plugin.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class Plugin implements IMixinConfigPlugin { public void postApply(String t, ClassNode n, String m, IMixinInfo i) {} }",
+            ),
+        ]) else {
+            return;
+        };
+        let Some(mutating_plugin_raw) = compile_classes(&[
+            (
+                "demo/mixin/PropsMixin.java",
+                "package demo.mixin; import org.spongepowered.asm.mixin.*; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Unique public int demo$tag() { return 1; } }",
+            ),
+            (
+                "demo/Plugin.java",
+                "package demo; import org.objectweb.asm.tree.ClassNode; import org.spongepowered.asm.mixin.extensibility.*; public class Plugin implements IMixinConfigPlugin { public void postApply(String t, ClassNode n, String m, IMixinInfo i) { n.methods.clear(); } }",
+            ),
+        ]) else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mod.jar");
+        let cache = tmp.path().join("cache");
+        let paths = vec![jar.to_str().unwrap().to_owned()];
+        let selected_rows = vec![SelectedRow {
+            mod_id: "demo".into(),
+            mixin: "demo/mixin/PropsMixin".into(),
+            targets: vec![PROPS.into()],
+        }];
+        let runtime = BTreeMap::new();
+        let configs = vec![demo_config("demo.mixin", Some("demo.Plugin"))];
+        let strength = MethodRef {
+            owner: PROPS.into(),
+            name: "strength".into(),
+            descriptor: format!("(F)L{PROPS};"),
+        };
+        let of_factory = MethodRef {
+            owner: PROPS.into(),
+            name: "of".into(),
+            descriptor: format!("()L{PROPS};"),
+        };
+
+        // Phase 1: benign jar -> cold miss, then warm hit; strength(F) answers uncounted.
+        write_jar(&jar, Some("Manifest-Version: 1.0\n"), &benign_raw);
+        let benign = parse_demo_classes(&benign_raw);
+        let (_, hit1) = build_or_load(
+            &|name| benign.get(name),
+            || (benign.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit1);
+        let (sel_warm, hit2) = build_or_load(
+            &|name| panic!("unexpected read of {name} on warm hit"),
+            || (0, Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit2);
+        let mut host = StdHost::new();
+        host.install_game_mixins(GameMixins::Selected(Arc::new(sel_warm)));
+        assert!(host.game_builder_exact(&strength));
+        let builder = host.invoke(&of_factory, &[]).unwrap();
+        let before = host.unknown_host_call_count();
+        host.invoke_instance(&strength, &builder, &[Value::Float(2.0)])
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), before);
+
+        // Phase 2: overwrite the jar with a Mixin hooking `explosionResistance` (nested under
+        // `strength(F)`). Must invalidate the cache and count `strength(F)`.
+        write_jar(&jar, Some("Manifest-Version: 1.0\n"), &hooked_mixin_raw);
+        let hooked = parse_demo_classes(&hooked_mixin_raw);
+        let (sel_hooked, hit3) = build_or_load(
+            &|name| hooked.get(name),
+            || (hooked.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit3, "modified Mixin jar must invalidate cache");
+        let mut host_hooked = StdHost::new();
+        host_hooked.install_game_mixins(GameMixins::Selected(Arc::new(sel_hooked)));
+        assert!(!host_hooked.game_builder_exact(&strength));
+        let builder = host_hooked.invoke(&of_factory, &[]).unwrap();
+        let before = host_hooked.unknown_host_call_count();
+        host_hooked
+            .invoke_instance(&strength, &builder, &[Value::Float(2.0)])
+            .unwrap();
+        assert_eq!(host_hooked.unknown_host_call_count(), before + 1);
+
+        // Phase 3: overwrite the jar with a mutating config plugin (`postApply` clears methods).
+        // Must invalidate the cache and mark the target opaque so even `of()` counts.
+        write_jar(&jar, Some("Manifest-Version: 1.0\n"), &mutating_plugin_raw);
+        let mutating = parse_demo_classes(&mutating_plugin_raw);
+        let (sel_plugin, hit4) = build_or_load(
+            &|name| mutating.get(name),
+            || (mutating.len(), Duration::ZERO, None),
+            true,
+            selected_rows,
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit4, "modified config plugin jar must invalidate cache");
+        let mut host_plugin = StdHost::new();
+        host_plugin.install_game_mixins(GameMixins::Selected(Arc::new(sel_plugin)));
+        assert!(!host_plugin.game_class_exact(PROPS));
+        assert!(!host_plugin.game_builder_exact(&of_factory));
+        let before = host_plugin.unknown_host_call_count();
+        host_plugin.invoke(&of_factory, &[]).unwrap();
+        assert_eq!(host_plugin.unknown_host_call_count(), before + 1);
+    }
+
+    /// A sibling jar named in `META-INF/MANIFEST.MF`'s `Class-Path` appearing on disk invalidates
+    /// the cache even though the mod jar's bytes never changed; a corrupted cache file falls back
+    /// to a fresh build cleanly; changing inputs or jar order misses cleanly.
+    #[test]
+    fn manifest_class_path_corrupt_cache_and_input_changes_invalidate_cleanly() {
+        let Some(raw) = compile_classes(&[(
+            "demo/mixin/PropsMixin.java",
+            "package demo.mixin; import org.spongepowered.asm.mixin.*; @Mixin(targets = \"net.minecraft.world.level.block.state.BlockBehaviour$Properties\") public class PropsMixin { @Unique public int demo$tag() { return 1; } }",
+        )]) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let jar_a = tmp.path().join("mod-a.jar");
+        let jar_b = tmp.path().join("mod-b.jar");
+        let helper = tmp.path().join("helper.jar");
+        let cache = tmp.path().join("cache");
+        write_jar(
+            &jar_a,
+            Some("Manifest-Version: 1.0\nClass-Path: helper.jar\n"),
+            &raw,
+        );
+        write_jar(&jar_b, Some("Manifest-Version: 1.0\n"), &BTreeMap::new());
+        let parsed = parse_demo_classes(&raw);
+        let paths = vec![
+            jar_a.to_str().unwrap().to_owned(),
+            jar_b.to_str().unwrap().to_owned(),
+        ];
+        let selected_rows = vec![SelectedRow {
+            mod_id: "demo".into(),
+            mixin: "demo/mixin/PropsMixin".into(),
+            targets: vec![PROPS.into()],
+        }];
+        let runtime = BTreeMap::new();
+        let configs = vec![demo_config("demo.mixin", None)];
+
+        // Cold build while `helper.jar` is absent -> caches entry.
+        let (_, hit1) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit1);
+
+        // Warm hit while `helper.jar` stays absent.
+        let (_, hit2) = build_or_load(
+            &|n| panic!("unexpected read of {n}"),
+            || (0, Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit2);
+
+        // Create `helper.jar` next to `mod-a.jar` without touching `mod-a.jar`: must miss!
+        std::fs::write(&helper, b"not a zip").unwrap();
+        let (_, hit3) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit3, "appearing Class-Path sibling must invalidate cache");
+        std::fs::remove_file(&helper).unwrap();
+
+        // Corrupt the cached file on disk: must miss cleanly and rewrite a valid cache entry.
+        let entry = std::fs::read_dir(cache.join("game-mixins"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bad = std::fs::read(&entry).unwrap();
+        bad[42] ^= 0xff;
+        std::fs::write(&entry, &bad).unwrap();
+        let (_, hit4) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit4, "corrupt cache file must fall back cleanly");
+        // Now the repaired cache hits again.
+        let (_, hit5) = build_or_load(
+            &|n| panic!("unexpected read of {n}"),
+            || (0, Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hit5);
+
+        // Swapping jar order in `paths` or changing `rows` must miss.
+        let swapped = vec![paths[1].clone(), paths[0].clone()];
+        let (_, hit_swap) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            selected_rows.clone(),
+            &runtime,
+            &configs,
+            &swapped,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit_swap, "jar classpath reorder must invalidate cache");
+
+        let mut extra_rows = selected_rows;
+        extra_rows.push(SelectedRow {
+            mod_id: "demo".into(),
+            mixin: "demo/mixin/PropsMixin".into(),
+            targets: vec![BASE_TARGET.into()],
+        });
+        let (_, hit_rows) = build_or_load(
+            &|n| parsed.get(n),
+            || (parsed.len(), Duration::ZERO, None),
+            true,
+            extra_rows,
+            &runtime,
+            &configs,
+            &paths,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(!hit_rows, "changed weaver rows must invalidate cache");
     }
 }

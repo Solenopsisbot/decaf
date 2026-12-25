@@ -630,6 +630,47 @@ impl Selection {
         self.rows.iter()
     }
 
+    /// Feed every captured table and gate policy constant that affects a settled [`Selection`]
+    /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
+    /// cached selections automatically.
+    pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
+        sink(b"game-mixin-selection-v3");
+        sink(CAPTURED_GAME_VERSION.as_bytes());
+        sink(FACTS.as_bytes());
+        sink(BUILDER_CALLS.as_bytes());
+        sink(CLINIT_METHODS.as_bytes());
+        sink(RESOLVABLE_STATICS.as_bytes());
+        for &(class, instantiates, methods) in PINNED_REACH {
+            sink(class.as_bytes());
+            sink(&[u8::from(instantiates)]);
+            for &(name, desc) in methods {
+                sink(name.as_bytes());
+                sink(desc.as_bytes());
+            }
+        }
+        for class in SELF_CONSTRUCTING {
+            sink(class.as_bytes());
+        }
+        for class in crate::runtime::hotspot_api::blocks::property_value_classes() {
+            sink(class.as_bytes());
+        }
+        crate::runtime::mixin_handlers::feed_cache_schema(&mut sink);
+        crate::runtime::array_alias::feed_cache_schema(&mut sink);
+        crate::runtime::plugin_edits::feed_cache_schema(&mut sink);
+    }
+
+    /// Encode this settled selection into a compact, deterministic binary form for persistent
+    /// warm-launch caching ([`Self::from_bytes`]).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        codec::encode(self)
+    }
+
+    /// Decode a selection written by [`Self::to_bytes`], or `None` on any format mismatch,
+    /// truncation or malformed record.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        codec::decode(bytes)
+    }
+
     /// The `pack_mixin_targets` the host's older class-level gates read: each game target a
     /// selected Mixin may change the declared statics of ([`statics_kept`] fails, or the Mixin
     /// is unreadable), labelled `mod:mixin` (the mod-jar path's `selected_mixin_targets`
@@ -2246,19 +2287,28 @@ mod tests {
     /// counted.
     #[test]
     fn direction_keeps_its_statics_under_mixins_that_add_instance_fields() {
-        let Some(classes) = classes(&[]) else {
+        let Some(classes) = classes(&[mixin(
+            "DirCancel",
+            "net.minecraft.core.Direction",
+            "public class DirCancel { private int offsetX; @Inject(method = \"<init>\", at = @At(\"RETURN\"), cancellable = true) private void reinit(CallbackInfo ci) { this.offsetX = 1; } }",
+        )]) else {
             return;
         };
         let desc = format!("L{DIRECTION};");
-        let kept = host(&classes, &[("demo/DirSteps", DIRECTION)]);
+        let properties = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
+        let boolean = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
+        let mut kept = host(&classes, &[("demo/DirSteps", DIRECTION)]);
         assert!(kept.pack_mixin_configs(DIRECTION).is_empty());
         assert!(kept.game_static_exact(DIRECTION, "NORTH", &desc));
+        assert!(kept.game_property_values_exact());
+        assert_eq!(get(&mut kept, properties, "WATERLOGGED", boolean).1, 0);
         for mixin in [
             "demo/DirStaticCache",
             "demo/DirCtorCall",
             "demo/DirData",
             "demo/DirIdMap",
             "demo/DirName",
+            "demo/DirCancel",
         ] {
             let mixed = host(&classes, &[(mixin, DIRECTION)]);
             assert!(!mixed.pack_mixin_configs(DIRECTION).is_empty(), "{mixin}");
@@ -2266,6 +2316,18 @@ mod tests {
                 !mixed.game_static_exact(DIRECTION, "NORTH", &desc),
                 "{mixin}"
             );
+            if matches!(
+                mixin,
+                "demo/DirCtorCall" | "demo/DirData" | "demo/DirName" | "demo/DirCancel"
+            ) {
+                assert!(!mixed.game_property_values_exact(), "{mixin}");
+                let mut mixed = mixed;
+                assert_eq!(
+                    get(&mut mixed, properties, "WATERLOGGED", boolean).1,
+                    1,
+                    "{mixin}"
+                );
+            }
         }
     }
 
@@ -2830,5 +2892,1059 @@ mod tests {
             plain.with_static_root("X").unwrap().static_root(),
             Some("X")
         );
+    }
+
+    /// A settled selection (expressions, `@Unique`, pinned `statics_kept`, `@Implements` opaque,
+    /// multi-target shared Mixins, proved array accessors, and plugin-opaque targets) round-trips
+    /// losslessly through [`Selection::to_bytes`]/[`Selection::from_bytes`] with identical gate
+    /// decisions and pack-map targets.
+    #[test]
+    fn selection_round_trips_losslessly_through_bytes() {
+        let Some(classes) = classes(&[
+            listener("TAIL"),
+            (
+                "org/spongepowered/asm/mixin/Implements.java".to_owned(),
+                "package org.spongepowered.asm.mixin; public @interface Implements { String[] value(); }"
+                    .to_owned(),
+            ),
+            mixin(
+                "Soft",
+                "net.minecraft.world.level.block.state.BlockBehaviour$Properties",
+                "@Implements(\"x\") public class Soft { @Unique public int demo$size() { return 1; } }",
+            ),
+            mixin(
+                "Shared",
+                "net.minecraft.world.level.block.WallBlock",
+                "public class Shared { @Unique private static final java.util.Map<Object, Object> C = new java.util.HashMap<>(); }",
+            ),
+        ]) else {
+            return;
+        };
+        let lookup = |name: &str| classes.get(name);
+        let wall = "net/minecraft/world/level/block/WallBlock";
+        let rows = vec![
+            SelectedRow {
+                mod_id: "debugify".into(),
+                mixin: "demo/CopperSound".into(),
+                targets: vec![BLOCKS.into()],
+            },
+            SelectedRow {
+                mod_id: "fabric".into(),
+                mixin: "demo/ListenerTAIL".into(),
+                targets: vec![BLOCKS.into()],
+            },
+            SelectedRow {
+                mod_id: "soft".into(),
+                mixin: "demo/Soft".into(),
+                targets: vec![PROPS.into()],
+            },
+            SelectedRow {
+                mod_id: "shared".into(),
+                mixin: "demo/Shared".into(),
+                targets: vec![wall.into(), BLOCK_POS.into()],
+            },
+            SelectedRow {
+                mod_id: "dir".into(),
+                mixin: "demo/DirSteps".into(),
+                targets: vec![DIRECTION.into()],
+            },
+        ];
+        let mut original = Selection::build(rows.clone(), &BTreeMap::new(), &lookup);
+        original.arrays_kept.insert(ArrayAccessor {
+            mixin: "demo/KeysAccess".into(),
+            name: "keys".into(),
+            descriptor: "()[Lnet/minecraft/world/level/block/state/properties/Property;".into(),
+            field: "propertyKeys".into(),
+        });
+        // Simulate one target of a shared Mixin turning opaque under a config plugin while its
+        // other target stays exact.
+        original.replace_mixins(|target, m| {
+            (target == BLOCK_POS && m.summary.mixin == "demo/Shared")
+                .then(|| Arc::new(m.opaque("plugin edited BlockPos".into())))
+        });
+
+        let encoded = original.to_bytes();
+        let decoded = Selection::from_bytes(&encoded).expect("valid selection bytes");
+        // Deterministic encoding: re-encoding the decoded selection yields identical bytes.
+        assert_eq!(decoded.to_bytes(), encoded);
+        assert_eq!(decoded.mixin_count(), original.mixin_count());
+        assert_eq!(
+            decoded.rows().cloned().collect::<Vec<_>>(),
+            original.rows().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(decoded.pack_targets(), original.pack_targets());
+        assert_eq!(decoded.arrays_kept, original.arrays_kept);
+
+        let mut host_a = StdHost::new();
+        host_a.install_game_mixins(GameMixins::Selected(Arc::new(original)));
+        let mut host_b = StdHost::new();
+        host_b.install_game_mixins(GameMixins::Selected(Arc::new(decoded)));
+
+        for (owner, field, desc) in [
+            (BLOCKS, "WOOL", COLOR_DESC),
+            (BLOCKS, "STONE", "Lnet/minecraft/world/level/block/Block;"),
+            (BLOCK_POS, "ZERO", "Lnet/minecraft/core/BlockPos;"),
+            (DIRECTION, "NORTH", "Lnet/minecraft/core/Direction;"),
+            (
+                wall,
+                "UP",
+                "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;",
+            ),
+        ] {
+            assert_eq!(
+                host_a.game_static_exact(owner, field, desc),
+                host_b.game_static_exact(owner, field, desc),
+                "{owner}.{field}"
+            );
+        }
+        for class in [BLOCKS, BLOCK_POS, PROPS, DIRECTION, wall] {
+            assert_eq!(
+                host_a.game_class_exact(class),
+                host_b.game_class_exact(class),
+                "{class}"
+            );
+            assert_eq!(
+                host_a.game_class_statics_exact(class),
+                host_b.game_class_statics_exact(class),
+                "{class}"
+            );
+            assert_eq!(
+                host_a.pack_mixin_configs(class),
+                host_b.pack_mixin_configs(class),
+                "{class}"
+            );
+        }
+        let strength = MethodRef {
+            owner: PROPS.into(),
+            name: "strength".into(),
+            descriptor: format!("(F)L{PROPS};"),
+        };
+        assert_eq!(
+            host_a.game_builder_exact(&strength),
+            host_b.game_builder_exact(&strength)
+        );
+        assert_eq!(
+            host_a.game_property_values_exact(),
+            host_b.game_property_values_exact()
+        );
+        assert!(host_b.game_array_kept(
+            "demo/KeysAccess",
+            "keys",
+            "()[Lnet/minecraft/world/level/block/state/properties/Property;",
+        ));
+        assert!(!host_b.note_game_mixin_rows(&rows));
+    }
+
+    #[test]
+    fn selection_from_bytes_rejects_corrupt_or_truncated_inputs() {
+        let empty = Selection::build(Vec::new(), &BTreeMap::new(), &|_| None);
+        let valid = empty.to_bytes();
+        assert!(Selection::from_bytes(&valid).is_some());
+        // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(Selection::from_bytes(&bad_magic).is_none());
+        for len in 0..valid.len() {
+            assert!(Selection::from_bytes(&valid[..len]).is_none(), "len={len}");
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(Selection::from_bytes(&trailing).is_none());
+        // Huge claimed string count must never panic or OOM.
+        let mut huge = b"DCGM0002".to_vec();
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(Selection::from_bytes(&huge).is_none());
+    }
+}
+
+/// Compact string-interned binary codec for [`Selection`].
+///
+/// Prunes per-member [`Effects`] down to the exact gate-observable witnesses (and precomputes
+/// `property_values`), keeping every gate query on [`StdHost`] 100% identical while shrinking the
+/// 198-mod pack cache from ~10–20 MiB to a few hundred KiB.
+mod codec {
+    use super::{SUGAR, SelectedMixin, SelectedRow, Selection, Target, facts};
+    use crate::runtime::array_alias::ArrayAccessor;
+    use crate::runtime::mixin_handlers::{
+        CallKey, Effects, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role, Selector,
+    };
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, OnceLock};
+
+    const MAGIC: &[u8; 8] = b"DCGM0002";
+
+    struct Encoder {
+        intern: HashMap<String, u32>,
+        strings: Vec<String>,
+        body: Vec<u8>,
+    }
+
+    impl Encoder {
+        fn new() -> Self {
+            Self {
+                intern: HashMap::new(),
+                strings: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+
+        fn str_id(&mut self, s: &str) -> u32 {
+            if let Some(&id) = self.intern.get(s) {
+                return id;
+            }
+            let id = u32::try_from(self.strings.len()).expect("string table overflow");
+            self.strings.push(s.to_owned());
+            self.intern.insert(s.to_owned(), id);
+            id
+        }
+
+        fn u8(&mut self, v: u8) {
+            self.body.push(v);
+        }
+
+        fn bool(&mut self, v: bool) {
+            self.u8(u8::from(v));
+        }
+
+        fn u16(&mut self, v: u16) {
+            self.body.extend_from_slice(&v.to_be_bytes());
+        }
+
+        fn u32(&mut self, v: u32) {
+            self.body.extend_from_slice(&v.to_be_bytes());
+        }
+
+        fn len(&mut self, n: usize) {
+            self.u32(u32::try_from(n).expect("collection length overflow"));
+        }
+
+        fn string(&mut self, s: &str) {
+            let id = self.str_id(s);
+            self.u32(id);
+        }
+
+        fn opt_string(&mut self, s: Option<&str>) {
+            match s {
+                Some(s) => {
+                    self.u8(1);
+                    self.string(s);
+                }
+                None => self.u8(0),
+            }
+        }
+
+        fn owner(&mut self, owner: &Owner) {
+            match owner {
+                Owner::Target => self.u8(0),
+                Owner::Class(c) => {
+                    self.u8(1);
+                    self.string(c);
+                }
+            }
+        }
+
+        fn field_key(&mut self, f: &FieldKey) {
+            self.owner(&f.owner);
+            self.string(&f.name);
+            self.string(&f.descriptor);
+        }
+
+        fn call_key(&mut self, c: &CallKey) {
+            self.u8(c.opcode);
+            self.owner(&c.owner);
+            self.string(&c.name);
+            self.string(&c.descriptor);
+        }
+
+        fn role(&mut self, role: &Role) {
+            match role {
+                Role::Injector(kind) => {
+                    self.u8(0);
+                    self.string(kind);
+                }
+                Role::Overwrite => self.u8(1),
+                Role::Merged => self.u8(2),
+                Role::Accessor => self.u8(3),
+                Role::Invoker => self.u8(4),
+                Role::Shadow => self.u8(5),
+                Role::Initializer => self.u8(6),
+                Role::StaticInitializer => self.u8(7),
+            }
+        }
+
+        fn selector(&mut self, sel: &Selector) {
+            match sel {
+                Selector::Exact { name, descriptor } => {
+                    self.u8(0);
+                    self.string(name);
+                    self.opt_string(descriptor.as_deref());
+                }
+                Selector::Unresolved(raw) => {
+                    self.u8(1);
+                    self.string(raw);
+                }
+            }
+        }
+
+        fn point(&mut self, p: &Point) {
+            match p {
+                Point::Head => self.u8(0),
+                Point::Return => self.u8(1),
+                Point::Tail => self.u8(2),
+                Point::Invoke(t) => {
+                    self.u8(3);
+                    self.opt_string(t.as_deref());
+                }
+                Point::Field(t) => {
+                    self.u8(4);
+                    self.opt_string(t.as_deref());
+                }
+                Point::Other(s) => {
+                    self.u8(5);
+                    self.string(s);
+                }
+            }
+        }
+
+        fn effects(
+            &mut self,
+            s: &MixinSummary,
+            role: &Role,
+            e: &Effects,
+            associated_targets: &BTreeSet<&str>,
+            needs_fact_writes: bool,
+            super_producers: &BTreeSet<&str>,
+        ) {
+            let mut writes: Vec<&FieldKey> = Vec::new();
+            if needs_fact_writes {
+                writes.extend(e.writes.iter());
+            } else {
+                match role {
+                    Role::Initializer => {
+                        if let Some(bad) = e.writes.iter().find(|f| {
+                            !(f.owner == Owner::Target
+                                && s.added_fields
+                                    .iter()
+                                    .any(|(n, d)| *n == f.name && *d == f.descriptor))
+                        }) {
+                            writes.push(bad);
+                        }
+                    }
+                    Role::Injector(_) => {
+                        let mut seen_target = false;
+                        let mut seen_classes: BTreeSet<&str> = BTreeSet::new();
+                        for f in &e.writes {
+                            match &f.owner {
+                                Owner::Target if !seen_target => {
+                                    seen_target = true;
+                                    writes.push(f);
+                                }
+                                Owner::Class(o)
+                                    if associated_targets.contains(o.as_str())
+                                        && seen_classes.insert(o.as_str()) =>
+                                {
+                                    writes.push(f);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.len(writes.len());
+            for f in writes {
+                self.field_key(f);
+            }
+            // `property_values` is precomputed in the header, so no gate reads `effects.reads`.
+            self.len(0);
+
+            let mut calls: Vec<&CallKey> = Vec::new();
+            if matches!(role, Role::Injector(_)) {
+                let mut seen_sugar = false;
+                let mut seen_target = false;
+                let mut seen_classes: BTreeSet<&str> = BTreeSet::new();
+                for c in &e.calls {
+                    match &c.owner {
+                        Owner::Target if !seen_target => {
+                            seen_target = true;
+                            calls.push(c);
+                        }
+                        Owner::Class(o) => {
+                            let is_sugar = o.starts_with(SUGAR);
+                            let is_target = associated_targets.contains(o.as_str())
+                                || super_producers.contains(o.as_str());
+                            if is_sugar && !seen_sugar {
+                                seen_sugar = true;
+                                calls.push(c);
+                            } else if is_target && seen_classes.insert(o.as_str()) {
+                                calls.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.len(calls.len());
+            for c in calls {
+                self.call_key(c);
+            }
+
+            self.u8(u8::from(e.array_stores) | (u8::from(e.cut) << 1));
+            // `initializes` and `harmless_reflection` are never read by any gate after build.
+            self.len(0);
+            for witness in [
+                e.instances.iter().next(),
+                e.reflection.iter().next(),
+                None,
+                e.opaque.iter().next(),
+            ] {
+                match witness {
+                    Some(text) => {
+                        self.len(1);
+                        self.string(text);
+                    }
+                    None => self.len(0),
+                }
+            }
+        }
+
+        fn selected_mixin(&mut self, m: &SelectedMixin, associated_targets: &BTreeSet<&str>) {
+            self.string(&m.mod_id);
+            let s = &*m.summary;
+            self.string(&s.mixin);
+            if s.opaque.is_some() {
+                // Every gate short-circuits immediately when `summary.opaque.is_some()`.
+                self.len(0); // targets
+                self.len(0); // interfaces
+                self.len(0); // added_fields
+                self.len(0); // mutable
+                self.opt_string(s.opaque.as_deref());
+                self.len(0); // members
+                self.len(0); // expressions
+                self.len(0); // unique
+                self.len(m.statics_kept.len());
+                for (target, kept) in &m.statics_kept {
+                    self.string(target);
+                    self.bool(*kept);
+                }
+                return;
+            }
+            let mut all_targets = associated_targets.clone();
+            all_targets.extend(s.targets.iter().map(String::as_str));
+            let fact_table = facts();
+            let mut needs_fact_writes = false;
+            let mut super_producers: BTreeSet<&str> = BTreeSet::new();
+            for &t in &all_targets {
+                if let Some(fields) = fact_table.get(t) {
+                    needs_fact_writes = true;
+                    for field_fact in fields.values() {
+                        for (class, _) in &field_fact.super_producers {
+                            super_producers.insert(class.as_str());
+                        }
+                    }
+                }
+            }
+
+            if needs_fact_writes {
+                self.len(s.targets.len());
+                for t in &s.targets {
+                    self.string(t);
+                }
+            } else {
+                self.len(0);
+            }
+            self.len(s.interfaces.len());
+            for iface in &s.interfaces {
+                self.string(iface);
+            }
+            if needs_fact_writes {
+                self.len(s.added_fields.len());
+                for (n, d) in &s.added_fields {
+                    self.string(n);
+                    self.string(d);
+                }
+            } else {
+                self.len(0);
+            }
+            self.len(s.mutable.len());
+            for (n, d) in &s.mutable {
+                self.string(n);
+                self.string(d);
+            }
+            self.opt_string(None);
+            let kept_members: Vec<&MemberSummary> = s
+                .members
+                .iter()
+                .filter(|member| member.role != Role::Shadow)
+                .collect();
+            self.len(kept_members.len());
+            for member in kept_members {
+                self.string(&member.name);
+                self.string(&member.descriptor);
+                self.u16(member.access);
+                self.role(&member.role);
+                if needs_fact_writes
+                    || !matches!(
+                        member.role,
+                        Role::Accessor
+                            | Role::Invoker
+                            | Role::Initializer
+                            | Role::StaticInitializer
+                    )
+                {
+                    self.len(member.selectors.len());
+                    for sel in &member.selectors {
+                        self.selector(sel);
+                    }
+                } else {
+                    self.len(0);
+                }
+                if needs_fact_writes {
+                    self.len(member.points.len());
+                    for p in &member.points {
+                        self.point(p);
+                    }
+                } else {
+                    self.len(0);
+                }
+                self.bool(member.cancellable);
+                self.effects(
+                    s,
+                    &member.role,
+                    &member.effects,
+                    &all_targets,
+                    needs_fact_writes,
+                    &super_producers,
+                );
+            }
+            if needs_fact_writes {
+                self.len(m.expressions.len());
+                for ((name, desc), targets) in &m.expressions {
+                    self.string(name);
+                    self.string(desc);
+                    match targets {
+                        None => self.u8(0),
+                        Some(targets) => {
+                            self.u8(1);
+                            self.len(targets.len());
+                            for t in targets {
+                                self.opt_string(t.owner.as_deref());
+                                self.string(&t.name);
+                                self.opt_string(t.descriptor.as_deref());
+                                self.bool(t.field);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.len(0);
+            }
+            self.len(m.unique.len());
+            for (n, d) in &m.unique {
+                self.string(n);
+                self.string(d);
+            }
+            self.len(m.statics_kept.len());
+            for (target, kept) in &m.statics_kept {
+                self.string(target);
+                self.bool(*kept);
+            }
+        }
+
+        fn finish(self) -> Vec<u8> {
+            let strings_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
+            let mut out = Vec::with_capacity(MAGIC.len() + 4 + strings_bytes + self.body.len());
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(
+                &u32::try_from(self.strings.len())
+                    .expect("string table overflow")
+                    .to_be_bytes(),
+            );
+            for s in &self.strings {
+                out.extend_from_slice(
+                    &u32::try_from(s.len())
+                        .expect("string length overflow")
+                        .to_be_bytes(),
+                );
+                out.extend_from_slice(s.as_bytes());
+            }
+            out.extend_from_slice(&self.body);
+            out
+        }
+    }
+
+    pub(super) fn encode(selection: &Selection) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        let property_values = *selection.property_values.get_or_init(|| {
+            crate::runtime::hotspot_api::blocks::property_value_classes()
+                .iter()
+                .flat_map(|class| selection.on(class))
+                .all(|m| crate::runtime::hotspot_api::blocks::keeps_property_values(&m.summary))
+        });
+        enc.bool(property_values);
+
+        // Deduplicate shared `Arc<SelectedMixin>` entries in deterministic visit order, tracking
+        // every target in `by_target` that references each entry.
+        let mut ptr_to_id: HashMap<*const SelectedMixin, u32> = HashMap::new();
+        let mut unique_mixins: Vec<&Arc<SelectedMixin>> = Vec::new();
+        let mut mixin_targets: Vec<BTreeSet<&str>> = Vec::new();
+        let mut targets: Vec<(&str, Vec<u32>)> = Vec::with_capacity(selection.by_target.len());
+        for (target, mixins) in &selection.by_target {
+            let mut ids = Vec::with_capacity(mixins.len());
+            for m in mixins {
+                let ptr = Arc::as_ptr(m);
+                let id = *ptr_to_id.entry(ptr).or_insert_with(|| {
+                    let id = u32::try_from(unique_mixins.len()).expect("mixin table overflow");
+                    unique_mixins.push(m);
+                    mixin_targets.push(BTreeSet::new());
+                    id
+                });
+                mixin_targets[id as usize].insert(target.as_str());
+                ids.push(id);
+            }
+            targets.push((target.as_str(), ids));
+        }
+
+        enc.len(unique_mixins.len());
+        for (m, assoc) in unique_mixins.into_iter().zip(&mixin_targets) {
+            enc.selected_mixin(m, assoc);
+        }
+        enc.len(targets.len());
+        for (target, ids) in targets {
+            enc.string(target);
+            enc.len(ids.len());
+            for id in ids {
+                enc.u32(id);
+            }
+        }
+        enc.len(selection.rows.len());
+        for row in &selection.rows {
+            enc.string(&row.mod_id);
+            enc.string(&row.mixin);
+            enc.len(row.targets.len());
+            for t in &row.targets {
+                enc.string(t);
+            }
+        }
+        enc.len(selection.arrays_kept.len());
+        for accessor in &selection.arrays_kept {
+            enc.string(&accessor.mixin);
+            enc.string(&accessor.name);
+            enc.string(&accessor.descriptor);
+            enc.string(&accessor.field);
+        }
+        enc.finish()
+    }
+
+    struct Decoder<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        strings: Vec<String>,
+    }
+
+    impl<'a> Decoder<'a> {
+        fn new(bytes: &'a [u8]) -> Option<Self> {
+            if bytes.get(..MAGIC.len())? != MAGIC {
+                return None;
+            }
+            let mut dec = Self {
+                bytes,
+                pos: MAGIC.len(),
+                strings: Vec::new(),
+            };
+            let count = dec.len()?;
+            // Each string needs at least its 4-byte length prefix.
+            dec.strings.reserve(count.min(dec.remaining() / 4));
+            for _ in 0..count {
+                let len = dec.len()?;
+                let raw = dec.take(len)?;
+                let text = std::str::from_utf8(raw).ok()?.to_owned();
+                dec.strings.push(text);
+            }
+            Some(dec)
+        }
+
+        fn remaining(&self) -> usize {
+            self.bytes.len().saturating_sub(self.pos)
+        }
+
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let end = self.pos.checked_add(n)?;
+            let slice = self.bytes.get(self.pos..end)?;
+            self.pos = end;
+            Some(slice)
+        }
+
+        fn u8(&mut self) -> Option<u8> {
+            Some(self.take(1)?[0])
+        }
+
+        fn bool(&mut self) -> Option<bool> {
+            match self.u8()? {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
+        }
+
+        fn u16(&mut self) -> Option<u16> {
+            Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+        }
+
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+        }
+
+        fn len(&mut self) -> Option<usize> {
+            usize::try_from(self.u32()?).ok()
+        }
+
+        fn string(&mut self) -> Option<String> {
+            let id = self.len()?;
+            self.strings.get(id).cloned()
+        }
+
+        fn opt_string(&mut self) -> Option<Option<String>> {
+            match self.u8()? {
+                0 => Some(None),
+                1 => Some(Some(self.string()?)),
+                _ => None,
+            }
+        }
+
+        fn string_set(&mut self) -> Option<BTreeSet<String>> {
+            let count = self.len()?;
+            if count > self.remaining() / 4 {
+                return None;
+            }
+            let mut out = BTreeSet::new();
+            for _ in 0..count {
+                out.insert(self.string()?);
+            }
+            Some(out)
+        }
+
+        fn owner(&mut self) -> Option<Owner> {
+            match self.u8()? {
+                0 => Some(Owner::Target),
+                1 => Some(Owner::Class(self.string()?)),
+                _ => None,
+            }
+        }
+
+        fn field_key(&mut self) -> Option<FieldKey> {
+            Some(FieldKey {
+                owner: self.owner()?,
+                name: self.string()?,
+                descriptor: self.string()?,
+            })
+        }
+
+        fn call_key(&mut self) -> Option<CallKey> {
+            Some(CallKey {
+                opcode: self.u8()?,
+                owner: self.owner()?,
+                name: self.string()?,
+                descriptor: self.string()?,
+            })
+        }
+
+        fn role(&mut self) -> Option<Role> {
+            match self.u8()? {
+                0 => Some(Role::Injector(self.string()?)),
+                1 => Some(Role::Overwrite),
+                2 => Some(Role::Merged),
+                3 => Some(Role::Accessor),
+                4 => Some(Role::Invoker),
+                5 => Some(Role::Shadow),
+                6 => Some(Role::Initializer),
+                7 => Some(Role::StaticInitializer),
+                _ => None,
+            }
+        }
+
+        fn selector(&mut self) -> Option<Selector> {
+            match self.u8()? {
+                0 => Some(Selector::Exact {
+                    name: self.string()?,
+                    descriptor: self.opt_string()?,
+                }),
+                1 => Some(Selector::Unresolved(self.string()?)),
+                _ => None,
+            }
+        }
+
+        fn point(&mut self) -> Option<Point> {
+            match self.u8()? {
+                0 => Some(Point::Head),
+                1 => Some(Point::Return),
+                2 => Some(Point::Tail),
+                3 => Some(Point::Invoke(self.opt_string()?)),
+                4 => Some(Point::Field(self.opt_string()?)),
+                5 => Some(Point::Other(self.string()?)),
+                _ => None,
+            }
+        }
+
+        fn effects(&mut self) -> Option<Effects> {
+            let writes_len = self.len()?;
+            if writes_len > self.remaining() / 9 {
+                return None;
+            }
+            let mut writes = BTreeSet::new();
+            for _ in 0..writes_len {
+                writes.insert(self.field_key()?);
+            }
+            let reads_len = self.len()?;
+            if reads_len > self.remaining() / 9 {
+                return None;
+            }
+            let mut reads = BTreeSet::new();
+            for _ in 0..reads_len {
+                reads.insert(self.field_key()?);
+            }
+            let calls_len = self.len()?;
+            if calls_len > self.remaining() / 10 {
+                return None;
+            }
+            let mut calls = BTreeSet::new();
+            for _ in 0..calls_len {
+                calls.insert(self.call_key()?);
+            }
+            let flags = self.u8()?;
+            if flags & !0b11 != 0 {
+                return None;
+            }
+            Some(Effects {
+                writes,
+                reads,
+                calls,
+                array_stores: flags & 0b01 != 0,
+                cut: flags & 0b10 != 0,
+                initializes: self.string_set()?,
+                instances: self.string_set()?,
+                reflection: self.string_set()?,
+                harmless_reflection: self.string_set()?,
+                opaque: self.string_set()?,
+            })
+        }
+
+        fn selected_mixin(&mut self) -> Option<SelectedMixin> {
+            let mod_id = self.string()?;
+            let mixin = self.string()?;
+            let targets_len = self.len()?;
+            if targets_len > self.remaining() / 4 {
+                return None;
+            }
+            let mut targets = Vec::with_capacity(targets_len);
+            for _ in 0..targets_len {
+                targets.push(self.string()?);
+            }
+            let ifaces_len = self.len()?;
+            if ifaces_len > self.remaining() / 4 {
+                return None;
+            }
+            let mut interfaces = Vec::with_capacity(ifaces_len);
+            for _ in 0..ifaces_len {
+                interfaces.push(self.string()?);
+            }
+            let added_len = self.len()?;
+            if added_len > self.remaining() / 8 {
+                return None;
+            }
+            let mut added_fields = Vec::with_capacity(added_len);
+            for _ in 0..added_len {
+                added_fields.push((self.string()?, self.string()?));
+            }
+            let mutable_len = self.len()?;
+            if mutable_len > self.remaining() / 8 {
+                return None;
+            }
+            let mut mutable = Vec::with_capacity(mutable_len);
+            for _ in 0..mutable_len {
+                mutable.push((self.string()?, self.string()?));
+            }
+            let opaque = self.opt_string()?;
+            let members_len = self.len()?;
+            if members_len > self.remaining() / 16 {
+                return None;
+            }
+            let mut members = Vec::with_capacity(members_len);
+            for _ in 0..members_len {
+                let name = self.string()?;
+                let descriptor = self.string()?;
+                let access = self.u16()?;
+                let role = self.role()?;
+                let sel_len = self.len()?;
+                if sel_len > self.remaining() / 5 {
+                    return None;
+                }
+                let mut selectors = Vec::with_capacity(sel_len);
+                for _ in 0..sel_len {
+                    selectors.push(self.selector()?);
+                }
+                let pts_len = self.len()?;
+                if pts_len > self.remaining() {
+                    return None;
+                }
+                let mut points = Vec::with_capacity(pts_len);
+                for _ in 0..pts_len {
+                    points.push(self.point()?);
+                }
+                let cancellable = self.bool()?;
+                let effects = self.effects()?;
+                members.push(MemberSummary {
+                    name,
+                    descriptor,
+                    access,
+                    role,
+                    selectors,
+                    points,
+                    cancellable,
+                    effects,
+                });
+            }
+            let expr_len = self.len()?;
+            if expr_len > self.remaining() / 9 {
+                return None;
+            }
+            let mut expressions = BTreeMap::new();
+            for _ in 0..expr_len {
+                let key = (self.string()?, self.string()?);
+                let val = match self.u8()? {
+                    0 => None,
+                    1 => {
+                        let t_len = self.len()?;
+                        if t_len > self.remaining() / 7 {
+                            return None;
+                        }
+                        let mut ts = Vec::with_capacity(t_len);
+                        for _ in 0..t_len {
+                            ts.push(Target {
+                                owner: self.opt_string()?,
+                                name: self.string()?,
+                                descriptor: self.opt_string()?,
+                                field: self.bool()?,
+                            });
+                        }
+                        Some(ts)
+                    }
+                    _ => return None,
+                };
+                expressions.insert(key, val);
+            }
+            let unique_len = self.len()?;
+            if unique_len > self.remaining() / 8 {
+                return None;
+            }
+            let mut unique = BTreeSet::new();
+            for _ in 0..unique_len {
+                unique.insert((self.string()?, self.string()?));
+            }
+            let statics_len = self.len()?;
+            if statics_len > self.remaining() / 5 {
+                return None;
+            }
+            let mut statics_kept = BTreeMap::new();
+            for _ in 0..statics_len {
+                statics_kept.insert(self.string()?, self.bool()?);
+            }
+            Some(SelectedMixin {
+                mod_id,
+                summary: Arc::new(MixinSummary {
+                    mixin,
+                    targets,
+                    interfaces,
+                    added_fields,
+                    mutable,
+                    members,
+                    opaque,
+                }),
+                expressions,
+                unique,
+                statics_kept,
+            })
+        }
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<Selection> {
+        let mut dec = Decoder::new(bytes)?;
+        let property_values_flag = dec.bool()?;
+        let mixins_len = dec.len()?;
+        if mixins_len > dec.remaining() / 16 {
+            return None;
+        }
+        let mut unique_mixins = Vec::with_capacity(mixins_len);
+        for _ in 0..mixins_len {
+            unique_mixins.push(Arc::new(dec.selected_mixin()?));
+        }
+        let targets_len = dec.len()?;
+        if targets_len > dec.remaining() / 8 {
+            return None;
+        }
+        let mut by_target = BTreeMap::new();
+        for _ in 0..targets_len {
+            let target = dec.string()?;
+            let count = dec.len()?;
+            if count > dec.remaining() / 4 {
+                return None;
+            }
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = dec.len()?;
+                list.push(Arc::clone(unique_mixins.get(id)?));
+            }
+            by_target.insert(target, list);
+        }
+        let rows_len = dec.len()?;
+        if rows_len > dec.remaining() / 12 {
+            return None;
+        }
+        let mut rows = BTreeSet::new();
+        for _ in 0..rows_len {
+            let mod_id = dec.string()?;
+            let mixin = dec.string()?;
+            let t_len = dec.len()?;
+            if t_len > dec.remaining() / 4 {
+                return None;
+            }
+            let mut targets = Vec::with_capacity(t_len);
+            for _ in 0..t_len {
+                targets.push(dec.string()?);
+            }
+            rows.insert(SelectedRow {
+                mod_id,
+                mixin,
+                targets,
+            });
+        }
+        let arrays_len = dec.len()?;
+        if arrays_len > dec.remaining() / 16 {
+            return None;
+        }
+        let mut arrays_kept = BTreeSet::new();
+        for _ in 0..arrays_len {
+            arrays_kept.insert(ArrayAccessor {
+                mixin: dec.string()?,
+                name: dec.string()?,
+                descriptor: dec.string()?,
+                field: dec.string()?,
+            });
+        }
+        if dec.pos != dec.bytes.len() {
+            return None;
+        }
+        let property_values = OnceLock::new();
+        let _ = property_values.set(property_values_flag);
+        Some(Selection {
+            by_target,
+            rows,
+            late: AtomicBool::new(false),
+            arrays_kept,
+            refused: Default::default(),
+            property_values,
+        })
     }
 }

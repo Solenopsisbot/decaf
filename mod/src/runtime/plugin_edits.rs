@@ -81,6 +81,20 @@ const READERS: &[(&str, &str, &str)] = &[(
 /// The deepest call chain a hook is followed through.
 const MAX_DEPTH: usize = 16;
 
+/// Feed every policy constant of this module into the persistent selection cache key.
+pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
+    sink(b"plugin_edits-v1");
+    sink(&(MAX_DEPTH as u64).to_be_bytes());
+    for field in READ_ONLY {
+        sink(field.as_bytes());
+    }
+    for &(owner, name, desc) in READERS {
+        sink(owner.as_bytes());
+        sink(name.as_bytes());
+        sink(desc.as_bytes());
+    }
+}
+
 /// The plugins of the selected Mixins' configs, from [`Selection::plugin_configs`].
 #[derive(Debug, Default)]
 pub struct PluginConfigs {
