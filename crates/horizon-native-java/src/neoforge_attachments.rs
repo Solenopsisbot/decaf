@@ -1386,7 +1386,7 @@ impl NativeJar {
             io_stream_positions: BTreeMap::new(),
             io_writer_charsets: BTreeMap::new(),
             io_writer_sinks: BTreeMap::new(),
-            io_file_bytes: BTreeMap::new(),
+            io_file_bytes: Default::default(),
             io_paths: BTreeMap::new(),
             io_files: BTreeMap::new(),
             io_dirs: BTreeSet::new(),

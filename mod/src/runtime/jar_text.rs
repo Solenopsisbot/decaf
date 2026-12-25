@@ -82,7 +82,9 @@ impl<H: Host> Runtime<'_, H> {
         method: &str,
     ) -> Result<Option<String>, NativeError> {
         refuse_unknown_value(value)?;
-        if self.is_counted_string(value)
+        // A `CharBuffer`'s text is its content, which this path cannot read.
+        if crate::runtime::charset_coder::is_char_buffer(value)
+            || self.is_counted_string(value)
             || self
                 .uncertain_reachable(value, &object_to_string())
                 .is_some()
