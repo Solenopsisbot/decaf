@@ -93,12 +93,53 @@ public final class GameMixins {
     // Only ever grows.
     private static final Set<String> targeted = ConcurrentHashMap.newKeySet();
 
+    // Method-level hooks recorded alongside `targeted` for audited client-key carriers
+    // (bridge/client_keys.rs). A class in `targeted` with no entry here, or whose set contains
+    // "*", is treated as class-wide hooked (fail closed). Only ever grows.
+    private static final Map<String, Set<String>> methodHooks = new ConcurrentHashMap<>();
+    private static volatile java.util.function.BooleanSupplier methodHookExtensionsSafe = () -> true;
+
     public static void markTargeted(String target) {
         targeted.add(target.replace('/', '.'));
     }
 
+    public static void setMethodHookExtensionsSafe(java.util.function.BooleanSupplier check) {
+        methodHookExtensionsSafe = check != null ? check : () -> false;
+    }
+
+    public static void markMethodHooks(String target, Set<String> hooks) {
+        String dotted = target.replace('/', '.');
+        var set = methodHooks.computeIfAbsent(dotted, k -> ConcurrentHashMap.newKeySet());
+        if (hooks == null) {
+            set.add("*");
+        } else {
+            set.addAll(hooks);
+        }
+    }
+
+    public static void markAllTargetedOpaque() {
+        for (String target : targeted) {
+            methodHooks.computeIfAbsent(target, k -> ConcurrentHashMap.newKeySet()).add("*");
+        }
+    }
+
     public static boolean targeted(String name) {
         return targeted.contains(name.replace('/', '.'));
+    }
+
+    /**
+     * Whether a selected game-target mixin may alter {@code target#name+descriptor}.
+     * Fails closed: if {@code target} was marked via {@link #markTargeted} without method
+     * hook provenance, or if any unverified non-builtin Mixin {@code IExtension} (or live
+     * MixinSquared annotation adjuster) is active, returns {@code true}.
+     */
+    public static boolean methodHooked(String target, String name, String descriptor) {
+        String dotted = target.replace('/', '.');
+        if (!targeted.contains(dotted)) return false;
+        if (!methodHookExtensionsSafe.getAsBoolean()) return true;
+        Set<String> hooks = methodHooks.get(dotted);
+        if (hooks == null || hooks.contains("*")) return true;
+        return hooks.contains(name) || (descriptor != null && !descriptor.isEmpty() && hooks.contains(name + descriptor));
     }
 
     // Whether a selected mixin targets the runtime class of `object`, one of its superclasses or

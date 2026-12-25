@@ -1597,7 +1597,9 @@ public abstract class ArgumentTypesMixin {
 }
 
 /// The pinned shims have no initialized category order, key maps or client.
-/// Even a discarded result must stop before allocating an empty final shim.
+/// `Minecraft.getInstance()` stays counted at the producer while exact client key & category
+/// carriers (`Category.INVENTORY`, `Category.register`, `InputConstants.UNKNOWN`) now resolve
+/// with zero counted calls on the pinned `fdcd7c055` shims (Wave 2 Lane W2-F).
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn client_missing_initializers_count_the_producer() {
@@ -1615,38 +1617,455 @@ import net.minecraft.client.KeyMapping.Category;
 import net.minecraft.resources.Identifier;
 import com.mojang.blaze3d.platform.InputConstants;
 public class State {
-    public static void inventory() { Object unused = Category.INVENTORY; }
-    public static void custom() { Category.register(Identifier.parse("probe:new")); }
-    public static void key() { Object unused = InputConstants.UNKNOWN; }
+    public static void inventory() {
+        Category inv = Category.INVENTORY;
+        if (!inv.id().equals(Identifier.withDefaultNamespace("inventory"))) throw new AssertionError();
+    }
+    public static void custom() {
+        Identifier id = Identifier.parse("probe:new");
+        Category c = Category.register(id);
+        if (c.id() != id) throw new AssertionError();
+    }
+    public static void key() {
+        if (InputConstants.UNKNOWN != InputConstants.Type.KEYBOARD.getOrCreate(0)) throw new AssertionError();
+    }
     public static void client() { net.minecraft.client.Minecraft.getInstance(); }
 }"#,
         )),
         json!({"main":["fx.State::inventory","fx.State::custom","fx.State::key","fx.State::client"]}),
     );
     let r = client_report(&i, w.path(), &[&jar]);
-    assert_eq!(r["failed"].as_array().unwrap().len(), 4, "{}", r["failed"]);
-    for field in [
-        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
-        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
-        "com/mojang/blaze3d/platform/InputConstants#UNKNOWNLcom/mojang/blaze3d/platform/InputConstants$Key;",
-        "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;",
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{}", r["failed"]);
+    let mc = "net/minecraft/client/Minecraft#getInstance()Lnet/minecraft/client/Minecraft;";
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([mc, 1])),
+        "missing {mc}: {}",
+        r["unknown_host_calls"]
+    );
+    assert!(
+        r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().contains(mc)),
+        "{}",
+        r["failed"]
+    );
+    for row in r["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        assert!(
+            !key.starts_with("com/mojang/blaze3d/platform/InputConstants")
+                && !key.starts_with("net/minecraft/client/KeyMapping$Category#"),
+            "unexpected counted client key/category call: {row}"
+        );
+    }
+}
+
+/// Exact JVM-owned `KeyMapping`, `KeyMapping$Category`, `InputConstants`, `InputConstants$Type`,
+/// `InputConstants$Key`, `ToggleKeyMapping`, `KeyEvent`, and `KeyMappingHelper` carriers on the
+/// pinned `fdcd7c055` shims (no local overlay required).
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_exact_key_category_and_mapping_carriers() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let observer = write(
+        &w.path().join("observer/Keys.java"),
+        r#"package observer;
+public class Keys {
+    public static Object current(Object value) throws Exception {
+        return decaf.rt.fabric.ClientKeyAccessor.currentKey(value);
+    }
+}"#,
+    );
+    let support = w.path().join("support");
+    javac(&i.cp, &[observer], &support);
+    i.cp.push_str(&format!(":{}", support.display()));
+    let source = r#"package fx;
+import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.InputConstants.Key;
+import com.mojang.blaze3d.platform.InputConstants.Type;
+import java.util.*;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.client.ToggleKeyMapping;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.resources.Identifier;
+public class ClientKeysProbe {
+    static void check(boolean v) { if (!v) throw new AssertionError(); }
+
+    static void duplicateCategory(Identifier id) {
+        try { Category.register(id); throw new AssertionError("expected duplicate IAE"); }
+        catch (IllegalArgumentException ex) {
+            check(ex.getMessage().equals(String.format(Locale.ROOT, "Category '%s' is already registered.", id)));
+        }
+    }
+
+    public static void categories() {
+        Category[] builtins = {
+            Category.MOVEMENT, Category.MISC, Category.MULTIPLAYER, Category.GAMEPLAY,
+            Category.INVENTORY, Category.CREATIVE, Category.SPECTATOR, Category.DEBUG
+        };
+        String[] paths = {
+            "movement", "misc", "multiplayer", "gameplay",
+            "inventory", "creative", "spectator", "debug"
+        };
+        for (int idx = 0; idx < builtins.length; idx++) {
+            Category c = builtins[idx];
+            check(c.id() == c.id());
+            check(c.id().equals(Identifier.withDefaultNamespace(paths[idx])));
+            check(c.toString().equals("Category[id=minecraft:" + paths[idx] + "]"));
+            duplicateCategory(Identifier.withDefaultNamespace(paths[idx]));
+        }
+        check(Category.INVENTORY == Category.INVENTORY);
+        Identifier id = Identifier.parse("probe:z");
+        Category first = Category.register(id);
+        check(first.id() == id);
+        Category empty = new Category(null);
+        check(empty.id() == null && empty.hashCode() == 0 && empty.equals(new Category(null)));
+        check(empty.toString().equals("Category[id=null]"));
+        check(!empty.equals(first) && !first.equals(empty));
+        Category equal = new Category(Identifier.parse("probe:z"));
+        check(first != equal && first.equals(equal) && equal.equals(first));
+        check(!first.equals(null) && !first.equals(id) && !first.equals(Category.INVENTORY));
+        check(first.hashCode() == 31 * "probe".hashCode() + "z".hashCode());
+        check(first.toString().equals("Category[id=probe:z]"));
+        duplicateCategory(equal.id());
+    }
+
+    public static void inputKeys() {
+        check(InputConstants.UNKNOWN == Type.KEYBOARD.getOrCreate(0));
+        check(Type.values() != Type.values() && Type.values().length == 2);
+        check(Type.valueOf("MOUSE") == Type.MOUSE && Type.KEYBOARD == Type.values()[0]);
+        Object[][] samples = {
+            {Type.KEYBOARD, 0, "key.keyboard.unknown", -1},
+            {Type.KEYBOARD, 4, "key.keyboard.a", -1},
+            {Type.KEYBOARD, 6, "key.keyboard.c", -1},
+            {Type.KEYBOARD, 30, "key.keyboard.1", 1},
+            {Type.KEYBOARD, 39, "key.keyboard.0", 0},
+            {Type.KEYBOARD, 89, "key.keyboard.keypad.1", 1},
+            {Type.KEYBOARD, 98, "key.keyboard.keypad.0", 0},
+            {Type.KEYBOARD, 99, "key.keyboard.keypad.period", -1},
+            {Type.KEYBOARD, 100, "key.keyboard.world.1", -1},
+            {Type.KEYBOARD, 115, "key.keyboard.f24", -1},
+            {Type.KEYBOARD, 220, "key.keyboard.keypad.decimal", -1},
+            {Type.KEYBOARD, 262, "key.keyboard.media.play", -1},
+            {Type.KEYBOARD, 290, "key.keyboard.end.call", -1},
+            {Type.MOUSE, 1, "key.mouse.left", -1},
+            {Type.MOUSE, 2, "key.mouse.middle", -1},
+            {Type.MOUSE, 3, "key.mouse.right", -1},
+            {Type.MOUSE, 8, "key.mouse.8", -1},
+        };
+        for (Object[] row : samples) {
+            Type type = (Type) row[0];
+            int code = (Integer) row[1];
+            String name = (String) row[2];
+            int digit = (Integer) row[3];
+            Key k = InputConstants.getKey(name);
+            check(k == type.getOrCreate(code) && k == InputConstants.getKey(new String(name)));
+            check(k.getName() == name && k.toString() == name);
+            check(k.getValue() == code && k.getType() == type && k.equals(k));
+            check(k.hashCode() == Objects.hash(type, code));
+            check(k.getNumericKeyValue().orElse(-1) == digit);
+        }
+        // KeyEvent lookup
+        check(InputConstants.getKey(new KeyEvent(6, 67, 0)) == Type.KEYBOARD.getOrCreate(6));
+        // Dynamic keys & separator-agnostic parsing & NAME_MAP overwrite
+        Key a = Type.KEYBOARD.getOrCreate(-1234);
+        Key b = Type.MOUSE.getOrCreate(-1234);
+        check(a != b && !a.equals(b) && !a.equals(null) && !a.equals("key.keyboard.-1234"));
+        check(a.getName() == a.toString() && a.getName().equals("key.keyboard.-1234"));
+        check(InputConstants.getKey("key.keyboard.-1234") == a);
+        check(InputConstants.getKey("key.mouse?-1234") == b);
+        check(Type.MOUSE.getOrCreate(30).getNumericKeyValue().orElse(-1) == 1);
+        Key one = InputConstants.getKey("key.keyboard.1");
+        check(one == Type.KEYBOARD.getOrCreate(30));
+        Key replacement = Type.KEYBOARD.getOrCreate(1);
+        check(one != replacement && InputConstants.getKey("key.keyboard.1") == replacement);
+        check(Type.KEYBOARD.getOrCreate(30) == one);
+        try { InputConstants.getKey("key.keyboard.oops"); throw new AssertionError(); }
+        catch (NumberFormatException ex) { check(ex.getMessage().equals("For input string: \"oops\"")); }
+        try { InputConstants.getKey((String) null); throw new AssertionError(); }
+        catch (NullPointerException ex) {
+            check(ex.getMessage().equals("Cannot invoke \"String.startsWith(String)\" because \"name\" is null"));
+        }
+        try { InputConstants.getKey("bogus"); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) { check(ex.getMessage().equals("Unknown key name: bogus")); }
+    }
+
+    public static void mappings() throws Exception {
+        Key a = Type.KEYBOARD.getOrCreate(30), b = Type.MOUSE.getOrCreate(2);
+        String name = new String("key.probe.first");
+        var first = new KeyMapping(name, 30, Category.INVENTORY);
+        check(first.getName() == name && first.getCategory() == Category.INVENTORY);
+        check(!first.isUnbound() && first.getDefaultKey() == a);
+        check(observer.Keys.current(first) == a && first.saveString() == a.getName());
+        check(first.matches(a) && !first.matches(b));
+        check(first.matches(new KeyEvent(30, 49, 0)) && !first.matches(new KeyEvent(6, 67, 0)));
+        var second = new KeyMapping("key.probe.second", Type.MOUSE, 2, Category.MISC);
+        var third = new KeyMapping("key.probe.third", Type.MOUSE, 2, Category.MISC, 5);
+        var toggle = new ToggleKeyMapping("key.probe.toggle", 6, Category.MOVEMENT, () -> true, false);
+        check(second.getDefaultKey() == b && observer.Keys.current(second) == b);
+        check(third.getDefaultKey() == b && toggle.getDefaultKey() == Type.KEYBOARD.getOrCreate(6));
+        first.setKey(b);
+        check(first.getDefaultKey() == a && observer.Keys.current(first) == b);
+        check(first.saveString() == b.getName() && first.matches(b) && !first.matches(a));
+        third.setKey(InputConstants.UNKNOWN);
+        check(third.isUnbound() && !third.matches(InputConstants.UNKNOWN));
+        // KeyMappingHelper & KeyMappingRegistryImpl registration & getBoundKeyOf & null/duplicate guards
+        check(KeyMappingHelper.registerKeyMapping(first) == first);
+        check(KeyMappingHelper.getBoundKeyOf(first) == b);
+        check(KeyMappingHelper.registerKeyMapping(toggle) == toggle);
+        check(net.fabricmc.fabric.impl.client.keymapping.KeyMappingRegistryImpl.registerKeyMapping(second) == second);
+        try { KeyMappingHelper.registerKeyMapping(null); throw new AssertionError(); }
+        catch (NullPointerException ex) { check(ex.getMessage().equals("key mapping cannot be null")); }
+        try { KeyMappingHelper.registerKeyMapping(first); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) { check(ex.getMessage().contains("twice: key.probe.first")); }
+        var dupName = new KeyMapping("key.probe.first", 6, Category.MISC);
+        try { KeyMappingHelper.registerKeyMapping(dupName); throw new AssertionError(); }
+        catch (IllegalArgumentException ex) { check(ex.getMessage().contains("equal ID: key.probe.first!")); }
+    }
+
+    public static void displayCounted() { InputConstants.UNKNOWN.getDisplayName(); }
+    public static void labelCounted() { Category.INVENTORY.label(); }
+    public static void translatedCounted() {
+        new KeyMapping("key.probe.tr", 6, Category.MISC).getTranslatedKeyMessage();
+    }
+    public static void sameCountedBecauseFabricMixinHooksIt() {
+        var x = new KeyMapping("key.probe.same1", 6, Category.MISC);
+        var y = new KeyMapping("key.probe.same2", 6, Category.MISC);
+        if (x.same(y)) throw new AssertionError("expected counted false, not vanilla true");
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "clientkeys",
+        None,
+        Some(("fx/ClientKeysProbe.java", source)),
+        json!({"main":[
+            "fx.ClientKeysProbe::categories",
+            "fx.ClientKeysProbe::inputKeys",
+            "fx.ClientKeysProbe::mappings",
+            "fx.ClientKeysProbe::displayCounted",
+            "fx.ClientKeysProbe::labelCounted",
+            "fx.ClientKeysProbe::translatedCounted",
+            "fx.ClientKeysProbe::sameCountedBecauseFabricMixinHooksIt"
+        ]}),
+    );
+    let r = client_report(&i, w.path(), &[&jar]);
+    let failed = r["failed"].as_array().unwrap();
+    // All 7 probe entrypoints return cleanly (`same` is hooked by Fabric API's KeyMappingMixin,
+    // so it counts and returns neutral false instead of answering vanilla true; display/label/
+    // translated return counted Component placeholders discarded by void callers).
+    assert_eq!(
+        failed,
+        &Vec::<Value>::new(),
+        "unexpected failures: {failed:?}"
+    );
+    let results = r["entrypoint_results"].as_array().unwrap();
+    let probe_ok = results
+        .iter()
+        .filter(|e| e["class"] == "fx.ClientKeysProbe" && e["returned"] == true)
+        .count();
+    assert_eq!(
+        probe_ok, 7,
+        "expected all 7 probe entrypoints to return: {results:?}"
+    );
+    let unknown = r["unknown_host_calls"].as_array().unwrap();
+    for expected in [
+        "com/mojang/blaze3d/platform/InputConstants$Key#getDisplayName()Lnet/minecraft/network/chat/Component;",
+        "net/minecraft/client/KeyMapping$Category#label()Lnet/minecraft/network/chat/Component;",
+        "net/minecraft/client/KeyMapping#getTranslatedKeyMessage()Lnet/minecraft/network/chat/Component;",
+        "net/minecraft/client/KeyMapping#same(Lnet/minecraft/client/KeyMapping;)Z",
     ] {
         assert!(
-            r["unknown_host_calls"]
-                .as_array()
-                .unwrap()
-                .contains(&json!([field, 1])),
-            "missing {field}: {}",
-            r["failed"]
+            unknown.iter().any(|row| row[0].as_str() == Some(expected)),
+            "expected counted call {expected} missing from {unknown:?}"
         );
+    }
+    for row in unknown {
+        let key = row[0].as_str().unwrap();
+        if key.starts_with("com/mojang/blaze3d/platform/InputConstants")
+            || key.starts_with("net/minecraft/client/KeyMapping")
+            || key.starts_with("net/fabricmc/fabric/api/client/keymapping/")
+        {
+            assert!(
+                key.contains("#getDisplayName(")
+                    || key.contains("#label(")
+                    || key.contains("#getTranslatedKeyMessage(")
+                    || key.contains("#same("),
+                "unexpected counted client-key call: {row}"
+            );
+        }
+    }
+}
+
+/// Decaf iron honesty rule: any unpinned selected Mixin targeting a modelled client-key method
+/// MUST cause that method (and any producer depending on it) to count & refuse rather than
+/// silently returning vanilla answers.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_key_mixin_targets_count_honestly() {
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let src = w.path().join("mxsrc");
+    let sources = vec![
+        write(
+            &src.join("fx/mixin/HookKeyNameMixin.java"),
+            r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "com.mojang.blaze3d.platform.InputConstants$Key", remap = false)
+public abstract class HookKeyNameMixin {
+    @Inject(method = "getName", at = @At("HEAD"))
+    private void hookName(CallbackInfoReturnable<String> cir) {}
+}"#,
+        ),
+        write(
+            &src.join("fx/mixin/HookCategoryRegisterMixin.java"),
+            r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "net.minecraft.client.KeyMapping$Category", remap = false)
+public abstract class HookCategoryRegisterMixin {
+    @Inject(method = "register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;", at = @At("RETURN"))
+    private static void hookRegister(net.minecraft.resources.Identifier id, CallbackInfoReturnable<Object> cir) {}
+}"#,
+        ),
+        write(
+            &src.join("fx/mixin/HookKeyMappingDefaultMixin.java"),
+            r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "net.minecraft.client.KeyMapping", remap = false)
+public abstract class HookKeyMappingDefaultMixin {
+    @Inject(method = "isDefault", at = @At("HEAD"))
+    private void hookIsDefault(CallbackInfoReturnable<Boolean> cir) {}
+}"#,
+        ),
+        write(
+            &src.join("fx/Probe.java"),
+            r#"package fx;
+import com.mojang.blaze3d.platform.InputConstants;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.KeyMapping.Category;
+import net.minecraft.resources.Identifier;
+public class Probe {
+    public static void hookedKeyName() {
+        String s = InputConstants.UNKNOWN.getName();
+        if (s != null && s.isEmpty()) throw new AssertionError();
+    }
+    public static void unhookedKeyValue() {
+        if (InputConstants.UNKNOWN.getValue() != 0) throw new AssertionError();
+    }
+    public static void hookedCategoryRegister() {
+        Category.register(Identifier.parse("mx:custom"));
+    }
+    public static void hookedCategoryConstant() {
+        Object unused = Category.INVENTORY;
+    }
+    public static void hookedIsDefault() {
+        var m = new KeyMapping("key.mx.a", 6, null);
+        if (m.isDefault()) throw new AssertionError("expected counted refusal");
+    }
+    public static void unhookedGetName() {
+        var m = new KeyMapping("key.mx.b", 6, null);
+        if (!"key.mx.b".equals(m.getName())) throw new AssertionError();
+    }
+}"#,
+        ),
+    ];
+    let classes = w.path().join("mxclasses");
+    javac(&i.cp, &sources, &classes);
+    let mut files = vec![
+        (
+            "fabric.mod.json".into(),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "id": "keymixinhonesty",
+                "version": "1",
+                "depends": {"fabric-api": "*"},
+                "mixins": ["keymixinhonesty.mixins.json"],
+                "entrypoints": {
+                    "main": [
+                        "fx.Probe::hookedKeyName",
+                        "fx.Probe::unhookedKeyValue",
+                        "fx.Probe::hookedCategoryRegister",
+                        "fx.Probe::hookedCategoryConstant",
+                        "fx.Probe::hookedIsDefault",
+                        "fx.Probe::unhookedGetName"
+                    ]
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "keymixinhonesty.mixins.json".into(),
+            serde_json::to_vec(&json!({
+                "required": true,
+                "package": "fx.mixin",
+                "compatibilityLevel": "JAVA_21",
+                "client": [
+                    "HookKeyNameMixin",
+                    "HookCategoryRegisterMixin",
+                    "HookKeyMappingDefaultMixin"
+                ]
+            }))
+            .unwrap(),
+        ),
+    ];
+    for entry in [
+        "fx/Probe.class",
+        "fx/mixin/HookKeyNameMixin.class",
+        "fx/mixin/HookCategoryRegisterMixin.class",
+        "fx/mixin/HookKeyMappingDefaultMixin.class",
+    ] {
+        files.push((entry.into(), fs::read(classes.join(entry)).unwrap()));
+    }
+    let jar = w.path().join("keymixinhonesty.jar");
+    fs::write(&jar, zip(files)).unwrap();
+    let r = client_report(&i, w.path(), &[&jar]);
+    let failed = r["failed"].as_array().unwrap();
+    let unknown = r["unknown_host_calls"].as_array().unwrap();
+    // 2 unhooked probes (`unhookedKeyValue`, `unhookedGetName`) succeed; the 4 hooked probes
+    // count (`hookedKeyName` discards a counted String placeholder, while the other 3 refuse).
+    let probe_ok = r["entrypoint_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["class"] == "fx.Probe" && e["returned"] == true)
+        .count();
+    assert!(
+        probe_ok >= 2,
+        "expected unhooked probes to return cleanly: failed={failed:?}"
+    );
+    assert!(
+        !failed
+            .iter()
+            .any(|e| e.as_str().unwrap().contains("AssertionError")),
+        "unexpected AssertionError in mixin honesty test: {failed:?}"
+    );
+    // Every hooked method MUST count!
+    for expected in [
+        "com/mojang/blaze3d/platform/InputConstants$Key#getName()Ljava/lang/String;",
+        "net/minecraft/client/KeyMapping$Category#register(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping$Category#INVENTORYLnet/minecraft/client/KeyMapping$Category;",
+        "net/minecraft/client/KeyMapping#isDefault()Z",
+    ] {
         assert!(
-            r["failed"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e.as_str().unwrap().contains(field)),
-            "{}",
-            r["failed"]
+            unknown.iter().any(|row| row[0].as_str() == Some(expected)),
+            "hooked member {expected} was NOT counted! unknown={unknown:?}, failed={failed:?}"
         );
     }
 }

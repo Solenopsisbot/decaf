@@ -17,6 +17,8 @@ const DEBUG_ENTRIES: &str = "net/minecraft/client/gui/components/debug/DebugScre
 const MENU_SCREENS: &str = "net/minecraft/client/gui/screens/MenuScreens";
 const MODEL_LAYERS: &str = "net/fabricmc/fabric/api/client/rendering/v1/ModelLayerRegistry";
 const ENTITY_RENDERERS: &str = "net/fabricmc/fabric/api/client/rendering/v1/EntityRendererRegistry";
+const BLOCK_ENTITY_RENDERERS: &str =
+    "net/fabricmc/fabric/api/client/rendering/v1/BlockEntityRendererRegistry";
 const MODEL_LOADING: &str = "net/fabricmc/fabric/api/client/model/loading/v1/ModelLoadingPlugin";
 const PREPARABLE_MODEL_LOADING: &str =
     "net/fabricmc/fabric/api/client/model/loading/v1/PreparableModelLoadingPlugin";
@@ -51,6 +53,10 @@ pub(crate) enum Registration {
     },
     EntityRenderer {
         entity_type: Value,
+        provider: Value,
+    },
+    BlockEntityRenderer {
+        block_entity_type: Value,
         provider: Value,
     },
     ModelLayer {
@@ -123,6 +129,13 @@ impl State {
                     provider,
                 } => {
                     push(out, entity_type);
+                    push(out, provider);
+                }
+                Registration::BlockEntityRenderer {
+                    block_entity_type,
+                    provider,
+                } => {
+                    push(out, block_entity_type);
                     push(out, provider);
                 }
                 Registration::ModelLayer { location, provider } => {
@@ -556,6 +569,13 @@ pub(crate) fn invoke(
             });
             Some(Ok(Value::Void))
         }
+        (BLOCK_ENTITY_RENDERERS, "register") if args.len() == 2 => {
+            state.registrations.push(Registration::BlockEntityRenderer {
+                block_entity_type: args[0].clone(),
+                provider: args[1].clone(),
+            });
+            Some(Ok(Value::Void))
+        }
         (MODEL_LAYERS, "registerModelLayer") if args.len() == 2 => {
             if args[0] == Value::Ref(None) {
                 return Some(Err(NativeError::UncaughtException {
@@ -795,10 +815,45 @@ pub(crate) fn summary(state: &State) -> serde_json::Value {
             Registration::ParticleProvider { .. } => "particle_provider".to_owned(),
             Registration::MenuScreen { .. } => "menu_screen".to_owned(),
             Registration::EntityRenderer { .. } => "entity_renderer".to_owned(),
+            Registration::BlockEntityRenderer { .. } => "block_entity_renderer".to_owned(),
             Registration::ModelLayer { .. } => "model_layer".to_owned(),
             Registration::ModelLoadingPlugin { .. } => "model_loading_plugin".to_owned(),
             Registration::RangeSelectProperty { id, .. } => format!("range_select_property:{id}"),
         })
         .collect::<Vec<_>>();
     serde_json::json!({ "count": order.len(), "order": order })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_entity_renderer_registry_records_registrations() {
+        let mut state = State::default();
+        let r = MethodRef {
+            owner: BLOCK_ENTITY_RENDERERS.into(),
+            name: "register".into(),
+            descriptor: "(Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/client/renderer/blockentity/BlockEntityRendererProvider;)V".into(),
+        };
+        let ty = Value::Ref(Some("block_entity/demo:chest".into()));
+        let provider = Value::Ref(Some("lambda/demo:chest_renderer".into()));
+        assert_eq!(
+            invoke(&mut state, &r, &[ty.clone(), provider.clone()])
+                .unwrap()
+                .unwrap(),
+            Value::Void
+        );
+        assert_eq!(
+            state.registrations,
+            vec![Registration::BlockEntityRenderer {
+                block_entity_type: ty,
+                provider,
+            }]
+        );
+        assert_eq!(
+            summary(&state),
+            serde_json::json!({ "count": 1, "order": ["block_entity_renderer"] })
+        );
+    }
 }

@@ -60,6 +60,12 @@ pub(super) mod kind {
     /// `entity_data.rs`'s `EntityDataAccessor`.
     pub(in super::super) const ACCESSOR: u8 = 8;
     pub(in super::super) const TOOL_MATERIAL: u8 = 9;
+    /// `client_keys.rs`'s JVM-owned `InputConstants$Key`, `KeyMapping$Category`, `KeyMapping`,
+    /// and `KeyEvent`.
+    pub(in super::super) const INPUT_KEY: u8 = 10;
+    pub(in super::super) const KEY_CATEGORY: u8 = 11;
+    pub(in super::super) const KEY_MAPPING: u8 = 12;
+    pub(in super::super) const KEY_EVENT: u8 = 13;
 }
 
 type Fields = &'static [(&'static str, &'static str)];

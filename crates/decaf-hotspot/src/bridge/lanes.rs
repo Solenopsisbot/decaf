@@ -137,6 +137,12 @@ pub(super) fn invoke<const N: usize>(
             return Ok(i64::from(present));
         }
     }
+    if let Some(env) = env.as_deref_mut()
+        && let Some(route) = state.routes.get(id).cloned()
+        && let Some(scalar) = state.client_key_scalar_lane(env, &route, recv, &args)?
+    {
+        return Ok(scalar);
+    }
     // The tables are read while the backend answers; nothing is cloned on this path.
     let (answer, result_code, keeps, is_constructor) = {
         let State {
@@ -222,6 +228,9 @@ macro_rules! lane {
                 if let Some(call) = s.attachment_call(id, &route)
                     && let Some(answer) = call.lanes(s, env, &route, recv, &args)?
                 {
+                    return Ok(answer);
+                }
+                if let Some(answer) = s.client_key_object_lane(env, &route, recv, &args)? {
                     return Ok(answer);
                 }
                 let captures = s.stream_captures(env, id, &route)?;

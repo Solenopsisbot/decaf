@@ -451,6 +451,18 @@ const MAX_TASKS: usize = 64;
 /// A vanilla mapping read through `options.keyJump`...: `client/vanilla-key/key.jump`.
 const VANILLA_KEY: &str = "client/vanilla-key/";
 use crate::client_values::CATEGORY;
+/// The categories `KeyMapping.Category` registers itself (`(FIELD_NAME, path)`).
+pub const VANILLA_CATEGORY_CONSTANTS: &[(&str, &str)] = &[
+    ("MOVEMENT", "movement"),
+    ("MISC", "misc"),
+    ("MULTIPLAYER", "multiplayer"),
+    ("GAMEPLAY", "gameplay"),
+    ("INVENTORY", "inventory"),
+    ("CREATIVE", "creative"),
+    ("SPECTATOR", "spectator"),
+    ("DEBUG", "debug"),
+];
+
 /// The categories `KeyMapping.Category` registers itself (`minecraft:<name>`).
 const VANILLA_CATEGORIES: &[&str] = &[
     "movement",
@@ -517,6 +529,7 @@ const RENDER_PIPELINES: &str = "net/minecraft/client/renderer/RenderPipelines";
 const RENDER_PIPELINE_DESC: &str = "Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;";
 pub(crate) const GUI_TEXTURED_PIPELINE: &str = "client/render-pipeline/gui_textured";
 const KEY_HELPER: &str = "net/fabricmc/fabric/api/client/keymapping/v1/KeyMappingHelper";
+const KEY_REGISTRY_IMPL: &str = "net/fabricmc/fabric/impl/client/keymapping/KeyMappingRegistryImpl";
 const HUD_REGISTRY: &str = "net/fabricmc/fabric/api/client/rendering/v1/hud/HudElementRegistry";
 /// `HudElement.extractRenderState` and NeoForge's `GuiLayer.render` share it.
 const LAYER_DESCRIPTOR: &str =
@@ -910,6 +923,8 @@ pub(crate) struct ClientState {
     categories: BTreeMap<String, String>,
     /// The ids `KeyMapping.Category.register` made a category of.
     registered_categories: std::collections::BTreeSet<String>,
+    /// Dynamic `InputConstants$Key.NAME_MAP` overrides created by `Type.getOrCreate(code)`.
+    input_key_name_overrides: BTreeMap<String, (bool, i32)>,
     keys: Vec<ClientKeyMapping>,
     /// Registrations that could not become a mapping or layer, with why.
     refused: Vec<String>,
@@ -1055,27 +1070,83 @@ fn text_arg(value: &Value, states: &crate::host_component::States) -> Option<Cli
     Some(ClientText::Literal(cut(text)))
 }
 
-/// The `InputConstants` name of a key code: an SDL scancode for a keyboard
-/// key (`InputConstants.KEY_C` is 6 in 26.3), a button for a mouse one.
-pub fn input_key_name(mouse: bool, code: i32) -> String {
+/// Built-in mouse button names registered in MC 26.3 `InputConstants$Type.<clinit>`.
+pub const MOUSE_NAMES: &[(i32, &str)] = &[
+    (1, "key.mouse.left"),
+    (2, "key.mouse.middle"),
+    (3, "key.mouse.right"),
+    (4, "key.mouse.4"),
+    (5, "key.mouse.5"),
+    (6, "key.mouse.6"),
+    (7, "key.mouse.7"),
+    (8, "key.mouse.8"),
+];
+
+/// Built-in static name for one of MC 26.3's 255 pre-populated `InputConstants$Key`s,
+/// or `None` when `Type.getOrCreate(code)` synthesizes a dynamic key.
+pub fn input_key_builtin_name(mouse: bool, code: i32) -> Option<&'static str> {
     if mouse {
-        return match code {
-            1 => "key.mouse.left".into(),
-            2 => "key.mouse.middle".into(),
-            3 => "key.mouse.right".into(),
-            n => format!("key.mouse.{n}"),
-        };
+        return MOUSE_NAMES
+            .iter()
+            .find(|(button, _)| *button == code)
+            .map(|(_, name)| *name);
     }
     if code == 0 {
-        return "key.keyboard.unknown".into();
+        return Some("key.keyboard.unknown");
+    }
+    KEYBOARD_NAMES
+        .binary_search_by_key(&code, |(scancode, _)| *scancode)
+        .ok()
+        .map(|idx| KEYBOARD_NAMES[idx].1)
+}
+
+/// Look up one of MC 26.3's 255 built-in `InputConstants$Key`s by name -> `(is_mouse, code)`.
+pub fn input_key_builtin_code(name: &str) -> Option<(bool, i32)> {
+    if name == "key.keyboard.unknown" {
+        return Some((false, 0));
+    }
+    if let Some(&(code, _)) = MOUSE_NAMES.iter().find(|(_, known)| *known == name) {
+        return Some((true, code));
     }
     KEYBOARD_NAMES
         .iter()
-        .find(|(scancode, _)| *scancode == code)
-        .map_or_else(
-            || format!("key.keyboard.{code}"),
-            |(_, name)| (*name).into(),
-        )
+        .find(|(_, known)| *known == name)
+        .map(|&(code, _)| (false, code))
+}
+
+/// Java `Identifier.hashCode()` for a canonical `<namespace>:<path>` string.
+pub fn identifier_hash(id: &str) -> i32 {
+    crate::hash_map_order::identifier_hash(id)
+}
+
+/// MC 26.3 `InputConstants$Key.getNumericKeyValue()` (20 SDL scancode arms; ignores `type`).
+pub fn input_key_numeric_value(code: i32) -> Option<i32> {
+    match code {
+        30 | 89 => Some(1),
+        31 | 90 => Some(2),
+        32 | 91 => Some(3),
+        33 | 92 => Some(4),
+        34 | 93 => Some(5),
+        35 | 94 => Some(6),
+        36 | 95 => Some(7),
+        37 | 96 => Some(8),
+        38 | 97 => Some(9),
+        39 | 98 => Some(0),
+        _ => None,
+    }
+}
+
+/// The `InputConstants` name of a key code: an SDL scancode for a keyboard
+/// key (`InputConstants.KEY_C` is 6 in 26.3), a button for a mouse one.
+pub fn input_key_name(mouse: bool, code: i32) -> String {
+    if let Some(name) = input_key_builtin_name(mouse, code) {
+        return name.into();
+    }
+    if mouse {
+        format!("key.mouse.{code}")
+    } else {
+        format!("key.keyboard.{code}")
+    }
 }
 
 fn input_key_marker(mouse: bool, code: i32) -> String {
@@ -1091,39 +1162,50 @@ fn input_key_parts(marker: &str) -> Option<(bool, i32)> {
     Some((kind == "MOUSE", value.parse().ok()?))
 }
 
-fn input_key_from_name(name: &str) -> Result<String, String> {
-    if name == "key.keyboard.unknown" {
-        return Ok(input_key_marker(false, 0));
+enum KeyNameError {
+    IndexOutOfBounds(String),
+    NumberFormat(String),
+    Unknown(String),
+}
+
+fn input_key_from_name(
+    overrides: &mut BTreeMap<String, (bool, i32)>,
+    name: &str,
+) -> Result<String, KeyNameError> {
+    if let Some(&(mouse, code)) = overrides.get(name) {
+        return Ok(input_key_marker(mouse, code));
     }
-    for (known, code) in [
-        ("key.mouse.left", 1),
-        ("key.mouse.middle", 2),
-        ("key.mouse.right", 3),
-    ] {
-        if name == known {
-            return Ok(input_key_marker(true, code));
-        }
+    if let Some((mouse, code)) = input_key_builtin_code(name) {
+        return Ok(input_key_marker(mouse, code));
     }
-    for (code, known) in KEYBOARD_NAMES {
-        if *known == name {
-            return Ok(input_key_marker(false, *code));
-        }
-    }
-    for (prefix, mouse) in [("key.keyboard.", false), ("key.mouse.", true)] {
-        if let Some(number) = name.strip_prefix(prefix) {
-            let code = number
-                .parse::<i32>()
-                .map_err(|_| format!("For input string: \"{number}\""))?;
+    for (prefix, mouse) in [("key.keyboard", false), ("key.mouse", true)] {
+        if name.starts_with(prefix) {
+            // MC 26.3 calls `name.substring(type.defaultPrefix.length() + 1)` without
+            // checking the separator character at `defaultPrefix.length()`.
+            let skip = prefix.len() + 1;
+            let Some(number) = name.get(skip..) else {
+                return Err(KeyNameError::IndexOutOfBounds(format!(
+                    "Range [{skip}, {}) out of bounds for length {}",
+                    name.len(),
+                    name.len()
+                )));
+            };
+            let code = number.parse::<i32>().map_err(|_| {
+                KeyNameError::NumberFormat(format!("For input string: \"{number}\""))
+            })?;
+            if input_key_builtin_name(mouse, code).is_none() {
+                let dynamic_name = input_key_name(mouse, code);
+                overrides.insert(dynamic_name, (mouse, code));
+            }
             return Ok(input_key_marker(mouse, code));
         }
     }
-    Err(format!("Unknown key name: {name}"))
+    Err(KeyNameError::Unknown(format!("Unknown key name: {name}")))
 }
 
-/// `InputConstants` keyboard names by SDL scancode (26.3): the subset a key
-/// mapping's default uses. The full table is `horizon_client_input::key_names`,
-/// which this crate cannot depend on; the game re-checks every default there.
-const KEYBOARD_NAMES: &[(i32, &str)] = &[
+/// Complete MC 26.3 `InputConstants` keyboard names by SDL scancode (all 246 non-zero
+/// scancodes registered by `InputConstants$Type.<clinit>`, sorted by scancode for binary search).
+pub const KEYBOARD_NAMES: &[(i32, &str)] = &[
     (4, "key.keyboard.a"),
     (5, "key.keyboard.b"),
     (6, "key.keyboard.c"),
@@ -1170,6 +1252,7 @@ const KEYBOARD_NAMES: &[(i32, &str)] = &[
     (47, "key.keyboard.left.bracket"),
     (48, "key.keyboard.right.bracket"),
     (49, "key.keyboard.backslash"),
+    (50, "key.keyboard.world.2"),
     (51, "key.keyboard.semicolon"),
     (52, "key.keyboard.apostrophe"),
     (53, "key.keyboard.grave.accent"),
@@ -1218,7 +1301,115 @@ const KEYBOARD_NAMES: &[(i32, &str)] = &[
     (96, "key.keyboard.keypad.8"),
     (97, "key.keyboard.keypad.9"),
     (98, "key.keyboard.keypad.0"),
-    (99, "key.keyboard.keypad.decimal"),
+    (99, "key.keyboard.keypad.period"),
+    (100, "key.keyboard.world.1"),
+    (101, "key.keyboard.application"),
+    (102, "key.keyboard.power"),
+    (103, "key.keyboard.keypad.equal"),
+    (104, "key.keyboard.f13"),
+    (105, "key.keyboard.f14"),
+    (106, "key.keyboard.f15"),
+    (107, "key.keyboard.f16"),
+    (108, "key.keyboard.f17"),
+    (109, "key.keyboard.f18"),
+    (110, "key.keyboard.f19"),
+    (111, "key.keyboard.f20"),
+    (112, "key.keyboard.f21"),
+    (113, "key.keyboard.f22"),
+    (114, "key.keyboard.f23"),
+    (115, "key.keyboard.f24"),
+    (116, "key.keyboard.execute"),
+    (117, "key.keyboard.help"),
+    (118, "key.keyboard.menu"),
+    (119, "key.keyboard.select"),
+    (120, "key.keyboard.stop"),
+    (121, "key.keyboard.again"),
+    (122, "key.keyboard.undo"),
+    (123, "key.keyboard.cut"),
+    (124, "key.keyboard.copy"),
+    (125, "key.keyboard.paste"),
+    (126, "key.keyboard.find"),
+    (127, "key.keyboard.mute"),
+    (128, "key.keyboard.volume.up"),
+    (129, "key.keyboard.volume.down"),
+    (133, "key.keyboard.keypad.comma"),
+    (134, "key.keyboard.keypad.equals.as400"),
+    (135, "key.keyboard.international1"),
+    (136, "key.keyboard.international2"),
+    (137, "key.keyboard.international3"),
+    (138, "key.keyboard.international4"),
+    (139, "key.keyboard.international5"),
+    (140, "key.keyboard.international6"),
+    (141, "key.keyboard.international7"),
+    (142, "key.keyboard.international8"),
+    (143, "key.keyboard.international9"),
+    (144, "key.keyboard.lang1"),
+    (145, "key.keyboard.lang2"),
+    (146, "key.keyboard.lang3"),
+    (147, "key.keyboard.lang4"),
+    (148, "key.keyboard.lang5"),
+    (149, "key.keyboard.lang6"),
+    (150, "key.keyboard.lang7"),
+    (151, "key.keyboard.lang8"),
+    (152, "key.keyboard.lang9"),
+    (153, "key.keyboard.alternate.erase"),
+    (154, "key.keyboard.sys.req"),
+    (155, "key.keyboard.cancel"),
+    (156, "key.keyboard.clear"),
+    (157, "key.keyboard.prior"),
+    (158, "key.keyboard.enter2"),
+    (159, "key.keyboard.separator"),
+    (160, "key.keyboard.out"),
+    (161, "key.keyboard.oper"),
+    (162, "key.keyboard.clear.again"),
+    (163, "key.keyboard.crsel"),
+    (164, "key.keyboard.exsel"),
+    (176, "key.keyboard.keypad.00"),
+    (177, "key.keyboard.keypad.000"),
+    (178, "key.keyboard.thousands.separator"),
+    (179, "key.keyboard.decimal.separator"),
+    (180, "key.keyboard.currency.unit"),
+    (181, "key.keyboard.currency.subunit"),
+    (182, "key.keyboard.keypad.left.parenthesis"),
+    (183, "key.keyboard.keypad.right.parenthesis"),
+    (184, "key.keyboard.keypad.left.brace"),
+    (185, "key.keyboard.keypad.right.brace"),
+    (186, "key.keyboard.keypad.tab"),
+    (187, "key.keyboard.keypad.backspace"),
+    (188, "key.keyboard.keypad.a"),
+    (189, "key.keyboard.keypad.b"),
+    (190, "key.keyboard.keypad.c"),
+    (191, "key.keyboard.keypad.d"),
+    (192, "key.keyboard.keypad.e"),
+    (193, "key.keyboard.keypad.f"),
+    (194, "key.keyboard.keypad.xor"),
+    (195, "key.keyboard.keypad.power"),
+    (196, "key.keyboard.keypad.percent"),
+    (197, "key.keyboard.keypad.less"),
+    (198, "key.keyboard.keypad.greater"),
+    (199, "key.keyboard.keypad.ampersand"),
+    (200, "key.keyboard.keypad.double.ampersand"),
+    (201, "key.keyboard.keypad.vertical.bar"),
+    (202, "key.keyboard.keypad.double.vertical.bar"),
+    (203, "key.keyboard.keypad.colon"),
+    (204, "key.keyboard.keypad.hash"),
+    (205, "key.keyboard.keypad.space"),
+    (206, "key.keyboard.keypad.at"),
+    (207, "key.keyboard.keypad.exclamation"),
+    (208, "key.keyboard.keypad.memory.store"),
+    (209, "key.keyboard.keypad.memory.recall"),
+    (210, "key.keyboard.keypad.memory.clear"),
+    (211, "key.keyboard.keypad.memory.add"),
+    (212, "key.keyboard.keypad.memory.subtract"),
+    (213, "key.keyboard.keypad.memory.multiply"),
+    (214, "key.keyboard.keypad.memory.divide"),
+    (215, "key.keyboard.keypad.plus.minus"),
+    (216, "key.keyboard.keypad.clear"),
+    (217, "key.keyboard.keypad.clear.entry"),
+    (218, "key.keyboard.keypad.binary"),
+    (219, "key.keyboard.keypad.octal"),
+    (220, "key.keyboard.keypad.decimal"),
+    (221, "key.keyboard.keypad.hexadecimal"),
     (224, "key.keyboard.left.control"),
     (225, "key.keyboard.left.shift"),
     (226, "key.keyboard.left.alt"),
@@ -1227,6 +1418,40 @@ const KEYBOARD_NAMES: &[(i32, &str)] = &[
     (229, "key.keyboard.right.shift"),
     (230, "key.keyboard.right.alt"),
     (231, "key.keyboard.right.win"),
+    (257, "key.keyboard.mode"),
+    (258, "key.keyboard.sleep"),
+    (259, "key.keyboard.wake"),
+    (260, "key.keyboard.channel.up"),
+    (261, "key.keyboard.channel.down"),
+    (262, "key.keyboard.media.play"),
+    (263, "key.keyboard.media.pause"),
+    (264, "key.keyboard.media.record"),
+    (265, "key.keyboard.media.fast.forward"),
+    (266, "key.keyboard.media.rewind"),
+    (267, "key.keyboard.media.next.track"),
+    (268, "key.keyboard.media.previous.track"),
+    (269, "key.keyboard.media.stop"),
+    (270, "key.keyboard.media.eject"),
+    (271, "key.keyboard.media.play.pause"),
+    (272, "key.keyboard.media.select"),
+    (273, "key.keyboard.ac.new"),
+    (274, "key.keyboard.ac.open"),
+    (275, "key.keyboard.ac.close"),
+    (276, "key.keyboard.ac.exit"),
+    (277, "key.keyboard.ac.save"),
+    (278, "key.keyboard.ac.print"),
+    (279, "key.keyboard.ac.properties"),
+    (280, "key.keyboard.ac.search"),
+    (281, "key.keyboard.ac.home"),
+    (282, "key.keyboard.ac.back"),
+    (283, "key.keyboard.ac.forward"),
+    (284, "key.keyboard.ac.stop"),
+    (285, "key.keyboard.ac.refresh"),
+    (286, "key.keyboard.ac.bookmarks"),
+    (287, "key.keyboard.soft.left"),
+    (288, "key.keyboard.soft.right"),
+    (289, "key.keyboard.call"),
+    (290, "key.keyboard.end.call"),
 ];
 
 /// A category marker's identifier: `key-category/<namespace>:<path>`.
@@ -1384,6 +1609,33 @@ impl StdHost {
     /// it did before the surface existed.
     fn client_environment(&self) -> bool {
         self.environment_type != "SERVER"
+    }
+
+    /// Whether this host is configured for a client environment.
+    pub fn is_client_environment(&self) -> bool {
+        self.client_environment()
+    }
+
+    /// Record a JVM-owned `KeyMapping` registration made on HotSpot so
+    /// [`Self::client_key_mappings`] and reports reflect it.
+    pub fn record_client_key_mapping(
+        &mut self,
+        marker: String,
+        name: String,
+        default_key: String,
+        category: String,
+        source: &'static str,
+    ) {
+        if self.client.keys.iter().any(|key| key.marker == marker) {
+            return;
+        }
+        self.client.keys.push(ClientKeyMapping {
+            marker,
+            name,
+            default_key,
+            category,
+            source,
+        });
     }
 
     /// Registration-only client APIs, in the order the jar called them.
@@ -1750,9 +2002,12 @@ impl StdHost {
             {
                 Some(Ok(marker(input_key_marker(false, 0))))
             }
-            (KEY_CATEGORY, name) if r.descriptor == format!("L{KEY_CATEGORY};") => Some(Ok(
-                marker(format!("{CATEGORY}minecraft:{}", name.to_ascii_lowercase())),
-            )),
+            (KEY_CATEGORY, name) if r.descriptor == format!("L{KEY_CATEGORY};") => {
+                VANILLA_CATEGORY_CONSTANTS
+                    .iter()
+                    .find(|(field, _)| *field == name)
+                    .map(|(_, path)| Ok(marker(format!("{CATEGORY}minecraft:{path}"))))
+            }
             (MINECRAFT_CLASS, name) => Some(Ok(match name {
                 "player" => frame
                     .and_then(|f| f.player.as_ref())
@@ -1917,26 +2172,51 @@ impl StdHost {
                     }
                     _ => crate::game_object::text(value)?,
                 };
-                Some(match input_key_from_name(name) {
-                    Ok(key) => Ok(marker(key)),
-                    Err(message) if message.starts_with("Unknown key name:") => {
-                        Err(NativeError::UncaughtException {
-                            class: "java/lang/IllegalArgumentException".into(),
-                            message: Some(message),
-                            frame: None,
-                        })
-                    }
-                    Err(message) => Err(NativeError::UncaughtException {
-                        class: "java/lang/NumberFormatException".into(),
-                        message: Some(message),
-                        frame: None,
-                    }),
-                })
+                Some(
+                    match input_key_from_name(&mut state.input_key_name_overrides, name) {
+                        Ok(key) => Ok(marker(key)),
+                        Err(KeyNameError::Unknown(message)) => {
+                            Err(NativeError::UncaughtException {
+                                class: "java/lang/IllegalArgumentException".into(),
+                                message: Some(message),
+                                frame: None,
+                            })
+                        }
+                        Err(KeyNameError::IndexOutOfBounds(message)) => {
+                            Err(NativeError::UncaughtException {
+                                class: "java/lang/StringIndexOutOfBoundsException".into(),
+                                message: Some(message),
+                                frame: None,
+                            })
+                        }
+                        Err(KeyNameError::NumberFormat(message)) => {
+                            Err(NativeError::UncaughtException {
+                                class: "java/lang/NumberFormatException".into(),
+                                message: Some(message),
+                                frame: None,
+                            })
+                        }
+                    },
+                )
             }
-            (KEY_HELPER, "registerKeyMapping") => {
+            (KEY_HELPER, "registerKeyMapping") | (KEY_REGISTRY_IMPL, "registerKeyMapping") => {
                 let mapping = args.first().cloned().unwrap_or(Value::Ref(None));
-                state.register_key(&mapping, "KeyMappingHelper.registerKeyMapping");
+                let source = if r.owner == KEY_HELPER {
+                    "KeyMappingHelper.registerKeyMapping"
+                } else {
+                    "KeyMappingRegistryImpl.registerKeyMapping"
+                };
+                state.register_key(&mapping, source);
                 Some(Ok(mapping))
+            }
+            (KEY_HELPER, "getBoundKeyOf")
+                if r.descriptor
+                    == "(Lnet/minecraft/client/KeyMapping;)Lcom/mojang/blaze3d/platform/InputConstants$Key;" =>
+            {
+                let mapping = args.first()?;
+                let object = crate::jar_object::object_key(mapping)?;
+                let init = state.key_inits.get(object)?;
+                Some(Ok(marker(init.key.clone())))
             }
             (HUD_REGISTRY, "addFirst" | "addLast") if args.len() == 2 => {
                 state.register_layer(&args[0], &args[1], "HudElementRegistry.addLast");
@@ -2089,10 +2369,15 @@ impl StdHost {
             if r.name == "getOrCreate"
                 && r.descriptor == "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;"
             {
-                return Some(Ok(marker(input_key_marker(
-                    input == "MOUSE",
-                    int_arg(args, 0)?,
-                ))));
+                let mouse = input == "MOUSE";
+                let code = int_arg(args, 0)?;
+                if input_key_builtin_name(mouse, code).is_none() {
+                    let dynamic_name = input_key_name(mouse, code);
+                    self.client
+                        .input_key_name_overrides
+                        .insert(dynamic_name, (mouse, code));
+                }
+                return Some(Ok(marker(input_key_marker(mouse, code))));
             }
         }
         // Every `client/…` and `key-category/…` object is a handle now (#156 P16d), so a `String`
@@ -2423,6 +2708,25 @@ impl StdHost {
             }
             ("getKey", "()Lcom/mojang/blaze3d/platform/InputConstants$Key;") => {
                 marker(init.key.clone())
+            }
+            ("isUnbound", "()Z") => flag(init.key == input_key_marker(false, 0)),
+            ("isDefault", "()Z") => flag(init.key == init.default_key),
+            ("saveString", "()Ljava/lang/String;") => {
+                let Some((mouse, code)) = input_key_parts(&init.key) else {
+                    return Some(Err(NativeError::UnknownHostCall(r.clone())));
+                };
+                text(input_key_name(mouse, code))
+            }
+            ("matches", "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)Z") => {
+                let unbound = init.key == input_key_marker(false, 0);
+                let matched = !unbound
+                    && args.first().is_some_and(|value| match value {
+                        Value::Host(handle) if handle.kind() == crate::HostKind::GameValue => {
+                            handle.key() == init.key
+                        }
+                        _ => false,
+                    });
+                flag(matched)
             }
             ("same", "(Lnet/minecraft/client/KeyMapping;)Z") => flag(
                 args.first()
@@ -4487,5 +4791,302 @@ mod tests {
         assert_eq!(host.unknown_host_call_count(), 0);
         let _ = host.get_field(&inv, &wrong_desc);
         assert!(host.unknown_host_call_count() > 0);
+    }
+
+    #[test]
+    fn mc263_input_key_table_completeness_and_numeric_values() {
+        // Exact MC 26.3 counts: 246 non-zero keyboard scancodes + unknown(0) + 8 mouse = 255.
+        assert_eq!(KEYBOARD_NAMES.len(), 246);
+        assert_eq!(MOUSE_NAMES.len(), 8);
+        // Sorted strictly by scancode for binary_search_by_key.
+        for pair in KEYBOARD_NAMES.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // Round-trip all 255 built-in keys.
+        assert_eq!(
+            input_key_builtin_name(false, 0),
+            Some("key.keyboard.unknown")
+        );
+        assert_eq!(
+            input_key_builtin_code("key.keyboard.unknown"),
+            Some((false, 0))
+        );
+        for &(code, name) in KEYBOARD_NAMES {
+            assert_eq!(input_key_builtin_name(false, code), Some(name));
+            assert_eq!(input_key_builtin_code(name), Some((false, code)));
+            assert_eq!(input_key_name(false, code), name);
+        }
+        for &(code, name) in MOUSE_NAMES {
+            assert_eq!(input_key_builtin_name(true, code), Some(name));
+            assert_eq!(input_key_builtin_code(name), Some((true, code)));
+            assert_eq!(input_key_name(true, code), name);
+        }
+        // Specific 26.3 SDL corrections: 99 is keypad.period, 220 is keypad.decimal.
+        assert_eq!(input_key_name(false, 99), "key.keyboard.keypad.period");
+        assert_eq!(input_key_name(false, 220), "key.keyboard.keypad.decimal");
+        assert_eq!(input_key_name(false, 50), "key.keyboard.world.2");
+        assert_eq!(input_key_name(false, 100), "key.keyboard.world.1");
+        assert_eq!(input_key_name(false, 115), "key.keyboard.f24");
+        assert_eq!(input_key_name(false, 290), "key.keyboard.end.call");
+        // All 20 numeric scancode arms.
+        let mut count = 0;
+        for code in -10..=300 {
+            if let Some(digit) = input_key_numeric_value(code) {
+                assert!((0..=9).contains(&digit));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 20);
+        assert_eq!(input_key_numeric_value(30), Some(1));
+        assert_eq!(input_key_numeric_value(39), Some(0));
+        assert_eq!(input_key_numeric_value(89), Some(1));
+        assert_eq!(input_key_numeric_value(98), Some(0));
+        assert_eq!(input_key_numeric_value(4), None);
+    }
+
+    #[test]
+    fn input_key_dynamic_name_map_overwrite_and_exceptions() {
+        let mut host = StdHost::new();
+        let get_key = method(
+            INPUT_CONSTANTS,
+            "getKey",
+            "(Ljava/lang/String;)Lcom/mojang/blaze3d/platform/InputConstants$Key;",
+        );
+        let get_or_create = method(
+            INPUT_TYPE,
+            "getOrCreate",
+            "(I)Lcom/mojang/blaze3d/platform/InputConstants$Key;",
+        );
+        let kbd = host
+            .client_static(&method(
+                INPUT_TYPE,
+                "KEYBOARD",
+                "Lcom/mojang/blaze3d/platform/InputConstants$Type;",
+            ))
+            .unwrap()
+            .unwrap();
+        let one = host
+            .client_invoke(&get_key, &[Value::Ref(Some("key.keyboard.1".into()))])
+            .unwrap()
+            .unwrap();
+        let sc30 = host
+            .client_call(&get_or_create, &kbd, &[Value::Int(30)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, sc30);
+        // Dynamic Type.KEYBOARD.getOrCreate(1) overwrites "key.keyboard.1" in NAME_MAP
+        // without changing Type.KEYBOARD.getOrCreate(30).
+        let replacement = host
+            .client_call(&get_or_create, &kbd, &[Value::Int(1)])
+            .unwrap()
+            .unwrap();
+        assert_ne!(one, replacement);
+        assert_eq!(
+            host.client_invoke(&get_key, &[Value::Ref(Some("key.keyboard.1".into()))])
+                .unwrap()
+                .unwrap(),
+            replacement
+        );
+        assert_eq!(
+            host.client_call(&get_or_create, &kbd, &[Value::Int(30)])
+                .unwrap()
+                .unwrap(),
+            one
+        );
+        // Separator char is not checked by MC 26.3.
+        let mouse_dyn = host
+            .client_invoke(&get_key, &[Value::Ref(Some("key.mouse?-1234".into()))])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.client_call(&method(INPUT_KEY_CLASS, "getValue", "()I"), &mouse_dyn, &[])
+                .unwrap()
+                .unwrap(),
+            Value::Int(-1234)
+        );
+        // Exact exception classes on invalid inputs.
+        assert!(matches!(
+            host.client_invoke(&get_key, &[Value::Ref(Some("key.keyboard".into()))]),
+            Some(Err(NativeError::UncaughtException { ref class, .. }))
+                if class == "java/lang/StringIndexOutOfBoundsException"
+        ));
+        assert!(matches!(
+            host.client_invoke(&get_key, &[Value::Ref(Some("key.keyboard.oops".into()))]),
+            Some(Err(NativeError::UncaughtException { ref class, .. }))
+                if class == "java/lang/NumberFormatException"
+        ));
+        assert!(matches!(
+            host.client_invoke(&get_key, &[Value::Ref(None)]),
+            Some(Err(NativeError::UncaughtException { ref class, .. }))
+                if class == "java/lang/NullPointerException"
+        ));
+        assert!(matches!(
+            host.client_invoke(&get_key, &[Value::Ref(Some("bogus".into()))]),
+            Some(Err(NativeError::UncaughtException { ref class, .. }))
+                if class == "java/lang/IllegalArgumentException"
+        ));
+    }
+
+    const INPUT_KEY_CLASS: &str = "com/mojang/blaze3d/platform/InputConstants$Key";
+
+    #[test]
+    fn vanilla_category_constants_and_key_mapping_metadata() {
+        let mut host = StdHost::new();
+        for &(field, path) in VANILLA_CATEGORY_CONSTANTS {
+            let cat = host
+                .client_static(&method(
+                    KEY_CATEGORY,
+                    field,
+                    "Lnet/minecraft/client/KeyMapping$Category;",
+                ))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                crate::game_object::handle_key(&cat),
+                Some(format!("{CATEGORY}minecraft:{path}").as_str())
+            );
+        }
+        assert!(
+            host.client_static(&method(
+                KEY_CATEGORY,
+                "NOT_A_CATEGORY",
+                "Lnet/minecraft/client/KeyMapping$Category;",
+            ))
+            .is_none()
+        );
+        let obj = Value::Host(crate::HostRef::new(
+            crate::HostKind::JarObject,
+            "net/minecraft/client/KeyMapping#9",
+        ));
+        let inv = host
+            .client_static(&method(
+                KEY_CATEGORY,
+                "INVENTORY",
+                "Lnet/minecraft/client/KeyMapping$Category;",
+            ))
+            .unwrap()
+            .unwrap();
+        host.client_call(
+            &method(
+                KEY_MAPPING,
+                "<init>",
+                "(Ljava/lang/String;ILnet/minecraft/client/KeyMapping$Category;)V",
+            ),
+            &obj,
+            &[marker("key.demo.meta"), Value::Int(6), inv],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            host.client_call(&method(KEY_MAPPING, "isUnbound", "()Z"), &obj, &[])
+                .unwrap()
+                .unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            host.client_call(&method(KEY_MAPPING, "isDefault", "()Z"), &obj, &[])
+                .unwrap()
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.client_call(
+                &method(KEY_MAPPING, "saveString", "()Ljava/lang/String;"),
+                &obj,
+                &[],
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Ref(Some("key.keyboard.c".into()))
+        );
+        let key_c = host
+            .client_invoke(
+                &method(
+                    INPUT_CONSTANTS,
+                    "getKey",
+                    "(Ljava/lang/String;)Lcom/mojang/blaze3d/platform/InputConstants$Key;",
+                ),
+                &[Value::Ref(Some("key.keyboard.c".into()))],
+            )
+            .unwrap()
+            .unwrap();
+        let key_unknown = host
+            .client_static(&method(
+                INPUT_CONSTANTS,
+                "UNKNOWN",
+                "Lcom/mojang/blaze3d/platform/InputConstants$Key;",
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.client_call(
+                &method(
+                    KEY_MAPPING,
+                    "matches",
+                    "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)Z",
+                ),
+                &obj,
+                std::slice::from_ref(&key_c),
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.client_invoke(
+                &method(
+                    KEY_HELPER,
+                    "getBoundKeyOf",
+                    "(Lnet/minecraft/client/KeyMapping;)Lcom/mojang/blaze3d/platform/InputConstants$Key;",
+                ),
+                std::slice::from_ref(&obj),
+            )
+            .unwrap()
+            .unwrap(),
+            key_c
+        );
+        host.client_call(
+            &method(
+                KEY_MAPPING,
+                "setKey",
+                "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V",
+            ),
+            &obj,
+            std::slice::from_ref(&key_unknown),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            host.client_call(&method(KEY_MAPPING, "isUnbound", "()Z"), &obj, &[])
+                .unwrap()
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            host.client_call(&method(KEY_MAPPING, "isDefault", "()Z"), &obj, &[])
+                .unwrap()
+                .unwrap(),
+            Value::Int(0)
+        );
+        // Unbound mapping never matches even UNKNOWN.
+        assert_eq!(
+            host.client_call(
+                &method(
+                    KEY_MAPPING,
+                    "matches",
+                    "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)Z",
+                ),
+                &obj,
+                &[key_unknown],
+            )
+            .unwrap()
+            .unwrap(),
+            Value::Int(0)
+        );
     }
 }

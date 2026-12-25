@@ -343,6 +343,36 @@ public final class Carriers {
         }
     }
 
+    // Wave 2 Lane W2-F (bridge/client_keys.rs): byte-pinned 26.3 Fabric fdcd7c055 client key,
+    // category, input constant, and Fabric key-mapping helper shims.
+    static boolean isClientKeySurface() {
+        try {
+            String[][] pins = {
+                {"com/mojang/blaze3d/platform/InputConstants", "f4263bbaf49751db4758e90cba3df3df6960cf9d0f17441c007caa244f3c40d9"},
+                {"com/mojang/blaze3d/platform/InputConstants$Key", "b45b3b2bb98eb6a87c7c6c7849b2ebb370577fa0150b2813e785e400312ecb34"},
+                {"com/mojang/blaze3d/platform/InputConstants$Type", "5003e69ab091c46bb26c1a7ef4469525913c0e8252f61975f1f7341601557cae"},
+                {"net/minecraft/client/KeyMapping", "8ce6c81ad59d654fe9f33f48adb547486b94f76c62b459d2afb5f89ce296aaea"},
+                {"net/minecraft/client/KeyMapping$Category", "1a8c8b1f2ad6d73f4dbe0de13f8bde1e67cf0f6c61f9437a7f79680fb3d661ac"},
+                {"net/minecraft/client/ToggleKeyMapping", "ca79eebd85b296434dc05724515f978db8f30caedb4e04796fd298b95cd541ac"},
+                {"net/minecraft/client/input/KeyEvent", "fcc7b4f0f7405cc7fd8243f35d73f9ffdaf17a6007d95d1c218afc298c543234"},
+                {"net/fabricmc/fabric/api/client/keymapping/v1/KeyMappingHelper", "9c4957799442006cb2b0aba25c038b5ca8a5791f4b90ef64e1c5b0873be9a495"},
+                {"net/fabricmc/fabric/impl/client/keymapping/KeyMappingRegistryImpl", "1e43f78f4e4f7153db65f9b0f4b3543bb1c87a31179f1bf4ca8ef7812046f5f0"},
+            };
+            if (!pinnedSurface(pins)) return false;
+            Class<?> cat = load("net/minecraft/client/KeyMapping$Category");
+            Class<?> key = load("com/mojang/blaze3d/platform/InputConstants$Key");
+            Class<?> type = load("com/mojang/blaze3d/platform/InputConstants$Type");
+            Class<?> event = load("net/minecraft/client/input/KeyEvent");
+            return cat.isRecord() && cat.getSuperclass() == Record.class && cat.getInterfaces().length == 0
+                    && key.getSuperclass() == Object.class && key.getInterfaces().length == 0
+                    && Modifier.isFinal(key.getModifiers())
+                    && type.isEnum() && type.getEnumConstants().length == 2
+                    && event.isRecord();
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     private static boolean pinnedSurface(String[][] pins) throws Exception {
         for (String[] pin : pins) {
             var cls = load(pin[0]);

@@ -313,9 +313,9 @@ pub(crate) fn hash_code(key: &str) -> Option<i32> {
     if let Some(code) = key.strip_prefix(TEXT_COLOR) {
         return Some(Colour::parse(code)?.hash());
     }
-    // A record of one `Identifier`: the identifier's hash.
+    // A record of one `Identifier`: the identifier's hash (`0` for `Category(null)`).
     if let Some(id) = key.strip_prefix(CATEGORY) {
-        return Some(identifier_hash(id));
+        return Some(if id == "null" { 0 } else { identifier_hash(id) });
     }
     if let Some(coords) = key.strip_prefix(VEC3) {
         let fold = |hash: i32, value: f64| {
@@ -416,6 +416,26 @@ mod tests {
         assert!(!canonical(&key));
         assert_eq!(
             equals(&key, None, &Value::Ref(Some(key.clone()))),
+            Some(Some(false))
+        );
+    }
+
+    #[test]
+    fn category_null_hash_and_text_match_java25() {
+        let null_cat = format!("{CATEGORY}null");
+        assert_eq!(to_string(&null_cat).as_deref(), Some("Category[id=null]"));
+        assert_eq!(hash_code(&null_cat), Some(0));
+        assert_eq!(
+            equals(&null_cat, Some(&null_cat), &Value::Ref(None)),
+            Some(Some(true))
+        );
+        let misc = format!("{CATEGORY}minecraft:misc");
+        assert_eq!(
+            to_string(&misc).as_deref(),
+            Some("Category[id=minecraft:misc]")
+        );
+        assert_eq!(
+            equals(&null_cat, Some(&misc), &Value::Ref(None)),
             Some(Some(false))
         );
     }

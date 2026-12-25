@@ -260,6 +260,40 @@ final class IdentifierText {
     }
 
     /**
+     * Whether every live non-builtin Mixin {@code IExtension} is pinned and cannot mutate Mixin
+     * annotations or inject hooks into unhooked methods (used by {@link decaf.rt.GameMixins#methodHooked}).
+     * Cancellers and constraints may only disable mixins; annotation adjusters must be empty.
+     */
+    static boolean extensionsSafeForMethodHooks(Set<String> targetedClasses) {
+        try {
+            List<Object> live = live();
+            if (live == null) return false;
+            if (live.isEmpty()) return true;
+            Set<String> read = new LinkedHashSet<>();
+            for (Object extension : live) {
+                Class<?> type = extension.getClass();
+                String name = type.getName();
+                if (!EXTENSIONS.containsKey(name) || type.getClassLoader() != Service.loader) return false;
+                if (unpinned(EXTENSION_PINS, name, read) != null) return false;
+                for (String helper : EXTENSIONS.get(name)) {
+                    if (unpinned(EXTENSION_PINS, helper, read) != null) return false;
+                }
+                if (ADJUST.equals(name)) {
+                    if (!registered(SQUARED + "adjuster.MixinAnnotationAdjusterRegistrar", "adjusters").isEmpty()) {
+                        return false;
+                    }
+                }
+            }
+            for (String used : read) {
+                if (targetedClasses.contains(used)) return false;
+            }
+            return true;
+        } catch (ReflectiveOperationException | IOException | RuntimeException | LinkageError unknown) {
+            return false;
+        }
+    }
+
+    /**
      * The live {@code IExtension}s that are not Mixin's or MixinExtras' own, registered or
      * active, or null when Mixin's lists can't be read. Empty when no transformer runs.
      */

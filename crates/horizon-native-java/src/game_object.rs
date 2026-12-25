@@ -577,46 +577,10 @@ fn input_key_fields(key: &str) -> Option<(&str, i32)> {
 
 fn input_key_name(key: &str) -> Option<String> {
     let (kind, value) = input_key_fields(key)?;
-    if kind == "KEYBOARD" && value == 0 {
-        return Some("key.keyboard.unknown".into());
-    }
-    if kind == "MOUSE" {
-        return Some(match value {
-            1 => "key.mouse.left".into(),
-            2 => "key.mouse.middle".into(),
-            3 => "key.mouse.right".into(),
-            n => format!("key.mouse.{n}"),
-        });
-    }
-    Some(match value {
-        4 => "key.keyboard.a".into(),
-        5 => "key.keyboard.b".into(),
-        6 => "key.keyboard.c".into(),
-        7 => "key.keyboard.d".into(),
-        8 => "key.keyboard.e".into(),
-        9 => "key.keyboard.f".into(),
-        10 => "key.keyboard.g".into(),
-        11 => "key.keyboard.h".into(),
-        12 => "key.keyboard.i".into(),
-        13 => "key.keyboard.j".into(),
-        14 => "key.keyboard.k".into(),
-        15 => "key.keyboard.l".into(),
-        16 => "key.keyboard.m".into(),
-        17 => "key.keyboard.n".into(),
-        18 => "key.keyboard.o".into(),
-        19 => "key.keyboard.p".into(),
-        20 => "key.keyboard.q".into(),
-        21 => "key.keyboard.r".into(),
-        22 => "key.keyboard.s".into(),
-        23 => "key.keyboard.t".into(),
-        24 => "key.keyboard.u".into(),
-        25 => "key.keyboard.v".into(),
-        26 => "key.keyboard.w".into(),
-        27 => "key.keyboard.x".into(),
-        28 => "key.keyboard.y".into(),
-        29 => "key.keyboard.z".into(),
-        n => format!("key.keyboard.{n}"),
-    })
+    Some(crate::client_surface::input_key_name(
+        kind == "MOUSE",
+        value,
+    ))
 }
 
 /// `equals` of an object with one identity per key: the same object exactly

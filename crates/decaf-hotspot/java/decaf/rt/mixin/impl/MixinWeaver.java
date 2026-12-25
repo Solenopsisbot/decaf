@@ -387,11 +387,58 @@ public final class MixinWeaver implements Weaving {
             }
         }
         decaf.rt.GameMixins.install(configs.missing);
+        updateMethodHookSafety(selected);
         candidates.addAll(configs.keptBy.keySet());
         candidates.addAll(kept.keySet());
         configs.keptBy.clear();
         configs.keptBy.putAll(kept);
         uncertain.addAll(configs.unwovenParents);
+    }
+
+    /**
+     * Finalize {@link decaf.rt.GameMixins#methodHooked} safety against the real selected refmaps,
+     * plugin-added opaque mixins, incomplete config reads, pinned client-key helper targets, and
+     * live Mixin {@code IExtension}s. Any uncertainty fails closed to class-wide {@code *}.
+     */
+    private void updateMethodHookSafety(List<Object> selected) {
+        try {
+            if (configs.incomplete) {
+                decaf.rt.GameMixins.markAllTargetedOpaque();
+                return;
+            }
+            var mappers = Configs.mappers(selected);
+            Set<String> allTargeted = new java.util.LinkedHashSet<>();
+            for (String mixin : configs.auditMixins.keySet()) {
+                Set<String> possible = configs.possibleTargets(mixin, mappers);
+                if (possible == null) {
+                    decaf.rt.GameMixins.markAllTargetedOpaque();
+                    return;
+                }
+                boolean opaque = configs.mixinPluginOpaque(mixin)
+                        || configs.declaring(mixin).stream().anyMatch(path -> {
+                            var mapper = mappers.get(path);
+                            return mapper == null || !mapper.isDefault();
+                        });
+                for (String raw : possible) {
+                    String dotted = raw.replace('/', '.');
+                    allTargeted.add(dotted);
+                    if (opaque && decaf.rt.GameMixins.targeted(dotted)) {
+                        decaf.rt.GameMixins.markMethodHooks(dotted, null);
+                    }
+                }
+            }
+            for (String dep : configs.pinnedClientKeyDeps) {
+                if (allTargeted.contains(dep)) {
+                    decaf.rt.GameMixins.markAllTargetedOpaque();
+                    return;
+                }
+            }
+            Set<String> snapshot = Set.copyOf(allTargeted);
+            decaf.rt.GameMixins.setMethodHookExtensionsSafe(
+                    () -> IdentifierText.extensionsSafeForMethodHooks(snapshot));
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            decaf.rt.GameMixins.markAllTargetedOpaque();
+        }
     }
 
     /** Mixin's selected configs, prepared or still pending (see {@link #processor}). */

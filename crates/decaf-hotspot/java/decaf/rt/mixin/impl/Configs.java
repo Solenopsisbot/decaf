@@ -106,7 +106,7 @@ final class Configs {
     final Set<String> opaqueMixins = new LinkedHashSet<>();
     private final Map<String, Set<String>> declaringConfigs = new LinkedHashMap<>();
     private final Map<String, Set<String>> softTargets = new LinkedHashMap<>();
-    private boolean incomplete;
+    boolean incomplete;
     int woven;
     int excluded;
     /** Every selected config's {@code package} (without trailing dot), for O(depth) lookup. */
@@ -191,6 +191,7 @@ final class Configs {
         if (config.has("plugin") && config.get("plugin").isJsonPrimitive()) {
             String plugin = config.get("plugin").getAsString();
             if (!plugin.isEmpty()) {
+                configPlugin.put(path, plugin);
                 decaf.rt.sandbox.ModThreads.registerPluginMods(loader, plugin, List.of(modId));
             }
         }
@@ -300,17 +301,207 @@ final class Configs {
 
     final Map<String, Map<String, Set<String>>> filteredGame = new LinkedHashMap<>();
     final List<GameMixins.Missing> missing = new ArrayList<>();
+    /** Classes read to prove pinned client-key mixins; none may itself be a mixin target. */
+    final Set<String> pinnedClientKeyDeps = new LinkedHashSet<>();
+    /** Declaring config path -> plugin class name when a config declares a {@code plugin}. */
+    private final Map<String, String> configPlugin = new LinkedHashMap<>();
+    private final Map<String, Boolean> filterOnlyPluginCache = new java.util.HashMap<>();
+
+    /**
+     * Whether {@code mixin} may be altered by an {@code IMixinConfigPlugin} (dynamic
+     * {@code getMixins()}, or non-empty {@code preApply}/{@code postApply}). A config plugin
+     * whose bytecode directly subclasses {@code Object} and has strictly empty {@code preApply}/
+     * {@code postApply} and null {@code getMixins()} can only filter listed mixins, which leaves
+     * the union over listed mixins a strict over-approximation of hooks.
+     */
+    boolean mixinPluginOpaque(String mixin) {
+        Set<String> configs = declaring(mixin);
+        if (configs.isEmpty()) return true;
+        for (String path : configs) {
+            String plugin = configPlugin.get(path);
+            if (plugin != null && !pluginIsFilterOnly(plugin)) return true;
+        }
+        return false;
+    }
+
+    /** Read {@code name}'s class bytes from the mod jars first (avoiding parent shims of Fabric API). */
+    private byte[] modClassBytes(String name) throws ClassNotFoundException, IOException {
+        if (loader instanceof java.net.URLClassLoader ucl) {
+            URL url = ucl.findResource(name.replace('.', '/') + ".class");
+            if (url != null) {
+                try (InputStream in = Service.open(url)) {
+                    return in.readAllBytes();
+                }
+            }
+        }
+        return Service.classBytes(name);
+    }
+
+    private boolean pluginIsFilterOnly(String pluginName) {
+        Boolean cached = filterOnlyPluginCache.get(pluginName);
+        if (cached != null) return cached;
+        boolean ok = false;
+        try {
+            ClassModel model = CLASS_FILE.parse(modClassBytes(pluginName));
+            boolean directObject = model.superclass()
+                    .map(s -> s.asInternalName().equals("java/lang/Object"))
+                    .orElse(false);
+            if (directObject) {
+                boolean preEmpty = false, postEmpty = false, getMixinsNull = false;
+                String applyDesc = "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;"
+                        + "Ljava/lang/String;Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V";
+                for (var m : model.methods()) {
+                    String mname = m.methodName().stringValue();
+                    String mdesc = m.methodType().stringValue();
+                    if (mname.equals("preApply") && mdesc.equals(applyDesc)) {
+                        var ops = m.code().orElseThrow().elementStream()
+                                .filter(java.lang.classfile.Instruction.class::isInstance)
+                                .map(e -> ((java.lang.classfile.Instruction) e).opcode()).toList();
+                        preEmpty = ops.equals(List.of(java.lang.classfile.Opcode.RETURN));
+                    } else if (mname.equals("postApply") && mdesc.equals(applyDesc)) {
+                        var ops = m.code().orElseThrow().elementStream()
+                                .filter(java.lang.classfile.Instruction.class::isInstance)
+                                .map(e -> ((java.lang.classfile.Instruction) e).opcode()).toList();
+                        postEmpty = ops.equals(List.of(java.lang.classfile.Opcode.RETURN));
+                    } else if (mname.equals("getMixins") && mdesc.equals("()Ljava/util/List;")) {
+                        var ops = m.code().orElseThrow().elementStream()
+                                .filter(java.lang.classfile.Instruction.class::isInstance)
+                                .map(e -> ((java.lang.classfile.Instruction) e).opcode()).toList();
+                        getMixinsNull = ops.equals(List.of(
+                                java.lang.classfile.Opcode.ACONST_NULL,
+                                java.lang.classfile.Opcode.ARETURN));
+                    }
+                }
+                ok = preEmpty && postEmpty && getMixinsNull;
+            }
+        } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+            ok = false;
+        }
+        if (ok) pinnedClientKeyDeps.add(pluginName);
+        filterOnlyPluginCache.put(pluginName, ok);
+        return ok;
+    }
+
+    /**
+     * Byte-pinned client-key mixins whose exact effect on the target class has been verified from
+     * bytecode: each entry maps mixin binary name -> (mixin sha256, helper class -> sha256,
+     * exact hooked method selectors). Anything unpinned or modified falls through to strict
+     * {@link #selectors(String, boolean)} (which marks any interface-adding or field-initializing
+     * mixin class-wide {@code *}).
+     */
+    private record PinnedClientKeyMixin(String target, String digest, Map<String, String> deps, Set<String> hooks) {}
+
+    private static final Map<String, PinnedClientKeyMixin> PINNED_CLIENT_KEY_MIXINS = Map.of(
+            // Fabric API KeyMappingCategoryMixin: only sorts private SORT_ORDER via CategoryComparator
+            // on RETURN of register(Identifier). Leaves non-null return value & duplicate check intact.
+            "net.fabricmc.fabric.mixin.client.keymapping.KeyMappingCategoryMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping$Category",
+                    "c85e009e800da7ee427369f4ae8cf759ef5d38d96edfc81368b27125da98a6b3",
+                    Map.of("net.fabricmc.fabric.impl.client.keymapping.CategoryComparator",
+                            "c7c3c5769942a3529212c8d9994a8e4edd619973327fe13e57ac05eaecb12058"),
+                    Set.of("SORT_ORDER", "register_null")),
+            // Fabric API KeyMappingMixin: implements abstract-only KeyMappingExtensions, initializes
+            // @Unique conflictContext, hooks click/set/isDown/consumeClick/same.
+            "net.fabricmc.fabric.mixin.client.keymapping.KeyMappingMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping",
+                    "c1777add31b7122ea83894a2508bc2b5b51c41ac15d2aa3138b43324a24d68a4",
+                    Map.of("net.fabricmc.fabric.impl.client.keymapping.KeyMappingExtensions",
+                            "8bb3c9271bcb240c2ec33a963c9d82f710a33ea6ede0629ab330668257f08a34"),
+                    Set.of("click", "set", "isDown", "consumeClick", "same")),
+            // Jade KeyMappingMixin: implements abstract-only KeyMappingEx, initializes @Unique active,
+            // hooks setAll/resetMapping/click/set.
+            "snownee.jade.mixin.key_extension.KeyMappingMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping",
+                    "d646581fac825ae0021de5ab2736fb2876180bd78e8264bdcd791b4dbcb5402e",
+                    Map.of("snownee.jade.key_extension.KeyMappingEx",
+                            "717196d611247e48d3e42e7024b8a755e1298205aa198d13cac7a29a78497642"),
+                    Set.of("setAll", "resetMapping", "click", "set")),
+            // Kuma KeyMappingMixin: implements abstract-only KumaKeyMapping, initializes @Unique
+            // modifier/context fields, hooks same/matches(KeyEvent)/matchesMouse/isDown/isDefault/consumeClick.
+            "net.blay09.mods.kuma.mixin.KeyMappingMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping",
+                    "7d1477c9534dd470ee8985578164673340080cc5aaada51ad949ea219028c953",
+                    Map.of("net.blay09.mods.kuma.api.KumaKeyMapping",
+                            "07fc3ecd28842bf378a073a67af0dda70ac6a50d6dc6130df84a9ea2e461a2db",
+                            "net.blay09.mods.kuma.api.KeyModifiers",
+                            "562f4b428625069588e4d5bf33ce258025801df29b08994ccab074ed4e885e04",
+                            "net.blay09.mods.kuma.api.KeyConflictContext",
+                            "42b6400bcd24ab361db11eb1bb4bf92547930c50c7fcabc6b18875a802b3940a"),
+                    Set.of("same", "matches(Lnet/minecraft/client/input/KeyEvent;)Z",
+                            "matchesMouse", "isDown", "isDefault", "consumeClick")),
+            // Controlify KeyMappingMixin: implements abstract-only KeyMappingHandle, empty <init>,
+            // adds only controlify$* and @Unique incClickCount.
+            "dev.isxander.controlify.mixins.feature.bind.KeyMappingMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping",
+                    "501a6c7c48ab8deaa596141649f0d398955554db0db9df1b7b8b4b8645a53d2d",
+                    Map.of("dev.isxander.controlify.bindings.KeyMappingHandle",
+                            "fad5c6bc8b6f6ec5169fee0f539349ab78820cde801824d3552dcab2f284045e"),
+                    Set.of("controlify$setPressed", "controlify$addToggleCondition", "incClickCount")),
+            // PuzzlesLib KeyMappingFabricMixin: implements abstract-only ActivationContextKeyMapping,
+            // empty <init>, hooks isDown and matches(KeyEvent).
+            "fuzs.puzzleslib.fabric.mixin.client.KeyMappingFabricMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.KeyMapping",
+                    "058d26b98bce2485ef51a7baadadf686f872f6a1f5488787ee42f663c270128e",
+                    Map.of("fuzs.puzzleslib.fabric.impl.client.key.ActivationContextKeyMapping",
+                            "0dca92368ecb7aeb9ef69fd5f76cba0033892905013a4a05dfe189c8b5ab3377"),
+                    Set.of("isDown", "matches(Lnet/minecraft/client/input/KeyEvent;)Z")),
+            // Controlify ToggleKeyMappingMixin: extends KeyMappingMixin, initializes @Unique
+            // controlifyToggleSupplier, hooks setDown.
+            "dev.isxander.controlify.mixins.feature.bind.ToggleKeyMappingMixin",
+            new PinnedClientKeyMixin(
+                    "net.minecraft.client.ToggleKeyMapping",
+                    "d324b8d2822ecd35d4b19b001f3bb9e584bbde0f11e05256b2f963136dd68b34",
+                    Map.of("dev.isxander.controlify.bindings.KeyMappingHandle",
+                            "fad5c6bc8b6f6ec5169fee0f539349ab78820cde801824d3552dcab2f284045e"),
+                    Set.of("setDown")));
+
+    private Set<String> methodHooksFor(String mixin, String target, byte[] bytes) {
+        PinnedClientKeyMixin pinned = PINNED_CLIENT_KEY_MIXINS.get(mixin);
+        if (pinned != null && pinned.target.equals(target)
+                && pinned.digest.equals(decaf.rt.sandbox.AsyncFiles.digest(bytes))) {
+            boolean depsMatch = true;
+            for (var dep : pinned.deps.entrySet()) {
+                try {
+                    String got = decaf.rt.sandbox.AsyncFiles.digest(modClassBytes(dep.getKey()));
+                    if (!dep.getValue().equals(got)) {
+                        depsMatch = false;
+                        break;
+                    }
+                } catch (IOException | ClassNotFoundException e) {
+                    depsMatch = false;
+                    break;
+                }
+            }
+            if (depsMatch) {
+                pinnedClientKeyDeps.add(mixin);
+                pinnedClientKeyDeps.addAll(pinned.deps.keySet());
+                return pinned.hooks;
+            }
+        }
+        return selectorsOfBytes(bytes, true);
+    }
 
     void gameTarget(String modId, String name, String target) {
         // Every target is recorded before anything below can fail, except an accessor-only
         // mixin's (onlyAddsAccessors): an unreadable mixin class counts as changing its target.
         boolean accessorOnly;
+        byte[] bytes = null;
         try {
-            accessorOnly = onlyAddsAccessors(CLASS_FILE.parse(Service.classBytes(name)));
+            bytes = modClassBytes(name);
+            accessorOnly = onlyAddsAccessors(CLASS_FILE.parse(bytes));
         } catch (IOException | ClassNotFoundException | IllegalArgumentException e) {
             accessorOnly = false;
         }
-        if (!accessorOnly) GameMixins.markTargeted(target);
+        if (!accessorOnly) {
+            GameMixins.markTargeted(target);
+            GameMixins.markMethodHooks(target, bytes == null ? null : methodHooksFor(name, target, bytes));
+        }
         if (!filteredGame.computeIfAbsent(modId, k -> new LinkedHashMap<>())
                 .computeIfAbsent(name, k -> new LinkedHashSet<>()).add(target)) return;
         Set<String> interfaces = new LinkedHashSet<>();
@@ -676,9 +867,17 @@ final class Configs {
     }
 
     private static Set<String> selectors(String mixin, boolean game) {
+        try {
+            return selectorsOfBytes(Service.classBytes(mixin), game);
+        } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+            return Set.of("*");
+        }
+    }
+
+    private static Set<String> selectorsOfBytes(byte[] bytes, boolean game) {
         Set<String> names = new java.util.TreeSet<>();
         try {
-            ClassModel model = CLASS_FILE.parse(Service.classBytes(mixin));
+            ClassModel model = CLASS_FILE.parse(bytes);
             // Added interfaces can bring new default-method initialization.
             if (game && (!model.interfaces().isEmpty()
                     || model.findAttribute(Attributes.runtimeInvisibleAnnotations()).stream()
@@ -731,7 +930,7 @@ final class Configs {
                     } else names.add(name + method.methodType().stringValue());
                 }
             }
-        } catch (ClassNotFoundException | IOException | RuntimeException unreadable) {
+        } catch (RuntimeException unreadable) {
             // Unreadable here (a malformed class, or one Decaf refuses to read for a mod): it
             // may touch anything. This never changes the launch; only the audit reads it.
             names.add("*");

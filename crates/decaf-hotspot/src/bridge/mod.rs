@@ -22,6 +22,7 @@ mod block_items;
 mod block_records;
 mod block_states;
 mod chat_values;
+mod client_keys;
 mod colors;
 mod component_fields;
 mod effect_proofs;
@@ -182,6 +183,8 @@ pub struct State {
     /// JVM-owned item values (`item_values.rs`): the pinned-surface check and the one
     /// `ItemAttributeModifiers.Display.Default` instance of the session.
     item_values: item_values::Session,
+    /// JVM-owned client input keys, categories and key mappings (`client_keys.rs`).
+    client_keys: client_keys::Session,
     /// A counted public static final Holder has one root per verified field
     /// offset, released at session end. This grants no model or DFU access.
     counted_holder_fields: BTreeMap<i32, GlobalRef>,
@@ -2306,6 +2309,7 @@ impl State {
             server_class: None,
             session_pins: BTreeMap::new(),
             item_values: item_values::Session::default(),
+            client_keys: client_keys::Session::default(),
             counted_holder_fields: BTreeMap::new(),
             player_list_class: None,
             player_pins: BTreeMap::new(),
@@ -6974,6 +6978,9 @@ impl State {
         if let Some(answer) = self.entity_data_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
+        if let Some(answer) = self.client_key_answer(env, &route, receiver.as_ref(), recv, args)? {
+            return Ok(answer);
+        }
         if let Some(answer) = self.voxel_shape_answer(env, &route, receiver.as_ref(), args)? {
             return Ok(answer);
         }
@@ -8633,6 +8640,8 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
     EntityData(entity_data::Call<'l>),
+    /// Client input keys, categories and key mappings (`client_keys.rs`), run released.
+    ClientKey(client_keys::Call<'l>),
     /// `VoxelShape.forAllBoxes`: the mod's consumer, run with the state released.
     VoxelShape(voxel_shapes::Call<'l>),
     /// `ModConfigSpec.Builder#configure(Function)`: runs the mod's Java `Function` on HotSpot
@@ -9781,6 +9790,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::EntityData(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::ClientKey(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
