@@ -278,11 +278,19 @@ fn byte_charset(value: &Value, by_name: bool) -> Result<Option<ExactCharset>, Na
         });
     };
     let canonical = if by_name {
-        jdk_model::canonical_charset(marker).ok_or_else(|| NativeError::UncaughtException {
-            class: "java/io/UnsupportedEncodingException".into(),
-            message: Some(marker.clone()),
-            frame: None,
-        })?
+        match jdk_model::canonical_charset(marker) {
+            Some(canonical) => canonical,
+            // A legal name Java has no charset for is the exception; a charset Java has that
+            // the model does not decode, and an illegal name, are counted.
+            None if jdk_model::charset_name_unsupported_by_java(marker) => {
+                return Err(NativeError::UncaughtException {
+                    class: "java/io/UnsupportedEncodingException".into(),
+                    message: Some(marker.clone()),
+                    frame: None,
+                });
+            }
+            None => return Ok(None),
+        }
     } else {
         marker.strip_prefix("charset/").unwrap_or("")
     };

@@ -106,6 +106,27 @@ impl<H: Host> Runtime<'_, H> {
                 (None, _) => return self.host.unknown_operand_call(r).map(Some),
             }
         }
+        // Only plain paths (`io_plain_path`: the file system resolves a `..` or a last `.`, an
+        // empty path or a NUL, and refuses a name that is too long, by what it holds, not by the
+        // text) between files the model holds: a directory that holds entries or that the model
+        // did not make (Java copies none of its entries and moves all of them), a path below a regular file and a target below a directory the
+        // model does not know are Java's exceptions or its own moves, counted.
+        if !Self::io_plain_path(&source_display)
+            || !Self::io_plain_path(&target_display)
+            || self.directory_move_unknown(&source)
+            || self.file_kind(&target) == crate::runtime::file_attributes::FileKind::Directory
+            || self.fs_under_file(&source)
+            || self.fs_under_file(&target)
+        {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
+        // A file a writer has open stays the writer's when it is moved or replaced (Java keeps
+        // writing to the inode, under its new name or none): the model keeps the writer's text
+        // under the name, so the call is counted. So is a copy of such a file (the writer has
+        // its own buffer, which the file does not hold yet) and a copy over one.
+        if self.io_path_open_for_writing(&source) || self.io_path_open_for_writing(&target) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let Some(text) = self.io_files.get(&source).cloned() else {
             let message = if atomic {
                 format!("{source_display} -> {target_display}")
@@ -114,6 +135,9 @@ impl<H: Host> Runtime<'_, H> {
             };
             return Err(thrown("java/nio/file/NoSuchFileException", Some(message)));
         };
+        if !self.io_parent_is_directory(&target) {
+            return self.host.unknown_operand_call(r).map(Some);
+        }
         let answer = args.get(1).cloned().unwrap_or(Value::Ref(None));
         if !atomic && self.io_files.contains_key(&target) {
             if source == target {
@@ -157,5 +181,29 @@ impl<H: Host> Runtime<'_, H> {
             self.io_file_bytes.insert(target, bytes);
         }
         Ok(Some(answer))
+    }
+
+    /// A directory source the model cannot copy or move as Java does: one it holds entries
+    /// of, or that it did not make itself (a loader folder, the working directory).
+    fn directory_move_unknown(&mut self, source: &str) -> bool {
+        use crate::runtime::file_attributes::FileKind;
+        if self.file_kind(source) != FileKind::Directory {
+            return false;
+        }
+        let path = source.trim_end_matches('/');
+        !self.io_dirs.contains(path)
+            || path.is_empty()
+            || path == "."
+            || crate::runtime::file_attributes::LOADER_DIRECTORIES
+                .iter()
+                .any(|root| *root == path || crate::runtime::file_attributes::is_parent_of(path, root))
+            || self
+                .io_dirs
+                .iter()
+                .any(|known| crate::runtime::file_attributes::is_parent_of(path, known))
+            || self
+                .io_files
+                .keys()
+                .any(|known| crate::runtime::file_attributes::is_parent_of(path, known))
     }
 }

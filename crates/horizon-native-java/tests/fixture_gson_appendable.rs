@@ -204,6 +204,16 @@ public final class Probe {
     x.addProperty("ns", (String)null); x.addProperty("nb", (Boolean)null); x.addProperty("nn", (Double)null); x.addProperty("nc", (Character)null);
     return gson.toJson(x);
   }
+  public static String flushedWriter() throws java.io.IOException {
+    java.io.StringWriter sink = new java.io.StringWriter(); JsonWriter w = new JsonWriter(new java.io.BufferedWriter(sink));
+    w.beginObject().name("a").value("b").endObject(); w.flush();
+    return sink.toString();
+  }
+  public static String unflushedWriter() throws java.io.IOException {
+    java.io.StringWriter sink = new java.io.StringWriter(); JsonWriter w = new JsonWriter(new java.io.BufferedWriter(sink));
+    w.beginObject().name("a").value("b").endObject();
+    return sink.toString();
+  }
   public static String nullKey() { try { new JsonObject().addProperty((String)null, "x"); return "no"; } catch (NullPointerException e) { return e.getMessage(); } }
 }
 "#;
@@ -375,6 +385,28 @@ fn only_canonical_writer_and_appendable_handles_are_modelled() {
                 && call.contains("Appendable"))
     );
     assert!(calls.iter().any(|(call, _)| call.contains("JsonWriter")));
+}
+
+/// A `JsonWriter` writes into a `BufferedWriter`, which holds the text until a flush: with gson
+/// 2.13.1 on Java 25 the `StringWriter` shows `""` before `JsonWriter.flush` and the object after.
+#[test]
+fn a_gson_write_held_by_a_buffered_writer_is_answered_only_after_a_flush() {
+    let f = Fixture::new();
+    let mut host = StdHost::new();
+    assert_eq!(
+        f.call_with_host("flushedWriter", &mut host).unwrap(),
+        Value::Ref(Some(r#"{"a":"b"}"#.into()))
+    );
+    assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
+    let mut host = StdHost::new();
+    let _ = f.call_with_host("unflushedWriter", &mut host);
+    assert!(
+        host.unknown_host_calls()
+            .iter()
+            .any(|(call, _)| call.starts_with("java/io/StringWriter#toString")),
+        "{:?}",
+        host.unknown_host_calls()
+    );
 }
 
 #[test]

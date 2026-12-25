@@ -44,6 +44,35 @@ fn charset_value(canonical: &str) -> Value {
     Value::Ref(Some(format!("{CHARSET_PREFIX}{canonical}")))
 }
 
+/// Every charset name and alias Java 25 resolves (`Charset.availableCharsets()` and each one's
+/// `aliases()`, lower-cased, one per line), from a run on JDK 25.0.5.1
+/// (`tests/fixtures/utf16_writer_bom/java25.txt` shows the probes that use it).
+const JAVA_CHARSET_NAMES: &str = include_str!("charset_names_25.txt");
+
+/// Whether Java 25 resolves `name` to a charset (not necessarily one the model encodes).
+pub(crate) fn charset_name_supported_by_java(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    JAVA_CHARSET_NAMES.lines().any(|known| known == lower)
+}
+
+/// Whether `Charset.forName` and `isSupported` take `name` as a charset name at all, or throw
+/// `IllegalCharsetNameException`: not empty, made of letters, digits and `-+.:_`, and starting
+/// with a letter or digit (the JDK 25 run in `fixtures/utf16_writer_bom`).
+pub(crate) fn legal_charset_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.' | ':' | '_'))
+}
+
+/// Whether Java 25 throws `UnsupportedCharsetException` (or `UnsupportedEncodingException`) for
+/// `name`: a legal name it has no charset for. A name Java resolves that the model does not
+/// encode, and an illegal name, are neither: the caller counts them.
+pub(crate) fn charset_name_unsupported_by_java(name: &str) -> bool {
+    legal_charset_name(name) && !charset_name_supported_by_java(name)
+}
+
 /// The canonical name `Charset.forName` resolves `name` to, matching the
 /// JDK's case-insensitive lookup over the standard charsets and their common
 /// aliases.
@@ -265,18 +294,28 @@ pub(crate) fn static_call(r: &MethodRef, args: &[Value]) -> Option<Result<Value,
             "(Ljava/lang/String;)Ljava/nio/charset/Charset;",
         ) => {
             let name = args.first().map(expect_string).unwrap_or_default();
-            Some(match canonical_charset(name) {
-                Some(canonical) => Ok(charset_value(canonical)),
-                None => Err(NativeError::UncaughtException {
-                    class: "java/nio/charset/UnsupportedCharsetException".into(),
-                    message: Some(name.to_owned()),
-                    frame: None,
-                }),
-            })
+            match canonical_charset(name) {
+                Some(canonical) => Some(Ok(charset_value(canonical))),
+                // A legal name Java has no charset for. A charset Java has that the model does
+                // not encode (`windows-1252`, `UTF-32`) and an illegal name (the exception is
+                // another one) are counted.
+                None if charset_name_unsupported_by_java(name) => {
+                    Some(Err(NativeError::UncaughtException {
+                        class: "java/nio/charset/UnsupportedCharsetException".into(),
+                        message: Some(name.to_owned()),
+                        frame: None,
+                    }))
+                }
+                None => None,
+            }
         }
         ("java/nio/charset/Charset", "isSupported", "(Ljava/lang/String;)Z") => {
             let name = args.first().map(expect_string).unwrap_or_default();
-            Some(Ok(Value::Int(i32::from(canonical_charset(name).is_some()))))
+            match canonical_charset(name) {
+                Some(_) => Some(Ok(Value::Int(1))),
+                None if charset_name_unsupported_by_java(name) => Some(Ok(Value::Int(0))),
+                None => None,
+            }
         }
         // Logger factories. log4j's `String` overload names the logger by
         // its text; the no-argument, `Class` and `Object` overloads name it by
@@ -1414,6 +1453,7 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         &mut self,
         r: &MethodRef,
         path: &str,
+        shown: &str,
         class: &str,
         method: &str,
     ) -> Result<Value, NativeError> {
@@ -1439,7 +1479,8 @@ impl<H: crate::Host> crate::Runtime<'_, H> {
         {
             return Err(NativeError::UncaughtException {
                 class: "java/nio/file/NoSuchFileException".into(),
-                message: Some(path.to_owned()),
+                // The path as the program spelt it, never the canonical one.
+                message: Some(shown.to_owned()),
                 frame: None,
             });
         }
@@ -1862,15 +1903,22 @@ mod tests {
             instance_call(&name, &latin, &[]).unwrap().unwrap(),
             text("ISO-8859-1")
         );
-        // `KOI8-R` is not modelled; `default` is not a name JDK 25 knows.
-        for unknown in ["KOI8-R", "default"] {
+        // `default` is a legal name JDK 25 has no charset for.
+        assert!(
+            matches!(
+                static_call(&for_name, &[text("default")]),
+                Some(Err(NativeError::UncaughtException { class, .. }))
+                    if class == "java/nio/charset/UnsupportedCharsetException"
+            ),
+            "default"
+        );
+        // `KOI8-R` is a charset JDK 25 has (`Charset.isSupported` is true) that the model does not
+        // encode, and an empty or illegal name throws `IllegalCharsetNameException`: those are
+        // counted (no answer), not the `UnsupportedCharsetException` of a name Java lacks.
+        for counted in ["KOI8-R", "windows-1252", "UTF-32", "", "a b"] {
             assert!(
-                matches!(
-                    static_call(&for_name, &[text(unknown)]),
-                    Some(Err(NativeError::UncaughtException { class, .. }))
-                        if class == "java/nio/charset/UnsupportedCharsetException"
-                ),
-                "{unknown}"
+                static_call(&for_name, &[text(counted)]).is_none(),
+                "{counted}"
             );
         }
     }

@@ -63,6 +63,18 @@ public final class IoProbe {
         FileUtils.write(ascii, "plain", java.nio.charset.StandardCharsets.ISO_8859_1);
         return FileUtils.readFileToString(ascii, java.nio.charset.StandardCharsets.UTF_8);
     }
+
+    /// Java 25 with commons-io decodes the file's bytes, not the text written:
+    /// `UTF-16BE` "A" is `\0A` and ISO-8859-1's `e9` alone is U+FFFD.
+    public static String bytes() throws IOException {
+        java.nio.file.Path wide = java.nio.file.Path.of("/tmp/commons-wide.txt");
+        java.nio.file.Files.writeString(wide, "A", java.nio.charset.StandardCharsets.UTF_16BE);
+        java.nio.file.Path latin = java.nio.file.Path.of("/tmp/commons-latin.txt");
+        java.nio.file.Files.writeString(
+                latin, "\u00e9", java.nio.charset.StandardCharsets.ISO_8859_1);
+        return FileUtils.readFileToString(wide.toFile())
+                + "|" + FileUtils.readFileToString(latin.toFile());
+    }
 }
 "#;
 
@@ -159,6 +171,19 @@ fn source_built_probe_round_trips_commons_io_text() {
             2
         )]
     );
+
+    let mut host = jar.seed_host(StdHost::new().with_declared_launch().with_sandbox_paths());
+    let value = jar
+        .invoke_method(
+            "demo.IoProbe",
+            "bytes",
+            "()Ljava/lang/String;",
+            None,
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(value, Value::Ref(Some("\0A|\u{fffd}".into())));
+    assert_eq!(host.unknown_host_calls(), Vec::<(String, usize)>::new());
 
     let _ = fs::remove_dir_all(root);
 }

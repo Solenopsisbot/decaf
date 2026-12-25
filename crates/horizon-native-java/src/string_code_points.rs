@@ -179,6 +179,8 @@ impl<H: Host> Runtime<'_, H> {
                         .chars()
                         .map(|c| if (c as u32) <= 0xff { c as u8 } else { b'?' })
                         .collect(),
+                    // No unit to encode, no byte-order mark: `"".getBytes(UTF_16)` is empty.
+                    "UTF-16" if text.is_empty() => Vec::new(),
                     "UTF-16" => {
                         let mut out = vec![0xfe, 0xff];
                         for u in text.encode_utf16() {

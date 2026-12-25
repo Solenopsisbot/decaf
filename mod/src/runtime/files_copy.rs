@@ -60,7 +60,13 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         }
         let Some(Value::Ref(Some(stream))) = args.first().cloned() else {
-            return Err(thrown("java/lang/NullPointerException", None));
+            // Only a `null` stream is the `NullPointerException`; a stream that is an object of
+            // the program's own (a `ByteArrayInputStream` over its array) is not one the host
+            // holds bytes for: counted.
+            if args.first() == Some(&Value::Ref(None)) {
+                return Err(thrown("java/lang/NullPointerException", None));
+            }
+            return self.host.unknown_operand_call(r).map(Some);
         };
         let Some(target) = args.get(1).and_then(|value| self.io_path_of(value)) else {
             return Ok(None);

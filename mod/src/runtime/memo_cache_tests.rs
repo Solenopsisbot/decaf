@@ -322,6 +322,7 @@ fn with_test_runtime<R>(
         io_writer_bytes: Default::default(),
         io_stream_positions: Default::default(),
         io_writer_charsets: Default::default(),
+        io_mem: Default::default(),
         io_writer_sinks: Default::default(),
         io_paths: Default::default(),
         io_files: Default::default(),

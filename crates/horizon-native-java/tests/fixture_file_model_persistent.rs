@@ -53,7 +53,10 @@ public final class Probe {
 
     public static String canonical() {
         try {
-            Files.writeString(Path.of("a/../b"), "x");
+            // The directory `a` exists and the file is written under a plain name: a write through
+            // a `..` path is counted (the file system resolves it by the directories it passes).
+            Files.createDirectory(Path.of("a"));
+            Files.writeString(Path.of("b"), "x");
             Path path = Path.of("a/../b");
             return new File("a/../b").getAbsolutePath() + "|"
                 + new File("a/../b").getCanonicalPath() + "|"

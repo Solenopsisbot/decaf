@@ -31,10 +31,19 @@ impl<H: Host> Runtime<'_, H> {
                 let Some(path) = args.first().and_then(|value| self.io_path_of(value)) else {
                     return Ok(None);
                 };
-                match self.io_text(&path) {
-                    // The file holds the text as written in UTF-8; another
-                    // charset decodes those bytes into other text unless they
-                    // are ASCII: left to the host, which counts it.
+                // Commons IO replaces malformed input as `InputStreamReader` does: the shapes
+                // the model cannot replace as Java does are left to the host.
+                if self
+                    .io_file_bytes
+                    .get(&path)
+                    .is_some_and(|bytes| Self::io_utf8_replacement_unproven(bytes))
+                {
+                    return Ok(None);
+                }
+                match self.io_file_text(&path) {
+                    // The file's bytes read as UTF-8; another charset decodes
+                    // them into other text unless they are ASCII: left to the
+                    // host, which counts it.
                     Some(text) if !decodes_alike(args.get(1), &text) => Ok(None),
                     Some(text) => Ok(Some(Value::Ref(Some(text)))),
                     None => Err(NativeError::UncaughtException {
@@ -78,11 +87,6 @@ impl<H: Host> Runtime<'_, H> {
             }
             _ => Ok(None),
         }
-    }
-
-    /// The text of a virtual file, if the host holds one at `path`.
-    fn io_text(&self, path: &str) -> Option<String> {
-        self.io_files.get(path).cloned()
     }
 }
 

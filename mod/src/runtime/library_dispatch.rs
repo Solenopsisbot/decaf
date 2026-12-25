@@ -1804,6 +1804,13 @@ impl<H: Host> Runtime<'_, H> {
                 return Ok(None);
             }
             let wrapped = args.first().cloned().unwrap_or(Value::Ref(None));
+            // A raw read of a file stream a filter was built over is not the filter's next
+            // byte in Java (the filter buffers), so such a read is counted (`io_read_guard`).
+            if let Some(inner) = expect_ref(&wrapped)
+                && crate::runtime::jar_object::key_class(inner) == Some("java/io/FileInputStream")
+            {
+                self.io_mem.wrap_input(inner);
+            }
             // The JVM's field is `FilterInputStream.in`; a subclass's own
             // `getfield in` resolves under its own name here, so both keys
             // hold the stream.

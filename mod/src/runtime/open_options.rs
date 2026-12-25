@@ -265,6 +265,11 @@ fn invoke_stream<H: Host>(
     if !rt.fields.contains_key(&format!("{marker}|{NIO_STREAM}")) {
         return Ok(None);
     }
+    // A writer wrapped around the stream that still holds text back has not written it to the
+    // stream: the file does not hold it yet, and closing the stream loses it.
+    if rt.io_mem.held_above(&marker) {
+        return rt.counted_unknown(r).map(Some);
+    }
     if r.name == "close" {
         if rt.io_closed.contains(&marker) {
             return Ok(Some(Value::Void));

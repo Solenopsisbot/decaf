@@ -68,7 +68,7 @@ const DIRECTORY_FIELD: &str = "#isDirectory";
 
 /// The folders the loader answers `getGameDir`/`getConfigDir`/`getModsDir`
 /// (and NeoForge's `FMLPaths`) with.
-const LOADER_DIRECTORIES: &[&str] = &[
+pub(crate) const LOADER_DIRECTORIES: &[&str] = &[
     "/horizon/game",
     "/horizon/config",
     "/horizon/mods",
@@ -113,7 +113,7 @@ fn null_path() -> NativeError {
 }
 
 /// Whether `ancestor` is a proper parent of `path`, by path text.
-fn is_parent_of(ancestor: &str, path: &str) -> bool {
+pub(crate) fn is_parent_of(ancestor: &str, path: &str) -> bool {
     let ancestor = ancestor.trim_end_matches('/');
     path.strip_prefix(ancestor)
         .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
@@ -141,6 +141,84 @@ impl<H: Host> Runtime<'_, H> {
             return FileKind::RegularFile;
         }
         FileKind::Missing
+    }
+
+    /// Whether a proper ancestor of the canonical `path` is a regular file the model holds:
+    /// Java then fails any call below it with `ENOTDIR` (`FileSystemException: <path>: Not a
+    /// directory`, or `(Not a directory)` for a stream), not the "missing" the model says.
+    pub(crate) fn fs_under_file(&mut self, path: &str) -> bool {
+        let mut ancestor = path;
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            if self.file_kind(parent) == FileKind::RegularFile {
+                return true;
+            }
+            ancestor = parent;
+        }
+        false
+    }
+
+    /// Whether a `Files` or `File` call named `name` on the path `display` (as the program
+    /// spelt it) is counted, never answered. The model answers a path whose text says which file
+    /// it names (`io_plain_path`: no `..`, last `.`, NUL, empty segment or over-long name, which
+    /// the file system resolves by the directories it passes through, not by the text), and
+    /// beyond that only the states it can tell from what it holds:
+    ///
+    /// * `createFile`, `createDirectory`: a missing target below a directory the model knows
+    ///   (Java throws `FileAlreadyExistsException`, `NoSuchFileException` or `Not a directory`
+    ///   for the rest);
+    /// * `createDirectories`: a directory that exists, or a missing target none of whose
+    ///   ancestors is a file (a file, or a path below one, is Java's exception);
+    /// * `delete`, `deleteIfExists`: a missing path below a file is `Not a directory`.
+    pub(crate) fn fs_path_refused(&mut self, name: &str, display: &str) -> bool {
+        // The working directory itself (`.`, or the empty path for the kind queries) is a
+        // directory that always exists: the kind queries on it are answered.
+        if (display == "." || display.is_empty())
+            && matches!(name, "isRegularFile" | "isDirectory" | "readAttributes")
+        {
+            return false;
+        }
+        if !Self::io_plain_path(display) {
+            return true;
+        }
+        let path = host_path::sandbox_canonical(display);
+        match name {
+            "createFile" | "createDirectory" => {
+                self.file_kind(&path) != FileKind::Missing || !self.io_parent_is_directory(&path)
+            }
+            "createDirectories" => match self.file_kind(&path) {
+                FileKind::Directory => false,
+                FileKind::RegularFile => true,
+                FileKind::Missing => self.fs_under_file(&path),
+            },
+            "delete" | "deleteIfExists" => {
+                self.file_kind(&path) == FileKind::Missing && self.fs_under_file(&path)
+            }
+            _ => false,
+        }
+    }
+
+    /// The `Files` calls on one path whose answer depends on what the path is (the file
+    /// system's), which [`Self::fs_path_refused`] holds to plain paths.
+    pub(crate) fn fs_files_call(name: &str) -> bool {
+        matches!(
+            name,
+            "exists"
+                | "notExists"
+                | "isRegularFile"
+                | "isDirectory"
+                | "isReadable"
+                | "isSymbolicLink"
+                | "isExecutable"
+                | "readAttributes"
+                | "delete"
+                | "deleteIfExists"
+                | "createFile"
+                | "createDirectory"
+                | "createDirectories"
+        )
     }
 
     /// Delete `path` from the model as a JDK 25 `unlink`/`rmdir` would: a
@@ -211,6 +289,16 @@ impl<H: Host> Runtime<'_, H> {
             .is_some_and(|path| path_text(path).starts_with(library_dispatch::MOD_ROOT_PREFIX))
         {
             return Ok(None);
+        }
+        // A path the model cannot tell from the file system's (`fs_path_refused`) is counted.
+        if Self::fs_files_call(&r.name)
+            && r.descriptor.starts_with("(Ljava/nio/file/Path;")
+            && let Some(path) = args
+                .first()
+                .filter(|path| !matches!(path, Value::Ref(None)))
+            && self.fs_path_refused(&r.name, path_text(path))
+        {
+            return self.host.unknown_operand_call(r).map(Some);
         }
         match (r.name.as_str(), r.descriptor.as_str()) {
             (

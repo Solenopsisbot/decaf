@@ -33,6 +33,12 @@ const DECODER: &str = "java/nio/charset/CharsetDecoder";
 const ACTION: &str = "java/nio/charset/CodingErrorAction";
 const DECODER_PREFIX: &str = "charset-decoder/UTF-8/";
 
+/// The charset of a decoder `Charset.newDecoder` made here, by its marker; `None` for any
+/// other value.
+pub(crate) fn decoder_charset(marker: &str) -> Option<&'static str> {
+    marker.starts_with(DECODER_PREFIX).then_some("UTF-8")
+}
+
 /// One decoder's settable state: (malformed action, unmappable action,
 /// replacement).
 #[derive(Clone, Debug)]
