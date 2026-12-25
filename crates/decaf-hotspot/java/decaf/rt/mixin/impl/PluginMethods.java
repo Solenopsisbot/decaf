@@ -5,6 +5,8 @@ import java.lang.classfile.ClassModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.constantpool.StringEntry;
+import java.lang.classfile.instruction.ConstantInstruction;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
@@ -69,5 +71,63 @@ final class PluginMethods {
     private static boolean runs(MethodModel method, List<Opcode> body) {
         return method.code().isPresent() && method.code().get().elementStream()
                 .filter(e -> e instanceof Instruction).map(e -> ((Instruction) e).opcode()).toList().equals(body);
+    }
+
+    private static final Object NOT_CONSTANT = new Object();
+    private static final Object NULL_CONSTANT = new Object();
+
+    /**
+     * P2-A: whether calling {@code name} on the plugin always returns a compile-time constant
+     * {@code String} literal ({@code [LDC/LDC_W <String>, ARETURN]}) or {@code null}
+     * ({@code [ACONST_NULL, ARETURN]}). Follows the same JVMS 5.4.6 method lookup as
+     * {@link #always}; when resolved across default interface methods, all declaring interfaces
+     * must return the exact same constant.
+     */
+    static boolean alwaysConstantStringOrNull(String plugin, String name, String descriptor) {
+        try {
+            var interfaces = new ArrayDeque<String>();
+            String type = plugin;
+            for (int depth = 0; type != null && !type.equals("java/lang/Object"); depth++) {
+                if (depth > LIMIT) return false;
+                ClassModel model = ClassFile.of().parse(Service.classBytes(type));
+                MethodModel method = declared(model, name, descriptor);
+                if (method != null) return constantStringOrNull(method) != NOT_CONSTANT;
+                model.interfaces().forEach(i -> interfaces.add(i.asInternalName()));
+                type = model.superclass().map(c -> c.asInternalName()).orElse(null);
+            }
+            Object expected = NOT_CONSTANT;
+            Set<String> seen = new HashSet<>();
+            while (!interfaces.isEmpty()) {
+                String next = interfaces.poll();
+                if (!seen.add(next)) continue;
+                if (seen.size() > LIMIT) return false;
+                ClassModel model = ClassFile.of().parse(Service.classBytes(next));
+                MethodModel method = declared(model, name, descriptor);
+                if (method != null) {
+                    Object value = constantStringOrNull(method);
+                    if (value == NOT_CONSTANT) return false;
+                    if (expected == NOT_CONSTANT) expected = value;
+                    else if (!expected.equals(value)) return false;
+                }
+                model.interfaces().forEach(i -> interfaces.add(i.asInternalName()));
+            }
+            return expected != NOT_CONSTANT;
+        } catch (Exception | LinkageError unreadable) {
+            return false;
+        }
+    }
+
+    private static Object constantStringOrNull(MethodModel method) {
+        if (method.code().isEmpty()) return NOT_CONSTANT;
+        List<Instruction> insns = method.code().get().elementStream()
+                .filter(e -> e instanceof Instruction).map(e -> (Instruction) e).toList();
+        if (insns.size() != 2 || insns.get(1).opcode() != Opcode.ARETURN) return NOT_CONSTANT;
+        Instruction first = insns.get(0);
+        if (first.opcode() == Opcode.ACONST_NULL) return NULL_CONSTANT;
+        if (first instanceof ConstantInstruction.LoadConstantInstruction ldc
+                && ldc.constantEntry() instanceof StringEntry str) {
+            return str.stringValue();
+        }
+        return NOT_CONSTANT;
     }
 }

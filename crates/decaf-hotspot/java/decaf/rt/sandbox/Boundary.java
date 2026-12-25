@@ -632,7 +632,7 @@ public final class Boundary {
     }
 
     private static boolean classReflectionPluginGameShape(String name, Class<?> target) {
-        return PluginCalls.inWindow() && Policy.hiddenClassShape(name) && isShimmedGameClass(target);
+        return PluginCalls.inWindow() && Policy.pluginGameClassShape(name) && isShimmedGameClass(target);
     }
 
     private static boolean classReflectionPasses(String name, Class<?> target) {
@@ -640,7 +640,7 @@ public final class Boundary {
     }
 
     private static boolean noUnverifiedHidden() {
-        return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses();
+        return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses() && !PluginCalls.inWindow();
     }
 
     private static boolean isBoundaryGlueFrame(String className) {
@@ -1176,6 +1176,117 @@ public final class Boundary {
         return false;
     }
 
+    /** P2-B: bounded, non-executing walk testing whether any argument reaches a shimmed game class. */
+    private static boolean argsContainShimmedGameClass(Object[] args, int fromIndex, int receiverIndex) {
+        if (args == null) return false;
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+        for (int i = fromIndex; i < args.length; i++) {
+            Object arg = args[i];
+            if (i == receiverIndex && arg != null && !typeCarrier(arg)) {
+                if (isShimmedGameClass(arg.getClass())) return true;
+                continue;
+            }
+            if (containsShimmedGameClass(arg, seen, 0)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsShimmedGameClass(Object obj, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (obj == null) return false;
+        if (depth > WALK_MAX_DEPTH || seen.size() > WALK_MAX_OBJECTS) return true;
+        if (obj instanceof Class<?> cls) return isShimmedGameClass(cls);
+        Class<?> cls = obj.getClass();
+        if (isShimmedGameClass(cls)) return true;
+        if (obj instanceof String || obj instanceof Number || obj instanceof Boolean
+                || obj instanceof Character || cls.isEnum()) {
+            return false;
+        }
+        if (seen.put(obj, Boolean.TRUE) != null) return false;
+        if (cls.isArray()) {
+            if (cls.getComponentType().isPrimitive()) return false;
+            for (Object elem : (Object[]) obj) {
+                if (containsShimmedGameClass(elem, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (cls.getClassLoader() != null) return fieldsContainShimmedGameClass(obj, cls, seen, depth);
+        if (obj instanceof java.lang.reflect.ParameterizedType pt) {
+            if (containsShimmedGameClass(pt.getRawType(), seen, depth + 1)
+                    || containsShimmedGameClass(pt.getOwnerType(), seen, depth + 1)) {
+                return true;
+            }
+            for (var arg : pt.getActualTypeArguments()) {
+                if (containsShimmedGameClass(arg, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof java.lang.reflect.GenericArrayType gat) {
+            return containsShimmedGameClass(gat.getGenericComponentType(), seen, depth + 1);
+        }
+        if (obj instanceof java.lang.reflect.WildcardType wt) {
+            for (var b : wt.getUpperBounds()) {
+                if (containsShimmedGameClass(b, seen, depth + 1)) return true;
+            }
+            for (var b : wt.getLowerBounds()) {
+                if (containsShimmedGameClass(b, seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        if (obj instanceof java.lang.reflect.TypeVariable<?>) return false;
+        boolean container = obj instanceof Iterable<?> || obj instanceof Map<?, ?> || obj instanceof Map.Entry<?, ?>
+                || obj instanceof java.util.Optional<?> || obj instanceof java.util.concurrent.atomic.AtomicReference<?>
+                || obj instanceof java.lang.ref.Reference<?>;
+        if (!container) return false;
+        if (!PURE_JDK_CONTAINERS.contains(cls.getName())) {
+            if (obj instanceof java.util.Optional<?> opt) return containsShimmedGameClass(opt.orElse(null), seen, depth + 1);
+            if (obj instanceof java.util.concurrent.atomic.AtomicReference<?> ref) {
+                return containsShimmedGameClass(ref.get(), seen, depth + 1);
+            }
+            return true;
+        }
+        if (obj instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (containsShimmedGameClass(entry.getKey(), seen, depth + 1)
+                        || containsShimmedGameClass(entry.getValue(), seen, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (obj instanceof Map.Entry<?, ?> entry) {
+            return containsShimmedGameClass(entry.getKey(), seen, depth + 1)
+                    || containsShimmedGameClass(entry.getValue(), seen, depth + 1);
+        }
+        for (Object elem : (Iterable<?>) obj) {
+            if (containsShimmedGameClass(elem, seen, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static boolean fieldsContainShimmedGameClass(Object obj, Class<?> cls,
+            IdentityHashMap<Object, Boolean> seen, int depth) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (cur.getClassLoader() == null) {
+                String n = cur.getName();
+                if (n.startsWith("java.util.Abstract") || n.equals("java.lang.Number")
+                        || n.equals("java.lang.Record") || n.equals("java.lang.Enum")) {
+                    break;
+                }
+                return true;
+            }
+            for (Field f : cur.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                if (!f.trySetAccessible()) return true;
+                try {
+                    if (containsShimmedGameClass(f.get(obj), seen, depth + 1)) return true;
+                } catch (IllegalAccessException closed) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static final class Site {
         final MethodHandles.Lookup lookup;
         final String owner, name, desc;
@@ -1382,6 +1493,10 @@ public final class Boundary {
                         || (LibraryPolicy.unverifiedHiddenClassReader(owner, name)
                             && argsContainUnverifiedHidden(args, 0, isStatic ? -1 : 0))) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
+                }
+                if (PluginCalls.inWindow() && LibraryPolicy.unverifiedHiddenClassReader(owner, name)
+                        && argsContainShimmedGameClass(args, 0, isStatic ? -1 : 0)) {
+                    countInert(owner, name, desc);
                 }
             }
             return switch (plan) {
@@ -1606,6 +1721,10 @@ public final class Boundary {
                                         internal(member.getDeclaringClass()), member.getName())) {
                             if (argsContainUnverifiedHidden(args, 1, 1)) {
                                 return counted(owner, name, desc, result);
+                            }
+                            if (PluginCalls.inWindow() && argsContainShimmedGameClass(args, 1, 1)) {
+                                countInert(internal(member.getDeclaringClass()), member.getName(),
+                                        descriptor(member));
                             }
                         } else if (decision.action == Action.GUARD
                                 && LibraryPolicy.stackTraceReader(
@@ -1863,12 +1982,14 @@ public final class Boundary {
                         countInert(owner, name, desc);
                     }
                 }
-            } else if (name.equals("resolveConstantDesc") && owner.startsWith("java/lang/constant/")) {
-                // A class or method type descriptor resolves every class it names; the other
+            } else if (name.equals("resolveConstantDesc")
+                    && (owner.startsWith("java/lang/constant/") || owner.equals("java/lang/Enum$EnumDesc"))) {
+                // A class, method type, or enum descriptor resolves every class it names; the other
                 // constant descriptors' owners are refused (Policy), so one reached through
                 // `ConstantDesc` is too.
                 String descriptor = receiver instanceof java.lang.constant.ClassDesc cd ? cd.descriptorString()
-                        : receiver instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString() : null;
+                        : receiver instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString()
+                        : receiver instanceof Enum.EnumDesc<?> ed ? ed.constantType().descriptorString() : null;
                 if (descriptor == null && receiver instanceof java.lang.constant.ConstantDesc
                         && !(receiver instanceof String || receiver instanceof Number)) {
                     throw Bridge.refuse(owner + "#" + name + desc);
@@ -2197,6 +2318,9 @@ public final class Boundary {
                 if (argsContainUnverifiedHidden(args, 0, isStatic ? -1 : 0)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
+                if (PluginCalls.inWindow() && argsContainShimmedGameClass(args, 0, isStatic ? -1 : 0)) {
+                    countInert(owner, name, desc);
+                }
             }
             Object answer = (Object) originalArray.invokeExact(args);
             if (receiver instanceof Field field && name.equals("get")
@@ -2213,6 +2337,21 @@ public final class Boundary {
             if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc) && answer instanceof List<?> classes) {
                 for (Object entry : classes) {
                     if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
+                }
+            }
+            // P2-B: inside PluginCalls.inWindow(), a library class-lookup wrapper resolving a
+            // shimmed game class counts file-inertly.
+            if (PluginCalls.inWindow() && LibraryPolicy.classLookup(owner, name, desc)) {
+                if (exposesShimmedGameClass(answer)) {
+                    countInert(owner, name, desc);
+                } else if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc)
+                        && answer instanceof List<?> classes) {
+                    for (Object entry : classes) {
+                        if (exposesShimmedGameClass(entry)) {
+                            countInert(owner, name, desc);
+                            break;
+                        }
+                    }
                 }
             }
             // A library receiver (e.g. Mixin's ILogger) can put Object.getClass on
@@ -2382,6 +2521,10 @@ public final class Boundary {
             if (LibraryPolicy.unverifiedHiddenClassReader(type, operation)
                     && argsContainUnverifiedHidden(args, 1, 1)) {
                 return counted(owner, name, desc, result);
+            }
+            if (PluginCalls.inWindow() && LibraryPolicy.unverifiedHiddenClassReader(type, operation)
+                    && argsContainShimmedGameClass(args, 1, 1)) {
+                countInert(type, operation, descriptor(method));
             }
             return GameGson.invoke(type, call, ignored -> (Object) originalArray.invokeExact(args));
         }
@@ -2923,6 +3066,23 @@ public final class Boundary {
     private static boolean standardSystemPropertyClass(Class<?> type) {
         while (type.isArray()) type = type.getComponentType();
         return type.getName().equals("com.google.common.base.StandardSystemProperty");
+    }
+
+    /** P2-B: whether a library class-lookup answer exposes a shimmed game class. */
+    private static boolean exposesShimmedGameClass(Object value) {
+        if (value == null) return false;
+        if (value instanceof Class<?> type) return isShimmedGameClass(type);
+        if (value instanceof Class<?>[] types) {
+            for (Class<?> type : types) if (type != null && isShimmedGameClass(type)) return true;
+            return false;
+        }
+        if (value instanceof MethodType type) {
+            if (isShimmedGameClass(type.returnType())) return true;
+            for (Class<?> p : type.parameterArray()) if (isShimmedGameClass(p)) return true;
+            return false;
+        }
+        if (value instanceof Enum<?> e && isShimmedGameClass(e.getDeclaringClass())) return true;
+        return isShimmedGameClass(value.getClass());
     }
 
     private static boolean log4jPropertyCallAllowed(ClassLoader loader, String methodName, Object[] args) {

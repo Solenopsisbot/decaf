@@ -93,8 +93,15 @@ final class Configs {
     final List<LeftOut> leftOut = new ArrayList<>();
     /** M1: each mixin listed on this side by a config with a plugin, with that plugin's class. */
     final Map<String, String> pluginOf = new LinkedHashMap<>();
-    /** P1-2: each non-MixinExtras config path declaring a plugin class -> that plugin's class name. */
+    /** P3-C: every plugin class declaring a mixin across all configs on this side. */
+    final Map<String, Set<String>> pluginsOf = new LinkedHashMap<>();
+    /** P1-2 / P1-C: each non-MixinExtras config path declaring a plugin class -> that plugin's class name. */
     final Map<String, String> configPlugin = new LinkedHashMap<>();
+    /** P1-C: filtered JSON documents for unlisted {@code "parent"} configs served via {@link Service#configs}. */
+    final Map<String, byte[]> parentDocuments = new LinkedHashMap<>();
+    private final Set<String> declaredPaths = new LinkedHashSet<>();
+    private final Set<String> seenParents = new LinkedHashSet<>();
+    private final Map<String, String> parentPlugins = new LinkedHashMap<>();
     /** M1: mixins whose targets {@link #settle} replaced with a known plugin decision. */
     final Set<String> settled = new LinkedHashSet<>();
     /** M1: per mod id, the listed mixins a known plugin decision removed (no target kept). */
@@ -163,7 +170,9 @@ final class Configs {
             boolean explicit = false;
             for (int i = 0; i + 3 < rows.length; i += 4) {
                 if (MIXINEXTRAS_ID.equals(rows[i])) explicit = true;
+                declaredPaths.add(rows[i + 1]);
             }
+            if (extras != null) declaredPaths.add(MIXINEXTRAS_CONFIG);
             for (int i = 0; i + 3 < rows.length; i += 4) {
                 String modId = rows[i], path = rows[i + 1];
                 // Fabric adds the builtin MixinExtras mod's config at its place in mod-id order.
@@ -209,6 +218,34 @@ final class Configs {
     }
 
     private void add(String path, String modId, int compat, JsonObject config) {
+        addConfig(path, modId, compat, config, false);
+    }
+
+    private void addConfig(String path, String modId, int compat, JsonObject config, boolean isParent) {
+        // P1-C: follow unlisted "parent" config chains before processing this config so parent
+        // plugins are registered in ModThreads & configPlugin (and their listed mixins get
+        // askOnly/pluginOf tracking) before Mixin loads them.
+        if (config.has("parent") && config.get("parent").isJsonPrimitive()) {
+            String parentPath = config.get("parent").getAsString();
+            if (!parentPath.isEmpty() && !MIXINEXTRAS_CONFIG.equals(parentPath)
+                    && !declaredPaths.contains(parentPath)) {
+                if (seenParents.add(parentPath)) {
+                    URL parentUrl = loader.getResource(parentPath);
+                    if (parentUrl != null) {
+                        try {
+                            addConfig(parentPath, modId, compat, read(parentUrl, parentPath), true);
+                        } catch (IOException | RuntimeException ignored) {
+                            // Let Mixin surface any unreadable or malformed parent config itself.
+                        }
+                    }
+                } else {
+                    String existingPlugin = parentPlugins.get(parentPath);
+                    if (existingPlugin != null) {
+                        decaf.rt.sandbox.ModThreads.registerPluginMods(loader, existingPlugin, List.of(modId));
+                    }
+                }
+            }
+        }
         String pkg = config.has("package") && config.get("package").isJsonPrimitive()
                 ? config.get("package").getAsString() : "";
         if (!pkg.isEmpty()) packagePrefixes.add(pkg);
@@ -219,7 +256,8 @@ final class Configs {
             if (!plugin.isEmpty()) {
                 decaf.rt.sandbox.ModThreads.registerPluginMods(loader, plugin, List.of(modId));
                 if (!MIXINEXTRAS_CONFIG.equals(path)) {
-                    configPlugin.put(path, plugin);
+                    configPlugin.putIfAbsent(path, plugin);
+                    if (isParent) parentPlugins.put(path, plugin);
                 }
             } else {
                 plugin = null;
@@ -246,7 +284,10 @@ final class Configs {
                 if (applies) {
                     declaringConfigs.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(path);
                     if (config.has("plugin")) opaqueMixins.add(name);
-                    if (plugin != null) pluginOf.putIfAbsent(name, plugin);
+                    if (plugin != null) {
+                        pluginOf.putIfAbsent(name, plugin);
+                        pluginsOf.computeIfAbsent(name, k -> new LinkedHashSet<>()).add(plugin);
+                    }
                 }
                 if (applies && !auditMixins.containsKey(name)) {
                     List<String> listed = targets(name);
@@ -288,8 +329,12 @@ final class Configs {
         woven += keptHere;
         excluded += droppedHere;
         byte[] document = GSON.toJson(config).getBytes(StandardCharsets.UTF_8);
-        selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere,
-                droppedHere == 0 || asking));
+        if (isParent) {
+            parentDocuments.put(path, document);
+        } else {
+            selected.add(new Selected(path, modId, Math.max(compat, 0), document, keptHere, droppedHere,
+                    droppedHere == 0 || asking));
+        }
     }
 
     /**
@@ -307,7 +352,22 @@ final class Configs {
         narrowed.clear();
         for (var entry : pluginOf.entrySet()) {
             String mixin = entry.getKey();
-            if (!Boolean.TRUE.equals(known.get(entry.getValue()))) continue;
+            // P3-C: require every declaring plugin (multi-plugin collision) AND the preparing
+            // config's plugin recorded by Decisions.Decided.config() to be trusted.
+            Set<String> allPlugins = pluginsOf.getOrDefault(mixin, Set.of(entry.getValue()));
+            boolean allKnown = !allPlugins.isEmpty();
+            for (String p : allPlugins) {
+                if (!Boolean.TRUE.equals(known.get(p))) {
+                    allKnown = false;
+                    break;
+                }
+            }
+            if (!allKnown) continue;
+            String preparingConfig = Decisions.decidedConfig(mixin);
+            if (preparingConfig != null) {
+                String preparingPlugin = configPlugin.get(preparingConfig);
+                if (preparingPlugin != null && !Boolean.TRUE.equals(known.get(preparingPlugin))) continue;
+            }
             List<String> kept = Decisions.decided(mixin);
             if (kept == null) continue;
             settled.add(mixin);
@@ -900,11 +960,19 @@ final class Configs {
         });
     }
 
+    /** P2-A: whether {@code mixin} declares any {@code @Mixin(targets = "...")} soft string target. */
+    boolean hasSoftTargets(String mixin) {
+        if (targets(mixin) == null) return false;
+        Set<String> soft = softTargets.get(mixin);
+        return soft != null && !soft.isEmpty();
+    }
+
     /**
-     * P1-1: binary targets of {@code mixin} with {@code @Mixin(targets = "...")} string targets
-     * remapped through each declaring config's {@link IReferenceMapper}, matching
-     * {@code MixinInfo.DeclaredTarget.of}. Returns null if the mixin class is unreadable, or if
-     * it has soft string targets whose declaring config mapper is unavailable (fail closed).
+     * P1-1 / P3-B: binary targets of {@code mixin} with {@code @Mixin(targets = "...")} string
+     * targets remapped through each declaring config's {@link IReferenceMapper}, matching
+     * {@code MixinInfo.DeclaredTarget.of}. Always invokes {@code remapClassName}/{@code remap}
+     * inside a catch-all so custom mappers cannot silently bypass or throw; returns null if the
+     * mixin class is unreadable or if any declaring config mapper is unavailable or throws.
      */
     List<String> remappedTargets(String mixin, Map<String, IReferenceMapper> mappers) {
         List<String> raw = targets(mixin);
@@ -919,9 +987,13 @@ final class Configs {
             IReferenceMapper mapper = mappers.get(path);
             if (mapper == null) return null;
             for (String target : soft) {
-                String mapped = mapper.isDefault() ? target
-                        : (mapper instanceof IClassReferenceMapper classes
-                                ? classes.remapClassName(ref, target) : mapper.remap(ref, target));
+                String mapped;
+                try {
+                    mapped = mapper instanceof IClassReferenceMapper classes
+                            ? classes.remapClassName(ref, target) : mapper.remap(ref, target);
+                } catch (RuntimeException e) {
+                    return null;
+                }
                 if (mapped == null || mapped.isBlank()) return null;
                 out.add(mapped.replace('/', '.'));
             }

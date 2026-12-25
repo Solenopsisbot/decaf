@@ -805,6 +805,12 @@ public final class LibraryGen {
                     "java/lang/Class#getNestHost", "java/lang/Class#getPermittedSubclasses",
                     "java/lang/Class#getSigners", "java/lang/Class#getDeclaredAnnotations",
                     "java/lang/Class#getDeclaredAnnotation", "java/lang/Class#getDeclaredAnnotationsByType",
+                    // P2-B: GUARD only to count shimmed game class probes inside PluginCalls.inWindow().
+                    "java/lang/Class#getAnnotations", "java/lang/Class#getAnnotation",
+                    "java/lang/Class#isAnnotationPresent", "java/lang/Class#getAnnotationsByType",
+                    "java/lang/Class#getGenericSuperclass", "java/lang/Class#getGenericInterfaces",
+                    "java/lang/Class#getTypeParameters", "java/lang/Class#getEnumConstants",
+                    "java/lang/Class#getSuperclass", "java/lang/Class#getInterfaces",
                     // M-stack: Policy guards stack-trace observation so mod calls seeing decaf.*
                     // runtime frames are counted. Mod-facing library readers (ExceptionUtils,
                     // Throwables) are runtime-guarded in LibraryPolicy/Boundary. Open (re-review

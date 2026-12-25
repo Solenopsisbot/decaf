@@ -811,23 +811,49 @@ public final class ModThreads {
         DISPATCH_CONTEXT.get().push(new Dispatch(d.origin(), d.depth(), false, loader));
     }
 
+    /** P1-C: tracks whether each nested {@link #pushPluginOrigin} also pushed a {@link #DISPATCH_CONTEXT} frame. */
+    private static final ThreadLocal<Deque<Boolean>> PLUGIN_DISPATCH_PUSHED =
+            ThreadLocal.withInitial(ArrayDeque::new);
+
+    private static boolean isMixinConfigPlugin(Class<?> type) {
+        for (Class<?> cur = type; cur != null; cur = cur.getSuperclass()) {
+            for (Class<?> iface : cur.getInterfaces()) {
+                if (iface.getName().equals("org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin")
+                        || isMixinConfigPlugin(iface)) return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Push Mixin plugin origin resolved dynamically via {@code this.getClass()} so shared library
-     * base classes attribute to the concrete subclass's mod(s) (m20).
+     * base classes attribute to the concrete subclass's mod(s) (m20). P1-C: always enters
+     * {@link PluginCalls} for any {@code IMixinConfigPlugin} callback even when {@code mods} is
+     * empty (e.g. a plugin declared in an unlisted parent or late config).
      */
     public static boolean pushPluginOrigin(Class<?> concrete, String callbackName) {
         Set<String> mods = pluginModsFor(concrete.getClassLoader(), concrete.getName());
-        if (mods.isEmpty()) return false;
-        DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:" + callbackName), false));
-        // M1: the weaver attributes counts made in this window to the plugin (PluginCalls).
-        PluginCalls.enter(concrete.getName());
-        return true;
+        if (!mods.isEmpty()) {
+            DISPATCH_CONTEXT.get().push(Dispatch.capture(new Origin(mods, "mixin-plugin:" + callbackName), false));
+            PLUGIN_DISPATCH_PUSHED.get().push(Boolean.TRUE);
+            // M1: the weaver attributes counts made in this window to the plugin (PluginCalls).
+            PluginCalls.enter(concrete.getName());
+            return true;
+        }
+        if (isMixinConfigPlugin(concrete)) {
+            PLUGIN_DISPATCH_PUSHED.get().push(Boolean.FALSE);
+            PluginCalls.enter(concrete.getName());
+            return true;
+        }
+        return false;
     }
 
     public static void popPluginOrigin(boolean pushed) {
         if (pushed) {
             PluginCalls.exit();
-            popDispatchOrigin();
+            if (Boolean.TRUE.equals(PLUGIN_DISPATCH_PUSHED.get().poll())) {
+                popDispatchOrigin();
+            }
         }
     }
 

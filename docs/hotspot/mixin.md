@@ -399,10 +399,13 @@ A plugin's decisions are unknown when:
   internal class bytes via `getClassNode` or `Class`/`ClassLoader` resource lookups, a lookup via
   `Class.forName`/`findClass`/`loadClass`/`Lookup.findClass`, direct bytecode resolution failing
   in `ModClassLoader.loadClass`, descriptor resolution via `MethodType.fromMethodDescriptorString`
-  or `ClassDesc`/`MethodTypeDesc.resolveConstantDesc`, or reflective shape inspection on shimmed
-  game class literals, all of which count file-inertly and attribute only to the calling plugin's
-  window);
-- `PluginHandle.<init>` caught an initialization failure and dropped the declared plugin to `null`;
+  or `ClassDesc`/`MethodTypeDesc`/`EnumDesc.resolveConstantDesc`, reflective shape/loader
+  inspection on shimmed game class literals, or library class-lookup / reflection-reader calls
+  touching shimmed game classes, all of which count file-inertly and attribute only to the calling
+  plugin's window, including plugins declared in `"parent"` configs);
+- `PluginHandle.<init>` caught an initialization failure and dropped the declared plugin to `null`,
+  or `MixinProcessor` caught and swallowed an exception from `onLoad`, `getRefMapperConfig`,
+  `getMixins`, `prepare`, or `postInitialise`;
 - Decaf refused something while it answered about a mixin served only to ask (above);
 - Decaf left mixins out (`configs.excluded > 0`) and the plugin's `acceptTargets` is not provably
   empty (`[RETURN]`), because `myTargets`/`otherTargets` omit left-out mixins' targets
@@ -457,10 +460,15 @@ cannot be attributed (`selection_global` in the report says why):
   selection or afterwards (from `preLaunch` or any entrypoint, whether or not anything was counted and
   whether or not a later class load triggers `reselect()`). A served config's `"parent"` is not one of these:
   Mixin registers it together with the config, from its JSON (every c2me config names `c2me.mixins.json`).
-- a tainted plugin whose `getMixins` is not constantly null (its own body or the inherited default): on Fabric it
-  might name companions this run never saw, whose targets nothing here knows. Every tainted plugin on the 198
-  server and early launches answers a constant null; on the 198 client launch, `IMBlockerMixinPlugin` fails
-  `<clinit>` (`getPlugin() == null`) and has a dynamic `getMixins()`, so client fails closed globally.
+- a tainted plugin whose `getMixins` is not constantly null (its own body or the inherited default),
+  or whose `getRefMapperConfig` is not provably constant (constantly null, or a pure constant string
+  literal when the plugin completed `onSelect` cleanly) while it owns any `@Mixin(targets = "...")`
+  soft-target mixin: on Fabric it might name companions or remap soft targets to classes this run
+  never saw. Every tainted plugin on the 198 server and early launches answers a constant null
+  `getMixins` and a constant `getRefMapperConfig` (`ModernFixMixinPlugin` returns the constant
+  literal `"modernfix.refmap.json"` after a clean `onSelect`); on the 198 client launch,
+  `IMBlockerMixinPlugin` fails `<clinit>` (`getPlugin() == null`) and has a dynamic `getMixins()`,
+  so client fails closed globally.
 
 **Asking about one class or the whole launch.** `HostContext::mixin_selection(class)` and
 `HostContext::launch_mixin_selection()` (`horizon-native-java`, `hotspot_api`; from a native,

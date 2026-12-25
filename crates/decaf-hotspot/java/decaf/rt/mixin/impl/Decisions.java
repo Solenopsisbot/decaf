@@ -91,6 +91,8 @@ public final class Decisions {
     private static final Set<String> unreadable = Collections.synchronizedSet(new LinkedHashSet<>());
     /** Plugin class -> the first ask-only mixin Decaf refused something while it answered about. */
     static final Map<String, String> refusedAsks = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** P1-A: plugins whose callback ({@code onLoad}, {@code getRefMapperConfig}, {@code getMixins}) threw. */
+    static final Set<String> failedCallbacks = Collections.synchronizedSet(new LinkedHashSet<>());
     /** Refusal indices ({@code Boundary.refusalAt}) made inside a refused ask: [from, to) ranges. */
     private static final List<int[]> askRefusals = Collections.synchronizedList(new ArrayList<>());
 
@@ -165,9 +167,9 @@ public final class Decisions {
             builder.with(element);
         };
         byte[] out = files.transformClass(model, patch);
-        // Exactly the audited call sites (MixinInfo one, PluginHandle two); anything else is
+        // Exactly the audited call sites (MixinInfo one, PluginHandle five); anything else is
         // not the pinned build.
-        int expected = owner.equals(HANDLE) ? 2 : 1;
+        int expected = owner.equals(HANDLE) ? 5 : 1;
         if (edits[0] != expected) throw new IllegalArgumentException(owner + ": " + edits[0] + " edit sites");
         return out;
     }
@@ -212,6 +214,41 @@ public final class Decisions {
                 } else code.with(element);
             };
         }
+        if (owner.equals(HANDLE) && method.equals("onLoad")) {
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("onLoad")
+                        && call.owner().asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")
+                        && call.typeSymbol().descriptorString().equals("(Ljava/lang/String;)V")) {
+                    ClassDesc plugin = ClassDesc.of("org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin");
+                    code.invokestatic(SELF, "onLoad", MethodTypeDesc.of(java.lang.constant.ConstantDescs.CD_void,
+                            plugin, CD_String));
+                    edits[0]++;
+                } else code.with(element);
+            };
+        }
+        if (owner.equals(HANDLE) && method.equals("getRefMapperConfig")) {
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("getRefMapperConfig")
+                        && call.owner().asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")
+                        && call.typeSymbol().descriptorString().equals("()Ljava/lang/String;")) {
+                    ClassDesc plugin = ClassDesc.of("org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin");
+                    code.invokestatic(SELF, "getRefMapperConfig", MethodTypeDesc.of(CD_String, plugin));
+                    edits[0]++;
+                } else code.with(element);
+            };
+        }
+        if (owner.equals(HANDLE) && method.equals("getMixins")) {
+            return (code, element) -> {
+                if (element instanceof InvokeInstruction call && call.name().equalsString("getMixins")
+                        && call.owner().asInternalName().equals("org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin")
+                        && call.typeSymbol().descriptorString().equals("()Ljava/util/List;")) {
+                    ClassDesc plugin = ClassDesc.of("org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin");
+                    ClassDesc list = ClassDesc.of("java.util.List");
+                    code.invokestatic(SELF, "getMixins", MethodTypeDesc.of(list, plugin));
+                    edits[0]++;
+                } else code.with(element);
+            };
+        }
         return null;
     }
 
@@ -227,6 +264,36 @@ public final class Decisions {
             return constructor.newInstance(args);
         } finally {
             PluginCalls.exit();
+        }
+    }
+
+    /** P1-A: record plugin failure when {@code onLoad} throws (swallowed by {@code MixinProcessor.selectConfigs}). */
+    public static void onLoad(IMixinConfigPlugin plugin, String mixinPackage) {
+        try {
+            plugin.onLoad(mixinPackage);
+        } catch (Throwable t) {
+            failedCallbacks.add(plugin.getClass().getName());
+            throw sneaky(t);
+        }
+    }
+
+    /** P1-A: record plugin failure when {@code getRefMapperConfig} throws (swallowed by {@code selectConfigs}). */
+    public static String getRefMapperConfig(IMixinConfigPlugin plugin) {
+        try {
+            return plugin.getRefMapperConfig();
+        } catch (Throwable t) {
+            failedCallbacks.add(plugin.getClass().getName());
+            throw sneaky(t);
+        }
+    }
+
+    /** P1-A: record plugin failure when {@code getMixins} throws (swallowed by {@code prepareConfigs/postInitialise}). */
+    public static List<String> getMixins(IMixinConfigPlugin plugin) {
+        try {
+            return plugin.getMixins();
+        } catch (Throwable t) {
+            failedCallbacks.add(plugin.getClass().getName());
+            throw sneaky(t);
         }
     }
 
@@ -316,6 +383,13 @@ public final class Decisions {
         if (unreadable.contains(mixin)) return null;
         Decided d = decided.get(mixin);
         return d == null ? null : d.targets();
+    }
+
+    /** P3-C: the config name that prepared {@code mixin} in {@link #declared}, or null when unknown. */
+    static String decidedConfig(String mixin) {
+        if (unreadable.contains(mixin)) return null;
+        Decided d = decided.get(mixin);
+        return d == null ? null : d.config();
     }
 
     /** P1-1: the remapped target binary names Mixin passed to {@code shouldApplyMixin} for {@code mixin}. */
@@ -543,7 +617,7 @@ public final class Decisions {
             String why = null;
             if (window.counted.containsKey(plugin)) why = "counted in its own window";
             else if (refusedAsks.containsKey(plugin)) why = "refused while asked about " + refusedAsks.get(plugin);
-            else if (failedPlugins.contains(plugin)) why = "plugin failed to initialize (getPlugin() == null)";
+            else if (failedPlugins.contains(plugin)) why = "plugin failed during selection";
             else if (shrunkTargetsPlugins.contains(plugin)) {
                 why = "acceptTargets saw fewer targets (mixins left to H5a)";
             } else {

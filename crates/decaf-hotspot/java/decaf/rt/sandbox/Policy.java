@@ -203,6 +203,23 @@ final class Policy {
         };
     }
 
+    /**
+     * P2-B: {@code Class} metadata/loader queries that expose shimmed game class shape inside
+     * {@link PluginCalls#inWindow()} and must count file-inertly on shimmed game class literals.
+     */
+    static boolean pluginGameClassShape(String name) {
+        if (hiddenClassShape(name)) return true;
+        return switch (name) {
+            case "getAnnotations", "getAnnotation", "isAnnotationPresent", "getAnnotationsByType",
+                    "getGenericSuperclass", "getGenericInterfaces", "getTypeParameters",
+                    "getEnumConstants", "getSuperclass", "getInterfaces",
+                    "getClassLoader", "getModule", "getPackage",
+                    "getAnnotatedSuperclass", "getAnnotatedInterfaces",
+                    "getEnclosingMethod", "getEnclosingConstructor" -> true;
+            default -> false;
+        };
+    }
+
     static Action direct(String owner, String name, String type) {
         if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
         // Re-review 2 B1: a throwable of a refused package (`javax.management`'s
@@ -477,7 +494,7 @@ final class Policy {
                 case "getProtectionDomain" -> Action.MODEL;
                 case "newInstance" -> Action.GUARD;
                 case "forName" -> Action.MODEL;
-                default -> serviceClassExact(name) && !hiddenClassShape(name) ? Action.PASS : Action.GUARD;
+                default -> serviceClassExact(name) && !pluginGameClassShape(name) ? Action.PASS : Action.GUARD;
             };
             case "java/nio/charset/Charset" -> switch (name) {
                 case "defaultCharset" -> Action.MODEL;
