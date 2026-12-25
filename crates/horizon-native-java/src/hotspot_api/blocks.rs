@@ -11,9 +11,8 @@ mod equivalent;
 mod hooks;
 mod mixins;
 pub(crate) mod selected;
-// For the pinned class hashes `equivalent` will check.
-#[cfg_attr(not(test), expect(dead_code, reason = "lane E1 fills `equivalent`"))]
-mod sha256;
+// For the pinned class hashes `crate::graph_mixins` checks.
+pub(crate) mod sha256;
 pub use created::{EnumPlan, factory};
 pub use hooks::{BlockHooks, block_state_answer};
 
@@ -86,6 +85,19 @@ pub struct BlockDeclaration {
 }
 
 impl BlockDeclaration {
+    #[cfg(test)]
+    pub(crate) fn for_graph_test(owner: HostRef, property: Value) -> Self {
+        Self {
+            owner,
+            vanilla_base: ENTITY_BASE.to_owned(),
+            inherits_getter: false,
+            register_hook: false,
+            conditional_property: None,
+            guarded_unknown: false,
+            fields: vec![PropertySource::Captured(property)],
+        }
+    }
+
     pub fn fields(&self) -> &[PropertySource] {
         &self.fields
     }

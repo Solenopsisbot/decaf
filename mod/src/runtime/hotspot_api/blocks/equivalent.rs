@@ -6,26 +6,30 @@
 //! modernfix's state containers are meant to be. And a Mixin that passes those rules
 //! can still bring a config plugin that edits the class itself. Both need more than
 //! the Mixin's own class (its helper classes and plugin, the other selected Mixins,
-//! who else can reach what it adds), so both take the host.
+//! who else can reach what it adds), so both take the host: `crate::runtime::graph_mixins` has
+//! the proofs, their conditions and where they come from. They are worked out once, when
+//! the launch hands its selection to the host, so an answer never changes after that.
 use super::StdHost;
 
 /// Whether `mixin` (internal name), as this launch applies it to `target`, is proved to
 /// leave the state graph as vanilla 26.3 builds and answers it: the set of states and
 /// their order, `getOwner`, `any`, the default state, `getBlock`, `hasProperty`,
-/// `setValue` and `trySetValue`. Nothing is proved yet.
+/// `setValue` and `trySetValue`. False for a Mixin, version or helper class the proof
+/// does not know.
 ///
 /// Only [`super::hooks`]' graph rule may ask. `getValue` is not covered (ferritecore
 /// boxes an `Integer` above 127 anew on every read, vanilla keeps one box), nor `isAir`.
-pub(super) fn proven(_host: &StdHost, _target: &str, _mixin: &str) -> bool {
-    false
+pub(super) fn proven(host: &StdHost, target: &str, mixin: &str) -> bool {
+    host.graph_mixin_proven(target, mixin)
 }
 
 /// Whether the config plugin that lists `mixin` leaves `target`'s bytecode alone: its
 /// `preApply` and `postApply` are handed the class being woven and may rewrite any of it.
 /// Asked of every selected Mixin on a graph or property class, whatever the Mixin does.
 ///
-/// UNCHECKED: this answers `true` for every plugin until lane E1 fills it, so a plugin
-/// that edits a graph class is not noticed yet. No rule looked at plugin edits before.
-pub(super) fn plugin_edits_harmless(_host: &StdHost, _target: &str, _mixin: &str) -> bool {
-    true
+/// True only for a config without a plugin, a plugin whose two bodies are empty, and one
+/// whose exact bytes were read and pinned. False for a plugin that is unknown or
+/// unreadable. A plugin gets every target of its config, so `target` decides nothing.
+pub(super) fn plugin_edits_harmless(host: &StdHost, _target: &str, mixin: &str) -> bool {
+    host.mixin_plugin_edits_harmless(mixin)
 }

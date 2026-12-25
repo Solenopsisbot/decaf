@@ -472,10 +472,10 @@ handed over they count. A mixin that is not `certain` is judged as if it applied
 changes vanilla's answer, so an answer kept with it holds without it too. The weaver's `filtered_game_mixins` select
 nothing there, but a row the index lacks (a config a plugin added during selection) leaves every such gate counting.
 
-Two answers about a graph class come from outside that reading (`hotspot_api/blocks/equivalent.rs`): `proven` lets the
-graph rule, and no other, skip a mixin shown to rebuild the graph as vanilla does, and `plugin_edits_harmless` counts a
-class whose mixin brings a config plugin that edits it in `preApply` or `postApply`. Both are stubs so far: nothing is
-proven, and **plugin edits are not checked**.
+Two answers about a graph class come from outside that reading (`hotspot_api/blocks/equivalent.rs`, backed by
+`graph_mixins.rs`): `proven` lets the graph rule, and no other, skip a mixin shown to rebuild the graph as vanilla does,
+and `plugin_edits_harmless` counts a class whose mixin brings a config plugin that edits it in `preApply` or `postApply`
+("State graph Mixins that change no answer" below).
 
 The Mixin members config plugins call on the real pack answer exactly in the JVM and never count:
 `MixinService.getService` and the service's Knot members, `MixinEnvironment` reads such as
@@ -1021,6 +1021,45 @@ common and 836 client classes, including 201 `@Overwrite` and 201 `@Redirect` me
 - A mod class whose weave left such a mixin out counts on every load.
 - A required config whose game target fails refuses, as the interpreter does.
 - Nothing is approximated.
+
+### State graph Mixins that change no answer
+
+A selected Mixin on the classes a block's state graph is built from (`StateDefinition`,
+`StateHolder`, `BlockState`, the `Property` classes) normally makes every graph answer count. Four
+are recognised instead, because running them on the real game changed no answer Decaf gives:
+
+| Mixin | Recognised when |
+|---|---|
+| ferritecore 9.0.0 `fastmap.FastMapStateHolderMixin` and `fastmap.StateDefinitionMixin` | both are applied for sure, with ferritecore's `StateHolderAccess` |
+| ferritecore 9.0.0 `blockstatecache.BlockStateBaseMixin` | selected (`initCache` collision/face-sturdy deduplication; never mutates graph fields) |
+| modernfix 5.27.21 `state_definition_construct.StateDefinitionMixin` | selected, with or without ferritecore |
+
+Recognition is by content. The Mixin and every class its code runs must be the exact files that were
+tested, no other class in the launch may name their private types, and any other Mixin on the same
+class is still judged on its own. `crates/horizon-native-java/src/graph_mixins.rs` lists every
+condition. The hashes are in `graph_mixins_26_3.tsv` beside it.
+
+One answer does differ under ferritecore: `getValue` and its relatives allocate a fresh `Integer`
+above 127 where vanilla reuses one instance. State-graph calls do not answer `getValue` (leaving it
+counted), and captured `BlockStateProperties` integers all stay inside `Integer`'s `-128..=127`
+cache (`captured_integers_stay_inside_the_integer_cache`).
+
+Kiwi's `StateDefinitionBuilderMixin` is **not** recognised: when it applies, blocks with Kiwi
+settings get extra properties. It applies only if a mod opts in to Kiwi's customization or the game
+folder has a `kiwipacks` entry.
+
+**A config plugin can also edit a graph class**, in `preApply` or `postApply`, with no Mixin showing
+it. Every selected Mixin on a graph class therefore needs a plugin that provably edits nothing: none
+at all, one whose two methods are empty, or modernfix's, which is pinned by hash. Anything else
+counts.
+
+To support a new version of one of these mods:
+
+1. Run the comparison on real Fabric again with the new jar: every block's whole graph, with and
+   without the Mixins, under every config value they read.
+2. Update `GROUPS` in `tools/graph_mixin_pins.py` and run it with `--jars DIR`. It checks that every
+   class the Mixins use is pinned, then writes the table.
+3. Run it with `--check --pack` and the pack's jars, to find other classes that name their types.
 
 ## Parity per kind of mixin (for H8)
 

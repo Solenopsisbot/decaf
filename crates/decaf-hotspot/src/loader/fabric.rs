@@ -390,7 +390,7 @@ impl Plan {
         self.bootstrap_failures
             .extend(crate::mixin::start_failure(env)?);
         // w1220-p1b: Mixin's selection is final here (`mixin::game`).
-        crate::mixin::game::install(env, &self.paths);
+        crate::mixin::game::install(env, &self.paths, &self.mixin_rows);
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)

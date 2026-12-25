@@ -2661,11 +2661,29 @@ mod tests {
             Some((graph, answers, !verified))
         };
         let (known, uncertain) = (format!("1\t{TARGET}"), "0\t-");
-        let selected = GameMixins::Selected(std::sync::Arc::new(Selection::build(
-            &Default::default(),
-            Vec::new(),
-            &|_| None,
-        )));
+        let selected = {
+            let mut selection = Selection::build(
+                &std::collections::BTreeMap::from([(
+                    "demo/Probe".to_owned(),
+                    std::collections::BTreeSet::from([TARGET.replace('.', "/")]),
+                )]),
+                Vec::new(),
+                &|_| None,
+            );
+            selection.judge_graph(
+                &crate::runtime::GraphPins::default(),
+                &crate::runtime::GraphEvidence {
+                    configs: &[crate::runtime::MixinConfig::read(
+                        "demo.mixins.json",
+                        br#"{"package":"demo"}"#,
+                    )],
+                    bytes: &|_| None,
+                    certain: &|_, _| true,
+                    names: None,
+                },
+            );
+            GameMixins::Selected(std::sync::Arc::new(selection))
+        };
         let state = "\"getBlock\", \"isAir\"";
         // No launch: the runtime's own index, which does not list it.
         let Some(alone) = judged(state, &GameMixins::Absent, None) else {
@@ -2903,6 +2921,18 @@ mod tests {
                 )]);
                 let mut selection =
                     Selection::build(&runtime, Vec::new(), &|name| ctx.runtime.class(name));
+                selection.judge_graph(
+                    &crate::runtime::GraphPins::default(),
+                    &crate::runtime::GraphEvidence {
+                        configs: &[crate::runtime::MixinConfig::read(
+                            "demo.mixins.json",
+                            br#"{"package":"demo"}"#,
+                        )],
+                        bytes: &|_| None,
+                        certain: &|_, _| true,
+                        names: None,
+                    },
+                );
                 let accessors = selection.array_accessors();
                 assert_eq!(accessors.len(), 1);
                 assert_eq!(accessors[0].array(), Some(KEYS));

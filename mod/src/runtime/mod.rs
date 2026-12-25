@@ -151,6 +151,7 @@ mod game_mixin_gate;
 mod game_mixin_hooks;
 mod game_object;
 mod game_rules;
+mod graph_mixins;
 mod gson_fromjson;
 mod gson_model;
 mod gson_to_json_tree;
@@ -305,6 +306,7 @@ mod method_handles;
 mod mixin_class_loading;
 pub use array_alias::{ArrayAccessor, PackScan};
 pub use game_mixin_gate::{GameMixins, SelectedMixin, SelectedRow, Selection};
+pub use graph_mixins::{GraphEvidence, GraphPins, NameScan};
 pub use mixin_class_loading::pack_mixin_targets;
 mod mixin_extras;
 pub mod mixin_handlers;
@@ -27114,6 +27116,13 @@ pub struct MixinConfig {
     pub plugin: Option<String>,
     /// Optional refmap resource name.
     pub refmap: Option<String>,
+}
+
+impl MixinConfig {
+    /// Read a mixin config's bytes, as the jar model does; `None` for one it cannot read.
+    pub fn read(path: &str, bytes: &[u8]) -> Option<Self> {
+        parse_mixin_config(path, bytes).ok()
+    }
 }
 
 /// Descriptor of Mixin's generated-field accessor annotation.
@@ -73355,6 +73364,8 @@ mod vendored_game_rules_dedicated_oracle_tsv;
 mod vendored_game_rules_oracle_tsv;
 #[path = "generated_nested_real_java25.txt.rs"]
 mod vendored_generated_nested_real_java25_txt;
+#[path = "graph_mixins_26_3.tsv.rs"]
+mod vendored_graph_mixins_26_3_tsv;
 #[path = "jarjar_version_java25.txt.rs"]
 mod vendored_jarjar_version_java25_txt;
 #[path = "jdk_interface_methods_25.tsv.rs"]

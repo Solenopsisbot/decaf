@@ -16,8 +16,10 @@
 //!   config a plugin added, which no jar declares) leaves the host `Pending`.
 //!
 //! A selected accessor that hands out a state graph's array (ferritecore's `StateHolderAccess`)
-//! also needs a proof over every class of the launch, not only the Mixins: [`scan_arrays`] reads
-//! them all once, and only when such an accessor is selected.
+//! also needs a proof over every class of the launch, not only the Mixins: [`scan_classes`] reads
+//! them all once, and only when such an accessor is selected. So does a selected Mixin that was
+//! shown to leave the state graph's answers alone (`horizon_native_java`'s `graph_mixins`), from
+//! the same pass; [`judge_graph`] then checks it against its pinned files.
 //!
 //! The report reads the summary again at the end ([`check_late`] from `mixin::summary`): a
 //! selection that grew after [`install`] (a config added late) is one counted call, since
@@ -25,7 +27,10 @@
 //!
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
-use horizon_native_java::{ClassFile, GameMixins, PackScan, SelectedRow, Selection};
+use horizon_native_java::{
+    ClassFile, GameMixins, GraphEvidence, GraphPins, MixinConfig, NameScan, PackScan, SelectedRow,
+    Selection,
+};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JValue};
 use serde_json::Value;
@@ -42,8 +47,9 @@ pub(crate) fn pend() -> Result<(), String> {
 }
 
 /// Read the weaver's selection and install it in the host. On any error the host stays
-/// `Pending` and the reason goes to stderr. `paths` are the launch's jars, nested ones included.
-pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
+/// `Pending` and the reason goes to stderr. `paths` are the launch's jars, nested ones included,
+/// and `mixin_rows` its config rows (`super::config_rows`).
+pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String]) {
     let selection = (|| -> Result<Selection, String> {
         let rows = match super::summary_value(env)? {
             Some(summary) => rows(&summary)?,
@@ -76,7 +82,8 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String]) {
                 rows.join(", ")
             ));
         }
-        scan_arrays(&mut selection, paths);
+        let names = scan_classes(&mut selection, paths);
+        judge_graph(env, &mut selection, paths, mixin_rows, names.as_ref());
         Ok(selection)
     })();
     let result = selection.and_then(|selection| {
@@ -217,15 +224,18 @@ fn build(
     Ok(selection)
 }
 
-/// Prove that nothing in the launch stores into the arrays the selected state-graph accessors
-/// hand out (`horizon_native_java::array_alias`), from every class of every jar in `paths`: the
-/// jars the loader reads mod classes from, Fabric API's and the libraries' included, so no
-/// package is left out. An accessor it cannot prove keeps every block's graph counted. One line
-/// reports the work, and why each unproved accessor is.
-fn scan_arrays(selection: &mut Selection, paths: &[String]) {
+/// Read every class of every jar in `paths` once, for the two proofs that need the whole launch:
+/// that nothing stores into the arrays the selected state-graph accessors hand out
+/// (`horizon_native_java::array_alias`), and which classes name a graph Mixin's own types
+/// ([`NameScan`], returned for [`judge_graph`]). The jars are the ones the loader reads mod
+/// classes from, Fabric API's and the libraries' included, so no package is left out. An accessor
+/// it cannot prove keeps every block's graph counted. One line reports the work, and why each
+/// unproved accessor is.
+fn scan_classes(selection: &mut Selection, paths: &[String]) -> Option<NameScan> {
     let accessors = selection.array_accessors();
-    if accessors.is_empty() {
-        return;
+    let wanted = NameScan::wanted(GraphPins::committed(), selection);
+    if accessors.is_empty() && wanted.is_none() {
+        return None;
     }
     let started = std::time::Instant::now();
     let arrays: BTreeSet<String> = accessors
@@ -233,35 +243,44 @@ fn scan_arrays(selection: &mut Selection, paths: &[String]) {
         .filter_map(|a| a.array().map(str::to_owned))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let whole = std::sync::Mutex::new(PackScan::new(arrays.iter().cloned()));
+    let whole = std::sync::Mutex::new((PackScan::new(arrays.iter().cloned()), wanted.clone()));
     let worker = || {
         let mut scan = PackScan::new(arrays.iter().cloned());
+        let mut names = wanted.clone();
         while let Some(path) = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            if let Err(error) = scan_jar(&mut scan, path) {
-                scan.fail(format!("{path}: {error}"));
+            if let Err(error) = scan_jar(&mut scan, names.as_mut(), path) {
+                let why = format!("{path}: {error}");
+                if let Some(names) = &mut names {
+                    names.fail(why.clone());
+                }
+                scan.fail(why);
             }
         }
-        whole.lock().unwrap_or_else(|p| p.into_inner()).merge(scan);
+        let mut whole = whole.lock().unwrap_or_else(|p| p.into_inner());
+        whole.0.merge(scan);
+        if let (Some(all), Some(names)) = (&mut whole.1, names) {
+            all.merge(names);
+        }
     };
     std::thread::scope(|scope| {
         for _ in 1..crate::loader::fabric::resolve_worker_count(paths.len()) {
             // As the loader's parse workers: class parsing recurses through annotation values.
             // A worker that cannot start leaves its share to the others.
             let _ = std::thread::Builder::new()
-                .name("decaf-arrays".into())
+                .name("decaf-classes".into())
                 .stack_size(32 << 20)
                 .spawn_scoped(scope, worker);
         }
         worker();
     });
-    let whole = whole.into_inner().unwrap_or_else(|p| p.into_inner());
-    let unproved = selection.prove_arrays(&whole);
+    let (arrays, names) = whole.into_inner().unwrap_or_else(|p| p.into_inner());
+    let unproved = selection.prove_arrays(&arrays);
     eprintln!(
         "decaf: game mixin gate: {} of {} state arrays accessors hand out are never stored into \
          ({} classes, {} ms)",
         accessors.len() - unproved.len(),
         accessors.len(),
-        whole.classes_seen(),
+        arrays.classes_seen(),
         started.elapsed().as_millis()
     );
     for (accessor, why) in unproved {
@@ -270,10 +289,15 @@ fn scan_arrays(selection: &mut Selection, paths: &[String]) {
             accessor.mixin, accessor.name
         );
     }
+    names
 }
 
-/// Add every class of the jar at `path` to `scan`.
-fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
+/// Add every class of the jar at `path` to `scan` and `names`.
+fn scan_jar(
+    scan: &mut PackScan,
+    mut names: Option<&mut NameScan>,
+    path: &str,
+) -> Result<(), String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
@@ -287,26 +311,113 @@ fn scan_jar(scan: &mut PackScan, path: &str) -> Result<(), String> {
         bytes.clear();
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         scan.add(&name, &bytes);
+        if let Some(names) = &mut names {
+            names.add(&name, &bytes);
+        }
     }
     Ok(())
 }
 
-/// The bytes of `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.
+/// Prove which selected Mixins on the state graph's classes change no answer, and which config
+/// plugins edit nothing (`Selection::judge_graph`). A config, plugin or class that cannot be read
+/// proves nothing, so those graphs stay counted.
+fn judge_graph(
+    env: &mut JNIEnv,
+    selection: &mut Selection,
+    paths: &[String],
+    mixin_rows: &[String],
+    names: Option<&NameScan>,
+) {
+    let started = std::time::Instant::now();
+    let configs: Vec<Option<MixinConfig>> = mixin_rows
+        .chunks(4)
+        .map(|row| {
+            let path = row.get(1)?;
+            // MixinExtras' own config lives on the parent loader (`row[3] == "-1"`). Every other
+            // config lives in the mods' own jars (`findResource`, falling back to its jar).
+            let bytes = if row.get(3).map(String::as_str) == Some("-1") {
+                parent_resource(env, path)
+            } else {
+                resource(env, path).or_else(|| {
+                    use std::io::Read as _;
+                    let jar = std::fs::File::open(paths.get(row.get(3)?.parse::<usize>().ok()?)?);
+                    let mut jar = zip::ZipArchive::new(std::io::BufReader::new(jar.ok()?)).ok()?;
+                    let mut bytes = Vec::new();
+                    jar.by_name(path).ok()?.read_to_end(&mut bytes).ok()?;
+                    Some(bytes)
+                })
+            };
+            let parsed = bytes.and_then(|bytes| MixinConfig::read(path, &bytes));
+            if parsed.is_none() {
+                eprintln!("decaf: game mixin gate: config unreadable: {path}");
+            }
+            parsed
+        })
+        .collect();
+    let env = RefCell::new(env);
+    let refused = selection.judge_graph(
+        GraphPins::committed(),
+        &GraphEvidence {
+            configs: &configs,
+            bytes: &|name| class_bytes(&mut env.borrow_mut(), name),
+            // Real Mixin's own decision, as the launch handed it over (M1).
+            certain: &|target, mixin| {
+                crate::bridge::try_with(|s| s.backend.model_context().mixin_selection(target))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rows| rows.iter().any(|row| row.certain && row.name == mixin))
+            },
+            names,
+        },
+    );
+    eprintln!(
+        "decaf: game mixin gate: {} mixins on the state graph proven to change no answer ({} \
+         configs, {} ms)",
+        selection.graph_proven(),
+        configs.len(),
+        started.elapsed().as_millis()
+    );
+    for why in refused {
+        eprintln!("decaf: game mixin gate: state graph mixins not proven: {why}");
+    }
+}
+
+/// The class `name` (internal) in the mods' own jars, parsed; `None` when no mod jar has it.
+fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String> {
+    Ok(class_bytes(env, name).and_then(|data| ClassFile::parse(&data).ok()))
+}
+
+/// The bytes of `name` (internal) in the mods' own jars; `None` when no mod jar has it.
 ///
 /// Mixin's service (`Service.classBytes`) reads the loader's resource, and the loader's parent
 /// is Decaf's shim jar: for a Fabric API class the shim jar holds shimgen's rewrite (field access
 /// through `decaf/rt/Bridge`, a `Marker` constructor), which is Decaf's surrogate, not the
 /// Mixin real Fabric weaves, and which no summary can follow (the 198 pack at `e8a4a8d8b`:
 /// fabric-item-api's and fabric-block-api's Properties Mixins counted every builder setter).
-/// `findResource` asks only the loader's own jars, in class path order, never the parent.
+/// [`resource`] asks only the loader's own jars.
 /// Decaf's own runtime names are never asked for: a closure reaching one stays incomplete.
-fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String> {
+fn class_bytes(env: &mut JNIEnv, name: &str) -> Option<Vec<u8>> {
     if name.starts_with("decaf/")
         || name.ends_with("/MixinServiceKnot")
         || name.ends_with("/MixinLogger")
     {
-        return Ok(None);
+        return None;
     }
+    resource(env, &format!("{name}.class"))
+}
+
+/// The resource `path` of the loader's own jars, in class path order, never the parent's
+/// (`findResource`); `None` when no jar has it or it cannot be read.
+fn resource(env: &mut JNIEnv, path: &str) -> Option<Vec<u8>> {
+    loader_resource(env, path, false)
+}
+
+/// The resource `path` of the loader's parent (e.g. parent-loaded `mixinextras.init.mixins.json`).
+fn parent_resource(env: &mut JNIEnv, path: &str) -> Option<Vec<u8>> {
+    loader_resource(env, path, true)
+}
+
+fn loader_resource(env: &mut JNIEnv, path: &str, parent: bool) -> Option<Vec<u8>> {
     let read = env.with_local_frame(8, |env| -> jni::errors::Result<Option<Vec<u8>>> {
         let loader = env
             .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
@@ -314,15 +425,30 @@ fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String>
         if loader.is_null() {
             return Ok(None);
         }
-        let path = env.new_string(format!("{name}.class"))?;
-        let url = env
-            .call_method(
+        let path = env.new_string(path)?;
+        let url = if parent {
+            let parent = env
+                .call_method(&loader, "getParent", "()Ljava/lang/ClassLoader;", &[])?
+                .l()?;
+            if parent.is_null() {
+                return Ok(None);
+            }
+            env.call_method(
+                &parent,
+                "getResource",
+                "(Ljava/lang/String;)Ljava/net/URL;",
+                &[JValue::Object(&path)],
+            )?
+            .l()?
+        } else {
+            env.call_method(
                 &loader,
                 "findResource",
                 "(Ljava/lang/String;)Ljava/net/URL;",
                 &[JValue::Object(&path)],
             )?
-            .l()?;
+            .l()?
+        };
         if url.is_null() {
             return Ok(None);
         }
@@ -341,16 +467,13 @@ fn class_file(env: &mut JNIEnv, name: &str) -> Result<Option<ClassFile>, String>
         closed?;
         Ok(Some(env.convert_byte_array(&array)?))
     });
-    match read {
-        Ok(data) => Ok(data.and_then(|data| ClassFile::parse(&data).ok())),
-        Err(_) => {
-            // An unreadable resource: no class.
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            Ok(None)
+    read.unwrap_or_else(|_| {
+        // An unreadable resource: none.
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
         }
-    }
+        None
+    })
 }
 
 #[cfg(test)]

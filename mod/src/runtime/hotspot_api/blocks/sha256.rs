@@ -84,7 +84,7 @@ const INITIAL: [u32; 8] = [
 ];
 
 /// The SHA-256 digest of `bytes`.
-pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     // Padding: one set bit, zeros, then the length in bits, to a multiple of 64 bytes.
     let mut message = bytes.to_vec();
     message.push(0x80);

@@ -120,6 +120,8 @@ pub struct Selection {
     late: AtomicBool,
     /// Accessor getters whose array nothing in the pack stores into ([`Self::prove_arrays`]).
     arrays_kept: BTreeSet<ArrayAccessor>,
+    /// Which graph Mixins and config plugins change no answer ([`Self::judge_graph`]).
+    pub(crate) graph: crate::graph_mixins::GraphVerdicts,
     /// Methods [`StdHost::game_method_exact`] refused, each logged once with its Mixin.
     refused: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -475,6 +477,7 @@ impl Selection {
             unlisted,
             late: AtomicBool::new(false),
             arrays_kept: BTreeSet::new(),
+            graph: Default::default(),
             refused: Default::default(),
         }
     }
@@ -527,6 +530,15 @@ impl Selection {
             seen.insert(Arc::as_ptr(mixin));
         }
         seen.len()
+    }
+
+    /// The internal name of every selected Mixin.
+    pub(crate) fn mixins(&self) -> BTreeSet<String> {
+        self.by_target
+            .values()
+            .flatten()
+            .map(|m| m.summary.mixin.clone())
+            .collect()
     }
 
     /// The selected Mixins that target `class`.
