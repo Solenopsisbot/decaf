@@ -94,6 +94,7 @@ pub mod content;
 mod declarations_content;
 pub mod dependencies;
 mod dfu_codec;
+pub mod fabric_ingredient_codec;
 pub use dfu_codec::DfuCodecResult;
 mod dfu_either;
 mod dfu_pair;
@@ -12399,6 +12400,9 @@ impl Host for StdHost {
         // Before any plan applies, the read is remembered and counted when the
         // selection settles, if it hides the owner (F1 review P2-2).
         if clinit_hooks::is_codec_descriptor(&r.descriptor) {
+            if let Some(value) = fabric_ingredient_codec::static_field(self, r) {
+                return Ok(value);
+            }
             if self.clinit_hooks.hides(&r.owner) {
                 return self.unknown_host_call(r);
             }

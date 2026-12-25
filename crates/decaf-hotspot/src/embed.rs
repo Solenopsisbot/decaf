@@ -474,7 +474,8 @@ pub fn start_prepared(
         // The selected plan's one install, as `loader::run` (F1 review P2-3). This path
         // computes no Mixin-changed member set, so every game member stays hooked (`None`);
         // the codec gate still reads the selection.
-        let (selected, _) = crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
+        let (selected, _, _) =
+            crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
         // w1220 P5 review (P1-1), as `loader::run`: the bootstrap pass's file epoch and
         // registrations, held across selection, are accounted now.
         bridge::try_with(|s| {

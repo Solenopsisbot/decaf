@@ -47,6 +47,10 @@ const APPLIED: &str = "dfu-applied";
 const POINT: &str = "dfu-point";
 const LIFECYCLE: &str = "dfu-lifecycle";
 const COLLECTION_PREDICATE: &str = "dfu-collection-predicate";
+const FABRIC_INGREDIENT: &str = "dfu-fabric-ingredient";
+const NON_EMPTY_LIST: &str = "dfu-non-empty-list";
+const COMPACT_LIST: &str = "dfu-compact-list";
+const OR_COMPRESSED: &str = "dfu-or-compressed";
 
 const COLLECTION_PREDICATE_OWNER: &str =
     "net/minecraft/advancements/predicates/CollectionPredicate";
@@ -138,6 +142,7 @@ fn codec_receiver(value: &Value) -> bool {
     (matches!(
         tag.as_str(),
         CONSTANT
+            | FABRIC_INGREDIENT
             | XMAP
             | FLAT_XMAP
             | COMAP_FLAT_MAP
@@ -147,6 +152,9 @@ fn codec_receiver(value: &Value) -> bool {
             | FLOAT_RANGE
             | INT_PROVIDER_CODEC
             | LIST
+            | NON_EMPTY_LIST
+            | COMPACT_LIST
+            | OR_COMPRESSED
             | RECORD
             | COLLECTION_PREDICATE
     ) || crate::runtime::host_codec::opaque_codec_type(value).is_some_and(|t| t == CODEC || t == PRIMITIVE))
@@ -263,6 +271,38 @@ fn constant(declared: &str, owner: &str, name: &str) -> Value {
     ))
 }
 
+/// Canonical handle for Fabric API 0.168.0's replacement `Ingredient.CODEC`
+/// (`fabric_ingredient_codec.rs`), distinct from vanilla's `CONSTANT` handle so
+/// no vanilla-codec decode/encode/NBT path can confuse the two.
+pub(crate) fn fabric_ingredient_codec() -> Value {
+    Value::Host(HostRef::of_values(
+        HostKind::DfuCodec,
+        &[
+            Value::Ref(Some(FABRIC_INGREDIENT.to_owned())),
+            Value::Ref(Some(CODEC.to_owned())),
+            Value::Ref(Some(crate::runtime::fabric_ingredient_codec::INGREDIENT.to_owned())),
+            Value::Ref(Some("CODEC".to_owned())),
+        ],
+    ))
+}
+
+/// Whether `handle` is the canonical Fabric API `Ingredient.CODEC` handle.
+pub(crate) fn is_fabric_ingredient_codec(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::DfuCodec
+        && matches!(
+            handle.values().as_deref(),
+            Some([
+                Value::Ref(Some(tag)),
+                Value::Ref(Some(declared)),
+                Value::Ref(Some(owner)),
+                Value::Ref(Some(name)),
+            ]) if tag == FABRIC_INGREDIENT
+                && declared == CODEC
+                && owner == crate::runtime::fabric_ingredient_codec::INGREDIENT
+                && name == "CODEC"
+        )
+}
+
 fn lifecycle(name: &str) -> Value {
     Value::Host(HostRef::of_values(
         HostKind::DfuCodec,
@@ -284,6 +324,22 @@ fn instance_of(handle: &HostRef, wanted: &str, hierarchy: &dyn ClassHierarchy) -
     (hierarchy.is_interface(wanted) == Some(false)
         || crate::runtime::host_ref::exact_class_rules_out(declared[0], wanted))
     .then_some(false)
+}
+
+fn constant_text(owner: &str, name: &str) -> Option<&'static str> {
+    if owner == CODEC {
+        return primitive_text(name);
+    }
+    if owner == "net/minecraft/util/ExtraCodecs" {
+        return Some(match name {
+            "JSON" => "passthrough[xmapped]",
+            "POSITIVE_FLOAT" | "NON_NEGATIVE_FLOAT" => "Float[flatXmapped]",
+            "PATTERN" => "String[comapFlatMapped]",
+            "NON_EMPTY_STRING" => "String[flatXmapped]",
+            _ => return None,
+        });
+    }
+    None
 }
 
 fn primitive_text(name: &str) -> Option<&'static str> {
@@ -340,10 +396,12 @@ fn text(handle: &HostRef, nested: &mut dyn Nested) -> Result<Option<String>, Nat
     };
     match kind.as_str() {
         CONSTANT => {
-            let Some(Value::Ref(Some(name))) = values.get(3) else {
+            let (Some(Value::Ref(Some(owner))), Some(Value::Ref(Some(name)))) =
+                (values.get(2), values.get(3))
+            else {
                 return Ok(None);
             };
-            Ok(primitive_text(name).map(str::to_owned))
+            Ok(constant_text(owner, name).map(str::to_owned))
         }
         FIELD | OPTIONAL => {
             let (Some(inner), Some(Value::Ref(Some(name)))) = (values.get(2), values.get(3)) else {
@@ -396,6 +454,39 @@ fn text(handle: &HostRef, nested: &mut dyn Nested) -> Result<Option<String>, Nat
                 return Ok(None);
             };
             Ok(nested.text(inner)?.map(|text| format!("ListCodec[{text}]")))
+        }
+        NON_EMPTY_LIST => {
+            let Some(inner) = values.get(2) else {
+                return Ok(None);
+            };
+            Ok(nested
+                .text(inner)?
+                .map(|text| format!("{text}[flatXmapped]")))
+        }
+        COMPACT_LIST => {
+            let (Some(elem), Some(list)) = (values.get(2), values.get(3)) else {
+                return Ok(None);
+            };
+            let (Some(list_text), Some(elem_text)) = (nested.text(list)?, nested.text(elem)?)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(format!(
+                "EitherCodec[first={list_text}, second={elem_text}][xmapped]"
+            )))
+        }
+        OR_COMPRESSED => {
+            let (Some(normal), Some(compressed)) = (values.get(2), values.get(3)) else {
+                return Ok(None);
+            };
+            let (Some(normal_text), Some(compressed_text)) =
+                (nested.text(normal)?, nested.text(compressed)?)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(format!(
+                "{normal_text} orCompressed {compressed_text}"
+            )))
         }
         XMAP | MAP_XMAP => {
             let Some(inner) = values.get(2) else {
@@ -529,7 +620,13 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
             "Lcom/mojang/serialization/Codec;"
         ) | (
             "net/minecraft/util/ExtraCodecs",
-            "POSITIVE_INT" | "NON_NEGATIVE_INT",
+            "JSON"
+                | "POSITIVE_INT"
+                | "NON_NEGATIVE_INT"
+                | "POSITIVE_FLOAT"
+                | "NON_NEGATIVE_FLOAT"
+                | "PATTERN"
+                | "NON_EMPTY_STRING",
             "Lcom/mojang/serialization/Codec;"
         ) | (
             "net/minecraft/advancements/predicates/ItemPredicate",
@@ -783,11 +880,46 @@ fn runtime_text<H: Host>(
             };
             Ok(runtime_text(runtime, inner)?.map(|text| format!("{text}[{suffix}]")))
         }
-        CONSTANT => {
-            let Some(Value::Ref(Some(name))) = values.get(3) else {
+        NON_EMPTY_LIST => {
+            let Some(inner) = values.get(2) else {
                 return Ok(None);
             };
-            Ok(primitive_text(name).map(str::to_owned))
+            Ok(runtime_text(runtime, inner)?.map(|text| format!("{text}[flatXmapped]")))
+        }
+        COMPACT_LIST => {
+            let (Some(elem), Some(list)) = (values.get(2), values.get(3)) else {
+                return Ok(None);
+            };
+            let (Some(list_text), Some(elem_text)) =
+                (runtime_text(runtime, list)?, runtime_text(runtime, elem)?)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(format!(
+                "EitherCodec[first={list_text}, second={elem_text}][xmapped]"
+            )))
+        }
+        OR_COMPRESSED => {
+            let (Some(normal), Some(compressed)) = (values.get(2), values.get(3)) else {
+                return Ok(None);
+            };
+            let (Some(normal_text), Some(compressed_text)) = (
+                runtime_text(runtime, normal)?,
+                runtime_text(runtime, compressed)?,
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(format!(
+                "{normal_text} orCompressed {compressed_text}"
+            )))
+        }
+        CONSTANT => {
+            let (Some(Value::Ref(Some(owner))), Some(Value::Ref(Some(name)))) =
+                (values.get(2), values.get(3))
+            else {
+                return Ok(None);
+            };
+            Ok(constant_text(owner, name).map(str::to_owned))
         }
         _ => Ok(None),
     }
@@ -1588,6 +1720,60 @@ pub(crate) fn invoke(
                 return None;
             };
             build(host, r, INT_RANGE, vec![Value::Int(*min), Value::Int(*max)])
+        }
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "nonEmptyList",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let arg = args.first()?;
+            if !codec_receiver(arg) {
+                return None;
+            }
+            build(host, r, NON_EMPTY_LIST, vec![arg.clone()])
+        }
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let elem = args.first()?;
+            if !codec_receiver(elem) {
+                return None;
+            }
+            let list = build(host, r, LIST, vec![elem.clone()])?;
+            build(host, r, COMPACT_LIST, vec![elem.clone(), list])
+        }
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec",
+            "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let (Some(elem), Some(list)) = (args.first(), args.get(1)) else {
+                return None;
+            };
+            if !codec_receiver(elem) || !codec_receiver(list) {
+                return None;
+            }
+            build(host, r, COMPACT_LIST, vec![elem.clone(), list.clone()])
+        }
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "orCompressed",
+            "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => {
+            let (Some(normal), Some(compressed)) = (args.first(), args.get(1)) else {
+                return None;
+            };
+            if !codec_receiver(normal) || !codec_receiver(compressed) {
+                return None;
+            }
+            build(
+                host,
+                r,
+                OR_COMPRESSED,
+                vec![normal.clone(), compressed.clone()],
+            )
         }
         (CODEC, "floatRange", "(FF)Lcom/mojang/serialization/Codec;") => {
             let (Some(Value::Float(min)), Some(Value::Float(max))) = (args.first(), args.get(1))
@@ -2935,6 +3121,88 @@ fn decode_value_json_depth<H: Host>(
                 other => Ok(other),
             }
         }
+        NON_EMPTY_LIST => {
+            let Some(inner) = values.get(2) else {
+                return Ok(DfuCodecResult::Unmodelled(
+                    "ExtraCodecs.nonEmptyList missing inner codec".into(),
+                ));
+            };
+            match decode_value_json_depth(runtime, inner, value, depth + 1)? {
+                DfuCodecResult::Ok(list_val) => match read_list_elements_exact(runtime, &list_val)?
+                {
+                    Ok(elems) if elems.is_empty() => Ok(DfuCodecResult::Error {
+                        message: "List must have contents".into(),
+                        partial: None,
+                    }),
+                    Ok(_) => Ok(DfuCodecResult::Ok(list_val)),
+                    Err(crate::runtime::recipe_models::DecodeError::Invalid(message)) => {
+                        Ok(DfuCodecResult::Error {
+                            message,
+                            partial: None,
+                        })
+                    }
+                    Err(crate::runtime::recipe_models::DecodeError::Unmodelled(msg)) => {
+                        Ok(DfuCodecResult::Unmodelled(msg))
+                    }
+                },
+                other => Ok(other),
+            }
+        }
+        COMPACT_LIST => {
+            let (Some(elem), Some(list)) = (values.get(2), values.get(3)) else {
+                return Ok(DfuCodecResult::Unmodelled(
+                    "ExtraCodecs.compactListCodec missing codecs".into(),
+                ));
+            };
+            match decode_value_json_depth(runtime, list, value, depth + 1)? {
+                DfuCodecResult::Ok(v) => Ok(DfuCodecResult::Ok(v)),
+                DfuCodecResult::Unmodelled(u) => Ok(DfuCodecResult::Unmodelled(u)),
+                DfuCodecResult::Error {
+                    message: first_msg,
+                    partial: first_partial,
+                } => match decode_value_json_depth(runtime, elem, value, depth + 1)? {
+                    DfuCodecResult::Ok(single) => {
+                        let Some(std_host) = runtime.host.as_std_host_mut() else {
+                            return Ok(DfuCodecResult::Unmodelled(
+                                "host cannot construct decoded List".into(),
+                            ));
+                        };
+                        Ok(DfuCodecResult::Ok(
+                            std_host.unmodifiable_values("list", vec![single]),
+                        ))
+                    }
+                    DfuCodecResult::Unmodelled(u) => Ok(DfuCodecResult::Unmodelled(u)),
+                    DfuCodecResult::Error {
+                        message: second_msg,
+                        partial: second_partial,
+                    } => {
+                        let partial = match (first_partial, second_partial) {
+                            (Some(p), _) => Some(p),
+                            (None, Some(s)) => runtime
+                                .host
+                                .as_std_host_mut()
+                                .map(|h| h.unmodifiable_values("list", vec![s])),
+                            (None, None) => None,
+                        };
+                        Ok(DfuCodecResult::Error {
+                            message: format!(
+                                "Failed to parse either. First: {first_msg}. Second: {second_msg}"
+                            ),
+                            partial,
+                        })
+                    }
+                },
+            }
+        }
+        OR_COMPRESSED => {
+            let Some(normal) = values.get(2) else {
+                return Ok(DfuCodecResult::Unmodelled(
+                    "ExtraCodecs.orCompressed missing normal codec".into(),
+                ));
+            };
+            // JsonOps / NbtOps are uncompressed (`compressMaps() == false`).
+            decode_value_json_depth(runtime, normal, value, depth + 1)
+        }
         CONSTANT => {
             let (Some(Value::Ref(Some(owner))), Some(Value::Ref(Some(name)))) =
                 (values.get(2), values.get(3))
@@ -3055,6 +3323,67 @@ fn decode_value_json_depth<H: Host>(
                     }
                     Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Integer(n))))
                 }
+                ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT") => {
+                    let Some(num) = value.as_number() else {
+                        return Ok(DfuCodecResult::Error {
+                            message: format!("Not a number: {value}"),
+                            partial: None,
+                        });
+                    };
+                    let bits = match num.to_float_bits() {
+                        NumConv::Ok(bits) => bits,
+                        NumConv::Unmodelled(why) => {
+                            return Ok(DfuCodecResult::Unmodelled(why.to_owned()));
+                        }
+                    };
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() || !(f > 0.0 && f <= f32::MAX) {
+                        return Ok(DfuCodecResult::Error {
+                            message: format!(
+                                "Value must be positive: {}",
+                                crate::runtime::format_java_float32(f64::from(f))
+                            ),
+                            partial: None,
+                        });
+                    }
+                    Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Float(bits))))
+                }
+                ("net/minecraft/util/ExtraCodecs", "NON_NEGATIVE_FLOAT") => {
+                    let Some(num) = value.as_number() else {
+                        return Ok(DfuCodecResult::Error {
+                            message: format!("Not a number: {value}"),
+                            partial: None,
+                        });
+                    };
+                    let bits = match num.to_float_bits() {
+                        NumConv::Ok(bits) => bits,
+                        NumConv::Unmodelled(why) => {
+                            return Ok(DfuCodecResult::Unmodelled(why.to_owned()));
+                        }
+                    };
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() || f > f32::MAX || f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
+                        return Ok(DfuCodecResult::Error {
+                            message: format!(
+                                "Value must be non-negative: {}",
+                                crate::runtime::format_java_float32(f64::from(f))
+                            ),
+                            partial: None,
+                        });
+                    }
+                    Ok(DfuCodecResult::Ok(Value::Boxed(Boxed::Float(bits))))
+                }
+                ("net/minecraft/util/ExtraCodecs", "NON_EMPTY_STRING") => match value.as_str() {
+                    Some("") => Ok(DfuCodecResult::Error {
+                        message: "Expected non-empty string".into(),
+                        partial: None,
+                    }),
+                    Some(s) => Ok(DfuCodecResult::Ok(Value::Ref(Some(s.to_owned())))),
+                    None => Ok(DfuCodecResult::Error {
+                        message: format!("Not a string: {value}"),
+                        partial: None,
+                    }),
+                },
                 (CODEC, "STRING") => match value.as_str() {
                     Some(s) => Ok(DfuCodecResult::Ok(Value::Ref(Some(s.to_owned())))),
                     None => Ok(DfuCodecResult::Error {
@@ -4096,6 +4425,45 @@ fn encode_value_depth<H: Host>(
             };
             encode_value_depth(runtime, inner, &mapped, ops, depth + 1)
         }
+        NON_EMPTY_LIST => {
+            let Some(inner) = values.get(2) else {
+                return Ok(Err(DecodeError::Unmodelled(
+                    "ExtraCodecs.nonEmptyList missing inner codec".into(),
+                )));
+            };
+            match read_list_elements_exact(runtime, value)? {
+                Ok(elems) if elems.is_empty() => {
+                    return Ok(Err(DecodeError::Invalid("List must have contents".into())));
+                }
+                Ok(_) => {}
+                Err(err) => return Ok(Err(err)),
+            }
+            encode_value_depth(runtime, inner, value, ops, depth + 1)
+        }
+        COMPACT_LIST => {
+            let (Some(elem), Some(list)) = (values.get(2), values.get(3)) else {
+                return Ok(Err(DecodeError::Unmodelled(
+                    "ExtraCodecs.compactListCodec missing codecs".into(),
+                )));
+            };
+            let elements = match read_list_elements_exact(runtime, value)? {
+                Ok(v) => v,
+                Err(err) => return Ok(Err(err)),
+            };
+            if elements.len() == 1 {
+                encode_value_depth(runtime, elem, &elements[0], ops, depth + 1)
+            } else {
+                encode_value_depth(runtime, list, value, ops, depth + 1)
+            }
+        }
+        OR_COMPRESSED => {
+            let Some(normal) = values.get(2) else {
+                return Ok(Err(DecodeError::Unmodelled(
+                    "ExtraCodecs.orCompressed missing normal codec".into(),
+                )));
+            };
+            encode_value_depth(runtime, normal, value, ops, depth + 1)
+        }
         CONSTANT => {
             let (Some(Value::Ref(Some(owner))), Some(Value::Ref(Some(name)))) =
                 (values.get(2), values.get(3))
@@ -4178,6 +4546,48 @@ fn encode_value_depth<H: Host>(
                     }
                     Ok(Ok(Encoded::Int(n)))
                 }
+                ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT") => {
+                    let bits = match value {
+                        Value::Boxed(Boxed::Float(bits)) => *bits,
+                        Value::Float(v) => (*v as f32).to_bits(),
+                        _ => return Ok(Err(DecodeError::Invalid("Not a Float".into()))),
+                    };
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() || !(f > 0.0 && f <= f32::MAX) {
+                        return Ok(Err(DecodeError::Invalid(format!(
+                            "Value must be positive: {}",
+                            crate::runtime::format_java_float32(f64::from(f))
+                        ))));
+                    }
+                    Ok(Ok(Encoded::Float(bits)))
+                }
+                ("net/minecraft/util/ExtraCodecs", "NON_NEGATIVE_FLOAT") => {
+                    let bits = match value {
+                        Value::Boxed(Boxed::Float(bits)) => *bits,
+                        Value::Float(v) => (*v as f32).to_bits(),
+                        _ => return Ok(Err(DecodeError::Invalid("Not a Float".into()))),
+                    };
+                    let f = f32::from_bits(bits);
+                    if f.is_nan() || f > f32::MAX || f < 0.0 || (f == 0.0 && f.is_sign_negative()) {
+                        return Ok(Err(DecodeError::Invalid(format!(
+                            "Value must be non-negative: {}",
+                            crate::runtime::format_java_float32(f64::from(f))
+                        ))));
+                    }
+                    Ok(Ok(Encoded::Float(bits)))
+                }
+                ("net/minecraft/util/ExtraCodecs", "NON_EMPTY_STRING") => match value {
+                    Value::Ref(Some(s)) if crate::runtime::value_class::is_plain_string(s) => {
+                        if s.is_empty() {
+                            Ok(Err(DecodeError::Invalid(
+                                "Expected non-empty string".into(),
+                            )))
+                        } else {
+                            Ok(Ok(Encoded::String(s.clone())))
+                        }
+                    }
+                    _ => Ok(Err(DecodeError::Invalid("Not a String".into()))),
+                },
                 (CODEC, "STRING") => match value {
                     Value::Ref(Some(s)) if crate::runtime::value_class::is_plain_string(s) => {
                         Ok(Ok(Encoded::String(s.clone())))
@@ -4303,6 +4713,7 @@ fn value_shape(codec: &Value, depth: usize) -> Option<NbtShape> {
             values.get(2)?,
             depth + 1,
         )?))),
+        NON_EMPTY_LIST => value_shape(values.get(2)?, depth + 1),
         XMAP | FLAT_XMAP | COMAP_FLAT_MAP => value_shape(values.get(2)?, depth + 1),
         CONSTANT => {
             let (Some(Value::Ref(Some(owner))), Some(Value::Ref(Some(name)))) =
@@ -4319,9 +4730,13 @@ fn value_shape(codec: &Value, depth: usize) -> Option<NbtShape> {
                     NbtShape::Int
                 }
                 (CODEC, "LONG") => NbtShape::Long,
-                (CODEC, "FLOAT") => NbtShape::Float,
+                (CODEC, "FLOAT")
+                | ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT" | "NON_NEGATIVE_FLOAT") => {
+                    NbtShape::Float
+                }
                 (CODEC, "DOUBLE") => NbtShape::Double,
                 (CODEC, "STRING")
+                | ("net/minecraft/util/ExtraCodecs", "NON_EMPTY_STRING" | "PATTERN")
                 | ("net/minecraft/resources/Identifier", "CODEC")
                 | ("net/minecraft/world/item/Item", "CODEC") => NbtShape::String,
                 // `ItemStackTemplate.CODEC`: `{id, count (omitted at 1), components}`. A
@@ -5087,5 +5502,178 @@ mod tests {
         };
         assert!(matches!(n_serde_1e20.to_int(), NumConv::Unmodelled(_)));
         assert_eq!(n_serde_1e20.to_float_bits(), NumConv::Ok(0x60ad_78ec));
+    }
+
+    #[test]
+    fn extra_codecs_w2c_constants_and_factories_round_trip() {
+        let mut host = crate::runtime::StdHost::new();
+        let field = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: "Lcom/mojang/serialization/Codec;".into(),
+        };
+        let call = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let str_codec = host.get_static(&field(CODEC, "STRING")).unwrap();
+        let to_str = MethodRef {
+            owner: "java/lang/Object".into(),
+            name: "toString".into(),
+            descriptor: "()Ljava/lang/String;".into(),
+        };
+
+        for (name, expected_text) in [
+            ("JSON", "passthrough[xmapped]"),
+            ("POSITIVE_FLOAT", "Float[flatXmapped]"),
+            ("NON_NEGATIVE_FLOAT", "Float[flatXmapped]"),
+            ("PATTERN", "String[comapFlatMapped]"),
+            ("NON_EMPTY_STRING", "String[flatXmapped]"),
+        ] {
+            let c = host
+                .get_static(&field("net/minecraft/util/ExtraCodecs", name))
+                .unwrap();
+            assert!(host.unknown_host_calls().is_empty(), "{name}");
+            assert_eq!(
+                host.invoke_instance(&to_str, &c, &[]).unwrap(),
+                Value::Ref(Some(expected_text.into())),
+                "{name}"
+            );
+        }
+
+        let str_list = invoke(
+            &mut host,
+            &call(CODEC, "listOf", "()Lcom/mojang/serialization/Codec;"),
+            Some(&str_codec),
+            &[],
+        )
+        .unwrap();
+        let non_empty = invoke(
+            &mut host,
+            &call(
+                "net/minecraft/util/ExtraCodecs",
+                "nonEmptyList",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            std::slice::from_ref(&str_list),
+        )
+        .unwrap();
+        assert_eq!(
+            host.invoke_instance(&to_str, &non_empty, &[]).unwrap(),
+            Value::Ref(Some("ListCodec[String][flatXmapped]".into()))
+        );
+
+        let compact1 = invoke(
+            &mut host,
+            &call(
+                "net/minecraft/util/ExtraCodecs",
+                "compactListCodec",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            std::slice::from_ref(&str_codec),
+        )
+        .unwrap();
+        let compact2 = invoke(
+            &mut host,
+            &call(
+                "net/minecraft/util/ExtraCodecs",
+                "compactListCodec",
+                "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            &[str_codec.clone(), str_list.clone()],
+        )
+        .unwrap();
+        let expected_compact = "EitherCodec[first=ListCodec[String], second=String][xmapped]";
+        assert_eq!(
+            host.invoke_instance(&to_str, &compact1, &[]).unwrap(),
+            Value::Ref(Some(expected_compact.into()))
+        );
+        assert_eq!(
+            host.invoke_instance(&to_str, &compact2, &[]).unwrap(),
+            Value::Ref(Some(expected_compact.into()))
+        );
+
+        let int_codec = host.get_static(&field(CODEC, "INT")).unwrap();
+        let compressed = invoke(
+            &mut host,
+            &call(
+                "net/minecraft/util/ExtraCodecs",
+                "orCompressed",
+                "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            None,
+            &[str_codec.clone(), int_codec],
+        )
+        .unwrap();
+        assert_eq!(
+            host.invoke_instance(&to_str, &compressed, &[]).unwrap(),
+            Value::Ref(Some("String orCompressed Int".into()))
+        );
+        assert!(host.unknown_host_calls().is_empty());
+
+        // Exact JSON decode/encode checks through NativeJar.
+        let pos_f = host
+            .get_static(&field("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT"))
+            .unwrap();
+        let nn_f = host
+            .get_static(&field(
+                "net/minecraft/util/ExtraCodecs",
+                "NON_NEGATIVE_FLOAT",
+            ))
+            .unwrap();
+        let nes = host
+            .get_static(&field("net/minecraft/util/ExtraCodecs", "NON_EMPTY_STRING"))
+            .unwrap();
+        let jar = crate::runtime::NativeJar::from_classes(Vec::new());
+        assert!(matches!(
+            jar.decode_dfu_codec_json_str(&pos_f, "0.0", &mut host)
+                .unwrap(),
+            DfuCodecResult::Error { ref message, .. } if message == "Value must be positive: 0.0"
+        ));
+        assert!(matches!(
+            jar.decode_dfu_codec_json_str(&nn_f, "-0.0", &mut host)
+                .unwrap(),
+            DfuCodecResult::Error { ref message, .. } if message == "Value must be non-negative: -0.0"
+        ));
+        assert!(matches!(
+            jar.decode_dfu_codec_json_str(&nn_f, "0.0", &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(Value::Boxed(crate::runtime::Boxed::Float(0)))
+        ));
+        assert!(matches!(
+            jar.decode_dfu_codec_json_str(&nes, "\"\"", &mut host)
+                .unwrap(),
+            DfuCodecResult::Error { ref message, .. } if message == "Expected non-empty string"
+        ));
+        assert_eq!(
+            jar.decode_dfu_codec_json_str(&nes, "\"hi\"", &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(Value::Ref(Some("hi".into())))
+        );
+        assert!(matches!(
+            jar.decode_dfu_codec_json_str(&non_empty, "[]", &mut host)
+                .unwrap(),
+            DfuCodecResult::Error { ref message, .. } if message == "List must have contents"
+        ));
+        let single_decoded = jar
+            .decode_dfu_codec_json_str(&compact1, "\"a\"", &mut host)
+            .unwrap();
+        let DfuCodecResult::Ok(single_list) = single_decoded else {
+            panic!("expected compact single ok: {single_decoded:?}");
+        };
+        assert_eq!(
+            jar.encode_dfu_codec_json(&compact1, &single_list, &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(serde_json::json!("a"))
+        );
+        assert_eq!(
+            jar.decode_dfu_codec_json_str(&compressed, "\"abc\"", &mut host)
+                .unwrap(),
+            DfuCodecResult::Ok(Value::Ref(Some("abc".into())))
+        );
     }
 }

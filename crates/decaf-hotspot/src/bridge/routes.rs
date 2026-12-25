@@ -127,6 +127,8 @@ pub(super) enum DfuCodecCall {
     IntProvidersValidateCodec,
     Vec3iOffsetCodec,
     NonEmptyList,
+    CompactListCodec,
+    CompactListCodecPair,
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
@@ -165,6 +167,8 @@ impl DfuCodecCall {
             Self::IntProvidersValidateCodec => "intProvidersValidateCodec",
             Self::Vec3iOffsetCodec => "vec3iOffsetCodec",
             Self::NonEmptyList => "nonEmptyList",
+            Self::CompactListCodec => "compactListCodec",
+            Self::CompactListCodecPair => "compactListCodecPair",
             Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
@@ -259,6 +263,16 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "nonEmptyList",
             "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::NonEmptyList),
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CompactListCodec),
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec",
+            "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CompactListCodecPair),
         (
             "net/minecraft/resources/ResourceKey",
             "codec",
@@ -412,7 +426,12 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "Lcom/mojang/serialization/MapCodec;"
             ) | (
                 "net/minecraft/util/ExtraCodecs",
-                "JSON",
+                "JSON"
+                    | "VECTOR3F"
+                    | "POSITIVE_FLOAT"
+                    | "NON_NEGATIVE_FLOAT"
+                    | "PATTERN"
+                    | "NON_EMPTY_STRING",
                 "Lcom/mojang/serialization/Codec;",
             ) | (
                 "net/minecraft/world/item/crafting/Recipe$CommonInfo",

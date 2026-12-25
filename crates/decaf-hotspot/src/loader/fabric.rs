@@ -200,11 +200,19 @@ fn parse_transfer_digest(hex: &str) -> Option<[u8; 32]> {
 /// The second answer says whether c2me's `Identifier.toString` cache is proven to be the plan's
 /// whole effect on `Identifier` (`cached`), or why not (`IdentifierText.java`). It is the
 /// report's `fabric_boot.identifier_text`.
+///
+/// The third answer says whether pinned Fabric API 0.168.0's `IngredientMixin` is proven to be
+/// the sole Mixin targeting `Ingredient` (`fabric_api`), or why not (`IngredientCodec.java`). It
+/// is the report's `fabric_boot.ingredient_codec`.
 pub(crate) fn selected_clinit_hooks(
     env: &mut JNIEnv,
     plan: &Plan,
     opened: bool,
-) -> (horizon_native_java::clinit_hooks::ClinitHooks, String) {
+) -> (
+    horizon_native_java::clinit_hooks::ClinitHooks,
+    String,
+    String,
+) {
     use horizon_native_java::clinit_hooks::ClinitHooks;
     let selectors = if opened && plan.bootstrap_failures.is_empty() {
         crate::mixin::strings(env, "selectedGameHooks").ok()
@@ -212,14 +220,30 @@ pub(crate) fn selected_clinit_hooks(
         None
     };
     let Some(selectors) = selectors else {
-        return (ClinitHooks::Unknown, "no selection".into());
+        return (
+            ClinitHooks::Unknown,
+            "no selection".into(),
+            "no selection".into(),
+        );
     };
-    let hooks = ClinitHooks::from_selectors(&selectors);
-    match crate::mixin::strings(env, "identifierText").as_deref() {
-        Ok([]) => (hooks.with_identifier_cache(), "cached".into()),
-        Ok([why, ..]) => (hooks, why.clone()),
-        Err(why) => (hooks, why.clone()),
-    }
+    let mut hooks = ClinitHooks::from_selectors(&selectors);
+    let identifier_text = match crate::mixin::strings(env, "identifierText").as_deref() {
+        Ok([]) => {
+            hooks = hooks.with_identifier_cache();
+            "cached".into()
+        }
+        Ok([why, ..]) => why.clone(),
+        Err(why) => why.clone(),
+    };
+    let ingredient_codec = match crate::mixin::strings(env, "ingredientCodec").as_deref() {
+        Ok([]) => {
+            hooks = hooks.with_fabric_ingredient_codec();
+            "fabric_api".into()
+        }
+        Ok([why, ..]) => why.clone(),
+        Err(why) => why.clone(),
+    };
+    (hooks, identifier_text, ingredient_codec)
 }
 
 impl Plan {

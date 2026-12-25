@@ -146,31 +146,50 @@ final class IdentifierText {
     /** Why the proof fails, or null when the plan does exactly c2me's cache to {@code Identifier}. */
     static String refuted(Configs configs, Map<String, Object> selected) {
         try {
-            // Every Mixin of the plan with the classes it may target (binary names).
-            Map<String, Set<String>> plan = new LinkedHashMap<>();
-            var mappers = Configs.mappers(selected.values());
-            for (String mixin : configs.auditMixins.keySet()) {
-                Set<String> targets = configs.possibleTargets(mixin, mappers);
-                if (targets == null) return "unknown targets: " + mixin;
-                Set<String> names = new LinkedHashSet<>();
-                for (String target : targets) names.add(target.replace('/', '.'));
-                plan.put(mixin, names);
-            }
+            Map<String, Set<String>> plan = buildPlan(configs, selected);
+            if (plan == null) return unknownTargets(configs, selected);
             // Every class whose bytes the proof read: none may be a Mixin target itself.
             Set<String> read = new LinkedHashSet<>();
             String why = mixins(configs, plan, selected, read);
-            if (why == null) why = extensions(read);
-            if (why == null) {
-                for (var entry : plan.entrySet()) {
-                    for (String target : entry.getValue()) {
-                        if (read.contains(target)) return entry.getKey() + " targets " + target;
-                    }
-                }
-            }
+            if (why == null) why = extensions(read, ALLOCS + "mixin.");
+            if (why == null) why = targetsReadClass(plan, read);
             return why;
         } catch (ReflectiveOperationException | IOException | RuntimeException | LinkageError unknown) {
             return "unreadable: " + decaf.rt.mixin.Weaving.describe(unknown);
         }
+    }
+
+    /** Every Mixin of the plan with the classes it may target (binary names), or null if any is unknown. */
+    static Map<String, Set<String>> buildPlan(Configs configs, Map<String, Object> selected)
+            throws ReflectiveOperationException {
+        Map<String, Set<String>> plan = new LinkedHashMap<>();
+        var mappers = Configs.mappers(selected.values());
+        for (String mixin : configs.auditMixins.keySet()) {
+            Set<String> targets = configs.possibleTargets(mixin, mappers);
+            if (targets == null) return null;
+            Set<String> names = new LinkedHashSet<>();
+            for (String target : targets) names.add(target.replace('/', '.'));
+            plan.put(mixin, names);
+        }
+        return plan;
+    }
+
+    static String unknownTargets(Configs configs, Map<String, Object> selected)
+            throws ReflectiveOperationException {
+        var mappers = Configs.mappers(selected.values());
+        for (String mixin : configs.auditMixins.keySet()) {
+            if (configs.possibleTargets(mixin, mappers) == null) return "unknown targets: " + mixin;
+        }
+        return "unknown targets";
+    }
+
+    static String targetsReadClass(Map<String, Set<String>> plan, Set<String> read) {
+        for (var entry : plan.entrySet()) {
+            for (String target : entry.getValue()) {
+                if (read.contains(target)) return entry.getKey() + " targets " + target;
+            }
+        }
+        return null;
     }
 
     private static String mixins(Configs configs, Map<String, Set<String>> plan, Map<String, Object> selected,
@@ -202,7 +221,8 @@ final class IdentifierText {
         return null;
     }
 
-    private static String extensions(Set<String> read) throws ReflectiveOperationException, IOException {
+    static String extensions(Set<String> read, String protectedMixinPackage)
+            throws ReflectiveOperationException, IOException {
         List<Object> live = live();
         if (live == null) return "Mixin's extensions are unreadable";
         for (Object extension : live) {
@@ -232,7 +252,9 @@ final class IdentifierText {
                     Field field = type.getDeclaredField("mixinPackage");
                     field.setAccessible(true);
                     // Its preApply compares IMixinConfig.getMixinPackage(), which ends in a dot.
-                    if ((ALLOCS + "mixin.").equals(field.get(extension))) return "mixinconstraints edits c2me's Mixins";
+                    if (protectedMixinPackage.equals(field.get(extension))) {
+                        return "mixinconstraints edits " + protectedMixinPackage;
+                    }
                 }
                 default -> { }
             }

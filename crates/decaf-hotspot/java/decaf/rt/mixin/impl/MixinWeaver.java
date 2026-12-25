@@ -575,6 +575,36 @@ public final class MixinWeaver implements Weaving {
         return false;
     }
 
+    /** Whether {@link #ingredientCodec} last proved Fabric API's {@code IngredientMixin}. */
+    private boolean ingredientFabricApi;
+
+    @Override
+    public synchronized String ingredientCodec() {
+        String why = ingredientRefuted();
+        ingredientFabricApi = why == null;
+        return why;
+    }
+
+    private String ingredientRefuted() {
+        if (!started || failure != null) return "no selection";
+        try {
+            Map<String, Object> selected = new java.util.LinkedHashMap<>();
+            for (Object config : selectedConfigs()) selected.put(((IMixinConfig) config).getName(), config);
+            return IngredientCodec.refuted(configs, selected);
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            return "unreadable: " + Weaving.describe(unknown);
+        }
+    }
+
+    @Override
+    public synchronized boolean recheckIngredientCodec() {
+        if (!ingredientFabricApi || ingredientRefuted() == null) return true;
+        ingredientFabricApi = false;
+        counts.add("net/minecraft/world/item/crafting/Ingredient#CODEC"
+                + "(answered before a preLaunch entrypoint changed Mixin's extensions)Lcom/mojang/serialization/Codec;");
+        return false;
+    }
+
     private String[] auditRows;
 
     /**

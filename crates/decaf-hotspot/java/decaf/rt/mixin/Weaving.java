@@ -121,6 +121,19 @@ public interface Weaving {
     default boolean recheckIdentifierText() { return true; }
 
     /**
+     * W2-C: null when pinned Fabric API 0.168.0's {@code IngredientMixin} is proven to be the
+     * sole Mixin targeting {@code Ingredient}; otherwise why that isn't proven, and
+     * {@code Ingredient}'s static codecs stay counted.
+     */
+    default String ingredientCodec() { return "no weaver"; }
+
+    /**
+     * Before the first entrypoint after {@code preLaunch}: false when {@link #ingredientCodec}
+     * answered null and no longer would. That is counted here; the caller revokes the selection.
+     */
+    default boolean recheckIngredientCodec() { return true; }
+
+    /**
      * What decides a weave besides the jars: the side, the Mixin and MixinExtras builds on
      * the parent class path, and the selected config rows. It names the rewrite cache file, so
      * a launch without Mixin, or on the other side, never reads a rewrite made against another

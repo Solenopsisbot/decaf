@@ -16086,7 +16086,7 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
         return;
     };
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
-    if tag == "global-position" {
+    if matches!(tag, "global-position" | "vector-codec" | "extra-codecs-w2c") {
         for name in [
             "joml-1.10.9.jar",
             "netty-buffer-4.2.16.Final.jar",
@@ -16610,11 +16610,133 @@ fn vector3f_alternative_keeps_the_original_dfu_name() {
         );
         assert_eq!(result["failed"], serde_json::json!([]), "{result}");
         assert!(
-            hotspot_counts(&result)
+            !hotspot_counts(&result)
                 .iter()
-                .any(|(k, n)| k.contains("ExtraCodecs#VECTOR3F") && *n == 1),
+                .any(|(k, _)| k.contains("ExtraCodecs#VECTOR3F")),
             "{result}"
         );
+    });
+}
+
+#[test]
+fn extra_codecs_pure_factories_and_constants_match_mc_26_3() {
+    registration_probe("extra-codecs-w2c", |launch, facts| {
+        let result = launch(
+            "extra_codecs_w2c",
+            r#"
+            // VECTOR3F: class, toString, decode, partial, encode, null NPE
+            var v3 = net.minecraft.util.ExtraCodecs.VECTOR3F;
+            if (!v3.getClass().getName().equals("com.mojang.serialization.Codec$2"))
+                throw new AssertionError("VECTOR3F class: " + v3.getClass().getName());
+            if (!v3.toString().equals("ListCodec[Float][comapFlatMapped]"))
+                throw new AssertionError("VECTOR3F toString: " + v3);
+            var v3Ok = v3.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("[1,2,3]")).getOrThrow();
+            if (!v3Ok.getClass().getName().equals("org.joml.Vector3f")
+                    || v3Ok.x() != 1.0f || v3Ok.y() != 2.0f || v3Ok.z() != 3.0f)
+                throw new AssertionError("VECTOR3F decoded: " + v3Ok);
+            var v3Short = v3.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("[1,2]"));
+            if (!v3Short.error().orElseThrow().message().equals("Input is not a list of 3 elements")
+                    || v3Short.resultOrPartial().isPresent())
+                throw new AssertionError("VECTOR3F short: " + v3Short);
+            var v3Long = v3.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("[1,2,3,4]"));
+            if (!v3Long.error().orElseThrow().message().equals("Input is not a list of 3 elements")
+                    || !v3Long.resultOrPartial().orElseThrow().equals(new org.joml.Vector3f(1, 2, 3)))
+                throw new AssertionError("VECTOR3F long: " + v3Long);
+            var v3Enc = v3.encodeStart(com.mojang.serialization.JsonOps.INSTANCE,
+                    new org.joml.Vector3f(1, 2, 3)).getOrThrow();
+            if (!v3Enc.toString().equals("[1.0,2.0,3.0]"))
+                throw new AssertionError("VECTOR3F encoded: " + v3Enc);
+            try {
+                v3.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, null);
+                throw new AssertionError("VECTOR3F null should throw");
+            } catch (NullPointerException npe) {
+                if (npe.getMessage() == null || !npe.getMessage().contains("\"vec\" is null"))
+                    throw new AssertionError("VECTOR3F npe: " + npe.getMessage());
+            }
+
+            // POSITIVE_FLOAT and NON_NEGATIVE_FLOAT: Float.compareTo semantics (-0.0f, 0.0f, NaN, Inf)
+            var pf = net.minecraft.util.ExtraCodecs.POSITIVE_FLOAT;
+            var nnf = net.minecraft.util.ExtraCodecs.NON_NEGATIVE_FLOAT;
+            if (!pf.toString().equals("Float[flatXmapped]") || !nnf.toString().equals("Float[flatXmapped]"))
+                throw new AssertionError("float toString: " + pf + " / " + nnf);
+            if (!pf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, 0.0f).error().orElseThrow().message()
+                    .equals("Value must be positive: 0.0"))
+                throw new AssertionError("POSITIVE_FLOAT(0.0)");
+            if (!pf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, Float.NaN).isError()
+                    || !pf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, Float.POSITIVE_INFINITY).isError())
+                throw new AssertionError("POSITIVE_FLOAT(NaN/Inf)");
+            if (!pf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, 1.5f).getOrThrow().equals(1.5f))
+                throw new AssertionError("POSITIVE_FLOAT(1.5)");
+            if (!nnf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, -0.0f).error().orElseThrow().message()
+                    .equals("Value must be non-negative: -0.0"))
+                throw new AssertionError("NON_NEGATIVE_FLOAT(-0.0)");
+            if (!nnf.encodeStart(com.mojang.serialization.JavaOps.INSTANCE, 0.0f).getOrThrow().equals(0.0f))
+                throw new AssertionError("NON_NEGATIVE_FLOAT(0.0)");
+
+            // PATTERN: compile, error message, encode, null NPE
+            var pat = net.minecraft.util.ExtraCodecs.PATTERN;
+            if (!pat.toString().equals("String[comapFlatMapped]"))
+                throw new AssertionError("PATTERN toString: " + pat);
+            var patOk = pat.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("\"[a-z]+\"")).getOrThrow();
+            if (!patOk.pattern().equals("[a-z]+"))
+                throw new AssertionError("PATTERN decoded: " + patOk);
+            var patBad = pat.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("\"[\"")).error().orElseThrow().message();
+            if (!patBad.startsWith("Invalid regex pattern '[': "))
+                throw new AssertionError("PATTERN bad: " + patBad);
+            if (!pat.encodeStart(com.mojang.serialization.JsonOps.INSTANCE,
+                    java.util.regex.Pattern.compile("abc")).getOrThrow().getAsString().equals("abc"))
+                throw new AssertionError("PATTERN encode");
+
+            // NON_EMPTY_STRING: validate, singleton error supplier, null NPE
+            var nes = net.minecraft.util.ExtraCodecs.NON_EMPTY_STRING;
+            if (!nes.toString().equals("String[flatXmapped]"))
+                throw new AssertionError("NON_EMPTY_STRING toString: " + nes);
+            if (!nes.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("\"\"")).error().orElseThrow().message()
+                    .equals("Expected non-empty string"))
+                throw new AssertionError("NON_EMPTY_STRING empty");
+            if (!nes.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("\"ok\"")).getOrThrow().equals("ok"))
+                throw new AssertionError("NON_EMPTY_STRING ok");
+
+            // compactListCodec (1-arg and 2-arg): toString, single vs list encode/decode, NPEs
+            var cl1 = net.minecraft.util.ExtraCodecs.compactListCodec(Codec.STRING);
+            var cl2 = net.minecraft.util.ExtraCodecs.compactListCodec(Codec.STRING, Codec.STRING.listOf());
+            if (!cl1.toString().equals("EitherCodec[first=ListCodec[String], second=String][xmapped]")
+                    || !cl2.toString().equals(cl1.toString()))
+                throw new AssertionError("compactListCodec toString: " + cl1 + " / " + cl2);
+            if (!cl1.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("\"a\"")).getOrThrow().equals(List.of("a")))
+                throw new AssertionError("compactListCodec decode single");
+            if (!cl1.parse(com.mojang.serialization.JsonOps.INSTANCE,
+                    com.google.gson.JsonParser.parseString("[\"a\",\"b\"]")).getOrThrow().equals(List.of("a", "b")))
+                throw new AssertionError("compactListCodec decode list");
+            if (!cl1.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, List.of("a")).getOrThrow().toString()
+                    .equals("\"a\""))
+                throw new AssertionError("compactListCodec encode single");
+            if (!cl1.encodeStart(com.mojang.serialization.JsonOps.INSTANCE, List.of("a", "b")).getOrThrow().toString()
+                    .equals("[\"a\",\"b\"]"))
+                throw new AssertionError("compactListCodec encode list");
+            try {
+                net.minecraft.util.ExtraCodecs.compactListCodec(null);
+                throw new AssertionError("compactListCodec(null) should throw");
+            } catch (NullPointerException npe) {
+                if (npe.getMessage() == null || !npe.getMessage().contains("\"elementCodec\" is null"))
+                    throw new AssertionError("compactListCodec null npe: " + npe.getMessage());
+            }
+            var clNullElem = net.minecraft.util.ExtraCodecs.compactListCodec(null, Codec.STRING.listOf());
+            if (!clNullElem.toString().equals("EitherCodec[first=ListCodec[String], second=null][xmapped]"))
+                throw new AssertionError("compactListCodec(null, list): " + clNullElem);
+        "#,
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        assert!(hotspot_counts(&result).is_empty(), "{result}");
     });
 }
 

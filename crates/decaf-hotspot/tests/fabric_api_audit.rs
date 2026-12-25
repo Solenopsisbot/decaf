@@ -218,6 +218,23 @@ public abstract class Tail {
                 .replace("BODY", tail),
             ));
             json!({"mixins":["Tail"]})
+        } else if body == "ingredient" {
+            // A second Mixin targeting `Ingredient`, breaking the sole-Mixin proof for
+            // Fabric API's `IngredientMixin`.
+            sources.push(write(
+                &src.join("fx/mixin/IngredientExtraMixin.java"),
+                r#"package fx.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.item.crafting.Ingredient", remap = false)
+public abstract class IngredientExtraMixin {
+    @Inject(method = "<clinit>", at = @At("TAIL"))
+    private static void extra(CallbackInfo info) {}
+}"#,
+            ));
+            json!({"mixins":["IngredientExtraMixin"]})
         } else if body == "identifier" {
             // A no-op HEAD inject into `Identifier.toString`, standing in
             // for c2me's `MixinIdentifier` (an `@Overwrite` of it).
@@ -2660,16 +2677,10 @@ public class Epoch {
     }
 }
 
-/// F1-A: Fabric API 0.168.0's `IngredientMixin` (fabric-recipe-api-v1)
-/// hooks `Ingredient.<clinit>`: `injectCodec` at TAIL replaces `CODEC` with a
-/// codec that also reads custom ingredients, and two
-/// `@ModifyExpressionValue`s wrap both stream codecs. Game Mixins are never
-/// woven on HotSpot, so the vanilla codec the host used to build for
-/// `Ingredient.CODEC` (`DfuCodecs.buildIngredientCodec`) was a wrong answer
-/// in every Fabric API launch. With the selected plan read after Mixin's
-/// selection (`clinit_hooks.rs`) the read is counted, while a codec constant
-/// of a class no selected Mixin targets (`Identifier.CODEC`) is still
-/// answered. Disabling the gate turns the first count into an answer.
+/// F1-A + W2-C: a codec constant of a hooked class whose Mixin plan is not modelled is
+/// counted, while an unhooked class (`Identifier.CODEC`) and pinned Fabric API's sole
+/// `IngredientMixin` (`Ingredient.CODEC`) are answered. Adding an unpinned Mixin to
+/// `Ingredient` counts `Ingredient.CODEC` again.
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn a_codec_constant_of_a_hooked_class_is_counted() {
@@ -2677,44 +2688,292 @@ fn a_codec_constant_of_a_hooked_class_is_counted() {
         return;
     }
     let i = inputs();
-    let w = tempfile::tempdir().unwrap();
     let source = r#"package fx;
 public class Codecs {
     public static void probe() {
         Object ingredient = net.minecraft.world.item.crafting.Ingredient.CODEC;
+        Object endBiome = net.minecraft.world.level.biome.TheEndBiomeSource.CODEC;
         Object identifier = net.minecraft.resources.Identifier.CODEC;
-        if (ingredient == null || identifier == null) throw new AssertionError("null codec");
+        if (ingredient == null || endBiome == null || identifier == null) throw new AssertionError("null codec");
     }
 }"#;
-    let jar = fixture_mod(
-        w.path(),
-        &i,
-        "codecprobe",
-        None,
-        Some(("fx/Codecs.java", source)),
-        json!({"main":["fx.Codecs::probe"]}),
+    for (label, mixin, ingredient_counted) in [
+        ("pinned-fabric-api", None, false),
+        ("extra-ingredient-mixin", Some("ingredient"), true),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "codecprobe",
+            mixin,
+            Some(("fx/Codecs.java", source)),
+            json!({"main":["fx.Codecs::probe"]}),
+        );
+        let main = launch_report(&i, w.path(), label, &i.api, &jar, "main");
+        let counted = |needle: &str| -> u64 {
+            main.report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
+                .map(|row| row[1].as_u64().unwrap())
+                .sum()
+        };
+        assert_eq!(
+            counted("net/minecraft/world/item/crafting/Ingredient#CODEC") > 0,
+            ingredient_counted,
+            "{label}: {}",
+            main.report
+        );
+        assert!(
+            counted("net/minecraft/world/level/biome/TheEndBiomeSource#CODEC") > 0,
+            "{label}: {}",
+            main.report
+        );
+        assert_eq!(
+            counted("net/minecraft/resources/Identifier#CODEC"),
+            0,
+            "{label}: {}",
+            main.report
+        );
+    }
+}
+
+/// W2-C: the proof behind Fabric API 0.168.0's `Ingredient` codecs (`IngredientCodec.java`),
+/// on the real pinned Fabric API jar (`fabric-recipe-api-v1-10.0.14`):
+///
+/// * pinned Fabric API alone: `Ingredient.CODEC` is DFU `Codec$2` with exact
+///   `EitherCodec[first=KeyDispatchCodec[Field[fabric:type: String[comapFlatMapped][flatXmapped]] ...], second=net.minecraft.core.registries.codec.HolderSetCodec@...[flatXmapped][xmapped]][xmapped]`,
+///   `CONTENTS_STREAM_CODEC` is `CustomIngredientStreamCodec`,
+///   `OPTIONAL_CONTENTS_STREAM_CODEC` is `OptionalCustomIngredientStreamCodec`,
+///   combinators (`fieldOf`, `listOf`, `StreamCodec.composite`) succeed uncounted, and
+///   `CODEC.encodeStart` counts and refuses `Ingredient#CODEC`;
+/// * another Mixin into `Ingredient` (`unpinned fx.mixin.IngredientExtraMixin`): all three counted;
+/// * 1-byte changed `IngredientMixin` in Fabric API: all three counted;
+/// * an unpinned `IExtension` from a config plugin: all three counted;
+/// * the same extension from a `preLaunch` entrypoint: revoked after `preLaunch`, late key
+///   counted, and subsequent reads counted;
+/// * an unpinned Mixin on `Identifier`: `Ingredient.CODEC` counted (since
+///   `CustomIngredientImpl.CODEC` builds on `Identifier.CODEC`), while `CONTENTS_STREAM_CODEC`
+///   remains answered.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn fabric_api_ingredient_codec_is_proven_or_counted() {
+    if minimal() {
+        return;
+    }
+    const CODEC_KEY: &str =
+        "net/minecraft/world/item/crafting/Ingredient#CODECLcom/mojang/serialization/Codec;";
+    const STREAM_KEY: &str = "net/minecraft/world/item/crafting/Ingredient#CONTENTS_STREAM_CODECLnet/minecraft/network/codec/StreamCodec;";
+    const OPT_STREAM_KEY: &str = "net/minecraft/world/item/crafting/Ingredient#OPTIONAL_CONTENTS_STREAM_CODECLnet/minecraft/network/codec/StreamCodec;";
+    const LATE: &str = "net/minecraft/world/item/crafting/Ingredient#CODEC(answered before a preLaunch entrypoint changed Mixin's extensions)Lcom/mojang/serialization/Codec;";
+    const EXTENSION: &str = r#"
+        var transformer = (org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                org.spongepowered.asm.mixin.MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
+        ((org.spongepowered.asm.mixin.transformer.ext.Extensions) transformer.getExtensions()).add(
+                new org.spongepowered.asm.mixin.transformer.ext.IExtension() {
+            public boolean checkActive(org.spongepowered.asm.mixin.MixinEnvironment e) { return true; }
+            public void preApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void postApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext c) {}
+            public void export(org.spongepowered.asm.mixin.MixinEnvironment e, String n, boolean f,
+                    org.objectweb.asm.tree.ClassNode c) {}
+        });"#;
+    let source = r#"package fx;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.world.item.crafting.Ingredient;
+public class IngProbe implements net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {
+    public void onPreLaunch() { PRE }
+    public static void probe() {
+        Codec<Ingredient> codec = Ingredient.CODEC;
+        StreamCodec<net.minecraft.network.RegistryFriendlyByteBuf, Ingredient> stream =
+                Ingredient.CONTENTS_STREAM_CODEC;
+        StreamCodec<?, ?> optStream = Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC;
+        if (CHECK_STREAM) {
+            if (!stream.getClass().getName().equals("net.fabricmc.fabric.impl.recipe.ingredient.CustomIngredientStreamCodec"))
+                throw new AssertionError("stream class: " + stream.getClass().getName());
+            if (!optStream.getClass().getName().equals("net.fabricmc.fabric.impl.recipe.ingredient.OptionalCustomIngredientStreamCodec"))
+                throw new AssertionError("optStream class: " + optStream.getClass().getName());
+            StreamCodec<?, ?> composed = StreamCodec.composite(stream, (Ingredient x) -> x, (Ingredient x) -> x);
+            if (composed == null) throw new AssertionError("null composite");
+        }
+        if (CHECK_CODEC) {
+            if (!codec.getClass().getName().equals("com.mojang.serialization.Codec$2"))
+                throw new AssertionError("codec class: " + codec.getClass().getName());
+            String text = codec.toString();
+            if (!text.startsWith("EitherCodec[first=KeyDispatchCodec[Field[fabric:type: String[comapFlatMapped][flatXmapped]] ")
+                    || !text.contains(", second=net.minecraft.core.registries.codec.HolderSetCodec@")
+                    || !text.endsWith("[flatXmapped][xmapped]][xmapped]")) {
+                throw new AssertionError("unexpected toString: " + text);
+            }
+            if (codec.fieldOf("base") == null || codec.listOf() == null) {
+                throw new AssertionError("combinator returned null");
+            }
+            if (CHECK_ENCODE) {
+                codec.encodeStart(JsonOps.INSTANCE, null);
+                throw new AssertionError("encodeStart must refuse");
+            }
+        }
+    }
+}"#;
+    let i = inputs();
+    let changed_api = renamed_member(
+        &fs::read(&i.api).unwrap(),
+        "IngredientMixin",
+        "onHeadEquals",
+        "onHeadEqualz",
     );
-    let main = launch_report(&i, w.path(), "codecs", &i.api, &jar, "main");
-    let counted = |needle: &str| -> u64 {
-        main.report["unknown_host_calls"]
+    assert_ne!(changed_api, fs::read(&i.api).unwrap());
+    let w_api = tempfile::tempdir().unwrap();
+    let changed_api_path = w_api.path().join("fabric-api-changed-ing.jar");
+    fs::write(&changed_api_path, &changed_api).unwrap();
+
+    for (label, api, mixin, early, verdict, expect_codec, expect_stream, check_encode) in [
+        (
+            "proven",
+            &i.api,
+            None,
+            false,
+            "fabric_api",
+            true,
+            true,
+            false,
+        ),
+        (
+            "proven_encode_refuses",
+            &i.api,
+            None,
+            false,
+            "fabric_api",
+            true,
+            true,
+            true,
+        ),
+        (
+            "extra_mixin",
+            &i.api,
+            Some("ingredient"),
+            false,
+            "unpinned fx.mixin.IngredientExtraMixin",
+            false,
+            false,
+            false,
+        ),
+        (
+            "changed_bytes",
+            &changed_api_path,
+            None,
+            false,
+            "changed net.fabricmc.fabric.mixin.recipe.ingredient.IngredientMixin",
+            false,
+            false,
+            false,
+        ),
+        (
+            "extension",
+            &i.api,
+            Some(EXTENSION),
+            false,
+            "extension fx.mixin.DumpPlugin$1",
+            false,
+            false,
+            false,
+        ),
+        (
+            "late",
+            &i.api,
+            None,
+            true,
+            "fabric_api",
+            false,
+            false,
+            false,
+        ),
+        (
+            "identifier_mixin",
+            &i.api,
+            Some("identifier"),
+            false,
+            "fabric_api",
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let w = tempfile::tempdir().unwrap();
+        let src = source
+            .replace("PRE", if early { EXTENSION } else { "" })
+            .replace("CHECK_STREAM", if expect_stream { "true" } else { "false" })
+            .replace("CHECK_CODEC", if expect_codec { "true" } else { "false" })
+            .replace("CHECK_ENCODE", if check_encode { "true" } else { "false" });
+        let probe = fixture_mod(
+            w.path(),
+            &i,
+            "ingprobe",
+            mixin,
+            Some(("fx/IngProbe.java", &src)),
+            json!({"preLaunch":["fx.IngProbe"],"main":["fx.IngProbe::probe"]}),
+        );
+        let report = w.path().join("report.json");
+        let output = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(w.path())
+            .args(["run", "--kind", "preLaunch,main,server", "--facts"])
+            .arg(&i.facts)
+            .args(["--cp", &i.cp, "--report-file"])
+            .arg(&report)
+            .args([api, &probe])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let r: Value = serde_json::from_slice(
+            &fs::read(&report).unwrap_or_else(|e| panic!("{label}: {e}: {stderr}")),
+        )
+        .unwrap();
+        assert_eq!(
+            r["fabric_boot"]["ingredient_codec"], verdict,
+            "{label}: {}: {stderr}",
+            r["failed"]
+        );
+        let failed = r["failed"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|row| row[0].as_str().is_some_and(|key| key.contains(needle)))
-            .map(|row| row[1].as_u64().unwrap())
-            .sum()
-    };
-    assert!(
-        counted("net/minecraft/world/item/crafting/Ingredient#CODEC") > 0,
-        "{}",
-        main.report
-    );
-    assert_eq!(
-        counted("net/minecraft/resources/Identifier#CODEC"),
-        0,
-        "{}",
-        main.report
-    );
+            .any(|f| f.as_str().unwrap().contains("fx.IngProbe"));
+        let counted = |key: &str| {
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == key)
+        };
+        assert_eq!(failed, check_encode, "{label}: {}", r["failed"]);
+        assert_eq!(
+            counted(CODEC_KEY),
+            !expect_codec || check_encode,
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+        assert_eq!(
+            counted(STREAM_KEY),
+            !expect_stream,
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+        assert_eq!(
+            counted(OPT_STREAM_KEY),
+            !expect_stream,
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+        assert_eq!(
+            counted(LATE),
+            label == "late",
+            "{label}: {}",
+            r["unknown_host_calls"]
+        );
+    }
 }
 
 /// F1 review P2-2: the resolve-time bootstrap pass runs before Mixin's
@@ -3064,9 +3323,7 @@ fn fabric_api_bootstrap_callbacks_are_counted_at_the_read() {
         "net/fabricmc/fabric/mixin/recipe/ingredient/IngredientMixin#injectCodec(",
         "net/fabricmc/fabric/mixin/biome/TheEndBiomeSourceMixin#modifyCodec(",
     ];
-    const READS: [&str; 12] = [
-        "net/minecraft/world/item/crafting/Ingredient#CODEC",
-        "net/minecraft/world/item/crafting/Ingredient#CONTENTS_STREAM_CODEC",
+    const ALWAYS_COUNTED_READS: [&str; 10] = [
         "net/minecraft/world/level/biome/TheEndBiomeSource#CODEC",
         "net/minecraft/world/entity/ai/attributes/DefaultAttributes#getSupplier(",
         "net/minecraft/world/entity/ai/attributes/DefaultAttributes#hasSupplier(",
@@ -3077,6 +3334,13 @@ fn fabric_api_bootstrap_callbacks_are_counted_at_the_read() {
         "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#register(",
         "net/fabricmc/fabric/api/object/builder/v1/entity/FabricEntityDataRegistry#get(",
         "net/fabricmc/fabric/api/recipe/v1/ingredient/CustomIngredientSerializer#get(",
+    ];
+    // W2-C models Ingredient.CODEC and Ingredient.CONTENTS_STREAM_CODEC for pinned Fabric API
+    // (`IngredientCodec.java`), so under `pinned` those two reads are answered (uncounted);
+    // under `changed` (IngredientMixin modified) they are counted again.
+    const INGREDIENT_READS: [&str; 2] = [
+        "net/minecraft/world/item/crafting/Ingredient#CODEC",
+        "net/minecraft/world/item/crafting/Ingredient#CONTENTS_STREAM_CODEC",
     ];
     let source = r#"package fx;
 import net.fabricmc.fabric.api.object.builder.v1.entity.*;
@@ -3144,8 +3408,14 @@ public class Reads {
         for key in CALLBACKS {
             assert_eq!(counted(key), !left_out, "{label} {key}: {}", main.report);
         }
-        let missed: Vec<_> = READS.iter().filter(|key| !counted(key)).collect();
+        let missed: Vec<_> = ALWAYS_COUNTED_READS
+            .iter()
+            .filter(|key| !counted(key))
+            .collect();
         assert!(missed.is_empty(), "{label} {missed:?}: {}", main.report);
+        for key in INGREDIENT_READS {
+            assert_eq!(counted(key), !left_out, "{label} {key}: {}", main.report);
+        }
     }
     // A mod's own accessor to either replaced map is refused before it hands the map out.
     for field in [

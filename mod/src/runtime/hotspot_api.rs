@@ -486,7 +486,8 @@ pub fn block_item_key_matches(key: &Value, id: &Value) -> bool {
 /// answer exists. Throwing a Java exception for it instead would hand the mod a
 /// `catch` path the real game never takes.
 /// If `handle` is a static `final` DFU `Codec` constant (from `dfu_codec::static_field` or
-/// `vanilla_static`'s `Identifier.CODEC`), returns `(owner, field_name)`.
+/// `vanilla_static`'s `Identifier.CODEC` / `game_codecs`' `ExtraCodecs.VECTOR3F`), returns
+/// `(owner, field_name)`.
 pub fn dfu_codec_static_constant(handle: &HostRef) -> Option<(String, String)> {
     if let Some(parts) = crate::runtime::dfu_codec::static_constant_parts(handle) {
         return Some(parts);
@@ -494,12 +495,21 @@ pub fn dfu_codec_static_constant(handle: &HostRef) -> Option<(String, String)> {
     if handle.kind() == HostKind::OpaqueCodec
         && let Some((declared, owner, name)) = crate::runtime::host_codec::static_field(handle.key())
         && declared == "com/mojang/serialization/Codec"
-        && owner == "net/minecraft/resources/Identifier"
-        && name == "CODEC"
+        && matches!(
+            (owner.as_str(), name.as_str()),
+            ("net/minecraft/resources/Identifier", "CODEC")
+                | ("net/minecraft/util/ExtraCodecs", "VECTOR3F")
+        )
     {
         return Some((owner, name));
     }
     None
+}
+
+/// Whether `handle` is the Fabric-API-wrapped `Ingredient.CODEC` constant produced when pinned
+/// `IngredientMixin` is the sole Mixin on `Ingredient` (`fabric_ingredient_codec.rs`).
+pub fn is_fabric_ingredient_codec(handle: &HostRef) -> bool {
+    crate::runtime::dfu_codec::is_fabric_ingredient_codec(handle)
 }
 
 pub fn classify(error: NativeError) -> Failure {

@@ -753,16 +753,30 @@ public final class Entrypoints {
         return why == null ? new String[0] : new String[]{why};
     }
 
+    /**
+     * W2-C, read by JNI with {@link #selectedGameHooks}: empty when pinned Fabric API 0.168.0's
+     * {@code IngredientMixin} is proven to be the sole Mixin on {@code Ingredient}, else the reason.
+     */
+    private static String[] ingredientCodec() {
+        String why = Driver.loader instanceof FabricClassLoader fabric && fabric.weaving != null
+                ? fabric.weaving.ingredientCodec() : "no weaver";
+        return why == null ? new String[0] : new String[]{why};
+    }
+
     /** The loader whose {@code preLaunch} stage is over (see {@link #afterPreLaunch}). */
     private static FabricClassLoader launched;
 
-    /** The game loads {@code Identifier} once {@code preLaunch} is over: check its proof again. */
+    /** The game loads {@code Identifier} and {@code Ingredient} once {@code preLaunch} is over: check both proofs again. */
     private static void afterPreLaunch(String kind) {
         if ("preLaunch".equals(kind) || !(Driver.loader instanceof FabricClassLoader fabric)
                 || launched == fabric) return;
         launched = fabric;
-        if (fabric.weaving != null && !fabric.weaving.recheckIdentifierText()) {
-            decaf.rt.Bridge.gameFileReselected();
+        if (fabric.weaving != null) {
+            boolean idOk = fabric.weaving.recheckIdentifierText();
+            boolean ingOk = fabric.weaving.recheckIngredientCodec();
+            if (!idOk || !ingOk) {
+                decaf.rt.Bridge.gameFileReselected();
+            }
         }
     }
 

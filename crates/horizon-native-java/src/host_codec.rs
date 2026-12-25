@@ -190,6 +190,13 @@ pub(crate) fn static_codec(declared: &str, owner: &str, name: &str) -> Value {
     static_codec_for_loader(declared, owner, name, false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticCodecLoader {
+    Vanilla,
+    NeoForge,
+    Fabric,
+}
+
 pub(crate) fn static_codec_for_loader(
     declared: &str,
     owner: &str,
@@ -218,13 +225,26 @@ pub(crate) fn static_codec_for_loader(
     }
 }
 
+/// Static codec wrapped by a pinned Fabric API Mixin (e.g. `Ingredient`'s stream codecs).
+pub(crate) fn static_codec_for_fabric(declared: &str, owner: &str, name: &str) -> Value {
+    Value::Host(HostRef::of_values(
+        HostKind::OpaqueCodec,
+        &[
+            Value::Ref(Some(declared.to_owned())),
+            Value::Ref(Some(owner.to_owned())),
+            Value::Ref(Some(name.to_owned())),
+            Value::Ref(Some("fabric".to_owned())),
+        ],
+    ))
+}
+
 /// Whether `declared` names a codec type an unmodelled call answers an opaque codec for.
 pub(crate) fn is_opaque_type(declared: &str) -> bool {
     OPAQUE_TYPES.contains(&declared)
 }
 
-/// The `(declared, owner, name, neoforge)` of a static codec's key, `None` for a method result's.
-fn static_field_with_loader(key: &str) -> Option<(String, String, String, bool)> {
+/// The `(declared, owner, name, loader)` of a static codec's key, `None` for a method result's.
+fn static_field_with_loader(key: &str) -> Option<(String, String, String, StaticCodecLoader)> {
     if is_opaque_type(key) {
         return None;
     }
@@ -236,18 +256,25 @@ fn static_field_with_loader(key: &str) -> Option<(String, String, String, bool)>
             Value::Ref(Some(declared)),
             Value::Ref(Some(owner)),
             Value::Ref(Some(name)),
-        ] => Some((declared.clone(), owner.clone(), name.clone(), false)),
+        ] => Some((
+            declared.clone(),
+            owner.clone(),
+            name.clone(),
+            StaticCodecLoader::Vanilla,
+        )),
         [
             Value::Ref(Some(declared)),
             Value::Ref(Some(owner)),
             Value::Ref(Some(name)),
             Value::Ref(Some(loader)),
-        ] => Some((
-            declared.clone(),
-            owner.clone(),
-            name.clone(),
-            loader == "neoforge",
-        )),
+        ] => {
+            let loader = match loader.as_str() {
+                "neoforge" => StaticCodecLoader::NeoForge,
+                "fabric" => StaticCodecLoader::Fabric,
+                _ => return None,
+            };
+            Some((declared.clone(), owner.clone(), name.clone(), loader))
+        }
         _ => None,
     }
 }
@@ -289,11 +316,21 @@ pub(crate) fn is_static_game_codec_handle(handle: &HostRef, neoforge: bool) -> b
     if handle.kind() != HostKind::OpaqueCodec {
         return false;
     }
-    let Some((declared, owner, name, for_neoforge)) = static_field_with_loader(handle.key()) else {
+    let Some((declared, owner, name, loader)) = static_field_with_loader(handle.key()) else {
         return false;
     };
-    if owner.starts_with("particle/") || (for_neoforge && !neoforge) {
+    if owner.starts_with("particle/") {
         return false;
+    }
+    match loader {
+        StaticCodecLoader::NeoForge if !neoforge => return false,
+        StaticCodecLoader::Fabric => {
+            return !neoforge
+                && declared == "net/minecraft/network/codec/StreamCodec"
+                && crate::fabric_ingredient_codec::fabric_stream_codec_class(&owner, &name)
+                    .is_some();
+        }
+        StaticCodecLoader::Vanilla | StaticCodecLoader::NeoForge => {}
     }
     match declared.as_str() {
         "net/minecraft/network/codec/StreamCodec" => {
@@ -391,12 +428,22 @@ pub(crate) const OPAQUE_CODEC_METHODS: Methods = Methods {
 /// Exact 26.3 runtime class of an opaque codec handle when oracle-verified (`game_codecs.rs`),
 /// `None` for unmodelled call results and other opaque codecs.
 pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
-    let (declared, owner, name, neoforge) = static_field_with_loader(key)?;
-    if declared == CODEC {
+    let (declared, owner, name, loader) = static_field_with_loader(key)?;
+    if declared == CODEC && loader != StaticCodecLoader::Fabric {
         return crate::game_codecs::vanilla_dfu_codec_class(&owner, &name);
     }
     if declared == "net/minecraft/network/codec/StreamCodec" {
-        return crate::game_codecs::vanilla_stream_codec_class(&owner, &name, neoforge);
+        return match loader {
+            StaticCodecLoader::Fabric => {
+                crate::fabric_ingredient_codec::fabric_stream_codec_class(&owner, &name)
+            }
+            StaticCodecLoader::Vanilla => {
+                crate::game_codecs::vanilla_stream_codec_class(&owner, &name, false)
+            }
+            StaticCodecLoader::NeoForge => {
+                crate::game_codecs::vanilla_stream_codec_class(&owner, &name, true)
+            }
+        };
     }
     None
 }

@@ -166,6 +166,9 @@ pub enum ClinitHooks {
         /// The plan's effect on `Identifier` is exactly c2me's per-instance
         /// `toString` cache (module docs).
         identifier_cached: bool,
+        /// The plan's sole Mixin on `Ingredient` is pinned Fabric API 0.168.0's
+        /// `IngredientMixin` (`fabric_ingredient_codec.rs`).
+        fabric_ingredient_codec: bool,
     },
 }
 
@@ -177,6 +180,18 @@ pub enum IdentifierText {
     /// c2me's: one String per instance, made by its first `toString`.
     Cached,
     /// Not known: a selected Mixin may do anything to it, so it is counted.
+    Counted,
+}
+
+/// What `Ingredient`'s static codecs (`CODEC`, `CONTENTS_STREAM_CODEC`,
+/// `OPTIONAL_CONTENTS_STREAM_CODEC`) answer under the selected plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngredientCodec {
+    /// Vanilla's: no selected Mixin targets `Ingredient`.
+    Vanilla,
+    /// Pinned Fabric API 0.168.0 (`IngredientMixin`) is the sole Mixin on `Ingredient`.
+    FabricApi,
+    /// Not known, or another/modified Mixin applies: counted.
     Counted,
 }
 
@@ -202,6 +217,7 @@ impl ClinitHooks {
             owners,
             generation: generation(),
             identifier_cached: false,
+            fabric_ingredient_codec: false,
         }
     }
 
@@ -219,6 +235,21 @@ impl ClinitHooks {
         self
     }
 
+    /// The loader proved the plan's sole Mixin on `Ingredient` to be pinned
+    /// Fabric API 0.168.0's `IngredientMixin` (`fabric_ingredient_codec.rs`).
+    /// An unknown selection stays unknown.
+    #[must_use]
+    pub fn with_fabric_ingredient_codec(mut self) -> Self {
+        if let Self::Known {
+            fabric_ingredient_codec,
+            ..
+        } = &mut self
+        {
+            *fabric_ingredient_codec = true;
+        }
+        self
+    }
+
     /// What `Identifier.toString()` answers under this selection.
     pub fn identifier_text(&self) -> IdentifierText {
         match self {
@@ -227,6 +258,7 @@ impl ClinitHooks {
                 owners,
                 generation,
                 identifier_cached,
+                ..
             } if *generation == self::generation() => {
                 if !owners.contains(crate::host_ids::IDENTIFIER) {
                     IdentifierText::Vanilla
@@ -237,6 +269,40 @@ impl ClinitHooks {
                 }
             }
             Self::Unknown | Self::Known { .. } => IdentifierText::Counted,
+        }
+    }
+
+    /// What `Ingredient`'s static stream codecs answer under this selection.
+    pub fn ingredient_codec(&self) -> IngredientCodec {
+        match self {
+            Self::NotApplicable => IngredientCodec::Vanilla,
+            Self::Known {
+                owners,
+                generation,
+                fabric_ingredient_codec,
+                ..
+            } if *generation == self::generation() => {
+                if !owners.contains(crate::fabric_ingredient_codec::INGREDIENT) {
+                    IngredientCodec::Vanilla
+                } else if *fabric_ingredient_codec {
+                    IngredientCodec::FabricApi
+                } else {
+                    IngredientCodec::Counted
+                }
+            }
+            Self::Unknown | Self::Known { .. } => IngredientCodec::Counted,
+        }
+    }
+
+    /// What `Ingredient.CODEC` answers under this selection. Fabric API's
+    /// replacement builds `CustomIngredientImpl.CODEC` from `Identifier.CODEC`,
+    /// so it also requires `Identifier`'s statics not to be hidden.
+    pub fn ingredient_dfu_codec(&self) -> IngredientCodec {
+        match self.ingredient_codec() {
+            IngredientCodec::FabricApi if self.hides(crate::host_ids::IDENTIFIER) => {
+                IngredientCodec::Counted
+            }
+            other => other,
         }
     }
 
@@ -330,6 +396,18 @@ impl crate::StdHost {
     /// HotSpot bridge, which keeps c2me's cache (`bridge/identifier_text.rs`).
     pub fn identifier_text(&self) -> IdentifierText {
         self.clinit_hooks.hooks.identifier_text()
+    }
+
+    /// What `Ingredient`'s static stream codecs answer under the settled plan
+    /// (`fabric_ingredient_codec.rs`).
+    pub fn ingredient_codec(&self) -> IngredientCodec {
+        self.clinit_hooks.hooks.ingredient_codec()
+    }
+
+    /// What `Ingredient.CODEC` answers under the settled plan
+    /// (`fabric_ingredient_codec.rs`).
+    pub fn ingredient_dfu_codec(&self) -> IngredientCodec {
+        self.clinit_hooks.hooks.ingredient_dfu_codec()
     }
 }
 

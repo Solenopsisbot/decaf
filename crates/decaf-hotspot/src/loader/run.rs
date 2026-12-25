@@ -323,7 +323,7 @@ pub(crate) fn run<'vm>(
                 crate::mixin::strings(env, "gameFileChanges")
             });
             // The selected plan's one install (F1 review P2-3): both views settle together.
-            let (selected, identifier_text) =
+            let (selected, identifier_text, ingredient_codec) =
                 crate::loader::fabric::selected_clinit_hooks(env, plan, opened.is_ok());
             let changes = opened.as_ref().ok().cloned();
             // w1220 P5 review (P1-1, P1-2): selection is done (or failed). What the bootstrap
@@ -362,6 +362,9 @@ pub(crate) fn run<'vm>(
                         // `cached` when c2me's `Identifier.toString` cache is modelled
                         // (bridge/identifier_text.rs), else why it isn't.
                         "identifier_text": identifier_text,
+                        // `fabric_api` when pinned Fabric API 0.168.0's `IngredientMixin`
+                        // is proven to be the sole Mixin on `Ingredient`, else why it isn't.
+                        "ingredient_codec": ingredient_codec,
                     })
                 })
                 .ok();

@@ -211,7 +211,7 @@ pub struct State {
     /// Per-session pinned JVM-side DFU static `final` `Codec`/`MapCodec` constants
     /// materialized by `decaf.rt.DfuCodecs.build(owner, name)` so repeated reads keep exact
     /// reference identity (`==`) under GC and are released when `State` drops.
-    dfu_static_codecs: HashMap<(String, String), GlobalRef>,
+    dfu_static_codecs: HashMap<(String, String, bool), GlobalRef>,
     block_record_roots: HashMap<(&'static str, &'static str), i64>,
     /// Shim classes whose initializer has already run on the owning thread,
     /// outside any state borrow.
@@ -4510,6 +4510,17 @@ impl State {
         {
             return None;
         }
+        if matches!(
+            exact,
+            horizon_native_java::fabric_ingredient_codec::CUSTOM_INGREDIENT_STREAM_CODEC
+                | horizon_native_java::fabric_ingredient_codec::OPTIONAL_CUSTOM_INGREDIENT_STREAM_CODEC
+        ) && (!self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || self.backend.host().ingredient_codec()
+                != horizon_native_java::clinit_hooks::IngredientCodec::FabricApi)
+        {
+            return None;
+        }
         if !is_verified_exact_shim(exact) {
             return None;
         }
@@ -4553,6 +4564,7 @@ impl State {
                 let Some(map) = self.dfu_static_codecs.get(&(
                     "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".into(),
                     "CODEC".into(),
+                    false,
                 )) else {
                     return Ok(None);
                 };
@@ -4603,18 +4615,48 @@ impl State {
         )))
     }
 
-    /// Whether `decaf.rt.DfuCodecs.isAvailable(owner, name)` reports the exact DFU/shim codec
-    /// can be materialized in this JVM/session without initializing any shim class.
+    /// Which static DFU codec variant is active for `(owner, name)` under the settled Mixin plan:
+    /// `None` when hidden/counted, `Some(false)` for vanilla, `Some(true)` for pinned Fabric API
+    /// `Ingredient.CODEC`.
+    pub(super) fn static_dfu_codec_fabric_variant(
+        &mut self,
+        owner: &str,
+        name: &str,
+    ) -> Option<bool> {
+        if owner == horizon_native_java::fabric_ingredient_codec::INGREDIENT && name == "CODEC" {
+            return match self.backend.host().ingredient_dfu_codec() {
+                horizon_native_java::clinit_hooks::IngredientCodec::Vanilla => Some(false),
+                horizon_native_java::clinit_hooks::IngredientCodec::FabricApi => Some(true),
+                horizon_native_java::clinit_hooks::IngredientCodec::Counted => None,
+            };
+        }
+        (!self.backend.host().clinit_hooked(owner)).then_some(false)
+    }
+
+    /// Whether `decaf.rt.DfuCodecs.isAvailable(owner, name)` (or `isFabricIngredientAvailable`)
+    /// reports the exact DFU/shim codec can be materialized in this JVM/session without
+    /// initializing any shim class.
     fn is_dfu_codec_available(
         &mut self,
         env: &mut JNIEnv,
         owner: &str,
         name: &str,
     ) -> Result<bool, Fail> {
-        // A class the selected Mixin plan targets may not store vanilla's
-        // codec (horizon-native-java clinit_hooks.rs): never build it.
-        if self.backend.host().clinit_hooked(owner) {
+        let Some(fabric_ingredient) = self.static_dfu_codec_fabric_variant(owner, name) else {
             return Ok(false);
+        };
+        if fabric_ingredient {
+            if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+                return Ok(false);
+            }
+            return Ok(env
+                .call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "isFabricIngredientAvailable",
+                    "()Z",
+                    &[],
+                )?
+                .z()?);
         }
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
@@ -5034,9 +5076,25 @@ impl State {
     /// Whether `handle` is an exact parent-loader DFU static `final` `Codec` constant that
     /// `decaf.rt.DfuCodecs.build` can materialize identically to MC 26.3 / DFU in this session.
     fn is_exact_dfu_codec(&mut self, env: &mut JNIEnv, handle: &HostRef) -> Result<bool, Fail> {
+        if hotspot_api::is_fabric_ingredient_codec(handle) {
+            return Ok(self.backend.host().ingredient_dfu_codec()
+                == horizon_native_java::clinit_hooks::IngredientCodec::FabricApi
+                && self.is_dfu_codec_available(
+                    env,
+                    horizon_native_java::fabric_ingredient_codec::INGREDIENT,
+                    "CODEC",
+                )?);
+        }
         let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
             return Ok(false);
         };
+        if owner == horizon_native_java::fabric_ingredient_codec::INGREDIENT
+            && name == "CODEC"
+            && self.backend.host().ingredient_dfu_codec()
+                != horizon_native_java::clinit_hooks::IngredientCodec::Vanilla
+        {
+            return Ok(false);
+        }
         let allowed = matches!(
             (owner.as_str(), name.as_str()),
             ("net/minecraft/resources/Identifier", "CODEC")
@@ -5065,7 +5123,14 @@ impl State {
                 )
                 | (
                     "net/minecraft/util/ExtraCodecs",
-                    "NON_NEGATIVE_INT" | "POSITIVE_INT"
+                    "JSON"
+                        | "VECTOR3F"
+                        | "NON_NEGATIVE_INT"
+                        | "POSITIVE_INT"
+                        | "POSITIVE_FLOAT"
+                        | "NON_NEGATIVE_FLOAT"
+                        | "PATTERN"
+                        | "NON_EMPTY_STRING"
                 )
                 | (
                     "com/mojang/serialization/Codec",
@@ -6656,39 +6721,71 @@ impl State {
                 }
             }
             HostKind::DfuCodec | HostKind::OpaqueCodec => {
-                let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
-                    return Ok(None);
-                };
-                if self.backend.host().clinit_hooked(&owner) {
-                    return Ok(None);
-                }
-                if let Some(cached) = self.dfu_static_codecs.get(&(owner.clone(), name.clone())) {
-                    return Ok(Some(env.new_local_ref(cached.as_obj())?));
-                }
-                if owner == "net/minecraft/world/item/crafting/Ingredient" && name == "CODEC" {
+                if hotspot_api::is_fabric_ingredient_codec(handle) {
+                    if self.backend.host().ingredient_dfu_codec()
+                        != horizon_native_java::clinit_hooks::IngredientCodec::FabricApi
+                        || !self.facts.pinned_fabric_surface()
+                        || !self.routes.uses_facts(&self.facts)
+                    {
+                        return Ok(None);
+                    }
+                    let key = (
+                        horizon_native_java::fabric_ingredient_codec::INGREDIENT.to_owned(),
+                        "CODEC".to_owned(),
+                        true,
+                    );
+                    if let Some(cached) = self.dfu_static_codecs.get(&key) {
+                        return Ok(Some(env.new_local_ref(cached.as_obj())?));
+                    }
                     self.require_initialized("net/minecraft/core/registries/codec/HolderSetCodec")?;
+                    let res = self.upcall(env, Upcall::BuildFabricIngredientCodec, &[]);
+                    let obj = match res? {
+                        Answer::Object(o) => o,
+                        Answer::Long(_) => return Err(Fail::Jni),
+                    };
+                    if !obj.is_null() {
+                        let global = env.new_global_ref(&obj)?;
+                        self.dfu_static_codecs.insert(key, global);
+                    }
+                    obj
+                } else {
+                    let Some((owner, name)) = hotspot_api::dfu_codec_static_constant(handle) else {
+                        return Ok(None);
+                    };
+                    if self.backend.host().clinit_hooked(&owner) {
+                        return Ok(None);
+                    }
+                    let key = (owner.clone(), name.clone(), false);
+                    if let Some(cached) = self.dfu_static_codecs.get(&key) {
+                        return Ok(Some(env.new_local_ref(cached.as_obj())?));
+                    }
+                    if owner == "net/minecraft/world/item/crafting/Ingredient" && name == "CODEC" {
+                        self.require_initialized(
+                            "net/minecraft/core/registries/codec/HolderSetCodec",
+                        )?;
+                    }
+                    let j_owner = env.new_string(&owner)?;
+                    let j_name = env.new_string(&name)?;
+                    let res = self.upcall(
+                        env,
+                        Upcall::BuildDfuCodec,
+                        &[
+                            JValue::Object(&j_owner).as_jni(),
+                            JValue::Object(&j_name).as_jni(),
+                        ],
+                    );
+                    env.delete_local_ref(j_owner)?;
+                    env.delete_local_ref(j_name)?;
+                    let obj = match res? {
+                        Answer::Object(o) => o,
+                        Answer::Long(_) => return Err(Fail::Jni),
+                    };
+                    if !obj.is_null() {
+                        let global = env.new_global_ref(&obj)?;
+                        self.dfu_static_codecs.insert(key, global);
+                    }
+                    obj
                 }
-                let j_owner = env.new_string(&owner)?;
-                let j_name = env.new_string(&name)?;
-                let res = self.upcall(
-                    env,
-                    Upcall::BuildDfuCodec,
-                    &[
-                        JValue::Object(&j_owner).as_jni(),
-                        JValue::Object(&j_name).as_jni(),
-                    ],
-                );
-                env.delete_local_ref(j_owner)?;
-                env.delete_local_ref(j_name)?;
-                let obj = match res? {
-                    Answer::Object(o) => o,
-                    Answer::Long(_) => return Err(Fail::Jni),
-                };
-                if !obj.is_null() {
-                    let global = env.new_global_ref(&obj)?;
-                    self.dfu_static_codecs.insert((owner, name), global);
-                }
-                obj
             }
             HostKind::JarObject
                 if handle
@@ -7011,8 +7108,15 @@ impl State {
                 return Ok(result);
             }
         }
-        if route.dfu_static_codec {
-            let key = (route.member.owner.clone(), route.member.name.clone());
+        if route.dfu_static_codec
+            && let Some(fabric_ingredient) =
+                self.static_dfu_codec_fabric_variant(&route.member.owner, &route.member.name)
+        {
+            let key = (
+                route.member.owner.clone(),
+                route.member.name.clone(),
+                fabric_ingredient,
+            );
             if let Some(cached) = self.dfu_static_codecs.get(&key) {
                 return Ok(Produced::GlobalObject(env.new_local_ref(cached.as_obj())?));
             }
@@ -7020,6 +7124,7 @@ impl State {
                 return Ok(Produced::DfuStaticCodec {
                     owner: key.0,
                     name: key.1,
+                    fabric_ingredient,
                 });
             }
         }
@@ -7528,6 +7633,7 @@ enum Upcall {
     CustomArrayIter,
     CustomObjectIter,
     BuildDfuCodec,
+    BuildFabricIngredientCodec,
     JarRoots,
 }
 
@@ -7626,6 +7732,11 @@ impl Upcall {
                 "decaf/rt/DfuCodecs",
                 "build",
                 "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+            ),
+            Self::BuildFabricIngredientCodec => (
+                "decaf/rt/DfuCodecs",
+                "buildFabricIngredient",
+                "()Ljava/lang/Object;",
             ),
         }
     }
@@ -8649,6 +8760,7 @@ pub(crate) enum Produced<'l> {
     DfuStaticCodec {
         owner: String,
         name: String,
+        fabric_ingredient: bool,
     },
     /// JVM-side DFU codec factory call to run via `DfuCodecs` with the bridge lock released.
     DfuCodecCall(DfuCodecCallOp<'l>),
@@ -9091,6 +9203,34 @@ impl<'l> DfuCodecCallOp<'l> {
                     "nonEmptyList",
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                     &[JValue::Object(list_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::CompactListCodec => {
+                let [element_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ExtraCodecs.compactListCodec expects 1 object arg".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "compactListCodec",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec)],
+                )?
+                .l()?
+            }
+            DfuCodecCall::CompactListCodecPair => {
+                let [element_codec, list_codec] = self.objs.as_slice() else {
+                    return Err(Fail::Refuse(
+                        "ExtraCodecs.compactListCodec expects 2 object args".into(),
+                    ));
+                };
+                env.call_static_method(
+                    "decaf/rt/DfuCodecs",
+                    "compactListCodecPair",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(element_codec), JValue::Object(list_codec)],
                 )?
                 .l()?
             }
@@ -9919,28 +10059,46 @@ fn native_object<'l>(
                     }
                 };
             }
-            Ok(Produced::DfuStaticCodec { owner, name }) => {
+            Ok(Produced::DfuStaticCodec {
+                owner,
+                name,
+                fabric_ingredient,
+            }) => {
                 let built = (|| -> Result<JObject<'l>, Fail> {
-                    let j_owner = env.new_string(&owner)?;
-                    let j_name = env.new_string(&name)?;
-                    let obj = env
-                        .call_static_method(
+                    let obj = if fabric_ingredient {
+                        env.call_static_method(
                             "decaf/rt/DfuCodecs",
-                            "build",
-                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
-                            &[JValue::Object(&j_owner), JValue::Object(&j_name)],
+                            "buildFabricIngredient",
+                            "()Ljava/lang/Object;",
+                            &[],
                         )?
-                        .l()?;
-                    env.delete_local_ref(j_owner)?;
-                    env.delete_local_ref(j_name)?;
+                        .l()?
+                    } else {
+                        let j_owner = env.new_string(&owner)?;
+                        let j_name = env.new_string(&name)?;
+                        let o = env
+                            .call_static_method(
+                                "decaf/rt/DfuCodecs",
+                                "build",
+                                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+                                &[JValue::Object(&j_owner), JValue::Object(&j_name)],
+                            )?
+                            .l()?;
+                        env.delete_local_ref(j_owner)?;
+                        env.delete_local_ref(j_name)?;
+                        o
+                    };
                     if obj.is_null() {
                         return Err(Fail::Refuse(format!(
-                            "DfuCodecs.build({owner}, {name}) returned null"
+                            "DfuCodecs.build({owner}, {name}, fabric={fabric_ingredient}) returned null"
                         )));
                     }
                     let global = env.new_global_ref(&obj)?;
                     let canonical = with_active_state(|s| {
-                        let entry = s.dfu_static_codecs.entry((owner, name)).or_insert(global);
+                        let entry = s
+                            .dfu_static_codecs
+                            .entry((owner, name, fabric_ingredient))
+                            .or_insert(global);
                         Ok(env.new_local_ref(entry.as_obj())?)
                     })?;
                     env.delete_local_ref(obj)?;
@@ -10785,6 +10943,21 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "pinned only for static final field BlockPos.STREAM_CODEC (verified via is_strongly_reachable_handle)",
         ),
         why: "anonymous StreamCodec verified via EnclosingMethod on 70d9b323f/{fabric,neoforge}/shims.jar; super=Object, 0 non-shim defaults",
+    },
+    ExactShimEntry {
+        class: horizon_native_java::fabric_ingredient_codec::CUSTOM_INGREDIENT_STREAM_CODEC,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final Ingredient.CONTENTS_STREAM_CODEC under proven Fabric API IngredientMixin",
+        ),
+        why: "Fabric fdcd7c055 only; super=Object, implements only StreamCodec (game shim, 0 non-shim defaults), inherits Object identity equals/hashCode/toString",
+    },
+    ExactShimEntry {
+        class:
+            horizon_native_java::fabric_ingredient_codec::OPTIONAL_CUSTOM_INGREDIENT_STREAM_CODEC,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "pinned only for static final Ingredient.OPTIONAL_CONTENTS_STREAM_CODEC under proven Fabric API IngredientMixin",
+        ),
+        why: "Fabric fdcd7c055 only; super=Object, implements only StreamCodec (game shim, 0 non-shim defaults), inherits Object identity equals/hashCode/toString",
     },
     ExactShimEntry {
         class: "net/minecraft/network/codec/StreamCodec$1",

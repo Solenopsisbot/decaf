@@ -1753,6 +1753,8 @@ const STREAM_CODEC_CLASSES: &[&str] = &[
     "net/minecraft/world/item/ItemStack$2",
     "net/minecraft/core/UUIDUtil$1",
     "net/minecraft/core/BlockPos$1",
+    crate::runtime::fabric_ingredient_codec::CUSTOM_INGREDIENT_STREAM_CODEC,
+    crate::runtime::fabric_ingredient_codec::OPTIONAL_CUSTOM_INGREDIENT_STREAM_CODEC,
 ];
 
 fn owns(class: &str) -> bool {

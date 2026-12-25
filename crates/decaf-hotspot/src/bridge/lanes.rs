@@ -302,15 +302,27 @@ macro_rules! lane {
                         if recv != 0 {
                             return Err(Fail::Refuse("static field route has a receiver".into()));
                         }
-                        let key = (route.member.owner.clone(), route.member.name.clone());
-                        if let Some(cached) = s.dfu_static_codecs.get(&key) {
-                            return Ok(Produced::GlobalObject(env.new_local_ref(cached.as_obj())?));
-                        }
-                        if s.is_dfu_codec_available(env, &key.0, &key.1)? {
-                            return Ok(Produced::DfuStaticCodec {
-                                owner: key.0,
-                                name: key.1,
-                            });
+                        if let Some(fabric_ingredient) = s.static_dfu_codec_fabric_variant(
+                            &route.member.owner,
+                            &route.member.name,
+                        ) {
+                            let key = (
+                                route.member.owner.clone(),
+                                route.member.name.clone(),
+                                fabric_ingredient,
+                            );
+                            if let Some(cached) = s.dfu_static_codecs.get(&key) {
+                                return Ok(Produced::GlobalObject(
+                                    env.new_local_ref(cached.as_obj())?,
+                                ));
+                            }
+                            if s.is_dfu_codec_available(env, &key.0, &key.1)? {
+                                return Ok(Produced::DfuStaticCodec {
+                                    owner: key.0,
+                                    name: key.1,
+                                    fabric_ingredient,
+                                });
+                            }
                         }
                     }
                     if let Some(dfu_call) = route.dfu_codec_call {
