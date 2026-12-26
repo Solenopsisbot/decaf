@@ -815,6 +815,16 @@ impl<H: Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // A member of an unknown list reached through a method reference or
+        // another model, past `dispatch_unknown_arguments` (#745).
+        if self.host.has_unknown_contents()
+            && matches!(op, 0xb6 | 0xb9)
+            && let Some(receiver) = receiver
+            && !self.resolves_to_jar_body(r, op, Some(receiver))
+            && let Some(answer) = self.unknown_contents_member(r, receiver, args)?
+        {
+            return Ok(Some(answer));
+        }
         if !self.has_any_uncertain_collection() {
             return Ok(None);
         }

@@ -298,6 +298,7 @@ mod scanner_model;
 pub mod screen_models;
 mod server_values;
 mod tool_material;
+mod unknown_contents;
 mod unknown_observation;
 mod vanilla_entity_data_pool;
 mod vanilla_registry_captures;
@@ -3528,6 +3529,26 @@ pub trait Host {
     /// Conservatively mark every host collection when a bounded reachability
     /// walk cannot prove that the remaining graph is unreachable.
     fn mark_all_host_collections_uncertain(&mut self) {}
+
+    /// Give the list `marker`, built by a counted copy constructor, unknown
+    /// contents produced by `call` (#745).
+    fn hold_unknown_contents(&mut self, _marker: &str, _call: MethodRef) {}
+
+    /// The call that produced the unknown contents `marker` reads, if any.
+    fn unknown_contents(&self, _marker: &str) -> Option<MethodRef> {
+        None
+    }
+
+    fn has_unknown_contents(&self) -> bool {
+        false
+    }
+
+    /// `clear()` makes such a list exactly empty.
+    fn clear_unknown_contents_of(&mut self, _marker: &str) {}
+
+    /// An element was appended to unknown contents.
+    fn note_unknown_append(&mut self, _marker: &str) {}
+
     fn reachability_epoch(&self) -> u64 {
         0
     }
@@ -4752,6 +4773,9 @@ pub struct StdHost {
     /// Collections tainted by a counted host fallback (`#598`), checked on
     /// every subsequent host or runtime read.
     uncertain_collections: BTreeSet<String>,
+    /// Lists a counted copy constructor built, each with the call that
+    /// produced their contents (#745, `unknown_contents.rs`).
+    unknown_contents: BTreeMap<String, MethodRef>,
     saturated_generation: Option<u64>,
     /// `subList` copies and where they sit in their parents.
     sub_lists: BTreeMap<String, mod_count::SubListLink>,
@@ -5188,6 +5212,7 @@ impl StdHost {
             iterator_guards: BTreeMap::new(),
             mod_stamps: BTreeMap::new(),
             uncertain_collections: BTreeSet::new(),
+            unknown_contents: BTreeMap::new(),
             saturated_generation: None,
             sub_lists: BTreeMap::new(),
             list_iterators: BTreeMap::new(),
@@ -6703,7 +6728,7 @@ impl StdHost {
         receiver: &Value,
     ) -> Result<std::borrow::Cow<'_, [Value]>, NativeError> {
         self.collection_contents(receiver)
-            .ok_or_else(|| host_call_context(self, not_a_collection(receiver)))
+            .ok_or_else(|| host_call_context(self, unknown_contents::unreadable(self, receiver)))
     }
 
     /// The defaults object chained from a `Properties` receiver, if any.
@@ -10446,6 +10471,29 @@ impl Host for StdHost {
 
     fn has_uncertain_collections(&self) -> bool {
         !self.uncertain_collections.is_empty()
+    }
+
+    fn hold_unknown_contents(&mut self, marker: &str, call: MethodRef) {
+        self.unknown_contents.insert(marker.to_owned(), call);
+    }
+
+    fn unknown_contents(&self, marker: &str) -> Option<MethodRef> {
+        self.unknown_contents_root(marker).map(|(_, call)| call)
+    }
+
+    fn has_unknown_contents(&self) -> bool {
+        !self.unknown_contents.is_empty()
+    }
+
+    fn clear_unknown_contents_of(&mut self, marker: &str) {
+        self.clear_unknown_contents(marker);
+    }
+
+    fn note_unknown_append(&mut self, marker: &str) {
+        if let Some((target, _)) = self.unknown_contents_root(marker) {
+            let stamp = self.mod_stamp(&target).bumped(false);
+            self.store_mod_stamp(&target, stamp);
+        }
     }
 
     fn is_host_collection_uncertain(&self, marker: &str) -> bool {
@@ -20945,7 +20993,7 @@ fn host_collection_values(host: &StdHost, value: &Value) -> Result<Vec<Value>, N
 /// (`Stream`, Gson) that do not know the concrete host type.
 fn runtime_collection_values<H: Host>(host: &H, value: &Value) -> Result<Vec<Value>, NativeError> {
     host.mutable_collection_values(value)
-        .ok_or_else(|| not_a_collection(value))
+        .ok_or_else(|| unknown_contents::unreadable(host, value))
 }
 
 /// Name the host call a bad collection operand reached, so a null operand
@@ -21014,7 +21062,7 @@ impl CollectionShape {
         }
         let values = host
             .mutable_collection_values(value)
-            .ok_or_else(|| not_a_collection(value))?;
+            .ok_or_else(|| unknown_contents::unreadable(host, value))?;
         let class = marker.split_once('#').map(|(class, _)| class);
         let is_map = owner_is_map
             || class.is_some_and(|class| {
@@ -32247,7 +32295,10 @@ impl<H: Host> Runtime<'_, H> {
         stack: &mut Vec<Value>,
     ) -> Result<bool, NativeError> {
         let opaque_argument = args.iter().any(is_unknown_value);
+        // Lists a counted copy constructor built (#745).
+        let unknown_contents = self.host.has_unknown_contents();
         if !opaque_argument
+            && !unknown_contents
             && (!unknown_observation::observes(r) || !self.host.has_unknown_values())
         {
             return Ok(false);
@@ -32270,6 +32321,20 @@ impl<H: Host> Runtime<'_, H> {
                 })
         {
             return Ok(false);
+        }
+        if unknown_contents {
+            let answer = match receiver {
+                Some(receiver) if self.unknown_contents_of(receiver).is_some() => {
+                    self.unknown_contents_member(r, receiver, args)?
+                }
+                _ => self.unknown_contents_static(r, receiver, args)?,
+            };
+            if let Some(answer) = answer {
+                if return_desc(&r.descriptor) != "V" {
+                    stack.push(answer);
+                }
+                return Ok(true);
+            }
         }
         if opaque_argument {
             self.host.note_unknown_values();
@@ -32321,6 +32386,15 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         self.post_dispatch_counted_taint(r, false, true, receiver, args, &Value::Void);
+        // The counted copy constructor still has to leave a list behind: one
+        // with nothing to read would end its first use in an internal error.
+        if r.name == "<init>"
+            && is_list_owner(&r.owner)
+            && let Some(key) = receiver.and_then(jar_object::object_key)
+            && let Some(call) = args.iter().find_map(unknown_value_call)
+        {
+            self.host.hold_unknown_contents(key, call);
+        }
         if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 unknown_value(r)

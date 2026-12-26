@@ -599,6 +599,9 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn java_equals(&mut self, a: &Value, b: &Value) -> Result<bool, NativeError> {
         crate::unknown_observation::value(&*self.host, a)?;
         crate::unknown_observation::value(&*self.host, b)?;
+        if let Some(equal) = self.unknown_contents_equals(a, b)? {
+            return Ok(equal);
+        }
         if self.has_any_uncertain_collection() && self.count_uncertain_equals(a, b)? {
             return Ok(false);
         }
