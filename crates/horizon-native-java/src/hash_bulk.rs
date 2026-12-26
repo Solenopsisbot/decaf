@@ -159,6 +159,9 @@ impl<H: Host> Runtime<'_, H> {
         element: &Value,
     ) -> Result<Option<bool>, NativeError> {
         let Some(kind) = self.hash_table_kind(collection) else {
+            if let Some(answer) = self.value_set_contains(collection, element) {
+                return answer;
+            }
             return self.argument_contains(collection, element);
         };
         let Some(marker) = expect_ref(collection).cloned() else {
@@ -179,7 +182,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// `m.get(key)` on another map, for `AbstractMap.equals`.
-    fn other_map_get(
+    pub(crate) fn other_map_get(
         &mut self,
         map: &Value,
         key: &Value,
@@ -196,6 +199,9 @@ impl<H: Host> Runtime<'_, H> {
                 Lookup::Absent => Some((false, Value::Ref(None))),
                 Lookup::Unknown => None,
             });
+        }
+        if let Some(found) = self.value_map_get(map, key)? {
+            return Ok(found);
         }
         if !self.pure_equality(key) || !entries.iter().step_by(2).all(|k| self.pure_equality(k)) {
             return Ok(None);

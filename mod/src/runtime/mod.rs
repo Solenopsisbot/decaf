@@ -357,6 +357,7 @@ mod tim_sort;
 mod tree_map;
 mod type_switch;
 mod value_class;
+mod value_keys;
 mod vanilla_block_items;
 mod vanilla_block_shapes;
 mod vanilla_block_state_definers;
@@ -3374,6 +3375,18 @@ pub trait Host {
     /// `None` when the host keeps no list for it directly (a view, another
     /// host).
     fn collection_generation(&self, _marker: &str) -> Option<u64> {
+        None
+    }
+
+    /// An index of the list `marker`'s keys (`value_keys.rs`), of entry
+    /// width `step`, is in step with it now.
+    fn index_collection_keys(&mut self, _marker: &str, _step: usize) {}
+
+    /// The indexed keys that never left the list since, once one was removed.
+    fn stayed_collection_keys(
+        &mut self,
+        _marker: &str,
+    ) -> Option<std::collections::HashSet<String>> {
         None
     }
 
@@ -10298,6 +10311,20 @@ impl Host for StdHost {
     fn collection_generation(&self, marker: &str) -> Option<u64> {
         let marker = self.direct_collection(marker)?;
         Some(self.mutable_collections.generation(marker))
+    }
+
+    fn index_collection_keys(&mut self, marker: &str, step: usize) {
+        if let Some(marker) = self.direct_collection(marker).map(str::to_owned) {
+            self.mutable_collections.index_keys(&marker, step);
+        }
+    }
+
+    fn stayed_collection_keys(
+        &mut self,
+        marker: &str,
+    ) -> Option<std::collections::HashSet<String>> {
+        let marker = self.direct_collection(marker)?.to_owned();
+        self.mutable_collections.stayed_keys(&marker)
     }
 
     fn next_identity_run(&mut self) -> u64 {
@@ -40444,6 +40471,11 @@ impl<H: Host> Runtime<'_, H> {
         if self.uncertain_reachable(receiver, r).is_some()
             || self.uncertain_reachable(other, r).is_some()
         {
+            return None;
+        }
+        // A `ConcurrentHashMap`'s key set checks both ways round
+        // (`value_keys.rs`).
+        if self.host.is_chm_set(receiver) && self.holds_value_keys(receiver) {
             return None;
         }
         Some(

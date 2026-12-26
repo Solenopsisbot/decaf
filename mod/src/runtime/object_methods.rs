@@ -123,7 +123,7 @@ fn keeps_object_members(owner: &str) -> bool {
 /// A generated record member's `invokedynamic` index: javac compiles a
 /// record's implicit `equals`/`hashCode`/`toString` to `aload_0 [aload_1]
 /// invokedynamic #i 0 0 <return>`, with `ObjectMethods.bootstrap` behind `#i`.
-fn generated_record_site(file: &ClassFile, name: &str, descriptor: &str) -> Option<u16> {
+pub(crate) fn generated_record_site(file: &ClassFile, name: &str, descriptor: &str) -> Option<u16> {
     let code = file.method(name, descriptor)?.code.as_deref()?;
     let rest = code.strip_prefix(&[0x2a])?;
     let rest = rest.strip_prefix(&[0x2b]).unwrap_or(rest);
@@ -284,7 +284,7 @@ impl<H: Host> Runtime<'_, H> {
     }
 
     /// A record field's value, read as the bootstrap's getter handle reads it.
-    fn record_field(&self, receiver: &Value, field: &MethodRef) -> Value {
+    pub(crate) fn record_field(&self, receiver: &Value, field: &MethodRef) -> Value {
         instance_field_key(receiver, field)
             .and_then(|key| self.fields.get(&key).cloned())
             .unwrap_or_else(|| Value::default_for(&field.descriptor))

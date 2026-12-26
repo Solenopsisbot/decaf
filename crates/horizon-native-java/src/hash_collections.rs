@@ -547,6 +547,9 @@ impl<H: Host> Runtime<'_, H> {
             }
             return Ok(Lookup::Found(key.clone()));
         };
+        if let Some(rule) = table.foreign {
+            return self.value_table_lookup(table, rule, key, hash, displaced_misses);
+        }
         if table.lookups_unknown() && !self.pure_equality(key) {
             return Ok(Lookup::Unknown);
         }
@@ -680,6 +683,14 @@ impl<H: Host> Runtime<'_, H> {
             if tainted_argument && self.shows_argument_order(r) {
                 return self.count_and_continue(r);
             }
+            // The maps and sets that are no `HashMap` (`value_keys.rs`).
+            let counted = self.host.counted_unknown_calls();
+            if let Some(answer) = self.value_keyed_call(r, opcode, receiver, args)? {
+                return Ok(Some(answer));
+            }
+            if self.host.counted_unknown_calls() > counted {
+                return Ok(None);
+            }
             return self.snapshot_set_contains(r, opcode, receiver, args);
         };
         let Some(receiver) = receiver else {
@@ -687,7 +698,21 @@ impl<H: Host> Runtime<'_, H> {
         };
         let is_concurrent_hash_map = self.host_collection_class(receiver).as_deref()
             == Some("java/util/concurrent/ConcurrentHashMap");
-        if is_concurrent_hash_map && concurrent_map_rejects_null(r, args) {
+        // A key set of a `ConcurrentHashMap` hands its element to the map.
+        let null_member = matches!(r.name.as_str(), "add" | "contains" | "remove")
+            && matches!(args, [Value::Ref(None)])
+            && self.host.is_chm_set(receiver);
+        // Its copy constructor `putAll`s, which takes no `null`.
+        let null_copied = r.name == "<init>"
+            && r.owner == "java/util/concurrent/ConcurrentHashMap"
+            && r.descriptor == "(Ljava/util/Map;)V"
+            && matches!(args, [source]
+                if self.host_collection_kind(source) == Some(object_methods::CollectionKind::Map)
+                    && self.collection_elements(source)?.contains(&Value::Ref(None)));
+        if null_member
+            || null_copied
+            || is_concurrent_hash_map && concurrent_map_rejects_null(r, args)
+        {
             return Err(NativeError::UncaughtException {
                 class: "java/lang/NullPointerException".into(),
                 message: None,
@@ -1308,7 +1333,8 @@ impl<H: Host> Runtime<'_, H> {
         table: &HashTable,
         key: &Value,
     ) -> Result<Lookup, NativeError> {
-        if !table.allocated() {
+        // Only `HashMap.getNode` hashes nothing while it has no table.
+        if !table.allocated() && table.foreign.is_none() {
             return Ok(Lookup::Absent);
         }
         let hash = self.java_hash(key)?;

@@ -111,6 +111,9 @@ pub struct HashTable {
     pub(crate) linked_order: Vec<String>,
     /// Filled from a source whose order was unknown.
     pub(crate) tainted: bool,
+    /// The rule of a collection that is no `HashMap`, whose keys this table
+    /// only indexes (`value_keys.rs`): its list keeps its own order.
+    pub(crate) foreign: Option<crate::value_keys::KeyRule>,
     /// Every node by marker, with its spread hash (`None`: unplaced), so
     /// `contains`/`stored_hash`/`remove`/`refresh` reach a node in its bin
     /// without walking the table (#203).
@@ -158,6 +161,7 @@ impl HashTable {
             access_order: false,
             linked_order: Vec::new(),
             tainted: false,
+            foreign: None,
             index: HashMap::new(),
             synced: None,
             version: 0,
@@ -355,6 +359,10 @@ impl HashTable {
 
     /// `treeifyBin`: a table below 64 bins resizes instead.
     fn treeify_bin(&mut self) -> Result<(), NativeError> {
+        // An index of another collection's keys has no tree to model.
+        if self.foreign.is_some() {
+            return Ok(());
+        }
         if self.bins.len() < MIN_TREEIFY_CAPACITY {
             self.resize()?;
         } else {

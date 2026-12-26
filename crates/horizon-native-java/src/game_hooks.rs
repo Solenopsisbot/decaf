@@ -1361,6 +1361,17 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.collection_generation(marker)
     }
 
+    fn index_collection_keys(&mut self, marker: &str, step: usize) {
+        self.inner.index_collection_keys(marker, step)
+    }
+
+    fn stayed_collection_keys(
+        &mut self,
+        marker: &str,
+    ) -> Option<std::collections::HashSet<String>> {
+        self.inner.stayed_collection_keys(marker)
+    }
+
     fn next_identity_run(&mut self) -> u64 {
         self.inner.next_identity_run()
     }

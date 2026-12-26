@@ -1,0 +1,34 @@
+concurrentLookups	s hA e(A,S);null hB e(B,S);null hC;true hA e(A,S);s hA e(A,S);true v(w,s);s[p] hA e(A,S);p[S] hA e(A,S);p hA e(A,S);null hB;true[n] hA e(A,S) v(o,r);true0 hA e(A,S) v(x,n);null hB;s0 hA e(A,S);null hA;false hA;null hA;
+hashtableLookups	s hA e(S,A);null hB e(S,B);null hC;true hA e(S,A);s hA e(S,A);true v(s,w);s[p] hA e(S,A);p[S] hA e(S,A);p hA e(S,A);null hB;true[n] hA e(S,A) v(r,o);true0 hA e(S,A) v(n,x);null hB;s0 hA e(S,A);null hA;false hA;null hA;
+weakLookups	s hA e(A,S);null hB e(B,S);null hC;true hA e(A,S);s hA e(A,S);true v(w,s);s[p] hA e(A,S);p[S] hA e(A,S);p hA e(A,S) hA e(A,S);null hB hB;true[n] hA e(A,S) v(r,o) hA e(A,S);true0 hA e(A,S) v(n,x) hA e(A,S);null hB;s0 hA e(A,S);null hA;false hA;null hA;
+sameObjects	s hS;true hS;s hS;true hS;true hS;s hS e(S,S);true hS e(S,S);s hS e(S,S);true hS e(S,S) v(s,s);true hS e(S,S) v(s,s);s hS;true hS;s hS;true hS hS;true hS hS;
+concurrentComputes	s hA e(A,S);gAs hA e(A,S);iAgAs hA e(A,S);miAgAsj hA e(A,S);null hB e(B,S);null hB e(B,S) e(B,S);null0 hA e(A,S);new hA;new hA e(A,A);c hA;d hB;cd2 hA e(A,A) hBb e(Bb,B);
+hashtableComputes	s hA e(S,A);gAs hA e(S,A);iAgAs hA e(S,A);miAgAsj hA e(S,A);null hB e(S,B);null hB e(S,B);null0 hA e(S,A);new hA;new hA e(A,A);c hA;d hB;cd2 hA e(A,A) hBb e(B,Bb);
+weakComputes	s hA e(A,S);gAs hA e(A,S) hA e(A,S);iAgAs hA e(A,S) hA e(A,S);miAgAsj hA e(A,S) hA e(A,S);null hB e(B,S);null hB e(B,S);null0 hA e(A,S) hA e(A,S);new hA hA;new hA e(A,A);c hA hA;d hB hB;cd2 hA e(A,A) hBb e(Bb,B);
+views	true hA e(A,S);false hB e(B,S);true hA e(A,S) v(x,s);false hB;true hA e(A,S);true hA e(S,A);false hB e(S,B);true hA e(S,A) v(s,x);false hB;true hA e(S,A);true hA e(A,S);false hB e(B,S);true hA e(A,S) hA e(A,S) e(S,A) v(s,x);false hB;true hA e(A,S);
+mapsEqual	true hS e(S,A) v(o,s) hA e(A,S) v(o,s);true hA e(A,S) v(o,s);false ;[S][s] hS;[z] hA e(A,S);z hS hA e(A,S);true hS e(S,A) v(s,o);true hA e(S,A) v(o,s);false ;[S][s] hS;[z] hA e(S,A);z hS hA e(A,S);true hS e(S,A) v(s,o);true hA e(A,S) v(o,s);false ;[S][s] hS;[z] hA e(A,S);z hS hA e(A,S);
+copies	1 hS hT hA e(A,S);1 hS hT hA e(S,A);1 hS hT hA e(A,S);2 e(T,S) e(A,S);
+copyOnWriteSets	false e(A,S);true e(A,S);false e(B,S);true e(C,S);true0 e(A,S);true1 e(D,B);true e(E,B);true0 e(B,F);true ;true e(S,A);true hA e(A,S);false1 e(A,A);true0 ;
+setsFromHashMaps	false hA e(A,S);true hA e(A,S);false hB e(B,S);false hC;true0 hA e(A,S);true1 hB hD e(D,B);true hE e(E,B);true0 e(B,F);true ;true hS e(S,A);true hA e(A,S);false1 e(A,A);true0 ;false hA e(A,S);true hA e(A,S);false hB e(B,S);false hC;true0 hA e(A,S);true1 hB hD e(D,B);true hE e(E,B);true0 e(B,F);true ;true hS e(S,A);true hA e(A,S);false1 e(A,A);true0 ;
+setsFromConcurrentMaps	false hA e(A,S);true hA e(A,S);false hB e(B,S);false hC;true0 hA e(A,S);true1 hB hD e(D,B);true hE e(E,B);true0 hF e(F,B);true ;true hS e(S,A) hA e(A,S);true hA e(A,S);false1 e(A,A);true0 hA;
+sameElement	false e(S,S);true e(S,S);true e(S,S);
+valueKeys	5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;5true51770;5true51770;5true51770;falsetrue1true0;falsetrue1true0;falsetrue1true0;
+bulkOfValues	true2truetrue1true0;truetruetrue2truetrue1true0;truetruetrue2truetrue1true0;truetruetrue2true1[b]
+subclass	4221false
+mutatedKeys	falsenullfalse1;falsenullfalse1;falsenullfalse1;
+nulls	NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;none ;NullPointerException:null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;1NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:null ;NullPointerException:Cannot invoke "Object.hashCode()" because "key" is null ;1
+exceptions	IllegalStateException:asked ;IllegalStateException:asked ;IllegalStateException:stored ;IllegalStateException:stored ;11
+sharedHash	2
+bigKeys	1
+backingMaps	2truetruefalse2;2truetruefalse2;
+ownArgument	falsetruetruefalse2true0;falsetruetruefalse2true0;falsetruetruefalse2true0;
+manyKeys	3 15null315null314null
+weakNullKey	nullnull4true1241
+wideHashKeys	1true1,np1,197,1n5,105 1true1,np1,197,1n5,105 1true1,np1,197,1n5,105 1true1,np1,197,1n5,105
+reinsertedKeys	btrueb0d2 btrueb0d2 btrueb0d2
+keysPutByReference	atruenullfalseabb0 atrueatrueabb0 atruenullfalseabb0 atrueatrueabb0
+identityHashedKeys	atruenullabnull1 atruenullabnull1 atrueaabb0 atruenullabnull1 truefalsetruetruefalse1true0truetrue0 truefalsefalsefalsetrue2true1truetrue1 truefalsefalsefalsetrue2true1truetrue1 truefalsefalsefalsetrue2true1truetrue1
+valuesWithTheirOwnEquals	truetruefalsetruetruetrue truetruefalsetruetruetrue truetruefalsetruetruetrue
+crowdedBin	abnullca2truetrue abnullca2truetrue abnullca2truetrue
+subclassedGet	0truefalseG;G;G;
+copiedNulls	npenpe1
