@@ -17335,4 +17335,34 @@ fn a_mods_mining_speed_is_measured_from_its_own_override() {
         "{text}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    if std::env::var_os("DECAF_ADVANCED_NETHERITE_JAR").is_some() {
+        // The installed Fabric access edit clears only ACC_FINAL on Item.getDescriptionId().
+        // Put each variant ahead of the untouched shim jar in a separate JVM.
+        let name = "net/minecraft/world/item/Item.class";
+        let mut jar = zip::ZipArchive::new(fs::File::open(dir.join("shims.jar")).unwrap()).unwrap();
+        let mut item = Vec::new();
+        std::io::Read::read_to_end(&mut jar.by_name(name).unwrap(), &mut item).unwrap();
+        let copy = work.join("check").join(name);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        assert_eq!(&item[14885..=14886], &[0, 0x11]);
+        item[14886] = 0x01;
+        fs::write(&copy, &item).unwrap();
+        let edited = check.output().unwrap();
+        assert!(
+            edited.status.success()
+                && String::from_utf8_lossy(&edited.stdout).contains("ok with the mod's jar"),
+            "{}",
+            String::from_utf8_lossy(&edited.stderr)
+        );
+        // An additional, valid ACC_SYNTHETIC edit must invalidate the proof.
+        item[14885] = 0x10;
+        fs::write(&copy, &item).unwrap();
+        let changed = check.output().unwrap();
+        let err = String::from_utf8_lossy(&changed.stderr);
+        assert!(
+            !changed.status.success() && err.contains("the game's item classes are not"),
+            "{err}"
+        );
+    }
 }

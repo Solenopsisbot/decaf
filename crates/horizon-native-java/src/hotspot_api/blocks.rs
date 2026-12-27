@@ -2589,16 +2589,20 @@ mod tests {
             assert!(!pair().finish(&mut host, &[facing.clone(), invalid]));
         }
         assert!(!plan(owner, &["LIT", "LIT"]).finish(&mut host, &[lit.clone(), lit.clone()]));
-        // 16 * 16 * 4 * 2^4 = 16384 states.
+        // 16 * 4 * 4 * 2^6 = 16384 states. Every slot is independently known.
         let too_many = [
             "HORIZONTAL_FACING",
-            "LEVEL",
+            "EGGS",
             "ROTATION_16",
+            "ATTACHED",
+            "BOTTOM",
             "LIT",
             "POWERED",
             "OPEN",
             "WATERLOGGED",
         ];
+        let mut control = StdHost::new();
+        assert!(plan(owner, &too_many[1..]).finish(&mut control, &too_many.map(property)[1..]));
         assert!(!plan(owner, &too_many).finish(&mut host, &too_many.map(property)));
         assert!(!host.block_state_properties.contains_key(owner));
         host.unknown_block_state_definitions
@@ -2818,8 +2822,8 @@ mod tests {
     fn verified_block_eager_bound_is_where_lazy_states_begin() {
         // 128 stays one complete graph; 160 and 256 (VillagersPlus' shapes) do not.
         for (fields, size, lazy) in [
-            (&["LEVEL", "HORIZONTAL_FACING", "LIT"][..], 128, false),
-            (&["LEVEL", "AGE_4", "LIT"][..], 160, true),
+            (&["ROTATION_16", "HORIZONTAL_FACING", "LIT"][..], 128, false),
+            (&["ROTATION_16", "FACING_HOPPER", "LIT"][..], 160, true),
             (
                 &[
                     "HORIZONTAL_FACING",

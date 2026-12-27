@@ -68,7 +68,11 @@ public final class MiningSpeeds {
     public static float measure(Object item, float base) throws Throwable {
         ModClassLoader loader = Driver.loader;
         if (loader == null) throw unfit("there is no mod class loader");
-        if (!Carriers.pinnedClass(shim(ITEM), "c92ba1c9508d8e7f130ee0fab146dfd5f88519cee1e6c19371d2ec1762041aa6")
+        // The installed Fabric access edit removes ACC_FINAL from getDescriptionId() only.
+        // Both complete files have the same speed and drop methods, including their route IDs.
+        Class<?> itemType = shim(ITEM);
+        if ((!Carriers.pinnedClass(itemType, "c92ba1c9508d8e7f130ee0fab146dfd5f88519cee1e6c19371d2ec1762041aa6")
+                && !Carriers.pinnedClass(itemType, "2fc16e0c4bf99591038a84900191732c3ae176e18b77cc1df1c8be06034236ee"))
                 || !Carriers.pinnedClass(shim(STACK), "27030696edff50dbf0e378040e2756b45ac3e3b9b09c79f3f3b2276840d9aa1e")
                 || !Carriers.pinnedClass(shim(STATE), "2791c794824fbbbc2a0b788758a62c17c423c54b2ee5ba76d40252d78e5e71b7")) {
             throw unfit("the game's item classes are not the ones the override was read against");
