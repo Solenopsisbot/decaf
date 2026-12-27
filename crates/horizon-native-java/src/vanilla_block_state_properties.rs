@@ -286,6 +286,18 @@ pub(crate) fn enum_value_to_string(enum_marker: &str) -> Option<String> {
     Some(constant.to_owned())
 }
 
+/// The serialized name of the `BlockStateProperties` field `field` and its values, in order.
+pub(crate) fn domain(
+    field: &str,
+) -> Option<(&'static str, std::str::Split<'static, &'static str>)> {
+    TABLE.lines().find_map(|line| {
+        let mut parts = line.split('|');
+        (parts.next()? == field).then_some(())?;
+        let (name, _kind, values) = (parts.next()?, parts.next()?, parts.next()?);
+        Some((name, values.trim_matches(['[', ']']).split(", ")))
+    })
+}
+
 /// Exact MC 26.3 `Property.toString()` for a `BlockStateProperties.<field>` constant:
 /// `MoreObjects.toStringHelper(this).add("name", name).add("clazz", clazz).add("values", values)`.
 pub(crate) fn property_to_string(field: &str) -> Option<String> {

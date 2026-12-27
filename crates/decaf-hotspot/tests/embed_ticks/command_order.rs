@@ -102,7 +102,7 @@ fn a_shared_path_keeps_the_callbacks_requirement_or_nothing_is_published() {
 }
 
 /// The node at `path` below the root, by its words.
-fn at<'t>(tree: &'t CommandTree, path: &str) -> Option<&'t TreeNode> {
+pub(super) fn at<'t>(tree: &'t CommandTree, path: &str) -> Option<&'t TreeNode> {
     path.split(' ').try_fold(&tree.nodes[0], |node, word| {
         node.children
             .iter()

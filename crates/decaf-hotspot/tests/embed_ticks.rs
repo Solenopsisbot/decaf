@@ -43,6 +43,10 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 #[path = "embed_ticks/command_order.rs"]
 mod command_order;
+#[path = "embed_ticks/command_run.rs"]
+mod command_run;
+#[path = "embed_ticks/kiwi_eval.rs"]
+mod kiwi_eval;
 #[path = "embed_ticks/lifecycle.rs"]
 mod lifecycle;
 

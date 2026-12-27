@@ -196,6 +196,9 @@ pub struct Selection {
     arrays_kept: BTreeSet<ArrayAccessor>,
     /// Nothing in the pack names `Bootstrap.bootStrap` ([`Self::prove_bootstrap`]).
     bootstrap_once: bool,
+    /// Nothing in the pack but Carpet itself can store `CommandSourceStack.silent` by name
+    /// ([`PackScan::source_silent_unstored`]). Unproved until a scan of the pack says so.
+    pub(crate) source_silent_unstored: bool,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
     /// Which graph Mixins and config plugins change no answer ([`Self::judge_graph`]).
@@ -576,12 +579,13 @@ impl Selection {
                     let reach = clinit_reach(target)?;
                     Some((
                         target.to_owned(),
-                        summary.keeps_declared_statics(lookup, &reach)
-                            || keeps_with_own_fields(
-                                &summary,
-                                statics_unshadowed(target, added_statics.as_deref()),
-                                &reach,
-                            ),
+                        crate::hotspot_api::blocks::declared_statics_kept(
+                            target, &summary, lookup, &reach,
+                        ) || keeps_with_own_fields(
+                            &summary,
+                            statics_unshadowed(target, added_statics.as_deref()),
+                            &reach,
+                        ),
                     ))
                 })
                 .collect();
@@ -639,6 +643,7 @@ impl Selection {
             late: AtomicBool::new(false),
             arrays_kept: BTreeSet::new(),
             bootstrap_once: false,
+            source_silent_unstored: false,
             category_sort_verified: crate::client_surface::category_sort_verified(selected, lookup),
             launch_classes: None,
             graph: Default::default(),
@@ -679,6 +684,7 @@ impl Selection {
     /// scan of every class the launch can load ([`crate::array_alias`]). Answers why each
     /// other one is not proved.
     pub fn prove_arrays(&mut self, scan: &PackScan) -> Vec<(ArrayAccessor, String)> {
+        self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         let mut unproved = Vec::new();
         for accessor in self.array_accessors() {
             match scan.never_stored(&accessor) {
@@ -696,6 +702,8 @@ impl Selection {
     pub fn prove_bootstrap(&mut self, scan: &PackScan) -> Result<(), String> {
         let proof = scan.bootstrap_once();
         self.bootstrap_once = proof.is_ok();
+        // The same scan answers this one, and a launch may ask for either proof alone.
+        self.source_silent_unstored = scan.source_silent_unstored().is_ok();
         proof
     }
 
@@ -821,7 +829,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v19");
+        sink(b"game-mixin-selection-v20");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -853,6 +861,7 @@ impl Selection {
         }
         crate::mixin_handlers::feed_cache_schema(&mut sink);
         crate::array_alias::feed_cache_schema(&mut sink);
+        crate::source_silent::feed_cache_schema(&mut sink);
         crate::plugin_edits::feed_cache_schema(&mut sink);
     }
 
@@ -1994,7 +2003,9 @@ fn may_run_in(member: &MemberSummary, owner: &str, name: &str, descriptor: &str)
                     name: n,
                     descriptor: d,
                 } => named(n, d.as_deref()),
-                Selector::Unresolved(raw) => !selects_elsewhere(raw, owner, name),
+                Selector::Unresolved(raw) => {
+                    !selects_elsewhere(raw, owner, name) && !returns_elsewhere(raw, descriptor)
+                }
             })
         }
     }
@@ -2041,6 +2052,35 @@ fn selects_elsewhere(raw: &str, owner: &str, name: &str) -> bool {
         .split('|')
         .all(|n| plain(n) && !n.contains('$') && n != name)
         && (names.len() != pattern.len() || !names.contains('|'))
+}
+
+/// Whether an unresolved selector of the form `/<name pattern>/ desc=/<name>;$/` provably misses
+/// every method of this `descriptor`, by its return type.
+///
+/// `MemberMatcher.matches` (sponge-mixin 0.17.5, javap) runs the owner, name and description
+/// patterns in that order and keeps the *last* one's result, not their conjunction. So with a
+/// description pattern the method name decides nothing: a name the first pattern misses may
+/// still be selected. The description must be one plain class name to the end, which
+/// `Matcher.find` then finds only as the descriptor's own tail.
+fn returns_elsewhere(raw: &str, descriptor: &str) -> bool {
+    let Some((name, tail)) = raw
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once("/ desc=/"))
+    else {
+        return false;
+    };
+    let Some(class) = tail.strip_suffix(";$/") else {
+        return false;
+    };
+    // A name pattern the matcher could read differently (an escape, a second part) proves nothing.
+    let plain = |text: &str| {
+        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    plain(name.strip_prefix('^').unwrap_or(name))
+        && plain(class)
+        && !descriptor
+            .strip_suffix(';')
+            .is_some_and(|d| d.ends_with(class))
 }
 
 /// The classes whose constructors run for `new Block(properties)`, `BlockBehaviour` last.
@@ -3375,10 +3415,20 @@ mod tests {
             "/^(canPlayerLogin|method_14586|checkCanJoin|m_6418_)$/",
             "/^<init>$/",
             "<init>*",
+            // fabric-permission-api-v1's `CommandSourceStackMixin`: the last pattern decides.
+            "/^with/ desc=/CommandSourceStack;$/",
+            "/isOp/ desc=/CommandSourceStack;$/",
         ] {
             assert!(!raw(elsewhere), "{elsewhere}");
         }
         for maybe in [
+            // Mixin keeps the last pattern's result, so another name does not save the method.
+            "/^with/ desc=/Z$/",
+            "desc=/CommandSourceStack;$/ /isOp/",
+            "/^with/ desc=/CommandSourceStack;/",
+            "/^with/ desc=/Command.*;$/",
+            "/^with/ desc=/NameAndId;)Z$/",
+            "/^with/ owner=/CommandSourceStack;$/",
             "*",
             "is*",
             "<init>*()V",
@@ -5862,6 +5912,7 @@ mod tests {
             &lookup,
         );
         original.bootstrap_once = true;
+        original.source_silent_unstored = true;
         original.arrays_kept.insert(ArrayAccessor {
             mixin: "demo/KeysAccess".into(),
             name: "keys".into(),
@@ -5902,6 +5953,7 @@ mod tests {
         assert_eq!(decoded.pack_targets(), original.pack_targets());
         assert_eq!(decoded.arrays_kept, original.arrays_kept);
         assert!(decoded.bootstrap_once);
+        assert!(decoded.source_silent_unstored);
         // Review P2-1: explicit cache-invariant opacity queries match cold vs decoded.
         for (target, mixin_name, want_opaque, want_harmless) in [
             (BLOCK_POS, "demo/Shared", true, false),
@@ -6038,7 +6090,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0023";
+    const MAGIC: &[u8; 8] = b"DCGM0024";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -6435,6 +6487,7 @@ mod codec {
             enc.string(&accessor.field);
         }
         enc.u8(u8::from(selection.bootstrap_once));
+        enc.bool(selection.source_silent_unstored);
         enc.bool(selection.category_sort_verified);
         enc.finish()
     }
@@ -6940,6 +6993,7 @@ mod codec {
             1 => true,
             _ => return None,
         };
+        let source_silent_unstored = dec.bool()?;
         let category_sort_verified = dec.bool()?;
         if dec.pos != dec.bytes.len() {
             return None;
@@ -6951,6 +7005,7 @@ mod codec {
             late: AtomicBool::new(false),
             arrays_kept,
             bootstrap_once,
+            source_silent_unstored,
             category_sort_verified,
             launch_classes,
             refused: Default::default(),

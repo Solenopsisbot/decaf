@@ -1460,6 +1460,7 @@ mod tests {
                 "$Terminal",
                 "$Cable",
                 "$OddSet",
+                "$OwnGetter",
                 "$Arrayed",
                 "$Shelf",
                 "$Borrowed",
@@ -1606,6 +1607,54 @@ mod tests {
                 )
                 .map_err(|_| crate::java_error(env));
             assert!(arrays.is_ok(), "array element graph: {arrays:?}");
+            // VillagersPlus's PoiTypes.getBlockStates: an eager, a lazy, the largest lazy and a
+            // one-property block, each new, so this read is the first of its list.
+            let poi_types = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+            let plain = "net/minecraft/world/level/block/Block";
+            let block_states = format!("(L{plain};)Ljava/util/Set;");
+            for (suffix, size) in [
+                ("", 96),
+                ("$Arrayed", 256),
+                ("$Large", 10240),
+                ("$Terminal", 2),
+            ] {
+                let made = env
+                    .new_object(
+                        format!("{sample}{suffix}"),
+                        format!("(L{props};)V"),
+                        &[JValue::Object(&builder)],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                let calls = with(|state| state.backend.host_calls);
+                let mut sets = Vec::new();
+                for _ in 0..2 {
+                    sets.push(
+                        env.call_static_method(
+                            poi_types,
+                            "getBlockStates",
+                            &block_states,
+                            &[JValue::Object(&made)],
+                        )
+                        .and_then(|v| v.l())
+                        .map_err(|_| crate::java_error(env))?,
+                    );
+                }
+                assert!(with(|state| state.backend.host_calls) >= calls + 2);
+                let checked = env
+                    .call_static_method(
+                        sample,
+                        "poiBlockStates",
+                        format!("(L{plain};Ljava/util/Set;Ljava/util/Set;I)V"),
+                        &[
+                            JValue::Object(&made),
+                            JValue::Object(&sets[0]),
+                            JValue::Object(&sets[1]),
+                            JValue::Int(size),
+                        ],
+                    )
+                    .map_err(|_| crate::java_error(env));
+                assert!(checked.is_ok(), "poi block states {suffix}: {checked:?}");
+            }
             for (name, class) in [
                 ("ACTIVE", super::super::BOOLEAN_PROPERTY),
                 ("PHASE", super::super::INTEGER_PROPERTY),
@@ -1831,6 +1880,31 @@ mod tests {
             assert_eq!(poi_type_counts(env, "states"), 0);
             assert_eq!(poi_type_counts(env, "subclass"), 1);
             assert_eq!(poi_type_counts(env, "null"), 1);
+            // PoiTypes.getBlockStates: null, a block with its own getter and an unread
+            // selection each keep the counted call.
+            let own_getter = env
+                .new_object(
+                    format!("{sample}$OwnGetter"),
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            let block_states_counts = |env: &mut JNIEnv, of: &JObject| {
+                let before = with(|state| state.backend.host().unknown_host_call_count());
+                let made = env.call_static_method(
+                    "net/minecraft/world/entity/ai/village/poi/PoiTypes",
+                    "getBlockStates",
+                    format!("(L{block};)Ljava/util/Set;"),
+                    &[JValue::Object(of)],
+                );
+                if made.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                with(|state| state.backend.host().unknown_host_call_count()) - before
+            };
+            assert_eq!(block_states_counts(env, large.as_ref().unwrap()), 0);
+            assert_eq!(block_states_counts(env, &JObject::null()), 1);
+            assert_eq!(block_states_counts(env, &own_getter), 1);
             with(|state| {
                 state
                     .backend
@@ -1838,6 +1912,7 @@ mod tests {
                     .install_game_mixins(horizon_native_java::GameMixins::Pending)
             });
             assert!(poi_type_counts(env, "states") > 0);
+            assert!(block_states_counts(env, large.as_ref().unwrap()) > 0);
             assert_eq!(
                 env.get_static_field(sample, "observations", "I")
                     .unwrap()
@@ -4636,6 +4711,28 @@ mod tests {
             let b = state(env, &mut two)?;
             assert!(!a.is_null() && !is_placeholder(env, &a));
             assert!(env.is_same_object(&a, &b).unwrap());
+            // Two logs of one tree, with the first one's state still held, then a lying log.
+            let log = |x: i32, axis: &str| {
+                let snapshot = horizon_native_java::events::ClickedState::parse(&format!(
+                    "minecraft:birch_log[axis={axis}]"
+                ));
+                let context = EventContext {
+                    pos: Some([x, 71, 155]),
+                    block: Some("minecraft:birch_log".into()),
+                    break_snapshot: snapshot,
+                    ..EventContext::default()
+                };
+                EventFiring::new(GameEvent::BlockBreakBefore, Default::default(), context)
+            };
+            let a = state(env, &mut log(156, "y"))?;
+            let mut next = log(157, "y");
+            for _listener in 0..3 {
+                let b = state(env, &mut next)?;
+                assert!(!b.is_null() && !is_placeholder(env, &b));
+                assert!(env.is_same_object(&a, &b).unwrap());
+            }
+            let lying = state(env, &mut log(158, "x"))?;
+            assert!(!env.is_same_object(&a, &lying).unwrap());
             let mut held = Vec::new();
             let mut x = 152;
             for (event, at) in [

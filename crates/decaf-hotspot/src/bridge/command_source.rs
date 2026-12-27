@@ -1,0 +1,309 @@
+//! The source of the one mod command that is running (`CommandSourceStack`), for
+//! `embed::command_source`.
+//!
+//! It names an object, never a copy of vanilla's fields. One member is answered:
+//! `sendFailure(Component)` with a bare literal, on the running command's own source
+//! (`StdHost::send_command_failure`). Every other call that receives a source, as receiver or
+//! argument, is counted and refused in `Backend::dispatch_answer`.
+//!
+//! **A run that was refused sends nothing more.** A mod may catch `Throwable` around its command
+//! and report it (`/kiwi eval` does), and `decaf.rt.Refused` is one. Its text would then reach
+//! the player as the mod's own error. So a message counts as the mod's only while nothing was
+//! counted or refused since the command started, as the interpreter's strict runs have it.
+use super::*;
+use horizon_native_java::brigadier::{CommandMessage, CommandSource, OpenCommand};
+use horizon_native_java::events::EventFacade;
+
+pub(super) const COMMAND_SOURCE: &str = "net/minecraft/commands/CommandSourceStack";
+
+/// Everything counted or refused so far, by each of the places that keep it.
+type Marks = (usize, usize, usize, usize);
+
+pub(super) struct Open {
+    run: OpenCommand,
+    before: Marks,
+}
+
+/// What [`State::close_command`] answers.
+pub(crate) struct Closed {
+    pub messages: Vec<CommandMessage>,
+    pub clean: bool,
+}
+
+pub(super) fn is_source(value: &Value) -> bool {
+    matches!(value, Value::Host(handle) if handle.kind() == HostKind::CommandSource)
+}
+
+impl State {
+    fn command_marks(&mut self) -> Marks {
+        (
+            self.unknown_count(),
+            self.refusals.len(),
+            self.raised.len(),
+            self.context_refusal_count(current_exec_context()),
+        )
+    }
+
+    /// Open a command and answer its source's handle. Refusals are counted here.
+    pub(crate) fn open_command(
+        &mut self,
+        source: CommandSource,
+        facade: Arc<EventFacade>,
+    ) -> Result<Value, String> {
+        if self.server_stopped {
+            return Err(self.counted_refusal("command run: no server runs".into()));
+        }
+        if !self.pinned_fabric_surface() {
+            return Err(self.counted_refusal("command run: not the audited Fabric shims".into()));
+        }
+        if let Err(why) = self.set_server_class(facade.dedicated) {
+            return Err(self.counted_refusal(format!("command run: {why}")));
+        }
+        // Also a run whose server ended: its scope must end first, or it would close this one.
+        if self.command.is_some() {
+            return Err(self.counted_refusal("command run: another command is open".into()));
+        }
+        match self.backend.host().open_command_source(source, facade) {
+            Ok((run, value)) => {
+                let before = self.command_marks();
+                self.command = Some(Open { run, before });
+                Ok(value)
+            }
+            Err(error) => Err(self.counted_refusal(format!("command run: {error}"))),
+        }
+    }
+
+    /// Close the command. `Err` (counted) when its server ended before it did.
+    pub(crate) fn close_command(&mut self) -> Result<Closed, String> {
+        let clean = self.command_clean();
+        let Some(open) = self.command.take() else {
+            return Err(self.counted_refusal("command run: none is open".into()));
+        };
+        match self.backend.host().close_command_source(open.run) {
+            Ok(messages) => Ok(Closed { messages, clean }),
+            Err(error) => Err(self.counted_refusal(format!("command run: {error}"))),
+        }
+    }
+
+    /// Whether nothing was counted or refused since the open command started.
+    fn command_clean(&mut self) -> bool {
+        let now = self.command_marks();
+        self.poisoned.is_none() && self.command.as_ref().is_some_and(|open| open.before == now)
+    }
+
+    /// The exact class of the running command's source. A finished one's has none, so it can
+    /// neither be made nor handed out again.
+    pub(super) fn command_source_class(&mut self, handle: &HostRef) -> Option<&'static str> {
+        (self.pinned_fabric_surface()
+            && !self.server_stopped
+            && self.command.is_some()
+            && self.backend.host().owns_command_source(handle)
+            && self
+                .facts
+                .class(COMMAND_SOURCE)
+                .is_some_and(|shim| !shim.needs_adapter))
+        .then_some(COMMAND_SOURCE)
+    }
+
+    /// Answer `sendFailure` if this call is the supported one. `false` changed nothing: the
+    /// dispatch then counts and refuses it.
+    pub(super) fn command_source_call(
+        &mut self,
+        route: &Route,
+        receiver: Option<&Value>,
+        args: &[Value],
+    ) -> bool {
+        let Some(source) = receiver.filter(|value| is_source(value)) else {
+            return false;
+        };
+        let sent = route.kind == RouteKind::Virtual
+            && self.command_clean()
+            && self
+                .backend
+                .host()
+                .send_command_failure(&route.member, source, args);
+        if sent {
+            self.backend.host_calls += 1;
+        }
+        sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::command_source::CommandScope;
+    use crate::vm::{Vm, VmConfig};
+    use horizon_native_java::brigadier::MessageKind;
+    use std::process::Command;
+
+    const DESC: &str = "Lnet/minecraft/commands/CommandSourceStack;";
+    const COMPONENT: &str = "net/minecraft/network/chat/Component";
+
+    #[test]
+    fn the_source_is_allow_listed_and_never_pinned() {
+        let entry = exact_shim_entry(COMMAND_SOURCE).expect("allow-listed");
+        assert!(matches!(entry.pin, PinPolicy::WhenHostStronglyReachable(_)));
+        assert!(requires_exact_shim(HostKind::CommandSource));
+    }
+
+    fn console() -> CommandSource {
+        CommandSource {
+            name: "Server".into(),
+            level: 4,
+            player: None,
+            dimension: Some("minecraft:overworld".into()),
+        }
+    }
+
+    fn enter<'s>(env: &mut JNIEnv<'_>) -> Result<CommandScope<'s>, String> {
+        CommandScope::open(env, active_session_id(), console(), Arc::default())
+    }
+
+    /// `source.sendFailure(Component.<factory>(text))`; `false` when it threw.
+    fn fail(env: &mut JNIEnv<'_>, source: &JObject<'_>, factory: &str, text: &str) -> bool {
+        let text = env.new_string(text).unwrap();
+        let class = env.find_class(COMPONENT).unwrap();
+        let message = env
+            .call_static_method(
+                class,
+                factory,
+                "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+                &[JValue::Object(&text)],
+            )
+            .unwrap()
+            .l()
+            .unwrap();
+        let sent = env.call_method(
+            source,
+            "sendFailure",
+            "(Lnet/minecraft/network/chat/Component;)V",
+            &[JValue::Object(&message)],
+        );
+        returned(env, sent.is_ok())
+    }
+
+    fn returned(env: &mut JNIEnv<'_>, ok: bool) -> bool {
+        if env.exception_check().unwrap() {
+            env.exception_clear().unwrap();
+            return false;
+        }
+        ok
+    }
+
+    #[test]
+    fn a_running_commands_source_is_exact_and_ends_with_it() {
+        let (Ok(shims), Ok(cp)) = (
+            std::env::var("DECAF_MODMETA_SHIMS"),
+            std::env::var("DECAF_FABRIC_CP"),
+        ) else {
+            assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+            eprintln!("skipped: needs production Fabric shims and runtime");
+            return;
+        };
+        if std::env::var_os("DECAF_COMMAND_SOURCE_CHILD").is_none() {
+            let name = format!(
+                "{}::a_running_commands_source_is_exact_and_ends_with_it",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("DECAF_COMMAND_SOURCE_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let facts = Facts::read(&format!("{shims}/facts.txt")).unwrap();
+        let vm =
+            Vm::create(&VmConfig::from_env(&format!("{shims}/shims.jar:{cp}")).unwrap()).unwrap();
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: all JNI references remain inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        let result = scope(&mut env, |env| {
+            crate::sandbox::register(env)?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            with(|s| s.start_server(false))?;
+
+            // A clean run: the exact class, one object, the mod's text.
+            let first = enter(env)?;
+            let expected = env.find_class(COMMAND_SOURCE).unwrap();
+            let actual = env.get_object_class(first.source()).unwrap();
+            assert!(env.is_same_object(expected, actual).unwrap());
+            let value = linked_value(env, first.source())?.unwrap();
+            let again = java_for_or_why(env, value.clone(), DESC)?;
+            assert!(env.is_same_object(&again, first.source()).unwrap());
+            assert!(with(|s| s
+                .handles
+                .id(&value)
+                .is_some_and(|id| !s.session_pins.contains_key(&id))));
+            assert!(fail(env, first.source(), "literal", "Oops - %s"));
+            let old = env.new_global_ref(first.source()).unwrap();
+            let done = first.exit()?;
+            assert!(done.clean);
+            assert_eq!(done.messages.len(), 1);
+            assert_eq!(done.messages[0].kind, MessageKind::Failure);
+            assert_eq!(done.messages[0].text.text, "Oops - %s");
+
+            // Its source is stale: no message, no second crossing.
+            assert!(java_for_or_why(env, value, DESC).is_err());
+            let before = with(|s| s.unknown_count());
+            assert!(!fail(env, old.as_obj(), "literal", "late"));
+            assert_eq!(with(|s| s.unknown_count()), before + 1);
+
+            // Any other member is counted, and the mod's later text is not trusted.
+            let second = enter(env)?;
+            assert!(!env.is_same_object(old.as_obj(), second.source()).unwrap());
+            let before = with(|s| s.unknown_count());
+            let silent = env.call_method(second.source(), "isSilent", "()Z", &[]);
+            assert!(!returned(env, silent.is_ok()));
+            assert_eq!(with(|s| s.unknown_count()), before + 1);
+            assert!(!fail(
+                env,
+                second.source(),
+                "literal",
+                "decaf.rt.Refused - .."
+            ));
+            let done = second.exit()?;
+            assert!(!done.clean && done.messages.is_empty());
+
+            // A translation is not a literal. Commands do not nest, and the refused one leaves
+            // the first open.
+            let third = enter(env)?;
+            assert!(!fail(
+                env,
+                third.source(),
+                "translatable",
+                "commands.help.failed"
+            ));
+            assert!(enter(env).is_err());
+            let done = third.exit()?;
+            assert!(!done.clean && done.messages.is_empty());
+
+            // Dropping a scope closes it. A run whose server was replaced ends in an error, and
+            // only then can the next one start.
+            drop(enter(env)?);
+            let lost = enter(env)?;
+            with(|s| s.start_server(false))?;
+            assert!(!fail(env, lost.source(), "literal", "late"));
+            assert!(enter(env).is_err());
+            assert!(lost.exit().is_err());
+            // A stop ends the run and allows no other.
+            let last = enter(env)?;
+            with(|s| s.end_server());
+            assert!(!fail(env, last.source(), "literal", "late"));
+            assert!(last.exit().is_err());
+            assert!(enter(env).is_err());
+            Ok(())
+        });
+        attachment.detach().unwrap();
+        // SAFETY: the test's only attachment is gone.
+        unsafe { vm.destroy() }.unwrap();
+        result.unwrap();
+    }
+}

@@ -36,6 +36,7 @@ use horizon_native_java::{NativeJar, StdHost};
 use jni::JNIEnv;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub mod command_source;
 pub mod commands;
 pub mod vanilla_commands;
 

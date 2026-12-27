@@ -62,12 +62,41 @@ impl InstallView {
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Whether the list says that nothing in the game folder has this plain `name`. The game
+    /// folder itself is always listed whole, so a name with no line is absent.
+    /// `decaf.rt.FabricInstall` checks every other line before any mod code runs in the JVM.
+    fn check_absent(&self, name: &str) -> Result<(), String> {
+        let text = std::str::from_utf8(&self.0).map_err(|_| "the install view is not UTF-8")?;
+        let rows = text
+            .strip_prefix("decaf-fabric-install 1\ndir .\n")
+            .filter(|rows| rows.is_empty() || rows.ends_with('\n'))
+            .ok_or("the install view does not list the game folder")?;
+        for row in rows.split_terminator('\n') {
+            let path = match row.split_once(' ') {
+                Some(("dir" | "opaque", path)) => path,
+                Some(("file", rest)) => rest.split_once(' ').map_or("", |(_, path)| path),
+                _ => "",
+            };
+            if path.is_empty() {
+                return Err("the install view has a malformed line".into());
+            }
+            if path.split('/').next() == Some(name) {
+                return Err(format!(
+                    "the install view lists {name}, so it is not absent"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     session_files: BTreeSet<String>,
+    /// `--fabric-session-folder`: names in the game folder that the install view shows absent.
+    session_folders: BTreeSet<String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
     /// The declared launch (`declared_launch.rs`): the default for an eligible configured
@@ -164,8 +193,34 @@ impl FabricConfig {
         Ok(())
     }
 
+    /// One plain name in the game folder. [`Self::check_session_folders`] compares it with
+    /// the install view, which may come later on the command line.
+    pub fn add_session_folder(&mut self, name: &str) -> Result<(), String> {
+        if name.contains('/') || !StdHost::is_fabric_config_name(name) {
+            return Err("--fabric-session-folder requires a plain folder name using ASCII letters, digits, dot, dash or underscore".into());
+        }
+        if !self.session_folders.insert(name.to_owned()) {
+            return Err(format!("duplicate --fabric-session-folder {name}"));
+        }
+        Ok(())
+    }
+
+    /// The declaration is the install view's: without one, or with a line for the folder, the
+    /// launch is refused rather than started from a guess.
+    pub fn check_session_folders(&self) -> Result<(), String> {
+        for name in &self.session_folders {
+            self.install_view
+                .as_ref()
+                .ok_or("--fabric-session-folder requires --fabric-install-view")?
+                .check_absent(name)
+                .map_err(|e| format!("--fabric-session-folder {name}: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+            && self.session_folders.is_empty()
             && self.load_late.is_none()
             && !self.use_server_arguments
             && !self.declared_tmpdir
@@ -180,7 +235,9 @@ impl FabricConfig {
     /// Install once, before the first plugin. Normal snapshot and restore then
     /// give the JVM the same original files as the interpreter.
     pub fn seed(&self, host: &mut StdHost) -> Result<(), String> {
-        host.seed_fabric_files(&self.files, &self.session_files)
+        self.check_session_folders()?;
+        host.seed_fabric_files(&self.files, &self.session_files)?;
+        host.declare_session_folders(&self.session_folders)
     }
 
     /// Include isolated Mixin planning hosts before any selected jar is linked.
@@ -241,6 +298,19 @@ impl FabricConfig {
                 report["verdict"] = json!("ran-partial");
             }
         }
+        if !self.session_folders.is_empty() {
+            report["fabric_session_folders"] = json!({
+                "folders": self.session_folders,
+                "start": "absent in fabric_install_view",
+                "writes": "executed Decaf operations only",
+                "persistent": false,
+                "experiment": true,
+                "full_play": false,
+            });
+            if report["verdict"] == "ran-clean" {
+                report["verdict"] = json!("ran-partial");
+            }
+        }
     }
 
     /// A plugin can change woven methods without changing the selected mixin names.
@@ -254,6 +324,9 @@ impl FabricConfig {
             };
             if self.has_session_files() {
                 manifest = json!({"session_config_v1": self.session_files, "config": manifest});
+            }
+            if !self.session_folders.is_empty() {
+                manifest = json!({"session_folders_v1": self.session_folders, "config": manifest});
             }
             if self.production_client {
                 manifest = json!({"production_client": true, "config": manifest});

@@ -1,9 +1,13 @@
-//! Narrow observations about 26.3 handlers on Block and BlockStateBase.
+//! Narrow observations about 26.3 handlers on Block, DoublePlantBlock and
+//! BlockStateBase.
 //! Keep every selector, plugin, initialization and write check. In
 //! particular, identifying a reflective operation does not settle default
 //! writes on other paths and does not prove an answer to a gameplay query.
-use super::{hooks::STATE_BASE, *};
-use crate::runtime::mixin_handlers::{self, FieldKey, MixinSummary, Owner};
+use super::{
+    hooks::{DEFINITION_DESC, DEFINITION_FIELD, STATE_BASE},
+    *,
+};
+use crate::runtime::mixin_handlers::{self, ClinitReach, FieldKey, MixinSummary, Owner};
 use std::sync::Arc;
 
 type Pin = (&'static str, &'static str);
@@ -34,6 +38,15 @@ const LEVEL_EVENTS: Pin = (
 const AXIOM: Pin = (
     "com/moulberry/axiom/mixin/special_place/MixinBlockStateBase",
     "8325d6d4850e504d53f0d25be3d9a419df213bb7aab880bafe7103671aca264a",
+);
+/// Axiom's Mixin on `DoublePlantBlock` (6.2.0, javap): a constructor that
+/// only throws and two `@Inject`s. `getStateForPlacementReturn` asks
+/// `SpecialPlace.isForcePlacing`, as [`AXIOM`]'s `updateShapeHead` asks
+/// `isCancellingUpdates`. `setPlacedBy` tests a config flag, then whether
+/// `stateDefinition.getOwner()` is `Blocks.TALL_GRASS`, and may cancel.
+const AXIOM_PLANT: Pin = (
+    "com/moulberry/axiom/mixin/special_place/MixinDoublePlantBlock",
+    "41dcb7a768be324f50c935ec2e18db0f12ebe6e18df135a4c6f6b77143760fce",
 );
 const MODEL: Pin = (
     "org/embeddedt/modernfix/common/mixin/perf/dynamic_resources/MixinBlockState",
@@ -110,6 +123,7 @@ enum Handler {
     Model,
     Shape,
     Axiom,
+    AxiomPlant,
     Subtle,
 }
 
@@ -147,6 +161,9 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
             .into_iter()
             .find(|(_, pin)| pin.0 == name);
     }
+    if target == bases::DOUBLE_PLANT {
+        return (name == AXIOM_PLANT.0).then_some((Handler::AxiomPlant, AXIOM_PLANT));
+    }
     if target != STATE_BASE {
         return None;
     }
@@ -158,6 +175,44 @@ fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
     ]
     .into_iter()
     .find(|(_, pin)| pin.0 == name)
+}
+
+/// [`MixinSummary::keeps_declared_statics`] for `summary` woven into
+/// `target`, with one array store read past.
+///
+/// That rule refuses a member that reads a target field while its closure
+/// stores into any array: the array might be one a static holds. In
+/// [`AXIOM_PLANT`]'s `setPlacedBy` the read is `stateDefinition`, an instance
+/// field, and the store is in slf4j 1.x's `LoggerFactory.<clinit>`, which Axiom
+/// bundles and `Axiom.<clinit>` reaches. The pinned bytecode only calls
+/// `getOwner()` on the definition and compares the answer. Neither is stored or
+/// passed on, so no array store is handed anything read from the target.
+///
+/// This is about that read of that exact class. A read of any other target
+/// field, `HALF` included, is refused as before, and so is every other way
+/// to change a static.
+pub(crate) fn declared_statics_kept<'a>(
+    target: &str,
+    summary: &MixinSummary,
+    lookup: &(dyn Fn(&str) -> Option<&'a ClassFile> + 'a),
+    reach: &ClinitReach,
+) -> bool {
+    let compared = target == bases::DOUBLE_PLANT
+        && summary.mixin == AXIOM_PLANT.0
+        && lookup(AXIOM_PLANT.0).is_some_and(|file| matches_pin(file, AXIOM_PLANT));
+    summary.keeps_declared_statics_past(lookup, reach, &|field| {
+        compared
+            && field.owner == Owner::Target
+            && field.name == DEFINITION_FIELD
+            && field.descriptor == DEFINITION_DESC
+    })
+}
+
+/// What [`declared_statics_kept`] adds to a launch selection's stored verdicts.
+pub(super) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
+    sink(b"declared-statics-past-v1");
+    sink(AXIOM_PLANT.0.as_bytes());
+    sink(AXIOM_PLANT.1.as_bytes());
 }
 
 impl Review {
@@ -189,7 +244,7 @@ impl Review {
                     .is_some_and(|f| matches_pin(f, pin))
         };
         if (handler == Handler::Subtle && !SUBTLE_HELPERS.iter().copied().all(helper))
-            || (handler == Handler::Axiom && !helper(AXIOM_CLIENT))
+            || (matches!(handler, Handler::Axiom | Handler::AxiomPlant) && !helper(AXIOM_CLIENT))
             || (handler == Handler::Puzzles && !(helper(LEVEL_EVENTS) && helper(FACTORY)))
             || (handler == Handler::Claims && !(helper(SERVER_CORE) && helper(FIELD_LOOKUP)))
         {
@@ -219,7 +274,11 @@ impl Review {
     /// its setter. Still check ordinary stores and calls, incomplete walks,
     /// and a block chain with its own way to call the protected setter.
     pub(super) fn default_reflection_kept(&self) -> bool {
-        self.reflection_kept() || matches!(self.handler, Handler::Puzzles | Handler::Claims)
+        self.reflection_kept()
+            || matches!(
+                self.handler,
+                Handler::Puzzles | Handler::Claims | Handler::AxiomPlant
+            )
     }
 
     // ModernFix's setter writes its own private, unannotated cache.
@@ -277,7 +336,11 @@ fn reviewed_site(
         return Some((FIELD_LOOKUP, &["java/lang/Class#getDeclaredField"]));
     }
     // AxiomClient.<clinit> requests zstd's no-argument default level.
-    if handler == Handler::Axiom && class == ZSTD.0 && method == "defaultCompressionLevel" {
+    // It takes no argument: no block or state is handed to native code.
+    if matches!(handler, Handler::Axiom | Handler::AxiomPlant)
+        && class == ZSTD.0
+        && method == "defaultCompressionLevel"
+    {
         return Some((
             ZSTD,
             &["native method com/github/luben/zstd/Zstd#defaultCompressionLevel"],
@@ -403,6 +466,27 @@ mod tests {
             assert!(review(h).default_reflection_kept());
             assert!(!review(h).reflection_kept());
         }
+        assert_eq!(
+            candidate(bases::DOUBLE_PLANT, AXIOM_PLANT.0),
+            Some((Handler::AxiomPlant, AXIOM_PLANT))
+        );
+        assert!(review(Handler::AxiomPlant).default_reflection_kept());
+        assert!(!review(Handler::AxiomPlant).reflection_kept());
+        for target in [
+            BLOCK_CLASS,
+            STATE_BASE,
+            "net/minecraft/world/level/block/VegetationBlock",
+            "net/minecraft/world/level/block/TallFlowerBlock",
+        ] {
+            assert!(candidate(target, AXIOM_PLANT.0).is_none(), "{target}");
+        }
+        for name in [
+            AXIOM.0,
+            "snownee/snow/mixin/DoublePlantBlockMixin",
+            "com/moulberry/axiom/mixin/special_place/MixinDoublePlantBlock2",
+        ] {
+            assert!(candidate(bases::DOUBLE_PLANT, name).is_none(), "{name}");
+        }
         for h in [Handler::Ordinary, Handler::Shape, Handler::Model] {
             assert!(!review(h).default_reflection_kept());
         }
@@ -455,6 +539,89 @@ mod tests {
         assert!(reviewed_site(Handler::Subtle, "other/ConfigApiImpl", getter).is_none());
         assert!(reviewed_site(Handler::Axiom, CONFIG.0, getter).is_none());
         assert!(reviewed_site(Handler::Shape, ZSTD.0, "defaultCompressionLevel").is_none());
+        assert_eq!(
+            reviewed_site(Handler::AxiomPlant, ZSTD.0, "defaultCompressionLevel"),
+            reviewed_site(Handler::Axiom, ZSTD.0, "defaultCompressionLevel")
+        );
+        assert!(reviewed_site(Handler::AxiomPlant, ZSTD.0, "compress").is_none());
+        assert!(reviewed_site(Handler::AxiomPlant, CONFIG.0, getter).is_none());
+        assert!(
+            reviewed_site(
+                Handler::AxiomPlant,
+                "org/slf4j/LoggerFactory",
+                "findPossibleStaticLoggerBinderPathSet"
+            )
+            .is_none()
+        );
+    }
+
+    /// The real Mixin, read as the launch's gate reads it: Axiom's own slf4j
+    /// is found, so the shared rule alone refuses `DoublePlantBlock`'s statics.
+    #[test]
+    #[ignore = "requires the 26.3 client jars"]
+    fn real_axiom_double_plant_mixin_keeps_the_declared_half() {
+        use std::io::Read;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::File::open(root.join("Axiom-6.2.0-for-MC26.3.jar")).unwrap();
+        let mut zip = zip::ZipArchive::new(jar).unwrap();
+        let mut classes = std::collections::BTreeMap::new();
+        let mut plant = Vec::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let path = entry.name().unwrap().into_owned();
+            let Some(name) = path.strip_suffix(".class").map(str::to_owned) else {
+                continue;
+            };
+            // Everything `setPlacedBy`'s closure reaches in the jar.
+            if name != AXIOM_PLANT.0
+                && name != "com/moulberry/axiom/Axiom"
+                && !name.starts_with("com/moulberry/axiom/configuration/")
+                && !name.starts_with("org/slf4j/")
+            {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            classes.insert(name.clone(), ClassFile::parse(&bytes).unwrap());
+            if name == AXIOM_PLANT.0 {
+                plant = bytes;
+            }
+        }
+        let reach = bases::clinit_reach(bases::DOUBLE_PLANT).unwrap();
+        let lookup = |name: &str| classes.get(name);
+        let summary = mixin_handlers::summarize(AXIOM_PLANT.0, &lookup);
+        let placed = summary
+            .members
+            .iter()
+            .find(|m| m.name == "setPlacedBy")
+            .unwrap();
+        assert!(placed.effects.array_stores);
+        assert!(!summary.keeps_declared_statics(&lookup, &reach));
+        assert!(declared_statics_kept(
+            bases::DOUBLE_PLANT,
+            &summary,
+            &lookup,
+            &reach
+        ));
+        assert!(!declared_statics_kept(
+            BLOCK_CLASS,
+            &summary,
+            &lookup,
+            &reach
+        ));
+
+        // The same code under any other bytes has not been read.
+        plant[5] ^= 1;
+        let mut changed = classes.clone();
+        changed.insert(AXIOM_PLANT.0.into(), ClassFile::parse(&plant).unwrap());
+        let lookup = |name: &str| changed.get(name);
+        let summary = mixin_handlers::summarize(AXIOM_PLANT.0, &lookup);
+        assert!(!declared_statics_kept(
+            bases::DOUBLE_PLANT,
+            &summary,
+            &lookup,
+            &reach
+        ));
     }
 
     #[test]
@@ -513,7 +680,7 @@ mod tests {
             ("moreculling-fabric-26.3-1.9.2.jar", vec![SHAPE]),
             (
                 "Axiom-6.2.0-for-MC26.3.jar",
-                vec![AXIOM, AXIOM_CLIENT, ZSTD],
+                vec![AXIOM, AXIOM_PLANT, AXIOM_CLIENT, ZSTD],
             ),
             (
                 "SubtleEffects-fabric-26.3-1.15.3.jar",

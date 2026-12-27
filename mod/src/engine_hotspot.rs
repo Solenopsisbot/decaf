@@ -231,6 +231,7 @@ const PRODUCTION_CLIENT: &str = "DECAF_FABRIC_PRODUCTION_CLIENT";
 const LOAD_LATE: &str = "DECAF_FABRIC_LOAD_LATE";
 const CONFIG_FILES: &str = "DECAF_FABRIC_CONFIG";
 const SESSION_CONFIG_FILES: &str = "DECAF_FABRIC_SESSION_CONFIG";
+const SESSION_FOLDERS: &str = "DECAF_FABRIC_SESSION_FOLDERS";
 /// The CLI's `--fabric-client-version-jar` and `--fabric-install-view`, one absolute path each
 /// (docs/hotspot/fabric.md, "Embedded client recipe"). Unset, nothing changes.
 const CLIENT_VERSION_JAR: &str = "DECAF_FABRIC_CLIENT_VERSION_JAR";
@@ -269,6 +270,15 @@ fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
                 .map_err(|e| format!("{SESSION_CONFIG_FILES}: {e}"))?;
         }
     }
+    if let Some(raw) = text(env, SESSION_FOLDERS)? {
+        let names: Vec<String> = serde_json::from_str(&raw)
+            .map_err(|_| format!("{SESSION_FOLDERS} expects a JSON array of folder names"))?;
+        for name in names {
+            config
+                .add_session_folder(&name)
+                .map_err(|e| format!("{SESSION_FOLDERS}: {e}"))?;
+        }
+    }
     let client = text(env, CLIENT_VERSION_JAR)?;
     let view = text(env, INSTALL_VIEW)?;
     if client.is_some() && !config.production_client {
@@ -287,6 +297,9 @@ fn fabric_inputs(env: Env<'_>) -> Result<FabricConfig, String> {
         let input = InstallView::read(&path).map_err(|e| format!("{INSTALL_VIEW}: {e}"))?;
         config.install_view = Some(input);
     }
+    config
+        .check_session_folders()
+        .map_err(|e| format!("{SESSION_FOLDERS}: {e}"))?;
     Ok(config)
 }
 
@@ -1327,7 +1340,7 @@ fn boundary_within(loaded: &mut LoadedJar, edge: embed::ServerBoundary, budget: 
         .as_ref()
         .is_some_and(|owner| owner.lost.is_none());
     if available {
-        window_kind(loaded, &[], &mut firing, false, budget, Some(edge));
+        window_kind(loaded, &[], &mut firing, false, budget, Some(edge), None);
     }
     let mut owner = owner_slot();
     let error = match owner.as_mut() {
@@ -1404,7 +1417,7 @@ fn window(
     collect: bool,
     budget: Duration,
 ) -> Vec<ListenerOutcome> {
-    window_kind(loaded, slots, firing, collect, budget, None)
+    window_kind(loaded, slots, firing, collect, budget, None, None)
 }
 
 fn window_kind(
@@ -1414,6 +1427,7 @@ fn window_kind(
     collect: bool,
     budget: Duration,
     boundary: Option<embed::ServerBoundary>,
+    command: Option<Box<command_dispatch::CommandJob>>,
 ) -> Vec<ListenerOutcome> {
     let event = firing.event;
     let counted_before = loaded.host.unknown_host_call_count();
@@ -1440,6 +1454,7 @@ fn window_kind(
     let begun = Instant::now();
     let fire = Fire {
         boundary,
+        command,
         host: std::mem::take(&mut loaded.host),
         listeners,
         slots: slots.to_vec(),
@@ -1623,6 +1638,7 @@ enum Job {
 
 /// One dispatch window ([`window`]).
 struct Fire {
+    command: Option<Box<command_dispatch::CommandJob>>,
     boundary: Option<embed::ServerBoundary>,
     host: StdHost,
     listeners: Arc<[GameListener]>,
@@ -2124,6 +2140,7 @@ fn dispatch(
     );
     let mut start = Some(start);
     let mut answer: Option<Answer> = None;
+    let mut command_tree = None;
     loop {
         let mut shutdown = None;
         let next = session.hand_over(
@@ -2167,6 +2184,7 @@ fn dispatch(
                     fire.host,
                     (
                         fire.boundary,
+                        fire.command,
                         fire.listeners,
                         fire.slots,
                         fire.firing,
@@ -2183,7 +2201,16 @@ fn dispatch(
             },
         );
         match next {
-            Ok(Some((boundary, listeners, slots, mut firing, collect, reply, (queued, taken)))) => {
+            Ok(Some((
+                boundary,
+                command,
+                listeners,
+                slots,
+                mut firing,
+                collect,
+                reply,
+                (queued, taken),
+            ))) => {
                 let begun = Instant::now();
                 let legs = Legs {
                     queued,
@@ -2191,7 +2218,24 @@ fn dispatch(
                     handing_back: Duration::ZERO,
                 };
                 let mut boundary_error = None;
-                let outcomes = if let Some(edge) = boundary {
+                let running_command = command.is_some();
+                let outcomes = if let Some(job) = command {
+                    job.execute(
+                        session,
+                        env,
+                        command_tree.as_ref(),
+                        Arc::clone(&firing.facade),
+                    );
+                    Vec::new()
+                } else if let Some(edge) = boundary {
+                    if matches!(
+                        edge,
+                        embed::ServerBoundary::EndIntegrated
+                            | embed::ServerBoundary::BeforeStopped { .. }
+                            | embed::ServerBoundary::FailedBeforeStart { .. }
+                    ) {
+                        command_tree = None;
+                    }
                     boundary_error = crate::caught("the HotSpot server boundary", || {
                         embed::server_boundary(env, edge)
                     })
@@ -2217,11 +2261,13 @@ fn dispatch(
                 // that can register: `CommandRegistrationCallback`'s, then `SERVER_STARTING`'s.
                 // It is read while the host is in the session: an argument type the bridge
                 // handed out is read as its host value (H10 in-game round 4).
-                if firing.event == GameEvent::RegisterCommands && slots.is_empty() {
-                    // The `Command` objects are dropped here, on this attached thread: the game
-                    // thread that takes the tree ([`commands`]) is not HotSpot's, and dropping
-                    // a `GlobalRef` there attaches it once per command (H10 in-game r4 review
-                    // M1). The usages need only which nodes have one.
+                if !running_command
+                    && firing.event == GameEvent::RegisterCommands
+                    && slots.is_empty()
+                {
+                    // Keep global references on this attached thread. Only the usage data
+                    // leaves it. A failed replacement must invalidate the old tree too.
+                    command_tree = None;
                     // The vanilla names a root literal may not take are this side's (r5
                     // re-review B4).
                     let dedicated = firing.facade.dedicated;
@@ -2229,7 +2275,14 @@ fn dispatch(
                         embed::commands::walk(env, dedicated)
                     })
                     .and_then(|read| read)
-                    .map(embed::commands::JvmCommands::into_read);
+                    .map(|jvm| {
+                        let read = embed::commands::CommandsRead {
+                            tree: jvm.tree.clone(),
+                            gaps: jvm.gaps.clone(),
+                        };
+                        command_tree = Some(jvm);
+                        read
+                    });
                     *walked() = Some(read);
                 }
                 let ran = begun.elapsed();
@@ -2325,6 +2378,11 @@ pub(crate) fn commands(
         }
     }
     let (usages, refused) = usages(&read.tree);
+    for command in &usages {
+        if command.usage.starts_with("kiwi ") {
+            log::info!("{LOG}: {}: translated /{}", loaded.row.id, command.usage);
+        }
+    }
     for (usage, why) in &refused {
         log::warn!("{LOG}: {}: /{usage} is left out: {why}", loaded.row.id);
         loaded
@@ -2652,19 +2710,8 @@ fn usage_kind(kind: &ArgumentKind) -> Option<String> {
     })
 }
 
-/// A usage of the pack's ran: on HotSpot it would run the node's `Command` with a
-/// `CommandSourceStack` for the source, which the bridge has no carrier for yet (routed to game
-/// models). Counted on the pack's row, and the run fails with why, as a refused interpreter
-/// command does ([`crate::refuse`]): never run with a stand-in source.
-pub(crate) fn run_command(loaded: &mut LoadedJar, usage: &str) -> Box<mod_api::Text> {
-    loaded
-        .host
-        .note_unknown_game_hook("hotspot: command run: no CommandSourceStack to hand it");
-    crate::refuse(
-        usage,
-        "the HotSpot engine has no CommandSourceStack to hand it yet".to_owned(),
-    )
-}
+mod command_dispatch;
+pub(crate) use command_dispatch::run_command;
 
 /// Wait for the shutdown request, answering nothing else. `None` when the job channel closed.
 fn wait_for_shutdown(inbox: &Receiver<Job>) -> Option<Sender<Result<(), String>>> {
@@ -3023,6 +3070,17 @@ mod tests {
         for bad in ["", "{}", r#"["../a=b"]"#, r#"["a=x","a=y"]"#] {
             assert!(discover(&[(CONFIG_FILES, bad)]).is_err(), "{bad}");
             assert!(discover(&[(SESSION_CONFIG_FILES, bad)]).is_err(), "{bad}");
+        }
+        // A folder needs an install view, which `fabric_config`'s own tests give it.
+        for bad in [
+            "",
+            "{}",
+            "packs",
+            r#"["a/b"]"#,
+            r#"["a","a"]"#,
+            r#"["packs"]"#,
+        ] {
+            assert!(discover(&[(SESSION_FOLDERS, bad)]).is_err(), "{bad}");
         }
         let seed = r#"["one.toml=a=b"]"#;
         assert!(discover(&[(CONFIG_FILES, seed), (SESSION_CONFIG_FILES, seed)]).is_err());
@@ -5626,16 +5684,17 @@ mod tests {
         );
         // Taken: a second read finds nothing.
         assert!(commands(&mut jar, &Arc::default()).0.is_empty());
-        let failure = run_command(&mut jar, "ok");
-        assert!(
-            format!("{failure:?}").contains("no CommandSourceStack"),
-            "{failure:?}"
-        );
+        let before = jar.host.unknown_host_call_count();
+        let why =
+            embed::commands::EvalRequest::checked("ok", &["ok".to_owned()], None, 4).unwrap_err();
+        let failure = command_dispatch::account(&mut jar, before, Err(why));
+        assert!(matches!(
+            failure.outcome,
+            runtime::brigadier::CommandOutcome::Refused(_)
+        ));
+        assert_eq!(jar.row.commands_refused, 1);
         assert_eq!(
-            counted(
-                &jar.host,
-                "bridge: hotspot: command run: no CommandSourceStack to hand it"
-            ),
+            counted(&jar.host, "bridge: hotspot: command run refused"),
             1
         );
         not_interpreted().remove("commands-r4.jar");

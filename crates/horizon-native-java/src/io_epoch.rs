@@ -1315,7 +1315,7 @@ impl<H: Host> Runtime<'_, H> {
     // ambiguous direct write. A directory creation cannot replace an existing
     // file below that directory. Creating the exact declared name still matters.
     pub(crate) fn io_session_mutation(&self, r: &MethodRef) -> bool {
-        self.host.session_config_paths().is_some()
+        (self.host.session_config_paths().is_some() || self.host.session_folder_paths().is_some())
             && (Self::io_changes_files(r)
                 || matches!(
                     (r.owner.as_str(), r.name.as_str()),
@@ -1345,6 +1345,10 @@ impl<H: Host> Runtime<'_, H> {
                 if self.host.session_config_file(path) {
                     self.io_mark_path_unknown(path);
                 }
+                // At or below a session folder it may have made the folder itself.
+                if let Some(folder) = self.host.session_folder_of(path).map(str::to_owned) {
+                    self.io_mark_path_unknown(&folder);
+                }
             }
         } else {
             self.io_taint_session_files(paths);
@@ -1355,7 +1359,23 @@ impl<H: Host> Runtime<'_, H> {
     /// `CREATE_NEW`, so it cannot change a file that is there. A declared name
     /// the model does not hold may be the one it created. So may a missing
     /// parent of a declared name further down, which would then be a file.
+    /// A session folder is uncertain when the new name is in it, or can be the folder.
     pub(crate) fn io_taint_created_in(&mut self, directory: &str) {
+        let folders: Vec<String> = self
+            .host
+            .session_folder_paths()
+            .into_iter()
+            .flatten()
+            .filter(|folder| {
+                self.host.session_folder_of(directory) == Some(folder.as_str())
+                    || (folder.rsplit_once('/').map(|(parent, _)| parent) == Some(directory)
+                        && !file_attributes::known_directory(&self.io_dirs, &self.io_files, folder))
+            })
+            .cloned()
+            .collect();
+        for folder in folders {
+            self.io_mark_path_unknown(&folder);
+        }
         let Some(files) = self.host.session_config_paths() else {
             return;
         };
@@ -1383,12 +1403,12 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
+    /// Session folders too: a change at, above or below one leaves all of it uncertain.
     pub(crate) fn io_taint_session_files(&mut self, paths: &[String]) {
-        let Some(files) = self.host.session_config_paths() else {
-            return;
-        };
-        let affected: Vec<_> = files
-            .iter()
+        let files = self.host.session_config_paths().into_iter().flatten();
+        let folders = self.host.session_folder_paths().into_iter().flatten();
+        let affected: Vec<String> = files
+            .chain(folders)
             .filter(|file| {
                 let file = std::path::Path::new(file);
                 paths.is_empty()

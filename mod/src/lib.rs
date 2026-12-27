@@ -1112,19 +1112,24 @@ impl Hooks for HorizonJava {
                     let shared = game_dispatch::StateHandle::new(self);
                     let jar = Arc::clone(&loaded.jar);
                     let usage = native.usage.clone();
-                    event.commands.push(native.clone().executes(move |_, _, _| {
-                        let mut state = shared.lock();
-                        Err(
+                    event.commands.push(native.clone().executes(
+                        move |host, source, invocation| {
+                            let mut state = shared.lock();
+                            let facade = Arc::new(state.facade());
                             match state
                                 .jars
                                 .iter_mut()
                                 .find(|loaded| Arc::ptr_eq(&loaded.jar, &jar))
                             {
-                                Some(loaded) => engine::run_command(loaded, &usage),
-                                None => refuse(&usage, "its jar is no longer loaded".to_owned()),
-                            },
-                        )
-                    }));
+                                Some(loaded) => engine::run_command(
+                                    loaded, &usage, facade, host, source, invocation,
+                                ),
+                                None => {
+                                    Err(refuse(&usage, "its jar is no longer loaded".to_owned()))
+                                }
+                            }
+                        },
+                    ));
                 }
                 continue;
             }

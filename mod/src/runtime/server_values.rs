@@ -145,27 +145,51 @@ pub(crate) fn registry_canonical(key: &str) -> bool {
 }
 
 /// Whether two `GameRegistryObject` keys might refer to the same `BlockState`
-/// despite different spellings: `game/default-block-state/<id>` against a
-/// `game/block-state/<id>` or `game/block-state/<id>[...]` of the same block
-/// (we do not store vanilla's default property map to prove equality or
-/// inequality).
+/// despite different spellings: the default (`game/default-block-state/<id>`),
+/// some state (`game/block-state/<id>`) and a named state
+/// (`game/block-state/<id>[...]`) of one block. We do not store vanilla's
+/// default property map to prove equality or inequality.
 pub(crate) fn same_block_state_unknown(a: &str, b: &str) -> bool {
-    let check = |default_key: &str, state_key: &str| {
-        let Some(default_block) = default_key.strip_prefix(DEFAULT_BLOCK_STATE) else {
-            return false;
-        };
-        let Some(state_rest) = state_key.strip_prefix(BLOCK_STATE) else {
-            return false;
-        };
-        let state_block = state_rest.split_once('[').map_or(state_rest, |(id, _)| id);
-        default_block == state_block
-    };
-    check(a, b) || check(b, a)
+    fn spelling(key: &str) -> Option<(&str, u8)> {
+        if let Some(block) = key.strip_prefix(DEFAULT_BLOCK_STATE) {
+            return Some((block, 0));
+        }
+        let state = key.strip_prefix(BLOCK_STATE)?;
+        Some(match state.split_once('[') {
+            Some((block, _)) => (block, 2),
+            None => (state, 1),
+        })
+    }
+    matches!(
+        (spelling(a), spelling(b)),
+        (Some((left, how)), Some((right, other))) if left == right && how != other
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn differently_spelled_states_of_one_block_may_be_one() {
+        let default = "game/default-block-state/minecraft:birch_log";
+        let some = "game/block-state/minecraft:birch_log";
+        let upright = "game/block-state/minecraft:birch_log[axis=y]";
+        let lying = "game/block-state/minecraft:birch_log[axis=x]";
+        for (a, b) in [(default, some), (default, upright), (some, upright)] {
+            assert!(same_block_state_unknown(a, b), "{a} {b}");
+            assert!(same_block_state_unknown(b, a), "{b} {a}");
+        }
+        for (a, b) in [
+            (upright, lying),
+            (upright, upright),
+            (some, some),
+            (some, "game/block-state/minecraft:oak_log[axis=y]"),
+            (some, "game/block/minecraft:birch_log"),
+        ] {
+            assert!(!same_block_state_unknown(a, b), "{a} {b}");
+        }
+    }
 
     /// `Vec3i` against vanilla 26.3 on Java 25 (`fixture_server_values`'s
     /// oracle): zero, negative and extreme coordinates.

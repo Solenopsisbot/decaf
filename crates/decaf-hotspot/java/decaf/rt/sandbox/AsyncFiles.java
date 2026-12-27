@@ -69,6 +69,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * file's size, or anything else this does not model is counted and nothing runs.
  */
 public final class AsyncFiles {
+    // The JDK-only runtime must load without Brigadier or its callback helper.
+    public static final String KIWI_COMMAND = "snownee.kiwi.command.KiwiCommand";
     private AsyncFiles() {}
 
     static final String OWNER = "java/nio/channels/AsynchronousFileChannel";
@@ -96,11 +98,11 @@ public final class AsyncFiles {
             "7e528da0bf7698e45e2fd166b9011d3ba003ee51871262ec47159671156f36b5",
             "629873173e45c74fd51d8f821b76db11d5b0aa87a66bad356b7a68ff9406b217");
 
-    /** The classes whose exact source {@link ModClassLoader} records, for {@link #allowed}, {@link JnaPlatform}
-     * and {@link decaf.rt.MiningSpeeds}. */
+    /** The classes whose exact source {@link ModClassLoader} records, for {@link #allowed}, {@link JnaPlatform},
+     * {@link decaf.rt.MiningSpeeds} and the full runtime’s {@code decaf.rt.KiwiEval}. */
     public static boolean watched(String binaryName) {
         return binaryName.equals(OUTER) || binaryName.equals(HANDLER) || JnaPlatform.watched(binaryName)
-                || decaf.rt.MiningSpeeds.watched(binaryName);
+                || decaf.rt.MiningSpeeds.watched(binaryName) || binaryName.equals(KIWI_COMMAND);
     }
 
     /** The SHA-256 of a watched class's bytes as read from its jar, before any weave. */

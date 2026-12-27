@@ -9,8 +9,8 @@ use crate::{AnnotationValue, game_hooks::member_annotation_values};
 
 pub(super) const STATE_BASE: &str =
     "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
-const DEFINITION_FIELD: &str = "stateDefinition";
-const DEFINITION_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
+pub(super) const DEFINITION_FIELD: &str = "stateDefinition";
+pub(super) const DEFINITION_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
 
 /// 26.3 `Block.<init>(Properties)`, javap of the real server class: every
 /// invoke and its offset, around the `putfield stateDefinition` at 47.
@@ -2721,6 +2721,57 @@ mod tests {
                 kept,
                 "{body}"
             );
+        }
+    }
+
+    /// Only the exact Axiom Mixin on DoublePlantBlock has been read. One of
+    /// the same shape from any other mod still replaces the default when it is
+    /// reflective, and still mixes `HALF` when it reads `stateDefinition` and
+    /// its closure stores into an array.
+    #[test]
+    fn verified_block_double_plant_review_covers_no_other_mixin() {
+        use super::super::bases;
+        let Some(classes) = probes(&[
+            (
+                "net.minecraft.world.level.block.DoublePlantBlock",
+                "@Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) throws Exception { Class.forName(\"x\"); }",
+            ),
+            (
+                "net.minecraft.world.level.block.DoublePlantBlock",
+                "@Shadow protected StateDefinition stateDefinition;\n\
+                 @Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { Object[] a = new Object[1]; a[0] = ci; if (stateDefinition == null) a[0] = null; }",
+            ),
+            (
+                "net.minecraft.world.level.block.DoublePlantBlock",
+                "@Shadow protected StateDefinition stateDefinition;\n\
+                 @Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { if (stateDefinition == null) ci.hashCode(); }",
+            ),
+        ]) else {
+            return;
+        };
+        let ctor = block_ctor(bases::DOUBLE_PLANT);
+        let chain = chain_of(&[
+            "net/minecraft/world/level/block/VegetationBlock",
+            BLOCK_CLASS,
+        ]);
+        for (mixin, register, kept) in [
+            ("M0", true, true),
+            ("M1", false, false),
+            ("M2", false, true),
+        ] {
+            let mut session = selected_session(&classes, &[mixin]);
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            assert_eq!((hooks.graph, hooks.register), (false, register), "{mixin}");
+            // Both of the constructor chain's writes stay counted.
+            let counted = ctx.host().unknown_host_call_count() - before;
+            assert_eq!(counted, if register { 2 } else { 0 }, "{mixin}");
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed(bases::DOUBLE_PLANT), kept, "{mixin}");
         }
     }
 

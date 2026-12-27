@@ -223,6 +223,14 @@ fn parse_args() -> Args {
                     a.config_error = Some(error);
                 }
             }
+            "--fabric-session-folder" => {
+                if let Err(error) = a
+                    .fabric_config
+                    .add_session_folder(&it.next_if(|v| !v.starts_with("--")).unwrap_or_default())
+                {
+                    a.config_error = Some(error);
+                }
+            }
             "--fabric-config" => {
                 if let Err(error) = a
                     .fabric_config
@@ -282,6 +290,10 @@ fn parse_args() -> Args {
         a.config_error.get_or_insert_with(|| {
             "--fabric-install-view requires --fabric-client-version-jar".into()
         });
+    }
+    if let Err(error) = a.fabric_config.check_session_folders() {
+        // A list that could not be read has its own error.
+        a.config_error.get_or_insert(error);
     }
     if a.fabric_config.client_version.is_some()
         && (!a.fabric_config.production_client || std::env::var_os("DECAF_RESOLVE_ONLY").is_some())

@@ -359,6 +359,19 @@ impl MixinSummary {
     /// later are the global hazard any mod code is, not a property of the
     /// Mixin.
     pub fn keeps_declared_statics(&self, lookup: &Lookup<'_>, reach: &ClinitReach) -> bool {
+        self.keeps_declared_statics_past(lookup, reach, &|_| false)
+    }
+
+    /// [`Self::keeps_declared_statics`] for a consumer that has read the code
+    /// behind some target field reads: `apart` answers whether every read of
+    /// that field is proved to hand no array store its array. It settles only
+    /// that one condition. Every other one, and every other read, stays.
+    pub(crate) fn keeps_declared_statics_past(
+        &self,
+        lookup: &Lookup<'_>,
+        reach: &ClinitReach,
+        apart: &dyn Fn(&FieldKey) -> bool,
+    ) -> bool {
         if self.opaque.is_some() || !self.mutable.is_empty() || !self.added_fields.is_empty() {
             return false;
         }
@@ -378,7 +391,8 @@ impl MixinSummary {
             // A store in code left unread is one it did not see.
             if effects.cut
                 || effects.writes.iter().any(target_field)
-                || (effects.array_stores && effects.reads.iter().any(target_field))
+                || (effects.array_stores
+                    && effects.reads.iter().any(|f| target_field(f) && !apart(f)))
             {
                 return false;
             }
@@ -2400,6 +2414,33 @@ mod tests {
                 s.keeps_declared_statics(&lookup, &reach),
                 kept,
                 "{mixin}: {s:?}"
+            );
+        }
+        // A consumer's proof about one read settles that read's array stores
+        // and nothing else.
+        let past = |mixin: &str, field: &str| {
+            summarize(mixin, &lookup).keeps_declared_statics_past(
+                &lookup,
+                &ClinitReach::default(),
+                &|f| f.owner == Owner::Target && f.name == field,
+            )
+        };
+        assert!(past("demo/ArrayStore", "ARR"));
+        assert!(!past("demo/ArrayStore", "VALUE"));
+        for mixin in [
+            "Quiet",
+            "WithConstants",
+            "ClinitHook",
+            "Wild",
+            "MutableStatic",
+        ] {
+            assert!(!past(&format!("demo/{mixin}"), "ARR"), "{mixin}");
+        }
+        for mixin in ["StaticWriter", "ClinitWriter", "NamedWriter"] {
+            let s = summarize(&format!("demo/{mixin}"), &lookup);
+            assert!(
+                !s.keeps_declared_statics_past(&lookup, &ClinitReach::default(), &|_| true),
+                "{mixin}"
             );
         }
         // An initializer that constructs the target runs constructor hooks.

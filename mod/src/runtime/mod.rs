@@ -372,6 +372,7 @@ mod vec2;
 #[doc(hidden)]
 pub use callback_marker::test_token as callback_test_token;
 mod sound_event;
+mod source_silent;
 mod unmodifiable_sublist;
 pub use parked_threads::ParkedThread;
 #[cfg(test)]
@@ -4214,6 +4215,30 @@ pub trait Host {
         None
     }
 
+    /// Folders the launch declared absent and made Decaf's own for one process. Each one's
+    /// whole subtree holds executed Decaf writes only, never what a skipped call may have put
+    /// there.
+    fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
+    /// The session folder that is `path` (canonical) or holds it.
+    fn session_folder_of(&self, path: &str) -> Option<&str> {
+        self.session_folder_paths()?
+            .iter()
+            .find(|folder| {
+                path.strip_prefix(folder.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .map(String::as_str)
+    }
+
+    /// Whether only the mark at `/` leaves `path` alone: a session file, or anything at or
+    /// below a session folder.
+    fn session_owned(&self, path: &str) -> bool {
+        self.session_config_file(path) || self.session_folder_of(path).is_some()
+    }
+
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
     fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
@@ -4968,6 +4993,7 @@ pub struct StdHost {
     io_files: cow_io::IoFiles,
     // Launch policy is immutable across plugin rollback. Only the file bytes roll back.
     session_config_files: BTreeSet<String>,
+    session_folders: BTreeSet<String>,
     // Follows the files across plugin rollback, separate from mod-visible paths.
     io_epoch_cause: Option<Arc<(MethodRef, OperandTier)>>,
     // One exact game member and both count baselines, never part of a snapshot.
@@ -5639,6 +5665,7 @@ impl StdHost {
             io_files: Default::default(),
             io_epoch_cause: None,
             session_config_files: BTreeSet::new(),
+            session_folders: BTreeSet::new(),
             game_file_proof: None,
             io_file_bytes: Default::default(),
             io_dirs: Default::default(),
@@ -5989,7 +6016,7 @@ impl StdHost {
         let trimmed = canonical.trim_end_matches('/');
         let mut at = if trimmed.is_empty() { "/" } else { trimmed };
         loop {
-            if at == "/" && self.session_config_file(trimmed) {
+            if at == "/" && self.session_owned(trimmed) {
                 return self.io_paths.contains_key("?unknown-file:/");
             }
             if self.io_paths.contains_key(&format!("?unknown-file:{at}"))
@@ -6777,6 +6804,45 @@ impl StdHost {
             self.unknown_host_calls
                 .count("hotspot#session config files (only executed Decaf writes are applied)()V");
         }
+        Ok(())
+    }
+
+    /// Opt in only by naming single folders of the game folder that the launcher showed to be
+    /// absent at the start. Nothing is created, so the model answers for a missing folder until
+    /// an executed call makes it. A skipped Fabric call may have made its own copy, so this
+    /// launch always reports a deviation. No mark is removed and no host file is ever opened.
+    pub fn declare_session_folders(&mut self, names: &BTreeSet<String>) -> Result<(), String> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut folders = BTreeSet::new();
+        for name in names {
+            let path = format!("/horizon/game/{name}");
+            let below = format!("{path}/");
+            let marked_below = self.io_paths.keys().any(|key| {
+                key.strip_prefix("?unknown-file:")
+                    .or_else(|| key.strip_prefix("?unknown-path:"))
+                    .is_some_and(|marked| marked.starts_with(&below))
+            });
+            // `io_is_directory` also refuses `config` and `mods`, which the game fills.
+            if name.contains('/')
+                || !Self::is_fabric_config_name(name)
+                || marked_below
+                || self.io_file_unknown(&path)
+                || self.io_is_directory(&path)
+                || self.io_files.contains_key(&path)
+                || self.io_file_bytes.contains_key(&path)
+                || self.query_resource(&path).is_some()
+            {
+                return Err(format!(
+                    "cannot declare invalid, occupied or unknown session folder {name}"
+                ));
+            }
+            folders.insert(path);
+        }
+        self.session_folders.extend(folders);
+        self.unknown_host_calls
+            .count("hotspot#session folders (only executed Decaf writes are applied)()V");
         Ok(())
     }
 
@@ -20178,6 +20244,10 @@ impl Host for StdHost {
 
     fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
         (!self.session_config_files.is_empty()).then_some(&self.session_config_files)
+    }
+
+    fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+        (!self.session_folders.is_empty()).then_some(&self.session_folders)
     }
 
     fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
@@ -39715,8 +39785,8 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         let mut at = path;
         loop {
             // As in StdHost::io_file_unknown, only the global comparison mark is
-            // outside an explicitly session-owned file. All local marks still win.
-            if at == "/" && self.host.session_config_file(path) {
+            // outside an explicitly session-owned path. All local marks still win.
+            if at == "/" && self.host.session_owned(path) {
                 return self.io_paths.contains_key("?unknown-file:/");
             }
             if self.io_paths.contains_key(&Self::io_unknown_path_key(at)) {

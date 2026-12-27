@@ -290,6 +290,43 @@ public final class FactoryBlock extends Block {
         }
     }
 
+    /**
+     * What {@code PoiTypes.getBlockStates(block)} gave twice. The method is private without a
+     * mod's access widener, so the caller asks through JNI.
+     */
+    public static void poiBlockStates(Block block, java.util.Set<BlockState> set,
+            java.util.Set<BlockState> again, int size) {
+        var all = block.getStateDefinition().getPossibleStates();
+        if (!(set instanceof com.google.common.collect.ImmutableSet) || set == again
+                || set.size() != size || all.size() != size || !set.equals(again)) {
+            throw new AssertionError("poi block states");
+        }
+        // The definition's own objects, in its order.
+        int at = 0;
+        for (Object state : (java.util.Set<?>) set) {
+            if (state != all.get(at++)) throw new AssertionError("poi block state at " + (at - 1));
+        }
+        // VillagersPlus: new PoiType(getBlockStates(block), 1, 1), then the first state's block.
+        var type = new PoiType(set, 1, 1);
+        if (!type.matchingStates().equals(set)
+                || type.matchingStates().iterator().next().getBlock() != block) {
+            throw new AssertionError("poi type of a block");
+        }
+    }
+
+    /** Its own getter runs in the game, and no answer may skip it. */
+    public static final class OwnGetter extends Block {
+        public OwnGetter(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        public StateDefinition<Block, BlockState> getStateDefinition() {
+            ++observations;
+            return super.getStateDefinition();
+        }
+    }
+
     public static final class OddSet extends java.util.HashSet<BlockState> {
         @Override
         public Object[] toArray() {

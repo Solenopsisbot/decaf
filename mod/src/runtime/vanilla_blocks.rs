@@ -9,7 +9,7 @@
 //! (`Blocks.CHAIN`, removed before 26.3) is no 26.3 block: Java fails to link it
 //! (`NoSuchFieldError`), so the host answers no block for it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// The block id `Blocks.<field>` registers (`minecraft:stone`), `None` for a
@@ -51,6 +51,27 @@ pub(crate) fn exact_class(id: &str) -> Option<&'static str> {
             .collect()
     });
     CLASSES.get(id).copied()
+}
+
+/// Whether `values` names one state of the vanilla block `id` whole: every property the block
+/// has, each with a value of its domain, and no other. Where the block's properties are not
+/// proved, only a state listing none is taken, as `BlockStateParser.serialize` writes the sole
+/// state of a block without properties.
+pub(crate) fn is_whole_state(id: &str, values: &BTreeMap<String, String>) -> bool {
+    let known = exact_class(id).and_then(crate::runtime::vanilla_block_state_definers::whole_definition);
+    let Some(fields) = known else {
+        return values.is_empty() && is_vanilla_id(id);
+    };
+    fields.len() == values.len()
+        && fields.iter().all(|field| {
+            crate::runtime::vanilla_block_state_properties::domain(field).is_some_and(
+                |(name, mut domain)| {
+                    values
+                        .get(name)
+                        .is_some_and(|value| domain.any(|known| known == value))
+                },
+            )
+        })
 }
 
 /// The 408 registered 26.3 blocks no `public static final Block` of `Blocks` holds, sorted:
@@ -361,6 +382,50 @@ mod tests {
         }
         for id in ["minecraft:chest", "minecraft:white_wool", "demo:stone"] {
             assert_eq!(exact_class(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_whole_state_has_exactly_its_blocks_properties() {
+        let whole = |id: &str, values: &[(&str, &str)]| {
+            let values = values
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            is_whole_state(id, &values)
+        };
+        for (class, fields) in EXACT_CLASSES {
+            for field in *fields {
+                let id = field_id(field).unwrap();
+                let pillar = class.ends_with("/RotatedPillarBlock");
+                for axis in ["x", "y", "z"] {
+                    assert_eq!(whole(&id, &[("axis", axis)]), pillar, "{id}");
+                }
+                let plain = class.ends_with("/Block") || class.ends_with("/CraftingTableBlock");
+                assert_eq!(whole(&id, &[]), plain, "{id}");
+            }
+        }
+        let cases: [(&str, &[(&str, &str)], bool); 12] = [
+            ("minecraft:grass_block", &[("snowy", "true")], true),
+            ("minecraft:grass_block", &[("snowy", "1")], false),
+            ("minecraft:snow", &[("layers", "8")], true),
+            ("minecraft:snow", &[("layers", "0")], false),
+            ("minecraft:birch_log", &[("axis", "w")], false),
+            ("minecraft:birch_log", &[("axis", "x, y")], false),
+            (
+                "minecraft:birch_log",
+                &[("axis", "y"), ("lit", "true")],
+                false,
+            ),
+            // No proof of its class: a state listing no property is still the sole one.
+            ("minecraft:iron_ore", &[], true),
+            ("minecraft:hay_block", &[("axis", "y")], false),
+            ("minecraft:white_wool", &[], true),
+            ("demo:stone", &[], false),
+            ("demo:log", &[("axis", "y")], false),
+        ];
+        for (id, values, expected) in cases {
+            assert_eq!(whole(id, values), expected, "{id} {values:?}");
         }
     }
 

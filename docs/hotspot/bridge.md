@@ -491,8 +491,21 @@ and hold only verified states. Any other set keeps the counted constructor.
 `matchingStates()` and `is(verified state)` then answer from the fields, and
 `maxTickets()` and `validRange()` do when no counted number had been answered
 before the constructor. `game_method_exact` gates each member, so lootr's and
-wover's handlers on `is` count that call alone. `NONE`, `equals`, `hashCode`,
-`toString` and all of `PoiTypes` stay counted.
+wover's handlers on `is` count that call alone. `NONE`, `equals`, `hashCode` and
+`toString` stay counted.
+
+`PoiTypes.getBlockStates(block)`, which VillagersPlus opens with an access widener
+and passes to that constructor, is
+`ImmutableSet.copyOf(block.getStateDefinition().getPossibleStates())` in 26.3.
+For a verified block whose class inherits `getStateDefinition()`, the parent's own
+Guava makes that copy from the definition's one list (below): the same state
+objects, in the game's order, and a new set for each call, as in the game. A
+vanilla block, an unverified one, one with its own getter, and `null` keep the
+count. `game_method_exact` gates the method. Lithium 0.26.5's `PoiTypesMixin` is
+let past it by its SHA-256: its one body, a static initializer, replaces the map
+`TYPE_BY_STATE`, which this method never reads. That map and
+`registerBlockStates` stay counted, so VillagersPlus's later
+`TYPE_BY_STATE.put` is not answered.
 
 `StateDefinition.getPossibleStates()` on a verified definition answers its one
 `ImmutableList`, as the 26.3 method returns its `states` field. The states are

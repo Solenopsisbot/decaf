@@ -1330,6 +1330,28 @@ impl HostContext<'_, '_> {
         })
     }
 
+    /// What the model holds for each session folder: `None` when it or a path below it is
+    /// unknown, `Some(None)` when nothing is there, else the number of names in it. Reporting
+    /// only, as [`Self::session_config_snapshot`].
+    pub fn session_folder_snapshot(&self) -> impl Iterator<Item = (&str, Option<Option<usize>>)> {
+        let rt = &*self.runtime;
+        rt.host.session_folders.iter().map(|path| {
+            let state = if rt.io_file_unknown(path) || rt.io_unknown_below(path) {
+                None
+            } else {
+                match file_attributes::directory_listing(&rt.io_dirs, &rt.io_files, path) {
+                    file_attributes::Listing::NotDirectory if rt.io_files.contains_key(path) => {
+                        None // a file took the name
+                    }
+                    file_attributes::Listing::NotDirectory => Some(None),
+                    file_attributes::Listing::Entries(names) => Some(Some(names.len())),
+                    file_attributes::Listing::Unknown => None,
+                }
+            };
+            (path.as_str(), state)
+        })
+    }
+
     /// Read the live root mark and the counted call behind it, if any. A path can
     /// be marked directly, so the mark alone determines whether the root is unknown.
     pub fn file_epoch(&self) -> (bool, Option<&(MethodRef, OperandTier)>) {
@@ -3065,6 +3087,157 @@ mod tests {
             ctx.mark_path_unknown(path);
             assert!(ctx.runtime.io_file_unknown(b), "{path}");
         }
+    }
+
+    /// A declared absent folder answers a filtered listing after the epoch, for its own subtree
+    /// only, and no longer once a counted change may have reached it.
+    #[test]
+    fn a_session_folder_answers_until_a_counted_change_may_reach_it() {
+        const F: &str = "/horizon/game/packs";
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1, "one count per launch");
+        assert!(!host.io_is_directory(F), "declaring one makes nothing");
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let method = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: "()V".into(),
+        };
+        let skipped = method("demo/Plugin", "skipped");
+        // `null` for a missing folder. `None` when the model counted the call.
+        let list = |session: &mut HostSession, path: &str| {
+            session
+                .with_host_io(|host| {
+                    let jar = NativeJar::default();
+                    let before = host.unknown_host_call_count();
+                    let path = Value::Host(HostRef::new(HostKind::Path, path));
+                    let (owner, to_file) = ("java/nio/file/Path", "()Ljava/io/File;");
+                    let file = jar
+                        .invoke_virtual_with_args(owner, "toFile", to_file, path, &[], host)
+                        .unwrap();
+                    let value = jar.invoke_virtual_with_args(
+                        "java/io/File",
+                        "listFiles",
+                        "(Ljava/io/FileFilter;)[Ljava/io/File;",
+                        file,
+                        &[Value::Ref(Some("filter".into()))],
+                        host,
+                    );
+                    (host.unknown_host_call_count() == before).then(|| value.unwrap())
+                })
+                .unwrap()
+        };
+        let mut session = open(host.clone());
+        session
+            .enter()
+            .note_counted_call(&skipped, OperandTier::Other);
+        assert_eq!(list(&mut session, F), Some(Value::Ref(None)));
+        for other in ["packs2", "Packs", "other", "config/packs"] {
+            let other = format!("/horizon/game/{other}");
+            assert_eq!(list(&mut session, &other), None, "{other}");
+        }
+        {
+            let ctx = session.enter();
+            assert!(ctx.file_epoch().0, "the epoch itself stays");
+            assert!(ctx.runtime.io_file_unknown("/horizon/game"));
+            assert!(!ctx.runtime.io_file_unknown("/horizon/game/packs/a/b"));
+        }
+        // The same launch without the declaration.
+        let mut strict = open(StdHost::new());
+        strict
+            .enter()
+            .note_counted_call(&skipped, OperandTier::Other);
+        assert_eq!(list(&mut strict, F), None);
+
+        let files = "java/nio/file/Files";
+        for (name, paths, known) in [
+            ("move", &["config/a", "config/b"][..], true),
+            ("move", &["config/a", "packs/b"][..], false),
+            ("delete", &["packs"][..], false),
+            ("delete", &["/horizon/game"][..], false),
+            ("write", &[][..], false),
+            ("createDirectories", &["config/a"][..], true),
+            ("createDirectories", &["/horizon/game"][..], true),
+            ("createDirectories", &["packs/a"][..], false),
+            ("createTempFile", &["config"][..], true),
+            ("createTempFile", &["/horizon/game"][..], false),
+            ("createTempFile", &["packs/a"][..], false),
+        ] {
+            let mut session = open(host.clone());
+            {
+                let mut ctx = session.enter();
+                let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+                ctx.counted_file_paths(&method(files, name), &paths);
+                ctx.note_counted_call(&method(files, name), OperandTier::Other);
+                let shown: Vec<_> = ctx.session_folder_snapshot().collect();
+                assert_eq!(shown, [(F, known.then_some(None))], "{name} {paths:?}");
+            }
+            let expect = known.then_some(Value::Ref(None));
+            assert_eq!(list(&mut session, F), expect, "{name} {paths:?}");
+        }
+        for mark in ["/", "/horizon/game", F, "/horizon/game/packs/a"] {
+            let mut session = open(host.clone());
+            session.enter().mark_path_unknown(mark);
+            assert_eq!(list(&mut session, F), None, "{mark}");
+        }
+    }
+
+    /// Executed writes are kept, and entries still follow the ordinary listing rules: the
+    /// filter is the mod's code, so a listing it decides is counted.
+    #[test]
+    fn a_session_folder_keeps_executed_writes() {
+        const F: &str = "/horizon/game/packs";
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let skipped = MethodRef {
+            owner: "demo/Plugin".into(),
+            name: "skipped".into(),
+            descriptor: "()V".into(),
+        };
+        ctx.note_counted_call(&skipped, OperandTier::Other);
+        ctx.runtime.io_dirs.insert(F.into());
+        let shown = |ctx: &HostContext<'_, '_>| {
+            let (path, state) = ctx.session_folder_snapshot().next().unwrap();
+            assert_eq!(path, F);
+            state
+        };
+        assert_eq!(shown(&ctx), Some(Some(0)));
+        ctx.runtime
+            .io_files
+            .insert(format!("{F}/a.zip"), "x".into());
+        assert_eq!(shown(&ctx), Some(Some(1)));
+        ctx.mark_file_unknown("packs/a.zip");
+        assert_eq!(shown(&ctx), None);
+    }
+
+    #[test]
+    fn session_folders_are_free_single_names() {
+        let declare = |host: &mut StdHost, name: &str| {
+            host.declare_session_folders(&BTreeSet::from(["ok".into(), name.into()]))
+        };
+        for bad in ["", ".", "..", "a/b", "/a", "a b", "config", "mods"] {
+            let mut host = StdHost::new();
+            assert!(declare(&mut host, bad).is_err(), "{bad}");
+            assert!(host.session_folders.is_empty(), "no partial declaration");
+            assert_eq!(host.unknown_host_call_count(), 0);
+        }
+        for mark in ["/horizon/game/packs", "/horizon/game/packs/a"] {
+            let mut host = StdHost::new();
+            host.mark_presented_paths_unknown([mark]);
+            assert!(declare(&mut host, "packs").is_err(), "{mark}");
+        }
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::new()).unwrap();
+        assert_eq!(
+            host.unknown_host_call_count(),
+            0,
+            "nothing asked, nothing counted"
+        );
     }
 
     #[test]

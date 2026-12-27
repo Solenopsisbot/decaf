@@ -1246,6 +1246,14 @@ public final class Carriers {
                     && pinnedClass(load("net/minecraft/network/protocol/ping/ServerPingPacketListener"), "30927891616d3b9cbec7e539fe011f24f6dae736ed64d5e3aed16aac723d8727")
                     && pinnedClass(load("net/minecraft/server/network/ServerPlayerConnection"), "8f1858ac0d3e0dc9dd195d68cfc4bffd0502c931fb93ef6ed44d619a6be4482e")
                     && pinnedClass(load("net/minecraft/network/TickablePacketListener"), "ab38214818d7b72e88fb571bfc2e8425a94f9ff1532812457e5139039c152501");
+                // One running command's source (bridge/command_source.rs): Object and these four
+                // interfaces are its whole hierarchy.
+                case "net/minecraft/commands/CommandSourceStack" ->
+                    pinnedClass(load("net/minecraft/commands/CommandSourceStack"), "8161302b9b64443a5ace9aad6c2edbbdca34d732c8d90bf966fb4d1583835f5f")
+                    && pinnedClass(load("net/minecraft/commands/SharedSuggestionProvider"), "72580d123c1f6be67e848b74035690f567ba1974ec74eb91d716fa9a58216d6e")
+                    && pinnedClass(load("net/minecraft/server/permissions/PermissionSetSupplier"), "b6c5b9ab1ecad34823017fc5a840f5123d080fef49feca6d9ffda233aff13de5")
+                    && pinnedClass(load("net/minecraft/commands/ExecutionCommandSource"), "edaa1842d7883e72b0a3b20927d2351774e7a4bf8656084cb9326d913d41555b")
+                    && pinnedClass(load("net/fabricmc/fabric/api/permission/v1/PermissionContextOwner"), "7899779423abe0e7daecb785f65834d6f182bd18977b93406cbf1b677be575ab");
                 // One player life's Player.abilities (server_objects::ABILITIES): extends Object,
                 // no interfaces, no Object overrides in 26.3, so its own bytes are the whole surface.
                 case "net/minecraft/world/entity/player/Abilities" ->

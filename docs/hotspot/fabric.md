@@ -148,6 +148,38 @@ SHA-256 of each available session file at startup and after the entrypoints.
 A missing digest means the file was absent, still open or unknown. The
 global unknown mark and its first cause remain visible.
 
+### Experimental session folders
+
+`--fabric-session-folder NAME` does the same for one folder that does not
+exist when the game starts. Kiwi, for example, asks whether `kiwipacks` holds
+a pack before it registers its commands. Sunrise accepts
+`DECAF_FABRIC_SESSION_FOLDERS` as a JSON array of names. A name is one part,
+directly in the game folder.
+
+The option needs an [install view](#install-view), and the launch is refused
+unless the view shows that nothing has that name. An existing folder is refused
+even when it is empty, since the view does not say what is in it. The option
+never supplies contents.
+
+From then on the folder and everything below it are Decaf's own copy. It
+starts missing and follows the writes the virtual filesystem executes. If a
+skipped Fabric call would have made the folder or put a file in it, that change
+is absent here. Use the option only when nothing else in the launch should
+write there. Calls on the folder go through the usual rules, so a listing with
+an entry and a filter is still counted.
+
+The folder becomes unknown for good when a counted file change names a path
+at, above or below it, or has no known destination. Making a parent directory
+does not count as a change. A counted temporary file does when it is in the
+folder, or beside it while the folder is missing. The game folder and its other
+children get no exception.
+
+The option adds one unsupported call, has its own cache key and turns
+`ran-clean` into `ran-partial`. The CLI reports it under
+`fabric_session_folders`. `fabric_boot` records at startup and after the
+entrypoints whether each folder is known, whether it exists and how many names
+it has. Without the option nothing changes.
+
 ## The declared launch (default)
 
 A standalone Linux Fabric server launch is declared by default (w1220 P5): Decaf pins and checks

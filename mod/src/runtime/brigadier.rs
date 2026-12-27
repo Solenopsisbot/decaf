@@ -566,6 +566,151 @@ struct Execution {
     pending: Vec<Pending>,
 }
 
+/// What an embedder's command run ([`StdHost::open_command_source`]) puts back when it ends.
+/// Dropping it closes nothing: hand it to [`StdHost::close_command_source`].
+#[must_use = "the command stays open until close_command_source"]
+#[derive(Debug)]
+pub struct OpenCommand {
+    run: usize,
+    marks: crate::runtime::heap::CallLogMark,
+    outer: Option<Box<EventFiring>>,
+}
+
+const SOURCE_STACK: &str = "net/minecraft/commands/CommandSourceStack";
+
+/// A run whose Java code the embedder executes itself (Decaf's HotSpot engine). The
+/// interpreter's own runs are [`NativeJar::run_command`]'s.
+impl StdHost {
+    /// Open a run for `source` and answer its `CommandSourceStack` handle, a new object for
+    /// every run. The host answers in the command's firing until the run is closed.
+    ///
+    /// Only one run is open at a time: a command that runs another one is not modelled.
+    pub fn open_command_source(
+        &mut self,
+        source: CommandSource,
+        facade: Arc<EventFacade>,
+    ) -> Result<(OpenCommand, Value), NativeError> {
+        if self.brigadier.exec.is_some() {
+            return Err(NativeError::Metadata(
+                "brigadier: a command is already running".into(),
+            ));
+        }
+        let run = self.brigadier.new_run();
+        let value = handles::source(run, 0);
+        // The handle's index is clamped, so past the bound two runs would share an object.
+        if handles::source_of(&value) != Some((run, 0)) {
+            return Err(NativeError::Metadata("brigadier: too many runs".into()));
+        }
+        let context = EventContext {
+            level: source.dimension.clone(),
+            player: source.player,
+            ..EventContext::default()
+        };
+        let marks = self.call_log_mark();
+        let outer = self.game_event.replace(Box::new(EventFiring::new(
+            GameEvent::RegisterCommands,
+            facade,
+            context,
+        )));
+        self.brigadier.exec = Some(Box::new(Execution {
+            run,
+            invocation: None,
+            sources: vec![source],
+            pending: Vec::new(),
+        }));
+        self.refresh_player_views();
+        Ok((OpenCommand { run, marks, outer }, value))
+    }
+
+    /// End the run and answer what it sent, in order. Its source names nothing afterwards:
+    /// unlike the interpreter's runs it is not kept, so a source a mod held on to is unknown.
+    ///
+    /// Refused when the run is no longer open (its server ended or restarted meanwhile). The
+    /// host's firing is then the new server's and stays as it is, and the messages are gone.
+    pub fn close_command_source(
+        &mut self,
+        open: OpenCommand,
+    ) -> Result<Vec<CommandMessage>, NativeError> {
+        if self
+            .brigadier
+            .exec()
+            .is_none_or(|exec| exec.run != open.run)
+        {
+            return Err(NativeError::Metadata(
+                "brigadier: the command's server ended before it did".into(),
+            ));
+        }
+        let exec = self.brigadier.exec.take();
+        self.game_event = open.outer;
+        self.refresh_player_views();
+        self.rewind_call_log(open.marks);
+        Ok(exec
+            .map(|exec| exec.pending)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|Pending::Text(message)| message)
+            .collect())
+    }
+
+    /// Whether `handle` is the source of the run that is open now.
+    pub fn owns_command_source(&self, handle: &crate::runtime::HostRef) -> bool {
+        let value = Value::Host(handle.clone());
+        self.brigadier.is_running_source(&value) && self.brigadier.source(&value).is_some()
+    }
+
+    /// Queue `source.sendFailure(message)`, or answer `false` having changed nothing: the caller
+    /// must then count and refuse the call.
+    ///
+    /// Accepted only for the open run's own source and an unstyled literal without siblings.
+    /// 26.3's method (javap) sends `Component.empty().append(message).withStyle(RED)` unless
+    /// `silent` is set or the source rejects failures. The game applies all three when the
+    /// embedder delivers the [`MessageKind::Failure`]; a source made for a dispatch is never
+    /// silent, and only the `with*` methods, which stay counted, make another one.
+    pub fn send_command_failure(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> bool {
+        if r.owner != SOURCE_STACK
+            || r.name != "sendFailure"
+            || r.descriptor != "(Lnet/minecraft/network/chat/Component;)V"
+        {
+            return false;
+        }
+        let (Value::Host(handle), [message]) = (receiver, args) else {
+            return false;
+        };
+        if !self.owns_command_source(handle)
+            // A set `Style` is kept beside the JSON, so ask for it by itself.
+            || crate::runtime::host_component::state_of(message, Some(&self.component_states))
+                .is_none_or(|state| state.style.is_some())
+            // A selected Mixin that runs in the method, or may store what it reads, changes it.
+            || !self.game_method_unselected(SOURCE_STACK, &r.name, &r.descriptor)
+            || !self.source_silent_kept()
+            || !self.game_final_field_kept(
+                SOURCE_STACK,
+                "source",
+                "Lnet/minecraft/commands/CommandSource;",
+            )
+        {
+            return false;
+        }
+        let Some(text) = CommandText::of(message, &self.component_states) else {
+            return false;
+        };
+        !text.translate
+            && text.component.is_none()
+            && self
+                .brigadier
+                .queue(Pending::Text(CommandMessage {
+                    kind: MessageKind::Failure,
+                    text,
+                }))
+                .is_ok()
+    }
+}
+
 fn marker(text: String) -> Value {
     Value::Ref(Some(text))
 }
@@ -3377,5 +3522,148 @@ mod tests {
         }
         assert!(h.brigadier.exec.as_ref().unwrap().pending.is_empty());
         assert_eq!(h.unknown_host_call_count(), 2);
+    }
+
+    fn console() -> CommandSource {
+        CommandSource {
+            name: "Server".into(),
+            level: 4,
+            player: None,
+            dimension: Some("minecraft:overworld".into()),
+        }
+    }
+
+    fn send_failure() -> MethodRef {
+        MethodRef {
+            owner: SOURCE_STACK.into(),
+            name: "sendFailure".into(),
+            descriptor: "(Lnet/minecraft/network/chat/Component;)V".into(),
+        }
+    }
+
+    fn open(h: &mut StdHost) -> (OpenCommand, Value) {
+        h.open_command_source(console(), Arc::default()).unwrap()
+    }
+
+    fn failure(text: &str) -> CommandMessage {
+        CommandMessage {
+            kind: MessageKind::Failure,
+            text: CommandText {
+                text: text.into(),
+                translate: false,
+                component: None,
+            },
+        }
+    }
+
+    #[test]
+    fn an_embedders_command_collects_literal_failures_in_order() {
+        let mut h = host();
+        let (run, source) = open(&mut h);
+        assert!(h.game_event.is_some());
+        // `literal("")` is a literal too; percent signs and quotes are text, not a format.
+        let texts = ["Error - a \"b\" %s \u{e9}", ""];
+        for text in texts {
+            let message = crate::runtime::host_component::literal(text);
+            assert!(h.send_command_failure(&send_failure(), &source, &[message]));
+        }
+        assert_eq!(
+            h.close_command_source(run).unwrap(),
+            texts.map(failure).to_vec()
+        );
+        assert!(h.game_event.is_none() && h.brigadier.exec.is_none());
+        assert_eq!(h.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn an_embedders_command_accepts_nothing_but_a_bare_literal_failure() {
+        let mut h = host();
+        let (run, source) = open(&mut h);
+        let literal = crate::runtime::host_component::literal("no");
+        let styled = crate::runtime::host_component::literal("no");
+        crate::runtime::host_component::change(
+            &mut h.component_states,
+            &styled,
+            &crate::runtime::facade_text::argument,
+            |state| state.siblings.push(crate::runtime::host_component::literal("more")),
+        )
+        .unwrap();
+        for message in [
+            styled,
+            crate::runtime::host_component::translatable("commands.help.failed"),
+            Value::Ref(None),
+            marker("no".into()),
+            source.clone(),
+        ] {
+            assert!(!h.send_command_failure(&send_failure(), &source, &[message]));
+        }
+        assert!(!h.send_command_failure(&send_failure(), &source, &[]));
+        for (owner, name, descriptor) in [
+            (
+                SOURCE_STACK,
+                "sendSystemMessage",
+                "(Lnet/minecraft/network/chat/Component;)V",
+            ),
+            (
+                SOURCE_STACK,
+                "sendFailure",
+                "(Lnet/minecraft/network/chat/Component;Z)V",
+            ),
+            (
+                "example/Source",
+                "sendFailure",
+                "(Lnet/minecraft/network/chat/Component;)V",
+            ),
+        ] {
+            let r = MethodRef {
+                owner: owner.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            assert!(!h.send_command_failure(&r, &source, std::slice::from_ref(&literal)));
+        }
+        assert!(!h.send_command_failure(
+            &send_failure(),
+            &Value::Ref(None),
+            std::slice::from_ref(&literal)
+        ));
+        assert!(h.close_command_source(run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_embedders_source_ends_with_its_command() {
+        let mut h = host();
+        let literal = [crate::runtime::host_component::literal("no")];
+        let (first, old) = open(&mut h);
+        assert!(h.open_command_source(console(), Arc::default()).is_err());
+        // The refused second command left the first one open.
+        assert!(h.send_command_failure(&send_failure(), &old, &literal));
+        assert_eq!(h.close_command_source(first).unwrap(), [failure("no")]);
+        assert!(!h.send_command_failure(&send_failure(), &old, &literal));
+        assert!(h.brigadier.source(&old).is_none());
+
+        let (second, new) = open(&mut h);
+        assert_ne!(old, new);
+        assert!(!h.send_command_failure(&send_failure(), &old, &literal));
+        assert!(h.send_command_failure(&send_failure(), &new, &literal));
+        // A new server drops the run, and the old run cannot take the new firing away.
+        h.start_server_views();
+        assert!(!h.send_command_failure(&send_failure(), &new, &literal));
+        let (third, _) = open(&mut h);
+        assert!(h.close_command_source(second).is_err());
+        assert!(h.brigadier.exec.is_some() && h.game_event.is_some());
+        assert!(h.close_command_source(third).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_embedders_failure_waits_for_the_launchs_mixins() {
+        let mut h = host();
+        let (run, source) = open(&mut h);
+        let literal = [crate::runtime::host_component::literal("no")];
+        h.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(!h.send_command_failure(&send_failure(), &source, &literal));
+        h.install_game_mixins(crate::runtime::GameMixins::Selected(Default::default()));
+        assert!(h.send_command_failure(&send_failure(), &source, &literal));
+        assert_eq!(h.close_command_source(run).unwrap().len(), 1);
     }
 }

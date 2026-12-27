@@ -333,3 +333,16 @@ pub(crate) fn is_block_class(class: &str) -> bool {
 pub(crate) fn adds_properties(class: &str) -> bool {
     row(class).is_some_and(|declaring| !declaring.is_empty())
 }
+
+/// Every property of a state of the vanilla block class `class`, as `BlockStateProperties` fields
+/// (26.3 `javap -p -c` of the declaring class: one `Builder.add`, no `super` call, and `<clinit>`
+/// copies the field). `None` where that was not read, never "no properties".
+pub(crate) fn whole_definition(class: &str) -> Option<&'static [&'static str]> {
+    match row(class)? {
+        "" => Some(&[]),
+        "net/minecraft/world/level/block/RotatedPillarBlock" => Some(&["AXIS"]),
+        "net/minecraft/world/level/block/SnowyBlock" => Some(&["SNOWY"]),
+        "net/minecraft/world/level/block/SnowLayerBlock" => Some(&["LAYERS"]),
+        _ => None,
+    }
+}

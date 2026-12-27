@@ -41,6 +41,9 @@ import decaf.rt.sandbox.Policy.Action;
  * would chase the root through every JDK and library method that takes an {@code Object}; not
  * handing it out closes them all. The other ways to the root, each closed:
  * <ul>
+ * <li>The {@code CommandContext} a command runs with ({@code embed::commands}, "The run"):
+ *     {@code getRootNode} is counted when its answer is the game's root, whichever context
+ *     ({@code copyFor}, {@code getChild}) it is asked of. A mod's own context answers as written.
  * <li>Brigadier's own answers that hold it: {@code findNode(List.of())} (the root itself),
  *     {@code parse} and {@code execute} (a {@code CommandContext}'s {@code getRootNode}),
  *     {@code getCompletionSuggestions}: gated members, counted. A node has no parent link, so
@@ -84,6 +87,7 @@ public final class GameCommands {
     private static final String DISPATCHER = "com/mojang/brigadier/CommandDispatcher";
     private static final String NODE = "com/mojang/brigadier/tree/CommandNode";
     private static final String ROOT = "com/mojang/brigadier/tree/RootCommandNode";
+    private static final String CONTEXT = "com/mojang/brigadier/context/CommandContext";
 
     /** The session's dispatcher and its root; null outside a session or before registration. */
     private static volatile Object dispatcher, root;
@@ -152,7 +156,8 @@ public final class GameCommands {
     /**
      * Whether {@code owner#name} (the declaring owner, as {@code Rewrite} resolves it) is gated:
      * its answer depends on the children of the receiver, for a {@link #NODE}, or on the whole
-     * tree, for a {@link #DISPATCHER}; or it is {@link #REGISTER}, which a read tree refuses.
+     * tree, for a {@link #DISPATCHER}; or it is the root itself, for a {@link #CONTEXT}; or it is
+     * {@link #REGISTER}, which a read tree refuses.
      */
     static boolean member(String owner, String name) {
         return switch (owner) {
@@ -171,6 +176,7 @@ public final class GameCommands {
                 default -> false;
             };
             case ROOT -> name.equals("equals");
+            case CONTEXT -> name.equals("getRootNode");
             default -> false;
         };
     }
@@ -214,6 +220,12 @@ public final class GameCommands {
         if (registers(owner, name)) {
             requireOpen(receiver);
             return asWritten.run(args);
+        }
+        if (owner.equals(CONTEXT)) {
+            // A field read, so it is asked first: only the answer says whose context this is.
+            Object answer = asWritten.run(args);
+            return answer != null && answer == root
+                    ? Boundary.counted(owner, name, desc, result) : answer;
         }
         boolean game = receiver != null &&
                 (owner.equals(DISPATCHER) ? receiver == dispatcher : receiver == root);

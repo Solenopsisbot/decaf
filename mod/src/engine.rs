@@ -159,18 +159,25 @@ pub(crate) fn commands(
 
 /// One of those usages ran: what its engine answers (`engine_hotspot::run_command`). Never
 /// called in the default build, which registers none.
-pub(crate) fn run_command(loaded: &mut crate::LoadedJar, usage: &str) -> Box<mod_api::Text> {
+pub(crate) fn run_command(
+    loaded: &mut crate::LoadedJar,
+    usage: &str,
+    facade: std::sync::Arc<crate::runtime::events::EventFacade>,
+    host: &mut dyn crate::ServerHost,
+    source: &crate::CommandSource,
+    invocation: &crate::CommandInvocation,
+) -> Result<i32, Box<mod_api::Text>> {
     #[cfg(decaf_hotspot)]
     {
-        crate::engine_hotspot::run_command(loaded, usage)
+        crate::engine_hotspot::run_command(loaded, usage, facade, host, source, invocation)
     }
     #[cfg(not(decaf_hotspot))]
     {
-        let _ = loaded;
-        crate::refuse(
+        let _ = (loaded, facade, host, source, invocation);
+        Err(crate::refuse(
             usage,
             "this build has no engine but the interpreter".to_owned(),
-        )
+        ))
     }
 }
 

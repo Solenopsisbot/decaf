@@ -11,11 +11,17 @@
 //! (`block_states.rs`), and when walking the given set runs JDK or Guava code only.
 //! Any other set keeps the counted constructor, and so do the reads of that object.
 //!
+//! `PoiTypes.getBlockStates(block)`, which VillagersPlus passes to that constructor, is
+//! `ImmutableSet.copyOf(block.getStateDefinition().getPossibleStates())`. For a block whose
+//! definition the host verified, the parent's Guava makes that copy from the definition's own
+//! list: the block's real state objects, in the game's order, in a new set for each call. The
+//! host decides which calls these are (`hotspot_api/blocks/poi_states.rs`).
+//!
 //! This says nothing about a registry or a world. `PoiTypes.registerBlockStates`, the
-//! state-to-type map behind it, the vanilla types, `NONE`, and this record's `equals`,
-//! `hashCode` and `toString` stay with the host, which counts them.
+//! state-to-type map behind it (`TYPE_BY_STATE`), the vanilla types, `NONE`, and this record's
+//! `equals`, `hashCode` and `toString` stay with the host, which counts them.
 use super::*;
-use hotspot_api::blocks::STATE;
+use hotspot_api::blocks::{DEFINITION, STATE};
 
 const OWNER: &str = "net/minecraft/world/entity/ai/village/poi/PoiType";
 const SET_DESC: &str = "Ljava/util/Set;";
@@ -57,6 +63,8 @@ pub(crate) enum Call<'l> {
         states: JObject<'l>,
         state: JObject<'l>,
     },
+    /// `PoiTypes.getBlockStates(block)`, by the verified definition of `block`.
+    BlockStates { definition: Value },
 }
 
 /// Refuse an answer built from a call that was counted while it ran.
@@ -70,7 +78,7 @@ fn uncounted(env: &mut JNIEnv, before: usize) -> Result<(), Fail> {
 }
 
 impl<'l> Call<'l> {
-    /// With the state released: both arms call back into the bridge for each state.
+    /// With the state released: every arm calls back into the bridge for each state.
     pub(super) fn run(self, env: &mut JNIEnv<'l>) -> Result<JObject<'l>, Fail> {
         let before = item_values::counted_total(env)?;
         match self {
@@ -131,6 +139,25 @@ impl<'l> Call<'l> {
                         &[JValue::Bool(hit.into())],
                     )?
                     .l()?)
+            }
+            Self::BlockStates { definition } => {
+                // The list is the definition's own, complete one. Only it is read under the
+                // lock: the copy below hashes, and may compare, each state.
+                let states = retrying(env, |state, env| {
+                    let object =
+                        state.encode_value(env, definition.clone(), &format!("L{DEFINITION};"))?;
+                    state.possible_states(env, &definition, &object)
+                })?;
+                let copy = env
+                    .call_static_method(
+                        "com/google/common/collect/ImmutableSet",
+                        "copyOf",
+                        "(Ljava/util/Collection;)Lcom/google/common/collect/ImmutableSet;",
+                        &[JValue::Object(&states)],
+                    )?
+                    .l()?;
+                uncounted(env, before)?;
+                Ok(copy)
             }
         }
     }
@@ -210,6 +237,29 @@ impl State {
             )?
             .l()?;
         Ok(Some(snapshot))
+    }
+
+    /// `PoiTypes.getBlockStates(block)` for a verified block, with the gates of
+    /// [`Self::possible_states_call`]. `None` keeps the ordinary counted path.
+    pub(super) fn poi_block_states<'l>(
+        &mut self,
+        route: &Route,
+        args: &[Value],
+    ) -> Option<Produced<'l>> {
+        if route.kind != RouteKind::Static
+            || route.member.name != "getBlockStates"
+            || self.backend.host_only
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+        {
+            return None;
+        }
+        let definition = self
+            .backend
+            .host()
+            .jvm_poi_block_states(&route.member, args)?;
+        self.backend.host_calls += 1;
+        Some(Produced::PoiType(Call::BlockStates { definition }))
     }
 
     /// Answers a mod's own `PoiType`. `None` leaves the call to the host, which counts it.

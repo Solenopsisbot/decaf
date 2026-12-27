@@ -33,6 +33,19 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
                 .collect::<Vec<_>>()
         );
     }
+    let mut folders = context.session_folder_snapshot().peekable();
+    if folders.peek().is_some() {
+        result["session_folders"] = json!(
+            folders
+                .map(|(path, state)| json!({
+                    "path": path,
+                    "known": state.is_some(),
+                    "exists": state.map(|names| names.is_some()),
+                    "entries": state.flatten(),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     result
 }
 

@@ -1900,8 +1900,9 @@ pub struct EventFiring {
     block_hit: Option<Value>,
     /// Fabric's BlockPos while an attack or break is being delivered.
     dig_pos: Option<([i32; 3], Value)>,
-    /// The single BlockState argument of this BEFORE, AFTER or CANCELED event.
-    break_state: Option<(String, bool, Value)>,
+    /// The single BlockState argument of this BEFORE, AFTER or CANCELED event, with the whole
+    /// state it names (`None` for a marker of the block id alone).
+    break_state: Option<(String, Option<ClickedState>, Value)>,
     /// The running listener made a call that could have changed the clicked block and had no
     /// answer ([`StdHost::note_unanswered_world_call`]). The host's copy of the firing carries
     /// this, and [`GameListener::leave`] drops it: the call changed nothing in the live world,
@@ -1937,35 +1938,35 @@ impl EventFiring {
         }
     }
 
-    /// Fabric passes the same state to every listener. A state with no
-    /// properties is the sole state of its block, so a fully serialized
-    /// vanilla state like this can also be recognized on the next break.
-    /// Keep the per-event marker if the host only supplied the id, if the
-    /// state has properties, or if the hook reports the removed state (AFTER).
+    /// Fabric passes the same state to every listener. A vanilla state whose
+    /// every property is known is one object of its block's definition, so it
+    /// can also be recognized on the next break. Keep the per-event marker if
+    /// the host only supplied the id, if the state is not proved whole
+    /// (`vanilla_blocks::is_whole_state`), or if the hook reports the removed
+    /// state (AFTER).
     fn prepare_break_state(&mut self, host: &mut StdHost) {
         let Some(block) = self.context.block.as_deref() else {
             self.break_state = None;
             return;
         };
-        let sole = self.context.break_snapshot.as_ref().filter(|state| {
+        let whole = self.context.break_snapshot.as_ref().filter(|state| {
             matches!(
                 self.event,
                 GameEvent::BlockBreakBefore | GameEvent::BlockBreakCanceled
             ) && state.block == block
-                && state.properties.is_empty()
-                && crate::vanilla_blocks::is_vanilla_id(block)
+                && crate::vanilla_blocks::is_whole_state(block, &state.properties)
         });
         if self
             .break_state
             .as_ref()
-            .is_some_and(|(id, known, _)| id == block && *known == sole.is_some())
+            .is_some_and(|(id, known, _)| id == block && known.as_ref() == whole)
         {
             return;
         }
-        let value = sole
+        let value = whole
             .and_then(|state| host.live_block_state(block, &state.properties))
             .unwrap_or_else(|| block_state_marker(block));
-        self.break_state = Some((block.to_owned(), sole.is_some(), value));
+        self.break_state = Some((block.to_owned(), whole.cloned(), value));
     }
 
     pub(crate) fn root_texts<'a>(&'a self, out: &mut Vec<&'a str>) {
@@ -4476,7 +4477,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_single_state_break_reuses_the_default() {
+    fn only_a_whole_state_break_is_recognized_again() {
         let read = |firing: &mut EventFiring| {
             let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
             let mut host = StdHost::new();
@@ -4517,7 +4518,28 @@ mod tests {
         for (event, id, state) in [
             (before, iron, "minecraft:iron_block[bad]"),
             (before, iron, "minecraft:gold_block"),
-            (before, "minecraft:oak_log", "minecraft:oak_log[axis=y]"),
+            // A log has an axis, so without one this is no whole state, and not the default.
+            (before, "minecraft:oak_log", "minecraft:oak_log"),
+            (before, "minecraft:oak_log", "minecraft:oak_log[axis=w]"),
+            (before, "minecraft:oak_log", "minecraft:oak_log[facing=up]"),
+            (
+                before,
+                "minecraft:oak_log",
+                "minecraft:oak_log[axis=y,lit=true]",
+            ),
+            (before, "minecraft:oak_log", "minecraft:birch_log[axis=y]"),
+            // The table has no proof of which properties stairs have.
+            (
+                before,
+                "minecraft:oak_stairs",
+                "minecraft:oak_stairs[facing=north,half=top,shape=straight,waterlogged=false]",
+            ),
+            (before, "example:log", "example:log[axis=y]"),
+            (
+                GameEvent::BlockBreakAfter,
+                "minecraft:oak_log",
+                "minecraft:oak_log[axis=y]",
+            ),
             (before, "example:rock", "example:rock"),
             (GameEvent::BlockBreakAfter, iron, iron),
         ] {
@@ -4527,6 +4549,65 @@ mod tests {
             assert_eq!(first.same_object(&read(&mut event1)), Some(true));
             assert_eq!(first.same_object(&read(&mut make(event, id, state))), None);
         }
+    }
+
+    /// Every log of a tree is broken in one state, and a listener may still hold the last one.
+    #[test]
+    fn a_whole_vanilla_state_is_one_object_across_breaks() {
+        let make = |event, text: &str| {
+            let state = ClickedState::parse(text).unwrap();
+            EventFiring::new(
+                event,
+                Default::default(),
+                EventContext {
+                    pos: Some([156, 71, 155]),
+                    block: Some(state.block.clone()),
+                    break_snapshot: Some(state),
+                    ..Default::default()
+                },
+            )
+        };
+        let read = |firing: &mut EventFiring| {
+            let listener = GameListener::fabric_in_jvm(firing.event, Value::Int(0)).unwrap();
+            let mut host = StdHost::new();
+            let call = listener.enter(firing, &mut host).unwrap().unwrap();
+            let arg = call.arguments[3].clone();
+            listener.leave(call, firing, &mut host);
+            let Value::Host(state) = arg else {
+                panic!("{arg:?}")
+            };
+            state
+        };
+        let before = GameEvent::BlockBreakBefore;
+        for text in [
+            "minecraft:birch_log[axis=y]",
+            "minecraft:grass_block[snowy=false]",
+            "minecraft:snow[layers=8]",
+        ] {
+            let first = read(&mut make(before, text));
+            assert_eq!(first.key(), format!("game/block-state/{text}"));
+            for event in [before, GameEvent::BlockBreakCanceled] {
+                let next = read(&mut make(event, text));
+                assert_eq!(first.same_object(&next), Some(true), "{text}");
+            }
+        }
+        let mut firing = make(before, "minecraft:birch_log[axis=y]");
+        let upright = read(&mut firing);
+        // The listeners of one firing follow its state, not only its block.
+        firing.context.break_snapshot = ClickedState::parse("minecraft:birch_log[axis=x]");
+        let lying = read(&mut firing);
+        assert_eq!(lying.key(), "game/block-state/minecraft:birch_log[axis=x]");
+        assert_eq!(upright.same_object(&lying), Some(false));
+        // Which state the id alone or the default names stays unknown.
+        firing.context.break_snapshot = None;
+        let bare = read(&mut firing);
+        assert_eq!(bare.key(), "game/block-state/minecraft:birch_log");
+        assert_eq!(upright.same_object(&bare), None);
+        let Value::Host(default) = marker("game/default-block-state/minecraft:birch_log".into())
+        else {
+            unreachable!()
+        };
+        assert_eq!(upright.same_object(&default), None);
     }
 
     #[test]

@@ -3919,6 +3919,7 @@ mod tests {
             "random_bit_scope",
             "console_out",
             "session_config_files", // Canonical file names, no Java heap references.
+            "session_folders",      // Canonical folder names, no Java heap references.
             "io_epoch_cause",       // MethodRef and OperandTier metadata, no heap values.
             "io_files",
             "io_file_bytes",

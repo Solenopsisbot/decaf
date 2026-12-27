@@ -263,6 +263,22 @@ public final class Lambdas {
         }
     }
 
+    /**
+     * Whether {@code lambda} captures nothing, was made for {@code iface} by a site in
+     * {@code source} ({@code owner#method}, internal owner), and calls exactly the method
+     * {@code owner#name desc} (binary owner). False for a site whose target Decaf replaced: its
+     * recorded name is then not the method that runs.
+     */
+    static boolean calls(Object lambda, String source, String iface, String owner, String name, String desc) {
+        Site s;
+        synchronized (SITES) {
+            s = SITES.get(lambda.getClass());
+        }
+        return s != null && !s.fresh && s.source.equals(source) && s.ifaceName.equals(iface)
+                && s.targetName != null && s.targetName.equals(name) && s.targetDesc.equals(desc)
+                && s.targetOwnerOrOverride.equals(owner);
+    }
+
     /** The interpreter-compatible key of a lambda object, or null. */
     static String keyOf(Object o) {
         Class<?> cls = o.getClass();

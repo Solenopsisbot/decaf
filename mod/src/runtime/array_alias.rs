@@ -125,6 +125,8 @@ pub struct PackScan {
     unread: Option<String>,
     /// A class whose constant pool names both `Bootstrap` and `bootStrap`.
     bootstrap: Option<String>,
+    /// A class that may store `CommandSourceStack.silent` ([`crate::runtime::source_silent`]).
+    silent_store: Option<String>,
 }
 
 impl PackScan {
@@ -139,6 +141,7 @@ impl PackScan {
             seen: 0,
             unread: None,
             bootstrap: None,
+            silent_store: None,
         }
     }
 
@@ -256,6 +259,7 @@ impl PackScan {
         let need_hierarchy = !self.watched.is_empty();
         let (mut mixin, mut names_array, mut names_watched) = (false, false, false);
         let (mut names_bootstrap, mut names_start) = (false, false);
+        let mut source = crate::runtime::source_silent::Names::default();
         let read = scan_pool_and_hierarchy(bytes, need_hierarchy, |text| {
             mixin |= text == MIXIN.as_bytes();
             // A class reference, or the name `Class.forName` takes. A Mixin's `@Mixin` value
@@ -263,6 +267,7 @@ impl PackScan {
             names_bootstrap |= text == b"net/minecraft/server/Bootstrap"
                 || text == b"net.minecraft.server.Bootstrap";
             names_start |= text == b"bootStrap";
+            source.text(text);
             // Most texts have no `[`: ask that first, the pack has some 88,000 classes.
             names_array |= text.contains(&b'[')
                 && self
@@ -277,6 +282,9 @@ impl PackScan {
         };
         if names_bootstrap && names_start {
             self.bootstrap.get_or_insert_with(|| name.to_owned());
+        }
+        if source.may_store(bytes) {
+            self.silent_store.get_or_insert_with(|| name.to_owned());
         }
         if let Some((this_class, parents)) = hierarchy
             && !parents.is_empty()
@@ -328,6 +336,9 @@ impl PackScan {
         if let Some(class) = other.bootstrap {
             self.bootstrap.get_or_insert(class);
         }
+        if let Some(class) = other.silent_store {
+            self.silent_store.get_or_insert(class);
+        }
         if let Some(why) = other.unread {
             self.fail(why);
         }
@@ -354,6 +365,21 @@ impl PackScan {
         }
         match &self.bootstrap {
             Some(class) => Err(format!("{class} names Bootstrap.bootStrap")),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether no class of the pack can store `CommandSourceStack.silent` by name, Carpet's own
+    /// use of its setter aside ([`crate::runtime::source_silent`]).
+    pub(crate) fn source_silent_unstored(&self) -> Result<(), String> {
+        if let Some(why) = &self.unread {
+            return Err(why.clone());
+        }
+        if self.seen == 0 {
+            return Err("no class was scanned".into());
+        }
+        match &self.silent_store {
+            Some(class) => Err(format!("{class} may store CommandSourceStack.silent")),
             None => Ok(()),
         }
     }

@@ -15,10 +15,12 @@ mod hook_memo;
 mod hooks;
 mod initializers;
 mod mixins;
+mod poi_states;
 pub(crate) mod selected;
 mod super_definition;
 // For the pinned class hashes `crate::runtime::graph_mixins` checks.
 pub(crate) mod sha256;
+pub(crate) use client_graph::declared_statics_kept;
 pub use created::{EnumPlan, factory};
 pub(crate) use hook_memo::HookMemo;
 pub use hooks::{BlockHooks, block_state_answer};
@@ -813,6 +815,7 @@ pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
         sink(method.as_bytes());
     }
     sink(bases::VEC3I.as_bytes());
+    client_graph::feed_cache_schema(sink);
 }
 
 /// w1220-p1b: [`bases`]' javap-pinned `ClinitReach` for a game class, for the host's
@@ -829,7 +832,8 @@ impl HostContext<'_, '_> {
     /// Otherwise (the configured CLI launch fills only the runtime's
     /// selection) it is mixed when any Mixin real Mixin weaves into it may
     /// change its declared statics or `getstatic` resolution through it
-    /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`]). A duck
+    /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`], through
+    /// [`declared_statics_kept`] as at the launch's gate). A duck
     /// Mixin adding a fieldless interface and methods keeps them.
     ///
     /// BlockStateProperties is also mixed when a Mixin on a class its
@@ -866,8 +870,12 @@ impl HostContext<'_, '_> {
             };
             selected.iter().any(|mixin| {
                 !self.graph_proofs(class, mixin).plugin_harmless
-                    || !crate::runtime::mixin_handlers::summarize(mixin, &lookup)
-                        .keeps_declared_statics(&lookup, &reach)
+                    || !declared_statics_kept(
+                        class,
+                        &crate::runtime::mixin_handlers::summarize(mixin, &lookup),
+                        &lookup,
+                        &reach,
+                    )
             })
         }
     }

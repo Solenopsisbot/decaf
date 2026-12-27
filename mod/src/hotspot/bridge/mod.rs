@@ -23,6 +23,7 @@ mod block_records;
 mod block_states;
 mod chat_values;
 mod colors;
+pub(crate) mod command_source;
 mod component_fields;
 mod effect_proofs;
 mod entity_data;
@@ -59,6 +60,7 @@ use stream_captures::StreamCaptures;
 use crate::hotspot::facts::Facts;
 use block_items::BLOCK_ITEM_ID;
 use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
+use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
 
 const DATA_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
@@ -255,6 +257,8 @@ pub struct State {
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
     pub raised: Vec<String>,
+    /// The mod command whose source is live now (`command_source.rs`).
+    command: Option<command_source::Open>,
     constructor_counts: BTreeMap<String, usize>,
     /// O(1) running sum of `constructor_counts` so `unknown_count` never walks the map (S0-m1).
     constructor_counts_total: usize,
@@ -2434,6 +2438,7 @@ impl State {
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
+            command: None,
             constructor_counts: BTreeMap::new(),
             constructor_counts_total: 0,
             poisoned: None,
@@ -4559,6 +4564,9 @@ impl State {
     /// Returns the exact concrete shim class for `handle` if it is known, in the explicit
     /// verified-exact-shim allow-list (B2), and present in `facts` as a non-adapter shim.
     fn exact_shim_class<'a>(&mut self, handle: &'a HostRef) -> Option<&'a str> {
+        if handle.kind() == HostKind::CommandSource {
+            return self.command_source_class(handle);
+        }
         let brushable = self.backend.host().brushable_block_class(handle);
         let exact = handle
             .copper_chest_class()
@@ -5522,6 +5530,13 @@ impl State {
                 "unverified block property or color collection".into(),
             ));
         }
+        // A finished command's source is never handed out again, live Java object or not.
+        if let Value::Host(handle) = &value
+            && handle.kind() == HostKind::CommandSource
+            && self.exact_shim_class(handle).is_none()
+        {
+            return Err(Fail::Refuse("unverified command source".into()));
+        }
         if let Value::Host(handle) = &value
             && handle.kind() == HostKind::CommandRequirement
             && self.exact_shim_class(handle).is_none()
@@ -5878,7 +5893,7 @@ impl State {
             );
             if matches!(
                 carrier,
-                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES
+                LEVEL_RESOURCE | OPS | SCOREBOARD | PLAY_LISTENER | ABILITIES | COMMAND_SOURCE
             ) && !env
                 .call_static_method(
                     "decaf/rt/Carriers",
@@ -7450,6 +7465,11 @@ impl State {
         {
             return Ok(states);
         }
+        if recv.is_null()
+            && let Some(states) = self.poi_block_states(&route, &args)
+        {
+            return Ok(states);
+        }
         if let Some(answer) =
             self.block_answer(env, &route, receiver.as_ref(), raw_arguments, &args)?
         {
@@ -7497,6 +7517,9 @@ impl State {
                     Ok(None) => {}
                     Err(error) => break 'answer Err(error),
                 }
+            }
+            if arrays.is_empty() && self.command_source_call(&route, receiver.as_ref(), &args) {
+                break 'answer Ok(Value::Void);
             }
             self.backend
                 .dispatch_checked(&route, receiver.as_ref(), &args, &arrays, literal_rule)
@@ -8361,6 +8384,21 @@ impl Backend {
         {
             return Err(Fail::Refuse("unverified chat value receiver".into()));
         }
+        // `State::command_source_call` answered the one supported member before this. No other
+        // member, and no call handed a source, may reach a model that would invent its state.
+        if receiver
+            .into_iter()
+            .chain(args)
+            .chain(arrays.iter().flat_map(|(_, _, elements)| elements))
+            .any(command_source::is_source)
+        {
+            self.host_calls += 1;
+            self.session()
+                .enter()
+                .record_unknown_host_call(r)
+                .map_err(native_fail)?;
+            return Err(Fail::Counted);
+        }
         // Shared by boxed and scalar transports. Never return a neutral
         // boolean that a Predicate default could invert, or bind a constructor.
         if r.owner == PROVIDER_CHECK
@@ -8989,7 +9027,8 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
-    /// A mod's own `PoiType` (`poi_types.rs`), run with the state released.
+    /// A mod's own `PoiType`, or `PoiTypes.getBlockStates` (`poi_types.rs`), run with the
+    /// state released.
     PoiType(poi_types::Call<'l>),
     /// `SynchedEntityData.defineId` and its accessor (`entity_data.rs`), run released.
     EntityData(entity_data::Call<'l>),
@@ -10631,6 +10670,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::DataComponentPatch
             | HostKind::FabricAnyVersionPredicate
             | HostKind::CommandRequirement
+            | HostKind::CommandSource
             | HostKind::BlockStateProperty
             | HostKind::GameRuleCategory
             | HostKind::FabricBooleanRuleBuilder
@@ -11022,6 +11062,13 @@ pub(crate) const EXACT_SHIM_IDENTITY_OBJECT: &[ExactShimEntry] = &[
             "one per login, released on player_left or server stop",
         ),
         why: "26.3 ServerGamePacketListenerImpl -> ServerCommonPacketListenerImpl -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked",
+    },
+    ExactShimEntry {
+        class: COMMAND_SOURCE,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "never: held by the running command's scope and its CommandContext only",
+        ),
+        why: "26.3 CommandSourceStack -> Object, all interfaces shims, no Object overrides, fdcd7c055 bytes checked by Carriers.isServerObjectShim",
     },
     ExactShimEntry {
         class: ABILITIES,

@@ -1781,22 +1781,30 @@ public class Main {{
         assert!(report.get("fabric_declared_launch").is_none(), "{report}");
     }
 
-    // The VM question alone, and after the OS one. It agrees with the property it reads.
+    // The VM question alone, and after the OS one. It agrees with the property it reads. The JVM
+    // counts each question once. The interpreter's own copy of `onLoad` counts `isJ9Jvm` once more
+    // (docs/hotspot/mixin.md, "Plugin `onLoad` before the first mod class"): it models `isWindows`
+    // but not this member. The plugin's window holds the JVM's counts alone.
     let j9 = "io/netty/util/internal/PlatformDependent#isJ9Jvm()Z";
     let ask_j9 = r#"boolean j9 = io.netty.util.internal.PlatformDependent.isJ9Jvm();
         String vm = System.getProperty("java.vm.name");
         Main.seen = j9 + " " + (vm.regionMatches(true, 0, "ibm j9", 0, 6)
             || vm.regionMatches(true, 0, "eclipse openj9", 0, 14));"#;
-    for (first, count) in [
-        ("", 1),
-        ("io.netty.util.internal.PlatformDependent.isWindows();", 2),
+    for (first, asked, expected) in [
+        ("", 1, json!([[j9, 2]])),
+        (
+            "io.netty.util.internal.PlatformDependent.isWindows();",
+            2,
+            json!([[j9, 2], [windows, 1]]),
+        ),
     ] {
         let report = launch(&format!("{first} {ask_j9}"), "", "", true, true);
         assert_eq!(observed(&report), "false false", "{report}");
-        let calls = &report["unknown_host_calls"];
-        assert!(calls.to_string().contains(j9), "{report}");
-        assert_eq!(counted(&report), count == 2, "{report}");
-        assert_eq!(report["unknown_host_call_count"], count, "{report}");
+        assert_eq!(report["unknown_host_calls"], expected, "{report}");
+        assert_eq!(counted(&report), asked == 2, "{report}");
+        assert_eq!(report["unknown_host_call_count"], asked + 1, "{report}");
+        let in_jvm = &report["mixin"]["plugin_decisions"]["counted"];
+        assert_eq!(in_jvm, &json!({"demo.Plug": asked}), "{report}");
         let after = &report["fabric_boot"]["after_open"];
         assert_eq!(after["root_unknown"], false, "{report}");
     }
@@ -2032,8 +2040,13 @@ public class Main {{
     let declared = &[profile, "--fabric-tmpdir", "/tmp"][..];
     let root = |report: &Value, at: &str| report["fabric_boot"][at]["root_unknown"].clone();
     let calls = |report: &Value| report["unknown_host_calls"].to_string();
+    // The members the JVM counted in a plugin's window, without the interpreter's own copy.
+    let in_jvm = |report: &Value| report["mixin"]["selection_tainted"]["keys"].to_string();
 
-    // Dispatch and an idle worker both use the real queue, and the files stay known.
+    // Dispatch and an idle worker both use the real queue, and the files stay known. The one count
+    // is the interpreter's own copy of `onLoad` (docs/hotspot/mixin.md, "Plugin `onLoad` before the
+    // first mod class"). It has no queue to answer with and stops at the first one. The JVM's run
+    // counts nothing.
     let queues = format!(
         r#"java.nio.file.Path p = java.nio.file.Path.of("config", "probe.txt");
         java.nio.file.Files.writeString(p, "known");
@@ -2059,7 +2072,18 @@ public class Main {{
             "false false first,second,null a,b,null known",
             "{good}"
         );
-        assert!(!calls(&good).contains("PlatformDependent"), "{good}");
+        assert_eq!(
+            good["unknown_host_calls"],
+            json!([[
+                "io/netty/util/internal/PlatformDependent#newMpscQueue()Ljava/util/Queue;",
+                1
+            ]]),
+            "{good}"
+        );
+        let mixin = &good["mixin"];
+        assert_eq!(mixin["selection_counted"], false, "{good}");
+        assert_eq!(mixin["plugin_decisions"]["counted"], json!({}), "{good}");
+        assert_eq!(mixin["plugin_decisions"]["unattributed"], 0, "{good}");
         assert_eq!(root(&good, "after_open"), false, "{good}");
         assert_eq!(root(&good, "after_entrypoints"), false, "{good}");
         let launch = &good["fabric_declared_launch"];
@@ -2109,6 +2133,7 @@ public class Main {{
             .find_map(|line| line.strip_prefix("ANSWERS "))
             .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&plain.stderr)));
         assert_eq!(observed(&report), expected, "{opts} {env:?}: {report}");
+        assert!(!in_jvm(&report).contains("PlatformDependent"), "{report}");
         assert_eq!(root(&report, "after_open"), false, "{opts} {env:?}");
         classes.insert(expected.rsplit(' ').next().unwrap().to_owned());
     }

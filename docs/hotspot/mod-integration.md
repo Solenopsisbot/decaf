@@ -1117,6 +1117,10 @@ When it fires:
     dispatchers and dispatchers from ended worlds keep their ordinary behavior.
   - A command that is registered still can't run: `run_command` counts it and fails it, as for every
     HotSpot command, until there is a `CommandSourceStack` carrier.
+    - `embed::commands::JvmCommands::run` is the engine's half: one command, once, with a real
+      Brigadier `CommandContext`, for paths of literals and Brigadier string arguments.
+    - It needs the original line. The SDK's `CommandInvocation` holds none, so a caller must have it
+      from elsewhere or refuse. It must never be rebuilt from the parsed values.
 - In game the order is the same: callbacks, `SERVER_STARTING`, one walk.
   - The order decides the tree. For a path registered twice, Brigadier's `addChild` keeps the first
     requirement and argument type and takes the last command.
@@ -1160,7 +1164,8 @@ Round 4 (a2) counts all of them. A counted answer or a refusal is fine; a silent
     `findAmbiguities`;
   - on `CommandNode`: `getChild`, `getChildren`, `getRelevantNodes`, `findAmbiguities`, `equals`,
     `hashCode` (`equals` and `hashCode` compare and hash the children);
-  - on `RootCommandNode`: `equals`.
+  - on `RootCommandNode`: `equals`;
+  - on `CommandContext`: `getRootNode`, when its answer is the game's root.
 - At each call the receiver decides:
   - **The game's dispatcher or root.** Counted, with the counted call's neutral answer
     (`Boundary.counted`).
@@ -1415,6 +1420,41 @@ holds until a `CommandSourceStack` carrier lets the engine evaluate a predicate 
 
 - the interpreter's `requirement_level` probes a predicate with sources of levels 0 to 4;
 - HotSpot could do the same with real sources.
+
+### The running command's source
+
+`embed::command_source::CommandScope` gives the embedder a real `CommandSourceStack` for one command.
+`engine_hotspot::run_command` doesn't use it yet: it still counts and refuses every usage.
+
+- **Lifetime.** `CommandScope::enter(&session, env, source, facade)` opens the command, `source()` is
+  the Java object for Brigadier's own `CommandContext`, and `exit()` answers `CommandReply { messages,
+  clean }`. All of it happens in one dispatch window; the borrow of `Session` stops a `hand_over` in
+  between. A dropped scope closes the command and discards its messages. Commands don't nest.
+- **Identity.** Each run has a new object of the exact shim class, and one object throughout. Nothing
+  pins it. `Carriers.isServerObjectShim` checks the bytes of the class and its four interfaces.
+- **What it answers.** `sendFailure(Component)` with an unstyled literal without siblings. Every other
+  member, and every call that is handed the source, is counted and refused. That includes
+  `sendSuccess`, `sendSystemMessage`, `getServer`, `permissions` and the `with*` methods.
+- **After the command** the source is stale: a call on it is counted and refused, and it can't cross
+  again. A server stop or start ends the run too, and `exit()` then answers an error.
+- **A refused run sends nothing more.** `/kiwi eval` catches `Throwable` and sends the exception's text,
+  so it would report Decaf's own `Refused` as its error. Once anything is counted or refused during the
+  run, `sendFailure` is refused too and `clean` is false. The embedder must then fail the command, even
+  if it returned normally. A `LinkageError` from a shim gap is not counted when it is thrown, so a mod
+  that catches one can still report it.
+- **Mixins.** `sendFailure` is refused if a selected Mixin runs in it or may store the `silent` or
+  `source` fields, or while the selection isn't known. Fabric's own `CommandSourceStackMixin`
+  (`fabric-permission-api-v1`) passes: its selector `/^with/ desc=/CommandSourceStack;$/` is decided by
+  the description alone (`game_mixin_gate::returns_elsewhere`). As for `PlayerList.isOp`, what a Mixin
+  does in the constructor, or a config plugin does to the class, isn't judged.
+- **Carpet.** Its `CommandSourceStack_scarpetMixin` opens `silent` and merges `setupPrivates`, which
+  stores it. It passes by SHA-256 (`source_silent.rs`), and only while nothing else in the pack can store
+  the field by name: the launch's pack scan finds the text `setupPrivates` in Carpet's own three files
+  alone (they call it only on a source they are making), and no class that names both the source class and
+  `silent`. No other Mixin on the class may open or store `silent` either, in a constructor included.
+  Another Carpet build, or an add-on that calls the setter, stays counted.
+- **Delivery.** The messages are `MessageKind::Failure`. The game's own `sendFailure` adds the red style
+  and asks the source whether it accepts failures.
 
 ### What it waits on (routed by the coordinator)
 
@@ -2157,3 +2197,13 @@ whole `cargo test --lib` took 824 s against 412 s. So compare times within a rou
 | `crates/horizon-native-java/src/brigadier.rs` (round 4) | interpreter, read-only use | `requirement_of`, `StdHost::command_argument_kind`: the interpreter's names for a host value, reused by the walk |
 | `mod/src/engine_hotspot.rs`, `mod/src/engine.rs`, `mod/src/lib.rs` (round 4) | shared, smallest hook | The walk after `RegisterCommands`; `commands` (the tree as usages, gaps counted); `run_command` (counted) |
 | `crates/decaf-hotspot/src/main.rs` (round 3) | shared, smallest hook | `ticks --use-block` |
+
+## Command execution with parsed arguments
+
+Sunrise gives an executor the parsed literals and argument values. It does not preserve the original text, quoting, offsets or an enclosing execute command. An earlier player command hook cannot identify a particular execution. One command can reach the executor several times, or another command can intervene. The in-game path never reconstructs a line or consumes a previous hook observation.
+
+The JVM owner keeps the walked Brigadier nodes, commands and dispatcher. At server retirement or a new walk it releases the old tree. Only the tree description goes to the SDK. A command runs in a separate owner-thread window with the usual time limit and host handoff. The game waits for the host to return before delivering a reply. No registration listener runs in this window.
+
+Only the two eval callbacks from Kiwi 26.3.2 have a proof for the available context. The path, required permission level, source permission, live nodes, handler, original class digest and absence of changes to the handler are checked. The expression is the exact greedy argument parsed by Sunrise. The handler can ask for its source and that argument. The helper in the Brigadier source directory is part of the full game build. Standalone JDK tests that omit the game's libraries do not load it.
+
+The running source accepts an unstyled literal failure with no siblings. A caught bridge refusal still fails the command, and later text from that command is discarded. Replies already recorded before a refused operation keep their order. Styled success messages, arbitrary commands without a proven context, and registration that stops earlier in initialization remain unsupported. Command execution does not supply a missing registration.
