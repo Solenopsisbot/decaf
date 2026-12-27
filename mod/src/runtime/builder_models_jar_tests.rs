@@ -122,7 +122,7 @@ const STUBS: &[(&str, &str)] = &[
     ),
     (
         "net/minecraft/world/level/block/Blocks.java",
-        "package net.minecraft.world.level.block; public final class Blocks { public static final Block STONE = null; }",
+        "package net.minecraft.world.level.block; public final class Blocks { public static final Block COBBLESTONE = null; }",
     ),
     // Not modelled by the host: each call is counted (`base` answers the neutral `0`).
     (
@@ -282,8 +282,8 @@ public final class M implements ModInitializer {
   // `explosionResistance` applies `Math.max(0.0F, v)` (r17 R1, block side).
   // `legacy` writes every declared facet its copy left unknown but occlusion, which
   // `noCollision` writes, so it is declared; `full` leaves them all copied.
-  regBlock("full", new Block(BlockBehaviour.Properties.ofFullCopy(Blocks.STONE).setId(block("full"))));
-  regBlock("legacy", new Block(BlockBehaviour.Properties.ofLegacyCopy(Blocks.STONE).setId(block("legacy")).noCollision().strength(1f).friction(0.6f).requiresCorrectToolForDrops()));
+  regBlock("full", new Block(BlockBehaviour.Properties.ofFullCopy(Blocks.COBBLESTONE).setId(block("full"))));
+  regBlock("legacy", new Block(BlockBehaviour.Properties.ofLegacyCopy(Blocks.COBBLESTONE).setId(block("legacy")).noCollision().strength(1f).friction(0.6f).requiresCorrectToolForDrops()));
   regBlock("odd", new Block(BlockBehaviour.Properties.of().setId(block("odd")).strength(1f).setFlammable()));
   regBlock("plain", new Block(BlockBehaviour.Properties.of().setId(block("plain")).explosionResistance(-3f)));
   // R3: more settings than a record keeps.

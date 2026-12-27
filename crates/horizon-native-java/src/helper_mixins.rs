@@ -76,6 +76,10 @@
 //! * No listed Mixin changes `Identifier.equals` or `hashCode`, nor the identifier of a
 //!   `ResourceKey`. The other handlers in `register` run after the id is in.
 //!
+//! The game's own references of `minecraft:point_of_interest_type` (`vanilla_poi_types.rs`) and of
+//! sounds (`sound_event.rs`) use the same list through [`StdHost::register_binds`], and the first
+//! [`StdHost::resource_keys_listed`] as well.
+//!
 //! `HolderOwner` is left out on purpose. A holder only stores its owner, and Core Lib's jar has a
 //! development Mixin on `canSerialize` there that its plugin declines.
 use crate::entity_builder::{
@@ -1127,6 +1131,20 @@ impl StdHost {
                     .iter()
                     .all(|edit| pinned(pins, selection, target, &edit.summary).is_some())
             })
+        })
+    }
+
+    /// Whether every Mixin that may be on `ResourceKey` is one of `pins`, so that equal keys are one
+    /// object while a static field holds it. ModernFix's strong maps keep the first key, which for a
+    /// key of the game is that field's. Its other Mixin only adds an invoker, and MRU's a getter.
+    pub(crate) fn resource_keys_listed(&self, pins: &'static [Pin]) -> bool {
+        let GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        self.possible_mixins(RESOURCE_KEY).is_some_and(|edits| {
+            edits
+                .iter()
+                .all(|edit| pinned(pins, selection, RESOURCE_KEY, &edit.summary).is_some())
         })
     }
 

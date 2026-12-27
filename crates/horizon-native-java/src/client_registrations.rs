@@ -42,6 +42,9 @@ pub(crate) const SELECT_PROPERTY_TYPE: &str =
 /// [`crate::StdHost::conditional_property_mapper_exact`] holds.
 pub(crate) const CONDITIONAL_PROPERTIES: &str =
     "net/minecraft/client/renderer/item/properties/conditional/ConditionalItemModelProperties";
+/// `ItemTintSources`, whose mapper names the tint sources an item model's `tints` can use. Its
+/// mapper is answered only while [`crate::StdHost::item_tint_mapper_exact`] holds.
+pub(crate) const ITEM_TINT_SOURCES: &str = "net/minecraft/client/color/item/ItemTintSources";
 const SELECT_TYPE_CREATE_DESC: &str = "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/Codec;)Lnet/minecraft/client/renderer/item/properties/select/SelectItemModelProperty$Type;";
 const LATE_BOUND_ID_MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
 const ID_MAPPER_DESC: &str = "Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
@@ -49,7 +52,7 @@ const ID_MAPPER_PUT_DESC: &str =
     "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
 
 /// The 26.3 client's `static final ExtraCodecs.LateBoundIdMapper ID_MAPPER` fields whose
-/// registrations are recorded. `ItemTintSources` stays counted.
+/// registrations are recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdMapper {
     /// `RangeSelectItemModelProperties`: numeric item model properties.
@@ -62,15 +65,18 @@ pub(crate) enum IdMapper {
     SelectProperty,
     /// `ConditionalItemModelProperties`: boolean item model properties.
     ConditionalProperty,
+    /// `ItemTintSources`: the tint sources of an item model.
+    ItemTint,
 }
 
 impl IdMapper {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::RangeSelectProperty,
         Self::ItemModel,
         Self::SpecialModelRenderer,
         Self::SelectProperty,
         Self::ConditionalProperty,
+        Self::ItemTint,
     ];
 
     /// The class that declares the field.
@@ -83,6 +89,7 @@ impl IdMapper {
             }
             Self::SelectProperty => SELECT_PROPERTIES,
             Self::ConditionalProperty => CONDITIONAL_PROPERTIES,
+            Self::ItemTint => ITEM_TINT_SOURCES,
         }
     }
 
@@ -95,6 +102,7 @@ impl IdMapper {
             Self::SpecialModelRenderer => "client/special-model-renderer-id-mapper",
             Self::SelectProperty => "client/select-item-property-id-mapper",
             Self::ConditionalProperty => "client/conditional-item-property-id-mapper",
+            Self::ItemTint => "client/item-tint-source-id-mapper",
         }
     }
 
@@ -110,6 +118,7 @@ impl IdMapper {
             Self::SpecialModelRenderer => "special_model_renderer",
             Self::SelectProperty => "select_property",
             Self::ConditionalProperty => "conditional_property",
+            Self::ItemTint => "item_tint_source",
         }
     }
 
@@ -179,6 +188,15 @@ impl IdMapper {
                 "keybind_down",
                 "view_entity",
                 "component",
+            ],
+            Self::ItemTint => &[
+                "custom_model_data",
+                "constant",
+                "dye",
+                "grass",
+                "firework",
+                "potion",
+                "team",
             ],
         };
         id.strip_prefix("minecraft:")
@@ -1049,6 +1067,17 @@ const IDENTITY_EQUALITY: &[&str] = &[
     "com/mojang/serialization/codecs/RecordCodecBuilder$2",
 ];
 
+/// Whether `value`'s `equals` and `hashCode` are known to be `Object`'s.
+fn has_identity_equality(value: &HostRef) -> bool {
+    match value.kind() {
+        HostKind::JarObject => value
+            .class()
+            .is_some_and(|class| IDENTITY_EQUALITY.contains(&class)),
+        HostKind::DfuCodec => crate::dfu_codec::has_identity_equality(value),
+        _ => false,
+    }
+}
+
 /// `HashBiMap` asks the new value: `Objects.equal(value, entry.value)`.
 fn same_value(value: &HostRef, bound: &Value) -> SameValue {
     let Value::Host(bound) = bound else {
@@ -1057,14 +1086,7 @@ fn same_value(value: &HostRef, bound: &Value) -> SameValue {
     if value.same_object(bound) == Some(true) {
         return SameValue::Yes;
     }
-    let identity = match value.kind() {
-        HostKind::JarObject => value
-            .class()
-            .is_some_and(|class| IDENTITY_EQUALITY.contains(&class)),
-        HostKind::DfuCodec => crate::dfu_codec::has_identity_equality(value),
-        _ => false,
-    };
-    if identity && value.same_object(bound) == Some(false) {
+    if has_identity_equality(value) && value.same_object(bound) == Some(false) {
         SameValue::No
     } else {
         SameValue::Unknown
@@ -1072,11 +1094,13 @@ fn same_value(value: &HostRef, bound: &Value) -> SameValue {
 }
 
 /// Whether a `put` on `receiver` that [`id_mapper_put`] refuses is counted as well. The
-/// conditional mapper's field used to count on every read; now that the read is answered, an
-/// unsupported use is counted here instead.
+/// conditional and tint source mappers' fields used to count on every read; now that the read is
+/// answered, an unsupported use is counted here instead.
 pub(crate) fn refused_put_counts(receiver: &Value) -> bool {
-    crate::game_object::handle_key(receiver).and_then(IdMapper::of_handle)
-        == Some(IdMapper::ConditionalProperty)
+    matches!(
+        crate::game_object::handle_key(receiver).and_then(IdMapper::of_handle),
+        Some(IdMapper::ConditionalProperty | IdMapper::ItemTint)
+    )
 }
 
 /// 26.3 `ExtraCodecs.LateBoundIdMapper.put(id, value)` on a modelled `ID_MAPPER`:
@@ -1143,6 +1167,11 @@ pub(crate) fn id_mapper_put(
         // `hashCode` and `equals`; another codec may run a mod's.
         return refuse();
     }
+    let tint = mapper == IdMapper::ItemTint;
+    if tint && !has_identity_equality(codec) {
+        // The same question: a mod's own codec class may run code for its hash.
+        return refuse();
+    }
     for (other, bound) in id_mapper_entries(state, mapper) {
         // Two types `create` made are equal only when they are one object.
         let same = match bound {
@@ -1163,8 +1192,8 @@ pub(crate) fn id_mapper_put(
         mapper,
         id,
         codec: value.clone(),
-        // No item definition reads a select or conditional property from here.
-        counts: replaces_vanilla || select || conditional,
+        // No item definition reads a select or conditional property or a tint source from here.
+        counts: replaces_vanilla || select || conditional || tint,
     }))
 }
 
@@ -1813,6 +1842,66 @@ mod tests {
         }
     }
 
+    /// Travelers Backpack's three tint sources: record codecs, put as its client entrypoint does.
+    #[test]
+    fn item_tint_sources_register_and_every_put_counts() {
+        let mut host = StdHost::new().with_environment_type("CLIENT");
+        let tints = mapper(&mut host, IdMapper::ItemTint);
+        assert_eq!(mapper(&mut host, IdMapper::ItemTint), tints);
+        assert!(host.unknown_host_calls().is_empty());
+        let record = |n: u32| {
+            object(&format!(
+                "com/mojang/serialization/codecs/RecordCodecBuilder$2#{n}"
+            ))
+        };
+        let mut held = Vec::new();
+        for (n, path) in [(1, "backpack_dye"), (2, "left_fluid"), (3, "right_fluid")] {
+            let name = format!("travelersbackpack:{path}");
+            put(&mut host, &tints, &id(&name), &record(n)).unwrap();
+            held.push((name, record(n)));
+        }
+        // A built-in id is one more counted put.
+        put(&mut host, &tints, &id("minecraft:dye"), &record(4)).unwrap();
+        held.push(("minecraft:dye".to_owned(), record(4)));
+        assert_eq!(host.client_item_tint_sources(), held);
+        assert!(host.client_item_model_types().is_empty());
+
+        let put_key = format!("{LATE_BOUND_ID_MAPPER}#put{ID_MAPPER_PUT_DESC}");
+        let mut calls = 4;
+        assert_eq!(host.unknown_host_calls(), [(put_key.clone(), calls)]);
+        // Each refusal counts once and records nothing: a codec under a second id, a class whose
+        // `hashCode` is not known, and a key that is no `Identifier`.
+        let other = id("demo:other");
+        for (key, value) in [
+            (other.clone(), record(1)),
+            (other.clone(), object("demo/Codec#5")),
+            (other, Value::Int(1)),
+            (object("demo/Id#6"), record(7)),
+        ] {
+            refused(put(&mut host, &tints, &key, &value));
+            calls += 1;
+            assert_eq!(host.unknown_host_calls(), [(put_key.clone(), calls)]);
+        }
+        assert_eq!(host.client_item_tint_sources(), held);
+    }
+
+    /// As [`select_properties_wait_for_the_launchs_selection`].
+    #[test]
+    fn item_tint_sources_wait_for_the_launchs_selection() {
+        let mut pass = StdHost::new().with_environment_type("CLIENT");
+        pass.enforce_game_mixin_hooks();
+        let mut pending = StdHost::new().with_environment_type("CLIENT");
+        pending.install_game_mixins(crate::GameMixins::Pending);
+        for host in [&mut pass, &mut pending] {
+            let read = host.get_static(&mapper_field(ITEM_TINT_SOURCES)).unwrap();
+            assert!(!matches!(&read, Value::Host(h) if is_id_mapper_handle(h.key())));
+            assert_eq!(
+                host.unknown_host_calls(),
+                [(format!("{ITEM_TINT_SOURCES}#ID_MAPPER{ID_MAPPER_DESC}"), 1)]
+            );
+        }
+    }
+
     #[test]
     fn other_mappers_and_servers_stay_counted() {
         let modelled = IdMapper::ALL.map(IdMapper::owner);
@@ -1820,7 +1909,7 @@ mod tests {
             (
                 "CLIENT",
                 &[
-                    "net/minecraft/client/color/item/ItemTintSources",
+                    "net/minecraft/client/renderer/texture/atlas/SpriteSources",
                     "demo/ItemModels",
                 ][..],
             ),

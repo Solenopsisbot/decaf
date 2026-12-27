@@ -1144,7 +1144,7 @@ while `getInterfaces` observes only the direct declarations on the class queried
 unrelated types and existing assignability keep their ordinary behaviour.
 
 One interface is answered in place of that refusal: WorldWeaver's `PoiTypeExtension` on a mod's own
-`PoiType`, for a type test, a cast and `wover_setTag` only ([bridge.md](bridge.md)).
+`PoiType` or a vanilla one, for a type test, a cast and `wover_setTag` only ([bridge.md](bridge.md)).
 
 The CLI and embedded fixture `filtered_game_interfaces_refuse_observations` covers an enum,
 a server subclass and a level carrier. It exercises bytecode casts, tests, pattern switches, Class
@@ -1605,6 +1605,20 @@ DECAF_BLOCK_CACHE_JARS=/path/to/pack/jars cargo test --locked -p horizon-native-
 refuses the read. So does one whose numbers may have changed since: after any counted call, refusal
 or attempted write, everything known is dropped.
 
+Once any counted call has answered a number, no later `new Vec3(x, y, z)` is kept, because nothing
+marks what a mod computes from that number. Counts made while Mixin selects are included: on an
+undeclared client C2ME's plugins count `Runtime.maxMemory()`. The one exception is CobbleFurnies
+1.2.1, whose blocks turn their shapes in `<clinit>` through `ShapeUtil.rotateShape`. A corner is
+kept there when all of this holds (`decaf.rt.ShapeTurns`):
+
+- the shape is made of constant `Block.box` calls and `Shapes.or`, the direction is a constant, and
+  the initializer has no jump up to that `rotateShape` call, in the bytes given to `defineClass`;
+- `ShapeUtil` and its switch table class have the reviewed SHA-256 and no Mixin changed them;
+- the stack from the `Vec3` constructor to that very call holds the expected frames only.
+
+A shape from a parameter, another mod's copy of `ShapeUtil` or a call through a method reference
+still refuses. So does `ConnectedCounterShapes`, which turns a shape it is given.
+
 The gate is `crates/horizon-native-java/src/hotspot_api/vec3.rs`. It stays open under getter-only
 accessor Mixins and under Cicada 0.15.3's `Vec3dMixin`, which is matched by the SHA-256 of its class
 file. That Mixin adds `fromVector3d`, which overwrites the fields. Decaf does not run it, and every
@@ -1649,6 +1663,12 @@ files:
 DECAF_OWN_TAG_INTS_JARS=/path/to/pack/mods cargo test --locked -p horizon-native-java --lib -- \
     --ignored own_tag_ints::tests::the_packs_files_are_the_listed_ones
 ```
+
+### `PackType.getDirectory`
+
+`CLIENT_RESOURCES` answers `assets` and `SERVER_DATA` answers `data` (`bridge/block_enums.rs`), the interned
+literals 26.3's initializer passes. The receiver must be the live constant itself. A selected Mixin that may
+change `PackType`, an unknown or pending selection, and a constant a Mixin added all leave the call counted.
 
 ### `MobCategory` Mixins that leave the entity builder alone
 

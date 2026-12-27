@@ -38,6 +38,9 @@
 //! * `DECAF_FABRIC_CP`: the runtime classes and libraries (`scripts/build.sh`); its generated
 //!   shim jar is swapped for the release's.
 //!
+//! * `DECAF_COBBLEFURNIES_JAR`: `CobbleFurnies-Fabric-26.3-1.2.1.jar`, for the tests that turn its
+//!   own block shapes. Skipped without it, failed with `DECAF_REQUIRE_COBBLEFURNIES=1`.
+//!
 //! Run the whole suite under `unshare -rn` (the gate does): the oracle starts loader code.
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -4310,6 +4313,10 @@ struct Vec3Probe<'a> {
     cicada: Option<Vec<u8>>,
     /// The jar's class tweaker.
     tweaker: Option<&'a str>,
+    /// Class files of the jar, by entry name. The probe compiles against them too.
+    classes: &'a [(String, Vec<u8>)],
+    /// `(path, text)` of more sources of the jar.
+    sources: &'a [(&'a str, &'a str)],
 }
 
 /// The launch's report for a mod whose main entrypoint runs `body`, with `members` beside it.
@@ -4382,6 +4389,15 @@ public class Main implements net.fabricmc.api.ModInitializer {
         .replace("BODY", body),
     );
     let mut sources = vec![main];
+    for (path, text) in with.sources {
+        sources.push(write(&format!("src/{path}"), text));
+    }
+    let given = work.0.join("given");
+    for (name, bytes) in with.classes {
+        let file = given.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
     for (name, source) in with.mixins {
         sources.push(write(
             &format!("src/probe/mixin/{name}.java"),
@@ -4394,8 +4410,9 @@ public class Main implements net.fabricmc.api.ModInitializer {
     }
     let classes = work.0.join("classes");
     let cp = format!(
-        "{}:{}:{}",
+        "{}:{}:{}:{}",
         stubs.display(),
+        given.display(),
         inputs.cp,
         inputs.loader.display()
     );
@@ -4414,6 +4431,7 @@ public class Main implements net.fabricmc.api.ModInitializer {
         format!("{DUCK}.class"),
         fs::read(stubs.join(format!("{DUCK}.class"))).unwrap(),
     )];
+    entries.extend(with.classes.iter().cloned());
     if !with.mixins.is_empty() {
         let names: Vec<&str> = with.mixins.iter().map(|(name, _)| *name).collect();
         configs.push("probe.mixins.json");
@@ -4602,6 +4620,282 @@ fn a_shape_rotated_through_vec3_corners_keeps_its_exact_bounds() {
         let tag = format!("rotate-{}", what.replace(' ', "-"));
         let rep = vec3_probe(&inputs, &tag, VEC3_ROTATE, "rotate();", &with);
         assert_vec3_known(what, &rep);
+    }
+}
+
+/// A counted number: an undeclared launch does not say how large the heap is, and answers 0.
+const COUNTED_HEAP: &str = "java/lang/Runtime#maxMemory()J";
+
+/// The class files of CobbleFurnies 1.2.1 as its jar has them, without its metadata and Mixin
+/// configs, or `None` to skip.
+fn cobblefurnies() -> Option<Vec<(String, Vec<u8>)>> {
+    let Some(path) = std::env::var_os("DECAF_COBBLEFURNIES_JAR") else {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_COBBLEFURNIES").is_none(),
+            "DECAF_REQUIRE_COBBLEFURNIES is set but DECAF_COBBLEFURNIES_JAR is not"
+        );
+        eprintln!("skipped: needs DECAF_COBBLEFURNIES_JAR");
+        return None;
+    };
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut classes = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("com/lunazstudios/cobblefurnies/") && name.ends_with(".class") {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            classes.push((name, bytes));
+        }
+    }
+    assert!(!classes.is_empty());
+    Some(classes)
+}
+
+/// Checks the sides of a whole shape, in the block's package to read its `protected` shapes.
+const COBBLE_PROBE: &str = r#"package com.lunazstudios.cobblefurnies.block;
+import net.minecraft.world.phys.shapes.VoxelShape;
+public final class DecafProbe {
+    public static void sides(String what, VoxelShape shape, double... want) {
+        double inf = Double.POSITIVE_INFINITY;
+        double[] got = {inf, inf, inf, -inf, -inf, -inf};
+        shape.forAllBoxes((x0, y0, z0, x1, y1, z1) -> {
+            double[] box = {x0, y0, z0, x1, y1, z1};
+            for (int i = 0; i < 6; i++) got[i] = i < 3 ? Math.min(got[i], box[i]) : Math.max(got[i], box[i]);
+        });
+        for (int i = 0; i < 6; i++) if (want[i] != got[i])
+            throw new AssertionError(what + ": " + java.util.Arrays.toString(got));
+    }
+    public static void blocks() {
+        sides("toilet north", ToiletBlock.SHAPE_NORTH, 0.125, 0, 0, 0.9375, 1.125, 1);
+        sides("toilet east", ToiletBlock.SHAPE_EAST, 0, 0, 0.125, 1, 1.125, 0.9375);
+        sides("toilet south", ToiletBlock.SHAPE_SOUTH, 0.0625, 0, 0, 0.875, 1.125, 1);
+        sides("toilet west", ToiletBlock.SHAPE_WEST, 0, 0, 0.0625, 1, 1.125, 0.875);
+        sides("cabinet north", UpperCabinetBlock.SHAPE_NORTH, 0, 0, 0.375, 1, 1, 1);
+        sides("cabinet east", UpperCabinetBlock.SHAPE_EAST, 0, 0, 0, 0.625, 1, 1);
+        sides("cabinet south", UpperCabinetBlock.SHAPE_SOUTH, 0, 0, 0, 1, 1, 0.625);
+        sides("cabinet west", UpperCabinetBlock.SHAPE_WEST, 0.375, 0, 0, 1, 1, 1);
+        // Every other class of the jar that turns a shape in its initializer.
+        for (String name : new String[] {"ArmchairBlock", "CESBlock", "CabinetBlock", "CabinetryBlock",
+                "ChairBlock", "CurtainBlock", "DrawerBlock", "FreezerBlock", "FridgeBlock", "LampBlock",
+                "NightStandBlock", "SofaBlock", "TVBlock", "WallSupportBlock", "WoodChairBlock"}) {
+            try {
+                Class.forName("com.lunazstudios.cobblefurnies.block." + name);
+            } catch (ClassNotFoundException missing) {
+                throw new AssertionError(missing);
+            }
+        }
+    }
+}
+"#;
+
+/// A class that makes `north` and turns it by `east` in its initializer, after a counted number.
+fn turned(north: &str, east: &str) -> String {
+    format!(
+        "static double made = java.lang.Runtime.getRuntime().maxMemory() + 8.0;
+    static class Turned {{
+        static final VoxelShape NORTH = {north};
+        static final VoxelShape EAST = {east};
+    }}"
+    )
+}
+
+const TANK: &str = "Block.box(2, 9, 10, 14, 18, 16)";
+const COBBLE_TURN: &str = "com.lunazstudios.cobblefurnies.util.block.ShapeUtil.rotateShape";
+
+/// CobbleFurnies' own classes, run after a counted number: every shape its blocks turn in their
+/// initializers has the game's sides, and no `Vec3` is counted.
+#[test]
+fn cobblefurnies_turns_its_constant_shapes_after_a_counted_number() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let sources = [(
+        "com/lunazstudios/cobblefurnies/block/DecafProbe.java",
+        COBBLE_PROBE,
+    )];
+    let own = turned(TANK, &format!("{COBBLE_TURN}(NORTH, Direction.EAST)"));
+    for (tag, members, body) in [
+        (
+            "blocks",
+            "",
+            "java.lang.Runtime.getRuntime().maxMemory();
+             com.lunazstudios.cobblefurnies.block.DecafProbe.blocks();",
+        ),
+        // The same form in another class: what the refusals below change one thing of.
+        (
+            "own",
+            own.as_str(),
+            "com.lunazstudios.cobblefurnies.block.DecafProbe.sides(\"tank\", Turned.EAST,
+                 0, 0.5625, 0.125, 0.375, 1.125, 0.875);",
+        ),
+    ] {
+        let with = Vec3Probe {
+            classes: &classes,
+            sources: &sources,
+            cicada: Some(cicada_vec3_mixin()),
+            ..Default::default()
+        };
+        let rep = vec3_probe(&inputs, &format!("cobble-{tag}"), members, body, &with);
+        assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{tag}: {rep}");
+        assert_vec3_known(tag, &rep);
+    }
+}
+
+/// The real `ShapeUtil` proves nothing about a shape, a direction or a caller of another kind.
+#[test]
+fn cobblefurnies_turns_of_anything_else_refuse_after_a_counted_number() {
+    let (Some(inputs), Some(classes)) = (inputs(), cobblefurnies()) else {
+        return;
+    };
+    let east = format!("{COBBLE_TURN}(NORTH, Direction.EAST)");
+    let leak = "throw new AssertionError(\"leaked \" + Turned.EAST);";
+    let touch = [(
+        "Touch",
+        "@Mixin(com.lunazstudios.cobblefurnies.util.block.ShapeUtil.class)
+         public abstract class Touch { @Unique private static int touched; }",
+    )];
+    let none: &[(&str, &str)] = &[];
+    for (what, members, body, mixins) in [
+        (
+            "a counted number in the box",
+            turned("Block.box(2, 9, 10, 14, made + 9, 16)", &east),
+            leak,
+            none,
+        ),
+        (
+            "a counted number in a joined box",
+            turned(
+                &format!("Shapes.or({TANK}, {TANK}, Block.box(0, 0, 0, 16, made, 16))"),
+                &east,
+            ),
+            leak,
+            none,
+        ),
+        (
+            "a box a counted number chose",
+            turned(
+                &format!("made == 8 ? {TANK} : Block.box(0, 0, 0, 16, 16, 16)"),
+                &east,
+            ),
+            leak,
+            none,
+        ),
+        (
+            "a direction a counted number chose",
+            turned(
+                TANK,
+                &format!("{COBBLE_TURN}(NORTH, Direction.values()[(int) made - 4])"),
+            ),
+            leak,
+            none,
+        ),
+        (
+            "a shape from a parameter",
+            format!(
+                "static double made = java.lang.Runtime.getRuntime().maxMemory() + 8.0;
+                 static VoxelShape turn(VoxelShape shape) {{
+                     return {COBBLE_TURN}(shape, Direction.EAST);
+                 }}"
+            ),
+            "throw new AssertionError(\"leaked \" + turn(Block.box(2, 9, 10, 14, made + 9, 16)));",
+            none,
+        ),
+        (
+            "a method reference",
+            turned(
+                TANK,
+                "((java.util.function.BiFunction<VoxelShape, Direction, VoxelShape>)
+                    com.lunazstudios.cobblefurnies.util.block.ShapeUtil::rotateShape)
+                    .apply(NORTH, Direction.EAST)",
+            ),
+            leak,
+            none,
+        ),
+        (
+            "a corner of the mod's own",
+            turned(TANK, &east),
+            "lost(com.lunazstudios.cobblefurnies.util.block.ShapeUtil.rotateVec3(
+                 new Vec3(made, 1, 1), Direction.EAST));",
+            none,
+        ),
+        (
+            "a Mixin on ShapeUtil",
+            turned(TANK, &east),
+            leak,
+            touch.as_slice(),
+        ),
+    ] {
+        let with = Vec3Probe {
+            classes: &classes,
+            mixins,
+            ..Default::default()
+        };
+        let rep = vec3_probe(&inputs, "cobble-refused", &members, body, &with);
+        assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{what}: {rep}");
+        assert_vec3_unknown(what, &rep, "x");
+    }
+}
+
+/// The source of `ShapeUtil`, but for its switch: the turn is always east.
+const COBBLE_COPY: &str = r#"package com.lunazstudios.cobblefurnies.util.block;
+import java.util.concurrent.atomic.AtomicReference;
+import net.minecraft.core.Direction;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.*;
+public final class ShapeUtil {
+    public static VoxelShape rotateShape(VoxelShape shape, Direction direction) {
+        AtomicReference<VoxelShape> turned = new AtomicReference<>(Shapes.empty());
+        shape.forAllBoxes((x0, y0, z0, x1, y1, z1) -> {
+            Vec3 a = rotateVec3(new Vec3(x0 - 0.5, y0 - 0.5, z0 - 0.5), direction);
+            Vec3 b = rotateVec3(new Vec3(x1 - 0.5, y1 - 0.5, z1 - 0.5), direction);
+            turned.set(Shapes.or(turned.get(), Shapes.create(
+                    0.5 + Math.min(a.x, b.x), 0.5 + Math.min(a.y, b.y), 0.5 + Math.min(a.z, b.z),
+                    0.5 + Math.max(a.x, b.x), 0.5 + Math.max(a.y, b.y), 0.5 + Math.max(a.z, b.z))));
+        });
+        return turned.get();
+    }
+    public static Vec3 rotateVec3(Vec3 v, Direction direction) {
+        double x = v.x, y = v.y, z = v.z;
+        return new Vec3(-z, y, x);
+    }
+}
+"#;
+
+/// Without CobbleFurnies' own class file nothing is proven, whatever the code says it is: a
+/// class of that name that turns in the same way, and the same turn in the mod's own class.
+#[test]
+fn another_copy_of_the_turn_refuses_after_a_counted_number() {
+    let Some(inputs) = inputs() else {
+        return;
+    };
+    let sources = [(
+        "com/lunazstudios/cobblefurnies/util/block/ShapeUtil.java",
+        COBBLE_COPY,
+    )];
+    let own = turned(TANK, &format!("{COBBLE_TURN}(NORTH, Direction.EAST)"));
+    let none: &[(&str, &str)] = &[];
+    for (what, members, body, sources) in [
+        (
+            "another ShapeUtil",
+            own.as_str(),
+            "throw new AssertionError(\"leaked \" + Turned.EAST);",
+            sources.as_slice(),
+        ),
+        (
+            "the mod's own turn",
+            VEC3_ROTATE,
+            "java.lang.Runtime.getRuntime().maxMemory(); rotate();",
+            none,
+        ),
+    ] {
+        let with = Vec3Probe {
+            sources,
+            ..Default::default()
+        };
+        let rep = vec3_probe(&inputs, "turn-copy", members, body, &with);
+        assert_eq!(counted(&rep).get(COUNTED_HEAP), Some(&1), "{what}: {rep}");
+        assert_vec3_unknown(what, &rep, "x");
     }
 }
 
@@ -5021,7 +5315,18 @@ fn place_settings_refuse_what_the_counted_calls_did_not_keep() {
         assert!(failure.contains(&format!("#{stopped_by}(")), "{tag}: {rep}");
         assert!(!rep.to_string().contains("leaked"), "{tag}: {rep}");
         let counts = place_settings_counts(&rep);
-        assert_eq!(counts.get(stopped_by), Some(&1), "{tag}: {rep}");
+        if tag == "processor" {
+            // An unknown operand stops dispatch before addProcessor can run. The
+            // originating field read must be the one counted call for the operand.
+            let class =
+                "net/minecraft/world/level/levelgen/structure/templatesystem/BlockIgnoreProcessor";
+            let field = format!("{class}#STRUCTURE_BLOCKL{class};");
+            assert!(failure.contains(&field), "{tag}: {rep}");
+            assert_eq!(counted(&rep).get(&field), Some(&1), "{tag}: {rep}");
+            assert_eq!(counts.get(stopped_by), None, "{tag}: {rep}");
+        } else {
+            assert_eq!(counts.get(stopped_by), Some(&1), "{tag}: {rep}");
+        }
         assert_eq!(counts.get("clearProcessors"), None, "{tag}: {rep}");
     }
 }

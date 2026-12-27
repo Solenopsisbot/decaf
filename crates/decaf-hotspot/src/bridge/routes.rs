@@ -421,7 +421,11 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "Lcom/mojang/serialization/Codec;"
             ) | (
                 "net/minecraft/util/ExtraCodecs",
-                "JSON",
+                "JSON" | "ARGB_COLOR_CODEC",
+                "Lcom/mojang/serialization/Codec;",
+            ) | (
+                "net/minecraft/client/color/item/ItemTintSources",
+                "CODEC",
                 "Lcom/mojang/serialization/Codec;",
             ) | (
                 "net/minecraft/world/item/crafting/Recipe$CommonInfo",
@@ -440,7 +444,8 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "CODEC",
                 "Lcom/mojang/serialization/MapCodec;",
             ) | (
-                "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState"
+                "net/minecraft/client/renderer/block/dispatch/Variant"
+                    | "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState"
                     | "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked",
                 "MAP_CODEC",
                 "Lcom/mojang/serialization/MapCodec;",

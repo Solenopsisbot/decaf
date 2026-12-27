@@ -9725,6 +9725,149 @@ fn guava_char_sink_writes_the_file_model() {
     }
 }
 
+/// commons-io's `FileUtils.readFileToString(File)` (Biomes O' Plenty's `biome_toggles.json`) reads
+/// the file model (`decaf.rt.sandbox.CommonsFiles`). A file the model doesn't know refuses and
+/// leaves the declared files known. Every other operand, overload, member and route counts as
+/// before, and so does a commons-io that isn't the pinned one. No host file is read or made.
+#[test]
+fn commons_io_reads_a_known_file_from_the_model() {
+    let work = work("commons-io-read");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(extra) = game_libs(&rt.libs) else {
+        return;
+    };
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/commonsio/ReadProbe.java"),
+    )
+    .unwrap();
+    rt.compile_with(&[("probe/ReadProbe.java", &source)], &extra);
+    const READ: &str =
+        "org/apache/commons/io/FileUtils#readFileToString(Ljava/io/File;)Ljava/lang/String;";
+    const READ_AS: &str = "org/apache/commons/io/FileUtils#readFileToString(Ljava/io/File;Ljava/nio/charset/Charset;)Ljava/lang/String;";
+    const WRITE: &str = "org/apache/commons/io/FileUtils#write(Ljava/io/File;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;)V";
+    const INVOKE: &str = "java/lang/reflect/Method#invoke(";
+    const READ_STRING: &str = "java/nio/file/Files#readString(";
+    const OPEN: &str = "java/nio/file/Files#newInputStream(";
+    // Host files under the names the mod reads. No report may show them.
+    let cwd = work.0.join("cwd");
+    for name in ["toggles.json", "plain.json", "absent.json"] {
+        write(&cwd.join("config").join(name), "host-secret");
+    }
+    let host_files = files_under(&cwd);
+    let launch = |methods: &[&str], extra: &[PathBuf]| {
+        let main: Vec<String> = methods
+            .iter()
+            .map(|method| format!("probe.ReadProbe::{method}"))
+            .collect();
+        let jar = rt.jar(
+            &format!("read-{}.jar", methods.join("-")),
+            json!({"schemaVersion":1,"id":"read","version":"1","entrypoints":{"main":main}}),
+            &[
+                "probe/ReadProbe",
+                "probe/ReadProbe$1",
+                "probe/ReadProbe$1Read",
+            ],
+            vec![],
+        );
+        let mut parent = vec![rt.classes.as_path()];
+        parent.extend(rt.libs.iter().map(PathBuf::as_path));
+        parent.extend(extra.iter().map(PathBuf::as_path));
+        let args = [
+            "--fabric-session-config",
+            "toggles.json=\u{feff}{\r\n  \"caf\u{e9} \u{2603} \u{1f600}\": true\r\n}",
+            "--fabric-session-config",
+            "empty.toml=",
+            "--fabric-session-config",
+            "kept.toml=kept",
+            "--fabric-config",
+            "plain.json=supplied",
+        ];
+        let opts = "-Ddecaf.rewrite.cache=off";
+        let report = rt.run_output(&cwd, &[&jar], "main", &parent, opts, &args).0;
+        assert!(!report.to_string().contains("host-secret"), "{report}");
+        assert_eq!(files_under(&cwd), host_files, "{methods:?}: {report}");
+        report
+    };
+
+    // Exact, and nothing counted but the declaration.
+    for (method, seen) in [
+        ("declared", ""),
+        ("written", ""),
+        ("reference", ""),
+        ("plain", "supplied"),
+        (
+            "missing",
+            "java.nio.file.NoSuchFileException:config/absent.json/defaults",
+        ),
+    ] {
+        let report = launch(&[method], &extra);
+        assert_eq!(observed(&report), seen, "{method}: {report}");
+        if seen.is_empty() {
+            assert_eq!(report["failed"], json!([]), "{method}: {report}");
+        }
+        let calls = report["unknown_host_calls"].to_string();
+        assert!(!calls.contains("java/"), "{method}: {report}");
+        assert!(!calls.contains("org/apache/"), "{method}: {report}");
+    }
+
+    // After an earlier mark a declared file still answers. One that is only supplied, or was
+    // missing, refuses, and the read that refused leaves the declared files known.
+    let marked = launch(&["mark", "declared", "plain", "missing", "kept"], &extra);
+    for (index, returned) in [(1, true), (2, false), (3, false), (4, true)] {
+        assert_eq!(
+            marked["entrypoint_results"][index]["returned"], returned,
+            "entry {index}: {marked}"
+        );
+    }
+    assert_eq!(observed(&marked), "", "{marked}");
+    let calls = marked["unknown_host_calls"].to_string();
+    assert!(calls.contains(READ_STRING), "{marked}");
+    assert!(!calls.contains("org/apache/"), "{marked}");
+
+    // Not answered: the count, and a refusal in place of a String.
+    let refused = |report: &Value, call: &str| {
+        assert_eq!(observed(report), "", "{call}: {report}");
+        let failed = report["failed"].to_string();
+        assert_ne!(failed, "[]", "{call}: {report}");
+        assert!(!failed.contains("AssertionError"), "{call}: {report}");
+        let calls = report["unknown_host_calls"].to_string();
+        assert!(calls.contains(call), "{call}: {report}");
+    };
+    for (method, call) in [
+        ("folder", OPEN),
+        ("held", READ_STRING),
+        ("subclass", READ),
+        ("nothing", READ),
+        ("charset", READ_AS),
+        ("reflection", INVOKE),
+    ] {
+        refused(&launch(&[method], &extra), call);
+    }
+    let wrote = launch(&["write", "toggles"], &extra);
+    refused(&wrote, WRITE);
+    assert_eq!(wrote["entrypoint_results"][1]["returned"], false, "{wrote}");
+
+    // The same classes from another archive.
+    let changed = work.0.join("other-commons-io.jar");
+    let altered: Vec<PathBuf> = extra
+        .iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("commons-io-") {
+                return path.clone();
+            }
+            let mut bytes = fs::read(path).unwrap();
+            bytes.extend_from_slice(b"changed");
+            fs::write(&changed, bytes).unwrap();
+            changed.clone()
+        })
+        .collect();
+    assert!(altered.contains(&changed));
+    refused(&launch(&["toggles"], &altered), READ);
+}
+
 /// The planned action of each logging member the second review found ungated
 /// (`tests/logging/PolicyTable.java`, run against Decaf's policy classes), with the members
 /// that must still pass beside them.
@@ -9805,6 +9948,12 @@ fn logging_state_members_are_gated() {
         "REFUSE com/google/common/io/CharSink#<init>()V",
         "COUNT com/google/common/io/Files#asByteSink(Ljava/io/File;[Lcom/google/common/io/FileWriteMode;)Lcom/google/common/io/ByteSink;",
         "COUNT com/google/common/io/Files#write([BLjava/io/File;)V",
+        // commons-io's one whole-file read is answered by the file model (CommonsFiles).
+        "MODEL org/apache/commons/io/FileUtils#readFileToString(Ljava/io/File;)Ljava/lang/String;",
+        "COUNT org/apache/commons/io/FileUtils#readFileToString(Ljava/io/File;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+        "COUNT org/apache/commons/io/FileUtils#readFileToString(Ljava/io/File;Ljava/lang/String;)Ljava/lang/String;",
+        "COUNT org/apache/commons/io/FileUtils#readFileToByteArray(Ljava/io/File;)[B",
+        "COUNT org/apache/commons/io/FileUtils#write(Ljava/io/File;Ljava/lang/CharSequence;)V",
     ];
     let output = Command::new("java")
         .arg("-cp")

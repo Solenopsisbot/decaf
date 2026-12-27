@@ -1,13 +1,10 @@
 //! Vanilla registry `ResourceKey` constants used by 26.3 mod bootstrap.
-use crate::{Host, MethodRef, Value, vanilla_entity_types};
+use crate::{Host, MethodRef, Value, vanilla_entity_types, vanilla_poi_types};
 const ENCHANTMENTS: &str = "net/minecraft/world/item/enchantment/Enchantments";
 const CREATIVE_MODE_TABS: &str = "net/minecraft/world/item/CreativeModeTabs";
 const DAMAGE_TYPES: &str = "net/minecraft/world/damagesource/DamageTypes";
 const EQUIPMENT_ASSETS: &str = "net/minecraft/world/item/equipment/EquipmentAssets";
 const EQUIPMENT_ROOT: &str = "minecraft:equipment_asset";
-const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
-const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
-const ARMORER: &str = "minecraft:armorer";
 const CONTEXT_INT_PROVIDERS: &str =
     "net/minecraft/world/level/storage/loot/providers/number/ints/ContextIntProviders";
 const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
@@ -96,7 +93,7 @@ fn captured(name: &str) -> Option<&'static str> {
 
 /// Whether `(registry, location)` is a vanilla block/item registration or the exact value
 /// of a static key in 26.3 (`Registries.*`, `Enchantments.*`, `CreativeModeTabs.*`,
-/// `DamageTypes.*`, `Level.OVERWORLD/NETHER/END`, and the captured `Biomes`, `LevelStem`, `Noises`,
+/// `DamageTypes.*`, `PoiTypes.*`, `Level.OVERWORLD/NETHER/END`, and the captured `Biomes`, `LevelStem`, `Noises`,
 /// `WorldPresets`, `ContextFloatProviders` and `ContextIntProviders` keys) or,
 /// on NeoForge only, `NeoForgeRegistries$Keys.*`.
 ///
@@ -108,7 +105,9 @@ pub(crate) fn is_static_resource_key(registry: &str, location: &str, neoforge: b
                 || crate::vanilla_registries::is_known_registry_key(location)
                 || (neoforge && crate::neoforge_registries::is_known_key(location))
         }
-        POI_REGISTRY => location == ARMORER,
+        vanilla_poi_types::REGISTRY => vanilla_poi_types::FIELDS
+            .iter()
+            .any(|&(_, loc)| loc == location),
         "minecraft:block" | "minecraft:item" => {
             crate::host_registry_holder::vanilla_block_or_item(registry, location)
         }
@@ -174,6 +173,8 @@ const DEFERRED_OWNERS: &[(&str, &str)] = &[
     ("minecraft:enchantment", ENCHANTMENTS),
     // In both bootstrap traces. Its codecs are lazy, so no registry is read.
     ("minecraft:context_int_provider", CONTEXT_INT_PROVIDERS),
+    // In both bootstrap traces.
+    (vanilla_poi_types::REGISTRY, vanilla_poi_types::OWNER),
 ];
 
 // Walking the three reference classes' fields and record components on
@@ -439,10 +440,16 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
     if r.owner == EQUIPMENT_ASSETS && r.name == "ROOT_ID" {
         return Some(crate::host_ids::registry_key_of(EQUIPMENT_ROOT));
     }
-    // 26.3 PoiTypes.<clinit> 0..6 calls createKey("armorer"). Only
+    // 26.3 PoiTypes.<clinit> calls createKey once for each field. Only
     // the interned key is known independently of registry bootstrap.
-    if r.owner == POI_TYPES && r.name == "ARMORER" {
-        return Some(crate::host_ids::resource_key_named(POI_REGISTRY, ARMORER));
+    if r.owner == vanilla_poi_types::OWNER {
+        let location = vanilla_poi_types::FIELDS
+            .iter()
+            .find_map(|&(name, loc)| (name == r.name).then_some(loc))?;
+        return Some(crate::host_ids::resource_key_named(
+            vanilla_poi_types::REGISTRY,
+            location,
+        ));
     }
     if r.owner == DAMAGE_TYPES {
         let location = crate::vanilla_registry_captures::DAMAGE_TYPES
@@ -535,6 +542,29 @@ mod tests {
     }
 
     #[test]
+    fn an_early_poi_key_waits_for_its_declaration() {
+        use crate::Host;
+        let mut host = crate::StdHost::new().with_neoforge_game_classes(false);
+        host.set_resource_key_pre_launch(true);
+        let (registry, owner) = (vanilla_poi_types::REGISTRY, vanilla_poi_types::OWNER);
+        for (_, id) in vanilla_poi_types::FIELDS {
+            assert_eq!(host.pending_key_owner(registry, id), Some(owner), "{id}");
+            assert!(!host.owns_static_key(registry, id), "{id}");
+        }
+        // One read runs the whole initializer.
+        let read = MethodRef {
+            owner: owner.into(),
+            name: "LIGHTNING_ROD".into(),
+            descriptor: KEY.into(),
+        };
+        assert!(host.get_static(&read).is_ok());
+        for (_, id) in vanilla_poi_types::FIELDS {
+            assert!(host.owns_static_key(registry, id), "{id}");
+        }
+        assert!(!host.owns_static_key(registry, "minecraft:nitwit"));
+    }
+
+    #[test]
     fn reflective_tag_aliases_require_selection_before_shared_promotion() {
         let mut host = crate::StdHost::new().with_neoforge_game_classes(false);
         host.use_jvm_resource_keys(true);
@@ -586,7 +616,7 @@ mod tests {
         use crate::{Host, StdHost};
         let mut host = StdHost::new().with_strict_unknown_host_calls();
         let mut field = MethodRef {
-            owner: POI_TYPES.into(),
+            owner: vanilla_poi_types::OWNER.into(),
             name: "ARMORER".into(),
             descriptor: KEY.into(),
         };
@@ -597,13 +627,17 @@ mod tests {
         );
         assert_eq!(key.as_ref(), Some(&created));
         let key = key.unwrap();
-        assert!(is_static_resource_key(POI_REGISTRY, ARMORER, false));
+        assert!(is_static_resource_key(
+            vanilla_poi_types::REGISTRY,
+            "minecraft:armorer",
+            false
+        ));
         let lookup = MethodRef {
             owner: "net/minecraft/core/MappedRegistry".into(),
             name: "get".into(),
             descriptor: "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;".into(),
         };
-        let registry = crate::host_registry::registry(POI_REGISTRY);
+        let registry = crate::host_registry::registry(vanilla_poi_types::REGISTRY);
         assert!(host.invoke_instance(&lookup, &registry, &[key]).is_err());
         assert_eq!(host.unknown_host_call_count(), 1);
         field.descriptor = "Ljava/lang/Object;".into();

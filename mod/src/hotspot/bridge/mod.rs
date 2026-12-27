@@ -3666,6 +3666,7 @@ impl State {
                     | COLOR_COLLECTION
                     | BRUSHABLE_BLOCK
                     | TOOL_MATERIAL
+                    | poi_types::OWNER
             )
         ) {
             return self.exact_shim_class(handle).is_some();
@@ -4925,6 +4926,13 @@ impl State {
         {
             return None;
         }
+        // Only the types the game registered itself. A mod's own `new PoiType` is a Java object
+        // already, and its handle names the class too.
+        if exact == poi_types::OWNER
+            && (!self.pinned_fabric_surface() || !handle.is_vanilla_poi_type())
+        {
+            return None;
+        }
         // Only the two statics have audited roots. Never use this pin policy
         // for a newly constructed set, even if its bit mask is the same.
         if exact == FEATURE_FLAG_SET
@@ -5029,6 +5037,7 @@ impl State {
     /// So does `InclusiveRange.codec` for three of DFU's own primitive codecs.
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
+    /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5103,6 +5112,25 @@ impl State {
                         .call_static_method(
                             "decaf/rt/Placeholders",
                             "compactElement",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "nonEmptyHolderSet", Some(arg)) => {
+                // Codec.validate reads the argument's name inside this call.
+                // Vanilla's own HolderSetCodec inherits Object's and runs no
+                // mod code there.
+                if !recv.is_null()
+                    || !self.backend.host().nonempty_holder_set_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "placedSetElement",
                             "(Ljava/lang/Object;)Z",
                             &[JValue::Object(&arg)],
                         )?
@@ -5203,16 +5231,21 @@ impl State {
     ) -> Result<bool, Fail> {
         const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
         const CODEC: &str = "Lcom/mojang/serialization/Codec;";
-        const MODEL_RECORDS: [&str; 2] = [
+        const MODEL_RECORDS: [&str; 3] = [
+            "net/minecraft/client/renderer/block/dispatch/Variant",
             "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState",
             "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked",
         ];
+        const TINT_SOURCES: &str = "net/minecraft/client/color/item/ItemTintSources";
+        let argb = owner == "net/minecraft/util/ExtraCodecs" && name == "ARGB_COLOR_CODEC";
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
             || owner == "net/minecraft/core/GlobalPos"
             || owner == FLUID_VARIANT
             || MODEL_RECORDS.contains(&owner)
+            || owner == TINT_SOURCES
+            || argb
             || owner == "net/minecraft/world/item/DyeColor"
             || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
@@ -5241,6 +5274,12 @@ impl State {
         // A Mixin that may change the field, or the factory that names the record's keys,
         // leaves the read an ordinary counted placeholder.
         if MODEL_RECORDS.contains(&owner) && !self.backend.host().model_map_codec_exact(owner) {
+            return Ok(false);
+        }
+        // The same for the two codecs of an item tint source.
+        if (owner == TINT_SOURCES && !self.backend.host().item_tint_codec_exact())
+            || (argb && !self.backend.host().argb_color_codec_exact())
+        {
             return Ok(false);
         }
         let j_owner = env.new_string(owner)?;
@@ -6423,6 +6462,13 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited ToolMaterial shim".into()));
             }
+            if carrier == poi_types::OWNER
+                && !env
+                    .call_static_method("decaf/rt/Carriers", "isPoiTypeSurface", "()Z", &[])?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited PoiType shim".into()));
+            }
             if carrier == block_item_state::BLOCK_ITEM_STATE
                 && !env
                     .call_static_method(
@@ -7192,6 +7238,7 @@ impl State {
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
                 | COMPACT_LIST_CALL
+                | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
             let obj = self.object_for(env, id)?;
@@ -9345,6 +9392,8 @@ impl Backend {
                 || h.is_parsed_fabric_version()
                 || transfer::static_root(h)
                 || h.is_vanilla_sound_holder()
+                || h.is_vanilla_poi_holder()
+                || h.is_vanilla_poi_type()
                 || self.host().verified_rule_handle(h)
                 || self.host().is_tool_material_constant(h)
                 || self.host().owns_select_property_type(h)
@@ -10821,6 +10870,7 @@ const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$Paramet
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
@@ -10849,7 +10899,7 @@ fn weighted_method(route: &Route) -> bool {
         ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
             | (
                 "net/minecraft/util/ExtraCodecs",
-                "compactListCodec",
+                "compactListCodec" | "nonEmptyHolderSet",
                 WEIGHTED_ELEMENTS_DESC
             )
             | (
@@ -11664,6 +11714,7 @@ fn requires_exact_shim(kind: HostKind) -> bool {
             | HostKind::JvmBlockDefinition
             | HostKind::JvmBlockState
             | HostKind::JvmProperty
+            | HostKind::VanillaPoiType
             | HostKind::BlockItemState
             | HostKind::ModelledCodec
             | HostKind::DfuCodec
@@ -11763,6 +11814,13 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "the static finals WOOD, STONE, COPPER, IRON, DIAMOND, GOLD and NETHERITE only, never a mod's own material",
         ),
         why: "Fabric fdcd7c055 final Record, no interfaces, routed accessors and Object methods, byte-pinned by Carriers.isToolMaterialShim",
+    },
+    ExactShimEntry {
+        class: poi_types::OWNER,
+        pin: PinPolicy::Always(
+            "the 21 types PoiTypes.bootstrap registers only, never a mod's own type",
+        ),
+        why: "Fabric fdcd7c055 final Record, no interfaces, routed accessors and Object methods, byte-pinned by Carriers.isPoiTypeSurface",
     },
     ExactShimEntry {
         class: GAME_RULE_CATEGORY,

@@ -182,9 +182,10 @@ public final class GameMixins {
     }
 
     /**
-     * Whether {@code value} has {@link #POI_EXTENSION} in the game: a type the mod constructed,
-     * in a launch whose Mixins on the class are the pinned files. The object is still the shim, so
-     * a rewritten cast leaves it uncast. False keeps the ordinary check, which refuses.
+     * Whether {@code value} has {@link #POI_EXTENSION} in the game: a type the mod constructed
+     * or the game registered, in a launch whose Mixins on the class are the pinned files. The
+     * object is still the shim, so a rewritten cast leaves it uncast. False keeps the ordinary
+     * check, which refuses.
      */
     public static boolean poiExtended(Object value) {
         return poiType(value) && Bridge.poiExtended(value);

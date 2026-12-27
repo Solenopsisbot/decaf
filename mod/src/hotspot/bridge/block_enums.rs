@@ -17,6 +17,7 @@ const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
+const PACK: &str = "net/minecraft/server/packs/PackType";
 const PLANE: &str = "net/minecraft/core/Direction$Plane";
 const DIRECTION: &str = "net/minecraft/core/Direction";
 const ITERATORS: &str = "com/google/common/collect/Iterators";
@@ -144,7 +145,7 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PLANE | DIRECTION
+            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PACK | PLANE | DIRECTION
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -210,6 +211,23 @@ impl State {
                     return Ok(None);
                 };
                 boxed_int(env, id)?
+            }
+            // The body is `aload_0; getfield directory; areturn`. The constructor's 6..8 is the
+            // only store of that final field, from the literal <clinit> passes third (`ldc
+            // "assets"` at 7, `ldc "data"` at 22). A selected Mixin that may change any of that,
+            // and a constant one added, leave it counted.
+            (RouteKind::Virtual, PACK, "getDirectory", "()Ljava/lang/String;", 0)
+                if self.backend.host().game_class_exact(PACK) =>
+            {
+                let Some(name) = self.block_enum_name(env, recv, PACK)? else {
+                    return Ok(None);
+                };
+                let literal = match name.as_str() {
+                    "CLIENT_RESOURCES" => "assets",
+                    "SERVER_DATA" => "data",
+                    _ => return Ok(None),
+                };
+                intern_string(env, literal)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {

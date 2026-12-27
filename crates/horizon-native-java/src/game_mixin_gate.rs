@@ -82,6 +82,12 @@ use std::sync::{Arc, OnceLock};
 /// the comma-separated fields the row applies to.
 const FACTS: &str = include_str!("clinit_inputs_26_3.tsv");
 
+/// The same rows for the minerals of `vanilla_copy_sources.rs`, read with `javap -c -p -v` of the
+/// 26.3 client. Only [`StdHost::game_block_properties_exact`] asks them: a field listed in
+/// [`FACTS`] gets the per-field rule in [`StdHost::game_static_exact`] instead of the class-level
+/// one, and these say nothing new of the static field itself.
+const COPY_FACTS: &str = include_str!("clinit_copy_sources_26_3.tsv");
+
 /// The game version every captured 26.3 table of this crate was read from: the inner server jar
 /// with sha256 `a362163e...` (the `*_26_3.*` files, [`PINNED_REACH`], P3's pinned reaches). A
 /// launch of another version must recapture them first; `decaf-hotspot`'s `real::MINECRAFT`, the
@@ -368,34 +374,47 @@ type FactTable = BTreeMap<&'static str, BTreeMap<&'static str, FieldFact>>;
 
 fn facts() -> &'static FactTable {
     static FACT_TABLE: OnceLock<FactTable> = OnceLock::new();
-    FACT_TABLE.get_or_init(|| {
-        let mut out = FactTable::new();
-        for line in FACTS.lines() {
-            let mut row = line.split('\t');
-            let (Some(owner), Some(kind), Some(key), Some(fields)) =
-                (row.next(), row.next(), row.next(), row.next())
-            else {
-                continue;
-            };
-            for field in fields.split(',') {
-                let fact = out.entry(owner).or_default().entry(field).or_default();
-                match kind {
-                    "producer" => {
-                        fact.producers.insert(key.to_owned());
-                    }
-                    "super-producer" => {
-                        if let Some((class, method)) = key.rsplit_once('.') {
-                            fact.super_producers
-                                .push((class.to_owned(), method.to_owned()));
-                        }
-                    }
-                    "call" => fact.calls.extend(fact_key(key)),
-                    "read" => fact.reads.extend(fact_key(key)),
-                    _ => {}
+    FACT_TABLE.get_or_init(|| parse_facts(FACTS))
+}
+
+fn parse_facts(table: &'static str) -> FactTable {
+    let mut out = FactTable::new();
+    for line in table.lines() {
+        let mut row = line.split('\t');
+        let (Some(owner), Some(kind), Some(key), Some(fields)) =
+            (row.next(), row.next(), row.next(), row.next())
+        else {
+            continue;
+        };
+        for field in fields.split(',') {
+            let fact = out.entry(owner).or_default().entry(field).or_default();
+            match kind {
+                "producer" => {
+                    fact.producers.insert(key.to_owned());
                 }
+                "super-producer" => {
+                    if let Some((class, method)) = key.rsplit_once('.') {
+                        fact.super_producers
+                            .push((class.to_owned(), method.to_owned()));
+                    }
+                }
+                "call" => fact.calls.extend(fact_key(key)),
+                "read" => fact.reads.extend(fact_key(key)),
+                _ => {}
             }
         }
-        out
+    }
+    out
+}
+
+/// The facts of a `Blocks` constant whose builder a copy reads ([`COPY_FACTS`]).
+fn copied_block_fact(owner: &str, field: &str) -> Option<&'static FieldFact> {
+    static COPY_TABLE: OnceLock<FactTable> = OnceLock::new();
+    fact(owner, field).or_else(|| {
+        COPY_TABLE
+            .get_or_init(|| parse_facts(COPY_FACTS))
+            .get(owner)?
+            .get(field)
     })
 }
 
@@ -3228,7 +3247,7 @@ impl StdHost {
             GameMixins::Pending => return false,
             GameMixins::Selected(selection) => selection,
         };
-        let Some(fact) = fact(BLOCKS, field) else {
+        let Some(fact) = copied_block_fact(BLOCKS, field) else {
             return false;
         };
         selection.complete(BLOCKS)
@@ -3256,6 +3275,20 @@ impl StdHost {
             "properties",
             crate::BLOCK_PROPERTIES_DESC,
         )
+    }
+
+    /// [`Self::game_block_properties_exact`]'s question for a block a mod builds with
+    /// `new Block(properties)`: no jar replaces its two classes, and it keeps the builder it was
+    /// handed. `Absent`: true; `Pending`: false.
+    pub(crate) fn plain_block_builder_kept(&self) -> bool {
+        PLAIN_BLOCK_CLASSES
+            .iter()
+            .all(|class| !self.linked_classes.contains_key(class))
+            && match &*self.game_mixins {
+                GameMixins::Absent => true,
+                GameMixins::Pending => false,
+                GameMixins::Selected(selection) => self.block_builder_kept(selection),
+            }
     }
 
     /// [`Self::game_block_properties_exact`]'s question for a block a mod builds with the vanilla
@@ -3654,6 +3687,27 @@ impl StdHost {
         })
     }
 
+    /// Whether no selected game Mixin has code in `ExtraCodecs.nonEmptyHolderSet(Codec)` or in the
+    /// two lambdas its result keeps (javap of 26.3). The rest is `Codec.validate`. `Absent`: true;
+    /// `Pending`: false.
+    pub fn nonempty_holder_set_codec_exact(&self) -> bool {
+        [
+            (
+                "nonEmptyHolderSet",
+                "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                "lambda$nonEmptyHolderSet$0",
+                "(Lnet/minecraft/core/HolderSet;)Lcom/mojang/serialization/DataResult;",
+            ),
+            ("lambda$nonEmptyHolderSet$1", "()Ljava/lang/String;"),
+        ]
+        .into_iter()
+        .all(|(name, descriptor)| {
+            self.game_method_unselected("net/minecraft/util/ExtraCodecs", name, descriptor)
+        })
+    }
+
     /// Whether no selected game Mixin has code in what `InclusiveRange.codec(Codec)` runs in 26.3
     /// (javap) before it returns, so DFU's name for its result is the one those methods build.
     /// `lambda$intervalCodec$3` declares the record form. The other lambdas run only when data is
@@ -3729,13 +3783,17 @@ impl StdHost {
     }
 
     /// Whether `owner.MAP_CODEC` is still the record codec 26.3's `<clinit>` stores, with the keys
-    /// its factory `lambda$static$0` names (javap). For `Variant$SimpleModelState` and
-    /// `CuboidItemModelWrapper$Unbaked`, whose initializers both have this shape. The codecs of
-    /// the fields and the record's constructor and getters are not asked about: they run only on
-    /// data, which stays refused, and so does an instance method such as `Unbaked.bake` (Fusion's
-    /// Mixin). `Absent`: true; `Pending`: false.
+    /// its factory `lambda$static$0` names (javap). For `Variant`, `Variant$SimpleModelState` and
+    /// `CuboidItemModelWrapper$Unbaked`, whose initializers all have this shape. `Variant`'s
+    /// factory lists the state's `MAP_CODEC`, so that one must be kept too. The codecs of the
+    /// fields and the record's constructor and getters are not asked about: they run only on data,
+    /// which stays refused, and so does an instance method such as `Unbaked.bake` (Fusion's Mixin)
+    /// or `Variant.bake` (Snow Real Magic's). `Absent`: true; `Pending`: false.
     pub fn model_map_codec_exact(&self, owner: &str) -> bool {
-        self.game_static_final_kept(owner, "MAP_CODEC", "Lcom/mojang/serialization/MapCodec;")
+        const VARIANT: &str = "net/minecraft/client/renderer/block/dispatch/Variant";
+        const STATE: &str = "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState";
+        (owner != VARIANT || self.model_map_codec_exact(STATE))
+            && self.game_static_final_kept(owner, "MAP_CODEC", "Lcom/mojang/serialization/MapCodec;")
             && self.game_method_unselected(
                 owner,
                 "lambda$static$0",
@@ -3769,7 +3827,62 @@ impl StdHost {
         )
     }
 
-    /// The question both ask, of the `static final ID_MAPPER` of `owner`.
+    /// [`Self::select_property_mapper_exact`] for `ItemTintSources.ID_MAPPER`, whose `<clinit>`
+    /// stores its mapper the same way (javap).
+    pub(crate) fn item_tint_mapper_exact(&self) -> bool {
+        self.id_mapper_field_exact("net/minecraft/client/color/item/ItemTintSources")
+    }
+
+    /// Whether `ItemTintSources.CODEC` is still the dispatch codec 26.3's `<clinit>` stores
+    /// (javap): `ID_MAPPER.codec(Identifier.CODEC).dispatch(..)`, where `LateBoundIdMapper.codec`
+    /// calls `ExtraCodecs.idResolverCodec`. The callbacks run only on data, which stays refused.
+    /// `Absent`: true; `Pending`: false.
+    pub fn item_tint_codec_exact(&self) -> bool {
+        const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        // DFU can ask for an Identifier even when the type lookup is
+        // refused. The field and every selected change to the identifier
+        // class must therefore be covered by the reviewed registry helpers.
+        let id = crate::host_ids::IDENTIFIER;
+        let reviewed = match self.game_mixins() {
+            GameMixins::Absent => true,
+            GameMixins::Pending => false,
+            GameMixins::Selected(selection) => selection.on(id).iter().all(|m| {
+                crate::registry_paths::known(
+                    crate::helper_mixins::BUILD_PINS,
+                    self,
+                    id,
+                    &m.summary.mixin,
+                )
+            }),
+        };
+        reviewed && self.game_static_final_kept(id, "CODEC", CODEC) &&
+        self.game_static_final_kept(
+            "net/minecraft/client/color/item/ItemTintSources",
+            "CODEC",
+            CODEC,
+        ) && self.game_method_unselected(
+            "net/minecraft/util/ExtraCodecs$LateBoundIdMapper",
+            "codec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) && self.game_method_unselected(
+            "net/minecraft/util/ExtraCodecs",
+            "idResolverCodec",
+            "(Lcom/mojang/serialization/Codec;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;",
+        )
+    }
+
+    /// Whether `ExtraCodecs.ARGB_COLOR_CODEC` is still what 26.3's `<clinit>` stores (javap):
+    /// `Codec.withAlternative(Codec.INT, VECTOR4F, ..)`, all of it built in that initializer.
+    /// `Absent`: true; `Pending`: false.
+    pub fn argb_color_codec_exact(&self) -> bool {
+        self.game_static_final_kept(
+            "net/minecraft/util/ExtraCodecs",
+            "ARGB_COLOR_CODEC",
+            "Lcom/mojang/serialization/Codec;",
+        )
+    }
+
+    /// The question they all ask, of the `static final ID_MAPPER` of `owner`.
     fn id_mapper_field_exact(&self, owner: &str) -> bool {
         const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
         self.game_mixins_told()
@@ -5253,6 +5366,51 @@ mod tests {
                     .any(|(owner, name, _)| owner.ends_with("/DoorBlock") && name == "<init>")
             );
         }
+    }
+
+    /// Each mineral a copy may read is one `register` call that reads its own id (javap), and has
+    /// no fact of its own for the static field.
+    #[test]
+    fn mineral_copy_facts_follow_the_clinit_dataflow() {
+        for (field, class) in [
+            ("STONE", "Block"),
+            ("GRANITE", "Block"),
+            ("DIORITE", "Block"),
+            ("ANDESITE", "Block"),
+            ("SANDSTONE", "Block"),
+            ("NETHERRACK", "NetherrackBlock"),
+            ("BASALT", "RotatedPillarBlock"),
+            ("NETHER_BRICKS", "Block"),
+            ("END_STONE", "Block"),
+            ("QUARTZ_BLOCK", "Block"),
+            ("PRISMARINE", "Block"),
+            ("DARK_PRISMARINE", "Block"),
+            ("RED_SANDSTONE", "Block"),
+            ("PURPUR_BLOCK", "Block"),
+            ("BLACKSTONE", "Block"),
+            ("TUFF", "Block"),
+            ("CALCITE", "Block"),
+            ("DEEPSLATE", "RotatedPillarBlock"),
+        ] {
+            assert!(fact(BLOCKS, field).is_none(), "{field}");
+            let fact = copied_block_fact(BLOCKS, field).unwrap_or_else(|| panic!("{field}"));
+            assert_eq!(fact.producers.len(), 2, "{field}");
+            let ids: Vec<&str> = fact
+                .reads
+                .iter()
+                .filter(|(owner, ..)| owner == "net/minecraft/references/BlockItemIds")
+                .map(|(_, name, _)| &**name)
+                .collect();
+            assert_eq!(ids, [field]);
+            let class = format!("net/minecraft/world/level/block/{class}");
+            assert!(
+                fact.calls
+                    .iter()
+                    .any(|(owner, name, _)| *owner == class && name == "<init>"),
+                "{field}"
+            );
+        }
+        assert!(copied_block_fact(BLOCKS, "COBBLESTONE").is_none());
     }
 
     /// `Minecraft.getInstance()` stands under the shapes the pinned 198 pack selects (a
@@ -7219,6 +7377,7 @@ mod tests {
         };
         let netherite =
             crate::game_object::server_value("game/block/minecraft:netherite_block".into());
+        let stone = crate::game_object::server_value("game/block/minecraft:stone".into());
         let doors = ["pale_oak_door", "poplar_door", "iron_door"]
             .map(|id| crate::game_object::server_value(format!("game/block/minecraft:{id}")));
         let pack = [
@@ -7274,6 +7433,12 @@ mod tests {
                     "{extra:?} on {door:?}"
                 );
             }
+            // Stone is made by the overload netherite is, with another id.
+            assert_eq!(
+                host.vanilla_copy_source(&stone).is_some(),
+                exact || named == Some("demo/NetheriteExpression"),
+                "{extra:?} on stone"
+            );
             // A mod's own door is built from no `Blocks` constant.
             let on_blocks = extra.is_some_and(|(_, target)| target == BLOCKS);
             let on_builder = extra.is_some_and(|(_, target)| target == PROPS);
@@ -7281,6 +7446,18 @@ mod tests {
                 || on_builder
                 || (exact && !matches!(named, Some("demo/DoorMade" | "demo/DoorSet")));
             assert_eq!(host.door_constructor_exact(), built, "{extra:?}");
+            // So is its own plain block, which runs no door code. Of the Mixins on the builder,
+            // only the setter of a copied field matters to a copy of it (`plain_copies.rs`).
+            assert_eq!(
+                host.plain_block_builder_kept(),
+                exact || on_blocks || on_builder,
+                "{extra:?} on a plain block"
+            );
+            assert_eq!(
+                host.copied_fields_kept(),
+                named != Some("demo/Hardness"),
+                "{extra:?} on the copied fields"
+            );
             // The same answer from the launch's cached selection.
             let GameMixins::Selected(selection) = host.game_mixins() else {
                 panic!("no selection")
@@ -8376,6 +8553,40 @@ mod tests {
         assert!(!pending.game_static_exact(PROCESSOR, "SINGLE_CODEC", BIOME_CODEC_DESC));
     }
 
+    /// `ExtraCodecs.nonEmptyHolderSet` runs as in 26.3 only while no handler sits in it or in the
+    /// lambdas that check its data.
+    #[test]
+    fn nonempty_holder_set_codec_follows_the_mixins_in_its_factory() {
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        let cases = [
+            ("SetFactory", "nonEmptyHolderSet", false),
+            ("SetCheck", "lambda$nonEmptyHolderSet$0", false),
+            ("SetMessage", "lambda$nonEmptyHolderSet$1", false),
+            ("SetEvery", "*", false),
+            ("SetList", "nonEmptyList", true),
+            ("SetVector", "lambda$static$0", true),
+        ];
+        let Some(classes) = classes(&cases.map(|(name, method, _)| {
+            mixin(
+                name,
+                &EXTRA.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        })) else {
+            return;
+        };
+        for (name, _, exact) in cases {
+            let host = host(&classes, &[(&format!("demo/{name}"), EXTRA)]);
+            assert_eq!(host.nonempty_holder_set_codec_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().nonempty_holder_set_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.nonempty_holder_set_codec_exact());
+    }
+
     /// Lithostitched's own accessor makes `PlacedFeature.feature` mutable, which does not reach
     /// `LIST_CODEC`. Nor does a handler on the `holder` call, which makes `CODEC` alone. One on
     /// the `holderSet` call or on the record does.
@@ -8693,11 +8904,13 @@ mod tests {
         assert!(!host.game_static_exact(PARAMETER, "CODEC", "Lcom/mojang/serialization/Codec;"));
     }
 
-    /// `MAP_CODEC` of the two client model records answers only while no handler sits in the
+    /// `MAP_CODEC` of the client model records answers only while no handler sits in the
     /// initializer or the factory lambda and nothing may set the field. Fusion's `bake` handler
-    /// runs on instances only.
+    /// and Snow Real Magic's two on `Variant` run on instances only. `Variant`'s record holds the
+    /// state's, so a Mixin that may change the state's codec ends both.
     #[test]
     fn model_map_codecs_follow_the_mixins_in_their_initializers() {
+        const VARIANT: &str = "net/minecraft/client/renderer/block/dispatch/Variant";
         const STATE: &str = "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState";
         const UNBAKED: &str = "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked";
         let hook = |name: &str, target: &str, kind: &str, method: &str| {
@@ -8730,6 +8943,11 @@ mod tests {
             hook("StateInit", STATE, "static", "<clinit>"),
             hook("StateKeys", STATE, "static", "lambda$static$0"),
             setter("StateSet", STATE),
+            hook("VariantBaked", VARIANT, "", "bake"),
+            hook("VariantModels", VARIANT, "", "resolveDependencies"),
+            hook("VariantInit", VARIANT, "static", "<clinit>"),
+            hook("VariantKeys", VARIANT, "static", "lambda$static$0"),
+            setter("VariantSet", VARIANT),
         ]) else {
             return;
         };
@@ -8741,15 +8959,26 @@ mod tests {
             ("StateInit", STATE, false),
             ("StateKeys", STATE, false),
             ("StateSet", STATE, false),
+            ("VariantBaked", VARIANT, true),
+            ("VariantModels", VARIANT, true),
+            ("VariantInit", VARIANT, false),
+            ("VariantKeys", VARIANT, false),
+            ("VariantSet", VARIANT, false),
         ] {
             let host = host(&classes, &[(&format!("demo/{name}"), target)]);
             assert_eq!(host.model_map_codec_exact(target), exact, "{name}");
             let other = if target == STATE { UNBAKED } else { STATE };
             assert!(host.model_map_codec_exact(other), "{name} on {other}");
+            let variant = exact || target == UNBAKED;
+            assert_eq!(
+                host.model_map_codec_exact(VARIANT),
+                variant,
+                "{name} on Variant"
+            );
         }
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
-        for owner in [STATE, UNBAKED] {
+        for owner in [VARIANT, STATE, UNBAKED] {
             assert!(StdHost::new().model_map_codec_exact(owner), "{owner}");
             assert!(!pending.model_map_codec_exact(owner), "{owner}");
         }
@@ -8915,6 +9144,71 @@ mod tests {
         assert!(!exact(true, false));
         assert!(!exact(false, true));
         assert!(StdHost::new().conditional_property_mapper_exact());
+    }
+
+    /// `ItemTintSources.CODEC` and its mapper follow the class's initializer and the methods each
+    /// one uses, and `ExtraCodecs.ARGB_COLOR_CODEC` its own. Code in `bootstrap` changes none.
+    #[test]
+    fn item_tint_codecs_follow_the_mixins_that_edit_them() {
+        const TINTS: &str = "net/minecraft/client/color/item/ItemTintSources";
+        const MAPPER: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper";
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        // Name, target, static handler, method, mapper exact, codec exact, colour exact.
+        let rows = [
+            ("TintBoot", TINTS, "static", "bootstrap", true, true, true),
+            ("TintInit", TINTS, "static", "<clinit>", false, false, true),
+            ("TintPut", MAPPER, "", "put", false, true, true),
+            ("TintIds", MAPPER, "", "codec", false, false, true),
+            (
+                "TintResolve",
+                EXTRA,
+                "static",
+                "idResolverCodec",
+                true,
+                false,
+                true,
+            ),
+            (
+                "TintId",
+                crate::host_ids::IDENTIFIER,
+                "static",
+                "<clinit>",
+                true,
+                false,
+                true,
+            ),
+            ("ColourInit", EXTRA, "static", "<clinit>", true, true, false),
+        ];
+        let mut sources: Vec<_> = rows
+            .iter()
+            .map(|(name, target, kind, method, ..)| {
+                mixin(
+                    name,
+                    &target.replace('/', "."),
+                    &format!(
+                        "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                    ),
+                )
+            })
+            .collect();
+        sources.push((
+            "net/minecraft/util/ExtraCodecs.java".into(),
+            "package net.minecraft.util; public class ExtraCodecs { public static class LateBoundIdMapper {} }".into(),
+        ));
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        for (name, target, _, _, mapper, codec, colour) in rows {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.item_tint_mapper_exact(), mapper, "{name}");
+            assert_eq!(host.item_tint_codec_exact(), codec, "{name}");
+            assert_eq!(host.argb_color_codec_exact(), colour, "{name}");
+        }
+        assert!(StdHost::new().item_tint_mapper_exact() && StdHost::new().item_tint_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.item_tint_mapper_exact() && !pending.item_tint_codec_exact());
+        assert!(StdHost::new().argb_color_codec_exact() && !pending.argb_color_codec_exact());
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and

@@ -269,6 +269,65 @@ public final class BridgeProbe {
         check(Lambdas.keyOf("text") == null, "String must have null lambda key");
         Runnable anon = new Runnable() { @Override public void run() {} };
         check(Lambdas.keyOf(anon) == null, "anonymous class must have null lambda key");
+        checkConsumerEvents(lookup);
+    }
+
+    private static class Heard {}
+    private static final class HeardMore extends Heard {}
+    static void hears(Heard event) {}
+    static void hearsMore(HeardMore event) {}
+    static void hearsText(String event) {}
+    static void hearsAny(Object event) {}
+    static int answersHeard(Heard event) { return 0; }
+    static void hearsWith(int[] captured, Heard event) {}
+
+    /** The {@code Consumer} a site for {@code name(target)} makes, seen as {@code seen}. */
+    private static Object consumer(MethodHandles.Lookup lookup, String name, MethodType target, Class<?> seen,
+            String originalTarget) throws Throwable {
+        return Lambdas.metafactory(lookup, "accept", MethodType.methodType(java.util.function.Consumer.class),
+                MethodType.methodType(void.class, Object.class), lookup.findStatic(BridgeProbe.class, name, target),
+                MethodType.methodType(void.class, seen), originalTarget, "decaf/rt/BridgeProbe#hears", 21, "meta")
+                .getTarget().invoke();
+    }
+
+    /** Only an unchanged static method reference proves its {@code Consumer}'s type, and only to its loader. */
+    private static void checkConsumerEvents(MethodHandles.Lookup lookup) throws Throwable {
+        ClassLoader loader = BridgeProbe.class.getClassLoader();
+        MethodType hears = MethodType.methodType(void.class, Heard.class);
+        Object plain = consumer(lookup, "hears", hears, Heard.class, "");
+        check(Lambdas.consumerEvent(plain, loader) == Heard.class, "static reference must prove its type");
+        check(Lambdas.consumerEvent(plain, loader.getParent()) == null, "another loader must not be answered");
+        check(Lambdas.consumerEvent(plain, null) == null, "the boot loader must not be answered");
+        check(Lambdas.consumerEvent(consumer(lookup, "hearsMore",
+                MethodType.methodType(void.class, HeardMore.class), HeardMore.class, ""), loader) == HeardMore.class,
+                "each site must prove its own type");
+        check(Lambdas.consumerEvent(consumer(lookup, "hears", hears, HeardMore.class, ""), loader) == null,
+                "a target taking a supertype is ambiguous");
+        check(Lambdas.consumerEvent(consumer(lookup, "hears", hears, Heard.class, "custom/Target#m()V"), loader)
+                == null, "a replaced target proves nothing");
+        check(Lambdas.consumerEvent(consumer(lookup, "hearsAny",
+                MethodType.methodType(void.class, Object.class), Object.class, ""), loader) == null,
+                "a widened type proves nothing");
+        check(Lambdas.consumerEvent(consumer(lookup, "hearsText",
+                MethodType.methodType(void.class, String.class), String.class, ""), loader) == null,
+                "a type of another loader proves nothing");
+        check(Lambdas.consumerEvent(consumer(lookup, "answersHeard",
+                MethodType.methodType(int.class, Heard.class), Heard.class, ""), loader) == null,
+                "a target that returns a value is not answered");
+        java.util.function.Consumer<Heard> body = event -> hears(event);
+        check(Lambdas.consumerEvent(body, loader) == null, "an unrecorded lambda proves nothing");
+        MethodType captures = MethodType.methodType(void.class, int[].class, Heard.class);
+        Object capturing = Lambdas.metafactory(lookup, "accept",
+                MethodType.methodType(java.util.function.Consumer.class, int[].class),
+                MethodType.methodType(void.class, Object.class),
+                lookup.findStatic(BridgeProbe.class, "hearsWith", captures), hears,
+                "", "decaf/rt/BridgeProbe#hears", 23, "meta").dynamicInvoker().invoke(new int[1]);
+        check(Lambdas.keyOf(capturing) != null && Lambdas.consumerEvent(capturing, loader) == null,
+                "a capturing lambda is not answered");
+        java.util.function.Consumer<Heard> wrapper = new java.util.function.Consumer<>() {
+            @Override public void accept(Heard event) {}
+        };
+        check(Lambdas.consumerEvent(wrapper, loader) == null, "a class of its own is not answered");
     }
 
     /**

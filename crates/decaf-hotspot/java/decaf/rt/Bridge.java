@@ -306,7 +306,7 @@ public final class Bridge {
      */
     public static native void exposePoiMap(boolean replaced);
 
-    /** For {@link GameMixins#poiExtended}: {@code type} is a mod's own, and the launch's files are the pinned ones. */
+    /** For {@link GameMixins#poiExtended}: {@code type} is a mod's own or the game's, and the launch's files are the pinned ones. */
     static native boolean poiExtended(Object type);
 
     /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */

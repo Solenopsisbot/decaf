@@ -2584,6 +2584,7 @@ impl StdHost {
                 client_registrations::CONDITIONAL_PROPERTIES => {
                     !self.conditional_property_mapper_exact()
                 }
+                client_registrations::ITEM_TINT_SOURCES => !self.item_tint_mapper_exact(),
                 _ => false,
             }
         {

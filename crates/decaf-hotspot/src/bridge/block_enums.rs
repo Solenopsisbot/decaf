@@ -17,6 +17,7 @@ const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
 const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
+const PACK: &str = "net/minecraft/server/packs/PackType";
 const PLANE: &str = "net/minecraft/core/Direction$Plane";
 const DIRECTION: &str = "net/minecraft/core/Direction";
 const ITERATORS: &str = "com/google/common/collect/Iterators";
@@ -144,7 +145,7 @@ impl State {
         let r = &route.member;
         if !matches!(
             r.owner.as_str(),
-            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PLANE | DIRECTION
+            VARIANT | FAMILIES | FAMILY | GROUP | ARMOR | DYE | PACK | PLANE | DIRECTION
         ) || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -210,6 +211,23 @@ impl State {
                     return Ok(None);
                 };
                 boxed_int(env, id)?
+            }
+            // The body is `aload_0; getfield directory; areturn`. The constructor's 6..8 is the
+            // only store of that final field, from the literal <clinit> passes third (`ldc
+            // "assets"` at 7, `ldc "data"` at 22). A selected Mixin that may change any of that,
+            // and a constant one added, leave it counted.
+            (RouteKind::Virtual, PACK, "getDirectory", "()Ljava/lang/String;", 0)
+                if self.backend.host().game_class_exact(PACK) =>
+            {
+                let Some(name) = self.block_enum_name(env, recv, PACK)? else {
+                    return Ok(None);
+                };
+                let literal = match name.as_str() {
+                    "CLIENT_RESOURCES" => "assets",
+                    "SERVER_DATA" => "data",
+                    _ => return Ok(None),
+                };
+                intern_string(env, literal)?
             }
             (RouteKind::Virtual, VARIANT, "getRecipeGroup", "()Ljava/lang/String;", 0) => {
                 let Some(name) = self.block_enum_name(env, recv, VARIANT)? else {
@@ -376,6 +394,7 @@ mod tests {
             let cases = match test {
                 "plane_iterators_walk_the_live_directions" => 6,
                 "dye_ids_are_the_constructor_arguments" => 5,
+                "pack_directories_are_the_constructor_arguments" => 5,
                 "sound_types_hash_by_identity_unless_mixed" => 7,
                 _ => 1,
             };
@@ -588,6 +607,99 @@ mod tests {
                     crate::java_error(env);
                 }
                 assert!(count() > before, "{getter}");
+            }
+            Ok(())
+        });
+    }
+
+    /// Both constants' directories on the pinned shims, then the Mixin selections that may
+    /// change one, and an object that only has a constant's name.
+    #[test]
+    fn pack_directories_are_the_constructor_arguments() {
+        on_pinned_shims("pack_directories_are_the_constructor_arguments", |env| {
+            // javap of 26.3 PackType.<clinit>: each constant's third argument.
+            const DIRECTORIES: [(&str, &str); 2] =
+                [("CLIENT_RESOURCES", "assets"), ("SERVER_DATA", "data")];
+            let calls = with(|s| s.backend.host_calls);
+            for (field, literal) in DIRECTORIES {
+                let pack = constant(env, PACK, field);
+                let expected = intern_string(env, literal).unwrap();
+                for _ in 0..2 {
+                    let answer = text(env, &pack, "getDirectory")?;
+                    assert!(env.is_same_object(&answer, &expected).unwrap(), "{field}");
+                }
+            }
+            assert_eq!(count(), 0);
+            assert_eq!(with(|s| s.backend.host_calls), calls + 4);
+
+            let hooked = || {
+                let rows = [("demo/PackEdit".to_owned(), [PACK.to_owned()].into())].into();
+                GameMixins::Selected(Selection::build(&rows, vec![], &|_| None).into())
+            };
+            let clean = LaunchMixinDecisions::default;
+            let edit = LaunchMixinDecisions::parse(&[format!("demo/PackEdit\t1\t{PACK}")])?;
+            let index: usize = std::env::var("DECAF_BLOCK_ENUM_CHILD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (case, decisions, selection, exact) = [
+                ("pending", clean(), GameMixins::Pending, false),
+                ("pack unknown", clean(), incomplete(PACK), false),
+                ("pack mixed", edit, hooked(), false),
+                ("other class unknown", clean(), incomplete(ARMOR), true),
+                (
+                    "none",
+                    clean(),
+                    GameMixins::Selected(Default::default()),
+                    true,
+                ),
+            ]
+            .into_iter()
+            .nth(index)
+            .unwrap();
+            with(|s| {
+                let host = s.backend.host();
+                host.set_launch_mixin_decisions(decisions);
+                host.install_game_mixins(selection);
+            });
+            for (field, literal) in DIRECTORIES {
+                let pack = constant(env, PACK, field);
+                let expected = intern_string(env, literal).unwrap();
+                let before = count();
+                let answer = text(env, &pack, "getDirectory");
+                if exact {
+                    assert!(
+                        env.is_same_object(&answer?, &expected).unwrap(),
+                        "{case} {field}"
+                    );
+                    assert_eq!(count(), before, "{case} {field}");
+                } else {
+                    let error = answer.unwrap_err();
+                    assert!(
+                        error.contains("PackType#getDirectory()"),
+                        "{case} {field}: {error}"
+                    );
+                    assert_eq!(count(), before + 1, "{case} {field}");
+                }
+            }
+
+            // Another object with a constant's name is not that constant.
+            if exact {
+                let name = env.new_string("SERVER_DATA").unwrap();
+                let other = env
+                    .new_object(
+                        PACK,
+                        "(Ljava/lang/String;ILdecaf/rt/Marker;)V",
+                        &[
+                            JValue::Object(&name),
+                            JValue::Int(1),
+                            JValue::Object(&JObject::null()),
+                        ],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                let before = count();
+                assert!(text(env, &other, "getDirectory").is_err(), "{case}");
+                assert!(count() > before, "{case}");
             }
             Ok(())
         });

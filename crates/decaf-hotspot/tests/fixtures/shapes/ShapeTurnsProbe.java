@@ -1,0 +1,111 @@
+package decaf.rt;
+
+import com.lunazstudios.cobblefurnies.util.block.ShapeUtil;
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.util.TreeMap;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+/** Inspect, but never run, these initializers. */
+public final class ShapeTurnsProbe {
+    static double made;
+    static VoxelShape other;
+    static Direction way;
+    static VoxelShape[] kept;
+
+    // CobbleFurnies' own forms: one box, two joined, and several.
+    static class One {
+        static final VoxelShape NORTH = Block.box(0, 0, 6, 16, 16, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+        static final VoxelShape WEST = ShapeUtil.rotateShape(NORTH, Direction.WEST);
+    }
+    static class Joined {
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 0, 6, 16, 16, 16), Block.box(1, 2, 3, 4, 5, 6));
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class Several {
+        static final Object BEFORE = String.valueOf("a property");
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 0, 6, 16, 16, 16),
+                Block.box(1, 2, 3, 4, 5, 6), Block.box(2, 2, 3, 4, 5, 6), Block.box(3, 2, 3, 4, 5, 6));
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+        static final VoxelShape[] ALL = {NORTH, EAST};
+    }
+
+    static class MadeSide {
+        static final VoxelShape NORTH = Block.box(0, 0, 6, 16, made, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class MadeSecond {
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 0, 6, 16, 16, 16), Block.box(1, 2, 3, 4, made, 6));
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class MadeElement {
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 0, 6, 16, 16, 16),
+                Block.box(1, 2, 3, 4, 5, 6), Block.box(2, 2, 3, 4, made, 6));
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class SharedArray {
+        static final VoxelShape NORTH = Shapes.or(Block.box(0, 0, 6, 16, 16, 16),
+                kept = new VoxelShape[] {Block.box(1, 2, 3, 4, 5, 6)});
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class OtherShape {
+        static final VoxelShape NORTH = other;
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class OtherDirection {
+        static final VoxelShape NORTH = Block.box(0, 0, 6, 16, 16, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, way);
+    }
+    static class OpenField {
+        static VoxelShape north = Block.box(0, 0, 6, 16, 16, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(north, Direction.EAST);
+    }
+    static class Chosen {
+        static final VoxelShape NORTH = made == 0 ? Block.box(0, 0, 6, 16, 16, 16) : Block.box(0, 0, 6, 16, 8, 16);
+        static final VoxelShape EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+    }
+    static class ChosenCall {
+        static final VoxelShape NORTH = Block.box(0, 0, 6, 16, 16, 16);
+        static final VoxelShape EAST;
+        static {
+            if (made == 0) EAST = ShapeUtil.rotateShape(NORTH, Direction.EAST);
+            else EAST = ShapeUtil.rotateShape(NORTH, Direction.WEST);
+        }
+    }
+    static class TurnedTwice {
+        static final VoxelShape EAST = ShapeUtil.rotateShape(
+                ShapeUtil.rotateShape(other, Direction.EAST), Direction.EAST);
+    }
+    static class InMethod {
+        static VoxelShape turn(VoxelShape shape) { return ShapeUtil.rotateShape(shape, Direction.EAST); }
+        static VoxelShape literal() {
+            return ShapeUtil.rotateShape(Block.box(0, 0, 6, 16, 16, 16), Direction.EAST);
+        }
+    }
+
+    public static void verify() throws IOException {
+        var expected = new TreeMap<String, Integer>();
+        expected.put("One", 2);
+        expected.put("Joined", 1);
+        expected.put("Several", 1);
+        for (String none : new String[] {"MadeSide", "MadeSecond", "MadeElement", "SharedArray", "OtherShape",
+                "OtherDirection", "OpenField", "Chosen", "ChosenCall", "TurnedTwice", "InMethod"}) {
+            expected.put(none, 0);
+        }
+        var found = new TreeMap<String, Integer>();
+        for (String name : expected.keySet()) {
+            try (var stream = ShapeTurnsProbe.class.getResourceAsStream("ShapeTurnsProbe$" + name + ".class")) {
+                found.put(name, ShapeTurns.sites(ClassFile.of().parse(stream.readAllBytes())).size());
+            }
+        }
+        if (!found.equals(expected)) throw new AssertionError(found.toString());
+        // Outside a launch there is no call to prove.
+        if (ShapeTurns.verified()) throw new AssertionError("no loader");
+    }
+
+    private ShapeTurnsProbe() {}
+}

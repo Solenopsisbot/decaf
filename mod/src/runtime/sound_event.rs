@@ -349,7 +349,8 @@ impl StdHost {
     ///
     /// These are the ways past the Mixins [`StdHost::register_binds`] accepts: Lithostitched's
     /// setter, Core Lib's replacement of a registered entry, and `bindValue` itself, which some
-    /// mods widen. Mods also run `bindValue` on references of their own class, so it counts only if
+    /// mods widen. Fabric's `remap` and `unmap` of a registry are taken for one too: `unmap` puts back
+    /// the entries from before a remap. Mods also run `bindValue` on references of their own class, so it counts only if
     /// `any_receiver` says that the receiver is, or may be, the game's.
     pub fn note_holder_rebinding(&mut self, r: &MethodRef, any_receiver: bool) {
         self.vanilla_holders_rebound |= match r.name.as_str() {
@@ -359,6 +360,15 @@ impl StdHost {
                 "dev/worldgen/lithostitched/mixin/common/HolderReferenceAccessor" | REFERENCE
             ),
             "bindValue" => any_receiver && r.owner == REFERENCE,
+            "remap" | "unmap" => matches!(
+                r.owner.as_str(),
+                crate::runtime::host_registry::MAPPED_REGISTRY
+                    | "net/minecraft/core/DefaultedMappedRegistry"
+                    | "net/minecraft/core/DefaultedRegistry"
+                    | "net/minecraft/core/WritableRegistry"
+                    | "net/minecraft/core/Registry"
+                    | "net/fabricmc/fabric/impl/registry/sync/RemappableRegistry"
+            ),
             _ => false,
         };
     }
@@ -752,7 +762,14 @@ mod bound_value_tests {
             (REFERENCE_CLASS, "bindValue", true, true),
             // On a reference of the mod's own class.
             (REFERENCE_CLASS, "bindValue", false, false),
+            (
+                "net/fabricmc/fabric/impl/registry/sync/RemappableRegistry",
+                "unmap",
+                false,
+                true,
+            ),
             ("demo/Setting", "setValue", true, false),
+            ("demo/Setting", "remap", true, false),
             (REFERENCE_CLASS, "value", true, false),
         ] {
             let mut host = applied(&files, &[BINDS]);

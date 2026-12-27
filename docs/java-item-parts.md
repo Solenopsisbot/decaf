@@ -139,7 +139,9 @@ methods, and nothing in it names a mod.
    selection leaves their code alone, so a `bootstrap` handler, which runs before that, counts.
    `ConditionalItemModelProperties.ID_MAPPER` records (`client_conditional_properties`) only a
    `MapCodec.unit` codec, under the same condition. It counts every `put`, the refused ones too,
-   since no `condition` item model reads it. The mod registers each id; Sunrise's decoder runs the jar's
+   since no `condition` item model reads it. `ItemTintSources.ID_MAPPER`
+   (`client_item_tint_sources`) does the same for a codec whose `equals` and `hashCode` are known
+   to be `Object`'s. The mod registers each id; Sunrise's decoder runs the jar's
    `MapCodec` on the node map (`NativeJar::decode_range_select_property`, as `dispatchMap`
    reads it) and the bound callback runs `get` on the item-part `ItemStack` façade
    (`NativeJar::range_select_property_value`; a level or holder present is an object whose

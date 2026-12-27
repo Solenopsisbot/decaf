@@ -778,6 +778,9 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected Map<String, Map<Integer, java.util.function.Consumer<CodeBuilder>>> localLibraryPlans(
             ClassModel model, Set<String> rewritten, byte[] bytes) {
+        if (model.thisClass().name().equalsString(decaf.rt.GlitchEvents.MANAGER)) {
+            return decaf.rt.GlitchEvents.plan(bytes);
+        }
         if (imblocker != null && model.thisClass().name().equalsString(IMBlockerVersion.UTIL)) {
             return IMBlockerVersion.plan(model, bytes, e -> tweakPlan(IMBlockerVersion.UTIL, e) != null);
         }

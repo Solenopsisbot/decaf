@@ -3471,6 +3471,94 @@ public class Client {
     assert_eq!(puts(&r), Some(4), "{}", r["unknown_host_calls"]);
 }
 
+/// Traveler's Backpack's tint sources: record codecs over `ExtraCodecs.ARGB_COLOR_CODEC`, put with
+/// the answer discarded. Nothing reads the registration, so each `put` counts, and the field does
+/// not. A codec under a second id and one with a class of the mod's fail their caller and count.
+#[test]
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn client_item_tint_sources_register_and_their_puts_count() {
+    const PUT: &str = "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;";
+    let i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let source = r#"package fx;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.MapCodec;
+import com.mojang.serialization.codecs.RecordCodecBuilder;
+import net.minecraft.client.color.item.ItemTintSources;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.ExtraCodecs;
+import net.minecraft.util.ExtraCodecs.LateBoundIdMapper;
+@SuppressWarnings({"rawtypes", "unchecked"})
+public class Client {
+    static MapCodec<Integer> tint() {
+        return RecordCodecBuilder.mapCodec(i -> i.group(
+                ((Codec<Integer>) (Codec) ExtraCodecs.ARGB_COLOR_CODEC).fieldOf("default").forGetter((Integer v) -> v)
+        ).apply(i, v -> v));
+    }
+    static final MapCodec<Integer> DYE = tint(), LEFT = tint(), RIGHT = tint();
+    static Identifier id(String path) { return Identifier.fromNamespaceAndPath("tintclient", path); }
+    public static void registers() {
+        LateBoundIdMapper mapper = ItemTintSources.ID_MAPPER;
+        if (mapper != (Object) ItemTintSources.ID_MAPPER) throw new AssertionError("one object per field");
+        mapper.put(id("backpack_dye"), DYE);
+        mapper.put(id("left_fluid"), LEFT);
+        mapper.put(id("right_fluid"), RIGHT);
+    }
+    public static void alias() {
+        ((LateBoundIdMapper) ItemTintSources.ID_MAPPER).put(id("again"), DYE);
+    }
+    static class Own { public int hashCode() { throw new AssertionError("hashed"); } }
+    public static void foreign() {
+        ((LateBoundIdMapper) ItemTintSources.ID_MAPPER).put(id("foreign"), new Own());
+    }
+}"#;
+    let run = |entries: Value| {
+        let jar = fixture_mod(
+            w.path(),
+            &i,
+            "tintclient",
+            None,
+            Some(("fx/Client.java", source)),
+            json!({ "client": entries }),
+        );
+        client_stage_report(&i, w.path(), &[&jar], None, "fabric-client")
+    };
+    let check = |r: &Value, puts: u64, failures: usize| {
+        assert_eq!(r["booted"], true, "{}", r["failed"]);
+        let failed = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure.as_str().unwrap())
+            .filter(|failure| failure.contains("fx.Client"))
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), failures, "{failed:?}");
+        assert!(
+            failed
+                .iter()
+                .all(|failure| failure.contains("LateBoundIdMapper#put")),
+            "{failed:?}"
+        );
+        let calls = r["unknown_host_calls"].as_array().unwrap();
+        assert!(calls.contains(&json!([PUT, puts])), "{calls:?}");
+        for quiet in ["ItemTintSources#ID_MAPPER", "ExtraCodecs#ARGB_COLOR_CODEC"] {
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| !call[0].as_str().unwrap().contains(quiet)),
+                "{quiet}: {calls:?}"
+            );
+        }
+    };
+    check(&run(json!(["fx.Client::registers"])), 3, 0);
+    let all = run(json!([
+        "fx.Client::registers",
+        "fx.Client::alias",
+        "fx.Client::foreign"
+    ]));
+    check(&all, 5, 2);
+}
+
 // Omit the weaver explicitly to exercise both the side gate and unknown rows.
 fn without_weaver(kind: &str, why: &str) {
     let (mut i, w, jar) = fixture("r20fixture", None);

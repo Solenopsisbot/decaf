@@ -924,6 +924,25 @@ This needs the pinned transfer module set, whose first module is fabric-api-base
 
 Puzzles Lib 26.3.19 builds its invokers with `Proxy.newProxyInstance(EventFactory.class.getClassLoader(), ...)`. On Fabric that loader is Knot. Here it is the parent shims' loader, which cannot see the mod's callback, so the first factory call would throw. `ModEvents.adapt` replaces that class constant with Puzzles Lib's own class, whose loader is the mod loader, in the one class with the pinned bytes.
 
+### GlitchCore listeners
+
+GlitchCore 26.3.0.0.5's `EventManager.addListener` files a listener under its event class, which it asks typetools 0.6.3 for. Typetools finds a lambda's type through JDK internals. The sandbox refuses its `Field#setAccessible`, so it answers `Unknown` and GlitchCore throws `IllegalStateException`. Biomes O' Plenty and Serene Seasons register 14 listeners this way, 6 of them on a server.
+
+The type is also in the call site's public `LambdaMetafactory` arguments, which `Lambdas` already receives. `decaf.rt.GlitchEvents` answers from those, after typetools has run and only in place of its `Unknown`. The refusal, its record and the failed stage stay as they were. No reflection is added and no sandbox rule changes.
+
+The answer needs all of the following. Otherwise GlitchCore throws as before.
+
+* The listener's class is a hidden class of the mod loader that a recorded call site made. A mod's own `Consumer`, or a wrapper around a recorded listener, is not one.
+* The site is a plain `metafactory` one for `Consumer.accept`, captures nothing and was not relinked to a Decaf forwarder.
+* Its target is a static, non-synthetic method of a mod class, returns `void`, and is public or in the calling class.
+* The target's parameter type equals the site's instantiated type. Typetools reads the target. With a supertype there it would file the listener under the supertype, so the two must agree.
+* That type is defined by the same loader and extends GlitchCore's own `Event`.
+* `EventManager`, `Event`, `TypeResolver` and `TypeResolver$Unknown` have the pinned bytes, unchanged by any Mixin. This is asked at the call, on a warm rewrite cache too.
+
+Lambda expressions stay refused, because only method references were compared with typetools on the pinned JDK. The rewrite touches one instruction of `EventManager.getEventClass`, so typetools' other callers see no change.
+
+`glitchcore_registers_static_method_references_under_their_event` (`tests/fabric_entrypoints.rs`) needs `DECAF_GLITCHCORE_JAR`, and fails without it under `DECAF_REQUIRE_GLITCHCORE=1`. It takes its expected classes from the plain JDK. It uses its own events and listeners, so it doesn't show that Biomes O' Plenty or Serene Seasons reach their registrations.
+
 ### ModContainer metadata
 
 A mod that asks its container for its metadata or origin (`ModContainer#getMetadata`, `#getOrigin`) gets the object Fabric Loader 0.20.1 builds, or the call is counted. On HotSpot every call on a container dispatches through the shim `ModContainerImpl`, so a call names that class as its owner. Before `hotspot-modmeta` (2026-12-09) no host arm matched it, and every such call was a counted placeholder (real-pack row 4 in [scale.md](scale.md)).

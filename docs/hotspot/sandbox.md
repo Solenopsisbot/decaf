@@ -2077,7 +2077,18 @@ Carriers whose real class overrides (or may override) `hashCode()` stay counted:
 In `LibraryPolicy.commonsIoAction` and `Boundary.Guard`, the three exact `InputStream` overloads `IOUtils#toString(InputStream)`, `IOUtils#toString(InputStream, Charset)`, and `IOUtils#toString(InputStream, String)` are `Action.GUARD`:
 - Verified from `commons-io-2.20.0.jar` bytecode: `IOUtils.<clinit>` only reads `File.separatorChar`, `System.lineSeparator()`, and allocates `ThreadLocal` scratch buffers; `toString(InputStream, Charset)` copies the stream through `InputStreamReader(input, Charsets.toCharset(charset))` into a `StringBuilderWriter` without touching files, URLs, or host state.
 - Pass-through is allowed **only** when the stream is a read-only jar resource opened by Decaf (`Models.isJarResourceStream`: either `Models.ResourceStream` from `Class`/`ClassLoader#getResourceAsStream` or a JDK zipfs `InputStream` recorded by `JarRoots.ownsInputStream` from `Files.newInputStream` over a mod archive; `null` passes through to throw `NullPointerException`) and the charset is `null` (UTF-8 on JDK 25), an exact boot-loader JDK `Charset`, or a standard JDK charset name validated with ASCII-only `Charset.checkName` (mod `CharsetProvider` names stay counted; non-ASCII names such as Kelvin sign throw `IllegalCharsetNameException`).
-- Any non-jar stream (arbitrary `InputStream`, mod subclass, VFS `FileStreams`), every `URL`/`URI`/`Reader` overload, and every other `org/apache/commons/io/*` member (`FileUtils.*`, `IOUtils.resourceToString`, etc.) stay `Action.COUNT`.
+- Any non-jar stream (arbitrary `InputStream`, mod subclass, VFS `FileStreams`), every `URL`/`URI`/`Reader` overload, and every other `org/apache/commons/io/*` member (`IOUtils.resourceToString`, `FileUtils.*` but the one below, etc.) stay `Action.COUNT`.
+
+## `commons-io` `FileUtils#readFileToString(File)` (Biomes O' Plenty)
+
+Biomes O' Plenty reads `config/biomesoplenty/biome_toggles.json` with it. The whole class was counted, so the read refused even for a supplied file. With no path named, the count also made every declared session config file unknown.
+
+`CommonsFiles` answers this one overload from the file model. In the pinned commons-io 2.20.0 the member opens `Files.newInputStream(file.toPath())`, decodes it with an `InputStreamReader` in the default charset, and closes it. Decaf runs the same steps over the model, not commons-io's code:
+- **Known file:** its bytes, decoded as UTF-8. Malformed input becomes U+FFFD and a byte order mark stays, unlike `Files.readString`, which throws on malformed input. The launch already refuses a host whose default charset isn't UTF-8.
+- **File known to be missing:** the JDK's `NoSuchFileException` with the path as written.
+- **Unknown file, a directory, or a file another stream holds:** counted as the `Files` read it is, and refused, since a `String` has no placeholder. A read changes nothing, so other declared files stay known.
+
+Still counted under its own name: a `File` subclass, a null, a path the model can't hold, a commons-io that isn't the pinned jar, a mod's own copy, and every other `FileUtils` member, `write` and the charset overloads included. Reflection counts as `Method#invoke` (`commons_io_reads_a_known_file_from_the_model`, tests/mixin.rs).
 
 ## Scope and remaining gaps
 

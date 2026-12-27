@@ -897,6 +897,8 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/BlockNumbersProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/ToolNumbersProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/shapes/ShapeTurnsProbe.java"));
+                javac.arg(crate_dir.join("tests/fixtures/shapes/cobblefurnies/ShapeUtil.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/StateLiteralsProbe.java"));
             } else if test == "verified_block_graph_matches_live_shim_reads" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/VerifiedBlock.java"));
@@ -1005,6 +1007,7 @@ mod tests {
                         | super::super::INTERACTION_PASS
                         | super::super::INTERACTION_TRY_EMPTY_HAND
                         | super::super::TOOL_MATERIAL
+                        | super::super::poi_types::OWNER
                         | super::super::ENUM_PROPERTY
                         | super::super::BOOLEAN_PROPERTY
                         | super::super::INTEGER_PROPERTY
@@ -1647,7 +1650,8 @@ mod tests {
         Ok(())
     }
 
-    /// The two natives behind WorldWeaver's interface on `PoiType`, with the pack's own Mixin files.
+    /// The two natives behind WorldWeaver's interface on `PoiType`, with the pack's own Mixin files,
+    /// for a mod's own type and for one of the game's.
     /// Leaves the host with that selection.
     fn poi_tags<'l>(env: &mut JNIEnv<'l>, block: &JObject<'l>) -> Result<(), String> {
         use horizon_native_java::{
@@ -1761,9 +1765,25 @@ mod tests {
         .map_err(|fail| format!("{fail:?}"))?;
         let none = JObject::null();
 
+        let vanilla = |env: &mut JNIEnv<'l>, id: &str| {
+            let value = Value::Host(HostRef::new(HostKind::VanillaPoiType, id));
+            super::super::retrying(env, |s, env| {
+                s.encode_value(env, value.clone(), &format!("L{TARGET};"))
+            })
+            .map_err(|fail| format!("{fail:?}"))
+        };
+        let armorer = vanilla(env, "minecraft:armorer")?;
+        let butcher = vanilla(env, "minecraft:butcher")?;
+        assert!(!is_placeholder(env, &armorer) && !is_placeholder(env, &butcher));
+        let again = vanilla(env, "minecraft:armorer")?;
+        assert!(env.is_same_object(&armorer, &again).unwrap());
+        assert!(!env.is_same_object(&armorer, &butcher).unwrap());
+
         // No launch: no class has the interface.
-        assert!(!extended(env, &kept)?);
-        assert!(!set(env, &kept, &tag)?);
+        for object in [&kept, &armorer] {
+            assert!(!extended(env, object)?);
+            assert!(!set(env, object, &tag)?);
+        }
 
         let selected: BTreeMap<String, BTreeSet<String>> = [WOVER, LOOTR]
             .map(|mixin| (mixin.to_owned(), [TARGET.to_owned()].into()))
@@ -1812,6 +1832,27 @@ mod tests {
         assert!(set(env, &kept, &tag)?);
         assert!(set(env, &kept, &none)?);
         assert_eq!((total(), undelivered()), (before.0 + 3, before.1 + 3));
+
+        // The game's own types: the interface and the store, and still no contents.
+        let before = (total(), undelivered());
+        for object in [&armorer, &butcher] {
+            assert!(extended(env, object)?);
+            assert!(!set(env, object, &unknown)?);
+            assert!(set(env, object, &tag)?);
+        }
+        assert_eq!((total(), undelivered()), (before.0 + 2, before.1 + 2));
+        for (index, name) in ["maxTickets", "validRange", "hashCode"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                env.call_method(&armorer, name, "()I", &[]).is_err(),
+                "{name}"
+            );
+            let _ = crate::java_error(env);
+            assert_eq!(total(), before.0 + 3 + index, "{name}");
+        }
+        assert_eq!(undelivered(), before.1 + 2);
         Ok(())
     }
 
@@ -2161,6 +2202,10 @@ mod tests {
                 .call_static_method("decaf/rt/ToolNumbersProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env));
             assert!(numbers.is_ok(), "literal tool numbers: {numbers:?}");
+            let turns = env
+                .call_static_method("decaf/rt/ShapeTurnsProbe", "verify", "()V", &[])
+                .map_err(|_| crate::java_error(env));
+            assert!(turns.is_ok(), "constant shapes turned: {turns:?}");
             let states = env
                 .call_static_method("decaf/rt/StateLiteralsProbe", "verify", "()V", &[])
                 .map_err(|_| crate::java_error(env));
@@ -7252,6 +7297,29 @@ mod tests {
             assert!(!state.backend.host().is_tool_material_constant(&own));
             assert!(state.exact_shim_class(&own).is_none());
             assert!(!state.should_session_pin(&Value::Host(own)));
+        }
+        assert_eq!(state.unknown_count(), 0);
+    }
+
+    /// A vanilla type needs the verified table too, and no other handle of the class is
+    /// bare-allocated or pinned for the session.
+    #[test]
+    fn a_vanilla_poi_type_needs_the_verified_fabric_table() {
+        let class = super::super::poi_types::OWNER;
+        let mut facts = Facts::default();
+        facts.insert_class(class, Shim::default());
+        let mut state = State::new(StdHost::with_counted_history(), facts);
+        let own = format!("{class}#01");
+        for (kind, key, vanilla) in [
+            (HostKind::VanillaPoiType, "minecraft:armorer", true),
+            (HostKind::VanillaPoiType, "demo:desk", false),
+            (HostKind::JarObject, own.as_str(), false),
+        ] {
+            let handle = HostRef::new(kind, key);
+            assert_eq!(handle.class(), Some(class));
+            assert_eq!(handle.is_vanilla_poi_type(), vanilla);
+            assert!(state.exact_shim_class(&handle).is_none());
+            assert!(!state.should_session_pin(&Value::Host(handle)));
         }
         assert_eq!(state.unknown_count(), 0);
     }

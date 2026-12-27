@@ -202,6 +202,8 @@ final class LibraryPolicy {
                     // Guava's asCharSink opens nothing, and the sink's write goes to the file
                     // model (GuavaSinks).
                     : GuavaSinks.modeled(owner, name, type) ? Action.MODEL
+                    // commons-io's readFileToString(File) reads the file model (CommonsFiles).
+                    : CommonsFiles.modeled(owner, name, type) ? Action.MODEL
                     : threadFactoryBuilderPass(owner, name, type) ? Action.PASS
                     : nettySystemPropertyAction(owner, name, type) != null
                             ? nettySystemPropertyAction(owner, name, type)
@@ -346,7 +348,8 @@ final class LibraryPolicy {
      * or host state (its {@code <clinit>} only reads {@code File.separatorChar},
      * {@code System.lineSeparator()}, and allocates {@code ThreadLocal} buffers). Route these three
      * exact overloads to {@code Action.GUARD} so jar-resource streams decode exact bytes file-inertly,
-     * while all other streams, URLs, URIs, and {@code FileUtils} members stay {@code Action.COUNT}.
+     * while all other streams, URLs, URIs, and {@code FileUtils} members stay {@code Action.COUNT},
+     * except {@code FileUtils#readFileToString(File)} ({@link CommonsFiles}).
      *
      * <p>{@code FilenameUtils#removeExtension} and {@code getExtension} (NeoForge's config backup)
      * only search and cut their {@code String}. In the pinned commons-io 2.20.0 the class

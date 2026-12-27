@@ -1598,6 +1598,8 @@ public final class Boundary {
                         ? MojangLogging.getLogger(lookup.lookupClass(), owner, name, desc)
                         : GuavaSinks.modeled(owner, name, desc)
                         ? GuavaSinks.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, result, args)
+                        : CommonsFiles.modeled(owner, name, desc)
+                        ? CommonsFiles.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, result, args)
                         : Models.invoke(lookup.lookupClass().getClassLoader(), owner, name, desc, args);
                 case GUARD -> guarded(args);
                 case PASS, INIT, SELECT -> throw new AssertionError("unclassified sandbox site");
@@ -2272,7 +2274,8 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
             } else if (owner.equals("org/apache/commons/io/FilenameUtils")) {
-                if (!isStatic || !pinnedFilenameUtils(lookup.lookupClass().getClassLoader())) {
+                if (!isStatic || !pinnedCommonsIo(lookup.lookupClass().getClassLoader(),
+                        "org.apache.commons.io.FilenameUtils")) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
                 if (decaf.rt.Placeholders.isPlaceholder(args[0])) {
@@ -3402,12 +3405,12 @@ public final class Boundary {
         return counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
     }
 
-    /** Only the two string operations reviewed in LibraryPolicy, from the pinned parent jar.
+    /** Whether {@code name} is the pinned parent jar's: only its reviewed members are answered
+     * (LibraryPolicy's two string operations and CommonsFiles).
      * A mod copy makes the launch ambiguous, even if Decaf would resolve the parent first. */
-    private static boolean pinnedFilenameUtils(ClassLoader caller) {
+    static boolean pinnedCommonsIo(ClassLoader caller, String name) {
         if (!(caller instanceof ModClassLoader loader)) return false;
         try {
-            String name = "org.apache.commons.io.FilenameUtils";
             if (loader.findResource(name.replace('.', '/') + ".class") != null) return false;
             Class<?> type = Class.forName(name, false, loader);
             if (type.getClassLoader() != Boundary.class.getClassLoader()) return false;

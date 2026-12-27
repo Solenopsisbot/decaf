@@ -454,6 +454,21 @@ impl BuilderSettings {
         true
     }
 
+    /// Take the settings of the facets `copied` from `source`, as `ofFullCopy` / `ofLegacyCopy`
+    /// put them on this new builder. Only for a `source` that knows every one of them
+    /// (`StdHost::plain_copy_source`). A setting this record has no room for leaves them unknown.
+    pub(crate) fn copy_known(&mut self, source: &Self, copied: u32) {
+        let mut whole = true;
+        for (setting, text) in &source.entries {
+            if facet::of_setting(setting) & copied != 0 {
+                whole &= self.insert(setting.clone(), text.clone());
+            }
+        }
+        if !whole {
+            self.mark_unknown(copied);
+        }
+    }
+
     /// Forget `setting`, as if no call had written it. Its [`facet`] is left as it is.
     pub(crate) fn remove(&mut self, setting: &str) {
         if let Ok(index) = self.find(setting) {

@@ -3,7 +3,8 @@
 //!
 //! A copy reads its source's live `properties` (javap: `ofLegacyCopy` offset 8). For every other
 //! source the host does not know them, so the copied facets stay unknown and a block built from
-//! them has no declaration (review16 R1).
+//! them has no declaration (review16 R1), except a mod's own plain block whose builder is proved
+//! unchanged (`hotspot_api/blocks/plain_copies.rs`).
 //!
 //! From the 26.3 server jar (`a362163e...`): `Blocks.<clinit>` 26730..26763 is
 //! `register(BlockItemIds.NETHERITE_BLOCK, of().mapColor(COLOR_BLACK).requiresCorrectToolForDrops()
@@ -19,6 +20,15 @@
 //! (10055..10090) as `of().mapColor(METAL).strength(5F).noOcclusion().pushReaction(POPPED)`.
 //! `DoorBlock.<init>` (0..9) then writes the set type's sound to that builder. No constructor in
 //! the chain writes any other field.
+//!
+//! The 18 minerals are the base blocks of Stoneworks' families, whose plain blocks are all
+//! `new Block(ofFullCopy(base))`. Each is `register(BlockItemIds.X, of().mapColor(..)
+//! .instrument(BASEDRUM).requiresCorrectToolForDrops().strength(..))`, some with a `sound(..)`
+//! (`STONE` 53..85 to `DEEPSLATE` 30083..30127), and passes no other method. `BASALT` and
+//! `DEEPSLATE` are made by `RotatedPillarBlock.<init>`, `NETHERRACK` by `NetherrackBlock.<init>`:
+//! `super(properties)`, then at most a default state, so neither writes the builder. Their
+//! dataflow facts are a table of their own (`clinit_copy_sources_26_3.tsv`), which answers for a
+//! copied builder only and never for the static field.
 //!
 //! The answer stands only while the launch's selected game Mixins leave that dataflow, both block
 //! constructors and the builder methods it ran as vanilla has them
@@ -100,6 +110,47 @@ const BURNS: &[&str] = &[
 const NETHER: &[&str] = &["mapColor", "sound", "pushReaction", "instrument"];
 const METAL: &[&str] = &["mapColor", "sound", "pushReaction"];
 
+/// A mineral's settings: its `strength` as `Blocks.<clinit>` has it, and the required tool.
+macro_rules! mineral {
+    ($hardness:literal, $resistance:literal) => {
+        &[
+            ("destroyTime", $hardness),
+            ("explosionResistance", $resistance),
+            ("friction", "0.6"),
+            ("requiresCorrectToolForDrops", "true"),
+        ]
+    };
+}
+
+const fn mineral(
+    field: &'static str,
+    id: &'static str,
+    settings: &'static [(&'static str, &'static str)],
+    omitted: &'static [&'static str],
+    class: Option<(&'static str, &'static str)>,
+) -> CopySource {
+    CopySource {
+        field,
+        id,
+        settings,
+        omitted,
+        built_with: MINERAL_WITH,
+        class,
+    }
+}
+
+const SILENT: &[&str] = &["mapColor", "instrument"];
+const SOUNDED: &[&str] = &["mapColor", "sound", "instrument"];
+const PROPS_CTOR: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+const PILLAR: (&str, &str) = (
+    "net/minecraft/world/level/block/RotatedPillarBlock",
+    PROPS_CTOR,
+);
+const NETHERRACK_CLASS: (&str, &str) = (
+    "net/minecraft/world/level/block/NetherrackBlock",
+    PROPS_CTOR,
+);
+
 const SOURCES: &[CopySource] = &[
     NETHERITE,
     door("OAK_DOOR", "minecraft:oak_door", WOOD, BURNS),
@@ -116,6 +167,147 @@ const SOURCES: &[CopySource] = &[
     door("CRIMSON_DOOR", "minecraft:crimson_door", WOOD, NETHER),
     door("WARPED_DOOR", "minecraft:warped_door", WOOD, NETHER),
     door("IRON_DOOR", "minecraft:iron_door", IRON, METAL),
+    mineral(
+        "STONE",
+        "minecraft:stone",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "GRANITE",
+        "minecraft:granite",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "DIORITE",
+        "minecraft:diorite",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "ANDESITE",
+        "minecraft:andesite",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "SANDSTONE",
+        "minecraft:sandstone",
+        mineral!("0.8", "0.8"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "NETHERRACK",
+        "minecraft:netherrack",
+        mineral!("0.4", "0.4"),
+        SOUNDED,
+        Some(NETHERRACK_CLASS),
+    ),
+    mineral(
+        "BASALT",
+        "minecraft:basalt",
+        mineral!("1.25", "4.2"),
+        SOUNDED,
+        Some(PILLAR),
+    ),
+    mineral(
+        "NETHER_BRICKS",
+        "minecraft:nether_bricks",
+        mineral!("2", "6"),
+        SOUNDED,
+        None,
+    ),
+    mineral(
+        "END_STONE",
+        "minecraft:end_stone",
+        mineral!("3", "9"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "QUARTZ_BLOCK",
+        "minecraft:quartz_block",
+        mineral!("0.8", "0.8"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "PRISMARINE",
+        "minecraft:prismarine",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "DARK_PRISMARINE",
+        "minecraft:dark_prismarine",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "RED_SANDSTONE",
+        "minecraft:red_sandstone",
+        mineral!("0.8", "0.8"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "PURPUR_BLOCK",
+        "minecraft:purpur_block",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "BLACKSTONE",
+        "minecraft:blackstone",
+        mineral!("1.5", "6"),
+        SILENT,
+        None,
+    ),
+    mineral(
+        "TUFF",
+        "minecraft:tuff",
+        mineral!("1.5", "6"),
+        SOUNDED,
+        None,
+    ),
+    mineral(
+        "CALCITE",
+        "minecraft:calcite",
+        mineral!("0.75", "0.75"),
+        SOUNDED,
+        None,
+    ),
+    mineral(
+        "DEEPSLATE",
+        "minecraft:deepslate",
+        mineral!("3", "6"),
+        SOUNDED,
+        Some(PILLAR),
+    ),
+];
+
+/// Every builder method any of the minerals runs.
+const MINERAL_WITH: &[(&str, &str)] = &[
+    ("of", ""),
+    ("mapColor", "Lnet/minecraft/world/level/material/MapColor;"),
+    (
+        "instrument",
+        "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
+    ),
+    ("requiresCorrectToolForDrops", ""),
+    ("strength", "F"),
+    ("strength", "FF"),
+    ("sound", "Lnet/minecraft/world/level/block/SoundType;"),
+    ("setId", "Lnet/minecraft/resources/ResourceKey;"),
 ];
 
 const DOOR_WITH: &[(&str, &str)] = &[
@@ -204,10 +396,15 @@ impl StdHost {
                     descriptor: format!("({params}){BLOCK_PROPERTIES_DESC}"),
                 })
             })
-            && FIELDS.iter().all(|(name, descriptor)| {
-                self.game_final_field_kept(BLOCK_PROPERTIES_CLASS, name, descriptor)
-            }))
+            && self.copied_fields_kept())
         .then_some(source)
+    }
+
+    /// Whether no selected game Mixin opens one of [`FIELDS`] for a store of its own.
+    pub(crate) fn copied_fields_kept(&self) -> bool {
+        FIELDS.iter().all(|(name, descriptor)| {
+            self.game_final_field_kept(BLOCK_PROPERTIES_CLASS, name, descriptor)
+        })
     }
 }
 
@@ -258,7 +455,7 @@ mod tests {
     fn nothing_else_is_a_captured_source() {
         let host = StdHost::new();
         for other in [
-            block("game/block/minecraft:stone"),
+            block("game/block/minecraft:cobblestone"),
             block("game/block/demo:netherite_block"),
             block("game/item/minecraft:netherite_block"),
             block("game/default-block-state/minecraft:netherite_block"),

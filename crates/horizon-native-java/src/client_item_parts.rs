@@ -187,6 +187,12 @@ impl StdHost {
         self.id_mapper_registrations(IdMapper::ConditionalProperty)
     }
 
+    /// The tint source types the jar's Java code put into `ItemTintSources.ID_MAPPER`, likewise.
+    /// No item model reads them yet, so each `put` was also counted.
+    pub fn client_item_tint_sources(&self) -> Vec<(String, Value)> {
+        self.id_mapper_registrations(IdMapper::ItemTint)
+    }
+
     fn id_mapper_registrations(&self, mapper: IdMapper) -> Vec<(String, Value)> {
         crate::client_surface::id_mapper_registrations(&self.client.registrations, mapper)
     }

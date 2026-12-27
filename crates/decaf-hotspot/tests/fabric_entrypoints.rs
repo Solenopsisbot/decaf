@@ -2003,6 +2003,388 @@ fn nightconfig_classes() -> Option<Vec<(String, Vec<u8>)>> {
     Some(classes)
 }
 
+/// GlitchCore's `EventManager` and `Event`, and the typetools jar nested beside them, byte for
+/// byte from `DECAF_GLITCHCORE_JAR` (GlitchCore-fabric-26.3-26.3.0.0.5.jar), or None when unset.
+fn glitchcore_classes() -> Option<Vec<(String, Vec<u8>)>> {
+    fn classes(jar: Vec<u8>, wanted: fn(&str) -> bool, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut archive = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if wanted(&name) {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                out.push((name, bytes));
+            }
+        }
+    }
+    let Some(path) = std::env::var_os("DECAF_GLITCHCORE_JAR") else {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_GLITCHCORE").is_none(),
+            "DECAF_REQUIRE_GLITCHCORE is set but DECAF_GLITCHCORE_JAR is not"
+        );
+        eprintln!("skipped: needs DECAF_GLITCHCORE_JAR");
+        return None;
+    };
+    let mut found = Vec::new();
+    classes(
+        fs::read(path).unwrap(),
+        |name| {
+            [
+                "glitchcore/event/EventManager.class",
+                "glitchcore/event/Event.class",
+            ]
+            .contains(&name)
+                || name.ends_with("typetools-0.6.3.jar")
+        },
+        &mut found,
+    );
+    let nested = found
+        .iter()
+        .position(|(name, _)| name.ends_with(".jar"))
+        .expect("typetools 0.6.3 in DECAF_GLITCHCORE_JAR");
+    let nested = found.remove(nested).1;
+    classes(
+        nested,
+        |name| name.starts_with("net/jodah/typetools/") && name.ends_with(".class"),
+        &mut found,
+    );
+    assert_eq!(found.len(), 10, "GlitchCore 26.3.0.0.5 and typetools 0.6.3");
+    Some(found)
+}
+
+/// `class` with one more constant, which nothing names: the same code, other bytes.
+fn with_a_spare_constant(class: &[u8]) -> Vec<u8> {
+    let u2 = |at: usize| usize::from(u16::from_be_bytes([class[at], class[at + 1]]));
+    let (mut end, mut index) = (10, 1);
+    while index < u2(8) {
+        let (size, slots) = match class[end] {
+            1 => (3 + u2(end + 1), 1),
+            3 | 4 | 9..=12 | 17 | 18 => (5, 1),
+            5 | 6 => (9, 2),
+            7 | 8 | 16 | 19 | 20 => (3, 1),
+            15 => (4, 1),
+            tag => panic!("constant tag {tag}"),
+        };
+        end += size;
+        index += slots;
+    }
+    let count = u16::try_from(u2(8) + 1).unwrap();
+    [
+        &class[..8],
+        &count.to_be_bytes()[..],
+        &class[10..end],
+        &b"\x01\x00\x05probe"[..],
+        &class[end..],
+    ]
+    .concat()
+}
+
+/// docs/hotspot/fabric.md, "GlitchCore listeners": GlitchCore's own `EventManager` over its own
+/// typetools registers a static method reference under the class real Java finds, on a cold and a
+/// warm rewrite cache, with typetools' refused `setAccessible` recorded as before. Every other
+/// shape still throws, as do all of them when either library's bytes differ.
+///
+/// The fixture runs on the plain JDK first, so the expected classes are typetools' own answers.
+/// Each outcome is reported as a load of a missing class, which the launcher counts by name.
+#[test]
+fn glitchcore_registers_static_method_references_under_their_event() {
+    let Some(glitchcore) = glitchcore_classes() else {
+        return;
+    };
+    let work = work("glitch-events");
+    let rt = runtime(&work);
+    let lib = work.0.join("glitchcore");
+    for (name, bytes) in &glitchcore {
+        let path = lib.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    // Named by a method of `EventManager` that nothing here calls.
+    let guava = write(
+        &work.0.join("com/google/common/collect/ImmutableSet.java"),
+        r#"package com.google.common.collect;
+public abstract class ImmutableSet<E> extends java.util.AbstractSet<E> {
+    public static <E> ImmutableSet<E> copyOf(java.util.Collection<? extends E> from) { throw new AssertionError(); }
+}"#,
+    );
+    let stubs = work.0.join("stubs");
+    fs::create_dir(&stubs).unwrap();
+    javac(&["--release", "25"], &[guava], &stubs);
+    let sources = [
+        (
+            "Base",
+            r#"package n;
+public class Base extends glitchcore.event.Event {
+    public String label() { return "base"; }
+}"#,
+        ),
+        (
+            "Evt",
+            r#"package n;
+public class Evt extends Base {
+    @Override public String label() { return "evt"; }
+    public void touch() { Main.hit("unbound", this); }
+}"#,
+        ),
+        (
+            "Sub",
+            r#"package n;
+public class Sub extends Evt {
+    @Override public String label() { return "sub"; }
+}"#,
+        ),
+        (
+            "Quiet",
+            r#"package n;
+public class Quiet extends Base {
+    static { Main.initialized = true; }
+}"#,
+        ),
+        (
+            "Targets",
+            r#"package n;
+public class Targets {
+    public static void exact(Evt e) { Main.hit("exact", e); }
+    public static void sub(Sub e) { Main.hit("sub", e); }
+    public static void quiet(Quiet e) { }
+    public static void wide(Base e) { Main.hit("wide", e); }
+    public static int value(Evt e) { Main.hit("value", e); return 1; }
+    public static void serial(Evt e) { Main.hit("serial", e); }
+    public static void hidden(Evt e) { Main.hit("raw", e); }
+    public void bound(Evt e) { Main.hit("bound", e); }
+}"#,
+        ),
+        (
+            "Typed",
+            r#"package n;
+public class Typed implements java.util.function.Consumer<Evt> {
+    @Override public void accept(Evt e) { Main.hit("typed", e); }
+}"#,
+        ),
+        (
+            "Raw",
+            r#"package n;
+/** Holds a listener that would be answered, and has no type of its own. */
+@SuppressWarnings({"rawtypes", "unchecked"})
+public class Raw implements java.util.function.Consumer {
+    final java.util.function.Consumer<Evt> inner = Targets::hidden;
+    @Override public void accept(Object e) { inner.accept((Evt) e); }
+    @Override public String toString() { return "raw"; }
+}"#,
+        ),
+        (
+            "Main",
+            r#"package n;
+import glitchcore.event.Event;
+import glitchcore.event.EventManager;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+public class Main {
+    static boolean initialized;
+    static boolean oracle;
+    static final List<String> HITS = new ArrayList<>();
+    static void hit(String listener, Base event) { HITS.add(listener + "." + event.label()); }
+    static void report(String outcome) {
+        if (oracle) {
+            System.out.println(outcome);
+            return;
+        }
+        try {
+            Class.forName("out." + outcome, false, Main.class.getClassLoader());
+        } catch (ClassNotFoundException expected) {
+            // The launcher counts it.
+        }
+    }
+    static <T extends Event> void add(String name, Consumer<T> listener) {
+        try {
+            EventManager.addListener(listener);
+        } catch (IllegalStateException unknown) {
+            report(name + ".refused");
+            return;
+        }
+        HITS.clear();
+        EventManager.fire(new Base());
+        EventManager.fire(new Evt());
+        EventManager.fire(new Sub());
+        String got = "none";
+        for (String hit : HITS) if (hit.startsWith(name + ".")) got = hit.substring(name.length() + 1);
+        report(name + "." + got);
+    }
+    private static void own(Evt e) { hit("own", e); }
+    /** Typetools alone: what its refused start records. */
+    public static void base() {
+        net.jodah.typetools.TypeResolver.resolveRawArgument(Consumer.class, Typed.class);
+    }
+    public static void answered() {
+        Main.<Evt>add("exact", Targets::exact);
+        Main.<Evt>add("own", Main::own);
+        Main.<Sub>add("sub", Targets::sub);
+        add("typed", new Typed());
+        HITS.clear();
+        EventManager.fire(new Evt());
+        report("order." + String.join("_", HITS).replace(".evt", ""));
+        Main.<Quiet>add("quiet", Targets::quiet);
+        report("initialized." + (initialized ? "yes" : "no"));
+    }
+    public static void others() {
+        Main.<Evt>add("lambda", e -> hit("lambda", e));
+        String name = new String("capturing");
+        Main.<Evt>add("capturing", e -> hit(name, e));
+        Main.<Evt>add("bound", new Targets()::bound);
+        Main.<Evt>add("unbound", Evt::touch);
+        Main.<Evt>add("wide", Targets::wide);
+        Main.<Evt>add("value", Targets::value);
+        add("serial", (Consumer<Evt> & java.io.Serializable) Targets::serial);
+        add("raw", new Raw());
+    }
+    public static void main(String[] args) {
+        oracle = true;
+        answered();
+        others();
+    }
+}"#,
+        ),
+    ]
+    .map(|(name, text)| write(&work.0.join(format!("n/{name}.java")), text));
+    let cp = std::env::join_paths([&lib, &stubs, &rt.fixture]).unwrap();
+    let cp = cp.to_str().unwrap();
+    javac(&["--release", "25", "-cp", cp], &sources, &rt.fixture);
+
+    let oracle = Command::new("java")
+        .args(["-cp", cp, "n.Main"])
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let oracle = String::from_utf8(oracle.stdout).unwrap();
+    let oracle: Vec<&str> = oracle.lines().collect();
+    let answered = [
+        "exact.evt",
+        "own.evt",
+        "sub.sub",
+        "typed.evt",
+        "order.exact_own_typed",
+        "quiet.none",
+        "initialized.no",
+    ];
+    assert_eq!(oracle[..answered.len()], answered, "the JDK's own answers");
+    // A supertype's listener hears only the supertype, so its site's type would be a wrong answer.
+    assert!(oracle.contains(&"wide.base"), "{oracle:?}");
+    assert!(oracle.contains(&"raw.refused"), "{oracle:?}");
+
+    // A jar over `libs` running `n.Main::<entry>`, launched twice: the second reads the cache.
+    let run = |entry: &str, id: &str, libs: &[(String, Vec<u8>)]| {
+        let mut files: Vec<(&str, Vec<u8>)> = libs
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect();
+        for name in [
+            "Base", "Evt", "Sub", "Quiet", "Targets", "Typed", "Raw", "Main",
+        ] {
+            let path = format!("n/{name}.class");
+            let bytes = class(&rt.fixture, &path);
+            files.push((Box::leak(path.into_boxed_str()), bytes));
+        }
+        let path = work.0.join(format!("{id}.jar"));
+        let entry = format!("n.Main::{entry}");
+        fs::write(
+            &path,
+            jar(
+                json!({"schemaVersion":1,"id":id,"version":"1","entrypoints":{"main":[entry]}}),
+                files,
+            ),
+        )
+        .unwrap();
+        let cold = launch(&rt, &[&path], "main", true);
+        let warm = launch(&rt, &[&path], "main", true);
+        assert_eq!(cold["counted_calls"], warm["counted_calls"], "{warm}");
+        // Typetools catches the refusal. The stage fails for it all the same, and for nothing else.
+        for census in [&cold, &warm] {
+            let failures = phase(census, "entrypoints")["failures"].as_array().unwrap();
+            assert_eq!(failures.len(), 1, "{census}");
+            assert!(
+                failures[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("java/lang/reflect/Field#setAccessible(Z)V"),
+                "{census}"
+            );
+        }
+        // The reported outcomes, and everything else that was counted.
+        let mut outcomes = Vec::new();
+        let mut rest = cold["counted_calls"].as_object().unwrap().clone();
+        rest.retain(|key, count| {
+            let Some(outcome) = key
+                .strip_prefix("out/")
+                .and_then(|key| key.strip_suffix("#<load>()V"))
+            else {
+                return true;
+            };
+            assert_eq!(*count, 1, "{key}");
+            outcomes.push(outcome.replace('/', "."));
+            false
+        });
+        outcomes.sort();
+        (outcomes, rest)
+    };
+    let sorted = |outcomes: &[&str]| {
+        let mut outcomes: Vec<String> = outcomes.iter().map(|&o| o.to_owned()).collect();
+        outcomes.sort();
+        outcomes
+    };
+
+    let (none, before) = run("base", "glitchbase", &glitchcore);
+    assert_eq!(none, Vec::<String>::new());
+    let (outcomes, counted) = run("answered", "glitchanswered", &glitchcore);
+    assert_eq!(outcomes, sorted(&answered));
+    assert_eq!(counted, before, "answering a listener changes no count");
+
+    let (outcomes, _) = run("others", "glitchothers", &glitchcore);
+    assert_eq!(
+        outcomes,
+        sorted(&[
+            "lambda.refused",
+            "capturing.refused",
+            "bound.refused",
+            "unbound.refused",
+            "wide.refused",
+            "value.refused",
+            "serial.refused",
+            "raw.refused",
+        ])
+    );
+
+    // The proof is the bytes, not the names: either library changed, and only the listener that
+    // typetools answers from its signature is registered.
+    for (id, changed) in [
+        ("glitchmanager", "glitchcore/event/EventManager.class"),
+        ("glitchresolver", "net/jodah/typetools/TypeResolver.class"),
+    ] {
+        let mut libs = glitchcore.clone();
+        let class = libs.iter_mut().find(|(name, _)| name == changed).unwrap();
+        class.1 = with_a_spare_constant(&class.1);
+        let (outcomes, _) = run("answered", id, &libs);
+        assert_eq!(
+            outcomes,
+            sorted(&[
+                "exact.refused",
+                "own.refused",
+                "sub.refused",
+                "typed.evt",
+                "order.typed",
+                "quiet.refused",
+                "initialized.no",
+            ]),
+            "{changed}"
+        );
+    }
+}
+
 /// Realpack-r16 (docs/hotspot/sandbox.md, "Asynchronous file writes"): nightconfig 3.6's
 /// `WriteAsyncFileConfig.save` writes through `AsynchronousFileChannel`, as zfastnoise's Mixin
 /// plugin does through zconfig. `open` answers a stand-in over the file model, the bytes reach

@@ -18148,7 +18148,8 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
             assert_eq!(count(&report, "CompoundTag#putInt"), 1, "{case}: {report}");
         }
 
-        // On any other surface `getId` itself is refused.
+        // On an unpinned surface even the enum field is unknown. Check the
+        // rejected getId operand directly, before any other colour getter runs.
         let work = tempfile::tempdir().unwrap();
         let altered = work.path().join("changed.txt");
         let mut text = fs::read(facts).unwrap();
@@ -18156,11 +18157,18 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
         fs::write(&altered, text).unwrap();
         let report = launch(
             "dye_id_unpinned",
-            &format!("{SHELL} Shell.brown(); Shell.done();"),
+            &format!("{SHELL} Shell.data(net.minecraft.world.item.DyeColor.BROWN); Shell.done();"),
             &altered,
         );
-        assert_eq!(count(&report, "DyeColor#getId"), 1, "{report}");
-        for member in ["CompoundTag#putInt", "DyeColor#getFireworkColor"] {
+        let failure = report["failed"][0].as_str().unwrap();
+        assert!(failure.contains("DyeColor#getId()I"), "{report}");
+        assert!(failure.contains("DyeColor#BROWNL"), "{report}");
+        assert_eq!(count(&report, "DyeColor#BROWNL"), 1, "{report}");
+        for member in [
+            "DyeColor#getId",
+            "CompoundTag#putInt",
+            "DyeColor#getFireworkColor",
+        ] {
             assert_eq!(count(&report, member), 0, "{member}: {report}");
         }
     });
@@ -19350,7 +19358,12 @@ fn inclusive_range_codecs_reach_only_their_name_and_an_alternative() {
         // Any other element leaves the ordinary placeholder, also beside an admitted one.
         for (id, before, element, count) in [
             ("range_long", "", "Codec.LONG", 1),
-            ("range_mapped", "", "Codec.INT.xmap(x -> x, x -> x)", 1),
+            (
+                "range_mapped",
+                "",
+                "Codec.INT.<Integer>xmap(x -> x, x -> x)",
+                1,
+            ),
             ("range_own", "", own, 1),
             (
                 "range_shared_key",
@@ -19598,6 +19611,142 @@ fn counted_compact_lists_only_permit_a_required_field_of_the_processor_codec() {
                 name,
                 &format!(
                     "Codec<Object> list = (Codec<Object>) (Codec) {COMPACT}((Codec<Object>) (Codec) {element}); {body}"
+                ),
+                surface,
+            );
+            assert_registration(name, &report, failure, expected);
+        }
+    });
+}
+
+/// Repurposed Structures' `OceanTemperatureRandomSelector`: `nonEmptyHolderSet` over
+/// `PlacedFeature.LIST_CODEC` as two required record fields. Each read and each call counts, and
+/// only `fieldOf(String)` accepts the result.
+#[test]
+fn counted_nonempty_holder_sets_only_permit_a_required_field_of_the_placed_feature_codec() {
+    const CHECK: &str = "net.minecraft.util.ExtraCodecs.nonEmptyHolderSet";
+    let call = "util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)";
+    let leaf = "placement/PlacedFeature#LIST_CODEC";
+    let placed = "net.minecraft.world.level.levelgen.placement.PlacedFeature.LIST_CODEC";
+    let biomes = "net.minecraft.world.level.biome.Biome.LIST_CODEC";
+    registration_probe("nonempty-holder-set", |launch, facts| {
+        let dir = surface().dir.join("nonempty-holder-set");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let field = r#"set.fieldOf("warm_features");"#;
+        let record = format!(
+            r#"Codec<Object> cold = (Codec<Object>) (Codec) {CHECK}((Codec) {placed});
+               record Selector(Object warm, Object cold) {{}}
+               MapCodec<Selector> map = RecordCodecBuilder.mapCodec(i -> i.group(
+                       set.fieldOf("warm_features").forGetter(v -> {{ throw new AssertionError("eager getter"); }}),
+                       cold.fieldOf("cold_features").forGetter(v -> {{ throw new AssertionError("eager getter"); }}))
+                       .apply(i, Selector::new));
+               if (!map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("warm_features", "cold_features")))
+                   throw new AssertionError("record");"#
+        );
+        let beside = format!(r#"{field} {CHECK}((Codec) {biomes}).fieldOf("biomes");"#);
+        let once = [(leaf, 1), (call, 1)];
+        let twice = [(leaf, 2), (call, 2)];
+        let other = [("biome/Biome#LIST_CODEC", 1), (call, 1)];
+        let shared = [(leaf, 1), ("biome/Biome#LIST_CODEC", 1), (call, 2)];
+        for (name, element, body, failure, expected, surface) in [
+            (
+                "holder_set_record",
+                placed,
+                record.as_str(),
+                None,
+                &twice[..],
+                facts,
+            ),
+            (
+                "holder_set_name",
+                placed,
+                "set.toString();",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_decode",
+                placed,
+                "set.parse(JavaOps.INSTANCE, List.of());",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_encode",
+                placed,
+                "set.encodeStart(JavaOps.INSTANCE, List.of());",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_present",
+                placed,
+                r#"set.fieldOf("warm_features").codec().parse(JavaOps.INSTANCE, Map.of("warm_features", List.of()));"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_list",
+                placed,
+                "set.listOf();",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_optional",
+                placed,
+                r#"set.optionalFieldOf("warm_features");"#,
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_map",
+                placed,
+                "set.xmap(x -> x, x -> x);",
+                Some(call),
+                &once[..],
+                facts,
+            ),
+            (
+                "holder_set_unpinned",
+                placed,
+                field,
+                Some(call),
+                &once[..],
+                changed.as_path(),
+            ),
+            // Any other counted codec leaves the ordinary placeholder, also beside an admitted one.
+            (
+                "holder_set_biomes",
+                biomes,
+                field,
+                Some(call),
+                &other[..],
+                facts,
+            ),
+            (
+                "holder_set_shared_key",
+                placed,
+                beside.as_str(),
+                Some(call),
+                &shared[..],
+                facts,
+            ),
+        ] {
+            let report = launch(
+                name,
+                &format!(
+                    "Codec<Object> set = (Codec<Object>) (Codec) {CHECK}((Codec) {element}); {body}"
                 ),
                 surface,
             );
@@ -20058,6 +20207,192 @@ fn client_model_record_codecs_build_a_mods_own_codec() {
                 UNBAKED,
                 UNBAKED_MEMBER,
                 "xmap(value -> value, value -> value).toString()",
+                facts,
+            ),
+        ] {
+            let report = launch(id, &format!("{field}.{operation};"), surface);
+            assert_registration(id, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
+/// Traveler's Backpack's `BackpackDynamicModel.UnbakedBlockStateModel` puts `Variant.MAP_CODEC`
+/// inline in a record of its own while its client entrypoint runs. DFU builds that without looking
+/// into the field. The field's data and name are still counted and refused, as is `Variant.CODEC`.
+#[test]
+fn variant_map_codec_builds_a_mods_own_codec() {
+    const VARIANT: &str = "net.minecraft.client.renderer.block.dispatch.Variant";
+    const MEMBER: &str = "dispatch/Variant#MAP_CODEC";
+    const CODEC: &str = "dispatch/Variant#CODEC";
+    registration_probe("model-records", |launch, facts| {
+        let report = launch(
+            "variant_map",
+            &format!(
+                r#"
+            var variant = {VARIANT}.MAP_CODEC;
+            var state = {VARIANT}.SimpleModelState.MAP_CODEC;
+            if (variant != {VARIANT}.MAP_CODEC || (Object) variant == state)
+                throw new AssertionError("identity");
+            if (!variant.getClass().getName().equals("com.mojang.serialization.codecs.RecordCodecBuilder$2"))
+                throw new AssertionError("class");
+            var keys = List.of("model", "x", "y", "z", "uvlock");
+            if (!variant.keys(JavaOps.INSTANCE).distinct().toList().equals(keys))
+                throw new AssertionError("keys");
+            MapCodec<Object> model = RecordCodecBuilder.mapCodec(i -> i.group(
+                    variant.forGetter((Object o) -> {{ throw new AssertionError("eager"); }})
+            ).apply(i, value -> {{ throw new AssertionError("eager"); }}));
+            if (!model.keys(JavaOps.INSTANCE).distinct().toList().equals(keys))
+                throw new AssertionError("model keys");
+            // The variant is absent here, so DFU answers without its codec.
+            if (variant.fieldOf("variant").codec().parse(JavaOps.INSTANCE, Map.of()).error().isEmpty())
+                throw new AssertionError("the variant is required");
+        "#
+            ),
+            facts,
+        );
+        assert_registration("variant_map", &report, None, &[]);
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (id, field, member, operation, surface) in [
+            (
+                "variant_map_unpinned",
+                "MAP_CODEC",
+                MEMBER,
+                r#"fieldOf("variant")"#,
+                altered.as_path(),
+            ),
+            (
+                "variant_map_empty",
+                "MAP_CODEC",
+                MEMBER,
+                "codec().parse(JavaOps.INSTANCE, Map.of())",
+                facts,
+            ),
+            (
+                "variant_map_data",
+                "MAP_CODEC",
+                MEMBER,
+                r#"codec().parse(JavaOps.INSTANCE, Map.of("model", "minecraft:block/stone"))"#,
+                facts,
+            ),
+            (
+                "variant_map_encode",
+                "MAP_CODEC",
+                MEMBER,
+                "codec().encodeStart(JavaOps.INSTANCE, null)",
+                facts,
+            ),
+            ("variant_map_name", "MAP_CODEC", MEMBER, "toString()", facts),
+            (
+                "variant_codec",
+                "CODEC",
+                CODEC,
+                r#"fieldOf("variant")"#,
+                facts,
+            ),
+        ] {
+            let report = launch(id, &format!("{VARIANT}.{field}.{operation};"), surface);
+            assert_registration(id, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
+/// Traveler's Backpack's `BackpackItemModel.Unbaked` takes a list of `ItemTintSources.CODEC`, and
+/// each of its tint sources an `ExtraCodecs.ARGB_COLOR_CODEC`. Both are DFU's own graphs, so DFU's
+/// part of them answers. The mapper's contents and the vector form are still counted and refused.
+#[test]
+fn item_tint_codecs_build_a_mods_own_codecs() {
+    const TINTS: &str = "net.minecraft.client.color.item.ItemTintSources.CODEC";
+    const ARGB: &str = "net.minecraft.util.ExtraCodecs.ARGB_COLOR_CODEC";
+    const TINT_MEMBER: &str = "item/ItemTintSources#CODEC";
+    const ARGB_MEMBER: &str = "util/ExtraCodecs#ARGB_COLOR_CODEC";
+    registration_probe("model-records", |launch, facts| {
+        let report = launch(
+            "tint_codecs",
+            &format!(
+                r#"
+            Codec tints = {TINTS};
+            Codec argb = {ARGB};
+            if (tints != (Object) {TINTS} || argb != (Object) {ARGB}) throw new AssertionError("identity");
+            java.util.function.Function unused = value -> {{ throw new AssertionError("eager"); }};
+            Codec id = net.minecraft.resources.Identifier.CODEC;
+            Codec plainTints = id.flatXmap(unused, unused).dispatch(unused, unused);
+            Codec plainArgb = Codec.withAlternative(
+                    Codec.INT, Codec.FLOAT.listOf().comapFlatMap(unused, unused), unused);
+            if (tints.getClass() != plainTints.getClass() || argb.getClass() != plainArgb.getClass())
+                throw new AssertionError("class");
+            String hash = "0x[0-9a-f]+@[0-9a-f]+";
+            if (!tints.toString().equals(tints.toString())
+                    || !tints.toString().replaceAll(hash, "id").equals(plainTints.toString().replaceAll(hash, "id")))
+                throw new AssertionError(tints + " is not " + plainTints);
+            if (!argb.toString().equals(plainArgb.toString()))
+                throw new AssertionError(argb + " is not " + plainArgb);
+            MapCodec<Object> model = RecordCodecBuilder.mapCodec(i -> i.group(
+                    id.fieldOf("base").forGetter(unused),
+                    tints.listOf().optionalFieldOf("tintSources", List.of()).forGetter(unused)
+            ).apply(i, (base, list) -> {{ throw new AssertionError("eager"); }}));
+            if (!model.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("base", "tintSources")))
+                throw new AssertionError("model keys");
+            MapCodec<Object> source = RecordCodecBuilder.mapCodec(i -> i.group(
+                    argb.fieldOf("default").forGetter(unused)
+            ).apply(i, value -> value));
+            if (!source.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("default")))
+                throw new AssertionError("source keys");
+            // DFU and Identifier.CODEC answer these without a callback of the game's.
+            if (!source.codec().parse(JavaOps.INSTANCE, Map.of("default", -2)).result().get().equals(-2))
+                throw new AssertionError("integer colour");
+            if (tints.parse(JavaOps.INSTANCE, Map.of()).error().isEmpty()
+                    || tints.parse(JavaOps.INSTANCE, Map.of("type", "Not An Id")).error().isEmpty())
+                throw new AssertionError("the type is required");
+        "#
+            ),
+            facts,
+        );
+        assert_registration("tint_codecs", &report, None, &[]);
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (id, field, member, operation, surface) in [
+            (
+                "tint_unpinned",
+                TINTS,
+                TINT_MEMBER,
+                "listOf()",
+                altered.as_path(),
+            ),
+            (
+                "tint_data",
+                TINTS,
+                TINT_MEMBER,
+                r#"parse(JavaOps.INSTANCE, Map.of("type", "minecraft:dye"))"#,
+                facts,
+            ),
+            (
+                "tint_encode",
+                TINTS,
+                TINT_MEMBER,
+                "encodeStart(JavaOps.INSTANCE, null)",
+                facts,
+            ),
+            (
+                "argb_unpinned",
+                ARGB,
+                ARGB_MEMBER,
+                r#"fieldOf("default")"#,
+                altered.as_path(),
+            ),
+            (
+                "argb_vector",
+                ARGB,
+                ARGB_MEMBER,
+                "parse(JavaOps.INSTANCE, List.of(1f, 1f, 1f, 1f))",
                 facts,
             ),
         ] {

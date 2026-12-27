@@ -636,6 +636,15 @@ public final class Placeholders {
     /** One result of ExtraCodecs.compactListCodec and the processor codec it was made from. */
     private record CompactList(Object codec, Object element) {}
 
+    private static final String PLACED_SET_FIELD =
+            "net/minecraft/world/level/levelgen/placement/PlacedFeature"
+            + "#LIST_CODECLcom/mojang/serialization/Codec;";
+    private static final String HOLDER_SET_CHECK = "net/minecraft/util/ExtraCodecs"
+            + "#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+
+    /** One result of ExtraCodecs.nonEmptyHolderSet and the placed feature codec it was made from. */
+    private record NonEmptyHolderSet(Object codec, Object element) {}
+
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
         synchronized (MARKS) {
@@ -671,6 +680,7 @@ public final class Placeholders {
         if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
         if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
         if (call.equals(COMPACT_CODEC)) return makeCompactList(key, call, source);
+        if (call.equals(HOLDER_SET_CHECK)) return makeNonEmptyHolderSet(key, call, source);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -864,6 +874,40 @@ public final class Placeholders {
                 && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
                         + "Lcom/mojang/serialization/MapCodec;")
                 && compactElement(c.element());
+    }
+
+    /** Whether {@code element} is the live, admitted PlacedFeature.LIST_CODEC placeholder. Its
+     * permission carries the session, the facts epoch and the Mixin check. */
+    private static boolean placedSetElement(Object element) {
+        return isPlaceholder(element) && PLACED_SET_FIELD.equals(callOf(element))
+                && DfuCodecs.admittedCodecField(element, false);
+    }
+
+    /**
+     * ExtraCodecs.nonEmptyHolderSet(Codec) is Codec.validate alone, so its result is a non-null
+     * Codec$2 with DFU's own fieldOf. Its name holds the identity hash of a HolderSetCodec and
+     * stays unknown, as does its data: the check never runs. Only the bridge calls this, for the
+     * placed feature codec, after counting the call.
+     */
+    private static Object makeNonEmptyHolderSet(String key, String call, Object element) {
+        try {
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader()), key, call, false);
+            if (result != null && placedSetElement(element)) {
+                captures(result, new NonEmptyHolderSet(result, element));
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** The one use of such a result: Codec.fieldOf(String), while the placed feature codec is live. */
+    private static boolean nonEmptyHolderSetField(Object self, Object data, String site) {
+        return data instanceof NonEmptyHolderSet n && n.codec() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && placedSetElement(n.element());
     }
 
     /** The exact name of InclusiveRange.INT or of one live result of InclusiveRange.codec, or null. */
@@ -1151,7 +1195,8 @@ public final class Placeholders {
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
                 && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)
-                && !climateListField(self, data, site) && !compactListField(self, data, site)) {
+                && !climateListField(self, data, site) && !compactListField(self, data, site)
+                && !nonEmptyHolderSetField(self, data, site)) {
             throw used(self, site);
         }
     }

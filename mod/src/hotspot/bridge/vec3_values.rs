@@ -21,7 +21,10 @@
 //!
 //! A counted call that answers a number answers `0`, and nothing marks what the mod computes from
 //! it. So once the session has counted one, no later constructor is recorded
-//! (`StdHost::counted_call_gave_a_number` has the exact rule).
+//! (`StdHost::counted_call_gave_a_number` has the exact rule), but for the corners CobbleFurnies
+//! turns its own constant boxes through, where the mod's bytecode and the frames of this very call
+//! show that no other number took part (`decaf.rt.ShapeTurns`). Every other rule here still holds
+//! for those.
 //!
 //! # When it is forgotten
 //!
@@ -86,11 +89,16 @@ impl Coordinates {
     }
 
     fn record(&mut self, id: i64, coordinates: [f64; 3]) -> bool {
-        let known = !self.closed() && !self.number;
-        if known {
+        !self.number && self.record_proven(id, coordinates)
+    }
+
+    /// [`Self::record`] for three numbers no counted call can have had a part in ([`turned_corner`]).
+    fn record_proven(&mut self, id: i64, coordinates: [f64; 3]) -> bool {
+        let open = !self.closed();
+        if open {
             self.live.insert(id, coordinates);
         }
-        known
+        open
     }
 
     fn read(&self, id: i64, axis: usize) -> Option<f64> {
@@ -179,7 +187,12 @@ impl State {
                 for (index, slot) in (0..).zip(&mut coordinates) {
                     *slot = self.record_operand(env, args, index, "D")?.d()?;
                 }
-                if !self.vec3.record(id, coordinates) {
+                let recorded = if self.vec3.number {
+                    turned_corner(env)? && self.vec3.record_proven(id, coordinates)
+                } else {
+                    self.vec3.record(id, coordinates)
+                };
+                if !recorded {
                     return Ok(None);
                 }
                 Value::Void
@@ -193,6 +206,14 @@ impl State {
         self.backend.host_calls += 1;
         Ok(Some(Produced::Value(answer, Arc::clone(&route.result))))
     }
+}
+
+/// Whether the constructor the bridge is answering makes a corner of a constant box that
+/// CobbleFurnies' unchanged `ShapeUtil` turns, by the frames above it (`decaf.rt.ShapeTurns`).
+fn turned_corner(env: &mut JNIEnv) -> Result<bool, Fail> {
+    Ok(env
+        .call_static_method("decaf/rt/ShapeTurns", "verified", "()Z", &[])?
+        .z()?)
 }
 
 /// `Bridge.vec3Written()`, before an instruction that writes a `Vec3` on real Fabric and makes the

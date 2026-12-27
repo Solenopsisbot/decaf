@@ -57,6 +57,7 @@ const CLIENT_SINGLETONS: &[&str] = &[
     "gui",
     "hud",
     "item-model-id-mapper",
+    "item-tint-source-id-mapper",
     "options",
     "particle-provider-registry",
     "range-select-id-mapper",
@@ -540,6 +541,7 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
             true,
             "conditional-item-property-id-mapper"
             | "item-model-id-mapper"
+            | "item-tint-source-id-mapper"
             | "range-select-id-mapper"
             | "select-item-property-id-mapper"
             | "special-model-renderer-id-mapper",
@@ -1332,6 +1334,7 @@ mod tests {
                 HostKind::GameSingleton,
             ),
             ("client/item-model-id-mapper", HostKind::GameSingleton),
+            ("client/item-tint-source-id-mapper", HostKind::GameSingleton),
             ("client/range-select-id-mapper", HostKind::GameSingleton),
             (
                 "client/select-item-property-id-mapper",

@@ -17,6 +17,7 @@ mod hook_memo;
 mod hooks;
 mod initializers;
 mod mixins;
+mod plain_copies;
 pub(crate) mod poi_states;
 pub(crate) mod selected;
 mod super_definition;

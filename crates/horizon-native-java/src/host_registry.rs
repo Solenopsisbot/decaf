@@ -1144,6 +1144,8 @@ impl crate::StdHost {
             // `Holder$Reference` entries are strongly reachable from their static registries;
             // standalone/intrusive unbound holders are unpinned.
             HostKind::RegistryHolder => crate::host_registry_holder::is_strongly_reachable(handle),
+            // The registry holds each vanilla type for the session.
+            HostKind::VanillaPoiType => handle.is_vanilla_poi_type(),
             // `SoundEvents.<NAME>` static final `SoundEvent` singletons carry `#static`; dynamic
             // `createVariableRangeEvent`/`createFixedRangeEvent`/`new SoundEvent` carry a serial
             // and stay unpinned.

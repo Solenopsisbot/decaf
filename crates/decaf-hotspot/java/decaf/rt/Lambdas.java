@@ -34,7 +34,7 @@ public final class Lambdas {
 
     /**
      * Per lambda class (one per call site): raw metadata already interned or cached on {@link Class},
-     * holding no {@link Class} reference so {@link #SITES}'s weak keys can be collected when a
+     * holding no strong {@link Class} reference so {@link #SITES}'s weak keys can be collected when a
      * {@link ModClassLoader} unloads. Formatted key strings are built lazily only if the lambda
      * actually crosses into the host via {@link #keyOf}.
      */
@@ -49,12 +49,14 @@ public final class Lambdas {
         final boolean fresh;
         final boolean ordinalAdapter;
         final boolean copiesSet;
+        /** {@link #consumerType}, or null. Its loader is the lambda's own, which keeps it alive. */
+        final WeakReference<Class<?>> consumed;
         private volatile String tail;
         private volatile String fixedKey;
 
         Site(Set<String> ownerMods, String source, int site, String ifaceName, String targetOwnerOrOverride,
                 String targetName, String targetDesc, boolean fresh, boolean ordinalAdapter,
-                boolean copiesSet) {
+                boolean copiesSet, Class<?> consumed) {
             this.ownerMods = ownerMods;
             this.source = source;
             this.site = site;
@@ -65,6 +67,7 @@ public final class Lambdas {
             this.fresh = fresh;
             this.ordinalAdapter = ordinalAdapter;
             this.copiesSet = copiesSet;
+            this.consumed = consumed == null ? null : new WeakReference<>(consumed);
         }
 
         private String tail() {
@@ -264,6 +267,42 @@ public final class Lambdas {
     }
 
     /**
+     * The parameter type of a non-capturing {@code Consumer} made from a static method reference,
+     * or null. The target's own type must equal the instantiated one: a type reader such as
+     * typetools looks at the target, which may take a supertype. Synthetic targets are lambda
+     * bodies or generated code, not method references.
+     */
+    private static Class<?> consumerType(MethodHandles.Lookup caller, String name, MethodType factory,
+            Object kind, Object[] original, MethodHandleInfo target) {
+        if (!name.equals("accept") || !"meta".equals(kind) || original.length != 3
+                || factory.parameterCount() != 0 || factory.returnType() != java.util.function.Consumer.class
+                || target.getReferenceKind() != MethodHandleInfo.REF_invokeStatic
+                || !original[0].equals(MethodType.methodType(void.class, Object.class))
+                || !original[2].equals(target.getMethodType())) return null;
+        Class<?> owner = target.getDeclaringClass();
+        Class<?> type = target.getMethodType().parameterType(0);
+        ClassLoader loader = caller.lookupClass().getClassLoader();
+        int flags = target.getModifiers();
+        if (loader == null || owner.getClassLoader() != loader || type.getClassLoader() != loader
+                || type.isArray() || owner.isInterface() || owner.isHidden()
+                || (flags & java.lang.classfile.ClassFile.ACC_SYNTHETIC) != 0
+                || !java.lang.reflect.Modifier.isPublic(flags) && owner != caller.lookupClass()) return null;
+        return type;
+    }
+
+    /** {@link #consumerType} of the site that made {@code consumer}, when {@code loader} defined both. */
+    static Class<?> consumerEvent(Object consumer, ClassLoader loader) {
+        Class<?> made = consumer.getClass();
+        if (!made.isHidden() || made.getClassLoader() != loader) return null;
+        Site site;
+        synchronized (SITES) {
+            site = SITES.get(made);
+        }
+        Class<?> type = site == null || site.consumed == null ? null : site.consumed.get();
+        return type != null && type.getClassLoader() == loader ? type : null;
+    }
+
+    /**
      * Whether {@code lambda} captures nothing, was made for {@code iface} by a site in
      * {@code source} ({@code owner#method}, internal owner), and calls exactly the method
      * {@code owner#name desc} (binary owner). False for a site whose target Decaf replaced: its
@@ -358,7 +397,7 @@ public final class Lambdas {
         Site site;
         if (!originalTarget.isEmpty()) {
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
-                    originalTarget, null, null, fresh, false, false);
+                    originalTarget, null, null, fresh, false, false, null);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
@@ -367,7 +406,8 @@ public final class Lambdas {
                     "metaOrdinal".equals(args[n - 1]) && info.getDeclaringClass() == caller.lookupClass()
                             && info.getReferenceKind() == MethodHandleInfo.REF_invokeStatic
                             && info.getMethodType().equals(MethodType.methodType(int.class, Enum.class)),
-                    copiesSet(name, factoryType, args[n - 1], original, info));
+                    copiesSet(name, factoryType, args[n - 1], original, info),
+                    consumerType(caller, name, factoryType, args[n - 1], original, info));
         }
         // Plan #9 strict allow-list: a non-capturing lambda linked as a ConstantCallSite already
         // holds its pre-instantiated singleton handle. Reading that constant executes no mod code,

@@ -1048,6 +1048,9 @@ fn registry_call(
     if let Some(answer) = crate::runtime::facade_server::built_in_query(host, registry, r, args) {
         return Some(answer);
     }
+    if let Some(found) = crate::runtime::vanilla_poi_types::lookup(host, r, receiver, args) {
+        return Some(Ok(found));
+    }
     if registry == crate::runtime::vanilla_entity_types::REGISTRY
         && matches!(args, [Value::Host(h)] if h.is_entity_constant()
             || h.is_vanilla_entity_type()
@@ -1675,6 +1678,14 @@ pub(crate) fn instance_call(
         && let Some(answer) = crate::runtime::sound_event::holder_call(host, r, h, args)
     {
         return Some(Ok(answer));
+    }
+    if let Some(answer) = crate::runtime::vanilla_poi_types::type_call(host, r, receiver) {
+        return Some(answer);
+    }
+    if let Value::Host(h) = receiver
+        && let Some(answer) = crate::runtime::vanilla_poi_types::holder_call(host, r, h)
+    {
+        return Some(answer);
     }
     let parts = parts(receiver)?;
     // Inherited Object members use this host kind's fixed class and identity

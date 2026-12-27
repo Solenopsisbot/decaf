@@ -42,18 +42,19 @@
 //! then counted, and the map unseen, as for any call this module does not answer.
 //!
 //! WorldWeaver's `PoiTypeMixin` adds `PoiTypeExtension` to the record. A mod's test, cast and
-//! `wover_setTag` of it are answered for a type whose constructor was answered here, while the
-//! launch's files are the pinned ones (`StdHost::jvm_poi_extension_exact`). The tag is counted as
+//! `wover_setTag` of it are answered for a type whose constructor was answered here and for one the
+//! game registered itself (`HostRef::is_vanilla_poi_type`), while the launch's files are the pinned
+//! ones (`StdHost::jvm_poi_extension_exact`). The tag is counted as
 //! not delivered and not kept: `is` stays counted under that Mixin, and `wover_getTag` refuses.
 //!
 //! This says nothing about a registry or a world. Sunrise gets no point of interest map, which
 //! every answered write counts under a key of its own, and so does every type registered by such
-//! a call. The vanilla types, `NONE`, and this
-//! record's `equals`, `hashCode` and `toString` stay with the host, which counts them.
+//! a call. A vanilla type crosses as an object with no contents: its accessors and `is` stay with
+//! the host, which counts them, and so do this record's `equals`, `hashCode` and `toString`.
 use super::*;
 use hotspot_api::blocks::{DEFINITION, STATE};
 
-const OWNER: &str = "net/minecraft/world/entity/ai/village/poi/PoiType";
+pub(super) const OWNER: &str = "net/minecraft/world/entity/ai/village/poi/PoiType";
 const SET_DESC: &str = "Ljava/util/Set;";
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const CTOR: &str = "(Ljava/util/Set;II)V";
@@ -655,7 +656,8 @@ impl State {
     }
 
     /// Whether `object` has WorldWeaver's interface in the game. Only a type whose constructor was
-    /// answered: the game gives it to every `PoiType`, but nothing else is known of the others.
+    /// answered, or one the game registered: every `PoiType` has it, but no other object is known to
+    /// be one.
     fn poi_extended(&mut self, env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
         if object.is_null()
             || self.backend.host_only
@@ -668,6 +670,9 @@ impl State {
             return Ok(false);
         }
         let value = self.decode_value(env, object, TYPE_DESC)?;
+        if matches!(&value, Value::Host(handle) if handle.is_vanilla_poi_type()) {
+            return Ok(true);
+        }
         Ok(java_allocated(&value)
             && self.handles.id(&value).is_some_and(|id| {
                 self.handles.java_origin(id) && self.handles.record(id) == KIND_POI_TYPE

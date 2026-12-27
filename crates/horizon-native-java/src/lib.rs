@@ -187,6 +187,7 @@ mod hash_map_order;
 mod hash_table;
 mod heap;
 mod helper_mixins;
+mod holder_blocks;
 mod hook_shapes;
 mod interface_mixins;
 mod io_epoch;
@@ -453,6 +454,7 @@ mod vanilla_holders;
 mod vanilla_holders_table;
 mod vanilla_item_data;
 mod vanilla_items;
+mod vanilla_poi_types;
 mod vanilla_registries;
 mod vanilla_registry_keys;
 mod vanilla_static;
@@ -5151,9 +5153,10 @@ pub struct StdHost {
     /// (an implicit flow, which the proof does not follow).
     counted_numeric_answered: bool,
     /// Whether a counted member has handed out a `BlockBehaviour$Properties` that is not a
-    /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read). It
-    /// may be a vanilla block's live builder, which a jar can then change, so from then on a copy
-    /// of any vanilla block is unknown (`vanilla_copy_sources.rs`).
+    /// builder's own chain (`BlockBehaviour.properties()`, a Mixin's accessor, a field read), or
+    /// a builder's own field was accessed directly. It may be a block's live builder, which a jar
+    /// can then change, so from then on a copy of any block is unknown
+    /// (`vanilla_copy_sources.rs`, `hotspot_api/blocks/plain_copies.rs`).
     pub(crate) block_properties_exposed: bool,
     /// The call the interpreter is about to dispatch and the numeric arguments it proved do not
     /// come from a counted call (bit `i` for argument `i`, `primitive_origin.rs`): the one call
@@ -6463,7 +6466,11 @@ impl StdHost {
         if is_numeric_descriptor(answered) || answered == "Z" {
             self.counted_numeric_answered = true;
         }
-        if answered == BLOCK_PROPERTIES_DESC && r.owner != BLOCK_PROPERTIES_CLASS {
+        // HotSpot spells a field with a `:` before its descriptor. A widened write of a builder
+        // field changes that builder, and its count names none.
+        if r.owner == BLOCK_PROPERTIES_CLASS {
+            self.block_properties_exposed |= !r.descriptor.starts_with('(');
+        } else if answered.strip_prefix(':').unwrap_or(answered) == BLOCK_PROPERTIES_DESC {
             self.block_properties_exposed = true;
         }
     }
@@ -8755,14 +8762,12 @@ impl StdHost {
         let omissions_at_start = self.declaration_omissions;
         // 26.3's `registerForHolder` and `register` make the same
         // `WritableRegistry.register(key, value, BUILT_IN)` call and differ only in what they
-        // return. Share the item path and the verified, deliberately non-placeable
-        // BaseEntityBlock path. Other observed rows stay opaque.
-        let declaration = if registry == "minecraft:item"
-            || (registry == "minecraft:block" && self.is_entity_block(&value))
-        {
-            self.declare_registration(registry, &id, &value)
-        } else {
-            None
+        // return. Share the item path, and the block path for the blocks `holder_blocks.rs`
+        // admits. Other observed rows stay opaque.
+        let declaration = match registry {
+            "minecraft:item" => self.declare_registration(registry, &id, &value),
+            "minecraft:block" => self.declare_holder_block(&id, &value),
+            _ => None,
         };
         self.registrations.push(RegistryEntry {
             registry: registry.to_owned(),
@@ -15364,8 +15369,9 @@ impl Host for StdHost {
                 }
                 // A copy holds its source block's fields, which the host cannot read (a vanilla
                 // block's live in the game's registry; a jar block's builder may have changed
-                // since): unknown until a setter writes them (review16 R1). The one exception is
-                // a vanilla block whose fields are captured and unchanged (`CopySource`).
+                // since): unknown until a setter writes them (review16 R1). The exceptions are a
+                // vanilla block whose fields are captured and unchanged (`CopySource`) and a
+                // mod's plain block whose builder is proved unchanged (`plain_copies.rs`).
                 let copied = match r.name.as_str() {
                     "ofLegacyCopy" => facet::LEGACY_COPY,
                     "ofFullCopy" => facet::FULL_COPY,
@@ -15374,8 +15380,8 @@ impl Host for StdHost {
                 if copied != 0 {
                     // Retain possible omissions from a tracked source. A copy
                     // reads the original properties, which may have changed
-                    // since construction. We can certify no copied value from
-                    // the snapshot, even if later writes restore every facet
+                    // since construction. The snapshot alone certifies no
+                    // copied value, even if later writes restore every facet
                     // the declaration does carry.
                     let omissions = args
                         .first()
@@ -15390,10 +15396,12 @@ impl Host for StdHost {
                     let source = args
                         .first()
                         .and_then(|block| self.vanilla_copy_source(block));
+                    let plain = args.first().and_then(|block| self.plain_copy_source(block));
                     if let Some(row) = builder_row_mut(&mut self.block_property_builders, &marker) {
-                        match source {
-                            Some(source) => source.write(row, copied),
-                            None => row.mark_unknown(copied),
+                        match (source, plain) {
+                            (Some(source), _) => source.write(row, copied),
+                            (None, Some(plain)) => row.copy_known(&plain, copied),
+                            (None, None) => row.mark_unknown(copied),
                         }
                         row.mark_uncarried(omissions);
                     }
@@ -73463,9 +73471,12 @@ mandatory = true
     #[test]
     fn r17_r1_block_copies_and_unmodelled_setters_are_counted() {
         let mut host = StdHost::new();
-        let stone = crate::game_object::server_value("game/block/minecraft:stone".to_owned());
+        // No captured source (`vanilla_copy_sources.rs`).
+        let cobblestone =
+            crate::game_object::server_value("game/block/minecraft:cobblestone".to_owned());
 
-        let full = r17_block(&mut host, 1, "full", ("ofFullCopy", Some(&stone)), &[]);
+        let copy = ("ofFullCopy", Some(&cobblestone));
+        let full = r17_block(&mut host, 1, "full", copy, &[]);
         assert_eq!(host.block_has_collision_by_marker(&full), None);
         assert_eq!(r17_declaration(&host, "minecraft:block", "full"), None);
         assert_eq!(
@@ -73479,7 +73490,7 @@ mandatory = true
             &mut host,
             2,
             "legacy",
-            ("ofLegacyCopy", Some(&stone)),
+            ("ofLegacyCopy", Some(&cobblestone)),
             &[
                 ("noCollision", "", vec![]),
                 ("strength", "F", vec![Value::Float(1.0)]),

@@ -904,6 +904,9 @@ pub enum HostKind {
     /// One validated BooleanProperty or IntegerProperty factory result,
     /// distinct even from a same-named static final property.
     JvmProperty,
+    /// The one `PoiType` the game registered under a vanilla id, which is the key. It names the
+    /// object, not what it holds (`vanilla_poi_types.rs`).
+    VanillaPoiType,
     /// `BlockItemStateProperties.EMPTY`, or one record that `with` made from it. The key names
     /// the object. What it holds is known only with its producer's payload
     /// ([`HostRef::block_item_states`]).
@@ -3685,6 +3688,14 @@ const KINDS: &[KindInfo] = &[
             declared: |_| &[],
         },
         canonical: never_canonical,
+        methods: &JVM_BLOCK_METHODS,
+    },
+    KindInfo {
+        kind: HostKind::VanillaPoiType,
+        tag: "vanillapoitype",
+        // A mod's own PoiType is a jar object. A Fixed row would reject its casts.
+        class: ClassRule::FromKey(|_| crate::vanilla_poi_types::TYPE),
+        canonical: always_canonical,
         methods: &JVM_BLOCK_METHODS,
     },
     KindInfo {
