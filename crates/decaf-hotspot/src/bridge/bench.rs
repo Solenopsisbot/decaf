@@ -1040,9 +1040,16 @@ mod tests {
                 "$Leaf",
                 "$Child",
                 "$Dyed",
+                "$Large",
                 "$Slot",
                 "$Terminal",
                 "$Cable",
+                "$Arrayed",
+                "$Shelf",
+                "$Borrowed",
+                "$Holes",
+                "$Short",
+                "$Wide",
             ]
             .map(|suffix| {
                 horizon_native_java::ClassFile::parse(
@@ -1098,6 +1105,43 @@ mod tests {
                 )
                 .map_err(|_| crate::java_error(env));
             assert!(dyed.is_ok(), "verified dye graph must construct: {dyed:?}");
+            let large = env
+                .new_object(
+                    format!("{sample}$Large"),
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env));
+            assert!(large.is_ok(), "lazy graph must construct: {large:?}");
+            // The definition holds exactly the states the constructor named:
+            // any(), `last`, and the two states between them on each of the
+            // two ways there. None of the other 10234 exists.
+            let list = "Lcom/google/common/collect/ImmutableList;";
+            let definition = horizon_native_java::hotspot_api::blocks::DEFINITION;
+            let mut cell = env
+                .get_field(
+                    large.as_ref().unwrap(),
+                    "stateDefinition",
+                    format!("L{definition};"),
+                )
+                .and_then(|v| v.l())
+                .and_then(|def| env.get_field(&def, "states", list))
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let mut held = 0;
+            while env
+                .call_method(&cell, "size", "()I", &[])
+                .and_then(|v| v.i())
+                .map_err(|_| crate::java_error(env))?
+                == 2
+            {
+                held += 1;
+                cell = env
+                    .call_method(&cell, "get", "(I)Ljava/lang/Object;", &[JValue::Int(1)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+            }
+            assert_eq!(held, 6);
             let child = env
                 .new_object(
                     format!("{sample}$Child"),
@@ -1115,6 +1159,16 @@ mod tests {
                 )
                 .map_err(|_| crate::java_error(env));
             assert!(terminal.is_ok(), "settled label graph: {terminal:?}");
+            // VillagersPlus's alchemist table: elements of a static array.
+            let arrays = env
+                .call_static_method(
+                    sample,
+                    "arrays",
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env));
+            assert!(arrays.is_ok(), "array element graph: {arrays:?}");
             for (name, class) in [
                 ("ACTIVE", super::super::BOOLEAN_PROPERTY),
                 ("PHASE", super::super::INTEGER_PROPERTY),
@@ -1269,6 +1323,55 @@ mod tests {
                 with(|state| state.backend.host().unknown_host_call_count()),
                 4
             );
+            // An array the bridge cannot read exactly publishes no definition.
+            // Each such block counts its one definition read, as before; the
+            // answered ones count nothing.
+            let block = "net/minecraft/world/level/block/Block";
+            let definition = horizon_native_java::hotspot_api::blocks::DEFINITION;
+            let mut count = 4;
+            for (step, suffix, known) in [
+                ("", "$Borrowed", false), // holder not initialized
+                ("initializeShelf", "$Borrowed", true),
+                ("", "$Holes", false), // null element
+                ("duplicateHoles", "$Holes", false),
+                ("fillHoles", "$Holes", true),
+                ("", "$Short", false), // index past the end
+                ("", "$Wide", false),  // BooleanProperty[] in a Property[] field
+            ] {
+                if !step.is_empty() {
+                    env.call_static_method(sample, step, "()V", &[])
+                        .map_err(|_| crate::java_error(env))?;
+                }
+                let made = env
+                    .new_object(
+                        format!("{sample}{suffix}"),
+                        format!("(L{props};)V"),
+                        &[JValue::Object(&builder)],
+                    )
+                    .map_err(|_| crate::java_error(env))?;
+                let read = env
+                    .call_static_method(
+                        block,
+                        "$decaf$get$stateDefinition",
+                        format!("(L{block};)L{definition};"),
+                        &[JValue::Object(&made)],
+                    )
+                    .and_then(|v| v.l());
+                if env.exception_check().unwrap() {
+                    env.exception_clear().unwrap();
+                }
+                let answered = match read {
+                    Ok(object) => !object.is_null() && !is_placeholder(env, &object),
+                    Err(_) => false,
+                };
+                assert_eq!(answered, known, "{step} {suffix}");
+                count += usize::from(!known);
+                assert_eq!(
+                    with(|state| state.backend.host().unknown_host_call_count()),
+                    count,
+                    "{step} {suffix}"
+                );
+            }
             assert_eq!(
                 env.get_static_field(sample, "observations", "I")
                     .unwrap()

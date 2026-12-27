@@ -489,6 +489,17 @@ mod tests {
             (vec![], 256),
             (vec!["LIT"], 512),
             (vec!["LIT", "OPEN"], 1024),
+            (
+                vec![
+                    "LIT",
+                    "OPEN",
+                    "POWERED",
+                    "WATERLOGGED",
+                    "ATTACHED",
+                    "BOTTOM",
+                ],
+                16_384,
+            ),
         ] {
             let mut fields = vec![color.clone()];
             fields.extend(
@@ -512,12 +523,18 @@ mod tests {
                     .map(PropertySource::Captured)
                     .collect(),
             };
-            assert_eq!(declaration.finish(&mut host, &fields), size <= 512);
-            if size <= 512 {
+            assert_eq!(
+                declaration.finish(&mut host, &fields),
+                size <= MAX_LAZY_STATES
+            );
+            if size <= MAX_LAZY_STATES {
                 let Value::Host(first) = host.jvm_state(owner.key(), BTreeMap::new()) else {
                     panic!()
                 };
-                assert_eq!(host.jvm_block_graph(&first).unwrap().2.len(), size);
+                // Dyed graphs up to 512 stay complete; past that they are lazy.
+                let graph = host.jvm_block_graph(&first).map(|graph| graph.2.len());
+                assert_eq!(graph, (size <= 512).then_some(size));
+                assert_eq!(host.jvm_lazy_block(&first).is_some(), size > 512);
             }
         }
     }

@@ -35,6 +35,12 @@ const MAX_STATES: usize = 128;
 // Only full, side-effect-free declarations containing a verified live
 // DyeColor domain may use 16 colors x at most 32 other combinations.
 const MAX_DYED_STATES: usize = 512;
+// A verified definition above its eager bound is never expanded. Only the
+// states a call names get a row and a Java object, one at a time. The whole
+// product stays bounded, so no caller can walk further than this.
+const MAX_LAZY_STATES: usize = 10_240;
+/// Slots of one `builder.add(P0, ..., Pn)`.
+const MAX_ADDED_PROPERTIES: usize = 11;
 
 /// Each reference names the actual field to read, including the declared
 /// type. A mod field is read at its declaring depth in the receiver's own
@@ -49,7 +55,34 @@ pub enum PropertySource {
     Foreign {
         field: MethodRef,
     },
+    /// `getstatic F; <constant>; aaload` on a `static final` property array.
+    /// `array` is the `Static` or `Foreign` source of `F`. The array is
+    /// mutable, so its initializer proves nothing about an element: the
+    /// bridge reads the element from the live array.
+    Element {
+        array: Box<PropertySource>,
+        index: usize,
+    },
     Captured(Value),
+}
+
+impl PropertySource {
+    /// The declared descriptor of what this source reads. `None` for a
+    /// captured value, which reads no field. An element has its array's
+    /// component type, and an empty one (matching no class) if its source
+    /// is not a declared array.
+    pub fn declared(&self) -> Option<&str> {
+        match self {
+            Self::Static { field, .. } | Self::Foreign { field } => Some(&field.descriptor),
+            Self::Element { array, .. } => Some(
+                array
+                    .declared()
+                    .and_then(|descriptor| descriptor.strip_prefix('['))
+                    .unwrap_or_default(),
+            ),
+            Self::Captured(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +98,8 @@ pub(crate) struct JvmBlockOwner {
     /// The last registerDefaultState was answered exactly; its state is in
     /// `block_default_states`.
     written: bool,
+    /// The product is above the eager bound: no caller may expand it.
+    lazy: bool,
 }
 
 impl JvmBlockOwner {
@@ -127,17 +162,14 @@ impl BlockDeclaration {
             let Value::Host(property) = value else {
                 return false;
             };
-            match source {
-                PropertySource::Static { field, .. } | PropertySource::Foreign { field }
-                    if field.descriptor != format!("L{PROPERTY};")
-                        && property
-                            .class()
-                            .is_none_or(|class| field.descriptor != format!("L{class};")) =>
-                {
-                    return false;
-                }
-                PropertySource::Captured(expected) if value != expected => return false,
-                _ => {}
+            if source.declared().is_some_and(|descriptor| {
+                descriptor != format!("L{PROPERTY};")
+                    && property
+                        .class()
+                        .is_none_or(|class| descriptor != format!("L{class};"))
+            }) || matches!(source, PropertySource::Captured(expected) if value != expected)
+            {
+                return false;
             }
             let Some((name, info)) = created::property_row(property) else {
                 return false;
@@ -145,15 +177,13 @@ impl BlockDeclaration {
             dyed |= property.created_property().is_some_and(|c| c.dye);
             size = size.saturating_mul(info.values.len());
             if info.values.len() < 2
-                || size > MAX_DYED_STATES
+                || size > MAX_LAZY_STATES
                 || rows.insert(name.to_owned(), info).is_some()
             {
                 return false;
             }
         }
-        if size > MAX_STATES && !dyed {
-            return false;
-        }
+        let lazy = size > if dyed { MAX_DYED_STATES } else { MAX_STATES };
         // The guarded registerDefaultState handler returns at once for a
         // state without its property, and no state of this owner has a
         // property of that name: every write stores exactly its argument.
@@ -232,6 +262,7 @@ impl BlockDeclaration {
                 register_hook,
                 known_initial,
                 written: false,
+                lazy,
             },
         );
         true
@@ -326,7 +357,7 @@ fn declaration_fields(
     }
     code = code.strip_prefix(&[0x2b])?;
     let size = small_int(&mut code)?;
-    if !(1..=7).contains(&size)
+    if !(1..=MAX_ADDED_PROPERTIES).contains(&size)
         || class_name(&class.pool, index(&mut code, 0xbd)?).ok()? != PROPERTY
     {
         return None;
@@ -338,7 +369,16 @@ fn declaration_fields(
             return None;
         }
         let field = class.field_ref_cached(index(&mut code, 0xb2)?).ok()?;
-        fields.push(property_source(host, mixed, classes, class, field)?);
+        // javac's `F[constant]` in a slot: the index push, then aaload.
+        let source = if field.descriptor.starts_with('[') {
+            // bipush is signed: 128 and up is a negative index.
+            let index = small_int(&mut code).filter(|&index| index < 128)?;
+            code = code.strip_prefix(&[0x32])?;
+            array_source(host, mixed, classes, class, field, index)?
+        } else {
+            property_source(host, mixed, classes, class, field)?
+        };
+        fields.push(source);
         code = code.strip_prefix(&[0x53])?;
     }
     let add = &class.method_site(index(&mut code, 0xb6)?).ok()?.method;
@@ -368,15 +408,55 @@ fn property_source(
             )))
         });
     }
-    if !matches!(
-        field.descriptor.as_str(),
+    if !property_type(&field.descriptor) {
+        return None;
+    }
+    declared_source(host, mixed, classes, class, field)
+}
+
+fn property_type(descriptor: &str) -> bool {
+    matches!(
+        descriptor,
         "Lnet/minecraft/world/level/block/state/properties/Property;"
             | "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;"
             | "Lnet/minecraft/world/level/block/state/properties/IntegerProperty;"
             | "Lnet/minecraft/world/level/block/state/properties/EnumProperty;"
-    ) {
+    )
+}
+
+/// One element of a one-dimensional property array. The array field passes
+/// every check a scalar static does (final, visible, unshadowed, unmixed
+/// owner), and must be a mod's own: no game array is captured.
+fn array_source(
+    host: &StdHost,
+    mixed: Mixed<'_>,
+    classes: &[&ClassFile],
+    class: &ClassFile,
+    field: &MethodRef,
+    index: usize,
+) -> Option<PropertySource> {
+    if !property_type(field.descriptor.strip_prefix('[')?) {
         return None;
     }
+    let array = declared_source(host, mixed, classes, class, field)?;
+    matches!(
+        array,
+        PropertySource::Static { .. } | PropertySource::Foreign { .. }
+    )
+    .then(|| PropertySource::Element {
+        array: Box::new(array),
+        index,
+    })
+}
+
+/// The field a getstatic resolves to, whatever its checked type.
+fn declared_source(
+    host: &StdHost,
+    mixed: Mixed<'_>,
+    classes: &[&ClassFile],
+    class: &ClassFile,
+    field: &MethodRef,
+) -> Option<PropertySource> {
     // An explicit vanilla owner uses exactly the same descriptor, identity
     // and shadow checks as get_static. No additional alias table.
     if let Some(value) = bases::alias(host, mixed, field) {
@@ -1114,9 +1194,13 @@ impl StdHost {
     /// Only a bounded, complete definition can be materialized. Keep every
     /// state of the Cartesian product alive with the Java owner. The list
     /// is for reachability only; getPossibleStates is not modeled here.
+    /// `None` for a lazy definition ([`Self::jvm_lazy_block`]).
     pub fn jvm_block_graph(&mut self, handle: &HostRef) -> Option<(Value, Value, Vec<Value>)> {
         let block = self.jvm_block_owner(handle)?;
         let owner = handle.block_owner()?;
+        if self.jvm_block_owners[owner].lazy {
+            return None;
+        }
         let (_, values) = self.enumerate_block_state_combinations(owner, MAX_DYED_STATES)?;
         let states = values
             .into_iter()
@@ -1131,6 +1215,38 @@ impl StdHost {
             )),
             states,
         ))
+    }
+
+    /// The block and definition of a verified handle whose definition is too
+    /// large to expand. A state must name every property of the definition
+    /// with a value of its domain, which is membership in the product.
+    /// `None` for an eager definition and for anything unverified.
+    pub fn jvm_lazy_block(&self, handle: &HostRef) -> Option<(Value, Value)> {
+        let block = self.jvm_block_owner(handle)?;
+        let owner = handle.block_owner()?;
+        let entry = &self.jvm_block_owners[owner];
+        if !entry.lazy {
+            return None;
+        }
+        if handle.kind() == HostKind::JvmBlockState {
+            let (_, values) = self.block_states.get(handle.key())?;
+            let properties = self.block_state_properties.get(owner)?;
+            if values.len() != properties.len()
+                || !properties.iter().all(|(name, info)| {
+                    values
+                        .get(name)
+                        .is_some_and(|value| info.values.contains(value))
+                })
+            {
+                return None;
+            }
+        }
+        let definition = Value::Host(HostRef::for_block(
+            HostKind::JvmBlockDefinition,
+            owner,
+            &entry.block,
+        ));
+        Some((block, definition))
     }
 
     /// Only called by the bridge after ordinary receiver and argument
@@ -2138,6 +2254,253 @@ mod tests {
         assert!(lookup(&mixed, "demo/Holder", "SHAPE", prop).is_none());
     }
 
+    /// VillagersPlus's AlchemistTableBlock.createBlockStateDefinition 0..61
+    /// and the forms next to it, from javac's own bytecode.
+    #[test]
+    fn verified_block_array_elements_need_a_final_array_and_a_constant_index() {
+        const PACKAGE: &str = "net/minecraft/world/level/block/state/properties";
+        let Some(classes) = crate::runtime::mixin_handlers::testing::javac(
+            "array-elements",
+            &[
+                (
+                    "net/minecraft/world/level/block/state/properties/Property.java",
+                    "package net.minecraft.world.level.block.state.properties; public class Property {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/state/properties/BooleanProperty.java",
+                    "package net.minecraft.world.level.block.state.properties; public class BooleanProperty extends Property {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/state/properties/EnumProperty.java",
+                    "package net.minecraft.world.level.block.state.properties; public class EnumProperty extends Property {}",
+                ),
+                (
+                    "net/minecraft/world/level/block/state/StateDefinition.java",
+                    "package net.minecraft.world.level.block.state; import net.minecraft.world.level.block.state.properties.Property;\n\
+                     public class StateDefinition { public static class Builder { public Builder add(Property... p) { return this; } } }",
+                ),
+                (
+                    "net/minecraft/world/level/block/Block.java",
+                    "package net.minecraft.world.level.block; import net.minecraft.world.level.block.state.StateDefinition;\n\
+                     public class Block { protected void createBlockStateDefinition(StateDefinition.Builder b) {} }",
+                ),
+                (
+                    "demo/Holder.java",
+                    "package demo; import net.minecraft.world.level.block.state.properties.*;\n\
+                     public class Holder {\n\
+                       public static final BooleanProperty[] SHARED = new BooleanProperty[2];\n\
+                       public static BooleanProperty[] OPEN = new BooleanProperty[2];\n\
+                       static final BooleanProperty[] HIDDEN = new BooleanProperty[2];\n\
+                     }",
+                ),
+                (
+                    "demo/Cases.java",
+                    "package demo; import net.minecraft.world.level.block.Block;\n\
+                     import net.minecraft.world.level.block.state.StateDefinition;\n\
+                     import net.minecraft.world.level.block.state.properties.*;\n\
+                     public class Cases {\n\
+                       public interface Leaf {}\n\
+                       public interface Fields { Object OTHER = new Object(); }\n\
+                       public static class Alchemist extends Block {\n\
+                         public static final BooleanProperty[] BOTTLES = new BooleanProperty[4];\n\
+                         public static final BooleanProperty FUEL = null, BREWING = null;\n\
+                         public static final EnumProperty FACING = null;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) {\n\
+                           b.add(BOTTLES[0], BOTTLES[1], BOTTLES[2], BOTTLES[3], FUEL, BREWING, FACING); } }\n\
+                       public static class Far extends Block {\n\
+                         private static final Property[] A = new Property[128];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[127]); } }\n\
+                       public static class Shared extends Block {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.SHARED[1]); } }\n\
+                       public static class Open extends Block {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.OPEN[1]); } }\n\
+                       public static class Hidden extends Block {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(Holder.HIDDEN[1]); } }\n\
+                       public static class Inherits extends Alchemist implements Leaf {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(BOTTLES[2]); } }\n\
+                       public static class Interfaced extends Alchemist implements Fields {\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(BOTTLES[2]); } }\n\
+                       public static class Shadows extends Alchemist {\n\
+                         public static BooleanProperty[] BOTTLES = new BooleanProperty[4];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(BOTTLES[2]); } }\n\
+                       public static class Mutable extends Block {\n\
+                         static BooleanProperty[] A = new BooleanProperty[1];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[0]); } }\n\
+                       public static class Computed extends Block {\n\
+                         static final BooleanProperty[] A = new BooleanProperty[1]; static int at;\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[at]); } }\n\
+                       public static class Negative extends Block {\n\
+                         static final BooleanProperty[] A = new BooleanProperty[200];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[-128]); } }\n\
+                       public static class Wide extends Block {\n\
+                         static final BooleanProperty[] A = new BooleanProperty[200];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[128]); } }\n\
+                       public static class Nested extends Block {\n\
+                         static final BooleanProperty[][] A = new BooleanProperty[1][1];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A[0][0]); } }\n\
+                       public static class Untyped extends Block {\n\
+                         static final Object[] A = new Object[1];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add((BooleanProperty) A[0]); } }\n\
+                       public static class Helper extends Block {\n\
+                         static final BooleanProperty[] A = new BooleanProperty[1];\n\
+                         static BooleanProperty pick() { return A[0]; }\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(pick()); } }\n\
+                       public static class Spread extends Block {\n\
+                         static final BooleanProperty[] A = new BooleanProperty[1];\n\
+                         protected void createBlockStateDefinition(StateDefinition.Builder b) { b.add(A); } }\n\
+                     }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        let parse = |name: &str| ClassFile::parse(&classes[name]).unwrap();
+        let case = |name: &str| parse(&format!("demo/Cases${name}"));
+        let link = |mut host: StdHost| {
+            let names = ["demo/Holder", "demo/Cases$Leaf", "demo/Cases$Fields"];
+            host.link_classes("fixture", names.map(parse)).unwrap();
+            host
+        };
+        let discover = |host: &StdHost, chain: &[&str]| {
+            let files: Vec<_> = chain.iter().map(|name| case(name)).collect();
+            let files: Vec<_> = files.iter().collect();
+            let method = files[0]
+                .methods
+                .iter()
+                .find(|m| m.name == "createBlockStateDefinition" && m.descriptor == OVERRIDE)
+                .unwrap();
+            declaration_fields(host, &pack(host), &files, 0, method)
+        };
+        // (declaring depth or None for a foreign holder, owner, name, index)
+        let element = |source: &PropertySource| match source {
+            PropertySource::Element { array, index } => match &**array {
+                PropertySource::Static { depth, field } => (
+                    Some(*depth),
+                    field.owner.clone(),
+                    field.name.clone(),
+                    *index,
+                ),
+                PropertySource::Foreign { field } => {
+                    (None, field.owner.clone(), field.name.clone(), *index)
+                }
+                _ => panic!("array source"),
+            },
+            _ => panic!("not an element"),
+        };
+        let host = link(StdHost::new());
+        let table = discover(&host, &["Alchemist"]).unwrap();
+        assert_eq!(table.len(), 7);
+        for (slot, source) in table[..4].iter().enumerate() {
+            assert_eq!(
+                element(source),
+                (
+                    Some(0),
+                    "demo/Cases$Alchemist".into(),
+                    "BOTTLES".into(),
+                    slot
+                )
+            );
+            assert_eq!(
+                source.declared(),
+                Some(format!("L{PACKAGE}/BooleanProperty;").as_str())
+            );
+        }
+        for (source, name) in table[4..].iter().zip(["FUEL", "BREWING", "FACING"]) {
+            assert!(
+                matches!(source, PropertySource::Static { depth: 0, field } if field.name == name)
+            );
+        }
+        for (chain, owner, name, depth, index) in [
+            (&["Far"][..], "demo/Cases$Far", "A", Some(0), 127),
+            (&["Shared"][..], "demo/Holder", "SHARED", None, 1),
+            (
+                &["Inherits", "Alchemist"][..],
+                "demo/Cases$Alchemist",
+                "BOTTLES",
+                Some(1),
+                2,
+            ),
+        ] {
+            let found = discover(&host, chain).unwrap();
+            assert_eq!(found.len(), 1, "{chain:?}");
+            assert_eq!(
+                element(&found[0]),
+                (depth, owner.into(), name.into(), index),
+                "{chain:?}"
+            );
+        }
+        for chain in [
+            &["Open"][..],
+            &["Hidden"][..],
+            &["Interfaced", "Alchemist"][..],
+            &["Shadows", "Alchemist"][..],
+            &["Mutable"][..],
+            &["Computed"][..],
+            &["Negative"][..],
+            &["Wide"][..],
+            &["Nested"][..],
+            &["Untyped"][..],
+            &["Helper"][..],
+            &["Spread"][..],
+        ] {
+            assert!(discover(&host, chain).is_none(), "{chain:?}");
+        }
+        // An unlinked interface could shadow the array; so could a Mixin.
+        assert!(discover(&StdHost::new(), &["Inherits", "Alchemist"]).is_none());
+        assert!(discover(&StdHost::new(), &["Shared"]).is_none());
+        let mixed = link(StdHost::new().with_pack_mixin_targets(BTreeMap::from([(
+            "demo/Holder".into(),
+            vec![("test".into(), true)],
+        )])));
+        assert!(discover(&mixed, &["Shared"]).is_none());
+        // A whole array is no property: only aaload makes an element of it.
+        let class = case("Alchemist");
+        let array = member(
+            "demo/Cases$Alchemist",
+            "BOTTLES",
+            &format!("[L{PACKAGE}/BooleanProperty;"),
+        );
+        assert!(property_source(&host, &pack(&host), &[&class], &class, &array).is_none());
+    }
+
+    #[test]
+    fn verified_block_array_elements_match_the_component_type() {
+        let package = "net/minecraft/world/level/block/state/properties";
+        let owner = "demo/Panel#03";
+        let element = |prefix: &str, class: &str, index| PropertySource::Element {
+            array: Box::new(PropertySource::Static {
+                depth: 0,
+                field: member(
+                    "demo/Panel",
+                    "PARTS",
+                    &format!("{prefix}{package}/{class};"),
+                ),
+            }),
+            index,
+        };
+        let finish = |prefix: &str, class: &str, values: [&str; 2]| {
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, &[]);
+            declaration.fields = vec![element(prefix, class, 0), element(prefix, class, 1)];
+            let done = declaration.finish(&mut host, &values.map(property));
+            assert_eq!(done, host.block_state_properties.contains_key(owner));
+            done
+        };
+        assert!(finish("[L", "BooleanProperty", ["LIT", "OPEN"]));
+        assert!(finish("[L", "Property", ["LIT", "HORIZONTAL_FACING"]));
+        // Another component type, one element twice, and a field that is no
+        // array or an array of arrays.
+        assert!(!finish(
+            "[L",
+            "BooleanProperty",
+            ["LIT", "HORIZONTAL_FACING"]
+        ));
+        assert!(!finish("[L", "IntegerProperty", ["LIT", "OPEN"]));
+        assert!(!finish("[L", "BooleanProperty", ["LIT", "LIT"]));
+        assert!(!finish("L", "BooleanProperty", ["LIT", "OPEN"]));
+        assert!(!finish("[[L", "BooleanProperty", ["LIT", "OPEN"]));
+    }
+
     #[test]
     fn verified_block_second_argument_properties_constructors() {
         let props = Value::Ref(Some("block/properties/0".into()));
@@ -2226,14 +2589,15 @@ mod tests {
             assert!(!pair().finish(&mut host, &[facing.clone(), invalid]));
         }
         assert!(!plan(owner, &["LIT", "LIT"]).finish(&mut host, &[lit.clone(), lit.clone()]));
+        // 16 * 16 * 4 * 2^4 = 16384 states.
         let too_many = [
             "HORIZONTAL_FACING",
+            "LEVEL",
+            "ROTATION_16",
             "LIT",
             "POWERED",
             "OPEN",
             "WATERLOGGED",
-            "ATTACHED",
-            "BOTTOM",
         ];
         assert!(!plan(owner, &too_many).finish(&mut host, &too_many.map(property)));
         assert!(!host.block_state_properties.contains_key(owner));
@@ -2432,6 +2796,186 @@ mod tests {
             vec![("test".into(), true)],
         )]));
         assert!(inherited_fence(&mixed, &pack(&mixed)).is_none());
+    }
+
+    /// `any()` of a committed owner, and its definition.
+    fn definition_and_any(host: &mut StdHost, owner: &str) -> (Value, Value) {
+        let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+        let field = member(
+            BLOCK_CLASS,
+            "stateDefinition",
+            "Lnet/minecraft/world/level/block/state/StateDefinition;",
+        );
+        let def = host.jvm_block_call(&field, &block, &[]).unwrap().unwrap();
+        let first = host
+            .jvm_block_call(&member(DEFINITION, "any", ANY), &def, &[])
+            .unwrap()
+            .unwrap();
+        (def, first)
+    }
+
+    #[test]
+    fn verified_block_eager_bound_is_where_lazy_states_begin() {
+        // 128 stays one complete graph; 160 and 256 (VillagersPlus' shapes) do not.
+        for (fields, size, lazy) in [
+            (&["LEVEL", "HORIZONTAL_FACING", "LIT"][..], 128, false),
+            (&["LEVEL", "AGE_4", "LIT"][..], 160, true),
+            (
+                &[
+                    "HORIZONTAL_FACING",
+                    "LIT",
+                    "POWERED",
+                    "OPEN",
+                    "WATERLOGGED",
+                    "ATTACHED",
+                    "BOTTOM",
+                ][..],
+                256,
+                true,
+            ),
+        ] {
+            let mut host = StdHost::new();
+            let owner = "demo/Table#01";
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            assert!(plan(owner, fields).finish(&mut host, &values));
+            let (def, first) = definition_and_any(&mut host, owner);
+            let (Value::Host(d), Value::Host(f)) = (&def, &first) else {
+                panic!()
+            };
+            assert_eq!(host.jvm_lazy_block(d).is_some(), lazy, "{size}");
+            assert_eq!(host.jvm_lazy_block(f).is_some(), lazy, "{size}");
+            let (_, rows) = host
+                .enumerate_block_state_combinations(owner, size)
+                .unwrap();
+            assert_eq!(rows.len(), size);
+            // any() is the first row of the same ordered product either way.
+            assert_eq!(host.block_states[f.key()].1, rows[0]);
+            let graph = host.jvm_block_graph(f);
+            assert_eq!(graph.is_none(), lazy);
+            assert_eq!(host.block_states.len(), if lazy { 1 } else { size });
+            if let Some((_, _, states)) = graph {
+                assert_eq!(states.len(), size);
+            }
+        }
+    }
+
+    #[test]
+    fn verified_block_lazy_states_mint_only_what_is_named() {
+        let package = "net/minecraft/world/level/block/state/properties";
+        let make = |class: &str, params: &str, name: &str, bounds: &[Value]| {
+            let owner = format!("{package}/{class}");
+            let create = member(
+                &owner,
+                "create",
+                &format!("(Ljava/lang/String;{params})L{owner};"),
+            );
+            let mut args = vec![Value::Ref(Some(name.into()))];
+            args.extend_from_slice(bounds);
+            factory(17, &create, &args).unwrap()
+        };
+        let integer = |name: &str, max| {
+            make(
+                "IntegerProperty",
+                "II",
+                name,
+                &[Value::Int(0), Value::Int(max)],
+            )
+        };
+        // Declared in reverse: the definition orders by name, not by slot.
+        let table = |corals| {
+            let mut fields: Vec<_> = (0..9)
+                .rev()
+                .map(|i| make("BooleanProperty", "", &format!("side_{i}"), &[]))
+                .collect();
+            fields.push(integer("facing", 3));
+            fields.push(integer("corals", corals));
+            fields
+        };
+        let declare = |host: &mut StdHost, owner: &str, fields: &[Value]| {
+            let mut declaration = plan(owner, &[]);
+            declaration.fields = fields
+                .iter()
+                .cloned()
+                .map(PropertySource::Captured)
+                .collect();
+            declaration.finish(host, fields)
+        };
+        let owner = "demo/Table#01";
+        let mut host = StdHost::new();
+        // 6 * 4 * 2^9 = 12288 is over the bound and commits nothing.
+        assert!(!declare(&mut host, owner, &table(5)));
+        assert!(!host.block_state_properties.contains_key(owner));
+        assert!(!host.jvm_block_owners.contains_key(owner));
+        // 5 * 4 * 2^9 = 10240 is the bound.
+        let fields = table(4);
+        assert_eq!(fields.len(), MAX_ADDED_PROPERTIES);
+        assert!(declare(&mut host, owner, &fields));
+        assert!(host.block_states.is_empty());
+
+        let (def, first) = definition_and_any(&mut host, owner);
+        let Value::Host(first_handle) = &first else {
+            panic!()
+        };
+        let names: Vec<_> = host.block_state_properties[owner].keys().cloned().collect();
+        assert_eq!(names[..3], ["corals", "facing", "side_0"]);
+        let row = &host.block_states[first_handle.key()].1;
+        assert_eq!(row["corals"], "0");
+        assert_eq!(row["facing"], "0");
+        assert!((0..9).all(|i| row[&format!("side_{i}")] == "true"));
+
+        let set = member(STATE, "setValue", SET);
+        let put = |host: &mut StdHost, state: &Value, slot: usize, value: Boxed| {
+            host.jvm_block_call(&set, state, &[fields[slot].clone(), Value::Boxed(value)])
+                .unwrap()
+        };
+        // Two orders of the same writes reach one state.
+        let coral = put(&mut host, &first, 10, Boxed::Integer(4)).unwrap();
+        let both = put(&mut host, &coral, 0, Boxed::Boolean(false)).unwrap();
+        let side = put(&mut host, &first, 0, Boxed::Boolean(false)).unwrap();
+        assert_eq!(
+            put(&mut host, &side, 10, Boxed::Integer(4)),
+            Some(both.clone())
+        );
+        assert_eq!(
+            put(&mut host, &first, 10, Boxed::Integer(0)),
+            Some(first.clone())
+        );
+        // Out of domain, or a value of another type: counted, and no row.
+        assert!(put(&mut host, &first, 10, Boxed::Integer(5)).is_none());
+        assert!(put(&mut host, &first, 0, Boxed::Integer(1)).is_none());
+        assert_eq!(host.block_states.len(), 4);
+
+        let Value::Host(state) = &both else { panic!() };
+        let (block, definition) = host.jvm_lazy_block(state).unwrap();
+        assert_eq!(definition, def);
+        assert_eq!(
+            block,
+            Value::Host(host.jvm_block_owners[owner].block.clone())
+        );
+        assert!(host.jvm_block_graph(state).is_none());
+        assert_eq!(host.block_states.len(), 4);
+        // Matching text without the owner's payload is no member.
+        let fake = HostRef::new(state.kind(), state.key());
+        assert!(host.jvm_lazy_block(&fake).is_none());
+        // Nor is a row outside the product, or one missing a property.
+        let good = host.block_states[state.key()].1.clone();
+        for (name, value) in [
+            ("corals", Some("5")),
+            ("extra", Some("0")),
+            ("facing", None),
+        ] {
+            let mut bad = good.clone();
+            match value {
+                Some(value) => bad.insert(name.into(), value.into()),
+                None => bad.remove(name),
+            };
+            host.block_states.get_mut(state.key()).unwrap().1 = bad;
+            assert!(host.jvm_lazy_block(state).is_none(), "{name}");
+        }
+        host.block_states.get_mut(state.key()).unwrap().1 = good;
+        assert!(host.jvm_lazy_block(state).is_some());
+        host.unknown_block_state_definitions.insert(owner.into());
+        assert!(host.jvm_lazy_block(state).is_none());
     }
 
     #[test]

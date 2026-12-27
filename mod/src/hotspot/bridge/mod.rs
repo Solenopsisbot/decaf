@@ -34,6 +34,7 @@ mod handles;
 mod holder_references;
 mod item_values;
 mod lanes;
+pub(crate) mod mining_speed;
 pub mod owner_shutdown;
 mod player_identity;
 mod registration_effects;
@@ -11888,6 +11889,11 @@ extern "system" fn call<'l>(
         && LIFECYCLE.load(Ordering::Acquire) == ACTIVE
         && !SESSION_POISONED.load(Ordering::Acquire)
     {
+        if mining_speed::measuring()
+            && let Some(answer) = mining_speed::answer(&mut env, id, &recv, &args)
+        {
+            return answer;
+        }
         // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
         // borrow the state, the call takes its route and meets what any other native meets.
         let due = registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire);

@@ -96,9 +96,11 @@ public final class AsyncFiles {
             "7e528da0bf7698e45e2fd166b9011d3ba003ee51871262ec47159671156f36b5",
             "629873173e45c74fd51d8f821b76db11d5b0aa87a66bad356b7a68ff9406b217");
 
-    /** The classes whose exact source {@link ModClassLoader} records, for {@link #allowed} and {@link JnaPlatform}. */
+    /** The classes whose exact source {@link ModClassLoader} records, for {@link #allowed}, {@link JnaPlatform}
+     * and {@link decaf.rt.MiningSpeeds}. */
     public static boolean watched(String binaryName) {
-        return binaryName.equals(OUTER) || binaryName.equals(HANDLER) || JnaPlatform.watched(binaryName);
+        return binaryName.equals(OUTER) || binaryName.equals(HANDLER) || JnaPlatform.watched(binaryName)
+                || decaf.rt.MiningSpeeds.watched(binaryName);
     }
 
     /** The SHA-256 of a watched class's bytes as read from its jar, before any weave. */

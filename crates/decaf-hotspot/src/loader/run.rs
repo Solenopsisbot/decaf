@@ -627,6 +627,8 @@ pub(crate) fn run<'vm>(
         }
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
+        // As `embed::start_prepared`.
+        bridge::mining_speed::measure(env)?;
         let t_ep_end = Instant::now();
         if args.fabric_config.epoch_ladder {
             diagnostic_slot("end");
@@ -838,6 +840,14 @@ pub(crate) fn run<'vm>(
                 json!(entrypoints.iter().map(|(kind, _)| kind).collect::<Vec<_>>());
         } else {
             let _ = std::fs::remove_dir_all(&nested_dir);
+        }
+
+        let speeds = bridge::try_with(|s| {
+            horizon_native_java::measured_mining_speeds(s.backend.host().registrations())
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        if !speeds.is_empty() {
+            report["mining_speeds"] = json!(speeds);
         }
 
         // H9 (docs/hotspot/scale.md): phases and memory pools, after every field above is read

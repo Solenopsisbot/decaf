@@ -11,6 +11,7 @@ const BLOCK: &str = "net/minecraft/world/level/block/Block";
 const DEF_DESC: &str = "Lnet/minecraft/world/level/block/state/StateDefinition;";
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const LIST: &str = "com/google/common/collect/ImmutableList";
+const LIST_DESC: &str = "Lcom/google/common/collect/ImmutableList;";
 
 /// The class `owner` as the receiver's defining loader already loaded it, if
 /// that class has completed initialization; otherwise `None`. Never loads or
@@ -50,6 +51,87 @@ fn initialized_holder<'l>(
         return Ok(None);
     }
     Ok(Some(found))
+}
+
+/// The object a declared static holds now: a receiver-chain field at its
+/// declaring depth, or a field of an initialized holder class. `None` when
+/// the live class is not the planned one, or the source reads no field.
+fn static_object<'l>(
+    env: &mut JNIEnv<'l>,
+    recv: &JObject,
+    chain: &mut Vec<JClass<'l>>,
+    source: &PropertySource,
+) -> Result<Option<JObject<'l>>, Fail> {
+    match source {
+        PropertySource::Static { depth, field } => {
+            while chain.len() <= *depth {
+                let Some(parent) = env.get_superclass(chain.last().expect("receiver class"))?
+                else {
+                    return Ok(None);
+                };
+                chain.push(parent);
+            }
+            let cls = &chain[*depth];
+            let name = JString::from(
+                env.call_method(cls, "getName", "()Ljava/lang/String;", &[])?
+                    .l()?,
+            );
+            let actual: String = env.get_string(&name)?.into();
+            env.delete_local_ref(name)?;
+            if actual.replace('.', "/") != field.owner {
+                return Ok(None);
+            }
+            Ok(Some(
+                env.get_static_field(cls, &field.name, &field.descriptor)?
+                    .l()?,
+            ))
+        }
+        PropertySource::Foreign { field } => {
+            let Some(holder) = initialized_holder(env, recv, &field.owner)? else {
+                return Ok(None);
+            };
+            let object = env
+                .get_static_field(&holder, &field.name, &field.descriptor)?
+                .l()?;
+            env.delete_local_ref(holder)?;
+            Ok(Some(object))
+        }
+        PropertySource::Element { .. } | PropertySource::Captured(_) => Ok(None),
+    }
+}
+
+/// One element of a live property array. `None` for a null array, an array
+/// of another runtime class than its field declares, an index past its end
+/// or a null element: the real constructor would throw for most of these,
+/// and none of them names a property.
+fn array_element<'l>(
+    env: &mut JNIEnv<'l>,
+    array: JObject<'l>,
+    descriptor: &str,
+    index: usize,
+) -> Result<Option<JObject<'l>>, Fail> {
+    if array.is_null() {
+        return Ok(None);
+    }
+    let class = env.get_object_class(&array)?;
+    let name = JString::from(
+        env.call_method(&class, "getName", "()Ljava/lang/String;", &[])?
+            .l()?,
+    );
+    env.delete_local_ref(class)?;
+    let actual: String = env.get_string(&name)?.into();
+    env.delete_local_ref(name)?;
+    // Class.getName of an array class is its descriptor, with dots.
+    if !descriptor.starts_with('[') || actual.replace('.', "/") != descriptor {
+        return Ok(None);
+    }
+    let array = JObjectArray::from(array);
+    if index >= env.get_array_length(&array)? as usize {
+        return Ok(None);
+    }
+    let element = env.get_object_array_element(&array, index as i32)?;
+    env.delete_local_ref(array)?;
+    Ok((!element.is_null()).then_some(element))
 }
 
 /// JVMTI `GetClassStatus` & `JVMTI_CLASS_STATUS_INITIALIZED` (4). JDK 25's
@@ -280,7 +362,8 @@ impl State {
 
     /// Called after the ordinary constructor route, including its counts.
     /// Read only static final fields declared in the already-initialized
-    /// receiver chain. Use the actual JVM objects, never alias guesses
+    /// receiver chain or an initialized holder, and elements of such
+    /// arrays as they are now. Use the actual JVM objects, never alias guesses
     /// from field names or a synthesized run of the mod's initializer.
     pub(super) fn capture_block_definition(
         &mut self,
@@ -324,41 +407,26 @@ impl State {
         for source in plan.fields() {
             let value = match source {
                 PropertySource::Captured(value) => value.clone(),
-                PropertySource::Static { depth, field } => {
-                    while chain.len() <= *depth {
-                        let Some(parent) =
-                            env.get_superclass(chain.last().expect("receiver class"))?
-                        else {
-                            return Ok(());
-                        };
-                        chain.push(parent);
-                    }
-                    let cls = &chain[*depth];
-                    let name = JString::from(
-                        env.call_method(cls, "getName", "()Ljava/lang/String;", &[])?
-                            .l()?,
-                    );
-                    let actual: String = env.get_string(&name)?.into();
-                    if actual.replace('.', "/") != field.owner {
+                PropertySource::Static { .. } | PropertySource::Foreign { .. } => {
+                    let Some(object) = static_object(env, recv, &mut chain, source)? else {
                         return Ok(());
-                    }
-                    let object = env
-                        .get_static_field(cls, &field.name, &field.descriptor)?
-                        .l()?;
-                    let value = self.decode_value(env, &object, &field.descriptor)?;
+                    };
+                    let value =
+                        self.decode_value(env, &object, source.declared().unwrap_or_default())?;
                     env.delete_local_ref(object)?;
                     value
                 }
-                PropertySource::Foreign { field } => {
-                    let Some(holder) = initialized_holder(env, recv, &field.owner)? else {
+                PropertySource::Element { array, index } => {
+                    let Some(object) = static_object(env, recv, &mut chain, array)? else {
                         return Ok(());
                     };
-                    let object = env
-                        .get_static_field(&holder, &field.name, &field.descriptor)?
-                        .l()?;
-                    env.delete_local_ref(holder)?;
-                    let value = self.decode_value(env, &object, &field.descriptor)?;
-                    env.delete_local_ref(object)?;
+                    let descriptor = array.declared().unwrap_or_default();
+                    let Some(element) = array_element(env, object, descriptor, *index)? else {
+                        return Ok(());
+                    };
+                    let value =
+                        self.decode_value(env, &element, source.declared().unwrap_or_default())?;
+                    env.delete_local_ref(element)?;
                     value
                 }
             };
@@ -476,6 +544,9 @@ impl State {
         self.require_initialized(DEFINITION)?;
         self.require_initialized(STATE)?;
         self.require_initialized(LIST)?;
+        if let Some((block, definition)) = self.backend.host().jvm_lazy_block(handle) {
+            return self.encode_lazy_state(env, requested, ty, &block, definition);
+        }
         if !env
             .call_static_method("decaf/rt/Carriers", "isBlockStateSurface", "()Z", &[])?
             .z()?
@@ -550,5 +621,110 @@ impl State {
         )?;
         env.set_field_unchecked(&owner, field, JValue::Object(&def))?;
         Ok(result)
+    }
+
+    /// A definition above the eager bound: materialize it with no states,
+    /// then each state when a call first names it. `states` is a chain of
+    /// `[state, earlier states]` cells, so linking one costs the same however
+    /// many exist, and it keeps the eager graph's edges: block -> definition
+    /// -> every state handed out, and each of them -> block. A state object
+    /// therefore lives as long as its block, and `encode_single` finds it
+    /// again by its handle, so a repeated read is the same reference.
+    fn encode_lazy_state<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        requested: &Value,
+        ty: &str,
+        block: &Value,
+        definition: Value,
+    ) -> Result<JObject<'l>, Fail> {
+        let Some(id) = self.handles.id(block) else {
+            return Err(Fail::Refuse("unlinked block".into()));
+        };
+        let owner = self.object_for(env, id)?;
+        if owner.is_null() || !self.is_instance_of(env, &owner, BLOCK)? {
+            return Err(Fail::Refuse("block owner is not live".into()));
+        }
+        let field = env.get_field_id(BLOCK, "stateDefinition", DEF_DESC)?;
+        let bound = env
+            .get_field_unchecked(&owner, field, jni::signature::ReturnType::Object)?
+            .l()?;
+        let wants_definition = requested == &definition;
+        let def = if bound.is_null() {
+            // Once per block, as for an eager graph. A bound definition is
+            // proof that this passed: only the code below binds a lazy one.
+            if !env
+                .call_static_method("decaf/rt/Carriers", "isBlockStateSurface", "()Z", &[])?
+                .z()?
+            {
+                return Err(Fail::Refuse("unaudited block state shim hierarchy".into()));
+            }
+            let def = self.encode_single(env, definition, DEF_DESC, true, None)?;
+            env.set_field(&def, "owner", "Ljava/lang/Object;", JValue::Object(&owner))?;
+            let none = env.new_object_array(0, "java/lang/Object", JObject::null())?;
+            Self::set_states(env, &def, &none)?;
+            env.set_field_unchecked(&owner, field, JValue::Object(&def))?;
+            def
+        } else {
+            let live = match self.handles.id(&definition) {
+                Some(id) => self.object_for(env, id)?,
+                None => JObject::null(),
+            };
+            if live.is_null() || !env.is_same_object(&live, &bound)? {
+                return Err(Fail::Refuse("block definition already bound".into()));
+            }
+            env.delete_local_ref(live)?;
+            bound
+        };
+        let result = if wants_definition {
+            def
+        } else {
+            let previous = env.get_field(&def, "states", LIST_DESC)?.l()?;
+            if previous.is_null() {
+                return Err(Fail::Refuse("block definition without states".into()));
+            }
+            let object = self.encode_single(env, requested.clone(), STATE_DESC, true, None)?;
+            env.set_field(
+                &object,
+                "owner",
+                "Ljava/lang/Object;",
+                JValue::Object(&owner),
+            )?;
+            let cell = env.new_object_array(2, "java/lang/Object", JObject::null())?;
+            env.set_object_array_element(&cell, 0, &object)?;
+            env.set_object_array_element(&cell, 1, &previous)?;
+            env.delete_local_ref(previous)?;
+            Self::set_states(env, &def, &cell)?;
+            env.delete_local_ref(def)?;
+            object
+        };
+        env.delete_local_ref(owner)?;
+        let requested_type = ty
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(ty);
+        if !self.is_instance_of(env, &result, requested_type)? {
+            return Err(Fail::Refuse(format!("block state does not implement {ty}")));
+        }
+        Ok(result)
+    }
+
+    /// `definition.states = ImmutableList.copyOf(items)`.
+    fn set_states(
+        env: &mut JNIEnv,
+        definition: &JObject,
+        items: &JObjectArray,
+    ) -> Result<(), Fail> {
+        let list = env
+            .call_static_method(
+                LIST,
+                "copyOf",
+                "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;",
+                &[JValue::Object(items)],
+            )?
+            .l()?;
+        env.set_field(definition, "states", LIST_DESC, JValue::Object(&list))?;
+        env.delete_local_ref(list)?;
+        Ok(())
     }
 }

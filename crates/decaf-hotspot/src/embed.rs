@@ -628,6 +628,8 @@ pub fn start_prepared(
         progress.set("finishing", completed, entries.len());
         bridge::try_with(|s| s.backend.host().finish_client_entrypoints())
             .map_err(|e| format!("{e:?}"))?;
+        // Every mod has registered its config by now, and the declarations are read after this.
+        bridge::mining_speed::measure(env)?;
         fabric::record_refused_loads(env, plan)?;
         fabric::record_missing_loads(env)?;
         env.call_static_method("decaf/rt/Driver", "releaseStartupCaches", "()V", &[])

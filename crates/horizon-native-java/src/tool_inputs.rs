@@ -19,6 +19,11 @@
 //! `applyCommonProperties` writes: their own `TOOL` and attributes stay counted. So do the
 //! pickaxe's, whose tags only the loader can resolve; only `minecraft:max_damage` stops being
 //! counted, since the declaration then holds it.
+//!
+//! An item class may override `Item.getDestroySpeed` and mine at another speed than its `TOOL`
+//! says. The bridge measures that speed after the entrypoints ([`StdHost::record_mining_speed`]).
+//! It is kept beside the components, which stay what the constructor wrote, and only the content
+//! the game is given states it ([`tool_with_mining_speed`]).
 
 use super::*;
 
@@ -28,6 +33,11 @@ pub(crate) const SETTING: &str = "toolMaterialComponents";
 const SETTER: &str =
     "(Lnet/minecraft/world/item/ToolMaterial;FF)Lnet/minecraft/world/item/Item$Properties;";
 const MAX_DAMAGE_PROPERTY: &str = "component:minecraft:max_damage";
+
+/// The declaration property holding a measured mining speed, as the bits of its `float`.
+const MINING_SPEED_PROPERTY: &str = "measured_mining_speed";
+/// The only recorded speed [`tool_with_mining_speed`] replaces: also `Tool`'s default speed.
+pub const TOOL_BASE_SPEED: f32 = 1.0;
 
 /// The fields of a mod's own `ToolMaterial`, each number known to be the mod's.
 #[derive(Debug, Clone)]
@@ -176,7 +186,87 @@ pub(crate) fn carries_max_damage(
     properties.contains_key(MAX_DAMAGE_PROPERTY) && !row.unknown(facet::UNBREAKABLE)
 }
 
+/// The rules that give `speed` to the blocks `tool` is the correct tool for, and the default to
+/// every other one: what an override answers that turns [`TOOL_BASE_SPEED`] into `speed` exactly
+/// when `Item.isCorrectToolForDrops`.
+///
+/// `Tool.getMiningSpeed` takes the first matching rule that has a speed, and
+/// `isCorrectForDrops` the first that has `correct_for_drops`. A block of both tags is not the
+/// tool's, so the first rule needs a speed of its own, or the second would give it `speed`.
+/// `None` for any other `tool` than the one `effect` records at the base speed: only there is
+/// a block's own speed the default one whichever rule matches.
+pub fn tool_with_mining_speed(tool: &serde_json::Value, speed: f32) -> Option<serde_json::Value> {
+    let rules = |incorrect: serde_json::Value, speed: f32| {
+        serde_json::json!({ "rules": [
+            incorrect,
+            {
+                "blocks": "#minecraft:mineable/pickaxe",
+                "speed": f64::from(speed),
+                "correct_for_drops": true,
+            },
+        ] })
+    };
+    let incorrect = tool["rules"][0]["blocks"].as_str()?;
+    let recorded = serde_json::json!({ "blocks": incorrect, "correct_for_drops": false });
+    if !speed.is_finite() || speed <= 0.0 || *tool != rules(recorded, TOOL_BASE_SPEED) {
+        return None;
+    }
+    let slow = serde_json::json!({
+        "blocks": incorrect,
+        "speed": f64::from(TOOL_BASE_SPEED),
+        "correct_for_drops": false,
+    });
+    Some(rules(slow, speed))
+}
+
+/// The speed [`StdHost::record_mining_speed`] kept for item `id`.
+pub fn measured_mining_speed(entries: &[RegistryEntry], id: &str) -> Option<f32> {
+    entries
+        .iter()
+        .find(|entry| entry.registry == "minecraft:item" && entry.id == id)
+        .and_then(mining_speed)
+}
+
+fn mining_speed(entry: &RegistryEntry) -> Option<f32> {
+    let Some(RegistryDeclaration::Item { properties, .. }) = &entry.declaration else {
+        return None;
+    };
+    let bits = properties.get(MINING_SPEED_PROPERTY)?.parse().ok()?;
+    Some(f32::from_bits(bits))
+}
+
+/// Every measured speed by item id, for a launch's report.
+pub fn measured_mining_speeds(entries: &[RegistryEntry]) -> BTreeMap<String, f32> {
+    entries
+        .iter()
+        .filter_map(|entry| Some((entry.id.clone(), mining_speed(entry)?)))
+        .collect()
+}
+
 impl StdHost {
+    /// Keep the `speed` item `id`'s own `getDestroySpeed` gave for a block it is the correct tool
+    /// for, from [`TOOL_BASE_SPEED`]. False, with nothing kept, when the item's declaration has
+    /// no `TOOL` that can state it ([`tool_with_mining_speed`]).
+    pub fn record_mining_speed(&mut self, id: &str, speed: f32) -> bool {
+        let Some(RegistryDeclaration::Item { properties, .. }) = self
+            .registrations
+            .iter_mut()
+            .find(|entry| entry.registry == "minecraft:item" && entry.id == id)
+            .and_then(|entry| entry.declaration.as_mut())
+        else {
+            return false;
+        };
+        let stated = properties
+            .get("component:minecraft:tool")
+            .and_then(|text| serde_json::from_str(text).ok())
+            .and_then(|tool| tool_with_mining_speed(&tool, speed));
+        if stated.is_none() {
+            return false;
+        }
+        properties.insert(MINING_SPEED_PROPERTY.into(), speed.to_bits().to_string());
+        true
+    }
+
     /// Whether `r` is a tool helper that reads a `ToolMaterial` this module models.
     pub fn takes_tool_material(r: &MethodRef) -> bool {
         r.owner == ITEM_PROPERTIES_CLASS
@@ -390,6 +480,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `Tool.getMiningSpeed` and `Tool.isCorrectForDrops` over blocks named by their tags.
+    fn ask(tool: &serde_json::Value, tags: &[&str]) -> (f32, bool) {
+        let first = |field: &str| {
+            tool["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|rule| tags.contains(&rule["blocks"].as_str().unwrap()))
+                .find_map(|rule| rule.get(field).cloned())
+        };
+        (
+            first("speed").map_or(1.0, |speed| speed.as_f64().unwrap() as f32),
+            first("correct_for_drops").is_some_and(|correct| correct.as_bool().unwrap()),
+        )
+    }
+
+    /// The delivered rules answer what the override does for a block in either tag, both or
+    /// neither, and leave what the tool is correct for alone.
+    #[test]
+    fn a_measured_speed_is_stated_for_the_correct_blocks_only() {
+        let mut host = StdHost::new();
+        tool(&mut host, "pickaxe", Some(netherite_diamond()));
+        let recorded = declared(&host).0["minecraft:tool"].clone();
+        let incorrect = "#advancednetherite:incorrect_for_netherite_diamond_tool";
+        let mineable = "#minecraft:mineable/pickaxe";
+        for speed in [7.25_f32, 0.1, 1.0, f32::MAX] {
+            let stated = tool_with_mining_speed(&recorded, speed).unwrap();
+            let blocks: [&[&str]; 4] = [&[], &[mineable], &[incorrect], &[incorrect, mineable]];
+            for tags in blocks {
+                let (base, correct) = ask(&recorded, tags);
+                assert_eq!(base, 1.0);
+                let expected = if correct { base * speed } else { base };
+                assert_eq!(ask(&stated, tags), (expected, correct), "{speed} {tags:?}");
+            }
+            // Never applied twice.
+            assert!(speed == 1.0 || tool_with_mining_speed(&stated, speed).is_none());
+        }
+    }
+
+    #[test]
+    fn a_speed_the_tool_cannot_state_is_not_kept() {
+        let tool = |speed: f64| {
+            serde_json::json!({ "rules": [
+                { "blocks": "#demo:incorrect", "correct_for_drops": false },
+                { "blocks": "#minecraft:mineable/pickaxe", "speed": speed, "correct_for_drops": true },
+            ] })
+        };
+        let host = |tool: Option<serde_json::Value>| {
+            let mut host = StdHost::new();
+            let properties = tool
+                .map(|tool| ("component:minecraft:tool".to_owned(), tool.to_string()))
+                .into_iter()
+                .collect();
+            host.registrations.push(RegistryEntry::typed(
+                "minecraft:item",
+                "demo:pickaxe",
+                RegistryDeclaration::Item {
+                    template: "minecraft:brick".into(),
+                    properties,
+                },
+            ));
+            host
+        };
+        let mut other_default = tool(1.0);
+        other_default["default_mining_speed"] = serde_json::json!(2.0);
+        let mut other_tag = tool(1.0);
+        other_tag["rules"][1]["blocks"] = serde_json::json!("#minecraft:mineable/axe");
+        let mut third_rule = tool(1.0);
+        let copy = third_rule["rules"][1].clone();
+        third_rule["rules"].as_array_mut().unwrap().push(copy);
+        for unfit in [
+            None,
+            Some(tool(2.0)),
+            Some(other_default),
+            Some(other_tag),
+            Some(third_rule),
+        ] {
+            let mut host = host(unfit);
+            assert!(!host.record_mining_speed("demo:pickaxe", 7.25));
+            assert_eq!(
+                measured_mining_speed(host.registrations(), "demo:pickaxe"),
+                None
+            );
+        }
+        let mut host = host(Some(tool(1.0)));
+        for speed in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(!host.record_mining_speed("demo:pickaxe", speed), "{speed}");
+        }
+        assert!(!host.record_mining_speed("demo:other", 7.25));
+        assert!(host.record_mining_speed("demo:pickaxe", 7.3));
+        let entries = host.registrations();
+        assert_eq!(measured_mining_speed(entries, "demo:pickaxe"), Some(7.3));
+        assert_eq!(measured_mining_speed(entries, "demo:other"), None);
+        assert_eq!(
+            measured_mining_speeds(entries),
+            BTreeMap::from([("demo:pickaxe".to_owned(), 7.3)])
+        );
+        // The declared component is still the constructor's.
+        let Some(RegistryDeclaration::Item { properties, .. }) = &entries[0].declaration else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&properties["component:minecraft:tool"])
+                .unwrap(),
+            tool(1.0)
+        );
     }
 
     /// The other helpers write their own `TOOL` and attributes, which are not modelled.

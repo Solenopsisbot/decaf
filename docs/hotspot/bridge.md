@@ -421,6 +421,10 @@ On the pinned Fabric boxed bridge, a JVM block constructor may establish a
 verified state definition. The model checks a single side-effect-free
 `StateDefinition.Builder.add` in the most specific linked override, and
 checks that every static field resolves to a live, captured property.
+A slot may also name a constant element of a mod's own `static final`
+property array. The bridge reads that element from the live array after the
+vanilla constructor call. A null array or element, an index past the end and
+an array of another runtime class than its field declares publish nothing.
 An explicit superclass call is accepted only when the 26.3 capture proves
 that the direct vanilla superclass inherits Block's empty implementation.
 The bridge checks selected mixins on the constructor owner, JVM bases,
@@ -437,16 +441,26 @@ additional handler or any explicit write ends this proof. The definition
 and `any()` remain independent of
 those writes. Otherwise the constructor retains its existing counts.
 Unsupported overrides or properties, duplicate names and unknown sources
-stay counted. The normal bound is 128 combinations. A verified declaration
+stay counted. One `add` may name at most 11 properties. The whole graph is
+built at once up to 128 combinations. A verified declaration
 with the full pinned DyeColor domain can reach 512 combinations, covering
 16 colors and at most 32 other combinations. The product is bounded before
 allocation. Each non-result local reference is released inside the JNI loop.
+
+A larger verified definition, up to 10240 combinations, is lazy: the
+definition is bound to its block with no states, and a state gets its row and
+its Java object when a call first names it. Only a state that gives every
+property a value of its domain is a member. The definition then holds each
+state handed out in a chain of two-element lists, so a repeated read is the
+same reference for the life of the block. The complete graph is never
+expanded. A product above 10240 keeps the counted constructor.
 The live constants must match the complete 26.3 order and captured labels.
 BaseEntityBlock inherits the getter for this definition. Its route requires
 a linked hierarchy without a getter override.
 
 A verified definition and its states are exact shims. The Java block holds
-its definition, which holds all canonical states. Reverse owner fields keep
+its definition, which holds all canonical states (a lazy one, those handed
+out so far). Reverse owner fields keep
 the block alive from any state. This graph needs no session pin. The list
 is for reachability, with no modeled iteration or ordering promise.
 `any()` returns the first combination in the captured value domains, even
@@ -522,8 +536,20 @@ declaration leaves out a component whose tag no installed package serves.
 Sunrise applies the tool defaults for accepted items at client preload and server
 data load through `modify_default_components`. This preserves JSON booleans
 in the mining rules. The item's ordinary NBT component list encodes those as bytes.
-A mod item's own methods, such as a `getDestroySpeed` that multiplies the
-mining speed, still do not run.
+A mod item's own methods still do not run in the game. One is read once, after
+the entrypoints (`bridge/mining_speed.rs`, `decaf.rt.MiningSpeeds`): the
+`getDestroySpeed` of Advanced Netherite 2.4.4's pickaxes, whose material says
+1.0 and whose override multiplies that by its config. It runs on the registered
+Java object for a correct and an incorrect tool. Three game methods are answered
+as inputs for the measurement's own blank stack and state. The classes it enters
+are pinned by hash, unchanged by any Mixin, and its config must be the jar's own
+constants. The recorded component keeps the constructor's 1.0. Only the
+delivered one says the measured speed, with a speed of 1.0 on the rule for
+incorrect blocks, so that a block in both tags stays at 1.0. A measurement that
+fails, asks anything else or counts a call is dropped and counted as `mining
+speed of <id>`. Every other tool, item and version keeps its declared speed. A
+stack with a `minecraft:tool` of its own, or another mod's edit of the default,
+is not multiplied. Both sides need Decaf for the client to predict the same speed.
 
 A copy of a vanilla block is unknown in the same way, except for
 `Blocks.NETHERITE_BLOCK`, whose values are captured from the 26.3 server

@@ -17273,3 +17273,66 @@ fn global_pos_shares_its_pinned_record_and_builder_input() {
         assert!(hotspot_counts(&result).is_empty(), "{result}");
     });
 }
+
+/// `decaf.rt.MiningSpeeds` on the pinned shims, behind a Java stand-in for the bridge's `call`
+/// native: a fixture override's speed is read whatever number its config has, and one that reads
+/// the block, throws, or changes a block it is not the tool for is refused. With
+/// `DECAF_ADVANCED_NETHERITE_JAR` it reads Advanced Netherite 2.4.4's own classes too, and
+/// compares each pickaxe with the mod's config.
+#[test]
+fn a_mods_mining_speed_is_measured_from_its_own_override() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let Some(libs) = real_libs_dir() else {
+        return;
+    };
+    let s = surface();
+    let work = s.dir.join("mining-speed");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mining_speed");
+    let sources = |part: &str| -> Vec<PathBuf> {
+        fs::read_dir(fixtures.join(part).join("decaf/rt"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    // The stand-ins come before the runtime they replace three classes of.
+    let cp = std::env::join_paths([
+        work.join("stub"),
+        work.join("check"),
+        s.dir.join("runtime"),
+        dir.join("shims.jar"),
+        libs.join("datafixerupper-10.0.21.jar"),
+        libs.join("slf4j-api-2.0.17.jar"),
+        libs.join("logging-1.7.12.jar"),
+    ])
+    .unwrap();
+    for part in ["stub", "check"] {
+        fs::create_dir_all(work.join(part)).unwrap();
+        run(Command::new("javac")
+            .args(["--release", "25", "-implicit:none", "-cp"])
+            .arg(&cp)
+            .arg("-d")
+            .arg(work.join(part))
+            .args(sources(part)));
+    }
+    let mut check = Command::new("java");
+    check
+        .arg("-cp")
+        .arg(&cp)
+        .arg("decaf.rt.MiningSpeedsCheck")
+        .arg(dir.join("facts.txt"));
+    if let Some(jar) = std::env::var_os("DECAF_ADVANCED_NETHERITE_JAR") {
+        check.arg(jar);
+    }
+    let out = check.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.lines().any(|line| line.starts_with("ok")),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

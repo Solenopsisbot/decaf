@@ -720,7 +720,23 @@ pub(crate) fn declare_items(
                 log::warn!("{LOG}: {}: item {id} refused by game: {error}", jar.row.id);
                 continue;
             }
-            let defaults = tool_components(&jar.row.id, &declaration, &tags);
+            let speed = runtime::measured_mining_speed(jar.host.registrations(), &id);
+            let defaults = tool_components(&jar.row.id, &declaration, speed, &tags);
+            if let Some(measured) = speed {
+                match defaults
+                    .get("minecraft:tool")
+                    .and_then(|tool| tool["rules"][1]["speed"].as_f64())
+                {
+                    Some(rate) if rate as f32 == measured => log::info!(
+                        "{LOG}: {}: item {id} prepared a pickaxe rule at its measured speed {rate}",
+                        jar.row.id
+                    ),
+                    _ => log::warn!(
+                        "{LOG}: {}: item {id} could not deliver its measured speed {measured}",
+                        jar.row.id
+                    ),
+                }
+            }
             if !defaults.is_empty() {
                 state.tool_defaults.0.insert(id, defaults);
             }
@@ -1079,9 +1095,13 @@ fn tag_served(tags: &BTreeSet<String>, kind: &str, reference: &str) -> bool {
 /// The [`TOOL_COMPONENTS`] `declaration` recorded, as JSON defaults. One that
 /// names a tag no installed package serves is left out and logged: `minecraft:tool` and
 /// `minecraft:repairable` are still counted at registration, so leaving one out hides nothing.
+///
+/// `mining_speed` is the one the item's own `getDestroySpeed` was measured to give: its
+/// `minecraft:tool` is delivered with the rules that say the same.
 fn tool_components(
     jar: &str,
     declaration: &runtime::content::Item,
+    mining_speed: Option<f32>,
     tags: &BTreeSet<String>,
 ) -> Components {
     let served = |kind: &str, reference: &serde_json::Value| {
@@ -1102,7 +1122,10 @@ fn tool_components(
             _ => true,
         };
         if resolved {
-            let encoded = value.to_string();
+            let stated = mining_speed
+                .filter(|_| name == "minecraft:tool")
+                .and_then(|speed| runtime::tool_with_mining_speed(value, speed));
+            let encoded = stated.as_ref().unwrap_or(value).to_string();
             match mod_api::serde_json::from_str(&encoded) {
                 Ok(value) => {
                     components.insert(name.to_owned(), value);
@@ -1879,7 +1902,7 @@ public final class Main {
         };
         let names = |tags: &[&str]| {
             let tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
-            tool_components("ruby", &declaration, &tags)
+            tool_components("ruby", &declaration, None, &tags)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>()
@@ -1899,8 +1922,32 @@ public final class Main {
             ["minecraft:damage", "minecraft:max_damage"]
         );
         let tags = BTreeSet::from([INCORRECT.to_owned(), REPAIRS.to_owned()]);
-        let patch = tool_components("ruby", &declaration, &tags);
+        // A measured speed changes the tool's rules alone, and needs its tags served too.
+        let measured = tool_components("ruby", &declaration, Some(7.25), &tags);
+        let rules = &measured["minecraft:tool"]["rules"];
+        assert_eq!(rules[0]["blocks"], "#ruby:incorrect_for_ruby_tool");
+        assert_eq!(rules[0]["speed"], 1.0);
+        assert_eq!(rules[0]["correct_for_drops"].as_bool(), Some(false));
+        assert_eq!(rules[1]["blocks"], "#minecraft:mineable/pickaxe");
+        assert_eq!(rules[1]["speed"], 7.25);
+        assert_eq!(rules[1]["correct_for_drops"].as_bool(), Some(true));
+        assert!(
+            !tool_components("ruby", &declaration, Some(7.25), &BTreeSet::new())
+                .contains_key("minecraft:tool")
+        );
+        let patch = tool_components("ruby", &declaration, None, &tags);
+        for (name, value) in &patch {
+            assert!(
+                name == "minecraft:tool" || measured[name] == *value,
+                "{name}"
+            );
+        }
         assert_eq!(patch.len(), 4);
+        let measured_defaults = ToolDefaults(BTreeMap::from([(declaration.id.clone(), measured)]));
+        let mut live = Components::new();
+        measured_defaults.apply(&declaration.id, &mut live);
+        assert_eq!(live["minecraft:tool"]["rules"][0]["speed"], 1.0);
+        assert_eq!(live["minecraft:tool"]["rules"][1]["speed"], 7.25);
         let defaults = ToolDefaults(BTreeMap::from([(declaration.id.clone(), patch)]));
         // Each load receives its own copy. Unrelated items and unrelated defaults stay intact.
         for _ in 0..2 {

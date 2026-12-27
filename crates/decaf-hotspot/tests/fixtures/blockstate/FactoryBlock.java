@@ -14,6 +14,7 @@ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.BooleanProperty;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.block.state.properties.EnumProperty;
+import net.minecraft.world.level.block.state.properties.Property;
 
 /** Exercise the generated factory methods and the normal JVM constructor route. */
 public final class FactoryBlock extends Block {
@@ -122,6 +123,125 @@ public final class FactoryBlock extends Block {
         }
     }
 
+    /** Four slots in a live array plus two flags and four orientations give 256 states. */
+    public static final class Arrayed extends Block {
+        public static final BooleanProperty[] BOTTLES = {
+                BooleanProperty.create("bottle_0"), BooleanProperty.create("bottle_1"),
+                BooleanProperty.create("bottle_2"), BooleanProperty.create("bottle_3")};
+        public static final BooleanProperty FUEL = BooleanProperty.create("fuel");
+        public static final BooleanProperty LIT = BooleanProperty.create("lit");
+        public static final IntegerProperty ORIENTATION = IntegerProperty.create("orientation", 0, 3);
+
+        public Arrayed(BlockBehaviour.Properties properties) {
+            super(properties);
+            BlockState first = getStateDefinition().any();
+            BlockState empty = first.setValue(BOTTLES[0], false).setValue(BOTTLES[1], false)
+                    .setValue(BOTTLES[2], false).setValue(BOTTLES[3], false);
+            if (empty == first || empty == first.setValue(BOTTLES[0], false)
+                    || empty != first.setValue(BOTTLES[3], false).setValue(BOTTLES[2], false)
+                        .setValue(BOTTLES[1], false).setValue(BOTTLES[0], false)) {
+                throw new AssertionError("lazy array element states");
+            }
+            registerDefaultState(empty.setValue(FUEL, false).setValue(LIT, false).setValue(ORIENTATION, 0));
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BOTTLES[0], BOTTLES[1], BOTTLES[2], BOTTLES[3], FUEL, LIT, ORIENTATION);
+        }
+    }
+
+    /** Each block holds the elements its array had at its own construction. */
+    public static void arrays(BlockBehaviour.Properties properties) {
+        BooleanProperty original = Arrayed.BOTTLES[1];
+        BlockState before = new Arrayed(properties).defaultBlockState();
+        // No strong local reference to this non-default state survives the collection request.
+        var held = new java.lang.ref.WeakReference<>(before.setValue(Arrayed.ORIENTATION, 3));
+        System.gc();
+        if (held.get() != before.setValue(Arrayed.ORIENTATION, 3)) {
+            throw new AssertionError("block lost a materialized array state");
+        }
+        BooleanProperty replacement = BooleanProperty.create("replacement");
+        Arrayed.BOTTLES[1] = replacement;
+        BlockState after = new Arrayed(properties).defaultBlockState();
+        // hasProperty counts for an absent factory property, so ask only for present ones.
+        if (!before.hasProperty(original) || !after.hasProperty(replacement)) {
+            throw new AssertionError("live array element");
+        }
+    }
+
+    /** A shared array holder that no block construction initializes. */
+    public static final class Shelf {
+        static { ++shelves; }
+        public static final BooleanProperty[] BOOKS = {BooleanProperty.create("books")};
+    }
+
+    public static int shelves;
+
+    public static void initializeShelf() {
+        if (shelves != 0 || Shelf.BOOKS.length != 1 || shelves != 1) {
+            throw new AssertionError("a construction initialized the holder");
+        }
+    }
+
+    public static final class Borrowed extends Block {
+        public Borrowed(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(Shelf.BOOKS[0]);
+        }
+    }
+
+    public static final class Holes extends Block {
+        private static final BooleanProperty[] PARTS = {BooleanProperty.create("part"), null};
+
+        public Holes(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(PARTS[0], PARTS[1]);
+        }
+    }
+
+    public static void duplicateHoles() {
+        Holes.PARTS[1] = Holes.PARTS[0];
+    }
+
+    public static void fillHoles() {
+        Holes.PARTS[1] = BooleanProperty.create("other_part");
+    }
+
+    public static final class Short extends Block {
+        private static final BooleanProperty[] PARTS = {BooleanProperty.create("part")};
+
+        public Short(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(PARTS[0], PARTS[1]);
+        }
+    }
+
+    public static final class Wide extends Block {
+        private static final Property<?>[] PARTS = new BooleanProperty[] {BooleanProperty.create("part")};
+
+        public Wide(BlockBehaviour.Properties properties) {
+            super(properties);
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(PARTS[0]);
+        }
+    }
+
     public static final class Dyed extends Block {
         private static final EnumProperty<DyeColor> COLOR = EnumProperty.create("color", DyeColor.class);
         private static final IntegerProperty ROTATION = IntegerProperty.create("rotation", 0, 15);
@@ -139,6 +259,45 @@ public final class FactoryBlock extends Block {
         @Override
         protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
             builder.add(ROTATION, OPEN, COLOR);
+        }
+    }
+
+    /** Eleven properties and 5 * 4 * 2^9 = 10240 states: too many to build at once. */
+    public static final class Large extends Block {
+        public static final IntegerProperty CORALS = IntegerProperty.create("corals", 0, 4);
+        public static final IntegerProperty QUARTER = IntegerProperty.create("quarter", 0, 3);
+        public static final EnumProperty<Mode> FILL = EnumProperty.create("fill", Mode.class);
+        public static final BooleanProperty B0 = BooleanProperty.create("b0");
+        public static final BooleanProperty B1 = BooleanProperty.create("b1");
+        public static final BooleanProperty B2 = BooleanProperty.create("b2");
+        public static final BooleanProperty B3 = BooleanProperty.create("b3");
+        public static final BooleanProperty B4 = BooleanProperty.create("b4");
+        public static final BooleanProperty B5 = BooleanProperty.create("b5");
+        public static final BooleanProperty B6 = BooleanProperty.create("b6");
+        public static final BooleanProperty B7 = BooleanProperty.create("b7");
+
+        public Large(BlockBehaviour.Properties properties) {
+            super(properties);
+            BlockState first = getStateDefinition().any();
+            if (defaultBlockState() != first || getStateDefinition() != getStateDefinition()
+                    || first != first.setValue(CORALS, 0) || first != first.setValue(QUARTER, 0)
+                    || first != first.setValue(FILL, Mode.OFF) || first != first.setValue(B7, true)) {
+                throw new AssertionError("first of a large definition");
+            }
+            BlockState last = first.setValue(CORALS, 4).setValue(FILL, Mode.ON).setValue(B7, false);
+            if (last == first || last.getBlock() != this
+                    || last != first.setValue(B7, false).setValue(FILL, Mode.ON).setValue(CORALS, 4)) {
+                throw new AssertionError("large state identity");
+            }
+            registerDefaultState(last);
+            if (defaultBlockState() != last || getStateDefinition().any() != first) {
+                throw new AssertionError("large default");
+            }
+        }
+
+        @Override
+        protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(CORALS, QUARTER, FILL, B0, B1, B2, B3, B4, B5, B6, B7);
         }
     }
 

@@ -494,7 +494,10 @@ pub use mixin_plugins::ConfigPluginReport;
 use mixin_plugins::ConfigPlugins;
 pub use mixin_plugins::LaunchMixinDecisions;
 pub use recipe_models::{RuntimeComponentValue, StackComponents};
-pub use tool_inputs::ToolMaterialInputs;
+pub use tool_inputs::{
+    TOOL_BASE_SPEED, ToolMaterialInputs, measured_mining_speed, measured_mining_speeds,
+    tool_with_mining_speed,
+};
 pub use vanilla_item_data::all_vanilla_data_component_ids;
 pub use weaver::{
     ReturnMode, ShiftBy, WovenClasses, callback_info_class, callback_info_returnable_class,
