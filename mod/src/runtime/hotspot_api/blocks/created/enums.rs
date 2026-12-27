@@ -345,7 +345,7 @@ impl EnumPlan {
     }
 
     /// The JVM constants stay reachable from the defining enum. Store only
-    /// the bridge allocation origins, never a spelling of their names.
+    /// their bridge handles, never a spelling of their names.
     pub fn finish(&self, session: u64, constants: &[(Value, String)]) -> Option<Value> {
         if session != self.session || !self.accepts_length(constants.len()) {
             return None;
@@ -353,7 +353,7 @@ impl EnumPlan {
         if let Source::Captured(field) = self.source {
             return self.captured_values(field, constants);
         }
-        let mut origins = Vec::with_capacity(self.size);
+        let mut handles: Vec<HostRef> = Vec::with_capacity(self.size);
         let mut names = Vec::with_capacity(self.size);
         for (value, label) in constants {
             let spelling;
@@ -373,13 +373,13 @@ impl EnumPlan {
                 || owner != self.class
                 || serial.len() < 2
                 || !serial.starts_with('0')
-                || origins.contains(&h.origin())
+                || handles.iter().any(|known| known.origin() == h.origin())
                 || !valid_name(serialized)
                 || names.contains(serialized)
             {
                 return None;
             }
-            origins.push(h.origin());
+            handles.push(h.clone());
             names.push(serialized.clone());
         }
         Some(Value::Host(HostRef::new_property(Created {
@@ -387,7 +387,7 @@ impl EnumPlan {
             name: self.name.clone(),
             kind: "enum",
             values: names,
-            constants: origins,
+            constants: handles,
             captured: None,
             dye: matches!(self.source, Source::Dye),
         })))
@@ -539,6 +539,16 @@ mod tests {
         }
     }
 
+    fn get(host: &mut StdHost, state: &Value, property: &Value) -> Option<Value> {
+        let call = MethodRef {
+            owner: STATE.into(),
+            name: "getValue".into(),
+            descriptor: super::super::GET.into(),
+        };
+        host.jvm_block_call(&call, state, std::slice::from_ref(property))
+            .unwrap()
+    }
+
     #[test]
     fn verified_block_direction_arrays_keep_membership_and_order() {
         let plan = EnumPlan {
@@ -562,6 +572,19 @@ mod tests {
             panic!()
         };
         assert_eq!(handle.created_property().unwrap().values, ["north", "east"]);
+        // Read back from a state, the subset gives the game's constants.
+        let mut host = StdHost::new();
+        let owner = HostRef::new(HostKind::JarObject, "sample/Block#03");
+        let read = Value::Host(handle.clone());
+        assert!(
+            BlockDeclaration::for_graph_test(owner.clone(), read.clone())
+                .finish(&mut host, std::slice::from_ref(&read))
+        );
+        for (serialized, constant) in [("north", &first), ("east", &other)] {
+            let row = BTreeMap::from([("orientation".to_owned(), serialized.to_owned())]);
+            let state = host.jvm_state(owner.key(), row).unwrap();
+            assert_eq!(get(&mut host, &state, &read), Some(constant.0.clone()));
+        }
         assert!(plan.finish(19, &[first.clone(), first.clone()]).is_none());
         assert!(plan.finish(19, &[other.clone(), first.clone()]).is_none());
         assert!(
@@ -627,8 +650,21 @@ mod tests {
             host.jvm_block_call(&call, &first_state, &[property.clone(), arg])
                 .unwrap()
         };
-        assert_eq!(set(&mut host, first), Some(first_state.clone()));
-        assert_ne!(set(&mut host, second).unwrap(), first_state);
+        assert_eq!(set(&mut host, first.clone()), Some(first_state.clone()));
+        let second_state = set(&mut host, second.clone()).unwrap();
+        assert_ne!(second_state, first_state);
+        // getValue names the constant's own object, not one that spells alike.
+        for (state, constant) in [(&first_state, &first), (&second_state, &second)] {
+            let (Some(Value::Host(read)), Value::Host(constant)) =
+                (get(&mut host, state, &property), constant)
+            else {
+                panic!()
+            };
+            assert_eq!(read.origin(), constant.origin());
+        }
+        // A second property with the same name and constants is another object.
+        let twin = plan.finish(7, &entries).unwrap();
+        assert!(get(&mut host, &first_state, &twin).is_none());
         assert!(set(&mut host, object("sample/Mode#02")).is_none());
         assert!(set(&mut host, Value::Ref(Some("on".into()))).is_none());
     }

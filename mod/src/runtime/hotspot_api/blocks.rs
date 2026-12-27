@@ -29,6 +29,7 @@ const PROPERTIES: &str = "net/minecraft/world/level/block/state/properties/Block
 const OVERRIDE: &str = "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V";
 const ADD: &str = "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;";
 const ANY: &str = "()Lnet/minecraft/world/level/block/state/StateHolder;";
+const POSSIBLE_STATES: &str = "()Lcom/google/common/collect/ImmutableList;";
 const STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
 const SET: &str = "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
 const ENTITY_BASE: &str = "net/minecraft/world/level/block/BaseEntityBlock";
@@ -37,9 +38,10 @@ const MAX_STATES: usize = 128;
 // Only full, side-effect-free declarations containing a verified live
 // DyeColor domain may use 16 colors x at most 32 other combinations.
 const MAX_DYED_STATES: usize = 512;
-// A verified definition above its eager bound is never expanded. Only the
-// states a call names get a row and a Java object, one at a time. The whole
-// product stays bounded, so no caller can walk further than this.
+// A verified definition above its eager bound is not expanded up front. Only
+// the states a call names get a row and a Java object, one at a time, until
+// getPossibleStates names them all. The whole product stays bounded, so no
+// caller can walk further than this.
 const MAX_LAZY_STATES: usize = 10_240;
 /// Slots of one `builder.add(P0, ..., Pn)`.
 const MAX_ADDED_PROPERTIES: usize = 11;
@@ -1187,9 +1189,63 @@ impl StdHost {
         )))
     }
 
+    /// Whether this is exactly `StateDefinition.getPossibleStates()` on a
+    /// verified definition, and how many states its list has. 26.3 javap: the
+    /// method returns the `states` field and nothing else. The bridge owns
+    /// that Java list, so the host only says which states it has, in order
+    /// ([`Self::jvm_possible_state`]). `None` for every other call.
+    pub fn jvm_possible_states_call(
+        &self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<usize> {
+        let Value::Host(handle) = receiver else {
+            return None;
+        };
+        if (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str())
+            != (DEFINITION, "getPossibleStates", POSSIBLE_STATES)
+            || !args.is_empty()
+            || handle.kind() != HostKind::JvmBlockDefinition
+        {
+            return None;
+        }
+        self.jvm_state_count(handle)
+    }
+
+    /// The size of a verified definition's product, eager or lazy.
+    pub fn jvm_state_count(&self, handle: &HostRef) -> Option<usize> {
+        self.jvm_block_owner(handle)?;
+        let properties = self.block_state_properties.get(handle.block_owner()?)?;
+        properties
+            .values()
+            .try_fold(1usize, |size, info| size.checked_mul(info.values.len()))
+            .filter(|size| (1..=MAX_LAZY_STATES).contains(size))
+    }
+
+    /// State `index` of a verified definition's `getPossibleStates()`. 26.3
+    /// javap: `propertiesByName` is an ImmutableSortedMap, and
+    /// createMultiPropertyStates walks `Lists.cartesianProduct` of its
+    /// values' getPossibleValues, whose last list varies fastest. One and no
+    /// property are the same order. Mints the row of this state alone.
+    pub fn jvm_possible_state(&mut self, handle: &HostRef, index: usize) -> Option<Value> {
+        if index >= self.jvm_state_count(handle)? {
+            return None;
+        }
+        let owner = handle.block_owner()?;
+        let mut rest = index;
+        let mut values = BTreeMap::new();
+        for (name, info) in self.block_state_properties.get(owner)?.iter().rev() {
+            let size = info.values.len();
+            values.insert(name.clone(), info.values[rest % size].clone());
+            rest /= size;
+        }
+        self.jvm_state(owner, values)
+    }
+
     /// Only a bounded, complete definition can be materialized. Keep every
-    /// state of the Cartesian product alive with the Java owner. The list
-    /// is for reachability only; getPossibleStates is not modeled here.
+    /// state of the Cartesian product alive with the Java owner, in the order
+    /// of getPossibleStates ([`Self::jvm_possible_state`]).
     /// `None` for a lazy definition ([`Self::jvm_lazy_block`]).
     pub fn jvm_block_graph(&mut self, handle: &HostRef) -> Option<(Value, Value, Vec<Value>)> {
         let block = self.jvm_block_owner(handle)?;
@@ -1392,6 +1448,9 @@ impl StdHost {
                     return Ok(None);
                 }
                 Ok(Some(Value::Int(0)))
+            }
+            (HOLDER | STATE, "getValue", created::GET, [Value::Host(p)]) => {
+                Ok(self.state_value(owner, handle, p))
             }
             (HOLDER | STATE, "setValue" | "trySetValue", SET, [Value::Host(p), arg])
                 if p.created_property().is_some() =>
@@ -1709,7 +1768,7 @@ mod tests {
         let set = member(STATE, "setValue", SET);
         let flag = Value::Boxed(Boxed::Boolean(false));
         assert!(
-            host.jvm_block_call(&set, &first, &[b, flag.clone()])
+            host.jvm_block_call(&set, &first, &[b.clone(), flag.clone()])
                 .unwrap()
                 .is_none()
         );
@@ -1719,7 +1778,7 @@ mod tests {
                 .is_none()
         );
         let off = host
-            .jvm_block_call(&set, &first, &[a, flag])
+            .jvm_block_call(&set, &first, &[a.clone(), flag])
             .unwrap()
             .unwrap();
         assert_ne!(off, first);
@@ -1728,18 +1787,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(high, off);
-        // Not answered from a graph: a Mixin `equivalent::proven` lets past may
-        // return another `Integer` object than the game would.
-        let get = member(
-            HOLDER,
-            "getValue",
-            "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;",
-        );
-        assert!(
-            host.jvm_block_call(&get, &high, std::slice::from_ref(&n))
-                .unwrap()
-                .is_none()
-        );
+        // Each state reads its own values, through either declaring class. Only the
+        // definition's own property objects do: `b` and `LIT` have the same name.
+        let boolean = |value| Some(Value::Boxed(Boxed::Boolean(value)));
+        let number = |value| Some(Value::Boxed(Boxed::Integer(value)));
+        for (state, property, expected) in [
+            (&first, &a, boolean(true)),
+            (&off, &a, boolean(false)),
+            (&high, &a, boolean(false)),
+            (&first, &n, number(0)),
+            (&off, &n, number(0)),
+            (&high, &n, number(2)),
+            (&high, &b, None),
+            (&high, &property("LIT"), None),
+            (&high, &integer(0, 2).unwrap(), None),
+            (&high, &Value::Ref(None), None),
+        ] {
+            for class in [HOLDER, STATE] {
+                let get = member(class, "getValue", created::GET);
+                let read = host.jvm_block_call(&get, state, std::slice::from_ref(property));
+                assert_eq!(read.unwrap(), expected, "{state:?} {property:?}");
+            }
+        }
         assert!(
             host.jvm_block_call(&set, &off, &[n, Value::Boxed(Boxed::Integer(3))])
                 .unwrap()
@@ -1750,6 +1819,75 @@ mod tests {
         assert_eq!(graph.len(), 6);
         assert_eq!(host.block_states[state.key()].1["lit"], "false");
         assert_eq!(host.block_states[state.key()].1["phase"], "2");
+    }
+
+    /// `getValue` reads every state of an eager and a lazy definition, mints none, and
+    /// answers no other receiver, member or incomplete row.
+    #[test]
+    fn verified_block_get_value_reads_the_states_own_row() {
+        let get = member(STATE, "getValue", created::GET);
+        for (fields, lazy) in [
+            (&["HORIZONTAL_FACING", "LIT"][..], false),
+            (&["FACING_HOPPER", "LIT", "ROTATION_16"][..], true),
+        ] {
+            let mut host = StdHost::new();
+            let owner = "demo/Table#01";
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            assert!(plan(owner, fields).finish(&mut host, &values));
+            let (def, first) = definition_and_any(&mut host, owner);
+            let Value::Host(handle) = &def else { panic!() };
+            assert_eq!(host.jvm_lazy_block(handle).is_some(), lazy);
+            let (_, rows) = host.enumerate_block_state_combinations(owner, 160).unwrap();
+            for row in rows {
+                let state = host.jvm_state(owner, row.clone()).unwrap();
+                let minted = host.block_states.len();
+                let facing = row["facing"].to_uppercase();
+                assert_eq!(
+                    host.jvm_block_call(&get, &state, &values[..1]).unwrap(),
+                    Some(Value::Ref(Some(format!(
+                        "enum/net/minecraft/core/Direction/{facing}"
+                    ))))
+                );
+                assert_eq!(
+                    host.jvm_block_call(&get, &state, &values[1..2]).unwrap(),
+                    Some(Value::Boxed(Boxed::Boolean(row["lit"] == "true")))
+                );
+                assert_eq!(host.block_states.len(), minted);
+            }
+
+            let Value::Host(state) = &first else { panic!() };
+            let lit = &values[1..2];
+            // Another facing with the same name, and a property the block lacks.
+            for absent in ["FACING", "WATERLOGGED"] {
+                let absent = [property(absent)];
+                assert_eq!(host.jvm_block_call(&get, &first, &absent).unwrap(), None);
+            }
+            // Matching text is no state, and a definition has no values.
+            let fake = Value::Host(HostRef::new(state.kind(), state.key()));
+            for receiver in [&fake, &def] {
+                assert_eq!(host.jvm_block_call(&get, receiver, lit).unwrap(), None);
+            }
+            for wrong in [
+                member(STATE, "getNullableValue", created::GET),
+                member(STATE, "getValue", SET),
+                member(DEFINITION, "getValue", created::GET),
+            ] {
+                assert_eq!(host.jvm_block_call(&wrong, &first, lit).unwrap(), None);
+            }
+            assert_eq!(host.jvm_block_call(&get, &first, &[]).unwrap(), None);
+            // A value outside the domain, then none at all: never the first one.
+            let row = &mut host.block_states.get_mut(state.key()).unwrap().1;
+            row.insert("lit".into(), "maybe".into());
+            assert_eq!(host.jvm_block_call(&get, &first, lit).unwrap(), None);
+            let row = &mut host.block_states.get_mut(state.key()).unwrap().1;
+            row.remove("lit");
+            assert_eq!(host.jvm_block_call(&get, &first, lit).unwrap(), None);
+            host.unknown_block_state_definitions.insert(owner.into());
+            assert_eq!(
+                host.jvm_block_call(&get, &first, &values[..1]).unwrap(),
+                None
+            );
+        }
     }
 
     /// The live world's state of a jar's block is that block's own state object, or nothing.
@@ -2856,6 +2994,92 @@ mod tests {
             if let Some((_, _, states)) = graph {
                 assert_eq!(states.len(), size);
             }
+        }
+    }
+
+    #[test]
+    fn verified_block_possible_states_follow_the_games_order() {
+        let call = member(DEFINITION, "getPossibleStates", POSSIBLE_STATES);
+        for (fields, size, lazy) in [
+            // Declared out of name order: facing, lit, rotation is the game's.
+            (&["ROTATION_16", "LIT", "HORIZONTAL_FACING"][..], 128, false),
+            (&["ROTATION_16", "LIT", "FACING_HOPPER"][..], 160, true),
+            (&["LIT"][..], 2, false),
+        ] {
+            let mut host = StdHost::new();
+            let owner = "demo/Table#01";
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            assert!(plan(owner, fields).finish(&mut host, &values));
+            let (def, first) = definition_and_any(&mut host, owner);
+            let Value::Host(handle) = &def else { panic!() };
+            assert_eq!(host.jvm_lazy_block(handle).is_some(), lazy);
+            // Recognising the call mints nothing.
+            let minted = host.block_states.len();
+            assert_eq!(host.jvm_possible_states_call(&call, &def, &[]), Some(size));
+            assert_eq!(host.block_states.len(), minted);
+            let states: Vec<_> = (0..size)
+                .map(|index| host.jvm_possible_state(handle, index).unwrap())
+                .collect();
+            assert!(host.jvm_possible_state(handle, size).is_none());
+            assert_eq!(states[0], first);
+            assert_eq!(host.block_states.len(), size);
+            let (_, rows) = host
+                .enumerate_block_state_combinations(owner, size)
+                .unwrap();
+            for (state, row) in states.iter().zip(&rows) {
+                let Value::Host(state) = state else { panic!() };
+                assert_eq!(&host.block_states[state.key()].1, row);
+            }
+            if !lazy {
+                assert_eq!(host.jvm_block_graph(handle).unwrap().2, states);
+            }
+            if size > 2 {
+                // The last name varies fastest, the first slowest.
+                let row = |index: usize| {
+                    let row = &rows[index];
+                    [&row["facing"], &row["lit"], &row["rotation"]].map(String::as_str)
+                };
+                let start = row(0);
+                assert_eq!(row(1), [start[0], "true", "1"]);
+                assert_eq!(row(16), [start[0], "false", "0"]);
+                assert_eq!(row(31), [start[0], "false", "15"]);
+                assert_eq!(row(32)[1..], ["true", "0"]);
+                assert_ne!(row(32)[0], start[0]);
+            } else {
+                assert_eq!(rows[0]["lit"], "true");
+                assert_eq!(rows[1]["lit"], "false");
+            }
+            // A later default changes neither the list nor its states.
+            host.block_default_states
+                .insert(owner.into(), rows[size - 1].clone());
+            assert_eq!(host.jvm_possible_state(handle, 0), Some(first.clone()));
+
+            // Any other call, receiver or operand is not this one, and the
+            // ordinary model still leaves the call itself unanswered.
+            assert_eq!(host.jvm_block_call(&call, &def, &[]).unwrap(), None);
+            for wrong in [
+                member(STATE, "getPossibleStates", POSSIBLE_STATES),
+                member(DEFINITION, "getProperties", POSSIBLE_STATES),
+                member(DEFINITION, "getPossibleStates", "()Ljava/util/List;"),
+            ] {
+                assert!(host.jvm_possible_states_call(&wrong, &def, &[]).is_none());
+            }
+            assert!(
+                host.jvm_possible_states_call(&call, &def, std::slice::from_ref(&first))
+                    .is_none()
+            );
+            let fake = Value::Host(HostRef::new(handle.kind(), handle.key()));
+            let text = Value::Ref(Some(owner.into()));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            for receiver in [&first, &fake, &text, &block] {
+                assert!(
+                    host.jvm_possible_states_call(&call, receiver, &[])
+                        .is_none()
+                );
+            }
+            host.unknown_block_state_definitions.insert(owner.into());
+            assert!(host.jvm_possible_states_call(&call, &def, &[]).is_none());
+            assert!(host.jvm_possible_state(handle, 0).is_none());
         }
     }
 

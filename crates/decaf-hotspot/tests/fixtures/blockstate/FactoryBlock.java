@@ -85,6 +85,9 @@ public final class FactoryBlock extends Block {
                     || first == first.setValue(SLOT, Slot.UP)) {
                 throw new AssertionError("settled label");
             }
+            if (first.getValue(SLOT) != Slot.CENTER || first.setValue(SLOT, Slot.UP).getValue(SLOT) != Slot.UP) {
+                throw new AssertionError("settled label value");
+            }
             registerDefaultState(first.setValue(SLOT, Slot.UP));
         }
 
@@ -168,6 +171,88 @@ public final class FactoryBlock extends Block {
         if (!before.hasProperty(original) || !after.hasProperty(replacement)) {
             throw new AssertionError("live array element");
         }
+    }
+
+    /** getPossibleStates on an eager graph, a lazy one and one at the lazy bound. */
+    public static void possibleStates(BlockBehaviour.Properties properties) {
+        // Declared ACTIVE, PHASE, MODE, AXIS, ALT, ORIENTATION. The game sorts by name.
+        FactoryBlock eager = new FactoryBlock(properties);
+        var states = allStates(eager, 96);
+        BlockState first = eager.getStateDefinition().any();
+        int at = 0;
+        for (boolean active : new boolean[] {true, false})
+            for (Mode alternate : Mode.values())
+                for (Axis axis : Axis.values())
+                    for (Mode mode : Mode.values())
+                        for (Direction side : new Direction[] {Direction.NORTH, Direction.EAST})
+                            for (int phase = 0; phase < 3; ++phase)
+                                if (states.get(at++) != first.setValue(ACTIVE, active).setValue(ALT, alternate)
+                                        .setValue(AXIS, axis).setValue(MODE, mode)
+                                        .setValue(ORIENTATION, side).setValue(PHASE, phase))
+                                    throw new AssertionError("eager order at " + (at - 1));
+        // Waystones filters this way: the constant itself against each state's own value.
+        if (states.stream().filter(state -> state.getValue(MODE) == Mode.ON).count() != 48) {
+            throw new AssertionError("eager states by value");
+        }
+
+        Large large = new Large(properties);
+        BlockState last = large.defaultBlockState();
+        states = allStates(large, 10240);
+        // b7 false, corals 4 of 5, fill ON of 2, quarter 0 of 4.
+        if (states.get(((1 * 5 + 4) * 2 + 1) * 4) != last) {
+            throw new AssertionError("large order");
+        }
+
+        Terminal single = new Terminal(properties);
+        states = allStates(single, 2);
+        if (states.get(1) != single.defaultBlockState()) throw new AssertionError("single property order");
+
+        BooleanProperty bottle = Arrayed.BOTTLES[0];
+        Arrayed lazy = new Arrayed(properties);
+        var known = new java.lang.ref.WeakReference<>(lazy.defaultBlockState().setValue(Arrayed.ORIENTATION, 2));
+        states = allStates(lazy, 256);
+        first = lazy.getStateDefinition().any();
+        if (states.get(1) != first.setValue(Arrayed.ORIENTATION, 1)
+                || states.get(4) != first.setValue(Arrayed.LIT, false)
+                || states.get(8) != first.setValue(Arrayed.FUEL, false)
+                || states.get(128) != first.setValue(bottle, false)
+                || states.get(254) != known.get()) {
+            throw new AssertionError("lazy order");
+        }
+        if (states.stream().filter(state -> state.getValue(Arrayed.ORIENTATION) == 3).count() != 64) {
+            throw new AssertionError("lazy states by value");
+        }
+        // The definition owns the list, and the list owns every state.
+        var list = new java.lang.ref.WeakReference<>(states);
+        var middle = new java.lang.ref.WeakReference<>(states.get(77));
+        states = null;
+        System.gc();
+        if (list.get() != lazy.getStateDefinition().getPossibleStates()
+                || middle.get() != lazy.getStateDefinition().getPossibleStates().get(77)
+                || first != lazy.getStateDefinition().any()) {
+            throw new AssertionError("possible states identity");
+        }
+    }
+
+    private static com.google.common.collect.ImmutableList<BlockState> allStates(Block block, int size) {
+        StateDefinition<Block, BlockState> definition = block.getStateDefinition();
+        var states = definition.getPossibleStates();
+        if (states != definition.getPossibleStates() || states.size() != size
+                || states.get(0) != definition.any()) {
+            throw new AssertionError("possible states list");
+        }
+        var seen = new java.util.IdentityHashMap<Object, Boolean>();
+        // An Object loop: a chain cell must not hide behind a cast failure.
+        for (Object state : (java.util.List<?>) states) {
+            if (!(state instanceof BlockState member) || member.getBlock() != block
+                    || seen.put(state, true) != null) {
+                throw new AssertionError("possible states member");
+            }
+        }
+        if (states.stream().filter(state -> state.getBlock() == block).count() != size) {
+            throw new AssertionError("possible states stream");
+        }
+        return states;
     }
 
     /** A shared array holder that no block construction initializes. */
@@ -254,6 +339,9 @@ public final class FactoryBlock extends Block {
             BlockState last = first.setValue(COLOR, DyeColor.BLACK).setValue(ROTATION, 15).setValue(OPEN, false);
             if (last == first || last != first.setValue(OPEN, false).setValue(ROTATION, 15).setValue(COLOR, DyeColor.BLACK))
                 throw new AssertionError("dyed state identity");
+            if (first.getValue(COLOR) != DyeColor.WHITE || last.getValue(COLOR) != DyeColor.BLACK
+                    || last.getValue(ROTATION) != 15 || last.getValue(OPEN))
+                throw new AssertionError("dyed values");
         }
 
         @Override
@@ -288,6 +376,10 @@ public final class FactoryBlock extends Block {
             if (last == first || last.getBlock() != this
                     || last != first.setValue(B7, false).setValue(FILL, Mode.ON).setValue(CORALS, 4)) {
                 throw new AssertionError("large state identity");
+            }
+            if (first.getValue(FILL) != Mode.OFF || last.getValue(FILL) != Mode.ON
+                    || last.getValue(CORALS) != 4 || last.getValue(B7) || !last.getValue(B0)) {
+                throw new AssertionError("large state values");
             }
             registerDefaultState(last);
             if (defaultBlockState() != last || getStateDefinition().any() != first) {
@@ -372,6 +464,17 @@ public final class FactoryBlock extends Block {
         if (first != first.setValue(ORIENTATION, Direction.NORTH)
                 || first == first.setValue(ORIENTATION, Direction.EAST)) {
             throw new AssertionError("selected direction constants");
+        }
+        // The constants themselves, compared as Waystones' filter does, and the shared boxes.
+        BlockState east = other.setValue(ORIENTATION, Direction.EAST);
+        if (first.getValue(MODE) != Mode.OFF || other.getValue(MODE) != Mode.ON
+                || other.getValue(ALT) != Mode.OFF || other.getValue(AXIS) != Axis.Z
+                || first.getValue(ORIENTATION) != Direction.NORTH
+                || east.getValue(ORIENTATION) != Direction.EAST
+                || (Object) first.getValue(ACTIVE) != Boolean.TRUE
+                || (Object) other.getValue(ACTIVE) != Boolean.FALSE
+                || (Object) other.getValue(PHASE) != Integer.valueOf(2)) {
+            throw new AssertionError("state values");
         }
         registerDefaultState(second);
         if (defaultBlockState() != second || getStateDefinition().any() != first) {

@@ -4,6 +4,7 @@ use super::*;
 
 const VARIANT: &str = "net/minecraft/data/BlockFamily$Variant";
 const ARMOR: &str = "net/minecraft/world/item/equipment/ArmorType";
+const DYE: &str = "net/minecraft/world/item/DyeColor";
 const SLOT: &str = "net/minecraft/world/entity/EquipmentSlot";
 const GROUP: &str = "net/minecraft/world/entity/EquipmentSlotGroup";
 
@@ -84,7 +85,7 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<JObject<'l>>, Fail> {
         let r = &route.member;
-        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR)
+        if !matches!(r.owner.as_str(), VARIANT | GROUP | ARMOR | DYE)
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
@@ -112,6 +113,29 @@ impl State {
                     "BOOTS" => "boots",
                     "BODY" => "body",
                     _ => return Ok(None),
+                };
+                intern_string(env, literal)?
+            }
+            // All three bodies are `aload_0; getfield name; areturn`. The
+            // constructor's 12..14 is the only store of that final field, from
+            // the literal <clinit> passes fourth (`ldc "white"` at 9, ...),
+            // so the answer is the interned literal, not `Enum.name()`.
+            // A selected Mixin that may change any of that leaves it counted.
+            (
+                RouteKind::Virtual,
+                DYE,
+                "toString" | "getName" | "getSerializedName",
+                "()Ljava/lang/String;",
+                0,
+            ) if self.backend.host().game_class_exact(DYE) => {
+                let Some(name) = self.block_enum_name(env, recv, DYE)? else {
+                    return Ok(None);
+                };
+                let Some((_, literal, _)) = StdHost::DYE_COMPONENTS
+                    .into_iter()
+                    .find(|(constant, _, _)| *constant == name)
+                else {
+                    return Ok(None);
                 };
                 intern_string(env, literal)?
             }

@@ -1308,9 +1308,9 @@ DECAF_BLOCK_CACHE_JARS=/path/to/pack/jars cargo test --locked -p horizon-native-
 ```
 
 One answer does differ under ferritecore: `getValue` and its relatives allocate a fresh `Integer`
-above 127 where vanilla reuses one instance. State-graph calls do not answer `getValue` (leaving it
-counted), and captured `BlockStateProperties` integers all stay inside `Integer`'s `-128..=127`
-cache (`captured_integers_stay_inside_the_integer_cache`).
+above 127 where vanilla reuses one instance. State-graph calls answer `getValue` only inside
+`Integer`'s `-128..=127` cache. Captured `BlockStateProperties` integers all stay in it
+(`captured_integers_stay_inside_the_integer_cache`), and an admitted created one ends at 25.
 
 ModernFix interns names in the only `Property` constructor. Its equality check compares the
 interned name and the value class by identity. Those comparisons give the same result as vanilla

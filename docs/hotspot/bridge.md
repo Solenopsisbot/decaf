@@ -452,8 +452,8 @@ definition is bound to its block with no states, and a state gets its row and
 its Java object when a call first names it. Only a state that gives every
 property a value of its domain is a member. The definition then holds each
 state handed out in a chain of two-element lists, so a repeated read is the
-same reference for the life of the block. The complete graph is never
-expanded. A product above 10240 keeps the counted constructor.
+same reference for the life of the block. Only `getPossibleStates()` expands
+the complete graph. A product above 10240 keeps the counted constructor.
 The live constants must match the complete 26.3 order and captured labels.
 BaseEntityBlock inherits the getter for this definition. Its route requires
 a linked hierarchy without a getter override.
@@ -461,8 +461,19 @@ a linked hierarchy without a getter override.
 A verified definition and its states are exact shims. The Java block holds
 its definition, which holds all canonical states (a lazy one, those handed
 out so far). Reverse owner fields keep
-the block alive from any state. This graph needs no session pin. The list
-is for reachability, with no modeled iteration or ordering promise.
+the block alive from any state. This graph needs no session pin.
+
+`StateDefinition.getPossibleStates()` on a verified definition answers its one
+`ImmutableList`, as the 26.3 method returns its `states` field. The states are
+in the game's order: properties sorted by name, each in the order of
+`getPossibleValues()`, the last one varying fastest. An eager definition has
+that list from the start. The first read of a lazy one encodes every state, at
+most 10240, keeping the objects already handed out, and then stores the
+complete list in place of the chain. The chain itself is never returned. If
+encoding fails, the chain stays and nothing is returned. A selected Mixin on
+`getPossibleStates` counts the constructor like one on `any`. Any other
+receiver, descriptor or surface keeps its count.
+
 `any()` returns the first combination in the captured value domains, even
 after `registerDefaultState`. Setters use the existing state model with
 validated Boolean, Integer or JVM enum operands. Unmodeled observations still count.
@@ -474,6 +485,19 @@ uses the allocation identity of the object actually read from the declaring
 field. A property with the same name or range cannot substitute for it.
 Invalid ranges, uncertain property equality and unmodeled property methods
 remain counted.
+
+`getValue(property)` on a verified state answers the value its row holds, for
+the exact property object of its definition. The game finds a property by `==`
+and returns an element of its `getPossibleValues()`, so the answer is that
+object: the live constant of a mod's enum or of DyeColor, the shim's static
+field for a game enum, `Boolean.TRUE` or `FALSE`, or an `Integer` inside its
+cache. The declared `Comparable` does not name a game enum, so that constant
+crosses as its own class, and a class or constant the shims lack stays counted.
+A property the definition does not hold stays counted too, even with the same
+name and domain: the game throws there with the text of the Java block.
+`getOptionalValue` and `getValueOrElse` are not answered. A selected Mixin on
+`getValue` or `getNullableValue`, or an unproved one on a property class,
+counts the constructor, so no state of that block exists to ask.
 
 The initial default is known for Block, BaseEntityBlock,
 HorizontalDirectionalBlock and AbstractChestBlock. Their constructors

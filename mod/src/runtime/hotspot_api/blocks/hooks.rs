@@ -114,6 +114,7 @@ impl BlockHooks {
             | "emptyNeighbors"
             | "initializeNeighbors"
             | "any"
+            | "getPossibleStates"
             | "getOwner"
             | "getBlock"
             | "valueIndex"
@@ -2896,6 +2897,40 @@ mod tests {
             let merged = format!("public Object {name}(Object p) {{ return null; }}");
             assert_eq!(graph_for(&merged), Some(true), "overwrite {name}");
         }
+    }
+
+    /// The bridge answers `getPossibleStates` from the stored graph, so a
+    /// handler or merged body that returns another list must count the block.
+    #[test]
+    fn verified_block_possible_states_mixins_count() {
+        let graph_for = |body: &str| -> Option<bool> {
+            let mut session = probe_session("StateDefinition", body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let inject = |name: &str| {
+            format!(
+                "@Inject(method = \"{name}\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 private void h(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Object> cir) {{\n\
+                   cir.setReturnValue(null);\n\
+                 }}"
+            )
+        };
+        // The control: the same handler on a method no answer reads.
+        let Some(control) = graph_for(&inject("getProperties")) else {
+            return;
+        };
+        assert!(!control);
+        assert_eq!(graph_for(&inject("getPossibleStates")), Some(true));
+        assert_eq!(
+            graph_for("public Object getPossibleStates() { return null; }"),
+            Some(true)
+        );
     }
 
     /// w1220 P3 follow-up: `BlockState.is` is `TypedInstance.is`, a default

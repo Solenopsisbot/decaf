@@ -17,10 +17,10 @@
 //! options that switch the Mixins off give vanilla), so nothing here asks for a config value.
 //!
 //! One answer does differ: with ferritecore, `getValue` and its relatives return a new `Integer`
-//! per call above 127, where vanilla returns one object. The host answers `getValue` only for the
-//! captured `BlockStateProperties`, whose largest integer is 25, inside `Integer`'s cache. A
-//! `getValue` answer for any other integer property must keep counting above 127 while
-//! ferritecore is selected (`captured_integers_stay_inside_the_integer_cache` pins this).
+//! per call above 127, where vanilla returns one object. The host answers `getValue` for the
+//! captured `BlockStateProperties` and for properties a mod created with a maximum of 25 at most,
+//! all inside `Integer`'s cache. `StdHost::state_value` answers no integer outside it, whether
+//! ferritecore is selected or not (`captured_integers_stay_inside_the_integer_cache`).
 //!
 //! ModernFix's `PropertyMixin` was compared apart from that oracle: real sponge-mixin wove it into the
 //! real `Property`, and its equality, hash codes and synthetic definitions were vanilla's. The state
@@ -3207,8 +3207,8 @@ mod tests {
     }
 
     /// ferritecore returns a new `Integer` from `getValue` above 127, vanilla always the same one.
-    /// The host's `getValue` family answers for captured properties only, all inside `Integer`'s
-    /// cache, so no answer depends on which of the two ran. A property a mod created gets none.
+    /// Every integer property the host answers `getValue` for is inside `Integer`'s cache, so no
+    /// answer depends on which of the two ran. The text model has no field for a created one.
     #[test]
     fn captured_integers_stay_inside_the_integer_cache() {
         let mut integers = 0;
@@ -3229,7 +3229,7 @@ mod tests {
         let created = Value::Host(crate::runtime::HostRef::new(crate::runtime::HostKind::JvmProperty, "1"));
         assert_eq!(StdHost::property_field(&created), None);
 
-        // Neither `getValue` nor its relatives are answered by `jvm_block_call` on a state graph.
+        // On a state graph `jvm_block_call` answers `getValue` alone, not its relatives.
         let mut host = StdHost::new();
         let owner = "demo/Age#02";
         let block_ref = crate::runtime::HostRef::new(crate::runtime::HostKind::JarObject, owner);
@@ -3267,26 +3267,30 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        for (name, desc, args) in [
+        for (name, desc, args, answer) in [
             (
                 "getValue",
                 "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;",
                 vec![rot.clone()],
+                Some(Value::Boxed(crate::runtime::Boxed::Integer(0))),
             ),
             (
                 "getNullableValue",
                 "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;",
                 vec![rot.clone()],
+                None,
             ),
             (
                 "getOptionalValue",
                 "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/util/Optional;",
                 vec![rot.clone()],
+                None,
             ),
             (
                 "getValueOrElse",
                 "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Comparable;",
                 vec![rot.clone(), Value::Boxed(crate::runtime::Boxed::Integer(0))],
+                None,
             ),
         ] {
             let call = MethodRef {
@@ -3296,7 +3300,7 @@ mod tests {
             };
             assert_eq!(
                 host.jvm_block_call(&call, &state, &args).unwrap(),
-                None,
+                answer,
                 "{name}"
             );
         }

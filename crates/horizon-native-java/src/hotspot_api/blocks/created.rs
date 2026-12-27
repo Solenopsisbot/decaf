@@ -9,6 +9,9 @@ const ENUM: &str = "net/minecraft/world/level/block/state/properties/EnumPropert
 
 const BOOL: &str = "net/minecraft/world/level/block/state/properties/BooleanProperty";
 const INT: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
+/// `StateHolder.getValue(Property)`.
+pub(super) const GET: &str =
+    "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;";
 
 pub(crate) struct Created {
     pub(super) name: String,
@@ -16,9 +19,10 @@ pub(crate) struct Created {
     pub(super) values: Vec<String>,
     pub(crate) session: u64,
     pub(super) dye: bool,
-    // For live mod and DyeColor enum domains. One origin per serialized name in the
-    // same order, without retaining Java objects or mutable class data.
-    constants: Vec<u64>,
+    // For live mod and DyeColor enum domains. One bridge handle per serialized name in
+    // the same order: its origin says which object it is. It keeps no Java object alive;
+    // the enum's own static fields do.
+    constants: Vec<HostRef>,
     // Existing JDK 25 serialization map for verified game constants.
     captured: Option<&'static str>,
 }
@@ -138,7 +142,7 @@ impl StdHost {
                 let index = created
                     .constants
                     .iter()
-                    .position(|origin| *origin == constant.origin())?;
+                    .position(|known| known.origin() == constant.origin())?;
                 created.values.get(index)?.clone()
             }
             _ => return None,
@@ -149,5 +153,52 @@ impl StdHost {
         let mut values = self.block_states.get(state.key())?.1.clone();
         values.insert(created.name.clone(), serialized);
         self.jvm_state(owner, values)
+    }
+
+    /// `StateHolder.getValue(property)` on a verified state of `owner`. 26.3
+    /// javap: `valueIndex` finds the property by `==` in `propertyKeys`, and
+    /// `getNullableValue` returns that slot of `propertyValues`, which holds an
+    /// element of the property's own `getPossibleValues()`.
+    ///
+    /// So only the exact property object of the definition is answered, with
+    /// the exact object of its domain: the live constant of a mod's enum or of
+    /// DyeColor, a game enum constant's marker, or a cached box. `None` for any
+    /// other property, even one of the same name and domain. The game throws
+    /// there with the text of the Java block, so the call stays counted.
+    pub(super) fn state_value(
+        &self,
+        owner: &str,
+        state: &HostRef,
+        property: &HostRef,
+    ) -> Option<Value> {
+        let created = property.created_property();
+        if created.is_none()
+            && (property.kind() != HostKind::BlockStateProperty || !property.canonical())
+        {
+            return None;
+        }
+        let (name, info) = self
+            .block_state_properties
+            .get(owner)?
+            .iter()
+            .find(|(_, info)| info.field == property.key())?;
+        let serialized = self.block_states.get(state.key())?.1.get(name)?;
+        let index = info.values.iter().position(|value| value == serialized)?;
+        if let Some(created) = created
+            && created.kind == "enum"
+            && created.captured.is_none()
+        {
+            return created.constants.get(index).cloned().map(Value::Host);
+        }
+        let field = created
+            .and_then(|created| created.captured)
+            .unwrap_or(property.key());
+        let value = vanilla_block_state_properties::property_value(field, &info.kind, serialized)?;
+        // Above `Integer`'s cache ferritecore boxes anew on every read and
+        // vanilla does not (`crate::graph_mixins`). No admitted domain gets there.
+        if matches!(value, Value::Boxed(Boxed::Integer(n)) if !(-128..=127).contains(&n)) {
+            return None;
+        }
+        Some(value)
     }
 }

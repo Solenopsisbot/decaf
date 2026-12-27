@@ -178,6 +178,28 @@ fn class_initialized(env: &JNIEnv, class: &JClass) -> Result<bool, Fail> {
     Ok(error == 0 && status & 4 != 0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many [`link_fault`] points still pass before one throws.
+    pub(super) static LINK_FAULT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Throw the armed `OutOfMemoryError` once.
+#[cfg(test)]
+fn link_fault(env: &mut JNIEnv) -> Result<(), Fail> {
+    match LINK_FAULT.take() {
+        Some(0) => {
+            env.throw_new("java/lang/OutOfMemoryError", "block state link")?;
+            Err(Fail::Jni)
+        }
+        left => {
+            LINK_FAULT.set(left.map(|left| left - 1));
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn state_handle(handle: &HostRef) -> bool {
     matches!(
         handle.kind(),
@@ -450,9 +472,25 @@ impl State {
         Ok(())
     }
 
+    /// The type an answered block call crosses as: the declared one, except
+    /// for a game enum constant from `getValue`. That is declared `Comparable`,
+    /// which does not say whose static field holds the constant. `None` when
+    /// the shims have no such constant, so the call must stay counted.
+    fn block_answer_type(&self, route: &Route, answer: &Value) -> Option<Arc<str>> {
+        let (true, Value::Ref(Some(marker))) = (route.member.name == "getValue", answer) else {
+            return Some(Arc::clone(&route.result));
+        };
+        let (class, name) = marker.strip_prefix("enum/")?.rsplit_once('/')?;
+        self.facts
+            .class(class)
+            .filter(|shim| shim.is_enum && shim.constants().any(|known| known == name))?;
+        Some(format!("L{class};").into())
+    }
+
     /// Leave unsupported uses on the usual counted path, including a
     /// String spelling an enum marker. Only the boxed route sees the JVM
-    /// object that proves an enum operand really is one.
+    /// object that proves an enum operand really is one. An answer comes
+    /// with the type it crosses as ([`Self::block_answer_type`]).
     pub(super) fn block_answer(
         &mut self,
         env: &mut JNIEnv,
@@ -460,7 +498,7 @@ impl State {
         receiver: Option<&Value>,
         raw: Option<&JObjectArray>,
         args: &[Value],
-    ) -> Result<Option<Value>, Fail> {
+    ) -> Result<Option<(Value, Arc<str>)>, Fail> {
         let Some(value @ Value::Host(handle)) = receiver else {
             return Ok(None);
         };
@@ -498,7 +536,7 @@ impl State {
             self.count_block_call(&route.member)?;
             // A counted void call publishes no default. Every observation
             // of this owner's default stays on the refusal path.
-            return Ok(Some(Value::Void));
+            return Ok(Some((Value::Void, Arc::clone(&route.result))));
         }
         if typed
             && (matches!(args, [_, Value::Ref(Some(_))])
@@ -516,8 +554,11 @@ impl State {
             .jvm_block_call(&route.member, value, args)
             .map_err(native_fail)?
         {
+            let Some(ty) = self.block_answer_type(route, &answer) else {
+                return Ok(None);
+            };
             self.backend.host_calls += 1;
-            return Ok(Some(answer));
+            return Ok(Some((answer, ty)));
         }
         if route.member.name == "registerDefaultState" {
             // The ordinary route takes it from here; whatever it stores is
@@ -525,6 +566,104 @@ impl State {
             self.backend.host().forget_default(value);
         }
         Ok(None)
+    }
+
+    /// `StateDefinition.getPossibleStates()` on a verified definition, with
+    /// the same gates as [`Self::block_answer`]. Counts the answered call and
+    /// leaves the list to [`Self::possible_states`], which may be retried.
+    /// `None` keeps the ordinary counted path.
+    pub(super) fn possible_states_call<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: &[Value],
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let Some(definition) = receiver else {
+            return Ok(None);
+        };
+        if route.kind != RouteKind::Virtual
+            || route.is_constructor
+            || route.member.name != "getPossibleStates"
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || self
+                .backend
+                .host()
+                .jvm_possible_states_call(&route.member, definition, args)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let recv = env.new_local_ref(recv)?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::PossibleStates(definition.clone(), recv)))
+    }
+
+    /// The definition's one `states` list: every state, in the game's order.
+    ///
+    /// An eager graph stored it when it was built. A lazy definition stores a
+    /// chain of the states handed out so far, which is Decaf's own and never
+    /// leaves here. Its first read encodes every state the ordinary way, so
+    /// one handed out before is the same object, and then puts the complete
+    /// list in the chain's place. That list keeps every state alive as the
+    /// chain did, and with all of them live nothing links another cell.
+    ///
+    /// The field changes only after the last state exists. A failure on the
+    /// way leaves a valid chain, and a retry continues from it.
+    pub(super) fn possible_states<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        definition: &Value,
+        recv: &JObject,
+    ) -> Result<JObject<'l>, Fail> {
+        let Value::Host(handle) = definition else {
+            return Err(Fail::Refuse("untyped block definition".into()));
+        };
+        self.require_initialized(LIST)?;
+        let Some(count) = self.backend.host().jvm_state_count(handle) else {
+            return Err(Fail::Refuse("unverified block definition".into()));
+        };
+        let lazy = self.backend.host().jvm_lazy_block(handle).is_some();
+        let held = env.get_field(recv, "states", LIST_DESC)?.l()?;
+        if held.is_null() {
+            return Err(Fail::Refuse("block definition without states".into()));
+        }
+        // A chain cell has no or two elements, and a lazy definition has more
+        // states than the eager bound: a full-size list is the complete one.
+        if env.call_method(&held, "size", "()I", &[])?.i()? as usize == count {
+            return Ok(held);
+        }
+        env.delete_local_ref(held)?;
+        if !lazy {
+            return Err(Fail::Refuse("incomplete block state list".into()));
+        }
+        let objects = env.new_object_array(count as i32, STATE, JObject::null())?;
+        for index in 0..count {
+            // Encoding a state makes several local references.
+            env.with_local_frame(32, |env| -> Result<(), Fail> {
+                let state = self
+                    .backend
+                    .host()
+                    .jvm_possible_state(handle, index)
+                    .ok_or_else(|| Fail::Refuse("incomplete block state list".into()))?;
+                let object = self.encode_value(env, state, STATE_DESC)?;
+                env.set_object_array_element(&objects, index as i32, &object)?;
+                Ok(())
+            })?;
+        }
+        let list = env
+            .call_static_method(
+                LIST,
+                "copyOf",
+                "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;",
+                &[JValue::Object(&objects)],
+            )?
+            .l()?;
+        env.set_field(recv, "states", LIST_DESC, JValue::Object(&list))?;
+        env.delete_local_ref(objects)?;
+        Ok(list)
     }
 
     /// Hand the state back before any class initializer can run, then
@@ -573,29 +712,58 @@ impl State {
         {
             return Err(Fail::Refuse("block definition already bound".into()));
         }
+        let mut made = Vec::with_capacity(states.len() + 1);
+        let linked = self.link_block_graph(
+            env,
+            (&owner, field),
+            requested,
+            ty,
+            (definition, states),
+            &mut made,
+        );
+        if linked.is_err() {
+            for id in made {
+                self.forget_handle(id);
+            }
+        }
+        linked
+    }
+
+    /// Build the whole graph, then bind it to the block with the last write.
+    /// Nothing after that write can fail, so on any error the block holds no
+    /// part of the graph and the caller gives up the handles in `made`: the
+    /// ones this attempt registered, never one that was live before it.
+    fn link_block_graph<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        (owner, field): (&JObject, JFieldID),
+        requested: &Value,
+        ty: &str,
+        (definition, states): (Value, Vec<Value>),
+        made: &mut Vec<i64>,
+    ) -> Result<JObject<'l>, Fail> {
         let requested_type = ty
             .strip_prefix('L')
             .and_then(|s| s.strip_suffix(';'))
             .unwrap_or(ty);
-        let def = self.encode_single(env, definition.clone(), DEF_DESC, true, None)?;
-        env.set_field(&def, "owner", "Ljava/lang/Object;", JValue::Object(&owner))?;
+        let def = self.encode_graph_object(env, &definition, DEF_DESC, made)?;
+        env.set_field(&def, "owner", "Ljava/lang/Object;", JValue::Object(owner))?;
         let objects = env.new_object_array(states.len() as i32, STATE, JObject::null())?;
         let mut result = if requested == &definition {
             Some(env.new_local_ref(&def)?)
         } else {
             None
         };
-        for (i, state) in states.into_iter().enumerate() {
-            let wanted = requested == &state;
-            let object = self.encode_single(env, state, STATE_DESC, true, None)?;
+        for (i, state) in states.iter().enumerate() {
+            let object = self.encode_graph_object(env, state, STATE_DESC, made)?;
             env.set_field(
                 &object,
                 "owner",
                 "Ljava/lang/Object;",
-                JValue::Object(&owner),
+                JValue::Object(owner),
             )?;
             env.set_object_array_element(&objects, i as i32, &object)?;
-            if wanted {
+            if requested == state {
                 result = Some(object)
             } else {
                 env.delete_local_ref(object)?
@@ -605,22 +773,33 @@ impl State {
         if !self.is_instance_of(env, &result, requested_type)? {
             return Err(Fail::Refuse(format!("block state does not implement {ty}")));
         }
-        let list = env
-            .call_static_method(
-                LIST,
-                "copyOf",
-                "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;",
-                &[JValue::Object(&objects)],
-            )?
-            .l()?;
-        env.set_field(
-            &def,
-            "states",
-            "Lcom/google/common/collect/ImmutableList;",
-            JValue::Object(&list),
-        )?;
-        env.set_field_unchecked(&owner, field, JValue::Object(&def))?;
+        Self::set_states(env, &def, &objects)?;
+        env.set_field_unchecked(owner, field, JValue::Object(&def))?;
         Ok(result)
+    }
+
+    /// Encode one object of an eager graph. A handle it registers goes in `made`,
+    /// also when a later step of the encoding fails.
+    fn encode_graph_object<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        value: &Value,
+        ty: &str,
+        made: &mut Vec<i64>,
+    ) -> Result<JObject<'l>, Fail> {
+        #[cfg(test)]
+        link_fault(env)?;
+        let before = self.handles.id(value);
+        let encoded = self.encode_single(env, value.clone(), ty, true, None);
+        if let Some(id) = self.handles.id(value)
+            && before != Some(id)
+        {
+            made.push(id);
+        }
+        let object = encoded?;
+        #[cfg(test)]
+        link_fault(env)?;
+        Ok(object)
     }
 
     /// A definition above the eager bound: materialize it with no states,
@@ -630,6 +809,11 @@ impl State {
     /// -> every state handed out, and each of them -> block. A state object
     /// therefore lives as long as its block, and `encode_single` finds it
     /// again by its handle, so a repeated read is the same reference.
+    ///
+    /// That lookup comes before this function and proves no link, so a handle
+    /// may outlive this call only on a linked object. Every step that can throw
+    /// comes before the one field write that links, and a failed link gives the
+    /// new handle up: the next read makes a new object.
     fn encode_lazy_state<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -659,11 +843,11 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited block state shim hierarchy".into()));
             }
-            let def = self.encode_single(env, definition, DEF_DESC, true, None)?;
-            env.set_field(&def, "owner", "Ljava/lang/Object;", JValue::Object(&owner))?;
-            let none = env.new_object_array(0, "java/lang/Object", JObject::null())?;
-            Self::set_states(env, &def, &none)?;
-            env.set_field_unchecked(&owner, field, JValue::Object(&def))?;
+            let def = self.encode_single(env, definition.clone(), DEF_DESC, true, None)?;
+            if let Err(fail) = Self::link_lazy_definition(env, &owner, field, &def) {
+                self.forget_unlinked(&definition);
+                return Err(fail);
+            }
             def
         } else {
             let live = match self.handles.id(&definition) {
@@ -684,17 +868,11 @@ impl State {
                 return Err(Fail::Refuse("block definition without states".into()));
             }
             let object = self.encode_single(env, requested.clone(), STATE_DESC, true, None)?;
-            env.set_field(
-                &object,
-                "owner",
-                "Ljava/lang/Object;",
-                JValue::Object(&owner),
-            )?;
-            let cell = env.new_object_array(2, "java/lang/Object", JObject::null())?;
-            env.set_object_array_element(&cell, 0, &object)?;
-            env.set_object_array_element(&cell, 1, &previous)?;
+            if let Err(fail) = Self::link_lazy_state(env, &owner, &def, &previous, &object) {
+                self.forget_unlinked(requested);
+                return Err(fail);
+            }
             env.delete_local_ref(previous)?;
-            Self::set_states(env, &def, &cell)?;
             env.delete_local_ref(def)?;
             object
         };
@@ -709,12 +887,69 @@ impl State {
         Ok(result)
     }
 
-    /// `definition.states = ImmutableList.copyOf(items)`.
+    /// Give a new definition its owner and no states, then bind it to the block.
+    fn link_lazy_definition(
+        env: &mut JNIEnv,
+        owner: &JObject,
+        field: JFieldID,
+        definition: &JObject,
+    ) -> Result<(), Fail> {
+        #[cfg(test)]
+        link_fault(env)?;
+        env.set_field(
+            definition,
+            "owner",
+            "Ljava/lang/Object;",
+            JValue::Object(owner),
+        )?;
+        let none = env.new_object_array(0, "java/lang/Object", JObject::null())?;
+        Self::set_states(env, definition, &none)?;
+        env.set_field_unchecked(owner, field, JValue::Object(definition))?;
+        Ok(())
+    }
+
+    /// Give a new state its owner, then put it at the head of the definition's chain.
+    fn link_lazy_state(
+        env: &mut JNIEnv,
+        owner: &JObject,
+        definition: &JObject,
+        previous: &JObject,
+        state: &JObject,
+    ) -> Result<(), Fail> {
+        #[cfg(test)]
+        link_fault(env)?;
+        env.set_field(state, "owner", "Ljava/lang/Object;", JValue::Object(owner))?;
+        let cell = env.new_object_array(2, "java/lang/Object", JObject::null())?;
+        env.set_object_array_element(&cell, 0, state)?;
+        env.set_object_array_element(&cell, 1, previous)?;
+        Self::set_states(env, definition, &cell)
+    }
+
+    /// Give up the handle of an object no block reached. No JNI call, so a pending
+    /// Java exception stays as it is. Java's later release of the dead object
+    /// names this handle's ID, which a new object for `value` does not have.
+    pub(super) fn forget_unlinked(&mut self, value: &Value) {
+        if let Some(id) = self.handles.id(value) {
+            self.forget_handle(id);
+        }
+    }
+
+    fn forget_handle(&mut self, id: i64) {
+        if let Some(value) = self.handles.remove(id) {
+            self.release_handle_value(id, &value);
+            self.handle_released(id);
+        }
+    }
+
+    /// `definition.states = ImmutableList.copyOf(items)`. The store is the last
+    /// step, and nothing after it can fail.
     fn set_states(
         env: &mut JNIEnv,
         definition: &JObject,
         items: &JObjectArray,
     ) -> Result<(), Fail> {
+        #[cfg(test)]
+        link_fault(env)?;
         let list = env
             .call_static_method(
                 LIST,
@@ -723,6 +958,8 @@ impl State {
                 &[JValue::Object(items)],
             )?
             .l()?;
+        #[cfg(test)]
+        link_fault(env)?;
         env.set_field(definition, "states", LIST_DESC, JValue::Object(&list))?;
         env.delete_local_ref(list)?;
         Ok(())

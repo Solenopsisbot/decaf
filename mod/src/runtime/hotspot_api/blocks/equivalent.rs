@@ -14,11 +14,12 @@ use super::StdHost;
 /// Whether `mixin` (internal name), as this launch applies it to `target`, is proved to
 /// leave the state graph as vanilla 26.3 builds and answers it: the set of states and
 /// their order, `getOwner`, `any`, the default state, `getBlock`, `hasProperty`,
-/// `setValue` and `trySetValue`. False for a Mixin, version or helper class the proof
-/// does not know.
+/// `setValue`, `trySetValue`, and `getValue` of anything but an `Integer` above 127.
+/// False for a Mixin, version or helper class the proof does not know.
 ///
-/// Only [`super::hooks`]' graph rule may ask. `getValue` is not covered (ferritecore
-/// boxes an `Integer` above 127 anew on every read, vanilla keeps one box), nor `isAir`.
+/// Only [`super::hooks`]' graph rule may ask. ferritecore boxes an `Integer` above 127 anew
+/// on every `getValue`, vanilla keeps one box, so `StdHost::state_value` answers none of
+/// those. `isAir` is not covered.
 pub(super) fn proven(host: &StdHost, target: &str, mixin: &str) -> bool {
     host.graph_mixin_proven(target, mixin)
 }

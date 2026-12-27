@@ -7407,10 +7407,16 @@ impl State {
         if let Some(answer) = self.created_property(env, &route, recv, raw_arguments, &args)? {
             return Ok(Produced::Value(answer, Arc::clone(&route.result)));
         }
+        if let Some(states) =
+            self.possible_states_call(env, &route, receiver.as_ref(), recv, &args)?
+        {
+            return Ok(states);
+        }
         if let Some(answer) =
             self.block_answer(env, &route, receiver.as_ref(), raw_arguments, &args)?
         {
-            return Ok(Produced::Value(answer, Arc::clone(&route.result)));
+            let (answer, ty) = answer;
+            return Ok(Produced::Value(answer, ty));
         }
         let constructor = if route.is_constructor
             && hotspot_api::blocks::declaration_constructor(&route.member, &args)
@@ -8937,6 +8943,8 @@ pub(crate) enum Produced<'l> {
     Imc(ImcRead<'l>),
     /// Read a verified enum with the session released.
     EnumProperty(block_states::EnumProperty<'l>),
+    /// `StateDefinition.getPossibleStates()`: a verified definition and its Java object.
+    PossibleStates(Value, JObject<'l>),
     BlockRecord(block_records::Read),
     Equipment(equipment::Call<'l>),
     /// JVM-owned item values (`item_values.rs`), run with the state released.
@@ -10228,6 +10236,17 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::GlobalObject(obj)) => return obj.into_raw(),
+            Ok(Produced::PossibleStates(definition, recv)) => {
+                return match retrying(env, |state, env| {
+                    state.possible_states(env, &definition, &recv)
+                }) {
+                    Ok(list) => list.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
             Ok(Produced::StreamLeaf(answer, ty, leaf)) => {
                 return match retrying(env, |state, env| {
                     let object = state.encode_value(env, answer.clone(), &ty)?;

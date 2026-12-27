@@ -1002,6 +1002,421 @@ mod tests {
             .collect()
     }
 
+    const BLOCK_STATES: &str = "Lcom/google/common/collect/ImmutableList;";
+
+    /// The `link_fault` points of one lazy link, in order: before the owner is set,
+    /// before the list is copied, and before the copy is stored.
+    const LINK_STEPS: usize = 3;
+
+    /// `object.name`, a reference field.
+    fn reference_field<'l>(
+        env: &mut JNIEnv<'l>,
+        object: &JObject,
+        name: &str,
+        ty: &str,
+    ) -> Result<JObject<'l>, String> {
+        env.get_field(object, name, ty)
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+    }
+
+    /// Encode `value` with the link's throwing point `step` armed. It must fail with
+    /// the Java exception pending and keep no handle, although the abandoned object
+    /// is still live: its local reference stays in this frame.
+    fn fail_link(env: &mut JNIEnv, value: &Value, ty: &str, step: usize) {
+        use super::super::block_states::LINK_FAULT;
+        LINK_FAULT.set(Some(step));
+        with(|state| {
+            let failed = state.encode_value(env, value.clone(), ty);
+            assert!(matches!(failed, Err(Fail::Jni)), "step {step}: {failed:?}");
+            assert_eq!(LINK_FAULT.take(), None, "step {step} did not throw");
+            assert!(env.exception_check().unwrap(), "step {step}");
+            env.exception_clear().unwrap();
+            assert_eq!(state.handles.id(value), None, "step {step}");
+        });
+    }
+
+    /// A state whose link throws is not the answer of the next read. That read makes a
+    /// new object with its owner set, held by the definition's chain.
+    fn failed_lazy_links_leave_no_handle(env: &mut JNIEnv, block: &JObject) -> Result<(), String> {
+        use horizon_native_java::Boxed;
+        use horizon_native_java::hotspot_api::blocks::{DEFINITION, STATE};
+        let package = "net/minecraft/world/level/block/state";
+        let state_desc = format!("L{STATE};");
+        let property_desc = format!("L{};", super::super::BOOLEAN_PROPERTY);
+        let def = reference_field(env, block, "stateDefinition", &format!("L{DEFINITION};"))?;
+        for step in 0..LINK_STEPS {
+            let property = env
+                .get_static_field(
+                    "fixture/blocks/FactoryBlock$Large",
+                    format!("B{step}"),
+                    &property_desc,
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            // `any()` with one flag cleared: a state nothing has named yet.
+            let value = with(|state| {
+                let definition = state
+                    .decode_value(env, &def, &format!("L{DEFINITION};"))
+                    .unwrap();
+                let property = state.decode_value(env, &property, &property_desc).unwrap();
+                let host = state.backend.host();
+                let any = route(
+                    DEFINITION,
+                    "any",
+                    &format!("()L{package}/StateHolder;"),
+                    RouteKind::Virtual,
+                );
+                let first = host
+                    .jvm_block_call(&any.member, &definition, &[])
+                    .unwrap()
+                    .expect("first state");
+                let set = route(
+                    STATE,
+                    "setValue",
+                    &format!(
+                        "(L{package}/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;"
+                    ),
+                    RouteKind::Virtual,
+                );
+                let cleared = Value::Boxed(Boxed::Boolean(false));
+                let value = host
+                    .jvm_block_call(&set.member, &first, &[property, cleared])
+                    .unwrap()
+                    .expect("changed state");
+                assert_eq!(state.handles.id(&value), None, "state already named");
+                value
+            });
+            let before = reference_field(env, &def, "states", BLOCK_STATES)?;
+            fail_link(env, &value, &state_desc, step);
+            let after = reference_field(env, &def, "states", BLOCK_STATES)?;
+            assert!(env.is_same_object(&before, &after).unwrap(), "step {step}");
+
+            let made = with(|state| state.encode_value(env, value.clone(), &state_desc).unwrap());
+            let owner = reference_field(env, &made, "owner", "Ljava/lang/Object;")?;
+            assert!(env.is_same_object(&owner, block).unwrap(), "step {step}");
+            let cell = reference_field(env, &def, "states", BLOCK_STATES)?;
+            for (index, want) in [(0, &made), (1, &before)] {
+                let item = env
+                    .call_method(&cell, "get", "(I)Ljava/lang/Object;", &[JValue::Int(index)])
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&item, want).unwrap(), "step {step}");
+            }
+            let again = with(|state| state.encode_value(env, value, &state_desc).unwrap());
+            assert!(env.is_same_object(&again, &made).unwrap(), "step {step}");
+        }
+        Ok(())
+    }
+
+    /// The same for the definition, which the block's own field holds.
+    fn failed_lazy_definitions_leave_no_handle(
+        env: &mut JNIEnv,
+        block: &JObject,
+    ) -> Result<(), String> {
+        use horizon_native_java::hotspot_api::blocks::DEFINITION;
+        let desc = format!("L{DEFINITION};");
+        let bound = reference_field(env, block, "stateDefinition", &desc)?;
+        let value = with(|state| state.decode_value(env, &bound, &desc).unwrap());
+        for step in 0..LINK_STEPS {
+            // Back to a block whose definition nothing has read.
+            with(|state| state.forget_unlinked(&value));
+            env.set_field(
+                block,
+                "stateDefinition",
+                &desc,
+                JValue::Object(&JObject::null()),
+            )
+            .map_err(|_| crate::java_error(env))?;
+            fail_link(env, &value, &desc, step);
+            let unbound = reference_field(env, block, "stateDefinition", &desc)?;
+            assert!(unbound.is_null(), "step {step}");
+
+            let made = with(|state| state.encode_value(env, value.clone(), &desc).unwrap());
+            let bound = reference_field(env, block, "stateDefinition", &desc)?;
+            assert!(env.is_same_object(&bound, &made).unwrap(), "step {step}");
+            let owner = reference_field(env, &made, "owner", "Ljava/lang/Object;")?;
+            assert!(env.is_same_object(&owner, block).unwrap(), "step {step}");
+            let states = reference_field(env, &made, "states", BLOCK_STATES)?;
+            assert!(!states.is_null(), "step {step}");
+            let size = env
+                .call_method(&states, "size", "()I", &[])
+                .and_then(|v| v.i())
+                .map_err(|_| crate::java_error(env))?;
+            assert_eq!(size, 0, "step {step}");
+        }
+        Ok(())
+    }
+
+    /// A new block whose eager definition nothing has read, and the values of its
+    /// graph: the definition, then every state. None of them has a handle.
+    fn unread_eager_block<'l>(
+        env: &mut JNIEnv<'l>,
+        class: &str,
+        builder: &JObject,
+    ) -> Result<(JObject<'l>, Vec<Value>), String> {
+        use horizon_native_java::hotspot_api::blocks::DEFINITION;
+        let props = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+        let owner = "net/minecraft/world/level/block/Block";
+        let block = env
+            .new_object(class, format!("(L{props};)V"), &[JValue::Object(builder)])
+            .map_err(|_| crate::java_error(env))?;
+        let graph = with(|state| {
+            let value = state
+                .decode_value(env, &block, &format!("L{owner};"))
+                .unwrap();
+            let get = route(
+                owner,
+                "getStateDefinition",
+                &format!("()L{DEFINITION};"),
+                RouteKind::Virtual,
+            );
+            let host = state.backend.host();
+            let read = host
+                .jvm_block_call(&get.member, &value, &[])
+                .unwrap()
+                .expect("verified definition");
+            let Value::Host(handle) = &read else {
+                panic!("typed definition")
+            };
+            let (_, definition, states) = host.jvm_block_graph(handle).expect("eager graph");
+            assert_eq!(definition, read);
+            let mut graph = vec![definition];
+            graph.extend(states);
+            graph
+        });
+        assert_unread(env, &block, &graph, "new block")?;
+        Ok((block, graph))
+    }
+
+    /// The block holds no definition, and no handle names any part of its graph.
+    fn assert_unread(
+        env: &mut JNIEnv,
+        block: &JObject,
+        graph: &[Value],
+        at: &str,
+    ) -> Result<(), String> {
+        use horizon_native_java::hotspot_api::blocks::DEFINITION;
+        let bound = reference_field(env, block, "stateDefinition", &format!("L{DEFINITION};"))?;
+        assert!(bound.is_null(), "{at}: partial graph on the block");
+        with(|state| {
+            for value in graph {
+                assert_eq!(state.handles.id(value), None, "{at}: {value:?}");
+            }
+            let left = state.handles.ids_where(|value| graph.contains(value));
+            assert!(left.is_empty(), "{at}: {left:?}");
+        });
+        Ok(())
+    }
+
+    /// The block holds the complete graph, and each value's handle names the object in it.
+    fn assert_linked(
+        env: &mut JNIEnv,
+        block: &JObject,
+        graph: &[Value],
+        at: &str,
+    ) -> Result<(), String> {
+        use horizon_native_java::hotspot_api::blocks::{DEFINITION, STATE};
+        let def_desc = format!("L{DEFINITION};");
+        let def = reference_field(env, block, "stateDefinition", &def_desc)?;
+        assert!(!def.is_null(), "{at}");
+        let states = reference_field(env, &def, "states", BLOCK_STATES)?;
+        let size = env
+            .call_method(&states, "size", "()I", &[])
+            .and_then(|v| v.i())
+            .map_err(|_| crate::java_error(env))?;
+        assert_eq!(size as usize, graph.len() - 1, "{at}");
+        for (index, value) in graph.iter().enumerate() {
+            let (held, desc) = if index == 0 {
+                (env.new_local_ref(&def).unwrap(), def_desc.clone())
+            } else {
+                let held = env
+                    .call_method(
+                        &states,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[JValue::Int(index as i32 - 1)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                (held, format!("L{STATE};"))
+            };
+            let owner = reference_field(env, &held, "owner", "Ljava/lang/Object;")?;
+            assert!(env.is_same_object(&owner, block).unwrap(), "{at}: {index}");
+            let read = with(|state| state.encode_value(env, value.clone(), &desc).unwrap());
+            assert!(env.is_same_object(&read, &held).unwrap(), "{at}: {index}");
+        }
+        Ok(())
+    }
+
+    /// An eager graph that fails at any step leaves the block unread, and the next read
+    /// builds one complete graph.
+    fn failed_eager_graphs_leave_no_handle(
+        env: &mut JNIEnv,
+        class: &str,
+        builder: &JObject,
+    ) -> Result<(), String> {
+        use super::super::block_states::LINK_FAULT;
+        use horizon_native_java::hotspot_api::blocks::{DEFINITION, STATE};
+        let def_desc = format!("L{DEFINITION};");
+        let state_desc = format!("L{STATE};");
+        let counts = || {
+            with(|state| {
+                (
+                    state.backend.host_calls,
+                    state.backend.host().unknown_host_call_count(),
+                )
+            })
+        };
+        for wants_definition in [true, false] {
+            let (block, graph) = unread_eager_block(env, class, builder)?;
+            let before = counts();
+            // Before and after each object is encoded, before the list is copied, and
+            // before the copy is stored.
+            let steps = 2 * graph.len() + 2;
+            let (value, desc) = if wants_definition {
+                (&graph[0], &def_desc)
+            } else {
+                (graph.last().unwrap(), &state_desc)
+            };
+            for step in 0..steps {
+                fail_link(env, value, desc, step);
+                assert_unread(env, &block, &graph, &format!("step {step}"))?;
+            }
+            // A refusal, with no Java exception.
+            with(|state| {
+                let refused = state.encode_value(env, value.clone(), "Ljava/lang/Runnable;");
+                assert!(
+                    matches!(&refused, Err(Fail::Refuse(why)) if why.contains("does not implement")),
+                    "{refused:?}"
+                );
+            });
+            assert!(!env.exception_check().unwrap());
+            assert_unread(env, &block, &graph, "refused type")?;
+            // The JVM's own error, thrown after every object was encoded.
+            with(|state| {
+                let failed = state.encode_value(env, value.clone(), "Lfixture/blocks/Missing;");
+                assert!(matches!(failed, Err(Fail::Jni)), "{failed:?}");
+            });
+            assert!(env.exception_check().unwrap());
+            env.exception_clear().unwrap();
+            assert_unread(env, &block, &graph, "missing type")?;
+
+            // Armed one past the last step: every step runs, and none throws.
+            LINK_FAULT.set(Some(steps));
+            let made = with(|state| state.encode_value(env, value.clone(), desc).unwrap());
+            assert_eq!(LINK_FAULT.take(), Some(0), "steps of one graph");
+            assert_linked(env, &block, &graph, "retry")?;
+            assert_eq!(counts(), before);
+            if wants_definition {
+                live_handles_survive_a_failed_graph(env, &block, &graph, &made, steps)?;
+            }
+        }
+        // Through the shim: the mod sees the error itself, and its next read succeeds.
+        let (block, graph) = unread_eager_block(env, class, builder)?;
+        let unknown = counts().1;
+        let block_class = "net/minecraft/world/level/block/Block";
+        let getter = format!("(L{block_class};)L{DEFINITION};");
+        LINK_FAULT.set(Some(graph.len()));
+        let thrown = env.call_static_method(
+            block_class,
+            "$decaf$get$stateDefinition",
+            &getter,
+            &[JValue::Object(&block)],
+        );
+        assert!(thrown.is_err());
+        assert_eq!(LINK_FAULT.take(), None);
+        let error = env.exception_occurred().unwrap();
+        env.exception_clear().unwrap();
+        assert!(
+            env.is_instance_of(&error, "java/lang/OutOfMemoryError")
+                .unwrap()
+        );
+        assert_unread(env, &block, &graph, "shim read")?;
+        env.call_static_method(
+            block_class,
+            "$decaf$get$stateDefinition",
+            &getter,
+            &[JValue::Object(&block)],
+        )
+        .map_err(|_| crate::java_error(env))?;
+        assert_linked(env, &block, &graph, "shim retry")?;
+        assert_eq!(counts().1, unknown);
+        Ok(())
+    }
+
+    /// Only the handles of the failed attempt go. `definition` keeps the states alive.
+    fn live_handles_survive_a_failed_graph(
+        env: &mut JNIEnv,
+        block: &JObject,
+        graph: &[Value],
+        definition: &JObject,
+        steps: usize,
+    ) -> Result<(), String> {
+        use horizon_native_java::hotspot_api::blocks::{DEFINITION, STATE};
+        let desc = format!("L{DEFINITION};");
+        let ids = |from: usize| {
+            with(|state| {
+                graph[from..]
+                    .iter()
+                    .map(|value| state.handles.id(value).expect("live handle"))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let states = ids(1);
+        // Not a state a game reaches: the definition alone has to be made again.
+        with(|state| state.forget_unlinked(&graph[0]));
+        env.set_field(
+            block,
+            "stateDefinition",
+            &desc,
+            JValue::Object(&JObject::null()),
+        )
+        .map_err(|_| crate::java_error(env))?;
+        fail_link(env, &graph[0], &desc, steps - 1);
+        assert_eq!(ids(1), states);
+        let again = with(|state| state.encode_value(env, graph[0].clone(), &desc).unwrap());
+        assert!(!env.is_same_object(&again, definition).unwrap());
+        assert_eq!(ids(1), states);
+        assert_linked(env, block, graph, "definition made again")?;
+        // The "already bound" refusal leaves the bound graph's handles alone.
+        with(|state| state.forget_unlinked(&graph[1]));
+        let others = ids(2);
+        with(|state| {
+            let refused = state.encode_value(env, graph[1].clone(), &format!("L{STATE};"));
+            assert!(
+                matches!(&refused, Err(Fail::Refuse(why)) if why.contains("already bound")),
+                "{refused:?}"
+            );
+            assert!(state.handles.id(&graph[0]).is_some());
+        });
+        assert_eq!(ids(2), others);
+        Ok(())
+    }
+
+    /// No JVM: a given-up handle answers no lookup, and Java's late release of the
+    /// dead object leaves the handle that replaced it.
+    #[test]
+    fn a_given_up_block_state_handle_is_not_found_again() {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default());
+        let value = Value::Host(HostRef::new(
+            HostKind::JvmBlockState,
+            "blockstate/demo/Block#01[lit=true]",
+        ));
+        let (first, second) = ((1 << 32) | 1, (1 << 32) | 2);
+        state.remember(first, value.clone(), false);
+        assert_eq!(state.handles.id(&value), Some(first));
+        state.forget_unlinked(&value);
+        assert_eq!(state.handles.id(&value), None);
+        assert!(state.handles.get(first).is_none());
+        // Nothing left to give up.
+        state.forget_unlinked(&value);
+        state.remember(second, value.clone(), false);
+        assert!(state.handles.remove(first).is_none());
+        assert_eq!(state.handles.id(&value), Some(second));
+        assert_eq!(state.unknown_count(), 0);
+    }
+
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn verified_custom_property_factory_graph() {
@@ -1142,6 +1557,16 @@ mod tests {
                     .map_err(|_| crate::java_error(env))?;
             }
             assert_eq!(held, 6);
+            failed_lazy_links_leave_no_handle(env, large.as_ref().unwrap())?;
+            // A second block, whose definition the helper materializes again.
+            let relinked = env
+                .new_object(
+                    format!("{sample}$Large"),
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env))?;
+            failed_lazy_definitions_leave_no_handle(env, &relinked)?;
             let child = env
                 .new_object(
                     format!("{sample}$Child"),
@@ -1159,6 +1584,17 @@ mod tests {
                 )
                 .map_err(|_| crate::java_error(env));
             assert!(terminal.is_ok(), "settled label graph: {terminal:?}");
+            // Eager and lazy lists: order, identity, and no chain cell in them.
+            // Before `arrays`, which renames one of Arrayed's properties.
+            let possible = env
+                .call_static_method(
+                    sample,
+                    "possibleStates",
+                    format!("(L{props};)V"),
+                    &[JValue::Object(&builder)],
+                )
+                .map_err(|_| crate::java_error(env));
+            assert!(possible.is_ok(), "possible states: {possible:?}");
             // VillagersPlus's alchemist table: elements of a static array.
             let arrays = env
                 .call_static_method(
@@ -1606,6 +2042,17 @@ mod tests {
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
             assert!(!env.is_same_object(&changed, &first).unwrap());
+            // A game enum property reads back the constant's own object.
+            let facing = env
+                .call_method(
+                    &changed,
+                    "getValue",
+                    format!("(L{package}/Property;)Ljava/lang/Comparable;"),
+                    &[JValue::Object(&loaded[0])],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&facing, &south).unwrap());
             let off = env
                 .get_static_field("java/lang/Boolean", "FALSE", "Ljava/lang/Boolean;")
                 .unwrap()
@@ -1661,6 +2108,21 @@ mod tests {
                     .unwrap(),
                 8
             );
+            // The exact call answers that field's list, once per call.
+            let calls = with(|state| state.backend.host_calls);
+            for _ in 0..2 {
+                let possible = env
+                    .call_method(
+                        &def,
+                        "getPossibleStates",
+                        "()Lcom/google/common/collect/ImmutableList;",
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&possible, &states).unwrap());
+            }
+            assert_eq!(with(|state| state.backend.host_calls), calls + 2);
             with(|state| {
                 let value = state
                     .decode_value(env, &dark, &format!("L{STATE};"))
@@ -1680,6 +2142,7 @@ mod tests {
                 ));
                 assert_eq!(state.backend.host().unknown_host_call_count(), 0);
             });
+            failed_eager_graphs_leave_no_handle(env, sample, &builder)?;
             let fake = env
                 .new_string("enum/net/minecraft/core/Direction/SOUTH")
                 .unwrap();
