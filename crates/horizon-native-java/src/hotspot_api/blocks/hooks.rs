@@ -71,7 +71,7 @@ impl BlockHooks {
         }
     }
 
-    fn selector(&mut self, raw: &str) {
+    fn selector(&mut self, target: &str, raw: &str) {
         // Only simple names and literal method descriptors. Qualified,
         // dynamic, wildcard, slice-like or remapped forms fail closed.
         let name = raw.split('(').next().unwrap_or_default();
@@ -130,6 +130,10 @@ impl BlockHooks {
             | "trySetValue"
             | "setValueInternal"
             | "lambda$createMultiPropertyStates$0" => self.graph = true,
+            // The bridge answers a verified state's `hashCode` as 26.3
+            // `StateHolder` does, with `Object.hashCode`. Only these classes
+            // decide it. A block's or a property's own is never answered.
+            "hashCode" if matches!(target, HOLDER | STATE_BASE | STATE) => self.graph = true,
             _ => {}
         }
     }
@@ -163,11 +167,13 @@ impl BlockHooks {
                 } else {
                     // Covers @Overwrite and unannotated methods merged by name,
                     // or by the name an `@Implements` prefix leaves.
-                    self.selector(&m.name);
+                    self.selector(target, &m.name);
                 }
                 for replaced in soft.selectors(&m.name, &m.descriptor) {
                     match replaced {
-                        mixin_handlers::Selector::Exact { name, .. } => self.selector(&name),
+                        mixin_handlers::Selector::Exact { name, .. } => {
+                            self.selector(target, &name)
+                        }
                         mixin_handlers::Selector::Unresolved(_) => self.graph = true,
                     }
                 }
@@ -203,7 +209,7 @@ impl BlockHooks {
                             )
                         });
                     } else {
-                        self.selector(name);
+                        self.selector(target, name);
                     }
                 }
             }
@@ -1268,6 +1274,10 @@ mod tests {
         (
             "net/minecraft/world/level/block/FenceBlock.java",
             "package net.minecraft.world.level.block; public class FenceBlock extends Block { public boolean connectsTo() { return false; } }",
+        ),
+        (
+            "net/minecraft/world/level/block/DoublePlantBlock.java",
+            "package net.minecraft.world.level.block; public class DoublePlantBlock extends Block { public boolean canSurvive() { return false; } }",
         ),
         (
             "net/minecraft/world/level/block/DirectionalBlock.java",
@@ -2537,6 +2547,7 @@ mod tests {
                 super::super::bases::DYED_CTOR,
                 1,
             ),
+            (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
         ] {
             let ctor = MethodRef {
                 owner: base.into(),
@@ -2613,6 +2624,63 @@ mod tests {
             assert_eq!(
                 super::super::inherited_fence(&*ctx.runtime.host, &mixed).is_some(),
                 kept
+            );
+        }
+    }
+
+    /// The forms of Axiom's `MixinDoublePlantBlock` (a constructor that only
+    /// throws) and SnowRealMagic's `DoublePlantBlockMixin` (a gameplay handler
+    /// reading the shadowed `HALF`) keep the block's definition. A
+    /// constructor with another body, or an added `HALF`, does not.
+    #[test]
+    fn verified_block_double_plant_mixins_are_judged_by_their_own_code() {
+        use super::super::bases;
+        for (head, body, graph, kept) in [
+            (
+                " extends Block",
+                "Probe() { throw new UnsupportedOperationException(); }",
+                false,
+                true,
+            ),
+            (
+                " extends Block",
+                "Probe() { throw new IllegalStateException(); }",
+                true,
+                true,
+            ),
+            (
+                "",
+                "@Shadow public static Object HALF;\n\
+                 @Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) { if (HALF == null) ci.hashCode(); }",
+                false,
+                true,
+            ),
+            ("", "private static Object HALF;", false, false),
+        ] {
+            let target = "net.minecraft.world.level.block.DoublePlantBlock";
+            let Some(mut session) = linked_session(target, head, body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: bases::DOUBLE_PLANT.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            let chain = [
+                "net/minecraft/world/level/block/VegetationBlock".to_owned(),
+                BLOCK_CLASS.to_owned(),
+            ];
+            let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
+            assert_eq!(hooks.graph, graph, "{body}");
+            let mixed = ctx.mixed_sources();
+            assert_eq!(!mixed(bases::DOUBLE_PLANT), kept, "{body}");
+            let base = bases::base(bases::DOUBLE_PLANT).unwrap();
+            assert_eq!(
+                bases::fields(&*ctx.runtime.host, &mixed, base).is_some(),
+                kept,
+                "{body}"
             );
         }
     }
@@ -2931,6 +2999,40 @@ mod tests {
             graph_for("public Object getPossibleStates() { return null; }"),
             Some(true)
         );
+    }
+
+    /// The bridge answers a verified state's `hashCode` with the object's
+    /// identity hash, so a handler or merged body on a state class that
+    /// returns another number must count the block. One on another class of
+    /// the graph changes no state's hash.
+    #[test]
+    fn verified_block_state_hash_mixins_count() {
+        let graph_for = |target: &str, body: &str| -> Option<bool> {
+            let mut session = probe_session(target, body)?;
+            let mut ctx = session.enter();
+            let ctor = MethodRef {
+                owner: BLOCK_CLASS.into(),
+                name: "<init>".into(),
+                descriptor: BLOCK_INIT.descriptor.into(),
+            };
+            Some(ctx.block_hooks(&ctor, &[]).unwrap().graph)
+        };
+        let inject = "@Inject(method = \"hashCode\", at = @At(\"HEAD\"), cancellable = true)\n\
+             private void h(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Integer> cir) {\n\
+               cir.setReturnValue(7);\n\
+             }";
+        let merged = "public int hashCode() { return 7; }";
+        // The control: the same members on a class whose hash is not a state's.
+        let Some(control) = graph_for("StateDefinition", inject) else {
+            return;
+        };
+        assert!(!control);
+        assert_eq!(graph_for("StateDefinition", merged), Some(false));
+        for target in ["StateHolder", "BlockBehaviour.BlockStateBase", "BlockState"] {
+            for body in [inject, merged] {
+                assert_eq!(graph_for(target, body), Some(true), "{target}: {body}");
+            }
+        }
     }
 
     /// w1220 P3 follow-up: `BlockState.is` is `TypedInstance.is`, a default

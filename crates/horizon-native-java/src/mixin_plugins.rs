@@ -662,6 +662,7 @@ impl NativeJar {
             if let Some(raw) = &launch.load_late {
                 seed.set_fabric_load_late(raw);
             }
+            // Nested session files too: the launch declared and checked every name.
             seed.seed_fabric_config_files(&launch.files)?;
         }
         let mut host = self

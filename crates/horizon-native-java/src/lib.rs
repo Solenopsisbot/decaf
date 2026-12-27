@@ -6670,37 +6670,30 @@ impl StdHost {
             .insert(FABRIC_LOAD_LATE.to_owned(), value.to_owned());
     }
 
-    /// Install the launcher's validated, flat config files in the virtual game directory.
+    /// Whether `name` can be a config file below the virtual config directory: at most 255
+    /// bytes of plain parts separated by single slashes. Every accepted name is its own
+    /// canonical spelling. Only a declared session file may have more than one part.
+    pub fn is_fabric_config_name(name: &str) -> bool {
+        name.len() <= 255
+            && name.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+    }
+
+    /// Install config files whose names the launcher already checked, the declared session
+    /// files among them, in the virtual game directory. This gives none of them the session
+    /// contract: an isolated planning host reads the same bytes under the ordinary rules.
     pub fn seed_fabric_config_files(
         &mut self,
         config: &BTreeMap<String, String>,
     ) -> Result<(), String> {
-        self.seed_fabric_files(config, &BTreeSet::new())
-    }
-
-    /// Opt in only by naming individual, supplied files. An omitted Fabric callback
-    /// may have changed its own copy, so this launch always reports a deviation.
-    /// No direct file or parent mark is removed and no host file is ever opened.
-    pub fn seed_fabric_files(
-        &mut self,
-        config: &BTreeMap<String, String>,
-        session: &BTreeSet<String>,
-    ) -> Result<(), String> {
-        if session.iter().any(|name| {
-            !config.contains_key(name)
-                || name.is_empty()
-                || name.len() > 255
-                || matches!(name.as_str(), "." | "..")
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        }) {
-            return Err("session configs require supplied plain file names".into());
-        }
         if config.is_empty() {
             return Ok(());
         }
-        let (paths, mut files, mut bytes, dirs) = self.persistent_io_state();
+        let (paths, mut files, mut bytes, mut dirs) = self.persistent_io_state();
         for (name, text) in config {
             let path = format!("/horizon/game/config/{name}");
             if self.io_file_unknown(&path)
@@ -6712,11 +6705,66 @@ impl StdHost {
                     "cannot seed occupied or unknown config file {name}"
                 ));
             }
+            if name.contains('/') {
+                let below = format!("{path}/");
+                let marked_below = self.io_paths.keys().any(|key| {
+                    key.strip_prefix("?unknown-file:")
+                        .or_else(|| key.strip_prefix("?unknown-path:"))
+                        .is_some_and(|marked| marked.starts_with(&below))
+                });
+                if !Self::is_fabric_config_name(name)
+                    || marked_below
+                    || self.query_resource(&path).is_some()
+                {
+                    return Err(format!(
+                        "cannot seed invalid, aliased or unknown config file {name}"
+                    ));
+                }
+                // A parent sorts before the names below it, so `files` already holds a
+                // conflicting file of this launch. The parents are recorded, as `mkdirs`
+                // records them, so deleting the last file does not remove its directory.
+                for (end, _) in name.match_indices('/') {
+                    let parent = format!("/horizon/game/config/{}", &name[..end]);
+                    if files.contains_key(&parent)
+                        || bytes.contains_key(&parent)
+                        || self.query_resource(&parent).is_some()
+                    {
+                        return Err(format!(
+                            "cannot seed config file {name} below the file {}",
+                            &name[..end]
+                        ));
+                    }
+                    dirs.insert(parent);
+                }
+            }
             bytes.insert(path.clone(), text.as_bytes().to_vec());
             files.insert(path, text.clone());
         }
         self.store_persistent_io_state(paths, files, bytes, dirs)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// Opt in only by naming individual, supplied files. An omitted Fabric callback
+    /// may have changed its own copy, so this launch always reports a deviation.
+    /// No direct file or parent mark is removed and no host file is ever opened.
+    pub fn seed_fabric_files(
+        &mut self,
+        config: &BTreeMap<String, String>,
+        session: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        if session
+            .iter()
+            .any(|name| !config.contains_key(name) || !Self::is_fabric_config_name(name))
+        {
+            return Err("session configs require supplied file names made of plain parts".into());
+        }
+        if config
+            .keys()
+            .any(|name| name.contains('/') && !session.contains(name))
+        {
+            return Err("only a declared session config may be in a subdirectory".into());
+        }
+        self.seed_fabric_config_files(config)?;
         if !session.is_empty() {
             self.session_config_files.extend(
                 session

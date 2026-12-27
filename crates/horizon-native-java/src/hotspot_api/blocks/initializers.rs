@@ -99,6 +99,7 @@ pub(super) fn bounded(e: &Effects) -> bool {
 /// Only a delegating super call (not copied by Mixin), then zero or more
 /// literal stores and a return. No handlers, branches, reads, calls or even
 /// arithmetic. The only possible receivers are this and the initializing class.
+/// A constructor that only throws ([`never_merged`]) also passes.
 pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
     let is_static = m.name == "<clinit>";
     if !file.meta.reparsable
@@ -133,6 +134,9 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
                 return None;
             }
         }
+        if never_merged(file, code) {
+            return Some(());
+        }
     }
     while code != [0xb1] {
         if !is_static {
@@ -160,6 +164,30 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// `throw new UnsupportedOperationException();` as everything after the super
+/// call: the constructor of Axiom's `special_place/MixinDoublePlantBlock`,
+/// which exists only so that the Mixin can extend `Block`. The throw never
+/// reaches the target. Sponge 0.8.7 (javap): `Constructor.getRange` sets the
+/// range's end only at a RETURN, `InsnRange.isValid` refuses an end of 0, and
+/// `MixinTargetContext.findInitialiser` then has no initialiser to merge.
+/// Never ask this of `<clinit>`, whose body is merged whole.
+fn never_merged(file: &ClassFile, mut code: &[u8]) -> bool {
+    const THROWN: &str = "java/lang/UnsupportedOperationException";
+    let mut check = || {
+        if crate::class_name(&file.pool, index(&mut code, 0xbb)?).ok()? != THROWN {
+            return None;
+        }
+        code = code.strip_prefix(&[0x59])?;
+        let init = &file.method_site(index(&mut code, 0xb7)?).ok()?.method;
+        (init.owner == THROWN
+            && init.name == "<init>"
+            && init.descriptor == "()V"
+            && code == [0xbf])
+        .then_some(())
+    };
+    check().is_some()
 }
 
 pub(super) fn pinned(class: &ClassFile, hash: &str) -> bool {
@@ -337,5 +365,63 @@ mod tests {
             let ctor = file.method("<init>", descriptor).unwrap();
             assert_eq!(constant(&file, ctor).is_some(), ok, "{class}");
         }
+    }
+
+    #[test]
+    fn a_constructor_that_only_throws_merges_nothing() {
+        let Some(classes) = javac_release(
+            "21",
+            "block-super-throw",
+            &[(
+                "demo/Probes.java",
+                r#"
+            package demo;
+            class Base { Base(Object a) {} }
+            class Throws extends Base {
+                Throws(Object a){ super(a); throw new UnsupportedOperationException(); }
+            }
+            class Message extends Base {
+                Message(Object a){ super(a); throw new UnsupportedOperationException("x"); }
+            }
+            class Other extends Base {
+                Other(Object a){ super(a); throw new IllegalStateException(); }
+            }
+            class Stores extends Base {
+                Object owner;
+                Stores(Object a){ super(a); owner = null; throw new UnsupportedOperationException(); }
+            }
+            class Branches extends Base {
+                Branches(Object a){ super(a); if (a == null) throw new UnsupportedOperationException(); }
+            }
+            class Catches extends Base {
+                Catches(Object a){
+                    super(a);
+                    try { throw new UnsupportedOperationException(); } catch (RuntimeException e) {}
+                }
+            }
+            class Static {
+                static { if (true) throw new UnsupportedOperationException(); }
+            }
+        "#,
+            )],
+        ) else {
+            return;
+        };
+        for (class, ok) in [
+            ("Throws", true),
+            ("Message", false),
+            ("Other", false),
+            ("Stores", false),
+            ("Branches", false),
+            ("Catches", false),
+        ] {
+            let file = ClassFile::parse(&classes[&format!("demo/{class}")]).unwrap();
+            let ctor = file.method("<init>", "(Ljava/lang/Object;)V").unwrap();
+            assert_eq!(constant(&file, ctor).is_some(), ok, "{class}");
+        }
+        // Mixin merges a static initializer whole: its throw would run.
+        let file = ClassFile::parse(&classes["demo/Static"]).unwrap();
+        let clinit = file.method("<clinit>", "()V").unwrap();
+        assert!(constant(&file, clinit).is_none());
     }
 }

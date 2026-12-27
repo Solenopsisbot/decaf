@@ -568,6 +568,50 @@ impl State {
         Ok(None)
     }
 
+    /// `BlockState.hashCode()` on a verified state, with the same gates as
+    /// [`Self::block_answer`]. 26.3 javap: `StateHolder.hashCode` is
+    /// `Object.hashCode` and no subclass overrides it, so the answer is the
+    /// identity hash of the receiver itself.
+    ///
+    /// It needs no session pin, unlike [`Self::carrier_identity_hash`]. The
+    /// receiver holds its block, and the block holds every state it handed
+    /// out, so while anything can still reach the state its handle names this
+    /// one object. `None` keeps the ordinary counted path.
+    pub(super) fn state_identity_hash(
+        &mut self,
+        env: &mut JNIEnv,
+        route: &Route,
+        receiver: Option<&Value>,
+        recv: &JObject,
+        args: &[Value],
+    ) -> Result<Option<i32>, Fail> {
+        let Some(state) = receiver else {
+            return Ok(None);
+        };
+        if route.kind != RouteKind::Virtual
+            || route.is_constructor
+            || route.member.name != "hashCode"
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self
+                .backend
+                .host()
+                .jvm_state_hash_call(&route.member, state, args)
+        {
+            return Ok(None);
+        }
+        let hash = env
+            .call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(recv)],
+            )?
+            .i()?;
+        self.backend.host_calls += 1;
+        Ok(Some(hash))
+    }
+
     /// `StateDefinition.getPossibleStates()` on a verified definition, with
     /// the same gates as [`Self::block_answer`]. Counts the answered call and
     /// leaves the list to [`Self::possible_states`], which may be retried.

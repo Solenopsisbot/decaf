@@ -5595,6 +5595,13 @@ impl State {
                 return Ok(obj);
             }
         }
+        for id in self.handles.unproven_equals(&value) {
+            if !self.object_for(env, id)?.is_null() {
+                return Err(Fail::Refuse(format!(
+                    "unresolved host identity for {value:?}"
+                )));
+            }
+        }
         if java_allocated(&value) {
             return Err(Fail::Refuse("Java-origin object is no longer live".into()));
         }
@@ -7365,6 +7372,9 @@ impl State {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         if let Some(hash) = self.carrier_identity_hash(env, &route, receiver.as_ref(), recv)? {
+            return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
+        }
+        if let Some(hash) = self.state_identity_hash(env, &route, receiver.as_ref(), recv, &args)? {
             return Ok(Produced::Value(Value::Int(hash), Arc::clone(&route.result)));
         }
         if route.member.owner == FILE_TO_ID && route.member.name == "json" {

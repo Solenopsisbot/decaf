@@ -472,7 +472,8 @@ marked unknown in the default model, so calls on them are counted. See
    A counted `Files` call taints a `--fabric-session-config` file only where it could have
    changed it. `copy(Path, Path, ..)` names its target, never its source. `createTempFile` in a
    directory with an empty attribute array creates a new name there, so it taints only the
-   declared files of that directory that the model does not hold. Both need exact default
+   declared files of that directory that the model does not hold, and those further down
+   whose directory there is missing. Both need exact default
    paths. Any other operand taints every declared file. The calls stay counted and still set
    the epoch.
 

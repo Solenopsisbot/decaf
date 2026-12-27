@@ -232,6 +232,32 @@ public final class FactoryBlock extends Block {
                 || first != lazy.getStateDefinition().any()) {
             throw new AssertionError("possible states identity");
         }
+        hashes(eager, eager.getStateDefinition().any().setValue(MODE, Mode.ON), 96);
+        hashes(lazy, first.setValue(Arrayed.LIT, false), 256);
+    }
+
+    /** Collectors.toSet() hashes each state, as Waystones does. 26.3 states keep Object.hashCode. */
+    private static void hashes(Block block, BlockState one, int size) {
+        var all = block.getStateDefinition().getPossibleStates();
+        var set = all.stream().collect(java.util.stream.Collectors.toSet());
+        if (set.size() != size || !set.contains(one) || !set.containsAll(all)) {
+            throw new AssertionError("state set");
+        }
+        for (BlockState state : set) {
+            if (state.hashCode() != System.identityHashCode(state)) throw new AssertionError("state hash");
+        }
+        // The block keeps the object, so the hash holds across a collection.
+        int at = 0;
+        // Not indexOf, which calls equals on states that differ.
+        while (all.get(at) != one) ++at;
+        int hash = one.hashCode();
+        one = null;
+        set = null;
+        all = null;
+        System.gc();
+        if (block.getStateDefinition().getPossibleStates().get(at).hashCode() != hash) {
+            throw new AssertionError("state hash after a collection");
+        }
     }
 
     private static com.google.common.collect.ImmutableList<BlockState> allStates(Block block, int size) {

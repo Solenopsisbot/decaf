@@ -2123,6 +2123,24 @@ mod tests {
                 assert!(env.is_same_object(&possible, &states).unwrap());
             }
             assert_eq!(with(|state| state.backend.host_calls), calls + 2);
+            // StateHolder keeps Object.hashCode. Below: no pin and no count.
+            for state in [&dark, &first] {
+                let hash = env
+                    .call_method(state, "hashCode", "()I", &[])
+                    .and_then(|v| v.i())
+                    .map_err(|_| crate::java_error(env))?;
+                let identity = env
+                    .call_static_method(
+                        "java/lang/System",
+                        "identityHashCode",
+                        "(Ljava/lang/Object;)I",
+                        &[JValue::Object(state)],
+                    )
+                    .and_then(|v| v.i())
+                    .map_err(|_| crate::java_error(env))?;
+                assert_eq!(hash, identity);
+            }
+            assert_eq!(with(|state| state.backend.host_calls), calls + 4);
             with(|state| {
                 let value = state
                     .decode_value(env, &dark, &format!("L{STATE};"))
@@ -4617,6 +4635,43 @@ mod tests {
             );
             let refused = hand(env, &mut later, 2).unwrap_err();
             assert!(refused.contains("unresolved host identity"), "{refused}");
+            // The attack's position is still held when the dig ends.
+            let fire = |event, x: i32, dig_stop: Option<HostRef>| {
+                let context = EventContext {
+                    pos: Some([x, 200, 172]),
+                    dig_stop,
+                    ..EventContext::default()
+                };
+                EventFiring::new(event, Default::default(), context)
+            };
+            let before = GameEvent::BlockBreakBefore;
+            let mut attack = fire(GameEvent::AttackBlock, 160, None);
+            let attack = hand(env, &mut attack, 3)?;
+            // An instant break may pass that very object: still refused.
+            let mut instant = fire(before, 160, None);
+            let refused = hand(env, &mut instant, 2).unwrap_err();
+            assert!(refused.contains("unresolved host identity"), "{refused}");
+            let stop = HostRef::dig_stop_pos([160, 200, 172]);
+            let mut ended = fire(before, 160, Some(stop.clone()));
+            let first = hand(env, &mut ended, 2)?;
+            let next = hand(env, &mut ended, 2)?;
+            let mut canceled = fire(GameEvent::BlockBreakCanceled, 160, Some(stop));
+            let canceled = hand(env, &mut canceled, 2)?;
+            let other = HostRef::dig_stop_pos([160, 200, 172]);
+            let mut again = fire(before, 160, Some(other));
+            let again = hand(env, &mut again, 2)?;
+            assert!(env.is_same_object(&first, &next).unwrap());
+            assert!(env.is_same_object(&first, &canceled).unwrap());
+            assert!(!env.is_same_object(&first, &attack).unwrap());
+            assert!(!env.is_same_object(&first, &again).unwrap());
+            // With only a finished dig's position held, an unknown one is refused as well.
+            let only = HostRef::dig_stop_pos([161, 200, 172]);
+            let mut ended = fire(before, 161, Some(only));
+            let kept = hand(env, &mut ended, 2)?;
+            let mut unknown = fire(before, 161, None);
+            let refused = hand(env, &mut unknown, 2).unwrap_err();
+            assert!(refused.contains("unresolved host identity"), "{refused}");
+            assert!(!kept.is_null());
             Ok(())
         })
         .unwrap();

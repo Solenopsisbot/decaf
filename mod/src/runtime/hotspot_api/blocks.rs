@@ -10,6 +10,7 @@ mod client_graph;
 pub(crate) mod created;
 mod cross_collision;
 mod equivalent;
+mod fieldless;
 mod hooks;
 mod initializers;
 mod mixins;
@@ -476,14 +477,10 @@ fn declared_source(
                 },
             });
         }
-        // 26.3 EntityBlock has three methods and neither fields nor
-        // superinterfaces, so it cannot shadow a superclass property.
-        const ENTITY_BLOCK: &str = "net/minecraft/world/level/block/EntityBlock";
         if current.meta.interfaces.iter().any(|name| {
-            if name == ENTITY_BLOCK {
-                return host.is_neoforge_game_classes()
-                    || host.linked_classes.contains_key(ENTITY_BLOCK)
-                    || mixed(ENTITY_BLOCK);
+            // The pinned vanilla ones cannot shadow a superclass property.
+            if let Some(passes) = fieldless::passes(host, mixed, name) {
+                return !passes;
             }
             // A linked leaf interface declaring no fields cannot
             // intercept getstatic. Reject unresolved or injected sources.
@@ -1241,6 +1238,21 @@ impl StdHost {
             rest /= size;
         }
         self.jvm_state(owner, values)
+    }
+
+    /// Whether this is exactly `hashCode()` on a verified block state. 26.3
+    /// javap: `StateHolder.hashCode` only calls `Object.hashCode`, and neither
+    /// `BlockStateBase` nor `BlockState` overrides it. The host has no such
+    /// number: the bridge reads it from the Java object. A selected Mixin on
+    /// the method leaves the block without verified states (`hooks.rs`).
+    pub fn jvm_state_hash_call(&self, r: &MethodRef, receiver: &Value, args: &[Value]) -> bool {
+        matches!(r.owner.as_str(), HOLDER | hooks::STATE_BASE | STATE)
+            && r.name == "hashCode"
+            && r.descriptor == "()I"
+            && args.is_empty()
+            && matches!(receiver, Value::Host(handle)
+                if handle.kind() == HostKind::JvmBlockState
+                    && self.jvm_block_owner(handle).is_some())
     }
 
     /// Only a bounded, complete definition can be materialized. Keep every
@@ -2186,6 +2198,7 @@ mod tests {
                 ][..],
             ),
             (bases::SHULKER, 6, &[("facing", "up")][..]),
+            (bases::DOUBLE_PLANT, 2, &[("half", "lower")][..]),
         ] {
             for hooked in [false, true] {
                 let owner = "sample/Base#01";
@@ -2270,6 +2283,12 @@ mod tests {
             (bases::DOOR, "OPEN", "BooleanProperty", "OPEN"),
             (bases::DOOR, "POWERED", "BooleanProperty", "POWERED"),
             (bases::SHULKER, "FACING", "EnumProperty", "FACING"),
+            (
+                bases::DOUBLE_PLANT,
+                "HALF",
+                "EnumProperty",
+                "DOUBLE_BLOCK_HALF",
+            ),
         ] {
             let field_ref = member(
                 owner,
@@ -3080,6 +3099,50 @@ mod tests {
             host.unknown_block_state_definitions.insert(owner.into());
             assert!(host.jvm_possible_states_call(&call, &def, &[]).is_none());
             assert!(host.jvm_possible_state(handle, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn verified_block_hash_calls_need_a_verified_state() {
+        for fields in [
+            &["LIT"][..],
+            // 160 states, so lazy.
+            &["ROTATION_16", "LIT", "FACING_HOPPER"][..],
+        ] {
+            let mut host = StdHost::new();
+            let owner = "demo/Table#01";
+            let values: Vec<_> = fields.iter().map(|field| property(field)).collect();
+            assert!(plan(owner, fields).finish(&mut host, &values));
+            let (def, first) = definition_and_any(&mut host, owner);
+            let minted = host.block_states.len();
+            for class in [HOLDER, hooks::STATE_BASE, STATE] {
+                let call = member(class, "hashCode", "()I");
+                assert!(host.jvm_state_hash_call(&call, &first, &[]), "{class}");
+                // The host itself never makes up a number.
+                assert_eq!(host.jvm_block_call(&call, &first, &[]).unwrap(), None);
+            }
+            assert_eq!(host.block_states.len(), minted);
+
+            let call = member(HOLDER, "hashCode", "()I");
+            for wrong in [
+                member("java/lang/Object", "hashCode", "()I"),
+                member(DEFINITION, "hashCode", "()I"),
+                member(HOLDER, "hashCode", "()J"),
+                member(HOLDER, "equals", "(Ljava/lang/Object;)Z"),
+                member(HOLDER, "toString", "()Ljava/lang/String;"),
+            ] {
+                assert!(!host.jvm_state_hash_call(&wrong, &first, &[]), "{wrong:?}");
+            }
+            assert!(!host.jvm_state_hash_call(&call, &first, std::slice::from_ref(&first)));
+            let Value::Host(state) = &first else { panic!() };
+            let fake = Value::Host(HostRef::new(state.kind(), state.key()));
+            let text = Value::Ref(Some(state.key().to_owned()));
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            for receiver in [&def, &fake, &text, &block] {
+                assert!(!host.jvm_state_hash_call(&call, receiver, &[]));
+            }
+            host.unknown_block_state_definitions.insert(owner.into());
+            assert!(!host.jvm_state_hash_call(&call, &first, &[]));
         }
     }
 

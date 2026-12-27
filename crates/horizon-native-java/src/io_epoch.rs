@@ -1353,18 +1353,28 @@ impl<H: Host> Runtime<'_, H> {
 
     /// `Files.createTempFile` opens a new name directly in `directory` with
     /// `CREATE_NEW`, so it cannot change a file that is there. A declared name
-    /// the model does not hold may be the one it created.
+    /// the model does not hold may be the one it created. So may a missing
+    /// parent of a declared name further down, which would then be a file.
     pub(crate) fn io_taint_created_in(&mut self, directory: &str) {
         let Some(files) = self.host.session_config_paths() else {
             return;
         };
-        let directory = std::path::Path::new(directory);
         let absent: Vec<_> = files
             .iter()
             .filter(|file| {
-                std::path::Path::new(file).parent() == Some(directory)
-                    && !self.io_files.contains_key(file.as_str())
+                let Some(name) = file
+                    .strip_prefix(directory)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                else {
+                    return false;
+                };
+                // The entry of `directory` that is the file or leads to it.
+                let below = name.find('/').map_or(0, |end| name.len() - end);
+                let entry = &file[..file.len() - below];
+                !self.io_files.contains_key(file.as_str())
                     && !self.io_file_bytes.contains_key(file.as_str())
+                    && (below == 0
+                        || !file_attributes::known_directory(&self.io_dirs, &self.io_files, entry))
             })
             .cloned()
             .collect();

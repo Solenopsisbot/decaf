@@ -2190,6 +2190,101 @@ public class Session {
     assert!(!cwd.join("config").exists());
 }
 
+/// Serilum's Collective keeps every config in `config/serilum`: it reads the file whole, makes
+/// the directory and writes the file back. Only the declared files answer after the epoch, and
+/// the real `config` folder of the process is neither read nor written.
+#[test]
+fn nested_session_config_answers_only_the_declared_files() {
+    let work = work("session-nested");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Nested.java",
+        r#"package demo;
+import java.nio.file.*;
+public class Nested {
+    static Path file(String name) { return Path.of("config", "serilum", name); }
+    public static void mark() { System.gc(); }
+    public static void use() throws Exception {
+        if (!"{}".equals(Files.readString(file("mod.json")))) throw new AssertionError("initial");
+        Files.createDirectories(Path.of("config", "serilum"));
+        Files.writeString(file("mod.json"), "{\"on\":1}");
+    }
+    public static void later() throws Exception {
+        String text = Files.readString(Path.of("/horizon/game/config/serilum/mod.json"));
+        if (!"{\"on\":1}".equals(text)) throw new AssertionError("write was lost");
+        if (!"{}".equals(Files.readString(file("other.json")))) throw new AssertionError("other");
+    }
+    public static void sibling() throws Exception {
+        throw new AssertionError("escaped " + Files.readString(file("real.json")));
+    }
+    public static void flat() throws Exception {
+        throw new AssertionError("escaped " + Files.readString(Path.of("config", "mod.json")));
+    }
+}"#,
+    )]);
+    let cwd = work.0.join("cwd");
+    let folder = cwd.join("config/serilum");
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["mod.json", "real.json"] {
+        fs::write(folder.join(name), "host-secret").unwrap();
+    }
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let jar = rt.jar(
+        "nested.jar",
+        json!({"schemaVersion":1,"id":"nested","version":"1","entrypoints":{"main":[
+            "demo.Nested::mark","demo.Nested::use","demo.Nested::later",
+            "demo.Nested::sibling","demo.Nested::flat"
+        ]}}),
+        &["demo/Nested"],
+        vec![],
+    );
+    let rep = rt
+        .run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            "-Ddecaf.rewrite.cache=off",
+            &[
+                "--fabric-session-config",
+                "serilum/mod.json={}",
+                "--fabric-session-config",
+                "serilum/other.json={}",
+            ],
+        )
+        .0;
+    for (index, returned) in [(0, true), (1, true), (2, true), (3, false), (4, false)] {
+        assert_eq!(
+            rep["entrypoint_results"][index]["returned"], returned,
+            "entry {index}, {rep}"
+        );
+    }
+    assert!(!rep.to_string().contains("escaped"), "{rep}");
+    assert!(!rep.to_string().contains("host-secret"), "{rep}");
+    assert_eq!(rep["verdict"], "ran-partial", "{rep}");
+    assert_eq!(
+        rep["fabric_session_config"]["files"],
+        json!(["serilum/mod.json", "serilum/other.json"])
+    );
+    let end = &rep["fabric_boot"]["after_entrypoints"];
+    assert_eq!(end["root_unknown"], true, "{rep}");
+    assert_eq!(
+        end["session_files"][0]["path"],
+        "/horizon/game/config/serilum/mod.json"
+    );
+    assert_eq!(end["session_files"][0]["bytes"], 8);
+    assert_eq!(end["session_files"][1]["bytes"], 2);
+    for name in ["mod.json", "real.json"] {
+        assert_eq!(
+            fs::read_to_string(folder.join(name)).unwrap(),
+            "host-secret"
+        );
+    }
+}
+
 #[test]
 fn session_config_rejects_stale_bytes_after_unmodelled_writes() {
     let work = work("session-effects");

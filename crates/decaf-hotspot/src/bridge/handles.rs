@@ -16,6 +16,8 @@ pub(super) struct Handles {
     slots: Vec<Option<Slot>>,
     hosts: Fast<Identity>,
     text: Fast<String>,
+    /// The slots of [`HostRef::is_dig_stop`] positions, which `hosts` files by origin.
+    dig_stops: Vec<i64>,
 }
 
 struct Slot {
@@ -69,7 +71,8 @@ impl<'a> View<'a> {
                     | HostKind::Path
             ) || handle.chat_value_class().is_some()
                 || handle.has_food_snapshot()
-                || handle.is_event_allocation())
+                || handle.is_event_allocation()
+                || handle.is_dig_stop())
         {
             Self::Origin(handle.kind(), handle.origin())
         } else {
@@ -287,6 +290,28 @@ impl Handles {
         }
     }
 
+    /// The slots `value` may already be the object of, though [`Self::id`] names none: a
+    /// finished dig's position and an equal one of unknown origin are filed apart. A caller
+    /// about to make an object for `value` must refuse while one of these lives.
+    pub(super) fn unproven_equals(&self, value: &Value) -> Vec<i64> {
+        let Value::Host(new) = value else {
+            return Vec::new();
+        };
+        let equals: Vec<i64> = if new.is_dig_stop() {
+            let filed = self.hosts.get(&View::Key(new) as &dyn Lookup);
+            filed.copied().into_iter().collect()
+        } else if !self.dig_stops.is_empty() && matches!(View::of(new), View::Key(_)) {
+            self.dig_stops.clone()
+        } else {
+            return Vec::new();
+        };
+        let unknown = |id: &i64| match self.get(*id) {
+            Some(Value::Host(old)) => new.same_object(old).is_none(),
+            _ => false,
+        };
+        equals.into_iter().filter(unknown).collect()
+    }
+
     pub(super) fn insert(&mut self, id: i64, value: Value, java_origin: bool) -> Option<Value> {
         let slot = id as u32 as usize;
         if slot >= self.slots.len() {
@@ -297,6 +322,9 @@ impl Handles {
         match &value {
             Value::Host(handle) => {
                 self.hosts.insert(handle.into(), id);
+                if handle.is_dig_stop() {
+                    self.dig_stops.push(id);
+                }
             }
             Value::Ref(Some(text)) => {
                 self.text.insert(text.clone(), id);
@@ -332,6 +360,7 @@ impl Handles {
             return None;
         }
         let Slot { value, .. } = slot.take()?;
+        self.dig_stops.retain(|stop| *stop != id);
         match &value {
             Value::Host(handle) => {
                 let identity = View::of(handle);
@@ -427,6 +456,47 @@ mod event_allocation_tests {
             assert_eq!(handles.id(&second), Some(6));
             handles.remove(6);
         }
+    }
+}
+
+#[cfg(test)]
+mod dig_position_tests {
+    use super::*;
+
+    /// A finished dig's position has its own slot beside its attack's. An equal position of
+    /// unknown origin is reported against it, whichever of the two came first.
+    #[test]
+    fn a_dig_stop_has_its_own_slot_and_unknown_positions_still_clash() {
+        let stop = || Value::Host(HostRef::dig_stop_pos([7, 2, 3]));
+        let plain = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/7,2,3"));
+        let elsewhere = Value::Host(HostRef::new(HostKind::GameValue, "block-pos/7,2,4"));
+        let none: [i64; 0] = [];
+        let (first, second) = (stop(), stop());
+        assert_eq!(first, plain);
+        let mut handles = Handles::default();
+        handles.insert(5, plain.clone(), false);
+        assert_eq!(handles.id(&first), None);
+        assert_eq!(handles.unproven_equals(&first), [5]);
+        handles.remove(5);
+        assert_eq!(handles.unproven_equals(&first), none);
+
+        handles.insert(6, first.clone(), false);
+        handles.insert(7, second.clone(), false);
+        assert_eq!(handles.id(&first), Some(6));
+        assert_eq!(handles.id(&second), Some(7));
+        assert_eq!(handles.unproven_equals(&stop()), none);
+        assert_eq!(handles.id(&plain), None);
+        assert_eq!(handles.unproven_equals(&plain), [6, 7]);
+        assert_eq!(handles.unproven_equals(&elsewhere), none);
+        // A click's position is filed by its own origin, as before.
+        let hit = HostRef::event_block_hit("game/block-hit/7,2,3/UP", "block-pos/7,2,3");
+        let click = Value::Host(hit.event_hit_pos().unwrap().clone());
+        assert_eq!(handles.unproven_equals(&click), none);
+        handles.remove(6);
+        assert_eq!(handles.unproven_equals(&plain), [7]);
+        // A reused slot forgets the position it held.
+        handles.insert(7, elsewhere, false);
+        assert_eq!(handles.unproven_equals(&plain), none);
     }
 }
 

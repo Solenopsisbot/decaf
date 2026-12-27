@@ -115,9 +115,17 @@ measurements separate from default results.
 ### Experimental session files
 
 For a partial-play experiment, use `--fabric-session-config NAME=TEXT` with
-the same flat file names and UTF-8 format. Sunrise accepts
+the same UTF-8 format. Sunrise accepts
 `DECAF_FABRIC_SESSION_CONFIG` as a JSON array of these strings. A name must
 occur only once across both options. As with ordinary configs, avoid secrets.
+
+Only here, a name may also lead through subdirectories, as in
+`serilum/collective.json`. Each part follows the rule for a flat name and the
+whole name is at most 255 bytes. Empty, `.` and `..` parts are invalid, so each
+file has one spelling. No file may be the parent of another. Seeding also refuses
+a nested file when it or a parent is a jar resource, an existing file or unknown.
+The parents become virtual directories that hold only what was declared or
+written there.
 
 This gives Decaf its own copy of that exact file for one launch. It starts
 with the supplied bytes and follows writes the virtual filesystem executes.
@@ -125,8 +133,9 @@ If a skipped Fabric callback would have changed the original, that change is
 absent here. The copy therefore stays usable across a global comparison
 failure, even though it can differ from what Fabric would read. Direct
 unknown marks on the file or a parent, stream conflicts and the usual strict
-path rules still apply. The config directory, siblings and descendants get
-no exception. A counted file mutation invalidates the affected session files.
+path rules still apply. The config directory, a nested file's own directories,
+siblings and descendants get no exception. A counted file mutation invalidates
+the affected session files.
 When the destination is unknown, every session file becomes uncertain.
 Merely creating their parent directory cannot replace the files inside it.
 Session changes expire on exit and never update host files.

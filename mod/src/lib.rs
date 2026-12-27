@@ -353,6 +353,7 @@ mod attachments;
 mod block_use;
 mod client;
 mod content;
+mod dig_starts;
 mod engine;
 #[cfg(decaf_hotspot)]
 mod engine_hotspot;
@@ -466,6 +467,8 @@ struct State {
     leavers: Vec<FacadePlayer>,
     /// `MinecraftServer.getTickCount()` as the last server tick reported it.
     tick_count: i32,
+    /// The digs players began, to tell a break that ends one from a break inside its START.
+    dig_starts: dig_starts::DigStarts,
     /// What the live Java menu bridge keeps between calls (`live_menu.rs`).
     live_menus: live_menu::Bridge,
     /// Whether the open server is a dedicated one, from `server_about_to_start`.
@@ -1155,7 +1158,11 @@ impl Hooks for HorizonJava {
             _ => return,
         };
         let tick_count = event.context.tick.get().min(i32::MAX as u64) as i32;
-        self.lock().tick_count = tick_count;
+        {
+            let mut state = self.lock();
+            state.tick_count = tick_count;
+            state.dig_starts.tick_boundary();
+        }
         let dedicated = event.context.authority == Authority::DedicatedServer;
         // `IntegratedServer.tickServer` pauses while nobody is on the player list (and while
         // the game is paused, when Horizon ticks nothing): `MinecraftServer.tickServer`, its
@@ -1729,11 +1736,14 @@ impl Hooks for HorizonJava {
     /// The hook hands over no block entity, so only a state without one passes `null`.
     fn break_block(&self, host: &mut dyn ServerHost, event: &mut BreakBlockEvent<'_>) -> Flow {
         use mod_api::HostBlockStates;
+        let block = self.block_context(host, event.pos, event.state, None, None);
+        let ends_dig = self.lock().dig_starts.take_ended(&block);
         let context = EventContext {
             block_entity: Some(may_have_block_entity(
                 host.block_states().has_block_entity(event.state),
             )),
-            ..self.block_context(host, event.pos, event.state, None, None)
+            dig_stop: ends_dig.then(|| runtime::HostRef::dig_stop_pos(event.pos)),
+            ..block
         };
         let fired = self.fire_bridged(
             Some(&mut *host),
@@ -1783,9 +1793,15 @@ impl Hooks for HorizonJava {
     }
 
     /// A player left-clicked a block (Fabric's `AttackBlockCallback`, NeoForge's
-    /// `PlayerInteractEvent.LeftClickBlock`).
+    /// `PlayerInteractEvent.LeftClickBlock`). One an earlier mod cancelled fires nothing, but is
+    /// still heard: a later mod may let it run, and its break must not pass for an earlier dig's.
+    #[listener(receive_cancelled)]
     fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut LeftClickBlockEvent) -> Flow {
         let context = self.block_context(host, event.pos, event.state, Some(event.face), None);
+        self.lock().dig_starts.started(&context);
+        if event.cancelled {
+            return Flow::Continue;
+        }
         let fired = self.fire_bridged(
             Some(&mut *host),
             Lifecycle::None,
@@ -4006,6 +4022,7 @@ impl State {
         let later_server = self.servers_started > 0 || self.server_views.ended;
         self.registrations.clear();
         self.server_views.start();
+        self.dig_starts = dig_starts::DigStarts::default();
         self.servers_started = self.servers_started.saturating_add(1);
         for jar in &mut self.jars {
             // A later server's report counts only its own calls; the first one's counts every
@@ -5664,6 +5681,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A START an earlier mod cancelled may still run its break if a later mod lets it, so it
+    /// ends what is known of an older dig there, and the click stays cancelled.
+    #[test]
+    fn a_cancelled_left_click_is_still_a_start() {
+        use mod_api::testing::{FakeHost, FakeLevel};
+        let mut host = BlockEventHost {
+            fake: FakeHost::new(),
+        };
+        host.fake.level = FakeLevel::new("minecraft:overworld");
+        host.fake.join(7, 3);
+        host.fake.players.acting = Some(7);
+        let java = HorizonJava::default();
+        let block = mod_api::__private::block_state_from_ordinal(
+            mod_api::__private::parts_installation::block_key(0),
+            0,
+        );
+        let (pos, face) = ([4, 64, -2], [0, 1, 0]);
+        let click = java.block_context(&host, pos, block, Some(face), None);
+        assert_eq!(click.level.as_deref(), Some("minecraft:overworld"));
+        let start = || {
+            let mut state = java.lock();
+            state.dig_starts.started(&click);
+            state.dig_starts.tick_boundary();
+        };
+        start();
+        assert!(java.lock().dig_starts.take_ended(&click));
+
+        start();
+        let owner = HorizonJava {
+            state: Arc::clone(&java.state),
+            ..HorizonJava::default()
+        };
+        let mods = vec![mod_api::ModEntry::new(
+            crate::content::MOD_ID,
+            Box::new(owner),
+        )];
+        let mut canceled = true;
+        mod_api::testing::with_mods(mods.into(), || {
+            mod_api::dispatch_left_click_block(&mut host, pos, face, block, &mut canceled);
+        });
+        assert!(canceled);
+        assert!(!java.lock().dig_starts.take_ended(&click));
     }
 
     /// `BEFORE` passes a `null` block entity only for a state known to have none.

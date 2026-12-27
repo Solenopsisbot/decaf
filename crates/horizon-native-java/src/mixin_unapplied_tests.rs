@@ -444,7 +444,9 @@ fn isolated_plugin_planning_uses_launch_property_and_virtual_config() {
     let root = scratch("plugin-launch");
     let source = plugin(
         r#"!("za,, z".equals(System.getProperty("fabric.debug.loadLate"))
-            && new java.io.File("/horizon/game/config/demo.conf").isFile())"#,
+            && new java.io.File("/horizon/game/config/demo.conf").isFile()
+            && new java.io.File("/horizon/game/config/mod/a.json").isFile()
+            && !new java.io.File("/horizon/game/config/a.json").exists())"#,
     );
     let invalid = T_MIXIN.replace("class TMixin {", "class TMixin { public static int bad;");
     let (original, _) = mod_a(
@@ -470,7 +472,10 @@ fn isolated_plugin_planning_uses_launch_property_and_virtual_config() {
     };
     check(&original, true);
     let mut configured = original.clone();
-    let files = BTreeMap::from([("demo.conf".to_owned(), "on".to_owned())]);
+    let files = BTreeMap::from([
+        ("demo.conf".to_owned(), "on".to_owned()),
+        ("mod/a.json".to_owned(), "{}".to_owned()),
+    ]);
     NativeJar::configure_fabric_plugins(std::iter::once(&mut configured), Some("za,, z"), &files);
     check(&configured, false);
     rehome_after_resolve(&mut configured, &mut StdHost::new());

@@ -123,8 +123,25 @@ impl FabricConfig {
         {
             return Err("--fabric-config requires a plain file name using ASCII letters, digits, dot, dash or underscore".into());
         }
+        self.insert("--fabric-config", name, text)
+    }
+
+    fn insert(&mut self, option: &str, name: &str, text: &str) -> Result<(), String> {
         if self.files.contains_key(name) {
-            return Err(format!("duplicate --fabric-config file {name}"));
+            return Err(format!("duplicate {option} file {name}"));
+        }
+        let below = |parent: &str, path: &str| {
+            path.strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if let Some(other) = self
+            .files
+            .keys()
+            .find(|other| below(other, name) || below(name, other))
+        {
+            return Err(format!(
+                "{option} file {name} conflicts with the config file {other}"
+            ));
         }
         self.files.insert(name.into(), text.into());
         Ok(())
@@ -134,10 +151,15 @@ impl FabricConfig {
         !self.session_files.is_empty()
     }
 
+    /// Unlike [`Self::add`], the name may lead through subdirectories of the config directory.
     pub fn add_session_file(&mut self, input: &str) -> Result<(), String> {
-        self.add(input)
-            .map_err(|e| e.replace("--fabric-config", "--fabric-session-config"))?;
-        let (name, _) = input.split_once('=').expect("validated input");
+        let (name, text) = input
+            .split_once('=')
+            .ok_or("--fabric-session-config expects NAME=TEXT")?;
+        if !StdHost::is_fabric_config_name(name) {
+            return Err("--fabric-session-config requires a file name of at most 255 bytes, in parts separated by single slashes, using ASCII letters, digits, dot, dash or underscore".into());
+        }
+        self.insert("--fabric-session-config", name, text)?;
         self.session_files.insert(name.to_owned());
         Ok(())
     }
@@ -436,7 +458,10 @@ mod tests {
             "",
             "=empty",
             "../x=data",
-            "a/b=c",
+            "a/../b=c",
+            "a/./b=c",
+            "a/b/=c",
+            "a\\b=c",
             "/absolute=d",
             "a..//b=c",
             "a*=wildcard",
@@ -464,6 +489,58 @@ mod tests {
             host.persistent_io_state().2["/horizon/game/config/x.toml"],
             b"private-text"
         );
+    }
+
+    #[test]
+    fn nested_names_are_for_session_files_only() {
+        let mut config = FabricConfig::default();
+        config.add("flat=1").unwrap();
+        config
+            .add_session_file("mod/a.json={\"k\":\"a=b\"}")
+            .unwrap();
+        config.add_session_file("mod/b.json={}").unwrap();
+        assert!(config.add("mod/c.json={}").is_err());
+        let key = config.cache_key();
+        for (input, session_only) in [
+            ("mod/a.json=again", true),
+            ("mod/a.json/x=below", true),
+            ("flat/x=below", true),
+            ("mod=above", false),
+        ] {
+            assert!(config.add_session_file(input).is_err(), "{input}");
+            assert!(session_only || config.add(input).is_err(), "{input}");
+        }
+        assert_eq!(config.cache_key(), key, "a refused name changes nothing");
+        // Similar names are neither duplicates nor parents.
+        config.add_session_file("mod-a.json={}").unwrap();
+        config.add_session_file("other/a.json={}").unwrap();
+        assert_ne!(config.cache_key(), key);
+
+        let keyed = |input: &str| {
+            let mut config = FabricConfig::default();
+            config.add_session_file(input).unwrap();
+            config.cache_key().unwrap()
+        };
+        let keys: BTreeSet<_> = ["a.json={}", "m/a.json={}", "n/a.json={}", "m/a.json={ }"]
+            .map(keyed)
+            .into();
+        assert_eq!(keys.len(), 4);
+
+        let mut report = json!({"verdict": "ran-clean"});
+        config.annotate(&mut report);
+        assert_eq!(
+            report["fabric_session_config"]["files"],
+            json!(["mod-a.json", "mod/a.json", "mod/b.json", "other/a.json"])
+        );
+        assert_eq!(report["verdict"], "ran-partial");
+        assert!(!report.to_string().contains("a=b"));
+        let mut host = StdHost::default();
+        config.seed(&mut host).unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1);
+        let bytes = host.persistent_io_state().2;
+        assert_eq!(bytes.len(), 5);
+        assert_eq!(bytes["/horizon/game/config/mod/a.json"], b"{\"k\":\"a=b\"}");
+        assert!(host.io_is_directory("/horizon/game/config/mod"));
     }
 
     #[test]

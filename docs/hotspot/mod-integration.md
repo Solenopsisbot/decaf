@@ -977,6 +977,13 @@ deciding six (`embed::DECIDING_EVENTS`):
   they were made, never their key, so a second click on the same face crosses while a mod still holds
   the first. Before this, the second listener of every click was refused with `unresolved host
   identity`. An equal position from any other producer is still a separate, unproven object.
+- **An attack's and a break's position.** Each firing hands all its listeners one `BlockPos`.
+  - A break that ends a dig begun in an earlier tick gets its STOP packet's own position
+    (`HostRef::dig_stop_pos`), which is never an attack's, so it crosses while a mod still holds the
+    attack's. `mod/src/dig_starts.rs` decides it from `left_click_block` and the server tick.
+  - An instant or creative break passes the attack's own object in the game. Sunrise's `break_block`
+    names no packet, so a break in its attack's tick stays unproven: it is refused with `unresolved host
+    identity` while an equal position lives. So is any other equal position beside a finished dig's.
 - **`getLocation()`** is refused and counted: the firing has no click point.
 - **The clicked block's state.** `level.getBlockState(pos)` answers for the click's level and position.
   - `right_click_block` reads it from Sunrise's loaded level as the click fires (`clicked_state`,

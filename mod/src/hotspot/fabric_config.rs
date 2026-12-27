@@ -123,8 +123,25 @@ impl FabricConfig {
         {
             return Err("--fabric-config requires a plain file name using ASCII letters, digits, dot, dash or underscore".into());
         }
+        self.insert("--fabric-config", name, text)
+    }
+
+    fn insert(&mut self, option: &str, name: &str, text: &str) -> Result<(), String> {
         if self.files.contains_key(name) {
-            return Err(format!("duplicate --fabric-config file {name}"));
+            return Err(format!("duplicate {option} file {name}"));
+        }
+        let below = |parent: &str, path: &str| {
+            path.strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if let Some(other) = self
+            .files
+            .keys()
+            .find(|other| below(other, name) || below(name, other))
+        {
+            return Err(format!(
+                "{option} file {name} conflicts with the config file {other}"
+            ));
         }
         self.files.insert(name.into(), text.into());
         Ok(())
@@ -134,10 +151,15 @@ impl FabricConfig {
         !self.session_files.is_empty()
     }
 
+    /// Unlike [`Self::add`], the name may lead through subdirectories of the config directory.
     pub fn add_session_file(&mut self, input: &str) -> Result<(), String> {
-        self.add(input)
-            .map_err(|e| e.replace("--fabric-config", "--fabric-session-config"))?;
-        let (name, _) = input.split_once('=').expect("validated input");
+        let (name, text) = input
+            .split_once('=')
+            .ok_or("--fabric-session-config expects NAME=TEXT")?;
+        if !StdHost::is_fabric_config_name(name) {
+            return Err("--fabric-session-config requires a file name of at most 255 bytes, in parts separated by single slashes, using ASCII letters, digits, dot, dash or underscore".into());
+        }
+        self.insert("--fabric-session-config", name, text)?;
         self.session_files.insert(name.to_owned());
         Ok(())
     }

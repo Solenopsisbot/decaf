@@ -138,6 +138,16 @@ enum Payload {
     /// `BlockHitResult`, which holds its `blockPos` here, or that `BlockPos`, which holds
     /// nothing. Only a firing makes one; a key decoded from text never has it.
     EventAllocation(Option<HostRef>),
+    /// The `BlockPos` of one `ServerboundPlayerActionPacket`. Only a firing makes one; a key
+    /// decoded from text never has it.
+    DigPosition(DigPacket),
+}
+
+/// Which action the packet of a [`Payload::DigPosition`] carried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DigPacket {
+    Start,
+    Stop,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3853,6 +3863,40 @@ impl HostRef {
         matches!(self.payload.as_deref(), Some(Payload::EventAllocation(_)))
     }
 
+    /// The position of the `START_DESTROY_BLOCK` packet an attack firing answers.
+    pub(crate) fn dig_start_pos(pos: [i32; 3]) -> Self {
+        Self::dig_pos(pos, DigPacket::Start)
+    }
+
+    /// The position of the `STOP_DESTROY_BLOCK` packet that ended a dig, which
+    /// `ServerPlayerGameMode` passes to `destroyBlock` at once or as `delayedDestroyPos`.
+    /// `ServerboundPlayerActionPacket` decodes a new `BlockPos`, or copies the ray's
+    /// `MutableBlockPos` into one, so no START and no other STOP has this object. Only for a
+    /// break known not to run inside a START, whose own position an instant break passes.
+    #[doc(hidden)]
+    pub fn dig_stop_pos(pos: [i32; 3]) -> Self {
+        Self::dig_pos(pos, DigPacket::Stop)
+    }
+
+    fn dig_pos([x, y, z]: [i32; 3], packet: DigPacket) -> Self {
+        let mut handle = Self::new(HostKind::GameValue, format!("block-pos/{x},{y},{z}"));
+        handle.payload = Some(Arc::new(Payload::DigPosition(packet)));
+        handle
+    }
+
+    fn dig_packet(&self) -> Option<DigPacket> {
+        match self.payload.as_deref() {
+            Some(Payload::DigPosition(packet)) => Some(*packet),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::dig_stop_pos`] made this position.
+    #[doc(hidden)]
+    pub fn is_dig_stop(&self) -> bool {
+        self.dig_packet() == Some(DigPacket::Stop)
+    }
+
     /// The field of `InteractionResult` whose object this handle is (`PASS`), or `None`: a
     /// result made anew (`new InteractionResult.Pass()`) is another object with another key.
     pub fn interaction_constant(&self) -> Option<&'static str> {
@@ -4241,6 +4285,14 @@ impl HostRef {
         // Two clicks allocate two hits and two positions. An equal value from any other
         // producer may still be either one.
         if self.is_event_allocation() && other.is_event_allocation() {
+            return Some(false);
+        }
+        // A STOP's position is no other packet's. Two STARTs stay unknown here, and so does
+        // any position of another producer.
+        if self.dig_packet().is_some()
+            && other.dig_packet().is_some()
+            && (self.is_dig_stop() || other.is_dig_stop())
+        {
             return Some(false);
         }
         // Only the typed producers promise fresh nonconstant results.

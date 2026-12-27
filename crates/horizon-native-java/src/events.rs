@@ -1086,10 +1086,11 @@ impl GameListener {
             // event at equal coordinates need not have received the same Java object.
             if firing.dig_pos.as_ref().map(|(pos, _)| *pos) != firing.context.pos {
                 firing.break_state = None;
+                let attack = self.shape == Some(Shape::AttackBlock);
                 firing.dig_pos = firing
                     .context
                     .pos
-                    .map(|pos @ [x, y, z]| (pos, marker(format!("block-pos/{x},{y},{z}"))));
+                    .map(|pos| (pos, firing.dig_position(attack, pos)));
             }
         }
         if self.shape == Some(Shape::BlockBreak) {
@@ -1870,6 +1871,10 @@ pub struct EventContext {
     pub break_creative: Option<bool>,
     /// Pose of the current body. A player can hold Shift without crouching.
     pub break_crouching: Option<bool>,
+    /// The `BlockPos` `destroyBlock` was given, when the hook knows the break ends a dig begun by
+    /// an earlier packet ([`HostRef::dig_stop_pos`]). `BEFORE` and `CANCELED` of that break
+    /// share it. `None` leaves the position's identity unknown.
+    pub dig_stop: Option<HostRef>,
 }
 
 /// One firing of one event, carried across every listener of every jar.
@@ -1918,6 +1923,20 @@ pub struct EventFiring {
 }
 
 impl EventFiring {
+    /// The position this attack or break hands its listeners, with what is known of its packet.
+    fn dig_position(&self, attack: bool, pos: [i32; 3]) -> Value {
+        if attack {
+            return Value::Host(HostRef::dig_start_pos(pos));
+        }
+        let [x, y, z] = pos;
+        let unknown = marker(format!("block-pos/{x},{y},{z}"));
+        match &self.context.dig_stop {
+            // Not for a position the firing was moved to since.
+            Some(stop) if unknown == Value::Host(stop.clone()) => Value::Host(stop.clone()),
+            _ => unknown,
+        }
+    }
+
     /// Fabric passes the same state to every listener. A state with no
     /// properties is the sole state of its block, so a fully serialized
     /// vanilla state like this can also be recognized on the next break.
@@ -4400,6 +4419,60 @@ mod tests {
                 marker("game/unknown/block position".into())
             );
         }
+    }
+
+    /// A break that ends an earlier dig has its own position, which its `BEFORE` and `CANCELED`
+    /// share. A break the hook could not place stays unknown against every one of them.
+    #[test]
+    fn a_finished_digs_position_is_not_its_attacks() {
+        let at = [154, 200, 172];
+        let read = |event, index: usize, dig_stop: Option<HostRef>, pos| {
+            let listener = GameListener::fabric_in_jvm(event, Value::Int(0)).unwrap();
+            let context = EventContext {
+                pos: Some(pos),
+                dig_stop,
+                ..EventContext::default()
+            };
+            let mut firing = EventFiring::new(event, Arc::default(), context);
+            let mut host = StdHost::new();
+            let call = listener.enter(&mut firing, &mut host).unwrap().unwrap();
+            let arg = call.arguments[index].clone();
+            listener.leave(call, &mut firing, &mut host);
+            let Value::Host(arg) = arg else {
+                panic!("{arg:?}")
+            };
+            arg
+        };
+        let before = GameEvent::BlockBreakBefore;
+        let attack = read(GameEvent::AttackBlock, 3, None, at);
+        let stop = HostRef::dig_stop_pos(at);
+        let first = read(before, 2, Some(stop.clone()), at);
+        let canceled = read(GameEvent::BlockBreakCanceled, 2, Some(stop.clone()), at);
+        let second = read(before, 2, Some(HostRef::dig_stop_pos(at)), at);
+        let unplaced = read(before, 2, None, at);
+        let plain = HostRef::new(crate::HostKind::GameValue, attack.key());
+        for equal in [&first, &second, &unplaced, &plain] {
+            assert_eq!(*equal, attack);
+        }
+        let both = |a: &HostRef, b: &HostRef| {
+            assert_eq!(a.same_object(b), b.same_object(a));
+            a.same_object(b)
+        };
+        assert_eq!(both(&first, &canceled), Some(true));
+        assert_eq!(both(&first, &attack), Some(false));
+        assert_eq!(both(&first, &second), Some(false));
+        for unknown in [&unplaced, &plain] {
+            assert_eq!(both(unknown, &attack), None);
+            assert_eq!(both(unknown, &first), None);
+        }
+        // Two attacks are no part of this proof.
+        let again = read(GameEvent::AttackBlock, 3, None, at);
+        assert_eq!(both(&attack, &again), None);
+        // An attack never takes a break's position, nor does a break at another block.
+        assert!(!read(GameEvent::AttackBlock, 3, Some(stop.clone()), at).is_dig_stop());
+        let moved = read(before, 2, Some(stop), [155, 200, 172]);
+        assert_eq!(moved.key(), "block-pos/155,200,172");
+        assert!(!moved.is_dig_stop());
     }
 
     #[test]

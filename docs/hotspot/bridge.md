@@ -463,6 +463,13 @@ its definition, which holds all canonical states (a lazy one, those handed
 out so far). Reverse owner fields keep
 the block alive from any state. This graph needs no session pin.
 
+`hashCode()` on a verified state answers the identity hash of that Java object.
+26.3 `StateHolder.hashCode` only calls `Object.hashCode`, and no subclass
+overrides it. The graph above keeps the object, so the number holds for the
+life of the block. A selected Mixin on `hashCode` of `StateHolder`,
+`BlockStateBase` or `BlockState` counts the constructor. States known only by
+text, and `equals` and `toString` on any state, keep their counts.
+
 `StateDefinition.getPossibleStates()` on a verified definition answers its one
 `ImmutableList`, as the 26.3 method returns its `states` field. The states are
 in the game's order: properties sorted by name, each in the order of

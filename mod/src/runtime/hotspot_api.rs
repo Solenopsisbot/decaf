@@ -3101,6 +3101,190 @@ mod tests {
         assert!(ctx.runtime.io_file_unknown(&path("held")));
     }
 
+    /// A nested session file is as exact as a flat one: its parents, its siblings and a
+    /// subdirectory of the same name elsewhere stay ordinary, and every local mark wins.
+    #[test]
+    fn a_nested_session_file_lends_nothing_to_its_directory() {
+        let path = |name: &str| format!("/horizon/game/config/{name}");
+        let names = ["mod/a.json", "mod/b.json", "mod/deep/c.json"];
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &names.map(|name| (name.to_owned(), "{}".to_owned())).into(),
+            &names.map(str::to_owned).into(),
+        )
+        .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1, "one count per launch");
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let method = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: "()V".into(),
+        };
+        let epoch = |ctx: &mut HostContext<'_, '_>| {
+            ctx.note_counted_call(&method("demo/Plugin", "skipped"), OperandTier::Other);
+        };
+        let clean = host.clone();
+        let mut session = open(host);
+        {
+            let mut ctx = session.enter();
+            epoch(&mut ctx);
+            assert!(ctx.file_epoch().0);
+            for other in [
+                "mod",
+                "mod/deep",
+                "mod/other.json",
+                "mod/a.json/x",
+                "mod/a.jso",
+                "mod/A.json",
+                "a.json",
+                "mod/deep/a.json",
+            ] {
+                assert!(ctx.runtime.io_file_unknown(&path(other)), "{other}");
+            }
+            // Creating the parent cannot replace what is in it.
+            ctx.counted_file_paths(
+                &method("java/nio/file/Files", "createDirectories"),
+                &["config/mod".into()],
+            );
+            for name in names {
+                assert!(!ctx.runtime.io_file_unknown(&path(name)), "{name}");
+            }
+            // A failed change of a directory reaches only the files below it.
+            ctx.counted_file_paths(
+                &method("java/nio/file/Files", "delete"),
+                &["config/mod/deep".into()],
+            );
+            assert!(ctx.runtime.io_file_unknown(&path("mod/deep/c.json")));
+            assert!(!ctx.runtime.io_file_unknown(&path("mod/a.json")));
+            assert!(!ctx.runtime.io_file_unknown(&path("mod/b.json")));
+        }
+        let kept = session.finish().unwrap();
+        assert!(!kept.io_file_unknown("config/mod/a.json"));
+        assert!(kept.io_file_unknown("config/mod/deep/c.json"));
+        assert!(kept.io_file_unknown("config/mod"));
+
+        for (mark, a, c) in [
+            ("mod", true, true),
+            ("mod/deep", false, true),
+            ("mod/a.json", true, false),
+        ] {
+            let mut session = open(clean.clone());
+            let mut ctx = session.enter();
+            epoch(&mut ctx);
+            ctx.mark_path_unknown(&path(mark));
+            assert_eq!(ctx.runtime.io_file_unknown(&path("mod/a.json")), a);
+            assert_eq!(ctx.runtime.io_file_unknown(&path("mod/deep/c.json")), c);
+            let bytes: BTreeMap<_, _> = ctx.session_config_snapshot().collect();
+            assert_eq!(bytes[path("mod/a.json").as_str()].is_none(), a);
+        }
+    }
+
+    /// The seeded parents are directories of their own, as they are on a disk. A temp file in
+    /// `config` can only take a declared file's place once its parent is gone.
+    #[test]
+    fn a_nested_session_directory_outlives_its_file() {
+        use file_attributes::{Deletion, FileKind};
+        let (dir, file) = (
+            "/horizon/game/config/mod",
+            "/horizon/game/config/mod/a.json",
+        );
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([("mod/a.json".into(), "{}".into())]),
+            &BTreeSet::from(["mod/a.json".into()]),
+        )
+        .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        let temp = MethodRef {
+            owner: "java/nio/file/Files".into(),
+            name: "createTempFile".into(),
+            descriptor: "()V".into(),
+        };
+        assert_eq!(ctx.runtime.file_kind(dir), FileKind::Directory);
+        assert_eq!(ctx.runtime.delete_path(dir), Deletion::NotEmpty);
+        assert_eq!(ctx.runtime.delete_path(file), Deletion::Deleted);
+        assert_eq!(ctx.runtime.file_kind(file), FileKind::Missing);
+        assert_eq!(ctx.runtime.file_kind(dir), FileKind::Directory);
+        assert!(ctx.runtime.io_path_answerable("config/mod/a.json"));
+        ctx.counted_file_paths(&temp, &["config".into()]);
+        assert!(!ctx.runtime.io_file_unknown(file));
+        assert_eq!(ctx.runtime.delete_path(dir), Deletion::Deleted);
+        ctx.counted_file_paths(&temp, &["config/other".into()]);
+        assert!(!ctx.runtime.io_file_unknown(file));
+        ctx.counted_file_paths(&temp, &["config".into()]);
+        assert!(ctx.runtime.io_file_unknown(file));
+    }
+
+    #[test]
+    fn nested_session_files_seed_only_exact_free_paths() {
+        let seed = |mut host: StdHost, config: &[&str], session: &[&str]| {
+            let before = host.persistent_io_state();
+            let result = host.seed_fabric_files(
+                &config.iter().map(|n| (n.to_string(), "x".into())).collect(),
+                &session.iter().map(|n| n.to_string()).collect(),
+            );
+            if result.is_err() {
+                assert_eq!(host.persistent_io_state(), before, "no partial seed");
+                assert_eq!(host.unknown_host_call_count(), 0);
+                assert!(host.session_config_files.is_empty());
+            }
+            result
+        };
+        let ok = ["a.json", "mod/a.json", "mod/b.json"];
+        seed(StdHost::new(), &ok, &ok).unwrap();
+        let long = format!("{}/{}", "d".repeat(127), "f".repeat(127));
+        assert_eq!(long.len(), 255);
+        seed(StdHost::new(), &[&long], &[&long]).unwrap();
+        let over = format!("{long}f");
+        for bad in [
+            "",
+            "/",
+            "/mod/a",
+            "mod/",
+            "mod//a",
+            "./a",
+            "mod/.",
+            "mod/./a",
+            "mod/../a",
+            "../a",
+            "mod/..",
+            "mod\\a",
+            "mod/a b",
+            "mod/\u{e9}",
+            "mod/a\0",
+            "mod/a:b",
+            "mod/*",
+            &over,
+        ] {
+            assert!(seed(StdHost::new(), &[bad], &[bad]).is_err(), "{bad:?}");
+            assert!(!StdHost::is_fabric_config_name(bad), "{bad:?}");
+        }
+        // Not declared, not supplied, or a file and a directory at once.
+        assert!(seed(StdHost::new(), &["mod/a"], &[]).is_err());
+        assert!(seed(StdHost::new(), &["mod/a", "mod/b"], &["mod/a"]).is_err());
+        assert!(seed(StdHost::new(), &["mod/a"], &["mod/a", "mod/b"]).is_err());
+        assert!(seed(StdHost::new(), &["mod", "mod/a"], &["mod/a"]).is_err());
+        assert!(seed(StdHost::new(), &["m/d", "m/d/a"], &["m/d", "m/d/a"]).is_err());
+        // Jar resources share the lookup, and marks and files of the host stay as they were.
+        for name in ["mod", "mod/a"] {
+            let host = StdHost::new().with_resource(format!("horizon/game/config/{name}"), "r");
+            assert!(seed(host, &["mod/a"], &["mod/a"]).is_err(), "{name}");
+        }
+        for name in ["mod", "mod/a", "mod/a/x"] {
+            let path = format!("/horizon/game/config/{name}");
+            let mut host = StdHost::new();
+            host.mark_presented_paths_unknown([path.as_str()]);
+            assert!(seed(host, &["mod/a"], &["mod/a"]).is_err(), "{name}");
+            let mut host = StdHost::new();
+            let (paths, mut files, bytes, dirs) = host.persistent_io_state();
+            files.insert(path, "kept".into());
+            host.store_persistent_io_state(paths, files, bytes, dirs)
+                .unwrap();
+            assert!(seed(host, &["mod/a"], &["mod/a"]).is_err(), "{name}");
+        }
+    }
+
     #[test]
     fn file_epoch_cause_follows_the_active_namespace() {
         let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));

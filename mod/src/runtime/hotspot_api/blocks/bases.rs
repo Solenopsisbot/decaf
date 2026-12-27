@@ -11,6 +11,7 @@ pub(super) const CHAIN: &str = "net/minecraft/world/level/block/ChainBlock";
 pub(super) const DOOR: &str = "net/minecraft/world/level/block/DoorBlock";
 pub(super) const SHULKER: &str = "net/minecraft/world/level/block/ShulkerBoxBlock";
 pub(super) const STAINED_GLASS: &str = "net/minecraft/world/level/block/StainedGlassBlock";
+pub(super) const DOUBLE_PLANT: &str = "net/minecraft/world/level/block/DoublePlantBlock";
 const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
@@ -22,9 +23,11 @@ pub(super) const PIPE_FIELDS: [&str; 6] = ["NORTH", "EAST", "SOUTH", "WEST", "UP
 pub(super) const DOOR_CTOR: &str = "(Lnet/minecraft/world/level/block/state/properties/BlockSetType;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 pub(super) const DYED_CTOR: &str = "(Lnet/minecraft/world/item/DyeColor;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
 // ChainBlock's superinterfaces (javap -p): no fields, no <clinit>.
-const WATERLOGGABLE: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
-const BUCKET_PICKUP: &str = "net/minecraft/world/level/block/BucketPickup";
-const LIQUID_CONTAINER: &str = "net/minecraft/world/level/block/LiquidBlockContainer";
+pub(super) const WATERLOGGABLE: &str = "net/minecraft/world/level/block/SimpleWaterloggedBlock";
+pub(super) const BUCKET_PICKUP: &str = "net/minecraft/world/level/block/BucketPickup";
+pub(super) const LIQUID_CONTAINER: &str = "net/minecraft/world/level/block/LiquidBlockContainer";
+// Likewise no fields, <clinit> or superinterfaces (javap -p).
+pub(super) const BONEMEALABLE: &str = "net/minecraft/world/level/block/BonemealableBlock";
 const BOOLEAN: &str = "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;";
 const ENUM: &str = "Lnet/minecraft/world/level/block/state/properties/EnumProperty;";
 
@@ -165,6 +168,17 @@ const BASES: &[Base] = &[
         default: &[("FACING", "up")],
         registers: 2,
     },
+    // DoublePlantBlock.createBlockStateDefinition adds HALF (0..14). Its
+    // <init> calls VegetationBlock (0..2), which only calls Block (0..2),
+    // then registers any() with HALF=lower (5..28).
+    Base {
+        class: DOUBLE_PLANT,
+        properties: &["DOUBLE_BLOCK_HALF"],
+        // getstatic DoublePlantBlock.HALF (7).
+        reads: &[(DOUBLE_PLANT, "HALF", &[])],
+        default: &[("DOUBLE_BLOCK_HALF", "lower")],
+        registers: 2,
+    },
 ];
 
 pub(super) fn base(class: &str) -> Option<&'static Base> {
@@ -189,6 +203,8 @@ const ALIASES: &[(&str, &str, &str, &str, &str)] = &[
     // DirectionalBlock.<clinit> 0..3, ShulkerBoxBlock.<clinit> 14..17.
     (DIRECTIONAL, "FACING", ENUM, PROPERTIES, "FACING"),
     (SHULKER, "FACING", ENUM, DIRECTIONAL, "FACING"),
+    // DoublePlantBlock.<clinit> 0..3.
+    (DOUBLE_PLANT, "HALF", ENUM, PROPERTIES, "DOUBLE_BLOCK_HALF"),
 ];
 
 /// The captured BlockStateProperties value a base's static alias holds, under
@@ -287,6 +303,9 @@ pub(super) const CLINIT_REACH: &[(&str, &[(&str, &str)])] = &[
     (WATERLOGGABLE, &[]),
     (BUCKET_PICKUP, &[]),
     (LIQUID_CONTAINER, &[]),
+    // One getstatic and one putstatic; it runs nothing of its own.
+    (DOUBLE_PLANT, &[]),
+    (BONEMEALABLE, &[]),
 ];
 
 /// The classes `BlockStateProperties.<clinit>` builds its values from
