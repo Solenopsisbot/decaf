@@ -1,12 +1,36 @@
-//! Narrow observations about 26.3 client handlers on BlockStateBase.
+//! Narrow observations about 26.3 handlers on Block and BlockStateBase.
 //! Keep every selector, plugin, initialization and write check. In
-//! particular, none of these observations proves an answer to a gameplay
-//! query, or that a registered default was left unchanged.
+//! particular, identifying a reflective operation does not settle default
+//! writes on other paths and does not prove an answer to a gameplay query.
 use super::{hooks::STATE_BASE, *};
 use crate::mixin_handlers::{self, FieldKey, MixinSummary, Owner};
 use std::sync::Arc;
 
 type Pin = (&'static str, &'static str);
+const PUZZLES: Pin = (
+    "fuzs/puzzleslib/fabric/mixin/BlockFabricMixin",
+    "a2a7a04a9b2995859174b8708d016fc87aafe8f927cbf2e29c17aeed5ad2795a",
+);
+const FACTORY: Pin = (
+    "fuzs/puzzleslib/fabric/api/event/v1/core/FabricEventFactory",
+    "ef2eaac07ca96940fc777f2f471d8540e647172d699c97b6a2f4439e56460c84",
+);
+const CLAIMS: Pin = (
+    "xaero/pac/common/mixin/MixinFabricBlock",
+    "d505e5d09ec0beab68fdcb5bf9b4454b8f986c48a4cc490a256458a88919d27c",
+);
+const FIELD_LOOKUP: Pin = (
+    "xaero/pac/common/reflect/Reflection",
+    "6227d329b2cd7c19aff1aa426e4554f44107f210313e4c35790780440f73e3ce",
+);
+const SERVER_CORE: Pin = (
+    "xaero/pac/common/server/core/ServerCore",
+    "9aab5f4c7be569f86a309ebac90369ec2ca9b9fc21ed8c5fd86af4e01415abd5",
+);
+const LEVEL_EVENTS: Pin = (
+    "fuzs/puzzleslib/fabric/api/event/v1/FabricLevelEvents",
+    "55ec04af11f9d09438ba2467fdc01a8f73a1565e8d0978cb3e66c3a1cd4077a2",
+);
 const AXIOM: Pin = (
     "com/moulberry/axiom/mixin/special_place/MixinBlockStateBase",
     "8325d6d4850e504d53f0d25be3d9a419df213bb7aab880bafe7103671aca264a",
@@ -81,6 +105,8 @@ const SUBTLE_HELPERS: &[Pin] = &[
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Handler {
     Ordinary,
+    Puzzles,
+    Claims,
     Model,
     Shape,
     Axiom,
@@ -116,6 +142,11 @@ fn matches_pin(file: &ClassFile, (name, hash): Pin) -> bool {
 }
 
 fn candidate(target: &str, name: &str) -> Option<(Handler, Pin)> {
+    if target == BLOCK_CLASS {
+        return [(Handler::Puzzles, PUZZLES), (Handler::Claims, CLAIMS)]
+            .into_iter()
+            .find(|(_, pin)| pin.0 == name);
+    }
     if target != STATE_BASE {
         return None;
     }
@@ -159,6 +190,8 @@ impl Review {
         };
         if (handler == Handler::Subtle && !SUBTLE_HELPERS.iter().copied().all(helper))
             || (handler == Handler::Axiom && !helper(AXIOM_CLIENT))
+            || (handler == Handler::Puzzles && !(helper(LEVEL_EVENTS) && helper(FACTORY)))
+            || (handler == Handler::Claims && !(helper(SERVER_CORE) && helper(FIELD_LOOKUP)))
         {
             return ordinary();
         }
@@ -181,6 +214,14 @@ impl Review {
     pub(super) fn reflection_kept(&self) -> bool {
         matches!(self.handler, Handler::Subtle | Handler::Axiom)
     }
+    /// All reflective paths in these handlers have been checked separately
+    /// from the constructor proof. None writes the private default or calls
+    /// its setter. Still check ordinary stores and calls, incomplete walks,
+    /// and a block chain with its own way to call the protected setter.
+    pub(super) fn default_reflection_kept(&self) -> bool {
+        self.reflection_kept() || matches!(self.handler, Handler::Puzzles | Handler::Claims)
+    }
+
     // ModernFix's setter writes its own private, unannotated cache.
     // No field with this name occurs in BlockStateBase or StateHolder.
     pub(super) fn private_cache(&self, field: &FieldKey) -> bool {
@@ -214,6 +255,27 @@ fn reviewed_site(
     class: &str,
     method: &str,
 ) -> Option<(Pin, &'static [&'static str])> {
+    // BlockFabricMixin.playerDestroy$1 dispatches the experience-drop event.
+    // The factory initializer makes a MethodType. The two array-backed event
+    // factories construct proxies for listener interfaces, not field handles.
+    if handler == Handler::Puzzles && class == FACTORY.0 {
+        return Some((
+            FACTORY,
+            match method {
+                "<clinit>" => &["java/lang/invoke/MethodType#methodType"],
+                "lambda$create$0" | "lambda$createResult$0" => {
+                    &["java/lang/reflect/Proxy#newProxyInstance"]
+                }
+                _ => return None,
+            },
+        ));
+    }
+    // Both resource-drop hooks pass just the entity to ServerCore. Its
+    // initializer at 102-105 looks up Entity.portalProcess. A reflective
+    // store or any other use of the reflection helper fails this review.
+    if handler == Handler::Claims && class == FIELD_LOOKUP.0 && method == "getFieldReflection" {
+        return Some((FIELD_LOOKUP, &["java/lang/Class#getDeclaredField"]));
+    }
     // AxiomClient.<clinit> requests zstd's no-argument default level.
     if handler == Handler::Axiom && class == ZSTD.0 && method == "defaultCompressionLevel" {
         return Some((
@@ -333,6 +395,17 @@ mod tests {
             handler,
             summary: mixin_handlers::summarize("unread", &|_| None),
         };
+        for pin in [PUZZLES, CLAIMS] {
+            let (h, exact) = candidate(BLOCK_CLASS, pin.0).unwrap();
+            assert_eq!(pin, exact);
+            assert!(candidate(STATE_BASE, pin.0).is_none());
+            assert!(candidate(BLOCK_CLASS, &format!("{}2", pin.0)).is_none());
+            assert!(review(h).default_reflection_kept());
+            assert!(!review(h).reflection_kept());
+        }
+        for h in [Handler::Ordinary, Handler::Shape, Handler::Model] {
+            assert!(!review(h).default_reflection_kept());
+        }
         for pin in [AXIOM, MODEL, SHAPE, SUBTLE] {
             assert_eq!(candidate(STATE_BASE, pin.0).unwrap().1, pin);
             assert!(candidate(STATE, pin.0).is_none());
@@ -385,11 +458,57 @@ mod tests {
     }
 
     #[test]
+    fn default_review_is_specific_to_the_reflective_site() {
+        for (h, caller, member, op) in [
+            (
+                Handler::Claims,
+                FIELD_LOOKUP,
+                "getFieldReflection",
+                "java/lang/Class#getDeclaredField",
+            ),
+            (
+                Handler::Puzzles,
+                FACTORY,
+                "<clinit>",
+                "java/lang/invoke/MethodType#methodType",
+            ),
+            (
+                Handler::Puzzles,
+                FACTORY,
+                "lambda$create$0",
+                "java/lang/reflect/Proxy#newProxyInstance",
+            ),
+            (
+                Handler::Puzzles,
+                FACTORY,
+                "lambda$createResult$0",
+                "java/lang/reflect/Proxy#newProxyInstance",
+            ),
+        ] {
+            assert_eq!(
+                reviewed_site(h, caller.0, member),
+                Some((caller, &[op][..]))
+            );
+            assert!(reviewed_site(h, caller.0, "setReflectFieldValue").is_none());
+            assert!(reviewed_site(h, SERVER_CORE.0, member).is_none());
+            assert!(reviewed_site(Handler::Ordinary, caller.0, member).is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "requires the 26.3 client jars"]
     fn real_block_state_pins_reject_changed_bytes() {
         use std::io::Read;
         let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
         for (jar, pins) in [
+            (
+                "puzzleslib-v26.3.19-mc26.3.x+fabric.jar",
+                vec![PUZZLES, FACTORY, LEVEL_EVENTS],
+            ),
+            (
+                "open-parties-and-claims-fabric-26.3-0.34.1.jar",
+                vec![CLAIMS, FIELD_LOOKUP, SERVER_CORE],
+            ),
             ("modernfix-5.27.21-build.1.jar", vec![MODEL]),
             ("moreculling-fabric-26.3-1.9.2.jar", vec![SHAPE]),
             (

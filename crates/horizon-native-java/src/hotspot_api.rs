@@ -6243,6 +6243,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the pinned Snow Real Magic, Puzzles Lib and Open Parties and Claims jars"]
+    fn verified_block_reflection_preserves_only_the_guarded_write() {
+        use std::io::Read;
+        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let mut entries = Vec::new();
+        for (jar, classes) in [
+            (
+                "SnowRealMagic-mc26.3-Fabric-26.3.4.jar",
+                &[
+                    "snownee/snow/mixin/BlockMixin",
+                    "snownee/snow/block/SnowVariant",
+                ][..],
+            ),
+            (
+                "puzzleslib-v26.3.19-mc26.3.x+fabric.jar",
+                &[
+                    "fuzs/puzzleslib/fabric/mixin/BlockFabricMixin",
+                    "fuzs/puzzleslib/fabric/api/event/v1/FabricLevelEvents",
+                    "fuzs/puzzleslib/fabric/api/event/v1/core/FabricEventFactory",
+                ][..],
+            ),
+            (
+                "open-parties-and-claims-fabric-26.3-0.34.1.jar",
+                &[
+                    "xaero/pac/common/mixin/MixinFabricBlock",
+                    "xaero/pac/common/server/core/ServerCore",
+                    "xaero/pac/common/reflect/Reflection",
+                ][..],
+            ),
+        ] {
+            let mut zip =
+                zip::ZipArchive::new(std::fs::File::open(root.join(jar)).unwrap()).unwrap();
+            for class in classes {
+                let name = format!("{class}.class");
+                let mut buf = Vec::new();
+                zip.by_name(&name).unwrap().read_to_end(&mut buf).unwrap();
+                entries.push((name, buf));
+            }
+        }
+        let configs = [
+            (
+                "snow.json",
+                r#"{"package":"snownee.snow.mixin","mixins":["BlockMixin"]}"#,
+            ),
+            (
+                "puzzles.json",
+                r#"{"package":"fuzs.puzzleslib.fabric.mixin","mixins":["BlockFabricMixin"]}"#,
+            ),
+            (
+                "claims.json",
+                r#"{"package":"xaero.pac.common.mixin","mixins":["MixinFabricBlock"]}"#,
+            ),
+        ];
+        let ctor = block_member(
+            BLOCK_CLASS,
+            "<init>",
+            &format!("({BLOCK_PROPERTIES_DESC})V"),
+        );
+        for order in [
+            r#""snow.json","puzzles.json","claims.json""#,
+            r#""claims.json","puzzles.json","snow.json""#,
+        ] {
+            let metadata =
+                format!(r#"{{"schemaVersion":1,"id":"demo","version":"1.0","mixins":[{order}]}}"#);
+            for changed in std::iter::once(None).chain((2..entries.len()).map(Some)) {
+                let mut files = entries.clone();
+                if let Some(i) = changed {
+                    files[i].1[5] ^= 1;
+                }
+                let jar = jar_from_entries(
+                    &files
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_slice()))
+                        .chain(configs.iter().map(|(k, v)| (*k, v.as_bytes())))
+                        .chain([("fabric.mod.json", metadata.as_bytes())])
+                        .collect::<Vec<_>>(),
+                );
+                let mut session = HostSession::new(
+                    jar,
+                    StdHost::with_counted_history(),
+                    Arc::new(Routes::default()),
+                );
+                let mut ctx = session.enter();
+                let hooks = ctx.block_hooks(&ctor, &[]).unwrap();
+                assert!(
+                    hooks.register && !hooks.graph,
+                    "{order} {changed:?} {hooks:?}"
+                );
+                assert_eq!(ctx.host().unknown_host_call_count(), 1);
+                assert_eq!(
+                    hooks.conditional_property.as_deref(),
+                    changed.is_none().then_some("layers"),
+                    "{order} {changed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn verified_block_hooks_follow_selected_targets() {
         let block = "net/minecraft/world/level/block/";
         for (class, selector) in [

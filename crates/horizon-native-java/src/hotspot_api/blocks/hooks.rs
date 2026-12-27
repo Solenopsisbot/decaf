@@ -259,7 +259,7 @@ impl BlockHooks {
             let guarded_member = self.guarded.as_ref().is_some_and(|(m, name, desc)| {
                 m == mixin && *name == member.name && *desc == member.descriptor
             });
-            if !guarded_member && replaces_default(member, chain_registers) {
+            if !guarded_member && replaces_default(member, chain_registers, review) {
                 self.register = true;
                 self.conditional_property = None;
                 self.guarded = None;
@@ -330,7 +330,8 @@ impl BlockHooks {
 /// Whether a selected member may store `Block.defaultBlockState` or call
 /// `registerDefaultState` ([`BlockHooks::bodies`]): an accessor setter or an
 /// invoker naming them (mod code may call either at any time), or a body
-/// whose closure stores the field, names the method or is reflective.
+/// whose closure stores the field, names the method or uses reflection
+/// beyond the exact operations reviewed in `client_graph`.
 ///
 /// A body whose closure is not fully known (`Effects::opaque`) replaces the
 /// default only when `chain_registers` ([`HostContext::chain_registers_later`]).
@@ -344,7 +345,11 @@ impl BlockHooks {
 /// classes call it only in constructors (javap 26.3, every caller). Reflection
 /// from code Decaf never follows is the same for a handler on any class and
 /// is not what this proof reads.
-fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: bool) -> bool {
+fn replaces_default(
+    member: &mixin_handlers::MemberSummary,
+    chain_registers: bool,
+    review: &Review,
+) -> bool {
     match member.role {
         Role::Shadow => false,
         Role::Accessor => {
@@ -357,7 +362,7 @@ fn replaces_default(member: &mixin_handlers::MemberSummary, chain_registers: boo
             .any(|s| s.may_select("registerDefaultState")),
         _ => {
             (chain_registers && !member.effects.complete())
-                || member.effects.reflective()
+                || (member.effects.reflective() && !review.default_reflection_kept())
                 || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
                 || member.effects.may_call("registerDefaultState")
         }

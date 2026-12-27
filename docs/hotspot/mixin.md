@@ -1355,6 +1355,19 @@ give to the block graph. It cannot establish arbitrary serializer or native code
 The ordinary walk keeps its earlier cutoff. Both walks preserve the reflection flags, so
 default-state writes, other gameplay reads and file effects keep their independent checks.
 
+#### Conditional block defaults
+
+Snow Real Magic registers a default only for states carrying its `layers` property.
+For an owner without that property the check can preserve the mod's own explicit
+default writes across four reviewed reflective handlers. Two are the Axiom and
+Subtle Effects handlers described above. Puzzles Lib makes a method type and
+listener proxies for experience events. Open Parties and Claims looks up
+`Entity.portalProcess` when its resource-drop helper initializes. The new checks
+pin the handlers, the event and server classes, and the reflection helpers.
+A changed helper, unexpected operation, additional writer or incomplete walk of
+a chain that can call the setter later still prevents that conclusion. The check
+does not exempt vanilla constructor counts or answer vanilla default reads.
+
 #### The version Mixin that changes no answer
 
 Decaf folds two adjacent reads on 26.3: `DetectedVersion.BUILT_IN.name()` and, on the seeded current
