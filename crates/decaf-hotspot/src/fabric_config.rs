@@ -14,6 +14,8 @@ pub(crate) struct ClientVersion {
     /// Every entry name, one per line, in the central directory's order. Names only: they give
     /// the client's builtin `minecraft` container its root (`loader/builtin_roots.rs`).
     names: Arc<str>,
+    /// The bytes of the few entries a mod may read through that root ([`Self::READABLE`]).
+    data: Arc<[(String, Vec<u8>)]>,
 }
 
 impl ClientVersion {
@@ -21,6 +23,12 @@ impl ClientVersion {
     const ENTRY: &str = "70444a856374443fbd57e4b23e9acfdd50309b25906ced3e3cf658abf25dd3ae";
     /// SHA-256 of [`Self::names`] over that jar: 34,227 names, each followed by a newline.
     const NAMES: &str = "2616c63acb3493adc5cc4ce248bf3b4307bdcf66625ccfb490197429f72149a6";
+    /// The only entries whose bytes are kept: Moog's Structure Lib reads every mod's structure
+    /// sets with `Files.readString`, the game's own among them.
+    const READABLE: &str = "data/minecraft/worldgen/structure_set/";
+    /// SHA-256 of [`Self::data`] over that jar: for each of the 21 `.json` entries under
+    /// [`Self::READABLE`], in the jar's order, its name, a newline and its 7,882 bytes in all.
+    const DATA: &str = "839e559a52242e7376a7fc85a02d2a76dbd8e3ece4d1b89173d9da48df82dde2";
 
     pub fn read(path: &str) -> Result<Self, String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -50,9 +58,30 @@ impl ClientVersion {
         if format!("{:x}", Sha256::digest(&names)) != Self::NAMES {
             return Err("changed 26.3 client entry names".into());
         }
+        let mut data = Vec::new();
+        let mut hash = Sha256::new();
+        for name in names
+            .lines()
+            .filter(|name| name.starts_with(Self::READABLE) && name.ends_with(".json"))
+        {
+            let mut bytes = Vec::new();
+            jar.by_name(name)
+                .map_err(|e| e.to_string())?
+                .take(1794 + 1) // the largest, bounded as above
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            hash.update(name);
+            hash.update(b"\n");
+            hash.update(&bytes);
+            data.push((name.to_owned(), bytes));
+        }
+        if format!("{:x}", hash.finalize()) != Self::DATA {
+            return Err("changed 26.3 client structure sets".into());
+        }
         Ok(Self {
             version: bytes,
             names: names.into(),
+            data: data.into(),
         })
     }
 
@@ -62,6 +91,11 @@ impl ClientVersion {
 
     pub fn names(&self) -> &str {
         &self.names
+    }
+
+    /// Entry names and their exact bytes, in the jar's order.
+    pub fn data(&self) -> &[(String, Vec<u8>)] {
+        &self.data
     }
 }
 
@@ -417,6 +451,25 @@ mod tests {
         );
         let fake = tempfile::NamedTempFile::new().unwrap();
         assert!(ClientVersion::read(fake.path().to_str().unwrap()).is_err());
+    }
+
+    /// Needs the real client jar, which is never committed (`DECAF_FABRIC_CLIENT_JAR`).
+    #[test]
+    fn the_client_jar_gives_its_structure_sets_and_no_other_bytes() {
+        let Some(path) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR") else {
+            eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+            return;
+        };
+        let input = ClientVersion::read(path.to_str().unwrap()).unwrap();
+        assert_eq!(input.data().len(), 21);
+        let total: usize = input.data().iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(total, 7882);
+        for (name, bytes) in input.data() {
+            assert!(name.starts_with(ClientVersion::READABLE), "{name}");
+            assert!(input.names().lines().any(|line| line == name), "{name}");
+            let set: Value = serde_json::from_slice(bytes).unwrap();
+            assert!(set["placement"]["type"].is_string(), "{name}");
+        }
     }
 
     #[test]

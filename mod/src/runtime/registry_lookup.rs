@@ -65,6 +65,53 @@ impl StdHost {
                 .any(|entry| entry.id == id && entry.written_before_build)
     }
 
+    /// Whether `r` is `Registry.keySet()`, named through any class or interface that has it.
+    pub fn registry_key_set(r: &MethodRef) -> bool {
+        r.name == "keySet"
+            && r.descriptor == "()Ljava/util/Set;"
+            && matches!(
+                r.owner.as_str(),
+                "net/minecraft/core/Registry"
+                    | "net/minecraft/core/WritableRegistry"
+                    | "net/minecraft/core/DefaultedRegistry"
+                    | "net/minecraft/core/MappedRegistry"
+                    | "net/minecraft/core/DefaultedMappedRegistry"
+            )
+    }
+
+    /// The object registered under `id` in the vanilla built-in `registry`, when this session
+    /// recorded one registration of that id and the object is surely in no other row of the
+    /// registry. 26.3's `MappedRegistry.register` throws before it writes for an id or an object it
+    /// already has, so any other row may be of a call that failed.
+    ///
+    /// `None` proves nothing: vanilla's own entries have no row. The caller has to know that the
+    /// object is not one of vanilla's.
+    pub fn sole_built_in_entry(&self, registry: &Value, id: &Value) -> Option<&Value> {
+        let name = host_registry::registry_id(registry)?;
+        if host_registry::is_root_registry(registry)
+            || !crate::runtime::vanilla_registries::is_built_in(name)
+            || *registry != host_registry::registry(name)
+            || self.jar_registries.contains(name)
+        {
+            return None;
+        }
+        let id = host_ids::identifier_key(id)?;
+        let rows = || {
+            self.registrations
+                .iter()
+                .filter(move |row| row.registry == name)
+        };
+        let mut found = rows().filter(|row| row.id == id);
+        let entry = found.next()?;
+        if found.next().is_some() || matches!(entry.value, Value::Ref(None)) {
+            return None;
+        }
+        rows()
+            .filter(|row| row.id != id)
+            .all(|row| crate::runtime::same_java_object(&row.value, &entry.value) == Some(false))
+            .then_some(&entry.value)
+    }
+
     pub fn is_registry_root(value: &Value) -> bool {
         host_registry::is_root_registry(value)
     }
@@ -211,6 +258,100 @@ mod tests {
         );
         host.jar_registries.insert("example:later".to_owned());
         assert!(host.initial_registry_values(&root).is_none());
+    }
+
+    #[test]
+    fn only_a_sole_recorded_entry_of_a_built_in_registry_is_known() {
+        use crate::runtime::vanilla_registries::registry_id;
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let built_in = |field| {
+            host_registry::registry(
+                registry_id("net/minecraft/core/registries/BuiltInRegistries", field).unwrap(),
+            )
+        };
+        let (items, sounds) = (built_in("ITEM"), built_in("SOUND_EVENT"));
+        let id = host_ids::identifier_of_text;
+        let known = |host: &StdHost, registry: &Value, text: &str| {
+            host.sole_built_in_entry(registry, &id(text)).cloned()
+        };
+        assert_eq!(known(&host, &sounds, "demo:one"), None);
+        let one = crate::runtime::callback_marker::test_token("one");
+        let two = crate::runtime::callback_marker::test_token("two");
+        host.record_observed_registry("minecraft:sound_event", "demo:one".into(), one.clone());
+        host.record_observed_registry("minecraft:sound_event", "demo:two".into(), two);
+        assert_eq!(known(&host, &sounds, "demo:one"), Some(one.clone()));
+        assert!(known(&host, &sounds, "demo:two").is_some());
+
+        // Neither an id nobody was seen to register, nor vanilla's own, nor another registry's.
+        assert_eq!(known(&host, &sounds, "demo:three"), None);
+        assert_eq!(known(&host, &items, "minecraft:stone"), None);
+        assert_eq!(known(&host, &items, "demo:one"), None);
+        // Only an identifier names an entry, and only in a built-in registry.
+        for key in [
+            Value::Ref(None),
+            Value::Ref(Some("demo:one".into())),
+            host_ids::resource_key_named("minecraft:sound_event", "demo:one"),
+        ] {
+            assert_eq!(host.sole_built_in_entry(&sounds, &key), None, "{key:?}");
+        }
+        for registry in [
+            host_registry::root_registry(),
+            host_registry::built_registry(host_registry::MAPPED, "demo:custom"),
+            one,
+        ] {
+            host.registrations.push(crate::runtime::RegistryEntry {
+                registry: "demo:custom".into(),
+                id: "demo:one".into(),
+                value: crate::runtime::callback_marker::test_token("custom"),
+                declaration: None,
+            });
+            assert_eq!(known(&host, &registry, "demo:one"), None, "{registry:?}");
+        }
+
+        let mut push = |id: &str, value: Value| {
+            host.registrations.push(crate::runtime::RegistryEntry {
+                registry: "minecraft:sound_event".into(),
+                id: id.into(),
+                value,
+                declaration: None,
+            });
+        };
+        // The second registration of an id throws, and so does the second of an object: which of
+        // the two ids went in is not known.
+        push("demo:two", crate::runtime::callback_marker::test_token("again"));
+        let shared = crate::runtime::callback_marker::test_token("shared");
+        push("demo:first", shared.clone());
+        push("demo:second", shared);
+        push("demo:null", Value::Ref(None));
+        for text in ["demo:two", "demo:first", "demo:second", "demo:null"] {
+            assert_eq!(known(&host, &sounds, text), None, "{text}");
+        }
+        assert!(known(&host, &sounds, "demo:one").is_some());
+
+        // A registry a jar made under that id is not the game's.
+        host.jar_registries.insert("minecraft:sound_event".into());
+        assert_eq!(known(&host, &sounds, "demo:one"), None);
+        assert_eq!(host.unknown_host_call_count(), 0);
+    }
+
+    #[test]
+    fn only_the_registrys_own_key_set_is_one() {
+        let set = "()Ljava/util/Set;";
+        for owner in ["Registry", "MappedRegistry", "DefaultedMappedRegistry"] {
+            let owner = format!("net/minecraft/core/{owner}");
+            assert!(StdHost::registry_key_set(&call(&owner, "keySet", set)));
+            assert!(!StdHost::registry_key_set(&call(
+                &owner,
+                "registryKeySet",
+                set
+            )));
+            assert!(!StdHost::registry_key_set(&call(&owner, "keySet", "()V")));
+        }
+        assert!(!StdHost::registry_key_set(&call(
+            "java/util/Map",
+            "keySet",
+            set
+        )));
     }
 
     const CONDITIONS: &str = "repurposed_structures:json_conditions";

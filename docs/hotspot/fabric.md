@@ -1105,7 +1105,11 @@ root now carries a kind (`FabricJarKind`, written last on the root handle) that 
   read them (`readAllBytes`, `readString`, `readAllLines`, `lines`, `newInputStream`, `newBufferedReader`, `size`, `copy`,
   `move`) are counted on its paths, as are `toUri` and `getFileSystem`. A client launch has another game jar, which the
   committed index never answers for. With `--fabric-client-version-jar` (the pinned 26.3 client by SHA-256) the names
-  zip holds that verified jar's own 34,227 entry names, under the same rules. Without it, or off the pinned Fabric
+  zip holds that verified jar's own 34,227 entry names, under the same rules but one: its 21
+  `data/minecraft/worldgen/structure_set/*.json` entries hold the jar's real bytes (7,882, digest-pinned in
+  `ClientVersion`), and `Files.readString` of them is the JDK's own. Moog's Structure Lib reads every container's structure
+  sets so. Every other entry is empty and its reads, like every other content or size member, stay counted
+  (`JarRoots.filled`). Without the flag, or off the pinned Fabric
   surface, a client's `minecraft` roots stay counted.
   The index answers for its own jar only (integration 1220a). Its header names the jar's SHA-256 (`a362163e…`,
   `builtin_roots::INDEX_GAME_JAR_SHA256`). A launch's game jar is known only through its shim surface:
@@ -1143,7 +1147,8 @@ Everything else stays counted:
 - a `Files` call that also names a default-file-system path (a copy out of the jar), which keeps the file model's rule. A
   `Files` member outside the model's list (`walk`, `size`, `newDirectoryStream`, …) over any other path is counted as before;
 - a client launch's `minecraft` roots without its verified jar, `java`'s other than `findPath` (above), and the roots of a mod that is not exact;
-- `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter (above);
+- `toUri` and `getFileSystem` on the `fabricloader` and `minecraft` roots, and content and size reads on the latter, except `readString` of a
+  client's structure sets (above);
 - `getClass()` called through a `Path`-typed receiver (`invokeinterface Path.getClass`), as on any path before realpack-r7:
   the `Path` policy passes only its lexical members. Called through `Object` it is the JVM's own and answers
   `jdk.nio.zipfs.ZipPath`;
@@ -1174,8 +1179,14 @@ bytes. Otherwise the call is counted as before.
 - Namespaces, files, listings, overlays, the pack id and the thrown exceptions are the mod jar's and Fabric's own.
 - `PackType.getDirectory`, `IoSupplier.create(Path)`, `FileUtil.validatePath` and `ModPackResourcesUtil.containsDefault`
   are folded from their pinned bodies. `Files.walkFileTree` runs only for the pinned visitor, which ignores the file times.
-- A Mixin or class tweaker that may change the pack classes or a folded type refuses the class, and counts. One on
-  `FileUtil` refuses only `getRootResource`.
+  Its `super()` call to `SimpleFileVisitor` is the only one the sandbox lets through. A mod's own is still refused.
+- A Mixin or class tweaker that may change the pack classes or a folded type refuses the class, and counts. The refusal
+  names the mixins known to be on it. One on `FileUtil` refuses only `getRootResource`.
+- Two mixins on `ModNioPackResources` are followed, only with their pinned bytes and a certain selection: Fusion 1.3.17's
+  `ModNioPackResourcesMixin` and CreativeCore 2.14.25's `ModNioResourcePackAccessor`. The class keeps the interface and
+  the methods Mixin made. Fusion's handler runs where Mixin calls it, on the mod's root paths. It returns them unchanged
+  when no root has a `pack.mcmeta`. Otherwise it reads the game's `ResourceMetadata`, which has no answer, and `create`
+  fails. Any other difference between the woven and the pinned class refuses it.
 - **Nothing delivers the pack.** The game's pack repository never sees it, so `create` still counts once for each pack it
   answers. A `null` answer has nothing to deliver and does not count.
 - `location()` counts and refuses: the `PackLocationInfo` is not built. `getMetadataSection` and the default icon and

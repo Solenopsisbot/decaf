@@ -2536,12 +2536,14 @@ impl HorizonJava {
                 (context.block_range, context.entity_range) =
                     server_facts::interaction_ranges(host, uuid);
             }
-            // The breaking player's game mode, for `isCreative()` (`facade_break_mode.rs`).
+            // The breaking player's game mode and pose, for `isCreative()` and `isCrouching()`
+            // (`facade_break_mode.rs`), and their tags, for `entityTags()` (`facade_tags.rs`).
             if event == GameEvent::BlockBreakBefore
                 && let Some(uuid) = context.player
             {
                 context.break_creative = server_facts::player_creative(host, uuid);
                 context.break_crouching = server_facts::player_crouching(host, uuid);
+                context.break_tags = server_facts::player_tags(host, uuid);
             }
             // The players' `Abilities` as they stand at this firing, for `getAbilities()`
             // (`server_facts::player_abilities`), who is an operator, for `isOp`, who holds

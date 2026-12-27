@@ -470,7 +470,9 @@ mod tests {
     fn block<'l>(env: &mut JNIEnv<'l>, id: &str) -> JObject<'l> {
         let key = format!("game/block/minecraft:{id}");
         let value = Value::Host(HostRef::new(HostKind::GameRegistryObject, key));
-        with(|s| s.encode_value(env, value, BLOCK_DESC)).unwrap()
+        // The first block runs `Block`'s class initializer with the state given back, as every
+        // native's encode does.
+        retrying(env, |s, env| s.encode_value(env, value.clone(), BLOCK_DESC)).unwrap()
     }
 
     fn family<'l>(env: &mut JNIEnv<'l>, id: &str) -> Result<JObject<'l>, String> {

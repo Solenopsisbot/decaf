@@ -1,6 +1,9 @@
 package testprobe;
 
 import decaf.rt.Refused;
+import decaf.rt.SymbolicCall;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -11,6 +14,9 @@ import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.ai.attributes.RangedAttribute;
+import net.minecraft.world.entity.animal.Animal;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.monster.Monster;
 
 /** Attribute builders as wover's {@code StoryNpc} and BetterEnd's {@code EndAttributes} use them. */
 public final class AttributeBuilderProbe {
@@ -73,6 +79,25 @@ public final class AttributeBuilderProbe {
                 Identifier.parse("attributeprobe:" + path), attribute);
     }
 
+    /**
+     * The call site the mod loader writes for {@code createBaseHorseAttributes()} in AdventureZ's
+     * {@code NightmareEntity}, which extends {@code SkeletonHorse}: this fixture is not rewritten.
+     */
+    private static AttributeSupplier.Builder nightmareBase() {
+        try {
+            var lookup = MethodHandles.lookup();
+            var type = MethodType.methodType(AttributeSupplier.Builder.class);
+            var original = lookup.findStatic(AbstractHorse.class, "createBaseHorseAttributes", type);
+            return (AttributeSupplier.Builder) SymbolicCall.bootstrap(lookup, "createBaseHorseAttributes", type,
+                    original, "net/minecraft/world/entity/animal/equine/SkeletonHorse")
+                    .dynamicInvoker().invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new AssertionError(e);
+        }
+    }
+
     /** Nothing here is counted. */
     public static void answered() {
         var mob = Mob.createMobAttributes();
@@ -81,6 +106,37 @@ public final class AttributeBuilderProbe {
         check(mob.add(attribute("ARMOR")) == mob, "add(holder) returns this");
         check(Mob.createMobAttributes() != mob, "one builder for each call");
         check(LivingEntity.createLivingAttributes() != null, "living");
+
+        // AdventureZ's BlackstoneGolemEntity.createStoneGolemAttributes(), add by add.
+        var monster = Monster.createMonsterAttributes();
+        check(monster.getClass() == AttributeSupplier.Builder.class, "a real monster builder");
+        check(monster.add(attribute("MAX_HEALTH"), 600.0)
+                .add(attribute("MOVEMENT_SPEED"), 0.24)
+                .add(attribute("KNOCKBACK_RESISTANCE"), 2.5)
+                .add(attribute("ATTACK_DAMAGE"), 14.0)
+                .add(attribute("ATTACK_KNOCKBACK"), 2.8)
+                .add(attribute("FOLLOW_RANGE"), 38.0) == monster, "a monster's own adds");
+        check(Monster.createMonsterAttributes() != monster, "one monster builder for each call");
+
+        // AdventureZ's MammothEntity.createMammothAttributes().
+        var animal = Animal.createAnimalAttributes();
+        check(animal.getClass() == AttributeSupplier.Builder.class, "a real animal builder");
+        check(animal.add(attribute("MAX_HEALTH"), 40.0)
+                .add(attribute("MOVEMENT_SPEED"), 0.25)
+                .add(attribute("FOLLOW_RANGE"), 26.0)
+                .add(attribute("ATTACK_DAMAGE"), 7.0)
+                .add(attribute("ATTACK_KNOCKBACK"), 0.5) == animal, "an animal's own adds");
+        check(Animal.createAnimalAttributes() != animal, "one animal builder for each call");
+
+        // AdventureZ's NightmareEntity.createNightmareAttributes(), by its inherited owner.
+        var nightmare = nightmareBase();
+        check(nightmare.getClass() == AttributeSupplier.Builder.class, "a real horse builder");
+        check(nightmare.add(attribute("MAX_HEALTH"), 40.0)
+                .add(attribute("MOVEMENT_SPEED"), 0.215)
+                .add(attribute("ATTACK_DAMAGE"), 7.0) == nightmare, "a horse's own adds");
+        check(nightmareBase() != nightmare, "one horse builder for each call");
+        check(AbstractHorse.createBaseHorseAttributes() != null, "the declaring class");
+
         check(AttributeSupplier.builder() != null, "builder()");
 
         var attribute = new Plain("probe.plain", 0.0);
@@ -100,6 +156,34 @@ public final class AttributeBuilderProbe {
 
     public static void create() {
         Mob.createMobAttributes();
+    }
+
+    public static void createMonster() {
+        Monster.createMonsterAttributes();
+    }
+
+    public static void createAnimal() {
+        Animal.createAnimalAttributes();
+    }
+
+    public static void createHorse() {
+        AbstractHorse.createBaseHorseAttributes();
+    }
+
+    public static void createNightmare() {
+        nightmareBase();
+    }
+
+    public static void buildAnimal() {
+        Animal.createAnimalAttributes().build();
+    }
+
+    public static void buildNightmare() {
+        nightmareBase().build();
+    }
+
+    public static void buildMonster() {
+        Monster.createMonsterAttributes().build();
     }
 
     public static void build() {

@@ -96,12 +96,138 @@ const CRAWL_PLUGIN: [u8; 32] = [
     0x3a, 0x8f, 0xfa, 0x71, 0xd8, 0x4d, 0xaf, 0x79, 0x9a, 0x97, 0x12, 0x5d, 0x4a, 0x9b, 0x98, 0xd8,
 ];
 
+// Only the state at a known neighbour, during a placement. Cardinal Components
+// tick callbacks and Fabric attachment accessors inherit code. Neither class
+// in either chain defines, intercepts or calls getBlockState. The two C2ME
+// handlers wrap getNextEntityId and random source construction. Their plugin
+// adds ACC_VOLATILE to annotated fields only. All four remain opaque elsewhere.
+const PLACEMENT_FILES: [(&str, [u8; 32]); 9] = [
+    (
+        "org/ladysnake/cca/mixin/level/common/MixinServerLevel",
+        [
+            0xc2, 0x5b, 0x4c, 0x6c, 0xa9, 0x66, 0x17, 0x81, 0x3f, 0x5f, 0xbb, 0x78, 0xba, 0x34,
+            0xdf, 0x54, 0xc0, 0x9f, 0x7f, 0x72, 0xcc, 0xd5, 0x86, 0x60, 0x3e, 0xbf, 0xe3, 0x8b,
+            0xe1, 0x38, 0x8b, 0x72,
+        ],
+    ),
+    (
+        "org/ladysnake/cca/mixin/level/common/MixinLevel",
+        [
+            0x38, 0xe1, 0x68, 0xd7, 0x7c, 0x1c, 0xd9, 0xc8, 0x35, 0x07, 0x7e, 0x55, 0x00, 0x33,
+            0xb4, 0xef, 0x40, 0xd5, 0x2f, 0x8a, 0x31, 0xb8, 0x8f, 0x58, 0xf2, 0xec, 0x24, 0x6f,
+            0xe1, 0xc2, 0x7f, 0xa4,
+        ],
+    ),
+    (
+        "net/fabricmc/fabric/mixin/attachment/LevelChunkMixin",
+        [
+            0x81, 0xa8, 0x04, 0x19, 0x88, 0x5b, 0xc0, 0x7d, 0x11, 0x75, 0x3f, 0x08, 0x61, 0xd1,
+            0x61, 0xf2, 0xef, 0xdd, 0xf0, 0x63, 0x3c, 0x34, 0xa1, 0x86, 0xa0, 0xc9, 0x77, 0xe8,
+            0x65, 0x7e, 0x96, 0x42,
+        ],
+    ),
+    (
+        "net/fabricmc/fabric/mixin/attachment/AttachmentTargetsMixin",
+        [
+            0xec, 0xc2, 0x88, 0x03, 0xbe, 0x2f, 0xf0, 0xee, 0x68, 0x52, 0x1b, 0x40, 0x8e, 0x0e,
+            0x23, 0x84, 0xfe, 0x8d, 0xfc, 0xbd, 0x2a, 0x69, 0xd0, 0x09, 0x99, 0xaa, 0x4f, 0xb2,
+            0x57, 0x5d, 0x29, 0xff,
+        ],
+    ),
+    (
+        "com/ishland/c2me/fixes/worldgen/threading_issues/mixin/threading/MixinServerWorld",
+        [
+            0x85, 0x81, 0x5b, 0x1d, 0xd4, 0x52, 0x11, 0xec, 0x09, 0xaa, 0xfd, 0xf8, 0xff, 0x3a,
+            0xff, 0x9d, 0xc5, 0xee, 0x29, 0x92, 0x87, 0x10, 0xe6, 0xc8, 0x4a, 0x94, 0x5b, 0x49,
+            0x10, 0xaa, 0x33, 0x6d,
+        ],
+    ),
+    (
+        "com/ishland/c2me/fixes/worldgen/threading_issues/mixin/threading_detections/random_instances/MixinWorld",
+        [
+            0x9a, 0x05, 0xce, 0x48, 0x5c, 0x1a, 0x8f, 0xcc, 0x21, 0x54, 0x5b, 0x78, 0x62, 0x88,
+            0xdb, 0xa9, 0xe0, 0xf2, 0x3b, 0x42, 0x31, 0x2f, 0x67, 0xb2, 0x0b, 0x61, 0xcb, 0x31,
+            0xe5, 0xf0, 0x56, 0x2f,
+        ],
+    ),
+    (
+        "com/ishland/c2me/fixes/worldgen/threading_issues/MixinPlugin",
+        [
+            0xda, 0xdc, 0x7f, 0xfd, 0x42, 0xde, 0xdd, 0xd8, 0x0a, 0x0f, 0x6d, 0x87, 0x48, 0x5f,
+            0x86, 0x4c, 0xc1, 0x18, 0x73, 0xde, 0x34, 0x87, 0xdb, 0x0e, 0x68, 0xbc, 0xf6, 0x35,
+            0xe1, 0x1e, 0x72, 0x17,
+        ],
+    ),
+    (
+        "com/ishland/c2me/fixes/worldgen/threading_issues/asm/ASMTransformerMakeVolatile",
+        [
+            0x75, 0x3c, 0xa4, 0x43, 0x0c, 0x8c, 0xa3, 0xf1, 0x6e, 0xa9, 0xfe, 0x8b, 0x3a, 0x58,
+            0xfa, 0x64, 0x64, 0x62, 0x8a, 0x27, 0xff, 0xfc, 0x17, 0xa2, 0xd2, 0xd6, 0xf1, 0x8d,
+            0x69, 0x68, 0xf0, 0xb8,
+        ],
+    ),
+    (
+        "com/ishland/c2me/base/common/ModuleMixinPlugin",
+        [
+            0xd4, 0xc8, 0xf3, 0x1d, 0x4f, 0xba, 0x90, 0xa5, 0x29, 0x62, 0xfb, 0x0e, 0x57, 0x0e,
+            0x0e, 0xb5, 0x85, 0xee, 0xbd, 0x4c, 0xc6, 0xad, 0x1d, 0xa5, 0xd2, 0x91, 0x39, 0x43,
+            0xd6, 0x87, 0xb5, 0x85,
+        ],
+    ),
+];
+const SERVER_LEVEL: &str = "net/minecraft/server/level/ServerLevel";
+const LEVEL: &str = "net/minecraft/world/level/Level";
+const LEVEL_CHUNK: &str = "net/minecraft/world/level/chunk/LevelChunk";
+
+fn placement_read<'a>(
+    target: &str,
+    mixin: &str,
+    configs: &PluginConfigs,
+    lookup: &Lookup<'a>,
+) -> bool {
+    let Some(Some(plugins)) = configs.plugins.get(mixin) else {
+        return false;
+    };
+    let pinned = |i: usize| {
+        let (name, hash) = PLACEMENT_FILES[i];
+        lookup(name).is_some_and(|f| f.name.as_str() == name && sha256(&f.raw) == hash)
+    };
+    if target == SERVER_LEVEL && mixin == PLACEMENT_FILES[0].0 {
+        return plugins.is_empty() && pinned(0) && pinned(1);
+    }
+    if target == LEVEL_CHUNK && mixin == PLACEMENT_FILES[2].0 {
+        return plugins.is_empty() && pinned(2) && pinned(3);
+    }
+    let i = match target {
+        SERVER_LEVEL => 4,
+        LEVEL => 5,
+        _ => return false,
+    };
+    mixin == PLACEMENT_FILES[i].0
+        && plugins.len() == 1
+        && plugins.contains(PLACEMENT_FILES[6].0)
+        && pinned(i)
+        && (6..9).all(pinned)
+}
+
+impl SelectedMixin {
+    /// This row only, for getBlockState at a known position. Callers must
+    /// still check the complete launch selection and every other row.
+    pub fn keeps_placement_read(&self) -> bool {
+        self.placement_read_kept
+    }
+}
+
 /// The deepest call chain a hook is followed through.
 const MAX_DEPTH: usize = 16;
 
 /// Feed every policy constant of this module into the persistent selection cache key.
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"plugin_edits-v3");
+    sink(b"plugin_edits-v4");
+    for (name, digest) in PLACEMENT_FILES {
+        sink(name.as_bytes());
+        sink(&digest);
+    }
     sink(&CRAWL_PLUGIN);
     sink(&(MAX_DEPTH as u64).to_be_bytes());
     for field in READ_ONLY {
@@ -223,6 +349,21 @@ impl Selection {
                 }),
                 _ => Some((None, "it is in no Mixin config of the pack".to_owned())),
             };
+            // A prior opaque row is never excused for the C2ME handlers.
+            // Inherited rows need both files and no plugin at all.
+            let placement = (selected.summary.opaque.is_none()
+                || (edit.is_none()
+                    && matches!(
+                        mixin.as_str(),
+                        "net/fabricmc/fabric/mixin/attachment/LevelChunkMixin"
+                            | "org/ladysnake/cca/mixin/level/common/MixinServerLevel"
+                    )))
+                && placement_read(target, mixin, configs, lookup);
+            if edit.is_none() && placement {
+                let mut reviewed = (**selected).clone();
+                reviewed.placement_read_kept = true;
+                return Some(Arc::new(reviewed));
+            }
             let (plugin, why) = edit?;
             let reason = match &plugin {
                 Some(plugin) => format!("config plugin {plugin} may change {target}: {why}"),
@@ -244,6 +385,7 @@ impl Selection {
             });
             let mut edited = selected.opaque(reason);
             edited.appends_pose = appends_pose;
+            edited.placement_read_kept = placement;
             Some(Arc::new(edited))
         });
         found.sort();
@@ -662,6 +804,7 @@ impl SelectedMixin {
         copy.forget_statics();
         copy.empty_mixin_chain = false;
         copy.appends_pose = false;
+        copy.placement_read_kept = false;
         copy.super_mixin = None;
         copy
     }
@@ -774,6 +917,110 @@ mod tests {
         let mut host = StdHost::new();
         host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
         Some((edits, host))
+    }
+
+    #[test]
+    #[ignore = "requires DECAF_BLOCK_CACHE_JARS with the pinned level, attachment and C2ME modules"]
+    fn placement_reads_need_the_four_exact_handlers_and_all_their_helpers() {
+        use std::io::{Cursor, Read};
+        let dir = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let c2me = "c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar";
+        let mut files = BTreeMap::new();
+        for (jar, nested, indexes) in [
+            (
+                "cardinal-components-api-8.1.0.jar",
+                "cardinal-components-level-8.1.0.jar",
+                0..2,
+            ),
+            (
+                "fabric-api-0.168.0+26.3.jar",
+                "fabric-data-attachment-api-v1-2.2.37+af2d4d095d.jar",
+                2..4,
+            ),
+            (
+                c2me,
+                "c2me-fabric-fixes-worldgen-threading-issues-mc26.3-0.4.2-alpha.0.126.jar",
+                4..8,
+            ),
+            (
+                c2me,
+                "c2me-fabric-base-mc26.3-0.4.2-alpha.0.126-all.jar",
+                8..9,
+            ),
+        ] {
+            let mut outer =
+                zip::ZipArchive::new(std::fs::File::open(dir.join(jar)).unwrap()).unwrap();
+            let mut inner = Vec::new();
+            outer
+                .by_name(&format!("META-INF/jars/{nested}"))
+                .unwrap()
+                .read_to_end(&mut inner)
+                .unwrap();
+            let mut inner = zip::ZipArchive::new(Cursor::new(inner)).unwrap();
+            for i in indexes {
+                let (name, hash) = PLACEMENT_FILES[i];
+                let mut bytes = Vec::new();
+                inner
+                    .by_name(&format!("{name}.class"))
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(sha256(&bytes), hash, "{name}");
+                files.insert(name, bytes);
+            }
+        }
+        for (target, i, deps) in [
+            (SERVER_LEVEL, 0, vec![0, 1]),
+            (LEVEL_CHUNK, 2, vec![2, 3]),
+            (SERVER_LEVEL, 4, vec![4, 6, 7, 8]),
+            (LEVEL, 5, vec![5, 6, 7, 8]),
+        ] {
+            let mixin = PLACEMENT_FILES[i].0;
+            let package = mixin.rsplit_once('/').unwrap().0.replace('/', ".");
+            let plugin = PLACEMENT_FILES[6].0.replace('/', ".");
+            let check = |changed: Option<usize>, extra: bool, expected: bool| {
+                let classes: BTreeMap<_, _> = files
+                    .iter()
+                    .map(|(&name, bytes)| {
+                        let mut bytes = bytes.clone();
+                        if changed.is_some_and(|j| PLACEMENT_FILES[j].0 == name) {
+                            // Leave the instructions and signatures alone.
+                            let at = bytes.windows(5).position(|s| s == b".java").unwrap();
+                            bytes[at + 1] = b'J';
+                        }
+                        (name, ClassFile::parse(&bytes).unwrap())
+                    })
+                    .collect();
+                let lookup = |name: &str| classes.get(name);
+                let rows =
+                    BTreeMap::from([(mixin.to_owned(), BTreeSet::from([target.to_owned()]))]);
+                let mut sel = Selection::build(&rows, vec![], &lookup);
+                let mut configs = vec![config(&package, (i >= 4).then_some(plugin.as_str()))];
+                if extra {
+                    configs.push(config(&package, Some("other.Plugin")));
+                }
+                let plugins = sel.plugin_configs(&configs, &lookup);
+                let scan = PackScan::new([]).watch(plugins.watched());
+                sel.judge_plugins(&plugins, &lookup, &scan);
+                let cached = Selection::from_bytes(&sel.to_bytes()).unwrap();
+                for selection in [sel, cached] {
+                    let m = &selection.on(target)[0];
+                    assert!(m.summary.opaque.is_some(), "{mixin}");
+                    assert_eq!(
+                        m.keeps_placement_read(),
+                        expected,
+                        "{mixin} {changed:?} {extra}: {:?}",
+                        m.summary.opaque
+                    );
+                    assert!(!m.opaque("second edit".into()).keeps_placement_read());
+                }
+            };
+            check(None, false, true);
+            check(None, true, false);
+            for dep in deps {
+                check(Some(dep), false, false);
+            }
+        }
     }
 
     fn config(package: &str, plugin: Option<&str>) -> MixinConfig {

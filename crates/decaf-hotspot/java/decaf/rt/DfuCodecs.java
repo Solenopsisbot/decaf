@@ -132,6 +132,9 @@ import java.util.stream.IntStream;
  *   <li>{@code FluidVariant.CODEC} (Fabric Transfer API): static once per session; prints
  *       {@code VariantCodecs$$Lambda} (BiFunction singleton), its own {@code Registry$$Lambda}
  *       instance x2 and the session's {@code DataComponentPatch$$Lambda}.</li>
+ *   <li>{@code Variant$SimpleModelState.MAP_CODEC}, {@code CuboidItemModelWrapper$Unbaked.MAP_CODEC}:
+ *       static once via Rust pin; exact class and keys over lazy-refusing leaves (never invents
+ *       {@code toString()}).</li>
  * </ul>
  *
  * <p>Two additional models derive from pinned Fabric shim signatures. The bridge
@@ -149,6 +152,10 @@ public final class DfuCodecs {
     private static final String DIRECTION = "net/minecraft/core/Direction";
     private static final String DECORATION = "net/minecraft/world/level/levelgen/GenerationStep$Decoration";
     private static final String SPAWNER_DATA = "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData";
+    private static final String SIMPLE_MODEL_STATE =
+            "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState";
+    private static final String CUBOID_UNBAKED =
+            "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked";
     private static final String ENV_ATTR_MAP = "net/minecraft/world/attribute/EnvironmentAttributeMap";
     private static final String HOLDER_SET_CODEC = "net/minecraft/core/registries/codec/HolderSetCodec";
     private static final String ENUM_CODEC = "net/minecraft/util/StringRepresentable$EnumCodec";
@@ -796,6 +803,9 @@ public final class DfuCodecs {
                 requireRecordCodecBuilderP2(parent);
                 return true;
             }
+            if ((SIMPLE_MODEL_STATE.equals(owner) || CUBOID_UNBAKED.equals(owner)) && "MAP_CODEC".equals(name)) {
+                return isModelRecordCodecAvailable(owner, codecCls, parent);
+            }
             if (ENV_ATTR_MAP.equals(owner) && "CODEC_ONLY_POSITIONAL".equals(name)) {
                 if (Driver.loader == null) return false;
                 if (Driver.classFor(ENV_ATTR_MAP) == null) return false;
@@ -1146,6 +1156,10 @@ public final class DfuCodecs {
             }
             if (SPAWNER_DATA.equals(owner) && "CODEC".equals(name)) {
                 return buildSpawnerDataMapCodec(codecCls, parent);
+            }
+            if ((SIMPLE_MODEL_STATE.equals(owner) || CUBOID_UNBAKED.equals(owner)) && "MAP_CODEC".equals(name)) {
+                if (!isAvailable(owner, name)) return null;
+                return buildModelRecordMapCodec(owner, codecCls, parent);
             }
             if (ENV_ATTR_MAP.equals(owner) && "CODEC_ONLY_POSITIONAL".equals(name)) {
                 return buildLazyValidatedCodec(
@@ -3266,6 +3280,102 @@ public final class DfuCodecs {
         }
     }
 
+    /** The two pinned client records, and the DFU members {@link #buildModelRecordMapCodec} calls. */
+    private static boolean isModelRecordCodecAvailable(
+            String owner, Class<?> codecCls, ClassLoader parent) throws Exception {
+        if (Driver.loader == null) return false;
+        Class<?> type = Driver.classFor(owner);
+        boolean state = SIMPLE_MODEL_STATE.equals(owner);
+        if (!Carriers.isShim(type)
+                || !Carriers.pinnedClass(type, state
+                        ? "3946a0377423f8448675d332154f7cc2c9dde94ddd79ab7ef905e366671e1ef6"
+                        : "d93c1d3d30edfdfef6d73cde69248195a38666586df34f5b64a39bd8fd97e8c8")) {
+            return false;
+        }
+        codecCls.getMethod("fieldOf", String.class);
+        codecCls.getMethod("optionalFieldOf", String.class);
+        codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        if (state) {
+            requireRecordCodecBuilderP4(parent);
+        } else {
+            requireRecordCodecBuilderP3(parent);
+        }
+        return true;
+    }
+
+    /**
+     * MC 26.3's {@code MAP_CODEC} of {@code Variant$SimpleModelState} and
+     * {@code CuboidItemModelWrapper$Unbaked}, for a mod that puts it in a codec of its own. Both
+     * are {@code RecordCodecBuilder.mapCodec(lambda$static$0)} (javap):
+     * <ul>
+     *   <li>{@code SimpleModelState}: {@code optionalFieldOf(name, default)} for {@code "x"},
+     *       {@code "y"}, {@code "z"} and {@code "uvlock"}, applied to a {@code Function4};</li>
+     *   <li>{@code Unbaked}: {@code fieldOf("model")}, {@code optionalFieldOf("transformation")} and
+     *       {@code optionalFieldOf("tints", default)}, applied to a {@code Function3}.</li>
+     * </ul>
+     * The runtime class, {@code keys()}, identity and DFU's combinators are exact. The codecs of the
+     * fields, their defaults, the getters and the constructor are not modelled: a {@code decode} that
+     * reaches one, an {@code encode} or a {@code toString} counts and refuses {@code owner#MAP_CODEC}.
+     */
+    private static Object buildModelRecordMapCodec(
+            String owner, Class<?> codecCls, ClassLoader parent) throws Exception {
+        String desc = "Lcom/mojang/serialization/MapCodec;";
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+
+        Method fieldOf = codecCls.getMethod("fieldOf", String.class);
+        Method optional = codecCls.getMethod("optionalFieldOf", String.class);
+        Method optionalOr = codecCls.getMethod("optionalFieldOf", String.class, Object.class);
+        Method forGetter = mapCodecCls.getMethod("forGetter", Function.class);
+        Method rcbMapCodec = rcbCls.getMethod("mapCodec", Function.class);
+
+        boolean[] building = {true};
+        try {
+            Supplier<Object> leaf = () -> lazyRefusingCodec(codecCls, owner, "MAP_CODEC", desc, building);
+            // Nothing can read this default: a decode that uses it ends in refuseMake.
+            Object unread = new Object();
+            Object[] fields = SIMPLE_MODEL_STATE.equals(owner)
+                    ? new Object[] {
+                        invokeUnwrapped(optionalOr, leaf.get(), "x", unread),
+                        invokeUnwrapped(optionalOr, leaf.get(), "y", unread),
+                        invokeUnwrapped(optionalOr, leaf.get(), "z", unread),
+                        invokeUnwrapped(optionalOr, leaf.get(), "uvlock", unread),
+                    }
+                    : new Object[] {
+                        invokeUnwrapped(fieldOf, leaf.get(), "model"),
+                        invokeUnwrapped(optional, leaf.get(), "transformation"),
+                        invokeUnwrapped(optionalOr, leaf.get(), "tints", unread),
+                    };
+            Function<Object, Object> refuseGet = raw -> {
+                throw Bridge.countAndRefuse(owner, "MAP_CODEC", desc, "com/mojang/serialization/MapEncoder#encode");
+            };
+            // Function3 and Function4 are DFU's own. Every call is refused, their default curry
+            // methods and toString() included.
+            Class<?> makerCls = Class.forName("com.mojang.datafixers.util.Function" + fields.length, true, parent);
+            Object refuseMake = Proxy.newProxyInstance(parent, new Class<?>[] {makerCls}, (proxy, method, args) -> {
+                throw Bridge.countAndRefuse(owner, "MAP_CODEC", desc, "com/mojang/serialization/MapDecoder#decode");
+            });
+            Class<?>[] groupTypes = new Class<?>[fields.length];
+            java.util.Arrays.fill(groupTypes, appCls);
+            Method group = instCls.getMethod("group", groupTypes);
+            Method apply = Class.forName("com.mojang.datafixers.Products$P" + fields.length, true, parent)
+                    .getMethod("apply", applicativeCls, makerCls);
+            Function<Object, Object> builder = instance -> {
+                Object[] parts = new Object[fields.length];
+                for (int i = 0; i < parts.length; i++) {
+                    parts[i] = invokeUnwrapped(forGetter, fields[i], refuseGet);
+                }
+                return invokeUnwrapped(apply, invokeUnwrapped(group, instance, parts), instance, refuseMake);
+            };
+            return invokeUnwrapped(rcbMapCodec, null, builder);
+        } finally {
+            building[0] = false;
+        }
+    }
+
     /**
      * Exact {@code Codec$2} via {@code Codec.lazyInitialized(ownerSupplier).validate(...)}
      * matching MC 26.3's {@code EnvironmentAttributeMap.CODEC_ONLY_POSITIONAL}; produces exact
@@ -3322,7 +3432,8 @@ public final class DfuCodecs {
                                 || "flatMap".equals(mn)
                                 || "comap".equals(mn)
                                 || "flatComap".equals(mn)
-                                || "fieldOf".equals(mn))) {
+                                || "fieldOf".equals(mn)
+                                || "optionalFieldOf".equals(mn))) {
                     return InvocationHandler.invokeDefault(proxy, method, args);
                 }
             }
@@ -6164,6 +6275,20 @@ public final class DfuCodecs {
         rcbCls.getMethod("mapCodec", Function.class);
         instCls.getMethod("group", appCls, appCls, appCls);
         p3Cls.getMethod("apply", applicativeCls, fn3Cls);
+    }
+
+    private static void requireRecordCodecBuilderP4(ClassLoader parent) throws Exception {
+        Class<?> mapCodecCls = Class.forName("com.mojang.serialization.MapCodec", true, parent);
+        Class<?> rcbCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder", true, parent);
+        Class<?> instCls = Class.forName("com.mojang.serialization.codecs.RecordCodecBuilder$Instance", true, parent);
+        Class<?> appCls = Class.forName("com.mojang.datafixers.kinds.App", true, parent);
+        Class<?> applicativeCls = Class.forName("com.mojang.datafixers.kinds.Applicative", true, parent);
+        Class<?> p4Cls = Class.forName("com.mojang.datafixers.Products$P4", true, parent);
+        Class<?> fn4Cls = Class.forName("com.mojang.datafixers.util.Function4", true, parent);
+        mapCodecCls.getMethod("forGetter", Function.class);
+        rcbCls.getMethod("mapCodec", Function.class);
+        instCls.getMethod("group", appCls, appCls, appCls, appCls);
+        p4Cls.getMethod("apply", applicativeCls, fn4Cls);
     }
 
     // ---- Existing exact codec builders (R10) ----------------------------------------------

@@ -4774,6 +4774,17 @@ enum Friends {
 /// Call both factories, then cast a category to `Core`'s interface, each in its own `preLaunch`
 /// entrypoint. `extra` is one more Mixin, named `Extra`.
 fn category_trio(source: &str, extra: &str, loader: &str, plugin: Option<&str>) -> Value {
+    category_probe(source, extra, loader, plugin, &["of", "nothing", "cast"])
+}
+
+/// [`category_trio`] with these methods of the probe as its `preLaunch` entrypoints.
+fn category_probe(
+    source: &str,
+    extra: &str,
+    loader: &str,
+    plugin: Option<&str>,
+    methods: &[&str],
+) -> Value {
     let inputs = inputs();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -4793,6 +4804,42 @@ public class Probe {
     }
     public static void nothing() { check(EntityType.Builder.createNothing(MobCategory.MISC)); }
     public static void cast() { ((Capacity) (Object) MobCategory.MONSTER).original(); }
+    static void same(Object expected, Object actual) {
+        if (!expected.equals(actual)) throw new AssertionError(expected + " is not " + actual);
+    }
+    public static void added() {
+        var all = MobCategory.values();
+        same("[MONSTER, CREATURE, AMBIENT, AXOLOTLS, UNDERGROUND_WATER_CREATURE, WATER_CREATURE, "
+                + "WATER_AMBIENT, MISC, GLARES, RASCALS]", java.util.Arrays.toString(all));
+        for (int i = 0; i < all.length; i++) {
+            same(i, all[i].ordinal());
+            if (MobCategory.valueOf(all[i].name()) != all[i]
+                    || MobCategory.class.getEnumConstants()[i] != all[i]) throw new AssertionError(all[i]);
+        }
+        same(10, java.util.EnumSet.allOf(MobCategory.class).size());
+        var glares = MobCategory.valueOf("GLARES");
+        same("glares", glares.getName());
+        same("glares", glares.getSerializedName());
+        same("GL", glares.getDebugAbbreviation());
+        same("RA", MobCategory.valueOf("RASCALS").getDebugAbbreviation());
+        same(true, glares.isFriendly());
+        same(false, glares.isPersistent());
+        same(32, glares.getNoDespawnDistance());
+        check(EntityType.Builder.of(null, glares));
+        check(EntityType.Builder.createNothing(MobCategory.valueOf("RASCALS")));
+        missing("MORE");
+    }
+    static void missing(String name) {
+        try {
+            MobCategory.valueOf(name);
+        } catch (IllegalArgumentException expected) {
+            same("No enum constant net.minecraft.world.entity.MobCategory." + name, expected.getMessage());
+            return;
+        }
+        throw new AssertionError(name);
+    }
+    public static void capacity() { MobCategory.valueOf("GLARES").getMaxInstancesPerChunk(); }
+    public static void vanilla() { same(8, MobCategory.values().length); missing("GLARES"); }
 }"#,
         ),
         write(
@@ -4826,7 +4873,9 @@ import org.spongepowered.asm.mixin.injection.callback.*;
     let meta = json!({
         "schemaVersion": 1, "id": "entityprobe", "version": "1",
         "depends": {"fabricloader": loader}, "mixins": ["category.json"],
-        "entrypoints": {"preLaunch": ["fx.Probe::of", "fx.Probe::nothing", "fx.Probe::cast"]}
+        "entrypoints": {
+            "preLaunch": methods.iter().map(|m| format!("fx.Probe::{m}")).collect::<Vec<_>>()
+        }
     });
     let mut files = vec![
         ("fabric.mod.json".into(), meta.to_string().into_bytes()),
@@ -4848,7 +4897,11 @@ import org.spongepowered.asm.mixin.injection.callback.*;
             );
         }
     }
-    assert_eq!(r["entrypoint_results"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(
+        r["entrypoint_results"].as_array().unwrap().len(),
+        methods.len(),
+        "{r}"
+    );
     assert_eq!(r["bridge_poisoned"], Value::Null, "{r}");
     r
 }
@@ -4886,6 +4939,61 @@ fn entity_probe_category_trio_leaves_the_factories_alone() {
         "observation=fx/Probe$Capacity",
     ] {
         assert!(message.contains(part), "{part}: {r}");
+    }
+}
+
+/// Friends & Foes reads its categories with `valueOf`, which only the woven enum answers.
+#[test]
+#[ignore = "requires pinned Fabric runtime and release shims"]
+fn entity_probe_category_extension_adds_the_mixins_constants() {
+    let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["added"]);
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+    // Two of the Mixins hook the capacity, so an added constant's stays counted.
+    let r = category_probe(CATEGORY_TRIO, "", ">=0.19.0", None, &["capacity"]);
+    let capacity = "net/minecraft/world/entity/MobCategory#getMaxInstancesPerChunk()I";
+    assert!(
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row[0] == capacity),
+        "{r}"
+    );
+}
+
+/// Without the whole proof the enum keeps its eight constants. Mixin itself leaves out the enum
+/// Mixin its plugin refuses, and there the answer is Java's.
+#[test]
+#[ignore = "requires pinned Fabric runtime and release shims"]
+fn entity_probe_category_extension_needs_the_proof() {
+    let refuses = ENTITY_DECISION.replace("OBSERVE", "");
+    let applies = ENTITY_DECISION.replace("OBSERVE return false;", "return true;");
+    let calls = CATEGORY_TRIO.replace("this.current = cap;", "this.current = name.length();");
+    assert_ne!(calls, CATEGORY_TRIO);
+    for (what, source, loader, plugin) in [
+        (
+            "plugin leaves it out",
+            CATEGORY_TRIO,
+            ">=0.19.0",
+            Some(refuses.as_str()),
+        ),
+        (
+            "unknown plugin",
+            CATEGORY_TRIO,
+            ">=0.19.0",
+            Some(applies.as_str()),
+        ),
+        ("compat 17000", CATEGORY_TRIO, ">=0.18.4", None),
+        (
+            "constructor hook that calls",
+            calls.as_str(),
+            ">=0.19.0",
+            None,
+        ),
+    ] {
+        let r = category_probe(source, "", loader, plugin, &["vanilla"]);
+        assert_eq!(r["failed"], json!([]), "{what}: {r}");
     }
 }
 
@@ -7540,9 +7648,15 @@ fn pack_files(label: &str, entry: &str, plugin: Option<&str>) -> Launch {
         )),
         json!({"main":[entry]}),
     );
+    add_pack(&jar, &[]);
+    launch_report(&inputs, work.path(), label, &inputs.api, &jar, "fabric")
+}
+
+/// Adds the probes' pack folder, and `more`, to `jar`.
+fn add_pack(jar: &Path, more: &[(&str, &str)]) {
     let mut files = Vec::new();
     {
-        let mut archive = ZipArchive::new(fs::File::open(&jar).unwrap()).unwrap();
+        let mut archive = ZipArchive::new(fs::File::open(jar).unwrap()).unwrap();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
             let mut bytes = Vec::new();
@@ -7556,11 +7670,112 @@ fn pack_files(label: &str, entry: &str, plugin: Option<&str>) -> Launch {
         ("packs/one/data/ns/k/sub/c.json", "pack c"),
         ("data/ns/k/a.json", "mod a"),
         ("data/ns/k/b.json", "mod b"),
-    ] {
-        files.push((name.into(), text.as_bytes().to_vec()));
+    ]
+    .iter()
+    .chain(more)
+    {
+        files.push(((*name).to_owned(), text.as_bytes().to_vec()));
     }
-    fs::write(&jar, zip(files)).unwrap();
-    launch_report(&inputs, work.path(), label, &inputs.api, &jar, "fabric")
+    fs::write(jar, zip(files)).unwrap();
+}
+
+const FUSION_PACK: &str = "com.supermartijn642.fusion.mixin.fabric.ModNioPackResourcesMixin";
+const ACCESSOR_PACK: &str = "team.creative.creativecore.mixin.ModNioResourcePackAccessor";
+
+/// The client report of the pack probe beside the 198 pack's own two mixins on the pack class.
+/// `edit` changes Fusion's mixin, `third` puts one more mixin there, and `more` adds files to the
+/// probe's jar.
+fn pack_mixins(edit: bool, third: bool, more: &[(&str, &str)]) -> Value {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let runtime = i.cp.clone();
+    let mut mods = Vec::new();
+    for (id, file, config, prefixes, body) in [
+        (
+            "creativecore",
+            "CreativeCore_FABRIC_v2.14.25_mc26.3.jar",
+            "creativecore.fabric.mixins.json",
+            &["team/creative/creativecore/mixin/ModNioResourcePackAccessor.class"][..],
+            json!({"required":true, "package":"team.creative.creativecore.mixin",
+                "compatibilityLevel":"JAVA_21", "minVersion":"0.8",
+                "mixins":["ModNioResourcePackAccessor"]}),
+        ),
+        (
+            "fusion",
+            "fusion-1.3.17-fabric-mc26.3.jar",
+            "fusion.mixins.json",
+            &[
+                "com/supermartijn642/fusion/mixin/FusionMixinPlugin.class",
+                "com/supermartijn642/fusion/mixin/fabric/ModNioPackResourcesMixin.class",
+                "com/supermartijn642/fusion/resources/FusionPackMetadata",
+                "com/supermartijn642/fusion/util/CodecHelper",
+            ][..],
+            json!({"required":true, "package":"com.supermartijn642.fusion.mixin",
+                "compatibilityLevel":"JAVA_17", "minVersion":"0.8",
+                "plugin":"com.supermartijn642.fusion.mixin.FusionMixinPlugin",
+                "client":["fabric.ModNioPackResourcesMixin"], "injectors":{"defaultRequire":1}}),
+        ),
+    ] {
+        let meta = json!({"schemaVersion":1, "id":id, "version":"1", "mixins":[config]});
+        let mut files = vec![
+            ("fabric.mod.json".to_owned(), meta.to_string().into_bytes()),
+            (config.to_owned(), body.to_string().into_bytes()),
+        ];
+        let mut archive = ZipArchive::new(fs::File::open(dir.join(file)).unwrap()).unwrap();
+        for n in 0..archive.len() {
+            let mut entry = archive.by_index(n).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            if !name.ends_with(".class") || !prefixes.iter().any(|p| name.starts_with(p)) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            if edit && name.ends_with("/ModNioPackResourcesMixin.class") {
+                // It then looks for another file. Its name, shape and target stay the same.
+                let text = b"pack.mcmeta";
+                let at = bytes.windows(text.len()).position(|v| v == text);
+                bytes[at.unwrap()] = b'X';
+            }
+            files.push((name, bytes));
+        }
+        assert!(files.len() > 2, "{file}");
+        let path = w.path().join(format!("{id}.jar"));
+        fs::write(&path, zip(files)).unwrap();
+        i.cp.push_str(&format!(":{}", path.display()));
+        mods.push(path);
+    }
+    let plugin = format!("mixin {}", PACK.replace('/', "."));
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "packfixture",
+        third.then_some(plugin.as_str()),
+        Some((
+            "fx/PackMixinsProbe.java",
+            include_str!("fixtures/PackMixinsProbe.java"),
+        )),
+        json!({"main":["fx.PackMixinsProbe"]}),
+    );
+    i.cp = runtime;
+    add_pack(&probe, more);
+    client_report(&i, w.path(), &[&mods[0], &mods[1], &probe])
+}
+
+/// The probe's own failure rows, and the calls counted for the pack class.
+fn pack_rows(r: &Value) -> (Vec<&str>, Vec<(&str, u64)>) {
+    let failed = r["failed"].as_array().unwrap().iter();
+    let calls = r["unknown_host_calls"].as_array().unwrap().iter();
+    (
+        failed
+            .filter_map(Value::as_str)
+            .filter(|row| row.contains("fx.PackMixinsProbe"))
+            .collect(),
+        calls
+            .map(|row| (row[0].as_str().unwrap(), row[1].as_u64().unwrap()))
+            .filter(|(member, _)| member.starts_with(PACK))
+            .collect(),
+    )
 }
 
 /// Whether the probe's entrypoint `class` failed, and with `why`.
@@ -7598,6 +7813,19 @@ fn pack_files_read_the_mods_own_folder() {
     }
 }
 
+/// The pack's visitor may call `SimpleFileVisitor`'s constructor. A mod's own still may not.
+#[test]
+#[ignore = "requires pinned Fabric API, runtime and release shims"]
+fn a_mods_own_file_visitor_stays_refused() {
+    let class = "fx.PackFilesProbe$OwnVisitor";
+    let l = pack_files("ownvisitor", class, None);
+    assert!(
+        pack_failure(&l, class, "java/nio/file/SimpleFileVisitor#<init>()V"),
+        "{:?}",
+        l.report["failed"]
+    );
+}
+
 #[test]
 #[ignore = "requires pinned Fabric API, runtime and release shims"]
 fn a_packs_location_counts_and_refuses() {
@@ -7611,6 +7839,70 @@ fn a_packs_location_counts_and_refuses() {
     let member = format!("{PACK}#location()Lnet/minecraft/server/packs/PackLocationInfo;");
     assert_eq!(l.counted(&member), 1, "{}", l.report);
     assert_eq!(l.counted(PACK_CREATE), 1, "{}", l.report);
+}
+
+/// CristelLib's bootstrap in the 198 pack: Fusion and CreativeCore both have a mixin on the pack
+/// class. Both stay applied. The pack is still not delivered, so `create` counts.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn a_packs_two_pinned_mixins_stay_applied() {
+    let r = pack_mixins(false, false, &[]);
+    let (failed, counted) = pack_rows(&r);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(counted, [(PACK_CREATE, 1)]);
+    assert_eq!(r["mixin"]["failed_transformations"], 0);
+}
+
+/// Fusion's own handler runs: with a `pack.mcmeta` in the mod's root it goes on to read the
+/// game's `ResourceMetadata`, which has no answer here. An unapplied handler would make the pack.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn fusions_pack_handler_runs_and_its_metadata_read_is_not_guessed() {
+    let r = pack_mixins(
+        false,
+        false,
+        &[(
+            "pack.mcmeta",
+            "{\"fusion\":{\"overrides_folder\":\"packs/one\"}}",
+        )],
+    );
+    let (failed, counted) = pack_rows(&r);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let named = [
+        &r["failed"],
+        &r["unknown_host_calls"],
+        &r["bridge_refusals"],
+    ]
+    .iter()
+    .any(|rows| rows.to_string().contains("ResourceMetadata#fromJsonStream"));
+    assert!(named, "{failed:?} {}", r["unknown_host_calls"]);
+    assert!(!failed[0].contains("may change"), "{failed:?}");
+    assert!(counted.is_empty(), "{counted:?}");
+}
+
+/// Other bytes under Fusion's name, or a third mixin, refuse the class and name every mixin on it.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, pinned Fabric API, runtime and release shims"]
+fn an_unpinned_mixin_beside_the_pinned_ones_refuses_the_pack_files() {
+    for (edit, third) in [(true, false), (false, true)] {
+        let r = pack_mixins(edit, third, &[]);
+        let (failed, counted) = pack_rows(&r);
+        let more = if third { ", fx.mixin.LookupMixin" } else { "" };
+        let why = format!("may change {PACK} ({FUSION_PACK}{more}, {ACCESSOR_PACK})");
+        assert!(
+            failed.len() == 1 && failed[0].contains(&why),
+            "{edit} {third}: {failed:?}"
+        );
+        let load = format!("{PACK}#<load>()V");
+        assert!(
+            counted.iter().any(|(member, _)| *member == load),
+            "{counted:?}"
+        );
+        assert!(
+            counted.iter().all(|(member, _)| *member != PACK_CREATE),
+            "{counted:?}"
+        );
+    }
 }
 
 /// A Mixin on the pack class, or on a type whose body the pack class folds, refuses the class.

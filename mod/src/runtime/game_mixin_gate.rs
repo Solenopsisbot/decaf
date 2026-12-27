@@ -221,7 +221,8 @@ pub struct SelectedMixin {
     /// `@Unique` members: they never replace a target method.
     unique: BTreeSet<(String, String)>,
     /// Per target with a pinned [`ClinitReach`] ([`clinit_reach`]): P3's
-    /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_own_fields`].
+    /// [`MixinSummary::keeps_declared_statics`] against it, or [`keeps_with_own_fields`]. True
+    /// for the one pair [`climate_point_kept`] knows.
     statics_kept: BTreeMap<String, bool>,
     /// Property enum initializer bytecode, checked before dropping the class lookup.
     pub(crate) property_code_kept: bool,
@@ -231,6 +232,9 @@ pub struct SelectedMixin {
     /// Its config plugin only adds a constant to `Pose` (`plugin_edits.rs`, "One edit that was
     /// read"). The Mixin is opaque all the same.
     pub(crate) appends_pose: bool,
+    /// Only for a placement's Level.getBlockState. The audited plugin and both
+    /// levels of each inherited Mixin must match, see plugin_edits.rs.
+    pub(crate) placement_read_kept: bool,
     /// The super-Mixin this one is opaque for, when that is the only reason
     /// ([`readable_super_mixin`]): its own members are all in the summary. Only
     /// [`StdHost::game_method_untouched`] and [`StdHost::game_field_untouched`] read it. A plugin
@@ -242,11 +246,15 @@ pub struct SelectedMixin {
     /// This Mixin's methods that cannot hold the client `main`'s argument ([`argument_unread`]).
     /// Empty for a Mixin that does not target it.
     main_argument_unread: BTreeSet<(String, String)>,
-    /// The digest identifies a post-entrypoint injector or the FancyMenu queue wrapper.
+    /// The digest identifies a post-entrypoint injector, the FancyMenu queue wrapper
+    /// or the Xaero tick observer.
     late_client_injector: bool,
     /// It is the pinned `Biome` codec wrapper ([`LAZY_BIOME_CODEC_FILES`]). Only
     /// [`StdHost::game_biome_codec_kept`] reads it.
     lazy_biome_codec: bool,
+    /// Writes of CODEC in the handler refer only to fields declared by unrelated
+    /// mod classes. Does not discharge a truncated walk or any other check.
+    separate_biome_codecs: bool,
 }
 
 impl SelectedMixin {
@@ -583,6 +591,9 @@ impl Selection {
             let statics_kept = targets
                 .iter()
                 .filter_map(|&target| {
+                    if climate_point_kept(mixin, target, lookup) {
+                        return Some((target.to_owned(), true));
+                    }
                     let reach = clinit_reach(target)?;
                     Some((
                         target.to_owned(),
@@ -596,10 +607,14 @@ impl Selection {
                     ))
                 })
                 .collect();
+            let separate_biome_codecs =
+                targets.contains(BIOME_CLASS) && biome_writes_are_separate(&summary, lookup);
             let mut selected = SelectedMixin {
+                separate_biome_codecs,
                 mod_id: mod_id.to_owned(),
                 empty_mixin_chain: false,
                 appends_pose: false,
+                placement_read_kept: false,
                 super_mixin: None,
                 property_code_kept: crate::runtime::hotspot_api::blocks::property_code_kept(
                     &targets,
@@ -838,7 +853,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v23");
+        sink(b"game-mixin-selection-v25");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -846,16 +861,24 @@ impl Selection {
         }
         sink(CLIENT_TASK_HOLD.0.as_bytes());
         sink(&CLIENT_TASK_HOLD.1);
+        sink(CLIENT_TICK_OBSERVER.0.as_bytes());
+        sink(CLIENT_TICK_OBSERVER.1.as_bytes());
+        sink(&CLIENT_TICK_OBSERVER.2);
         for (name, digest) in LAZY_BIOME_CODEC_FILES {
             sink(name.as_bytes());
             sink(&digest);
         }
+        sink(CLIMATE_POINT_CLASS.as_bytes());
+        sink(CLIMATE_PARAMETER_MIXIN.0.as_bytes());
+        sink(&CLIMATE_PARAMETER_MIXIN.1);
         for (name, digest) in crate::runtime::client_surface::CATEGORY_SORT_FILES {
             sink(name.as_bytes());
             sink(&digest);
         }
         // Earlier graph verdicts did not check effective targets on pinned helpers.
         sink(b"graph-helper-coverage-v1");
+        // Earlier selections did not keep the digest of the interface WorldWeaver adds to PoiType.
+        sink(b"poi-extension-v1");
         sink(CAPTURED_GAME_VERSION.as_bytes());
         sink(FACTS.as_bytes());
         sink(BUILDER_CALLS.as_bytes());
@@ -1119,7 +1142,10 @@ fn late_client_injector(name: &str, file: &ClassFile) -> bool {
     AFTER_CLIENT_ENTRYPOINTS
         .iter()
         .map(|(mixin, _, hash)| (*mixin, *hash))
-        .chain([CLIENT_TASK_HOLD])
+        .chain([
+            CLIENT_TASK_HOLD,
+            (CLIENT_TICK_OBSERVER.0, CLIENT_TICK_OBSERVER.2),
+        ])
         .any(|(mixin, hash)| {
             mixin == name
                 && file.name.as_str() == name
@@ -1137,6 +1163,19 @@ const CLIENT_TASK_HOLD: (&str, [u8; 32]) = (
         0x24, 0x42, 0x7e, 0x24, 0x67, 0x9c, 0xf1, 0xb5, 0x0b, 0x9c, 0x07, 0x8d, 0x3d, 0x52, 0x25,
         0xd7, 0x74, 0x84, 0xad, 0x67, 0x1d, 0x14, 0xe9, 0x49, 0x7f, 0x03, 0xad, 0x69, 0xed, 0x47,
         0xb0, 0x0f,
+    ],
+);
+
+/// Xaero's World Map 1.47.3 `MixinMinecraftClient`. Its `@ModifyVariable` at `runTick`'s head
+/// notifies the map and returns the argument it was given (javap). That argument guards
+/// `runAllTasks()`, so another `@ModifyVariable` there may skip the drain and is not accepted.
+const CLIENT_TICK_OBSERVER: (&str, &str, [u8; 32]) = (
+    "xaero/map/mixin/MixinMinecraftClient",
+    "onRunTick",
+    [
+        0x24, 0x4d, 0xbb, 0xbd, 0xf3, 0xd5, 0x05, 0xf7, 0x73, 0xf4, 0x77, 0xe2, 0x70, 0x72, 0x35,
+        0x76, 0xa0, 0x5b, 0xb8, 0xf8, 0x51, 0x31, 0x0f, 0xb0, 0xf1, 0x4e, 0x60, 0xc2, 0x14, 0x7d,
+        0x72, 0xce,
     ],
 );
 
@@ -1180,6 +1219,14 @@ fn client_drain_kept(m: &SelectedMixin) -> bool {
                 }
                 Role::Injector(_) if !selects_client_method(member, "runTick") => true,
                 Role::Injector(kind) if kind == "Inject" => !member.cancellable,
+                Role::Injector(kind)
+                    if kind == "ModifyVariable"
+                        && m.late_client_injector
+                        && m.summary.mixin == CLIENT_TICK_OBSERVER.0
+                        && member.name == CLIENT_TICK_OBSERVER.1 =>
+                {
+                    true
+                }
                 Role::Injector(_) => {
                     !member.points.is_empty()
                         && member.points.iter().all(|point| match point {
@@ -1218,6 +1265,39 @@ const LAZY_BIOME_CODEC_FILES: [(&str, [u8; 32]); 2] = [
 ];
 const LAZY_BIOME_CODEC_MIXIN: &str = "dev/worldgen/lithostitched/mixin/common/timeline/BiomeMixin";
 const BIOME_CODEC_EXTENDER: &str = "dev/worldgen/lithostitched/impl/util/CodecExtender";
+// The temperature handlers in Tectonic and Serene Seasons reach the class
+// initializers of their own settings and season enums. Those write fields with
+// the same name and type as Biome.CODEC. A symbolic owner alone is insufficient
+// (it could inherit a field). Require the actual static declaration.
+fn biome_writes_are_separate<'a>(
+    summary: &crate::runtime::mixin_handlers::MixinSummary,
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
+    let mut found = false;
+    for member in &summary.members {
+        for write in &member.effects.writes {
+            if write.name != "CODEC" || write.descriptor != "Lcom/mojang/serialization/Codec;" {
+                continue;
+            }
+            found = true;
+            let crate::runtime::mixin_handlers::Owner::Class(owner) = &write.owner else {
+                return false;
+            };
+            if owner == BIOME_CLASS || owner.starts_with("net/minecraft/") {
+                return false;
+            }
+            let Some(file) = lookup(owner) else {
+                return false;
+            };
+            if file.name.as_str()!=owner || !matches!(file.super_name.as_str(),"java/lang/Object"|"java/lang/Enum"|"java/lang/Record")
+                || file.pool.iter().any(|c| matches!(c,Cp::Utf8(name) if name.as_str()=="Lorg/spongepowered/asm/mixin/Mixin;"))
+                || !file.fields.iter().any(|f|f.access & 0x0008 != 0 && f.name.as_str()==write.name && f.descriptor.as_str()==write.descriptor)
+            {return false;}
+        }
+    }
+    found
+}
+
 const BIOME_CLASS: &str = "net/minecraft/world/level/biome/Biome";
 
 /// Whether `mixin` is the pinned [`LAZY_BIOME_CODEC_FILES`] pair.
@@ -1227,6 +1307,36 @@ fn lazy_biome_codec<'a>(mixin: &str, lookup: &dyn Fn(&str) -> Option<&'a ClassFi
             lookup(name).is_some_and(|file| {
                 file.name == name && crate::runtime::hotspot_api::blocks::sha256::sha256(&file.raw) == digest
             })
+        })
+}
+
+/// ModernFix 5.27.21's Mixin on `Climate.Parameter` and `Climate.ParameterPoint`, by its SHA-256.
+/// Its one handler is a `@Redirect` of `new Climate$Parameter` in every method (`method = "*"`).
+const CLIMATE_PARAMETER_MIXIN: (&str, [u8; 32]) = (
+    "org/embeddedt/modernfix/common/mixin/perf/deduplicate_climate_parameters/ParameterMixin",
+    [
+        0xaa, 0xa0, 0xe1, 0xb0, 0x8d, 0xe9, 0x8d, 0x66, 0x08, 0x12, 0x79, 0x44, 0xdd, 0xbd, 0x85,
+        0xb0, 0x4b, 0x4c, 0x96, 0x03, 0xff, 0x60, 0x01, 0x60, 0x46, 0xef, 0xdd, 0x82, 0xf6, 0xcf,
+        0x54, 0x11,
+    ],
+);
+const CLIMATE_POINT_CLASS: &str = "net/minecraft/world/level/biome/Climate$ParameterPoint";
+
+/// Whether `mixin` is the pinned [`CLIMATE_PARAMETER_MIXIN`] on `Climate.ParameterPoint`, which
+/// keeps that class's one static, `CODEC`. In 26.3 (javap) `<clinit>` runs `lambda$static$0` of
+/// the class and nothing else of it. Neither has a `new Climate$Parameter`, whose only site there
+/// is `parameterSpace`, so the handler is woven into neither. A summary keeps no target of a
+/// `NEW` point and reads `*` as any method, so no rule on summaries can tell.
+fn climate_point_kept<'a>(
+    mixin: &str,
+    target: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
+    let (name, digest) = CLIMATE_PARAMETER_MIXIN;
+    target == CLIMATE_POINT_CLASS
+        && mixin == name
+        && lookup(name).is_some_and(|file| {
+            file.name == name && crate::runtime::hotspot_api::blocks::sha256::sha256(&file.raw) == digest
         })
 }
 
@@ -1995,7 +2105,12 @@ fn static_safe(
         return statics_kept(m, owner);
     };
     s.members.iter().all(|member| {
-        if member.effects.may_write(field, descriptor) {
+        let separate = owner == BIOME_CLASS
+            && field == "CODEC"
+            && descriptor == "Lcom/mojang/serialization/Codec;"
+            && m.separate_biome_codecs
+            && !member.effects.cut;
+        if !separate && member.effects.may_write(field, descriptor) {
             return false;
         }
         let own = (member.name.clone(), member.descriptor.clone());
@@ -3211,10 +3326,10 @@ impl StdHost {
     /// [`Self::weighted_list_codec_exact`] for `Climate.ParameterList.codec(MapCodec)`: the static
     /// methods it runs in 26.3 before its last step, `Codec.xmap`, and the one field they read,
     /// `Climate.ParameterPoint.CODEC`. Mixins on the list's constructor, tree or lookups
-    /// (Lithostitched, C2ME, TerraBlender) run only on data, which stays refused.
+    /// (Lithostitched, C2ME, TerraBlender) run only on data, which stays refused. ModernFix's on
+    /// the point is known by its bytes ([`climate_point_kept`]).
     pub fn climate_list_codec_exact(&self) -> bool {
         const LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterList";
-        const POINT: &str = "net/minecraft/world/level/biome/Climate$ParameterPoint";
         [
             (
                 LIST,
@@ -3234,7 +3349,69 @@ impl StdHost {
         ]
         .into_iter()
         .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
-            && self.game_static_exact(POINT, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && self.game_static_exact(CLIMATE_POINT_CLASS, "CODEC", "Lcom/mojang/serialization/Codec;")
+    }
+
+    /// Whether `BuiltInRegistries.acquireBootstrapRegistrationLookup(registry)` now returns a new
+    /// `MappedRegistry$1` over `registry`, as in 26.3 (javap): the registry is one of vanilla's
+    /// built-in ones, `validateWrite` passes because the freeze is still ahead
+    /// ([`Self::set_root_registry_open`]; a host nobody told does not know), and no selected Mixin
+    /// has code in the methods it runs. `DefaultedMappedRegistry` inherits both of them; it is
+    /// asked too because a Mixin could add an override there.
+    pub fn registration_lookup_exact(&self, registry: &Value) -> bool {
+        const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
+        const DEFAULTED: &str = "net/minecraft/core/DefaultedMappedRegistry";
+        const LOOKUP: &str = "net/minecraft/core/MappedRegistry$1";
+        const CREATE: &str = "()Lnet/minecraft/core/HolderGetter;";
+        self.root_registry_open == Some(true)
+            && crate::runtime::host_registry::registry_id(registry)
+                .is_some_and(crate::runtime::vanilla_registries::is_built_in)
+            && [
+                (
+                    "net/minecraft/core/registries/BuiltInRegistries",
+                    "acquireBootstrapRegistrationLookup",
+                    "(Lnet/minecraft/core/Registry;)Lnet/minecraft/core/HolderGetter;",
+                ),
+                (REGISTRY, "createRegistrationLookup", CREATE),
+                (REGISTRY, "validateWrite", "()V"),
+                (DEFAULTED, "createRegistrationLookup", CREATE),
+                (DEFAULTED, "validateWrite", "()V"),
+                (LOOKUP, "<init>", "(Lnet/minecraft/core/MappedRegistry;)V"),
+            ]
+            .into_iter()
+            .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
+            && self.game_final_field_kept(LOOKUP, "this$0", "Lnet/minecraft/core/MappedRegistry;")
+    }
+
+    /// Whether `getOrThrow(TagKey)` of that lookup returns a `HolderSet.Named` and never throws, as
+    /// in 26.3 (javap): `frozenTags.computeIfAbsent(tag, this::createTag)`, before or after the
+    /// freeze. It says nothing about whether the set is bound, or what it holds.
+    pub fn registration_tag_set_exact(&self) -> bool {
+        const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
+        const OF_TAG: &str = "(Lnet/minecraft/tags/TagKey;)Lnet/minecraft/core/HolderSet$Named;";
+        [
+            ("net/minecraft/core/MappedRegistry$1", "getOrThrow"),
+            (REGISTRY, "getOrCreateTagForRegistration"),
+            (REGISTRY, "createTag"),
+        ]
+        .into_iter()
+        .all(|(owner, name)| self.game_method_unselected(owner, name, OF_TAG))
+            && self.game_final_field_kept(REGISTRY, "frozenTags", "Ljava/util/Map;")
+    }
+
+    /// Whether `owner.MAP_CODEC` is still the record codec 26.3's `<clinit>` stores, with the keys
+    /// its factory `lambda$static$0` names (javap). For `Variant$SimpleModelState` and
+    /// `CuboidItemModelWrapper$Unbaked`, whose initializers both have this shape. The codecs of
+    /// the fields and the record's constructor and getters are not asked about: they run only on
+    /// data, which stays refused, and so does an instance method such as `Unbaked.bake` (Fusion's
+    /// Mixin). `Absent`: true; `Pending`: false.
+    pub fn model_map_codec_exact(&self, owner: &str) -> bool {
+        self.game_static_final_kept(owner, "MAP_CODEC", "Lcom/mojang/serialization/MapCodec;")
+            && self.game_method_unselected(
+                owner,
+                "lambda$static$0",
+                "(Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            )
     }
 
     /// 26.3 ByteBufCodecs.fromCodec*: no other initializer or constructor may
@@ -4253,11 +4430,13 @@ mod tests {
                 property_code_kept: false,
                 empty_mixin_chain: false,
                 appends_pose: false,
+                placement_read_kept: false,
                 super_mixin: None,
                 client_fields: None,
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                separate_biome_codecs: false,
             };
             let mut host = StdHost::new();
             host.install_game_mixins(GameMixins::Selected(Arc::new(Selection {
@@ -4330,11 +4509,13 @@ mod tests {
                 property_code_kept: false,
                 empty_mixin_chain: false,
                 appends_pose: false,
+                placement_read_kept: false,
                 super_mixin: None,
                 client_fields: None,
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                separate_biome_codecs: false,
             };
             let selection = Selection {
                 by_target: [(target.to_owned(), vec![Arc::new(mixin)])].into(),
@@ -4864,6 +5045,45 @@ mod tests {
         assert!(!host.client_submit_exact());
     }
 
+    #[test]
+    #[ignore = "requires the pinned Xaero World Map jar in DECAF_BLOCK_CACHE_JARS"]
+    fn only_the_audited_tick_observer_keeps_the_client_queue() {
+        let path = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap())
+            .join("xaeroworldmap-fabric-26.3-1.47.3.jar");
+        let mut jar = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let name = CLIENT_TICK_OBSERVER.0;
+        let mut bytes = Vec::new();
+        let mut entry = jar.by_name(&format!("{name}.class")).unwrap();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        let check = |bytes: &[u8], allowed: bool| {
+            let file = ClassFile::parse(bytes).unwrap();
+            let selected = [(name.to_owned(), [MINECRAFT_CLASS.to_owned()].into())].into();
+            let selection = Selection::build(&selected, Vec::new(), &|class| {
+                (class == name).then_some(&file)
+            });
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            for proof in [selection, cached] {
+                let mut host = StdHost::new();
+                host.set_launch_mixin_decisions(
+                    crate::runtime::LaunchMixinDecisions::parse(&[format!("{name}\t0\t{MINECRAFT_CLASS}")])
+                        .unwrap(),
+                );
+                host.install_game_mixins(GameMixins::Selected(Arc::new(proof)));
+                host.begin_client_entrypoints();
+                assert_eq!(host.client_submit_exact(), allowed);
+            }
+        };
+        check(&bytes, true);
+        // Change only the source filename. The signature and injector still match.
+        let source = b"MixinMinecraftClient.java";
+        let index = bytes
+            .windows(source.len())
+            .position(|w| w == source)
+            .unwrap();
+        bytes[index] = b'N';
+        check(&bytes, false);
+    }
+
     /// `Minecraft.gameDirectory` stands under the shapes the pinned 198 pack selects and under
     /// nothing that may change the field, `main`'s argument or the records between them.
     #[test]
@@ -5192,6 +5412,22 @@ mod tests {
             let changed = host(&classes, &[("demo/TagArg", owner)]);
             assert!(!changed.game_static_exact(owner, field, DESC), "{owner}");
         }
+        // Both fields the bridge checks before it answers `FluidVariant.PACKET_CODEC`.
+        const STREAM: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+        for (owner, field) in [
+            (
+                "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant",
+                "PACKET_CODEC",
+            ),
+            (
+                "net/fabricmc/fabric/impl/transfer/VariantCodecs",
+                "FLUID_PACKET_CODEC",
+            ),
+        ] {
+            assert!(host(&classes, &[]).game_static_exact(owner, field, STREAM));
+            let changed = host(&classes, &[("demo/TagArg", owner)]);
+            assert!(!changed.game_static_exact(owner, field, STREAM), "{owner}");
+        }
     }
 
     /// `Item`'s two attack modifier ids, as Farmer's Delight's `KnifeItem` and `SkilletItem` read
@@ -5309,6 +5545,14 @@ mod tests {
                 "com/mojang/serialization/Codec.java".into(),
                 "package com.mojang.serialization; public interface Codec {}".into(),
             ),
+            (
+                "demo/Settings.java".into(),
+                "package demo; public class Settings { public static com.mojang.serialization.Codec CODEC; }".into(),
+            ),
+            biome(
+                "OtherOwner",
+                "@Overwrite public float getTemperature(Object pos, int seaLevel) { Settings.CODEC = null; return 0f; }",
+            ),
             biome(
                 "BiomeTemperature",
                 "@Overwrite public float getTemperature(Object pos, int seaLevel) { return 0f; }",
@@ -5348,8 +5592,14 @@ mod tests {
         ]) else {
             return;
         };
+        let mut missing = classes.clone();
+        assert!(missing.remove("demo/Settings").is_some());
+        let unknown = host(&missing, &[("demo/OtherOwner", BIOME_CLASS)]);
+        assert!(!unknown.game_biome_codec_kept("CODEC"));
+        assert!(unknown.game_biome_codec_kept("LIST_CODEC"));
         for (name, codec, list) in [
             ("demo/BiomeTemperature", true, true),
+            ("demo/OtherOwner", true, true),
             ("demo/BiomeInit", true, true),
             ("demo/BiomeCreate", false, false),
             ("demo/BiomeHolder", false, true),
@@ -6664,6 +6914,86 @@ mod tests {
         assert!(!pending.weighted_nonempty_codec_exact());
     }
 
+    /// The lookup is known only for a vanilla registry, while it takes entries, and while no
+    /// handler sits in what makes it. The tag set's own methods are asked apart.
+    #[test]
+    fn registration_lookups_follow_the_freeze_and_the_mixins() {
+        const REGISTRIES: &str = "net/minecraft/core/registries/BuiltInRegistries";
+        const REGISTRY: &str = "net/minecraft/core/MappedRegistry";
+        const DEFAULTED: &str = "net/minecraft/core/DefaultedMappedRegistry";
+        const LOOKUP: &str = "net/minecraft/core/MappedRegistry$1";
+        let block = crate::runtime::host_registry::registry("minecraft:block");
+        let sound = crate::runtime::host_registry::registry("minecraft:sound_event");
+
+        let mut open = StdHost::new();
+        // Nobody said whether the registries are frozen.
+        assert!(!open.registration_lookup_exact(&block));
+        open.set_root_registry_open(true);
+        assert!(open.registration_lookup_exact(&block));
+        assert!(open.registration_lookup_exact(&sound));
+        for other in [
+            crate::runtime::host_registry::registry("demo:custom"),
+            Value::Ref(None),
+            Value::Ref(Some("minecraft:block".into())),
+        ] {
+            assert!(!open.registration_lookup_exact(&other), "{other:?}");
+        }
+        open.set_root_registry_open(false);
+        assert!(!open.registration_lookup_exact(&block));
+        // The set exists after the freeze too.
+        assert!(open.registration_tag_set_exact());
+
+        let mut pending = StdHost::new();
+        pending.set_root_registry_open(true);
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.registration_lookup_exact(&block));
+        assert!(!pending.registration_tag_set_exact());
+
+        let hook = |name: &str, target: &str, method: &str, is_static: bool| {
+            let kind = if is_static { "static " } else { "" };
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private {kind}void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook(
+                "Acquire",
+                REGISTRIES,
+                "acquireBootstrapRegistrationLookup",
+                true,
+            ),
+            hook("Boot", REGISTRIES, "freeze", true),
+            hook("Create", REGISTRY, "createRegistrationLookup", false),
+            hook("Validate", REGISTRY, "validateWrite", false),
+            hook("Freeze", REGISTRY, "freeze", false),
+            hook("TagSet", REGISTRY, "createTag", false),
+            hook("Inherited", DEFAULTED, "createRegistrationLookup", false),
+            hook("Lookup", LOOKUP, "getOrThrow", false),
+        ]) else {
+            return;
+        };
+        for (name, target, lookup, tag_set) in [
+            ("Acquire", REGISTRIES, false, true),
+            // Fabric's registry sync: the freeze itself, moved.
+            ("Boot", REGISTRIES, true, true),
+            ("Create", REGISTRY, false, true),
+            ("Validate", REGISTRY, false, true),
+            ("Freeze", REGISTRY, true, true),
+            ("TagSet", REGISTRY, true, false),
+            ("Inherited", DEFAULTED, false, true),
+            ("Lookup", LOOKUP, true, false),
+        ] {
+            let mut host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            host.set_root_registry_open(true);
+            assert_eq!(host.registration_lookup_exact(&block), lookup, "{name}");
+            assert_eq!(host.registration_tag_set_exact(), tag_set, "{name}");
+        }
+    }
+
     #[test]
     fn stream_dfu_capture_depends_on_factory_constructor_and_ops() {
         assert!(StdHost::new().stream_dfu_factories_exact());
@@ -6786,6 +7116,166 @@ mod tests {
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.climate_list_codec_exact());
+    }
+
+    /// ModernFix's `method = "*"` redirect passes on `Climate.ParameterPoint` by its bytes alone.
+    /// The same handler in other bytes, whatever the name, leaves the ordinary placeholder.
+    #[test]
+    fn the_climate_parameter_redirect_is_known_by_its_bytes_only() {
+        const BODY: &str = "{ @Redirect(method = \"*\", at = @At(value = \"NEW\", target = \"net/minecraft/world/level/biome/Climate$Parameter\")) private static Object intern(long min, long max) { return null; } }";
+        let (name, _) = CLIMATE_PARAMETER_MIXIN;
+        let (package, class) = name.rsplit_once('/').unwrap();
+        let Some(classes) = classes(&[
+            (
+                format!("{name}.java"),
+                format!(
+                    "package {};\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     @Mixin(targets = \"net.minecraft.world.level.biome.Climate$ParameterPoint\")\n\
+                     public class {class} {BODY}\n",
+                    package.replace('/', ".")
+                ),
+            ),
+            mixin(
+                "Interned",
+                "net.minecraft.world.level.biome.Climate$ParameterPoint",
+                &format!("public class Interned {BODY}"),
+            ),
+            (
+                "org/spongepowered/asm/mixin/injection/Redirect.java".into(),
+                "package org.spongepowered.asm.mixin.injection; public @interface Redirect { String[] method() default {}; At at(); }".into(),
+            ),
+        ]) else {
+            return;
+        };
+        for mixin in [name, "demo/Interned"] {
+            assert!(!climate_point_kept(mixin, CLIMATE_POINT_CLASS, &|n| {
+                classes.get(n)
+            }));
+            let host = host(&classes, &[(mixin, CLIMATE_POINT_CLASS)]);
+            assert!(!host.climate_list_codec_exact(), "{mixin}");
+        }
+
+        // As if the bytes were the pinned ones, before and after the cache.
+        let selected: BTreeMap<String, BTreeSet<String>> =
+            [(name.to_owned(), [CLIMATE_POINT_CLASS.to_owned()].into())].into();
+        let exact = |why: Option<&str>, other: bool, incomplete: bool| {
+            let mut selected = selected.clone();
+            if other {
+                selected.insert(
+                    "demo/Interned".into(),
+                    [CLIMATE_POINT_CLASS.to_owned()].into(),
+                );
+            }
+            let mut selection = Selection::build(&selected, Vec::new(), &|n| classes.get(n));
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == name).then(|| {
+                    let mut copy = why.map_or_else(|| (**m).clone(), |why| m.opaque(why.into()));
+                    copy.statics_kept
+                        .insert(CLIMATE_POINT_CLASS.to_owned(), true);
+                    Arc::new(copy)
+                })
+            });
+            if incomplete {
+                selection.mark_incomplete(&[CLIMATE_POINT_CLASS.to_owned()].into());
+            }
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            let [built, cached] = [selection, cached].map(|selection| {
+                let mut host = StdHost::new();
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                host.climate_list_codec_exact()
+            });
+            assert_eq!(built, cached);
+            built
+        };
+        assert!(exact(None, false, false));
+        assert!(!exact(Some("its plugin may edit the point"), false, false));
+        assert!(!exact(None, true, false));
+        assert!(!exact(None, false, true));
+    }
+
+    #[test]
+    #[ignore = "requires DECAF_MODERNFIX_JAR for ModernFix 5.27.21 (Fabric 26.3)"]
+    fn real_climate_parameter_redirect_matches_its_pin() {
+        let path = std::env::var_os("DECAF_MODERNFIX_JAR").unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let (name, _) = CLIMATE_PARAMETER_MIXIN;
+        let mut bytes = Vec::new();
+        let mut entry = zip.by_name(&format!("{name}.class")).unwrap();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        let classes: BTreeMap<String, ClassFile> =
+            [(name.to_owned(), ClassFile::parse(&bytes).unwrap())].into();
+        let lookup = |n: &str| classes.get(n);
+        assert!(climate_point_kept(name, CLIMATE_POINT_CLASS, &lookup));
+        // The proof is about the point's initializer, not the parameter's.
+        const PARAMETER: &str = "net/minecraft/world/level/biome/Climate$Parameter";
+        assert!(!climate_point_kept(name, PARAMETER, &lookup));
+        let host = host(&classes, &[(name, CLIMATE_POINT_CLASS), (name, PARAMETER)]);
+        assert!(host.climate_list_codec_exact());
+        assert!(!host.game_static_exact(PARAMETER, "CODEC", "Lcom/mojang/serialization/Codec;"));
+    }
+
+    /// `MAP_CODEC` of the two client model records answers only while no handler sits in the
+    /// initializer or the factory lambda and nothing may set the field. Fusion's `bake` handler
+    /// runs on instances only.
+    #[test]
+    fn model_map_codecs_follow_the_mixins_in_their_initializers() {
+        const STATE: &str = "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState";
+        const UNBAKED: &str = "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked";
+        let hook = |name: &str, target: &str, kind: &str, method: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"HEAD\"), cancellable = true) private {kind} void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let setter = |name: &str, target: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public interface {name} {{ @Mutable @Accessor(\"MAP_CODEC\") static void demo$set(com.mojang.serialization.MapCodec codec) {{ throw new AssertionError(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/MapCodec.java".into(),
+                "package com.mojang.serialization; public interface MapCodec {}".into(),
+            ),
+            hook("Baked", UNBAKED, "", "bake"),
+            hook("UnbakedInit", UNBAKED, "static", "<clinit>"),
+            hook("UnbakedKeys", UNBAKED, "static", "lambda$static$0"),
+            setter("UnbakedSet", UNBAKED),
+            hook("StateInit", STATE, "static", "<clinit>"),
+            hook("StateKeys", STATE, "static", "lambda$static$0"),
+            setter("StateSet", STATE),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("Baked", UNBAKED, true),
+            ("UnbakedInit", UNBAKED, false),
+            ("UnbakedKeys", UNBAKED, false),
+            ("UnbakedSet", UNBAKED, false),
+            ("StateInit", STATE, false),
+            ("StateKeys", STATE, false),
+            ("StateSet", STATE, false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.model_map_codec_exact(target), exact, "{name}");
+            let other = if target == STATE { UNBAKED } else { STATE };
+            assert!(host.model_map_codec_exact(other), "{name} on {other}");
+        }
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        for owner in [STATE, UNBAKED] {
+            assert!(StdHost::new().model_map_codec_exact(owner), "{owner}");
+            assert!(!pending.model_map_codec_exact(owner), "{owner}");
+        }
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and
@@ -7688,6 +8178,7 @@ mod tests {
                 assert_eq!(before.main_argument_unread, after.main_argument_unread);
                 assert_eq!(before.late_client_injector, after.late_client_injector);
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
+                assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
                 for (a, b) in before.summary.members.iter().zip(&after.summary.members) {
                     assert_eq!(a.effects, b.effects);
@@ -7815,6 +8306,14 @@ mod tests {
         let mut v25 = valid.clone();
         v25[..8].copy_from_slice(b"DCGM0025");
         assert!(Selection::from_bytes(&v25).is_none());
+        // v26 did not record the classes that a pinned registry path Mixin runs.
+        let mut v26 = valid.clone();
+        v26[..8].copy_from_slice(b"DCGM0026");
+        assert!(Selection::from_bytes(&v26).is_none());
+        // v27 did not distinguish the four audited neighbour reads from other opaque rows.
+        let mut v27 = valid.clone();
+        v27[..8].copy_from_slice(b"DCGM0027");
+        assert!(Selection::from_bytes(&v27).is_none());
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -7845,7 +8344,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0026";
+    const MAGIC: &[u8; 8] = b"DCGM0028";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -8045,6 +8544,7 @@ mod codec {
             self.bool(m.property_code_kept);
             self.bool(m.empty_mixin_chain);
             self.bool(m.appends_pose);
+            self.bool(m.placement_read_kept);
             self.opt_string(m.super_mixin.as_deref());
             self.bool(m.client_fields.is_some());
             if let Some(fields) = &m.client_fields {
@@ -8053,6 +8553,7 @@ mod codec {
             self.pairs(&m.main_argument_unread);
             self.bool(m.late_client_injector);
             self.bool(m.lazy_biome_codec);
+            self.bool(m.separate_biome_codecs);
             let s = &*m.summary;
             self.string(&s.mixin);
             self.len(s.targets.len());
@@ -8172,6 +8673,11 @@ mod codec {
                 }
             }
             enc.strings(&classes.unresolved);
+            enc.len(classes.helpers.len());
+            for (name, hash) in &classes.helpers {
+                enc.string(name);
+                enc.body.extend_from_slice(hash);
+            }
             enc.len(classes.ordinary.len());
             for (name, facts) in &classes.ordinary {
                 enc.string(name);
@@ -8486,6 +8992,7 @@ mod codec {
             let property_code_kept = self.bool()?;
             let empty_mixin_chain = self.bool()?;
             let appends_pose = self.bool()?;
+            let placement_read_kept = self.bool()?;
             let super_mixin = self.opt_string()?;
             let client_fields = if self.bool()? {
                 Some(self.string_set()?)
@@ -8495,6 +9002,7 @@ mod codec {
             let main_argument_unread = self.pairs()?;
             let late_client_injector = self.bool()?;
             let lazy_biome_codec = self.bool()?;
+            let separate_biome_codecs = self.bool()?;
             let mixin = self.string()?;
             let targets_len = self.len()?;
             if targets_len > self.remaining() / 4 {
@@ -8613,11 +9121,13 @@ mod codec {
                 property_code_kept,
                 empty_mixin_chain,
                 appends_pose,
+                placement_read_kept,
                 super_mixin,
                 client_fields,
                 main_argument_unread,
                 late_client_injector,
                 lazy_biome_codec,
+                separate_biome_codecs,
                 summary: Arc::new(MixinSummary {
                     mixin,
                     targets,
@@ -8659,6 +9169,10 @@ mod codec {
                 classes.mixins.insert(name, (hash, edges));
             }
             classes.unresolved = dec.string_set()?;
+            for _ in 0..dec.len()? {
+                let name = dec.string()?;
+                classes.helpers.insert(name, dec.take(32)?.try_into().ok()?);
+            }
             for _ in 0..dec.len()? {
                 let name = dec.string()?;
                 let facts = crate::runtime::hotspot_api::blocks::selected::ClassParents {

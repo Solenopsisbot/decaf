@@ -30,6 +30,10 @@ import java.util.Map;
  * here only while the bridge allows it ({@code bridge/own_tag_ints.rs}). A call that would hand
  * the entry out ({@code get}, {@code remove}, or a {@code put} over it) or copy it takes its route,
  * and the tag is unknown from then on. {@link #ints} is the one reader.
+ *
+ * <p>After a counted call has answered a number, the bridge asks for {@link #PUT_INT_LITERAL}
+ * instead: the number is kept only if {@link TagLiterals} shows it, and so is a tag that holds one
+ * when {@code ints} reads it.
  */
 public final class CompoundTags {
     private CompoundTags() {}
@@ -46,9 +50,14 @@ public final class CompoundTags {
     static final int IS_EMPTY = 8;
     static final int GET_OR = 9;
     static final int PUT_INT = 10;
+    /** {@code putInt} once a counted call has answered a number. No route has this one. */
+    static final int PUT_INT_LITERAL = 11;
 
-    /** An entry {@code putInt} made: what {@code IntTag.valueOf(value)} holds. */
-    private record OwnInt(int value) {}
+    /**
+     * An entry {@code putInt} made: what {@code IntTag.valueOf(value)} holds. {@code literal} is
+     * whether it was kept by {@link #PUT_INT_LITERAL}.
+     */
+    private record OwnInt(int value, boolean literal) {}
 
     /**
      * The map of {@code new CompoundTag()}. Only this one takes an {@link OwnInt}: the mod may
@@ -127,7 +136,12 @@ public final class CompoundTags {
             case PUT_INT:
                 // tags.put(key, IntTag.valueOf(value)), and the old entry is dropped.
                 if (!(tags instanceof OwnMap) || !(args[1] instanceof Integer value)) return args;
-                tags.put(args[0], new OwnInt(value));
+                tags.put(args[0], new OwnInt(value, false));
+                return null;
+            case PUT_INT_LITERAL:
+                if (!(tags instanceof OwnMap) || !(args[1] instanceof Integer constant)
+                        || !TagLiterals.put(args[0], constant)) return args;
+                tags.put(args[0], new OwnInt(constant, true));
                 return null;
             default:
                 throw new IllegalArgumentException("CompoundTag op " + op);
@@ -136,21 +150,27 @@ public final class CompoundTags {
 
     /**
      * The entries of {@code tag} as key, {@code Integer}, key, ... when it is a non-empty tag
-     * whose contents are known and all {@code int}s under real keys. Null otherwise. Changes
-     * nothing, and runs with the bridge's state held, so it only touches JDK classes.
+     * whose contents are known and all {@code int}s under real keys. Null otherwise. With an
+     * {@code int} kept after a counted number, the {@code CustomData.of} being answered must be
+     * one {@link TagLiterals} shows to hold exactly these. Changes nothing, and runs with the
+     * bridge's state held, so it only touches JDK classes and that record.
      */
     public static Object[] ints(Object tag) throws IllegalAccessException {
         if (tag == null || !tag.getClass().getName().equals(COMPOUND)) return null;
         Map<Object, Object> tags = tags(tag);
         if (tags == null || tags.isEmpty()) return null;
         ArrayList<Object> out = new ArrayList<>();
+        HashMap<String, Integer> contents = new HashMap<>();
+        boolean literal = false;
         for (Map.Entry<Object, Object> entry : tags.entrySet()) {
             if (!(entry.getKey() instanceof String key)
                     || !(entry.getValue() instanceof OwnInt own)) return null;
             out.add(key);
             out.add(own.value());
+            contents.put(key, own.value());
+            literal |= own.literal();
         }
-        return out.toArray();
+        return literal && !TagLiterals.data(contents) ? null : out.toArray();
     }
 
     private static Object contents(Object tag) throws IllegalAccessException {

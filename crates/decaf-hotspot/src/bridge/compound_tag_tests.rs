@@ -14,7 +14,8 @@
 //! later read of the tag and of the compounds in it.
 //!
 //! `putInt` and `CustomData.of` (`own_tag_ints.rs`) follow: the data holds the tag's numbers and
-//! keeps them, and every use that is not answered counts.
+//! keeps them, and every use that is not answered counts. After a counted number only constants in
+//! the mod's code are kept (`TagLiteralsProbe`).
 //!
 //! One HotSpot VM per process, so the test runs itself in a child process.
 
@@ -23,6 +24,7 @@ use super::own_tag_ints::CUSTOM_DATA;
 use super::{COMPOUND_TAG, COMPOUND_TAG_OPS, Facts, State, install, with};
 use crate::facts::Shim;
 use horizon_native_java::{Nbt, NbtCompound, StdHost};
+use jni::JNIEnv;
 use jni::objects::JString;
 use std::path::Path;
 use std::process::Command;
@@ -329,6 +331,8 @@ public final class Probe {
 } // Probe
 "#;
 
+const LITERALS: &str = include_str!("../../tests/fixtures/tags/TagLiteralsProbe.java");
+
 /// The op numbers are the ones `decaf.rt.CompoundTags` switches on.
 #[test]
 fn numbers_match_the_runtime() {
@@ -409,6 +413,7 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
     ));
     sources.push(write_java(&src, "demo/Numbers.java", NUMBERS));
     sources.push(write_java(&src, "demo/Probe.java", PROBE));
+    sources.push(write_java(&src, "decaf/rt/TagLiteralsProbe.java", LITERALS));
     let javac = Command::new("javac")
         .args(["--release", "25", "-d"])
         .arg(&classes)
@@ -492,7 +497,7 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
         let after = (counted(), with(|s| s.raised.len()));
         assert_eq!(after, before, "an own int counted or refused");
         // What is not answered counts, once the tag was known up to that call. `number` is last:
-        // no later `putInt` is kept.
+        // no later `putInt` of a number the code does not show is kept.
         for (method, expected) in [
             ("get", "known|unknown"),
             ("remove", "known|unknown"),
@@ -527,6 +532,79 @@ fn a_mods_own_compound_tag_runs_on_its_own_map() {
                 ]))
             );
         });
+
+        // A counted number came before all of these.
+        assert!(with(|s| s.backend.host().counted_call_gave_a_number()));
+        let literals = |env: &mut JNIEnv, method: &str| -> String {
+            let ran = env
+                .call_static_method(
+                    "decaf/rt/TagLiteralsProbe",
+                    method,
+                    "()Ljava/lang/String;",
+                    &[],
+                )
+                .and_then(|v| v.l());
+            assert!(
+                ran.is_ok(),
+                "TagLiteralsProbe.{method} threw: {}",
+                crate::java_error(env)
+            );
+            env.get_string(&JString::from(ran.unwrap())).unwrap().into()
+        };
+        // Nothing is recorded yet.
+        let before = counted();
+        literals(env, "duck");
+        assert!(counted() > before, "duck was kept without a proof");
+        assert_eq!(literals(env, "record"), "recorded");
+        for method in [
+            "computed",
+            "sum",
+            "named",
+            "parameter",
+            "chosen",
+            "returned",
+            "looped",
+            "skipped",
+            "handed",
+            "stored",
+            "given",
+            "unrecorded",
+        ] {
+            let before = counted();
+            literals(env, method);
+            assert!(counted() > before, "{method} did not go to its route");
+        }
+        for (method, expected) in [
+            ("duck", vec![("Age", -24000)]),
+            ("several", vec![("Age", 2), ("Max", i32::MAX)]),
+        ] {
+            let before = (counted(), with(|s| s.raised.len()));
+            assert_eq!(literals(env, method), "answered", "{method}");
+            let after = (counted(), with(|s| s.raised.len()));
+            assert_eq!(after, before, "{method} counted or refused");
+            let data = env
+                .get_static_field(
+                    "decaf/rt/TagLiteralsProbe",
+                    "data",
+                    format!("L{CUSTOM_DATA};"),
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            with(|s| {
+                let value = s
+                    .decode_value(env, &data, &format!("L{CUSTOM_DATA};"))
+                    .unwrap();
+                let expected: NbtCompound = expected
+                    .into_iter()
+                    .map(|(key, number)| (key.into(), Nbt::Int(number)))
+                    .collect();
+                assert_eq!(
+                    s.backend.host().custom_data_contents(&value),
+                    Some(&expected),
+                    "{method}"
+                );
+            });
+        }
         drop(session);
         Ok(())
     });

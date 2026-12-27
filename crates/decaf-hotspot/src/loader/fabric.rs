@@ -528,6 +528,8 @@ impl Plan {
             })
             .map_err(|e| format!("installing delayed registry freeze: {e:?}"))?;
         }
+        // The selection is final and no entrypoint has run.
+        crate::mixin::game::extend_categories(env);
         Ok(())
     }
 }
@@ -1492,8 +1494,9 @@ fn resolve(
         config.use_server_arguments && !client && loader_exact && selection.empty_server_arguments;
     let exact_children = selection.children.clone();
     let exact_containing = selection.containing.clone();
-    // The client jar's own names, for its `minecraft` root: only for the game this launch runs.
-    let client_names = config
+    // The client jar's own names and structure sets, for its `minecraft` root: only for the game
+    // this launch runs.
+    let client_game = config
         .client_version
         .as_ref()
         .filter(|_| {
@@ -1504,8 +1507,8 @@ fn resolve(
                     .get("minecraft")
                     .is_some_and(|v| v == super::real::MINECRAFT)
         })
-        .map(|input| input.names());
-    let client_game_names = client_names.is_some();
+        .map(|input| (input.names(), input.data()));
+    let client_game_names = client_game.is_some();
     // wave-1220 P2: the built-in containers' roots (`builtin_roots.rs`), with the exact loader
     // surface only (it alone answers container paths). Their files leave the selection's folder.
     let builtin_roots = if loader_exact {
@@ -1515,7 +1518,7 @@ fn resolve(
             archives_dir,
             client,
             game_jar,
-            client_names,
+            client_game,
         )?
     } else {
         Default::default()

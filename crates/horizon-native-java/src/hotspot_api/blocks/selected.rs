@@ -24,6 +24,8 @@ pub(crate) struct LaunchClasses {
     /// Lookups which cannot justify a type answer ([`unproved`] ones included).
     /// Distinguish these from unrelated classes outside the loader walk.
     pub(crate) unresolved: BTreeSet<String>,
+    /// The mod classes the pinned Mixins of `registry_paths` run, by the hash of their file.
+    pub(crate) helpers: BTreeMap<String, [u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -166,6 +168,7 @@ impl Selection {
         for pending in walks {
             classes.resolve_ancestors(pending, supplied);
         }
+        classes.helpers = crate::registry_paths::helpers(&mixins, supplied);
         self.launch_classes = Some(classes);
     }
 

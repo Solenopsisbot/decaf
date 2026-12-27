@@ -160,6 +160,57 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
     }
 }
 
+/// Give the shim of `MobCategory` the constants a selected enum Mixin adds. Real Fabric weaves
+/// them into the class, and Decaf weaves no game class, so `valueOf` would throw for them.
+///
+/// Only with the live proof the entity factories need (`State::category_extension`), and before
+/// any entrypoint can initialize the enum. `LaunchAccess.extendEnum` declines when the class was
+/// already defined. The host models the constants only once the JVM has them. In every other case
+/// the enum keeps its eight.
+pub(crate) fn extend_categories(env: &mut JNIEnv) {
+    let edit = match crate::bridge::try_with(|s| s.category_extension(env)) {
+        Ok(Some(edit)) => edit,
+        Ok(None) | Err(_) => return,
+    };
+    let mut extend = || -> Result<bool, String> {
+        let names: Vec<String> = edit.added_constants().map(str::to_owned).collect();
+        let names = crate::jstrings(env, &names)?;
+        let owner = env
+            .new_string(horizon_native_java::entity_builder::MOB_CATEGORY)
+            .map_err(|e| e.to_string())?;
+        let surface = env
+            .call_static_method(
+                "decaf/rt/sandbox/LaunchAccess",
+                "extendEnum",
+                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&owner), JValue::Object(&names)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        if surface.is_null() {
+            return Ok(false);
+        }
+        // Rewrites made from here on read another surface than the shared one.
+        let loader = env
+            .get_static_field("decaf/rt/Driver", "loader", "Ldecaf/rt/ModClassLoader;")
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        env.call_method(
+            &loader,
+            "gameExtended",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&surface)],
+        )
+        .map_err(|_| crate::java_error(env))?;
+        crate::bridge::try_with(|s| s.extend_categories(&edit)).map_err(|e| format!("{e:?}"))
+    };
+    match extend() {
+        Ok(true) => {}
+        Ok(false) => eprintln!("decaf: MobCategory keeps its own constants: no private surface"),
+        Err(error) => eprintln!("decaf: MobCategory's added constants are not modelled: {error}"),
+    }
+}
+
 /// The weaver's summary, read again for the report: count a selection that changed since
 /// [`install`] (`StdHost::note_game_mixin_rows`, `StdHost::note_graph_configs`).
 pub(crate) fn check_late(summary: &Value) {

@@ -168,10 +168,15 @@ impl StdHost {
     /// Whether no selected Mixin gives one of `classes`, a block's class and its superclasses,
     /// its own `hashCode` or `equals`.
     pub fn keyed_by_identity(&self, classes: &[String]) -> bool {
-        classes.iter().all(|class| {
-            KEY_METHODS
-                .iter()
-                .all(|(name, descriptor)| self.game_method_unselected(class, name, descriptor))
+        classes.iter().all(|class| self.block_key_class_kept(class))
+    }
+
+    /// Both BY_BLOCK and the block families map compare their keys by identity. A class may
+    /// inherit a Mixin on its parent (Friends & Foes on Block and BlockBehaviour). Require
+    /// the complete chain to be selected and inspect every member, including inherited ones.
+    pub(crate) fn block_key_class_kept(&self, class: &str) -> bool {
+        KEY_METHODS.iter().all(|(name, descriptor)| {
+            self.game_method_untouched(class, name, descriptor, &|_| false)
         })
     }
 

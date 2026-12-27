@@ -183,6 +183,17 @@ public final class ClassInputs {
     }
 
     /**
+     * The launch added constants to a game enum after the selection. {@code surface} names the
+     * class it defines instead of the shared shim, so a rewrite made with it is not served to a
+     * launch without it.
+     */
+    public void extended(String surface) {
+        selection = digest((selection + "\n~game-enum=" + surface)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        hashes.remove(SELECTION);
+    }
+
+    /**
      * H7: whether a selected mixin targets {@code owner}, an internal name. While Mixin
      * selects, any local class may be one.
      */

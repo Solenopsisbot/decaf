@@ -7,17 +7,26 @@ import decaf.rt.Placeholders;
 import decaf.rt.sandbox.Boundary;
 import decaf.rt.sandbox.JarRoots;
 import java.io.IOException;
+import java.lang.classfile.ClassBuilder;
+import java.lang.classfile.ClassElement;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeTransform;
 import java.lang.classfile.Instruction;
+import java.lang.classfile.Interfaces;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.LoadInstruction;
+import java.lang.classfile.instruction.StoreInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
@@ -26,8 +35,13 @@ import java.lang.constant.MethodTypeDesc;
 import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import static java.lang.constant.ConstantDescs.*;
@@ -40,7 +54,8 @@ import static java.lang.constant.ConstantDescs.*;
  *
  * <p>The game and Fabric calls it makes on the way have no host answer. {@link #rewrite} folds
  * the ones whose 26.3 bodies are constants or plain JDK code. {@link #adapt} refuses the class
- * when a Mixin or a class tweaker may change one of them.
+ * when a Mixin or a class tweaker may change one of them. Two pinned mixins on the pack class
+ * itself are followed: what Mixin made of them stays in the class and runs ({@link #merge}).
  *
  * <p>Two things stay counted. No pack made here reaches the game's pack repository, so
  * {@code create} counts for each pack it answers. The pack's {@code PackLocationInfo} is not
@@ -86,6 +101,23 @@ public final class PackFiles {
             "net/fabricmc/fabric/api/resource/v1/pack/PackActivationType.class",
                     "549ab2ae3325a0afb53e92b2d57a67a8e16e99acf2fa6f64f20df4ad0173c1cd");
 
+    /**
+     * Fusion 1.3.17: {@code @ModifyVariable(method = "create", at = @At("STORE"), ordinal = 0)}. Its
+     * handler gets the mod's root paths and may add an overrides folder a root's {@code pack.mcmeta}
+     * names. It answers its argument itself when no root has that file.
+     */
+    private static final String FUSION = "com.supermartijn642.fusion.mixin.fabric.ModNioPackResourcesMixin";
+    // The plugin's preApply and postApply do nothing.
+    private static final Map<String, String> FUSION_PINS = Map.of(
+            FUSION, "4a6e7360cc85bfabb465b092202718e3fe1bad605e5cd8a3f2bb8946da0d497c",
+            "com.supermartijn642.fusion.mixin.FusionMixinPlugin",
+                    "1b93a8da1bb4ab24cb14f6f453051714844324fd235f10eb39d9727157463bba");
+
+    /** CreativeCore 2.14.25: an interface with invokers for {@code getPath} and {@code getFilename}. */
+    private static final String ACCESSOR = "team.creative.creativecore.mixin.ModNioResourcePackAccessor";
+    private static final Map<String, String> ACCESSOR_PINS = Map.of(
+            ACCESSOR, "1f8674c235f58eff18932fd3b80bf6c3b464f00e6efe55c38c3dc89d3f02c5fb");
+
     /** Whether the selected module and the shims are the ones this follows. */
     static boolean verify(FabricClassLoader loader) throws IOException {
         return TransferApi.verify(loader, SHIMS, LOCAL) && TransferApi.verify(loader, Map.of(), FOLDED);
@@ -102,18 +134,172 @@ public final class PackFiles {
             throw Bridge.refuse(name + ": selected Fabric pack class changed");
         }
         String internal = name.replace('.', '/');
-        if (woven != original) throw changed(internal, "<load>", "()V");
-        if (!loader.unchangedType(internal)) throw changed(internal, "<load>", "()V");
-        if (!loader.unchangedType(PACK_TYPE)) throw changed(PACK_TYPE, "getDirectory", "()Ljava/lang/String;");
-        if (!loader.unchangedType(SUPPLIER)) {
-            throw changed(SUPPLIER, "create", "(Ljava/nio/file/Path;)L" + SUPPLIER + ";");
+        List<String> mixins = loader.knownMixins(internal);
+        if (mixins == null || !followed(loader, internal, mixins) || mixins.isEmpty() != (woven == original)) {
+            throw changed(loader, internal, "<load>", "()V");
         }
-        if (!loader.unchangedType(DEFAULTS)) throw changed(DEFAULTS, "containsDefault", "(Ljava/lang/String;Z)Z");
-        return original;
+        if (!loader.unchangedType(PACK_TYPE)) {
+            throw changed(loader, PACK_TYPE, "getDirectory", "()Ljava/lang/String;");
+        }
+        if (!loader.unchangedType(SUPPLIER)) {
+            throw changed(loader, SUPPLIER, "create", "(Ljava/nio/file/Path;)L" + SUPPLIER + ";");
+        }
+        if (!loader.unchangedType(DEFAULTS)) {
+            throw changed(loader, DEFAULTS, "containsDefault", "(Ljava/lang/String;Z)Z");
+        }
+        return mixins.isEmpty() ? original
+                : merge(loader, original, woven, mixins.contains(FUSION), mixins.contains(ACCESSOR));
     }
 
-    private static decaf.rt.Refused changed(String owner, String name, String desc) {
-        return Bridge.countAndRefuse(owner, name, desc, "a Mixin or class tweaker may change " + owner);
+    /** Whether each of {@code mixins}, all there are on {@code owner}, is a pinned one. */
+    private static boolean followed(FabricClassLoader loader, String owner, List<String> mixins) {
+        if (mixins.isEmpty()) return true;
+        if (!owner.equals(PACK)) return false;
+        try {
+            for (String mixin : mixins) {
+                Map<String, String> pins = mixin.equals(FUSION) ? FUSION_PINS
+                        : mixin.equals(ACCESSOR) ? ACCESSOR_PINS : null;
+                if (pins == null || !TransferApi.verify(loader, Map.of(), pins)) return false;
+            }
+            return true;
+        } catch (IOException unknown) {
+            return false;
+        }
+    }
+
+    private static decaf.rt.Refused changed(FabricClassLoader loader, String owner, String name, String desc) {
+        return Bridge.countAndRefuse(owner, name, desc,
+                "a Mixin or class tweaker may change " + owner + loader.mixinNames(owner));
+    }
+
+    private static final String HANDLER = "(Ljava/util/List;)Ljava/util/List;";
+    private static final String GET_PATH = "(Ljava/lang/String;)Ljava/nio/file/Path;";
+    private static final String GET_FILENAME =
+            "(Lnet/minecraft/server/packs/PackType;Lnet/minecraft/resources/Identifier;)Ljava/lang/String;";
+
+    /**
+     * The pinned class plus the members Mixin added to {@code woven}. {@link #rewrite} goes by the
+     * pinned offsets, so the original methods keep their bytes, and it puts Fusion's call back at
+     * the one place it can be. Refuses a weave that differs from the pinned class in anything else.
+     */
+    private static byte[] merge(FabricClassLoader loader, byte[] original, byte[] woven, boolean fusion,
+            boolean accessor) {
+        // A type the parent cannot name is a mod's. Every frame here is made again by the rewrite.
+        ClassFile files = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
+                ClassHierarchyResolver.defaultResolver()
+                        .orElse(type -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object))));
+        ClassModel before = files.parse(original);
+        ClassModel after = files.parse(woven);
+        Map<String, MethodModel> pinned = methods(before);
+        Map<String, MethodModel> result = methods(after);
+        if (!result.keySet().containsAll(pinned.keySet()) || after.fields().size() != before.fields().size()) {
+            throw unexpected("a pinned member is gone");
+        }
+        List<MethodModel> added = new ArrayList<>();
+        String handler = null;
+        boolean path = false;
+        boolean filename = false;
+        for (MethodModel method : after.methods()) {
+            if (pinned.containsKey(key(method))) continue;
+            String name = method.methodName().stringValue();
+            String type = method.methodType().stringValue();
+            boolean isStatic = (method.flags().flagsMask() & ClassFile.ACC_STATIC) != 0;
+            // Mixin makes a handler's name, and a static invoker's, unique in the launch.
+            if (fusion && handler == null && isStatic && type.equals(HANDLER) && name.endsWith("$create")) {
+                handler = name;
+            } else if (accessor && !path && !isStatic && type.equals(GET_PATH) && name.equals("callGetPath")) {
+                path = true;
+            } else if (accessor && !filename && isStatic && type.equals(GET_FILENAME)
+                    && name.contains("callGetFilename")) {
+                filename = true;
+            } else {
+                throw unexpected("added " + name + type);
+            }
+            added.add(method);
+        }
+        if ((handler != null) != fusion || path != accessor || filename != accessor) {
+            throw unexpected("a mixin's member is missing");
+        }
+        Set<String> interfaces = new HashSet<>();
+        for (var type : before.interfaces()) interfaces.add(type.asInternalName());
+        if (accessor) interfaces.add(ACCESSOR.replace('.', '/'));
+        if (after.interfaces().size() != interfaces.size()
+                || !after.interfaces().stream().allMatch(type -> interfaces.contains(type.asInternalName()))) {
+            throw unexpected("interfaces");
+        }
+        for (var entry : pinned.entrySet()) {
+            String create = fusion && entry.getKey().equals("create" + CREATE) ? handler : null;
+            if (!sameCode(instructions(entry.getValue()), instructions(result.get(entry.getKey())), create)) {
+                throw unexpected("changed " + entry.getKey());
+            }
+        }
+        byte[] merged = files.transformClass(before, new ClassTransform() {
+            @Override public void accept(ClassBuilder builder, ClassElement element) {
+                builder.with(element instanceof Interfaces ? Interfaces.of(after.interfaces()) : element);
+            }
+
+            @Override public void atEnd(ClassBuilder builder) { added.forEach(builder::with); }
+        });
+        Map<String, MethodModel> kept = methods(files.parse(merged));
+        for (var entry : pinned.entrySet()) {
+            if (!Arrays.equals(bytecode(entry.getValue()), bytecode(kept.get(entry.getKey())))) {
+                throw unexpected("moved " + entry.getKey());
+            }
+        }
+        loader.packRoots = handler;
+        return merged;
+    }
+
+    private static decaf.rt.Refused unexpected(String what) {
+        return Bridge.countAndRefuse(PACK, "<load>", "()V", "unexpected Mixin result for " + PACK + ": " + what);
+    }
+
+    private static String key(MethodModel method) {
+        return method.methodName().stringValue() + method.methodType().stringValue();
+    }
+
+    private static Map<String, MethodModel> methods(ClassModel model) {
+        Map<String, MethodModel> methods = new HashMap<>();
+        for (MethodModel method : model.methods()) methods.put(key(method), method);
+        return methods;
+    }
+
+    private static byte[] bytecode(MethodModel method) {
+        return method.code().map(code -> ((CodeAttribute) code).codeArray()).orElse(null);
+    }
+
+    private static List<Instruction> instructions(MethodModel method) {
+        List<Instruction> instructions = new ArrayList<>();
+        method.code().ifPresent(code -> {
+            for (CodeElement element : code) {
+                if (element instanceof Instruction instruction) instructions.add(instruction);
+            }
+        });
+        return instructions;
+    }
+
+    /**
+     * Whether {@code woven} has {@code pinned}'s instructions, as far as their kinds and the members
+     * they call. With a {@code handler}, it must also have {@code rootPaths = handler(rootPaths)}
+     * right after {@code create}'s first statement, and nowhere else.
+     */
+    private static boolean sameCode(List<Instruction> pinned, List<Instruction> woven, String handler) {
+        int at = handler == null ? pinned.size() : 3; // aload_1, getRootPaths, astore 6
+        int extra = handler == null ? 0 : 3;
+        if (woven.size() != pinned.size() + extra) return false;
+        if (handler != null && !(woven.get(3) instanceof LoadInstruction load && load.slot() == 6
+                && woven.get(4) instanceof InvokeInstruction call && call.opcode() == Opcode.INVOKESTATIC
+                && calls(call, PACK, handler) && call.type().equalsString(HANDLER)
+                && woven.get(5) instanceof StoreInstruction store && store.slot() == 6)) return false;
+        for (int i = 0; i < pinned.size(); i++) {
+            Instruction expected = pinned.get(i);
+            Instruction found = woven.get(i < at ? i : i + extra);
+            if (expected.opcode().kind() != found.opcode().kind()) return false;
+            if (expected instanceof InvokeInstruction call && !(found instanceof InvokeInstruction other
+                    && calls(other, call.owner().asInternalName(), call.name().stringValue())
+                    && other.type().equalsString(call.type().stringValue()))) return false;
+        }
+        return true;
     }
 
     private static final ClassDesc SELF = ClassDesc.of("decaf.rt.fabric.PackFiles");
@@ -123,8 +309,9 @@ public final class PackFiles {
     /**
      * The element to rewrite in place of {@code element}, or null when nothing is left of it.
      * Offsets are those of the pinned bytes, so each case names one instruction of them.
+     * {@code roots} is Fusion's handler in this class, or null.
      */
-    static CodeElement rewrite(CodeBuilder code, String source, int offset, CodeElement element) {
+    static CodeElement rewrite(CodeBuilder code, String source, int offset, CodeElement element, String roots) {
         if (!(element instanceof Instruction) || !source.startsWith(PACK)) return element;
         switch (source.substring(PREFIX.length())) {
             case "ModNioPackResources#<clinit>" -> {
@@ -137,6 +324,11 @@ public final class PackFiles {
                 if (directory(code, element)) return null;
             }
             case "ModNioPackResources#create" -> {
+                // After `List rootPaths = mod.getRootPaths()`, where Mixin calls it (sameCode).
+                if (offset == 8 && roots != null) {
+                    code.aload(6).invokestatic(ClassDesc.ofInternalName(PACK), roots,
+                            MethodTypeDesc.ofDescriptor(HANDLER)).astore(6);
+                }
                 // 180..288 builds the PackLocationInfo from values without side effects.
                 if (offset >= 180 && offset < 291) return null;
                 if (offset == 291) code.aconst_null();
@@ -174,6 +366,17 @@ public final class PackFiles {
             case "ModNioPackResources#getRootResource" -> {
                 if (calls(element, FILE_UTIL, "validatePath")) {
                     code.invokestatic(SELF, "validatePath", MethodTypeDesc.of(CD_void, CD_String.arrayType()));
+                    return null;
+                }
+            }
+            case "ModNioPackResources$1#<init>" -> {
+                // The pinned visitor's own super(). The sandbox refuses this constructor for a mod
+                // class, but its JDK body is only Object's. The visitor then runs through walk alone.
+                if (offset == 33 && element instanceof InvokeInstruction call
+                        && call.opcode() == Opcode.INVOKESPECIAL
+                        && calls(call, "java/nio/file/SimpleFileVisitor", "<init>")
+                        && call.type().equalsString("()V")) {
+                    code.with(call);
                     return null;
                 }
             }
@@ -277,8 +480,9 @@ public final class PackFiles {
 
     /** 26.3 {@code FileUtil.validatePath}. */
     public static void validatePath(String[] path) {
-        if (!((FabricClassLoader) Driver.loader).unchangedType(FILE_UTIL)) {
-            throw changed(FILE_UTIL, "validatePath", "([Ljava/lang/String;)V");
+        var loader = (FabricClassLoader) Driver.loader;
+        if (!loader.unchangedType(FILE_UTIL)) {
+            throw changed(loader, FILE_UTIL, "validatePath", "([Ljava/lang/String;)V");
         }
         checkSegments(path);
     }

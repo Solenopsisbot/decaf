@@ -350,22 +350,10 @@ pub(crate) fn static_call(
             format!("attachment-sync-predicate/{}", r.name),
         ))));
     }
+    if let Some(path) = crate::runtime::registry_paths::static_call(host, r, args) {
+        return Some(Ok(path));
+    }
     match (r.owner.as_str(), r.name.as_str()) {
-        // Vanilla 26.3 tag data uses tags/<registry path>, including
-        // tags/worldgen/biome. Fabric registry sync 8.0.7's RegistriesMixin
-        // leaves minecraft paths intact but prefixes other paths with their
-        // namespace. Without evidence of that mixin, count custom keys.
-        ("net/minecraft/core/registries/Registries", "tagsDirPath")
-            if r.descriptor == "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/String;" =>
-        {
-            let [key] = args else { return None };
-            let (registry, id) = host_ids::resource_key_parts(key)?;
-            if registry != "minecraft:root" || !vanilla_registries::is_known_registry_key(&id) {
-                return None;
-            }
-            let path = id.strip_prefix("minecraft:")?;
-            Some(Ok(Value::Ref(Some(format!("tags/{path}")))))
-        }
         ("net/minecraft/resources/ResourceKey", "createRegistryKey")
             if r.descriptor
                 == "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;" =>

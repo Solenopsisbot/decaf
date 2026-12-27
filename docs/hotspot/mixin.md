@@ -1132,6 +1132,9 @@ stage guard also sees a swallowed refusal. Tests against a subclass see its base
 while `getInterfaces` observes only the direct declarations on the class queried. Null operands,
 unrelated types and existing assignability keep their ordinary behaviour.
 
+One interface is answered in place of that refusal: WorldWeaver's `PoiTypeExtension` on a mod's own
+`PoiType`, for a type test, a cast and `wover_setTag` only ([bridge.md](bridge.md)).
+
 The CLI and embedded fixture `filtered_game_interfaces_refuse_observations` covers an enum,
 a server subclass and a level carrier. It exercises bytecode casts, tests, pattern switches, Class
 queries, method references, reflection, handle conversions and typed array stores. The interpreter's
@@ -1638,10 +1641,17 @@ two may add the same name, and only one may be an enum Mixin. With more than 16 
 checks the live configs: the only plugin accepted is ServerCore's, by its hash, and Mixin applies an
 enum Mixin only at `fabric-compat` 17001 or above.
 
+The same proof gives the enum its added constants. Once Mixin has selected, and before any
+entrypoint, `mixin::game::extend_categories` asks for it, and `LaunchAccess.extendEnum` defines the
+shim from the launch's private directory with the constants after `MISC`, as Mixin's enum applicator
+numbers them. `values()`, `valueOf` and `getEnumConstants` are then plain Java. The host models each
+constant's names, abbreviation, two flags and fixed 32 from the Mixin's literals. Its capacity and
+despawn distance stay counted, since the accepted Mixins hook the one and may write the other.
+
 This answers nothing else about the enum. The added interfaces still refuse
-([above](#observing-an-omitted-interface-on-hotspot)). On HotSpot `values()`, `valueOf` and
-`getEnumConstants` still answer the eight vanilla constants without a count, which is wrong once a
-Mixin adds one ([open items](#open-items)).
+([above](#observing-an-omitted-interface-on-hotspot)). Without the proof, in a VM without a private
+directory (`DECAF_ARCHIVE_MODE`, a reusable VM), or when a config plugin already loaded the enum, it keeps the eight
+vanilla constants, still without a count ([open items](#open-items)).
 
 ### `Vec3`, `Util` and `UUIDUtil` Mixins that leave the entity builder alone
 
@@ -1703,6 +1713,10 @@ uses bytecode checks and comparisons with woven classes on JDK 25.
 | `Identifier` | reads both strings, joins them, `withPrefix` | C2ME: cached `toString`, an added method. ModernFix: equal strings from a pool |
 | `Registries` | reads `LOOT_TABLE` | WorldWeaver, Fabric: only `elementsDirPath` and `tagsDirPath` |
 | `BuiltInRegistries` | reads `ENTITY_TYPE` | Repurposed Structures: end of the initializer. TerraBlender: `registerSimple` for one other registry. WorldWeaver, Fabric x3: `freeze`. Fabric x2: `createContents`, an accessor |
+
+`Registries.elementsDirPath` and `tagsDirPath` have a list of their own (`registry_paths.rs`). It answers a `minecraft`
+registry that `Registries` declares, and only when no Mixin but the two in the table may have code in those methods,
+`registryDirPath`, `ResourceKey.identifier` or `Identifier.getPath`. Any other key counts.
 
 The entity build path requires registry sync to delay the freeze through the current
 main, client or server entrypoint (`State::entity_types_open`). Other phases count as
@@ -1986,10 +2000,11 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Phase 2.** Hook carriers for hook-routable game mixins, and accessor/invoker mixins on shim instances.
 - **Phase 3.** Component swap for menus, behind H10.
 - **NeoForge weaving** (above).
-- **Constants a Mixin adds to a game enum.** `TweakSites` guards enumerations for a class tweaker's
-  `extend-enum` rows only. ServerCore reads `MobCategory.values()` and casts each constant to its own
-  `IMobCategory`. Answering that cast alone would leave Friends & Foes' two constants out of
-  ServerCore's settings, so the enum has to have them first.
+- **Constants a Mixin adds to a game enum.** Only `MobCategory` has them, and only with
+  [its proof](#mobcategory-mixins-that-leave-the-entity-builder-alone). `TweakSites` guards
+  enumerations for a class tweaker's `extend-enum` rows only, so any other extended enum still answers
+  its vanilla constants without a count. ServerCore reads `MobCategory.values()` and casts each
+  constant to its own `IMobCategory`, which still refuses.
 - **Phase 2b.** Weave mixins into parent-loaded game libraries (Gson, LWJGL…), above.
 - **Newer MixinExtras.** A mod set that resolves a newer MixinExtras is refused today. Running it needs the
   selected copy on the parent class path, chosen before the JVM starts, which the shared-JVM embedded launch rules

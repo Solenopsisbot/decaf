@@ -218,6 +218,53 @@ pub(crate) fn static_codec_for_loader(
     }
 }
 
+const VARIANT_CODECS: &str = "net/fabricmc/fabric/impl/transfer/VariantCodecs";
+const VARIANT_STREAM_FIELD: &str = "FLUID_PACKET_CODEC";
+/// Fourth key value of [`crate::runtime::StdHost::fluid_variant_stream_codec`]'s handle. The counted
+/// read of the same field has three, so it never gets the class or the lifetime.
+const VERIFIED_TRANSFER: &str = "fabric-transfer";
+
+impl crate::runtime::StdHost {
+    /// `FluidVariant.PACKET_CODEC` of Fabric Transfer API 8.0.29. `FluidVariant.<clinit>` 6..9
+    /// copies `VariantCodecs.FLUID_PACKET_CODEC`, where `VariantCodecs.<clinit>` 68..95 stores
+    /// the two-component `StreamCodec.composite`, a `StreamCodec$8`. The caller must have checked
+    /// the pinned Fabric surface and both fields' Mixins.
+    pub fn fluid_variant_stream_codec(r: &crate::runtime::MethodRef) -> Option<Value> {
+        (r.owner == "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant"
+            && r.name == "PACKET_CODEC"
+            && r.descriptor == "Lnet/minecraft/network/codec/StreamCodec;")
+            .then(|| {
+                Value::Host(HostRef::of_values(
+                    HostKind::OpaqueCodec,
+                    &[
+                        "net/minecraft/network/codec/StreamCodec",
+                        VARIANT_CODECS,
+                        VARIANT_STREAM_FIELD,
+                        VERIFIED_TRANSFER,
+                    ]
+                    .map(|part| Value::Ref(Some(part.to_owned()))),
+                ))
+            })
+    }
+}
+
+/// Whether `key` is [`crate::runtime::StdHost::fluid_variant_stream_codec`]'s.
+fn is_verified_variant_stream(key: &str) -> bool {
+    !is_opaque_type(key)
+        && matches!(
+            HostRef::new(HostKind::OpaqueCodec, key).values().as_deref(),
+            Some([
+                Value::Ref(Some(declared)),
+                Value::Ref(Some(owner)),
+                Value::Ref(Some(name)),
+                Value::Ref(Some(marker)),
+            ]) if declared == "net/minecraft/network/codec/StreamCodec"
+                && owner == VARIANT_CODECS
+                && name == VARIANT_STREAM_FIELD
+                && marker == VERIFIED_TRANSFER
+        )
+}
+
 /// Whether `declared` names a codec type an unmodelled call answers an opaque codec for.
 pub(crate) fn is_opaque_type(declared: &str) -> bool {
     OPAQUE_TYPES.contains(&declared)
@@ -298,6 +345,7 @@ pub(crate) fn is_static_game_codec_handle(handle: &HostRef, neoforge: bool) -> b
     match declared.as_str() {
         "net/minecraft/network/codec/StreamCodec" => {
             crate::runtime::game_codec_fields::stream_codec_field(&owner, &name).is_some()
+                || (!neoforge && is_verified_variant_stream(handle.key()))
         }
         CODEC => {
             crate::runtime::game_codecs::vanilla_dfu_codec_class(&owner, &name).is_some()
@@ -396,6 +444,9 @@ pub(crate) fn opaque_codec_class(key: &str) -> Option<&'static str> {
         return crate::runtime::game_codecs::vanilla_dfu_codec_class(&owner, &name);
     }
     if declared == "net/minecraft/network/codec/StreamCodec" {
+        if owner == VARIANT_CODECS && is_verified_variant_stream(key) {
+            return Some("net/minecraft/network/codec/StreamCodec$8");
+        }
         return crate::runtime::game_codecs::vanilla_stream_codec_class(&owner, &name, neoforge);
     }
     None

@@ -429,8 +429,26 @@ public final class Carriers {
         }
     }
 
+    // bridge/registration_lookup.rs: the lookup keeps its registry in its real field, and every
+    // member of it routes through the boxed bridge.
+    static boolean isRegistrationLookupSurface() {
+        try {
+            String[][] pins = {
+                {"net/minecraft/core/MappedRegistry$1", "7f879b814bf634b02da77c94c51b4340dd8fe3f411ec70daedac66f13fb9ff11"},
+                {"net/minecraft/core/HolderGetter", "51e6282db938569dc29752626c5576525a6542541a6a39ab27df2c1df6347014"},
+                {"net/minecraft/core/MappedRegistry", "7f7c180537153efa534dd1299c3d133c83c16b740bfdba2dcda841182058643a"},
+                {"net/minecraft/core/DefaultedMappedRegistry", "e94fecc160da3109fa3b2425a2a6c9dcbad87b412523d6cecf983922a4531677"},
+                {"net/minecraft/core/registries/BuiltInRegistries", "a5a9a25fe2666a0c75618570e119ca59f22ee408e8b705550ad81e377cd4da39"},
+            };
+            return pinnedSurface(pins);
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // bridge/attribute_builders.rs: a mod's Attribute keeps its constructor's operands in its real
-    // fields. The builder and the factories only route.
+    // fields. The builder and the factories only route. SkeletonHorse is here because a mod's
+    // subclass calls the factory it inherits: the pin fixes its superclass and that it declares none.
     static boolean isAttributeBuilderSurface() {
         try {
             String[][] pins = {
@@ -440,6 +458,10 @@ public final class Carriers {
                 {"net/minecraft/world/entity/ai/attributes/Attributes", "f71b644dc47ed378cdb64b377fdf46f7597ff8d23f1007b3db8f6620c78dd19c"},
                 {"net/minecraft/world/entity/LivingEntity", "a281087d01679d87b7c4ae3029706c9e829f76d89f1d92a3511eeb82accff18a"},
                 {"net/minecraft/world/entity/Mob", "a3c71e89f6db564b84fce80fb1b11e557799f4ad76c765734e4929a42f20c9cb"},
+                {"net/minecraft/world/entity/monster/Monster", "3e38fef3fe3d154ecdb1a47ee0343324c0ba3c55fb5c5e34e5f6a26b821f39e4"},
+                {"net/minecraft/world/entity/animal/Animal", "b2634a412905ceb4d35d8dfd64f75284ba5e15eed2d3fe79371f2d0aa5a638c9"},
+                {"net/minecraft/world/entity/animal/equine/AbstractHorse", "bbf3b3284e86763f032a8a76e0966791890c8137aba0e56660416e2da690a647"},
+                {"net/minecraft/world/entity/animal/equine/SkeletonHorse", "46d00ff7520647220603503f7ee77d6107543aa7e86ed4bc3819f13a65fc625b"},
             };
             return pinnedSurface(pins);
         } catch (Throwable unavailable) {

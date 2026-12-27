@@ -1939,6 +1939,18 @@ mod tests {
             good.files.insert(name.into(), bytes);
         }
         assert!(good.judge().0.is_opaque(crate::BLOCK_CLASS, CHILD));
+        let bases = [
+            crate::BLOCK_CLASS.to_owned(),
+            "net/minecraft/world/level/block/state/BlockBehaviour".to_owned(),
+        ];
+        assert!(good.version_host().keyed_by_identity(&bases));
+        let missing_parent = good.with(|l| l.selected.retain(|(name, _)| *name != PARENT));
+        assert!(!missing_parent.version_host().keyed_by_identity(&bases));
+        let edited = good.with(|l| {
+            l.configs
+                .push(config(PKG, Some("fast.EditingPlugin"), None))
+        });
+        assert!(!edited.version_host().keyed_by_identity(&bases));
         assert!(!good.counts());
         for name in [CHILD, PARENT] {
             assert!(

@@ -47,7 +47,48 @@
 //! while [`StdHost::jvm_poi_writes_exact`] holds. Of the Mixins read whole only Friends and Foes'
 //! runs in `register`: at each load of `type` it hands back that very object unless `key` is
 //! `PoiTypes.BEEHIVE`, which [`StdHost::jvm_poi_registration`] never lets through.
+//!
+//! # WorldWeaver's interface on `PoiType`
+//!
+//! `PoiTypeMixin` adds `PoiTypeExtension` to the record, with one private field that starts null.
+//! `wover_setTag` stores it and `wover_getTag` returns it. A `HEAD` handler on `is` answers true for
+//! a state with the tag. So in a launch that surely applies it, a type test or cast to the interface
+//! succeeds and `wover_setTag` returns. [`StdHost::jvm_poi_extension_exact`] asks for that Mixin and
+//! allows Lootr's, whose one handler runs at the return of `is` and adds two fields of its own.
+//! The interface's own file is pinned as well.
 use super::*;
+use crate::runtime::graph_mixins::digest;
+use crate::runtime::helper_mixins::{Pin, pinned};
+
+const POI_TYPE: &str = "net/minecraft/world/entity/ai/village/poi/PoiType";
+const WOVER_POI_TYPE: &str = "de/ambertation/wover/poi/mixin/PoiTypeMixin";
+const POI_EXTENSION: &str = "de/ambertation/wover/poi/api/PoiTypeExtension";
+/// The Mixins on `PoiType` that were read whole.
+pub(crate) const EXTENSION_PINS: &[Pin] = &[
+    // `wover-block-api-26.302.2.jar` in `worldweaver-26.302.2.jar`
+    Pin {
+        target: POI_TYPE,
+        mixin: WOVER_POI_TYPE,
+        sha256: "c572397a5526aa43be9ae0582025a299437b654f39eb25051de077369b5629e2",
+        declared: &[POI_EXTENSION],
+        used: &[(
+            POI_EXTENSION,
+            "5d91afe2014b442b246b2f8611253115a4ef2984856588dc9a3d57a7ae178504",
+        )],
+        refmap: None,
+        opened: None,
+    },
+    // `lootr-fabric-26.3-1.25.42.124.jar`
+    Pin {
+        target: POI_TYPE,
+        mixin: "noobanidus/mods/lootr/common/mixin/poi/MixinPoiType",
+        sha256: "1b194ec86b8a3d77bf341bd35fdd438fef1308c981aff306445bf4e2b46b02e8",
+        declared: &[],
+        used: &[],
+        refmap: None,
+        opened: None,
+    },
+];
 
 const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
 const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
@@ -125,6 +166,47 @@ impl StdHost {
                     })
             }
         }
+    }
+
+    /// Whether every `PoiType` of the game has WorldWeaver's `PoiTypeExtension` with the bodies in
+    /// the module docs. Its Mixin has to be certain. Lootr's may be left open: it changes neither.
+    pub fn jvm_poi_extension_exact(&self) -> bool {
+        let crate::runtime::GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        let (Some(edits), Some(launch), Some(classes)) = (
+            self.possible_mixins(POI_TYPE),
+            self.launch_mixin_decisions(),
+            selection.launch_classes.as_ref(),
+        ) else {
+            return false;
+        };
+        let mut votes = launch
+            .mixins_targeting(POI_TYPE)
+            .iter()
+            .filter(|(name, _)| name == WOVER_POI_TYPE)
+            .peekable();
+        votes.peek().is_some()
+            && votes.all(|(_, certain)| *certain)
+            && edits.iter().all(|edit| {
+                pinned(EXTENSION_PINS, selection, POI_TYPE, &edit.summary).is_some_and(|pin| {
+                    pin.used.iter().all(|&(name, sha256)| {
+                        digest(sha256).is_some_and(|hash| classes.helpers.get(name) == Some(&hash))
+                            && !self.entity_owner_hooked(name)
+                            && self.pack_mixin_configs(name).is_empty()
+                    })
+                })
+            })
+    }
+
+    /// Count that a tag WorldWeaver's `wover_setTag` put on a type changes nothing in the live world.
+    /// The game would make the states of the tag's blocks points of interest of that type.
+    pub fn note_poi_tag_undelivered(&mut self) {
+        let _ = self.unknown_host_call(&MethodRef {
+            owner: "decaf/PoiTypes".into(),
+            name: "<tag not delivered>".into(),
+            descriptor: "()V".into(),
+        });
     }
 
     /// Count that a `registerBlockStates` call wrote states the live world does not get: Sunrise
@@ -207,7 +289,7 @@ mod tests {
     use crate::runtime::game_mixin_gate::Selection;
     use crate::runtime::mixin_handlers::testing::javac;
     use crate::runtime::{ClassFile, GameMixins};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const OWNER: &str = "demo/Table#01";
 
@@ -544,6 +626,151 @@ mod tests {
         assert_eq!(
             host.unknown_host_calls(),
             [("decaf/PoiTypes#<type not delivered>()V".to_owned(), 1)]
+        );
+    }
+
+    const LOOTR_POI_TYPE: &str = "noobanidus/mods/lootr/common/mixin/poi/MixinPoiType";
+    const WOVER_EDIT: (&str, &str) = (WOVER_POI_TYPE, POI_TYPE);
+    const LOOTR_EDIT: (&str, &str) = (LOOTR_POI_TYPE, POI_TYPE);
+
+    #[test]
+    fn the_poi_extension_needs_wovers_certain_mixin_and_no_unread_one() {
+        use crate::runtime::helper_mixins::tests::{launch_with, row};
+        // Only names, shapes and digests decide. The real files are in the ignored test below.
+        let Some(files) = javac(
+            "poi-extension",
+            &[
+                (
+                    "net/minecraft/world/entity/ai/village/poi/PoiType.java",
+                    "package net.minecraft.world.entity.ai.village.poi; public class PoiType {}",
+                ),
+                (
+                    "de/ambertation/wover/poi/api/PoiTypeExtension.java",
+                    "package de.ambertation.wover.poi.api; public interface PoiTypeExtension {}",
+                ),
+                (
+                    "de/ambertation/wover/poi/mixin/PoiTypeMixin.java",
+                    "package de.ambertation.wover.poi.mixin;\n\
+                     @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.entity.ai.village.poi.PoiType.class)\n\
+                     public class PoiTypeMixin implements de.ambertation.wover.poi.api.PoiTypeExtension {}",
+                ),
+                (
+                    "noobanidus/mods/lootr/common/mixin/poi/MixinPoiType.java",
+                    "package noobanidus.mods.lootr.common.mixin.poi;\n\
+                     @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.entity.ai.village.poi.PoiType.class)\n\
+                     public class MixinPoiType {}",
+                ),
+                (
+                    "demo/Quiet.java",
+                    "package demo;\n\
+                     @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.entity.ai.village.poi.PoiType.class)\n\
+                     public class Quiet {}",
+                ),
+                (
+                    "demo/OnExtension.java",
+                    "package demo;\n\
+                     @org.spongepowered.asm.mixin.Mixin(de.ambertation.wover.poi.api.PoiTypeExtension.class)\n\
+                     public interface OnExtension {}",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        // `changed`: a file that is not the pinned one. The other pinned names get their digests.
+        let host = |selected: &[(&str, &str)], rows: &[String], changed: Option<&str>| {
+            launch_with(&files, selected, rows, |selection| {
+                let classes = selection.launch_classes.as_mut().unwrap();
+                // Production found the interface's file only for the Mixin that adds it.
+                assert_eq!(
+                    classes.helpers.contains_key(POI_EXTENSION),
+                    selected.contains(&WOVER_EDIT)
+                );
+                let known = EXTENSION_PINS.iter().flat_map(|pin| {
+                    std::iter::once((pin.mixin, pin.sha256)).chain(pin.used.iter().copied())
+                });
+                for (name, sha256) in known.filter(|(name, _)| changed != Some(*name)) {
+                    let hash = digest(sha256).unwrap();
+                    if let Some(found) = classes.mixins.get_mut(name) {
+                        found.0 = hash;
+                    }
+                    if let Some(found) = classes.helpers.get_mut(name) {
+                        *found = hash;
+                    }
+                }
+                // The warm launch reads the same proof back.
+                *selection = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            })
+        };
+        let exact = |selected: &[(&str, &str)], changed: Option<&str>| {
+            let rows: Vec<_> = selected.iter().map(|&edit| row("1", edit)).collect();
+            host(selected, &rows, changed).jvm_poi_extension_exact()
+        };
+        let pack = [WOVER_EDIT, LOOTR_EDIT];
+        assert!(exact(&[WOVER_EDIT], None));
+        assert!(exact(&pack, None));
+        assert!(!exact(&[], None));
+        assert!(!exact(&[LOOTR_EDIT], None));
+        for name in [WOVER_POI_TYPE, LOOTR_POI_TYPE, POI_EXTENSION] {
+            assert!(!exact(&pack, Some(name)), "{name}");
+        }
+        assert!(!exact(&[WOVER_EDIT, ("demo/Quiet", POI_TYPE)], None));
+        assert!(!exact(
+            &[WOVER_EDIT, ("demo/OnExtension", POI_EXTENSION)],
+            None
+        ));
+        // Whether each surely applies.
+        for (wover, lootr, expected) in [("1", "0", true), ("0", "1", false)] {
+            let rows = [row(wover, WOVER_EDIT), row(lootr, LOOTR_EDIT)];
+            assert_eq!(host(&pack, &rows, None).jvm_poi_extension_exact(), expected);
+        }
+        // A target that may have more, a Mixin the selection lacks, and one added later.
+        let sure = row("1", WOVER_EDIT);
+        for more in [format!("?\t{POI_TYPE}"), row("0", LOOTR_EDIT)] {
+            let rows = [sure.clone(), more];
+            assert!(
+                !host(&[WOVER_EDIT], &rows, None).jvm_poi_extension_exact(),
+                "{rows:?}"
+            );
+        }
+        let mut host = host(&[WOVER_EDIT], &[sure], None);
+        assert!(host.jvm_poi_extension_exact());
+        assert_eq!(host.unknown_host_call_count(), 0);
+        host.note_late_selection();
+        assert!(!host.jvm_poi_extension_exact());
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.jvm_poi_extension_exact());
+        // Without a launch no class has the interface.
+        assert!(!StdHost::new().jvm_poi_extension_exact());
+    }
+
+    #[test]
+    #[ignore = "requires the Fabric 198 mod jars in DECAF_FACTORY_HELPER_JARS"]
+    fn the_packs_poi_type_files_are_the_listed_ones() {
+        use crate::runtime::helper_mixins::tests::{launch_with, pack_files, row};
+        let files = pack_files(EXTENSION_PINS);
+        let pack = [WOVER_EDIT, LOOTR_EDIT];
+        let rows = pack.map(|edit| row("1", edit));
+        let exact = |files: &BTreeMap<String, Vec<u8>>| {
+            launch_with(files, &pack, &rows, |_| {}).jvm_poi_extension_exact()
+        };
+        assert!(exact(&files));
+        for name in [WOVER_POI_TYPE, LOOTR_POI_TYPE, POI_EXTENSION] {
+            let mut changed = files.clone();
+            let bytes = changed.get_mut(name).unwrap();
+            // Only the text of the SourceFile attribute differs.
+            let at = bytes.windows(5).position(|w| w == b".java").unwrap();
+            bytes[at + 1] = b'J';
+            assert!(!exact(&changed), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_undelivered_poi_tag_has_its_own_count() {
+        let mut host = StdHost::new();
+        host.note_poi_tag_undelivered();
+        assert_eq!(
+            host.unknown_host_calls(),
+            [("decaf/PoiTypes#<tag not delivered>()V".to_owned(), 1)]
         );
     }
 

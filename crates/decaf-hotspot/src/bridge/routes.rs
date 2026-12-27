@@ -433,6 +433,11 @@ fn dfu_static_codec(kind: RouteKind, m: &MethodRef) -> bool {
                 "CODEC",
                 "Lcom/mojang/serialization/MapCodec;",
             ) | (
+                "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState"
+                    | "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked",
+                "MAP_CODEC",
+                "Lcom/mojang/serialization/MapCodec;",
+            ) | (
                 "net/minecraft/world/attribute/EnvironmentAttributeMap",
                 "CODEC_ONLY_POSITIONAL",
                 "Lcom/mojang/serialization/Codec;",

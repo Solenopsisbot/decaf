@@ -4270,6 +4270,7 @@ mod tests {
     fn a_break_delivers_the_current_mode_and_snapshot_without_inventory() {
         use crate::live_menu_tests::{UUID, breaking_player_host};
         use runtime::events::{ClickedState, EventContext};
+        use std::collections::BTreeSet;
         let _serial = serial();
         let event = GameEvent::BlockBreakBefore;
         let listeners = vec![listener(event)];
@@ -4282,6 +4283,7 @@ mod tests {
                     ctx.player,
                     ctx.break_creative,
                     ctx.break_crouching,
+                    ctx.break_tags.clone(),
                     ctx.break_snapshot.clone(),
                     ctx.held.is_some() || ctx.clicked.is_some(),
                 ));
@@ -4301,12 +4303,22 @@ mod tests {
             (UUID + 1, Some(true), None, "minecraft:iron_block"),
         ] {
             let pose = mode.map(|v| !v);
-            let mut host = breaking_player_host(mode, pose);
+            let tags: Option<&[&str]> = match mode {
+                Some(true) => Some(&["fallingtree-disabled"]),
+                Some(false) => Some(&[]),
+                None => None,
+            };
+            let mut host = breaking_player_host(mode, pose, tags);
             let snapshot = ClickedState::parse(text).unwrap();
             expected.push((
                 Some(player),
                 answer,
                 answer.map(|v| !v),
+                answer.and(tags).map(|tags| {
+                    tags.iter()
+                        .map(ToString::to_string)
+                        .collect::<BTreeSet<_>>()
+                }),
                 Some(snapshot.clone()),
                 false,
             ));

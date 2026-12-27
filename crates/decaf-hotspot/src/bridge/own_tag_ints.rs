@@ -12,8 +12,12 @@
 //!
 //! Both answers need the launch's Mixins to leave those bodies' results as they are
 //! (`HostContext::own_tag_ints_open`). `putInt` also needs a number that is the mod's own: a
-//! counted call answers a made-up `0` that nothing marks, so once one has answered a number no
-//! later `putInt` is kept (`StdHost::counted_call_gave_a_number`).
+//! counted call answers a made-up `0` that nothing marks, so once one has answered a number
+//! (`StdHost::counted_call_gave_a_number`) a later `putInt` is kept only when the mod's code pushes
+//! its key and number as constants, on a tag the same method made (`decaf.rt.TagLiterals`). `of` a
+//! tag that holds such a number must be proven by the same code, to hold exactly what it holds: a
+//! `putInt` the mod skipped over that `0` would not be seen here. Both proofs read the mod's
+//! bytes as they were defined, after Mixin.
 //!
 //! Everything else takes its route and counts: an empty tag (the real answer is a new object, the
 //! model's is `EMPTY`), a tag with any other entry, one whose contents are unknown, a null. What
@@ -23,6 +27,8 @@ use horizon_native_java::{Nbt, NbtCompound};
 
 /// `putInt`'s number in [`COMPOUND_TAG_OPS`].
 pub(super) const PUT_INT: jint = 10;
+/// `putInt` that is kept only as a proven constant. No row has it.
+const PUT_INT_LITERAL: jint = 11;
 pub(super) const CUSTOM_DATA: &str = "net/minecraft/world/item/component/CustomData";
 
 /// Whether a counted call has answered a number, asked again only when another one counted.
@@ -41,10 +47,11 @@ fn custom_data_of(kind: RouteKind, r: &MethodRef) -> bool {
 }
 
 impl State {
-    /// Whether an `int` a mod puts in its own tag now may be kept.
-    pub(super) fn keeps_own_tag_ints(&mut self) -> Result<bool, Fail> {
+    /// How `decaf.rt.CompoundTags` may keep an `int` a mod puts in its own tag now: `None` when
+    /// it may not.
+    pub(super) fn own_tag_int_op(&mut self) -> Result<Option<jint>, Fail> {
         if self.backend.host_only {
-            return Ok(false);
+            return Ok(None);
         }
         self.ensure_models_bound()?;
         let now = self.backend.host().unknown_host_call_count();
@@ -52,7 +59,14 @@ impl State {
             self.own_tag_ints.seen = now;
             self.own_tag_ints.counted = self.backend.host().counted_call_gave_a_number();
         }
-        Ok(!self.own_tag_ints.counted && self.backend.model_context().own_tag_ints_open())
+        if !self.backend.model_context().own_tag_ints_open() {
+            return Ok(None);
+        }
+        Ok(Some(if self.own_tag_ints.counted {
+            PUT_INT_LITERAL
+        } else {
+            PUT_INT
+        }))
     }
 
     /// `None` leaves the call to the host, which counts it.
@@ -111,6 +125,14 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_literal_op_is_the_runtimes_and_no_routes() {
+        let source = include_str!("../../java/decaf/rt/CompoundTags.java");
+        let line = format!("static final int PUT_INT_LITERAL = {PUT_INT_LITERAL};");
+        assert!(source.contains(&line), "{line}");
+        assert!(COMPOUND_TAG_OPS.iter().all(|row| row.2 != PUT_INT_LITERAL));
+    }
 
     #[test]
     fn only_the_static_factory_is_answered() {

@@ -46,6 +46,8 @@ pub(crate) mod placement;
 mod player_identity;
 mod poi_types;
 mod registration_effects;
+mod registration_lookup;
+mod registry_keys;
 mod root_stream;
 mod routes;
 mod schema_flag;
@@ -546,6 +548,8 @@ pub struct Backend {
     poi_register_open: bool,
     /// A mod stored `PoiTypes.TYPE_BY_STATE` itself, so a `put` may do anything. Never cleared.
     poi_map_replaced: bool,
+    /// Something may have taken an id out of a registry (`registry_keys.rs`). Never cleared.
+    registry_keys_exposed: bool,
     /// Something called `BlockFamilies.familyBuilder`, so its map may hold families
     /// `block_enums.rs` does not know. Never cleared.
     block_family_added: bool,
@@ -2494,6 +2498,7 @@ impl State {
             poi_map_exposed: false,
             poi_register_open: false,
             poi_map_replaced: false,
+            registry_keys_exposed: false,
             block_family_added: false,
             facts: Arc::clone(&facts),
         };
@@ -5054,11 +5059,16 @@ impl State {
     ) -> Result<bool, Fail> {
         const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
         const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        const MODEL_RECORDS: [&str; 2] = [
+            "net/minecraft/client/renderer/block/dispatch/Variant$SimpleModelState",
+            "net/minecraft/client/renderer/item/CuboidItemModelWrapper$Unbaked",
+        ];
         // Fabric fdcd7c055 declares Direction.CODEC and DyeColor.CODEC as EnumCodec
         // and has no subclass of EnumCodec. Keep other surfaces counted.
         if (owner == "net/minecraft/core/Direction"
             || owner == "net/minecraft/core/GlobalPos"
             || owner == FLUID_VARIANT
+            || MODEL_RECORDS.contains(&owner)
             || owner == "net/minecraft/world/item/DyeColor"
             || (owner == "net/minecraft/util/ExtraCodecs" && name == "JSON"))
             && (!self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts))
@@ -5083,6 +5093,11 @@ impl State {
             if !unchanged {
                 return Ok(false);
             }
+        }
+        // A Mixin that may change the field, or the factory that names the record's keys,
+        // leaves the read an ordinary counted placeholder.
+        if MODEL_RECORDS.contains(&owner) && !self.backend.host().model_map_codec_exact(owner) {
+            return Ok(false);
         }
         let j_owner = env.new_string(owner)?;
         let j_name = env.new_string(name)?;
@@ -6041,12 +6056,16 @@ impl State {
         }
         let carrier = exact_concrete_shim.unwrap_or(declared);
         // A shim enum: the constant whose host value this is.
-        if let Some(constants) = self
+        if let Some(mut constants) = self
             .facts
             .class(carrier)
             .filter(|c| c.is_enum)
             .map(|c| c.constants().map(str::to_owned).collect::<Vec<_>>())
         {
+            if carrier == horizon_native_java::entity_builder::MOB_CATEGORY {
+                // The constants a Mixin adds (`mixin::game::extend_categories`), after the facts'.
+                constants.extend(self.backend.host().added_categories().map(str::to_owned));
+            }
             for name in &constants {
                 let constant = self.enum_constant(carrier, name)?;
                 if !same_constant(&value, &constant) {
@@ -7699,6 +7718,11 @@ impl State {
         {
             return Ok(answer);
         }
+        if let Some(answer) =
+            self.registration_lookup_answer(env, &route, receiver.as_ref(), recv, args)?
+        {
+            return Ok(answer);
+        }
         if let Some(answer) = self.poi_type_answer(env, &route, receiver.as_ref(), recv, args)? {
             return Ok(answer);
         }
@@ -8088,6 +8112,11 @@ impl State {
                 Arc::clone(&route.result),
                 leaf,
             ));
+        }
+        if let Some(keys) =
+            self.counted_registry_keys(env, &route, receiver.as_ref(), recv, &answer)?
+        {
+            return Ok(Produced::GlobalObject(keys));
         }
         // Only a constructor and a route whose model keeps an argument need the
         // operands' handle IDs. Finding them is a reverse-index lookup per
@@ -9587,6 +9616,9 @@ pub(crate) enum Produced<'l> {
     ItemValue(item_values::Call<'l>),
     /// A mod's own `Holder$Reference` (`holder_references.rs`), run with the state released.
     HolderReference(holder_references::Call<'l>),
+    /// A built-in registry's registration lookup (`registration_lookup.rs`), made through its own
+    /// constructor route with the state released.
+    RegistrationLookup(registration_lookup::Call<'l>),
     /// Calls a builder's own routes, and a mod's handler, with the state released.
     AttributeBuilder(attribute_builders::Call<'l>),
     /// A `StatePropertiesPredicate` builder or its product (`state_predicates.rs`), made through
@@ -10770,6 +10802,15 @@ fn native_object<'l>(
                 };
             }
             Ok(Produced::AttributeBuilder(call)) => {
+                return match call.run(env) {
+                    Ok(object) => object.into_raw(),
+                    Err(fail) => {
+                        native_failure(env, fail, encoding_site);
+                        std::ptr::null_mut()
+                    }
+                };
+            }
+            Ok(Produced::RegistrationLookup(call)) => {
                 return match call.run(env) {
                     Ok(object) => object.into_raw(),
                     Err(fail) => {
@@ -12690,10 +12731,14 @@ extern "system" fn call<'l>(
                 }
             }
             // A `CompoundTag` whose contents are the mod's own, likewise. `putInt` asks first
-            // whether its number may be kept, and gives the state back before Java runs.
+            // how its number may be kept, and gives the state back before Java runs.
             Some(Fast::CompoundTag(op)) => {
-                if (op != own_tag_ints::PUT_INT
-                    || access(State::keeps_own_tag_ints).unwrap_or(false))
+                let op = if op == own_tag_ints::PUT_INT {
+                    access(State::own_tag_int_op).ok().flatten()
+                } else {
+                    Some(op)
+                };
+                if let Some(op) = op
                     && let Some(answer) = compound_tag(&mut env, op, &recv, &args)
                 {
                     return answer;
@@ -14544,6 +14589,26 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "exposePoiMap",
             "(Z)V",
             poi_types::expose_map as *mut std::ffi::c_void,
+        ),
+        native(
+            "poiExtended",
+            "(Ljava/lang/Object;)Z",
+            poi_types::extended as *mut std::ffi::c_void,
+        ),
+        native(
+            "recordPoiTag",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            poi_types::record_tag as *mut std::ffi::c_void,
+        ),
+        native(
+            "registryKeyPresent",
+            "(JLjava/lang/Object;Ljava/lang/Object;)Z",
+            registry_keys::key_present as *mut std::ffi::c_void,
+        ),
+        native(
+            "exposeRegistryKeys",
+            "()V",
+            registry_keys::expose_keys as *mut std::ffi::c_void,
         ),
         native(
             "allocateExactDfuShim",

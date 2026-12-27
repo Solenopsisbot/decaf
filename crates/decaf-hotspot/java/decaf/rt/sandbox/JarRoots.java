@@ -70,7 +70,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *     empty (built by the launcher from a committed index, or that jar's names). The JDK's own zipfs then answers every
  *     name question as it would over the game jar (existence, {@code ..} and {@code //}
  *     normalisation, implicit folders, listing order; compared entry by entry against the real jar
- *     on JDK 25.0.5). Content and size are not the game's: those members are counted too.
+ *     on JDK 25.0.5). Content and size are not the game's: those members are counted too. The one
+ *     exception is {@code Files.readString} of an entry the launcher filled with the verified client
+ *     jar's own bytes ({@link #filled}).
  * <li>{@code java-home}: {@code java}, whose one root is {@code Paths.get(System.getProperty("java.home"))}
  *     ({@code ModDiscoverer.createJavaMod}), a default-file-system directory. Only {@code findPath}
  *     comes here: an absent name answers {@code Optional.empty()}, as Fabric's does; a name the
@@ -98,7 +100,8 @@ public final class JarRoots {
     private static final Set<FileSystem> UNPLACED = Collections.newSetFromMap(new IdentityHashMap<>());
     /**
      * wave-1220 P2: those whose archive holds only the real jar's entry names ({@code names-only}):
-     * every member that reads an entry's bytes or size is counted too ({@link #permits}).
+     * every member that reads an entry's bytes or size is counted too ({@link #permits}), but
+     * for {@code readString} of a {@link #filled} entry.
      */
     private static final Set<FileSystem> NAMES_ONLY = Collections.newSetFromMap(new IdentityHashMap<>());
     /** The {@code Path} members that print or hand out the archive's own path. */
@@ -308,7 +311,8 @@ public final class JarRoots {
      * wave-1220 P2: whether {@code owner#name}, already allowed over paths that are all
      * {@link #ours} ({@link #onlyOurs}), may run as the JDK's own here: not when it prints or hands
      * out the archive's path and an operand lies on an {@code unplaced} or {@code names-only} file
-     * system, nor when it reads bytes or a size and an operand lies on a {@code names-only} one.
+     * system, nor when it reads bytes or a size and an operand lies on a {@code names-only} one
+     * (except {@code readString} of a {@link #filled} entry, whose bytes are the game jar's).
      * {@code Models} counts the call then.
      */
     public static boolean permits(String owner, String name, Object[] args) {
@@ -320,10 +324,25 @@ public final class JarRoots {
                 if (!ours(arg)) continue;
                 FileSystem fs = ((Path) arg).getFileSystem();
                 if (placing && UNPLACED.contains(fs)) return false;
-                if (content && NAMES_ONLY.contains(fs)) return false;
+                if (content && NAMES_ONLY.contains(fs)
+                        && !(name.equals("readString") && filled((Path) arg))) return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Whether a {@code names-only} file system holds bytes for {@code path}. The launcher writes
+     * every entry empty except those it copied from the verified game jar ({@code
+     * builtin_roots.rs}), so an empty entry's bytes are unknown, also where the real one is empty.
+     * A folder has size 0, and a missing name has none: both stay counted.
+     */
+    private static boolean filled(Path path) {
+        try {
+            return Files.size(path) > 0;
+        } catch (IOException | RuntimeException absent) {
+            return false;
+        }
     }
 
     /** Whether any operand in {@code args} is a path {@link #ours}. */

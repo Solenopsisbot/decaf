@@ -26,7 +26,9 @@
 use super::entity_refusals::{Blocker, BuildState, Companion};
 use super::*;
 use horizon_native_java::MethodRef;
-use horizon_native_java::entity_builder::{FactoryEdits, HelperEdit, MOB_CATEGORY};
+use horizon_native_java::entity_builder::{
+    CategoryCapacityEdit, FactoryEdits, HelperEdit, MOB_CATEGORY,
+};
 
 const SYNCHED: &str = "net/minecraft/network/syncher/SynchedEntityData";
 const ACCESSOR: &str = "net/minecraft/network/syncher/EntityDataAccessor";
@@ -86,6 +88,15 @@ fn is_entity_build(r: &MethodRef) -> bool {
 /// an entrypoint that runs before it. See `State::entity_types_open`.
 fn helper_phase_refusal(edit: &HelperEdit, before_freeze: bool) -> Option<&'static str> {
     (edit.before_freeze() && !before_freeze).then_some("registry_phase")
+}
+
+/// `EntityType$Builder.createNothing`, the smaller of the calls a [`CategoryCapacityEdit`] is for.
+fn category_factory() -> MethodRef {
+    MethodRef {
+        owner: ENTITY_BUILDER.into(),
+        name: "createNothing".into(),
+        descriptor: format!("({MOB_CATEGORY_DESC})L{ENTITY_BUILDER};"),
+    }
 }
 
 /// The host's reasons not to `build` `receiver`, for the report.
@@ -1800,43 +1811,12 @@ impl State {
                     };
                     return self.refuse_entity_call(r, check, Some(owner));
                 }
-                let Some(edit) = self.backend.session().enter().category_capacity_edit(r) else {
-                    let check = match self.backend.host().entity_mixins(owner) {
-                        None => "host_selection_unknown",
-                        Some([_]) => "capacity_edit_unproven",
-                        Some(_) => "capacity_edit_not_single",
-                    };
-                    return self.refuse_entity_call(r, check, Some(owner));
-                };
-                for dependency in edit.initialization_dependencies() {
-                    let helper = self
-                        .backend
-                        .session()
-                        .enter()
-                        .factory_helper_edit(r, dependency);
-                    if let Some(mut helper) = helper {
-                        if let Some((check, class)) = self.helper_refusal(env, &mut helper)? {
-                            return self.refuse_entity_call(r, check, Some(class));
-                        }
-                        edits.helpers.push(helper);
-                        continue;
-                    }
-                    if !block_entities::owner_known(env, dependency)
-                        || self.mixin_targeted(env, &[dependency])?
-                    {
-                        return self.refuse_entity_call(r, "capacity_dependency", Some(dependency));
+                match self.live_category_edit(env, r, &mut edits.helpers)? {
+                    Ok(edit) => edits.category = Some(edit),
+                    Err((check, class)) => {
+                        return self.refuse_entity_call(r, check, Some(&class));
                     }
                 }
-                if !block_entities::verified_category_capacity(
-                    env,
-                    self.session_id,
-                    self.backend.host(),
-                    &edit,
-                    &edits.helpers,
-                ) {
-                    return self.refuse_entity_call(r, "capacity_bytes_unverified", Some(owner));
-                }
-                edits.category = Some(edit);
             }
         }
         if block_entities::is_owner(&route.member.owner)
@@ -1863,8 +1843,87 @@ impl State {
         Ok(answer)
     }
 
+    /// The proof for the Mixins on `MobCategory`, checked live for one call `r` of a factory. The
+    /// proofs of the classes it depends on go to `helpers`. `Err` is the first check that fails
+    /// and the class it is about.
+    fn live_category_edit(
+        &mut self,
+        env: &mut JNIEnv,
+        r: &MethodRef,
+        helpers: &mut Vec<HelperEdit>,
+    ) -> Result<Result<CategoryCapacityEdit, (&'static str, String)>, Fail> {
+        let owner = MOB_CATEGORY;
+        let Some(edit) = self.backend.session().enter().category_capacity_edit(r) else {
+            let check = match self.backend.host().entity_mixins(owner) {
+                None => "host_selection_unknown",
+                Some([_]) => "capacity_edit_unproven",
+                Some(_) => "capacity_edit_not_single",
+            };
+            return Ok(Err((check, owner.to_owned())));
+        };
+        for dependency in edit.initialization_dependencies() {
+            let helper = self
+                .backend
+                .session()
+                .enter()
+                .factory_helper_edit(r, dependency);
+            if let Some(mut helper) = helper {
+                if let Some((check, class)) = self.helper_refusal(env, &mut helper)? {
+                    return Ok(Err((check, class.to_owned())));
+                }
+                helpers.push(helper);
+                continue;
+            }
+            if !block_entities::owner_known(env, dependency)
+                || self.mixin_targeted(env, &[dependency])?
+            {
+                return Ok(Err(("capacity_dependency", dependency.to_owned())));
+            }
+        }
+        if !block_entities::verified_category_capacity(
+            env,
+            self.session_id,
+            self.backend.host(),
+            &edit,
+            helpers,
+        ) {
+            return Ok(Err(("capacity_bytes_unverified", owner.to_owned())));
+        }
+        Ok(Ok(edit))
+    }
+
+    /// The proof that the launch's Mixins add constants to `MobCategory` and change nothing else
+    /// its initializer does: the one both factories need, checked the same way. `None` when no
+    /// Mixin adds one, or when any check fails.
+    pub(crate) fn category_extension(&mut self, env: &mut JNIEnv) -> Option<CategoryCapacityEdit> {
+        // Eight constants, in the order the overlay keeps, are the pinned surface's.
+        if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+            return None;
+        }
+        let checked = self.ensure_models_bound().and_then(|()| {
+            if !block_entities::owner_known(env, MOB_CATEGORY)
+                || !self.mixin_targeted(env, &[MOB_CATEGORY])?
+            {
+                return Ok(None);
+            }
+            let edit = self.live_category_edit(env, &category_factory(), &mut Vec::new())?;
+            Ok(edit.ok().filter(|edit| edit.enum_extension().is_some()))
+        });
+        checked.unwrap_or_else(|_| {
+            block_entities::clear_pending_exception(env);
+            None
+        })
+    }
+
+    /// Model the constants of `edit`, which the JVM's `MobCategory` now has.
+    pub(crate) fn extend_categories(&mut self, edit: &CategoryCapacityEdit) -> bool {
+        self.backend
+            .host()
+            .extend_categories(&category_factory(), edit)
+    }
+
     /// The first live check of a [`HelperEdit`] that fails, and the class it is about.
-    fn helper_refusal(
+    pub(super) fn helper_refusal(
         &mut self,
         env: &mut JNIEnv,
         edit: &mut HelperEdit,

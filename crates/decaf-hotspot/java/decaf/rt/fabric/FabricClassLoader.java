@@ -166,6 +166,8 @@ final class FabricClassLoader extends ModClassLoader {
     volatile Boolean modEventMixins;
     /** {@link PackFiles}'s classes and shims are the selected ones. */
     private final boolean packFiles;
+    /** The handler Fusion's mixin put into the pack class, set as that class is woven. */
+    volatile String packRoots;
 
     // Fabric API 0.168.0+26.3. This plugin reads the selected mods' custom
     // metadata lazily. The generated parent shim cannot run that code and
@@ -342,7 +344,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)
                         + (transfer ? "\ntransfer-api-8.0.29" : "")
                         + (transfer && blockEntities ? "\nobject-builder-24.1.15" : "")
-                        + (transfer ? "\npack-files-3.1.2-v1" : "")
+                        + (transfer ? "\npack-files-3.1.2-v2" : "")
                         + (configKey.isEmpty() ? "" : "\nconfig\n" + configKey), table,
                 versionReader ? "version.json" : null);
         clientMods = "CLIENT".equals(side) && hasSurface(FABRIC_26_3);
@@ -524,6 +526,41 @@ final class FabricClassLoader extends ModClassLoader {
         if (weaving == null) return mixinRows.length == 0;
         return !weaving.selectionUncertain(owner)
                 && !weaving.keptTargets().containsKey(owner.replace('/', '.'));
+    }
+
+    /**
+     * The binary names of every mixin on {@code owner}, sorted, or null when {@link #unchangedType}
+     * would be false for another reason: a class tweak adds to it, or a mixin on it is not certain.
+     * Mixin must have been given each one, and no other.
+     */
+    List<String> knownMixins(String owner) {
+        if (unchangedType(owner)) return List.of();
+        if (reselected || gameFileTweaks.enums().containsKey(owner)
+                || gameFileTweaks.injected().containsKey(owner)
+                || decaf.rt.GameMixins.targeted(owner)
+                || weaving == null || weaving.selectionUncertain(owner)) return null;
+        List<String> mixins = mixinsOn(owner);
+        String kept = weaving.keptTargets().get(owner.replace('/', '.'));
+        return !mixins.isEmpty() && decaf.rt.sandbox.ClassInputs.digest(String.join("\n", mixins)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).equals(kept) ? mixins : null;
+    }
+
+    /** For a refusal: the mixins known to be on {@code owner}, or nothing. */
+    String mixinNames(String owner) {
+        List<String> mixins = mixinsOn(owner);
+        return mixins.isEmpty() ? "" : " (" + String.join(", ", mixins) + ")";
+    }
+
+    /** The mixins whose audit row names {@code owner}, given to Mixin or not, sorted. */
+    private List<String> mixinsOn(String owner) {
+        String[] rows = weaving == null ? null : weaving.auditRows();
+        if (rows == null) return List.of();
+        var mixins = new java.util.TreeSet<String>();
+        for (String row : rows) {
+            String[] cells = row.split("\t", -1);
+            if (List.of(cells[2].replace('.', '/').split(",")).contains(owner)) mixins.add(cells[1]);
+        }
+        return List.copyOf(mixins);
     }
 
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
@@ -833,7 +870,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
-        if (packFiles && (element = PackFiles.rewrite(code, source, siteOffset, element)) == null) return;
+        if (packFiles && (element = PackFiles.rewrite(code, source, siteOffset, element, packRoots)) == null) return;
         if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {

@@ -22,6 +22,11 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
             "java/util/Collection",
             "java/lang/Iterable",
         ],
+        Some("tags") => &[
+            "java/util/Set",
+            "java/util/Collection",
+            "java/lang/Iterable",
+        ],
         Some("iterator") => &["java/util/Iterator"],
         Some("listIterator") => &["java/util/ListIterator", "java/util/Iterator"],
         _ => &[],
@@ -33,10 +38,17 @@ pub(crate) fn player_list(value: &Value) -> bool {
     matches!(value,Value::Host(h) if h.kind()==HostKind::ServerView && h.key().starts_with("players/"))
 }
 
+/// A breaking player's `Entity.entityTags()` (`facade_tags.rs`).
+pub(crate) fn entity_tags(value: &Value) -> bool {
+    matches!(value, Value::Host(h) if h.kind() == HostKind::ServerView && h.key().starts_with("tags/"))
+}
+
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum Source {
     Levels,
     Players(Option<String>),
+    /// The tag set of the player object this handle key names.
+    Tags(String),
 }
 
 #[derive(Clone, Debug)]
@@ -145,10 +157,10 @@ impl ServerViews {
         if let Some(root) = self.roots.get(&source) {
             return Value::Host(root.clone());
         }
-        let kind = if source == Source::Levels {
-            "levels"
-        } else {
-            "players"
+        let kind = match source {
+            Source::Levels => "levels",
+            Source::Players(_) => "players",
+            Source::Tags(_) => "tags",
         };
         let root = self.mint(
             kind,
@@ -418,6 +430,19 @@ impl StdHost {
         self.server_views.root(Source::Players(key))
     }
 
+    /// The one set the player object `owner` names has, whatever it holds now.
+    pub(crate) fn tags_view(&mut self, owner: &str) -> Value {
+        self.server_views.root(Source::Tags(owner.to_owned()))
+    }
+
+    /// The player object whose tags `view` is, `None` for a view of an earlier server.
+    pub(crate) fn tags_view_owner(&self, view: &Value) -> Option<&str> {
+        match &self.server_views.view(view)?.source {
+            Source::Tags(owner) => Some(owner),
+            _ => None,
+        }
+    }
+
     // Observe every installed firing, even if no cursor is read in between.
     // Index only the sources in use. size, hasNext and next don't scan players.
     pub(crate) fn refresh_player_views(&mut self) {
@@ -458,6 +483,8 @@ impl StdHost {
                 let (revision, players) = state.players.get(level)?;
                 (*revision, Cow::Borrowed(players))
             }
+            // Its order is unknown, so it has no rows (`facade_tags.rs`).
+            Source::Tags(_) => return None,
         };
         if (view.next.is_some() || view.range.is_some()) && view.revision != revision {
             return None;
@@ -579,6 +606,17 @@ impl StdHost {
             && crate::runtime::is_list_owner(&r.owner)
         {
             return Some(self.unknown_host_call(r));
+        }
+        if r.name == "equals"
+            && r.descriptor == "(Ljava/lang/Object;)Z"
+            && let [other] = args
+            && entity_tags(other)
+            && crate::runtime::is_set_owner(&r.owner)
+        {
+            return Some(self.unknown_host_call(r));
+        }
+        if entity_tags(receiver) {
+            return Some(self.entity_tags_call(r, receiver, args));
         }
         let Value::Host(handle) = receiver else {
             return None;

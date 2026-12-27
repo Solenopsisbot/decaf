@@ -41,6 +41,11 @@
 //! ([`State::poi_register`]). A step that counts all the same ends the answer: the whole call is
 //! then counted, and the map unseen, as for any call this module does not answer.
 //!
+//! WorldWeaver's `PoiTypeMixin` adds `PoiTypeExtension` to the record. A mod's test, cast and
+//! `wover_setTag` of it are answered for a type whose constructor was answered here, while the
+//! launch's files are the pinned ones (`StdHost::jvm_poi_extension_exact`). The tag is counted as
+//! not delivered and not kept: `is` stays counted under that Mixin, and `wover_getTag` refuses.
+//!
 //! This says nothing about a registry or a world. Sunrise gets no point of interest map, which
 //! every answered write counts under a key of its own, and so does every type registered by such
 //! a call. The vanilla types, `NONE`, and this
@@ -71,6 +76,8 @@ const GET_OR_THROW: &str =
     "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Holder$Reference;";
 const HOLDER: &str = "net/minecraft/core/Holder";
 const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
+const TAG_KEY: &str = "net/minecraft/tags/TagKey";
+const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 /// Sets whose `toArray` and iteration run no mod code. The class must be exactly one of these,
 /// from the parent loader: a mod's subclass may override either.
 const COPIED: [&str; 8] = [
@@ -201,6 +208,42 @@ pub(super) extern "system" fn record_put<'l>(
                 expose(false);
                 native_failure(env, fail, |_| format!("{POI_TYPES}#TYPE_BY_STATE.put"));
                 PUT_REFUSED
+            }
+        }
+    })
+}
+
+/// `Bridge.poiExtended(type)`.
+pub(super) extern "system" fn extended<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    object: JObject<'l>,
+) -> jboolean {
+    worker_boundary(&mut env, 0, |env| {
+        match retrying(env, |state, env| state.poi_extended(env, &object)) {
+            Ok(extended) => jboolean::from(extended),
+            Err(fail) => {
+                native_failure(env, fail, |_| format!("{OWNER} as PoiTypeExtension"));
+                0
+            }
+        }
+    })
+}
+
+/// `Bridge.recordPoiTag(type, tag)`: `wover_setTag`. False when it is not modelled for these
+/// operands, with nothing counted.
+pub(super) extern "system" fn record_tag<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    object: JObject<'l>,
+    tag: JObject<'l>,
+) -> jboolean {
+    worker_boundary(&mut env, 0, |env| {
+        match retrying(env, |state, env| state.record_poi_tag(env, &object, &tag)) {
+            Ok(recorded) => jboolean::from(recorded),
+            Err(fail) => {
+                native_failure(env, fail, |_| format!("{OWNER}#wover_setTag"));
+                0
             }
         }
     })
@@ -609,6 +652,51 @@ impl State {
             .z()?;
         self.item_values.poi_surface = Some(known);
         Ok(known)
+    }
+
+    /// Whether `object` has WorldWeaver's interface in the game. Only a type whose constructor was
+    /// answered: the game gives it to every `PoiType`, but nothing else is known of the others.
+    fn poi_extended(&mut self, env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {
+        if object.is_null()
+            || self.backend.host_only
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.poi_type_surface(env)?
+            || !self.is_instance_of(env, object, OWNER)?
+            || !self.backend.host().jvm_poi_extension_exact()
+        {
+            return Ok(false);
+        }
+        let value = self.decode_value(env, object, TYPE_DESC)?;
+        Ok(java_allocated(&value)
+            && self.handles.id(&value).is_some_and(|id| {
+                self.handles.java_origin(id) && self.handles.record(id) == KIND_POI_TYPE
+            }))
+    }
+
+    /// The Mixin's `wover_setTag` is one field store, so a null tag is as good as another.
+    /// The count comes last, so a retry finds nothing half done.
+    fn record_poi_tag(
+        &mut self,
+        env: &mut JNIEnv,
+        object: &JObject,
+        tag: &JObject,
+    ) -> Result<bool, Fail> {
+        if !self.poi_extended(env, object)? {
+            return Ok(false);
+        }
+        if !tag.is_null() {
+            if !self.is_instance_of(env, tag, TAG_KEY)? {
+                return Ok(false);
+            }
+            let value = self.decode_value(env, tag, TAG_KEY_DESC)?;
+            if placeholder_call(&value).is_some() {
+                return Ok(false);
+            }
+        }
+        self.backend.host_calls += 1;
+        self.backend.host().note_poi_tag_undelivered();
+        Ok(true)
     }
 
     fn verified_state(&mut self, env: &mut JNIEnv, object: &JObject) -> Result<bool, Fail> {

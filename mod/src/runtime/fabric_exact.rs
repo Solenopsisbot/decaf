@@ -235,7 +235,8 @@ pub enum FabricJarKind {
     /// `minecraft` on a server launch: the game jar's entry names only (a committed index of the
     /// 26.3 server jar, in central directory order). On a client launch, the names of the pinned
     /// client jar the launcher was given, if any. As [`Self::Unplaced`], and every member that
-    /// reads an entry's bytes or size is counted.
+    /// reads an entry's bytes or size is counted, except `Files.readString` of the client jar's
+    /// structure sets, whose bytes the launcher copies from that jar.
     NamesOnly,
     /// `java`: its one root is the `java.home` folder (`ModDiscoverer.createJavaMod`), a
     /// default-file-system path. Only `findPath` of a plain relative name is answered:

@@ -197,6 +197,7 @@ pub struct CategoryCapacityEdit {
     /// Every Mixin selected for `MobCategory`, by its dotted name, with its SHA-256.
     mixins: Vec<(String, [u8; 32])>,
     extension: Option<String>,
+    added: Vec<crate::category_mixins::Added>,
     interfaces: Vec<String>,
 }
 
@@ -212,6 +213,12 @@ impl CategoryCapacityEdit {
     /// The caller has to read that from the live configs.
     pub fn enum_extension(&self) -> Option<&str> {
         self.extension.as_deref()
+    }
+
+    /// The constants that Mixin adds, in order. Mixin numbers them from the target's count and
+    /// keeps the target's own in front (sponge-mixin 0.17.5, `MixinApplicatorEnum`).
+    pub fn added_constants(&self) -> impl Iterator<Item = &str> {
+        self.added.iter().map(|added| added.name.as_str())
     }
 
     /// From MobCategory.<clinit> through StringRepresentable.fromEnum,
@@ -435,8 +442,28 @@ impl StdHost {
             selection: selection.clone(),
             mixins,
             extension: merged.extension.map(|name| name.replace('/', ".")),
+            added: merged.added,
             interfaces,
         })
+    }
+
+    /// Model the constants `edit` adds to `MobCategory`. The caller has checked the proof against
+    /// the live configs, and the JVM's enum has these constants. `false` when the selection is no
+    /// longer the one `edit` was made for, or when it adds none.
+    pub fn extend_categories(&mut self, r: &MethodRef, edit: &CategoryCapacityEdit) -> bool {
+        if edit.added.is_empty() || !edit.current(self, r) {
+            return false;
+        }
+        self.entity_registration.extend_categories(&edit.added);
+        true
+    }
+
+    /// The constants [`Self::extend_categories`] modelled, in order.
+    pub fn added_categories(&self) -> impl Iterator<Item = &str> {
+        self.entity_registration
+            .added_categories()
+            .iter()
+            .map(|added| added.name.as_str())
     }
 }
 
@@ -2006,7 +2033,12 @@ impl StdHost {
             &[],
             None,
         ) {
-            Some(Ok(Value::Ref(Some(name)))) if names.contains(&name.as_str()) => Some(name),
+            Some(Ok(Value::Ref(Some(name))))
+                if names.contains(&name.as_str())
+                    || self.added_categories().any(|added| added == name) =>
+            {
+                Some(name)
+            }
             _ => None,
         }
     }

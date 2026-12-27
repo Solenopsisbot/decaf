@@ -12,6 +12,9 @@
 //!   `transfer.rs` would: the `game/fluid/<id>` handle, one session-pinned JVM object
 //!   (`transfer::static_root`), carried as a subclass of its captured exact class
 //!   (`game_object::exact_registry_class`). Mods read these outside Fabric transfer too.
+//! * `FluidVariant.PACKET_CODEC`, Fabric Transfer API 8.0.29's two-component composite
+//!   (`StdHost::fluid_variant_stream_codec`): one session-pinned `StreamCodec$8`. Its `encode` and
+//!   `decode` stay counted.
 //! * `TagKey#hashCode` of a named tag whose registry key is one session-pinned JVM object
 //!   (w1220-p1b): `31 * System.identityHashCode(registry key) + location.hashCode()`, the 26.3
 //!   record hash (`StdHost::tag_hash_parts`). The identity hash is read from that very object, so
@@ -25,6 +28,8 @@ pub(super) const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
 const BLOCK_DESC: &str = "Lnet/minecraft/world/level/block/Block;";
 const COLOR_DESC: &str = "Lnet/minecraft/world/level/block/ColorCollection;";
 const FLUIDS: &str = "net/minecraft/world/level/material/Fluids";
+const FLUID_VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
+const VARIANT_CODECS: &str = "net/fabricmc/fabric/impl/transfer/VariantCodecs";
 const TAG_KEY: &str = "net/minecraft/tags/TagKey";
 const RESOURCE_KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
 
@@ -38,6 +43,9 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Option<Produced<'l>>, Fail> {
         if let Some(answer) = self.fluid_static_answer(env, route, recv, args)? {
+            return Ok(Some(answer));
+        }
+        if let Some(answer) = self.variant_stream_answer(env, route, recv, args)? {
             return Ok(Some(answer));
         }
         if let Some(answer) = self.tag_hash_answer(env, route, receiver, args)? {
@@ -116,6 +124,41 @@ impl State {
         }
         if !matches!(&value, Value::Host(h) if transfer::static_root(h)) {
             return Ok(None);
+        }
+        let value = self.downgrade_unshimmed_answer(env, route, value)?;
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::Value(value, Arc::clone(&route.result))))
+    }
+
+    /// `FluidVariant.PACKET_CODEC`: see the module docs. A Mixin that may change this field or the
+    /// one it copies leaves the read an ordinary counted static field.
+    fn variant_stream_answer<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        recv: &JObject,
+        args: Option<&JObjectArray>,
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::StaticField || r.owner != FLUID_VARIANT {
+            return Ok(None);
+        }
+        let Some(value) = StdHost::fluid_variant_stream_codec(r) else {
+            return Ok(None);
+        };
+        if !self.supports_transfer_api()
+            || !self
+                .routes
+                .fact_static_field(FLUID_VARIANT, &r.name, &r.descriptor)
+            || !self.selected_mixins_leave(FLUID_VARIANT, &r.name, &r.descriptor, &[])
+            || !self.selected_mixins_leave(VARIANT_CODECS, "FLUID_PACKET_CODEC", &r.descriptor, &[])
+        {
+            return Ok(None);
+        }
+        if !recv.is_null() || args.is_some_and(|a| !a.is_null()) {
+            return Err(Fail::Refuse(
+                "malformed FluidVariant static field read".into(),
+            ));
         }
         let value = self.downgrade_unshimmed_answer(env, route, value)?;
         self.backend.host_calls += 1;

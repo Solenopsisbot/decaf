@@ -211,6 +211,8 @@ pub(super) struct Session {
     pub(super) poi_surface: Option<bool>,
     /// The pinned-surface check of `attribute_builders.rs`.
     pub(super) attribute_surface: Option<bool>,
+    /// The pinned-surface check of `registration_lookup.rs`.
+    pub(super) lookup_surface: Option<bool>,
     /// The pinned-surface check of `state_predicates.rs`.
     pub(super) predicate_surface: Option<bool>,
     /// A Mixin's handler has run in `createLivingAttributes()`, so its class is initialized.

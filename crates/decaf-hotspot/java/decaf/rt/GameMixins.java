@@ -26,6 +26,13 @@ public final class GameMixins {
 
     public record Missing(String mod, String mixin, String target, Set<String> interfaces) {
         Refused refusal(String operation) {
+            // The game would have gone on, perhaps to Core Lib's overrides or Fabric's unmap.
+            switch (target.replace('.', '/')) {
+                case "net/minecraft/core/MappedRegistry", "net/minecraft/core/DefaultedMappedRegistry",
+                        "net/minecraft/core/WritableRegistry", "net/minecraft/core/DefaultedRegistry",
+                        "net/minecraft/core/Registry" -> Bridge.exposeRegistryKeys();
+                default -> {}
+            }
             return new Refused(text(operation));
         }
 
@@ -158,6 +165,38 @@ public final class GameMixins {
                 .findFirst()
                 .<Class<?>>map(StackWalker.StackFrame::getDeclaringClass)
                 .orElse(null));
+    }
+
+    /** The interface WorldWeaver's Mixin adds to {@code PoiType} (docs/hotspot/bridge.md). */
+    public static final String POI_EXTENSION = "de/ambertation/wover/poi/api/PoiTypeExtension";
+    private static final String POI_TYPE = "net.minecraft.world.entity.ai.village.poi.PoiType";
+    private static final String POI_MIXIN = "de.ambertation.wover.poi.mixin.PoiTypeMixin";
+
+    /** Whether the only class the call below can mean is that Mixin's, on a real {@code PoiType}. */
+    private static boolean poiType(Object value) {
+        if (value == null || !value.getClass().getName().equals(POI_TYPE)
+                || Placeholders.isPlaceholder(value)) return false;
+        var targets = index.byInterface.get(POI_EXTENSION);
+        Missing row = targets == null ? null : targets.get(POI_TYPE);
+        return row != null && row.mixin.equals(POI_MIXIN);
+    }
+
+    /**
+     * Whether {@code value} has {@link #POI_EXTENSION} in the game: a type the mod constructed,
+     * in a launch whose Mixins on the class are the pinned files. The object is still the shim, so
+     * a rewritten cast leaves it uncast. False keeps the ordinary check, which refuses.
+     */
+    public static boolean poiExtended(Object value) {
+        return poiType(value) && Bridge.poiExtended(value);
+    }
+
+    /**
+     * {@code wover_setTag(tag)} on such a type. The Mixin stores the tag in a field of its own, which
+     * only its handler on {@code is} and {@code wover_getTag} read. The first stays counted and the
+     * second refused, so nothing is kept here and the bridge counts the tag as not delivered.
+     */
+    public static boolean poiSetTag(Object value, Object tag) {
+        return poiType(value) && !Placeholders.isPlaceholder(tag) && Bridge.recordPoiTag(value, tag);
     }
 
     public static boolean added(String iface) {

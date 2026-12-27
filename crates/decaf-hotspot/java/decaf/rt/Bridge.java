@@ -299,6 +299,22 @@ public final class Bridge {
      */
     public static native void exposePoiMap(boolean replaced);
 
+    /** For {@link GameMixins#poiExtended}: {@code type} is a mod's own, and the launch's files are the pinned ones. */
+    static native boolean poiExtended(Object type);
+
+    /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */
+    static native boolean recordPoiTag(Object type, Object tag);
+
+    /**
+     * One {@code contains(key)} on the {@code keySet()} that {@code session} read from {@code registry}
+     * ({@link decaf.rt.placeholder.RegistryKeys}). True when the bridge saw the id registered and
+     * nothing can have taken it out. False says only that it does not know, never that it is absent.
+     */
+    public static native boolean registryKeyPresent(long session, Object registry, Object key);
+
+    /** The game goes on to use a Mixin that can take ids out of a registry unseen. Never throws. */
+    static native void exposeRegistryKeys();
+
     /**
      * Allocate a bare instance of an audited DFU codec shim class listed in Rust's
      * {@code EXACT_SHIM_DFU_CODEC} gate (never bypassing the bridge's single allow-list).

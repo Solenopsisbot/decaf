@@ -349,6 +349,7 @@ public abstract class Entity {
     public String toString() { return (String) Bridge.call(0, this, new Object[0]); }
     public boolean equals(Object o) { return Bridge.unZ(Bridge.call(1, this, new Object[] { o })); }
     public int hashCode() { return Bridge.unI(Bridge.call(2, this, new Object[0])); }
+    public java.util.Set<?> entityTags() { return (java.util.Set<?>) Bridge.call(13, this, new Object[0]); }
 } // Entity
 "#;
 
@@ -474,10 +475,136 @@ fn facts() -> Facts {
             "setInvisible",
             "(Z)V",
         ),
+        // Route 13, after the frame's (`ENTITY`).
+        (
+            "net/minecraft/world/entity/Entity",
+            "entityTags",
+            "()Ljava/util/Set;",
+        ),
     ] {
         facts.push_member(false, false, owner, name, descriptor);
     }
     facts
+}
+
+/// FallingTree's `player.entityTags().contains("fallingtree-disabled")` over a real `Set`: one
+/// object per body, which reads the running break's tags and refuses what would be a guess.
+#[test]
+fn a_breaking_players_tags_are_one_live_set() {
+    if in_child("bridge::player_tests::a_breaking_players_tags_are_one_live_set") {
+        return;
+    }
+    with_vm("break-tags", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadePlayer, GameEvent,
+        };
+        const OFF: &str = "fallingtree-disabled";
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let strike = |tags: Option<&[&str]>| {
+            let facade = EventFacade {
+                players: vec![FacadePlayer {
+                    uuid: UUID,
+                    name: "Alex".into(),
+                    level: Some("minecraft:overworld".into()),
+                    entity_id: Some(7),
+                    session: 2,
+                    life: 1,
+                }],
+                ..EventFacade::default()
+            };
+            let context = EventContext {
+                level: Some("minecraft:overworld".into()),
+                player: Some(UUID),
+                break_tags: tags.map(|tags| tags.iter().map(ToString::to_string).collect()),
+                ..EventContext::default()
+            };
+            let firing = EventFiring::new(GameEvent::BlockBreakBefore, facade.into(), context);
+            with(|s| s.backend.host().set_game_event_firing(Some(firing)));
+        };
+        let holds = |env: &mut JNIEnv, set: &GlobalRef, tag: Option<&str>| {
+            let tag = match tag {
+                Some(tag) => env.new_string(tag).unwrap().into(),
+                None => jni::objects::JObject::null(),
+            };
+            let answer = env
+                .call_method(
+                    set.as_obj(),
+                    "contains",
+                    "(Ljava/lang/Object;)Z",
+                    &[JValue::Object(&tag)],
+                )
+                .and_then(|v| v.z());
+            if answer.is_err() {
+                env.exception_clear().unwrap();
+            }
+            env.delete_local_ref(tag).unwrap();
+            answer.ok()
+        };
+        let refuses = |env: &mut JNIEnv, set: &GlobalRef, name: &str, descriptor: &str| {
+            let before = refusals();
+            let value = env.new_string(OFF).unwrap();
+            let args = [JValue::Object(&value)];
+            let args = if descriptor.starts_with("()") {
+                &args[..0]
+            } else {
+                &args[..]
+            };
+            assert!(
+                env.call_method(set.as_obj(), name, descriptor, args)
+                    .is_err(),
+                "{name}"
+            );
+            env.exception_clear().unwrap();
+            env.delete_local_ref(value).unwrap();
+            assert!(refusals() > before, "{name} was not counted");
+        };
+
+        strike(Some(&[]));
+        let alex = cross(env, &player(2, 1, 7), SERVER_PLAYER).object;
+        let read = |env: &mut JNIEnv| object_method(env, &alex, "entityTags", "()Ljava/util/Set;");
+        let before = refusals();
+        let set = read(env);
+        let again = read(env);
+        assert!(same(env, &set, &again), "entityTags made a second set");
+        drop(again);
+        assert_eq!(holds(env, &set, Some(OFF)), Some(false));
+        assert_eq!(holds(env, &set, None), Some(false));
+
+        // The next break, after `/tag @s add fallingtree-disabled`.
+        strike(Some(&[OFF]));
+        assert_eq!(holds(env, &set, Some(OFF)), Some(true));
+        assert_eq!(holds(env, &set, Some("other")), Some(false));
+        let now = read(env);
+        assert!(same(env, &set, &now));
+        drop(now);
+        assert_eq!(refusals(), before);
+        assert_eq!(with(|s| s.backend.host().unknown_host_call_count()), 0);
+
+        for (name, descriptor) in [
+            ("add", "(Ljava/lang/Object;)Z"),
+            ("remove", "(Ljava/lang/Object;)Z"),
+            ("clear", "()V"),
+            ("iterator", "()Ljava/util/Iterator;"),
+            ("stream", "()Ljava/util/stream/Stream;"),
+            ("toArray", "()[Ljava/lang/Object;"),
+        ] {
+            strike(Some(&[OFF]));
+            assert_eq!(holds(env, &set, Some(OFF)), Some(true), "{name}");
+            refuses(env, &set, name, descriptor);
+            // What was refused may have changed the real set.
+            assert_eq!(holds(env, &set, Some(OFF)), None, "{name}");
+        }
+
+        strike(None);
+        assert_eq!(
+            holds(env, &set, Some(OFF)),
+            None,
+            "an unread set is not empty"
+        );
+        drop((set, alex));
+        drop(session);
+        Ok(())
+    });
 }
 
 /// Kiwi's `instanceof ItemFrame`, then `getItem().isEmpty()`, then

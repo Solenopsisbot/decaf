@@ -1586,6 +1586,10 @@ impl<H: Host> Runtime<'_, H> {
             if matches!(contract, Contract::List) && crate::server_views::player_list(other) {
                 return self.host.unknown_operand_call(r).map(Some);
             }
+            // The same of a breaking player's tags and a Set.
+            if matches!(contract, Contract::Set) && crate::server_views::entity_tags(other) {
+                return self.host.unknown_operand_call(r).map(Some);
+            }
             let same_family = match self.equality_contract(other) {
                 Some(theirs) => theirs == contract,
                 None if *other == Value::Ref(None) => false,

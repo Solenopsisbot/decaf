@@ -185,6 +185,8 @@ struct MenuTestHost {
     /// `is_creative` of the player.
     creative: Option<bool>,
     crouching: Option<bool>,
+    /// The saved `Tags` of the player's body; `None` as for a stale handle.
+    tags: Option<Vec<mod_api::Tag>>,
     /// The scoreboard; `None` as one the game cannot read.
     board: Option<TestBoard>,
     selected: Option<usize>,
@@ -261,6 +263,7 @@ impl MenuTestHost {
             invisible: [Some(false); 2],
             creative: Some(false),
             crouching: None,
+            tags: None,
             board: None,
             selected: Some(0),
             unreadable: None,
@@ -695,13 +698,24 @@ pub(crate) fn two_player_host(shift_keys: [Option<bool>; 2]) -> impl ServerHost 
     MenuTestHost::with_guest(shift_keys)
 }
 
-/// One player whose creative mode may be unavailable during a break.
+/// One player whose creative mode, pose and tags may be unavailable during a break.
 #[cfg(decaf_hotspot)]
-pub(crate) fn breaking_player_host(mode: Option<bool>, crouching: Option<bool>) -> impl ServerHost {
+pub(crate) fn breaking_player_host(
+    mode: Option<bool>,
+    crouching: Option<bool>,
+    tags: Option<&[&str]>,
+) -> impl ServerHost {
     let mut host = MenuTestHost::new(&[], &[]);
     host.creative = mode;
     host.crouching = crouching;
+    host.tags = tags.map(saved_tags);
     host
+}
+
+fn saved_tags(tags: &[&str]) -> Vec<mod_api::Tag> {
+    tags.iter()
+        .map(|tag| mod_api::Tag::String((*tag).into()))
+        .collect()
 }
 
 /// Two online players with these invisible flags, for the HotSpot engine's tests.
@@ -1161,6 +1175,13 @@ fn command_selection_resolves_each_body_once_and_distinguishes_incarnations() {
     });
 }
 
+impl mod_api::prelude::EntityDataBackend for MenuTestHost {
+    fn entity_tags(&self, entity: EntityRef) -> Option<mod_api::EntityTags<'_>> {
+        let tags = self.tags.as_deref()?;
+        (entity_id(entity) == ENTITY_ID).then(|| mod_api::__private::game::borrow_entity_tags(tags))
+    }
+}
+impl mod_api::prelude::EntityDataClientBackend for MenuTestHost {}
 impl mod_api::prelude::EntityStanceBackend for MenuTestHost {
     fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
         self.crouching.filter(|_| entity_id(entity) == ENTITY_ID)
@@ -1443,6 +1464,7 @@ mod_api::impl_backend_areas!(
     MenuTestHost,
     except(
         entities,
+        entity_data,
         entity_flags,
         entity_identity,
         entity_lifetime,
@@ -1865,6 +1887,37 @@ fn a_break_pose_does_not_use_the_shift_key() {
     host.crouching = Some(true);
     host.present = false;
     assert_eq!(player_crouching(&host, UUID), None);
+}
+
+/// An empty list is one that was read. Tags that cannot be told exactly are not made empty.
+#[test]
+fn a_break_reads_the_online_players_exact_tags() {
+    use crate::server_facts::player_tags;
+    use mod_api::{JavaString, Tag};
+    use std::collections::BTreeSet;
+    let mut host = MenuTestHost::new(&[], &[]);
+    assert_eq!(player_tags(&host, UUID), None);
+    let cases: [&[&str]; 3] = [&[], &["fallingtree-disabled"], &["b", "\u{1f680}", "b"]];
+    for tags in cases {
+        host.tags = Some(saved_tags(tags));
+        let expected: BTreeSet<String> = tags.iter().map(ToString::to_string).collect();
+        assert_eq!(player_tags(&host, UUID), Some(expected));
+        assert_eq!(player_tags(&host, UUID + 1), None);
+    }
+
+    let unpaired = Tag::String(JavaString(vec![0xD800]));
+    host.tags = Some(vec![Tag::String("a".into()), unpaired]);
+    assert_eq!(player_tags(&host, UUID), None);
+
+    let many: Vec<String> = (0..1025).map(|tag| tag.to_string()).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    host.tags = Some(saved_tags(&many));
+    assert_eq!(player_tags(&host, UUID), None);
+    host.tags = Some(saved_tags(&many[1..]));
+    assert_eq!(player_tags(&host, UUID).unwrap().len(), 1024);
+
+    host.present = false;
+    assert_eq!(player_tags(&host, UUID), None);
 }
 
 #[test]

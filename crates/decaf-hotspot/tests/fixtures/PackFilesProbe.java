@@ -3,6 +3,8 @@ package fx;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.util.Set;
 import java.util.TreeMap;
 import net.fabricmc.api.ModInitializer;
@@ -58,6 +60,16 @@ public final class PackFilesProbe implements ModInitializer {
             thrown = e.getMessage();
         }
         check(thrown.equals("Illegal segment .. in path [..]"), thrown);
+    }
+
+    /** A mod's own visitor. Only the pack's pinned one may call this JDK constructor. */
+    public static final class OwnVisitor implements ModInitializer {
+        static final class Visitor extends SimpleFileVisitor<Path> {}
+
+        @Override
+        public void onInitialize() {
+            new Visitor();
+        }
     }
 
     /** Never answered: the pack's location is not modelled. */

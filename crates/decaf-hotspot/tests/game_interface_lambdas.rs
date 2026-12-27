@@ -113,6 +113,130 @@ fn an_added_interface_is_checked_when_the_lambda_runs() {
     unsafe { vm.destroy_bounded(Duration::from_secs(5)) }.unwrap();
 }
 
+/// WorldWeaver's `PoiTypeExtension` on `PoiType` has a route of its own (docs/hotspot/bridge.md).
+/// Its bytecode must verify in the shapes the mod uses, and refuse without the launch's evidence.
+#[test]
+fn an_unproved_poi_extension_keeps_its_refusals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let classes = rt::compile_runtime_with_probe(
+        root,
+        "decaf/rt/PoiExtensionProbe.java",
+        include_str!("fixtures/gamemixins/PoiExtensionProbe.java"),
+    );
+    for (path, text) in [
+        (
+            "game/net/minecraft/tags/TagKey.java",
+            "package net.minecraft.tags; public final class TagKey {}",
+        ),
+        (
+            "game/net/minecraft/world/entity/ai/village/poi/PoiType.java",
+            "package net.minecraft.world.entity.ai.village.poi; public final class PoiType {}",
+        ),
+        (
+            "mod/de/ambertation/wover/poi/api/PoiTypeExtension.java",
+            "package de.ambertation.wover.poi.api; import net.minecraft.tags.TagKey; \
+             public interface PoiTypeExtension { void wover_setTag(TagKey tag); TagKey wover_getTag(); }",
+        ),
+        (
+            "mod/mod/PoiExtensionMod.java",
+            include_str!("fixtures/gamemixins/PoiExtensionMod.java"),
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(root.join("facts"), "").unwrap();
+    for (exe, args) in [
+        // The game's class belongs to the parent loader, the mod's to its own.
+        (
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-d",
+                "classes",
+                "game/net/minecraft/tags/TagKey.java",
+                "game/net/minecraft/world/entity/ai/village/poi/PoiType.java",
+            ][..],
+        ),
+        (
+            "javac",
+            &[
+                "--release",
+                "25",
+                "-cp",
+                "classes",
+                "-d",
+                "mod-classes",
+                "mod/de/ambertation/wover/poi/api/PoiTypeExtension.java",
+                "mod/mod/PoiExtensionMod.java",
+            ][..],
+        ),
+        ("jar", &["cf", "mod.jar", "-C", "mod-classes", "."][..]),
+    ] {
+        assert!(
+            Command::new(exe)
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut config = VmConfig::from_env(classes.to_str().unwrap()).unwrap();
+    config.options.extend([
+        "--enable-native-access=ALL-UNNAMED".into(),
+        "-Ddecaf.spike.facts=1".into(),
+    ]);
+    let vm = Vm::create(&config).unwrap();
+    {
+        let mut thread = vm.attach().unwrap();
+        // SAFETY: scoped to this attachment.
+        let mut env = unsafe { thread.raw_env() };
+        rt::scope(&mut env, |env| {
+            rt::register_sandbox(env)?;
+            rt::register_mixin(env)?;
+            let jar = env
+                .new_string(root.join("mod.jar").to_str().unwrap())
+                .unwrap();
+            let facts = env
+                .new_string(root.join("facts").to_str().unwrap())
+                .unwrap();
+            let inst = rt::try_install_empty()?;
+            let sid = rt::active_session_id();
+            let raised = env
+                .call_static_method(
+                    "decaf/rt/PoiExtensionProbe",
+                    "run",
+                    "(Ljava/lang/String;Ljava/lang/String;)I",
+                    &[JValue::Object(&jar), JValue::Object(&facts)],
+                )
+                .map_err(|_| rt::java_error(env))?
+                .i()
+                .unwrap();
+            // Five operations on a type, and the shape of the mod's own method.
+            assert_eq!(raised, 5 + 1);
+            rt::finish_window(env)?;
+            // The session saw each refusal once, though the mod's caller caught them all.
+            let (count, refused, outside, host) = rt::close_empty_session()?;
+            assert_eq!(
+                (count, refused, outside),
+                (0, raised as usize, 0),
+                "{:?}",
+                host.unknown_host_calls()
+            );
+            rt::teardown_threads(env, sid, true)?;
+            drop(inst);
+            Ok(())
+        })
+        .unwrap();
+    }
+    // SAFETY: no attachments remain.
+    unsafe { vm.destroy_bounded(Duration::from_secs(5)) }.unwrap();
+}
+
 /// The game's own classes, as far as `BlockInterfacesProbe` asks about them.
 const BLOCKS: &[(&str, &str)] = &[
     (

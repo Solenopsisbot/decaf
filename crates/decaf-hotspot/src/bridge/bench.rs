@@ -857,6 +857,7 @@ mod tests {
             "break_listeners_share_one_position"
             | "vanilla_entity_type_identity"
             | "vanilla_entity_type_selection_at_set_construction"
+            | "registry_keys_answer_only_a_registered_id"
             | "identifier_registration_dispatches_once"
             | "resource_key_sessions"
             | "w1220_item_value_records"
@@ -879,6 +880,7 @@ mod tests {
                 | "w1220_entity_data_accessor_identity"
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
+                | "registry_keys_answer_only_a_registered_id"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -899,6 +901,8 @@ mod tests {
                 || test == "review_w1220_p4_define_id_on_an_interface_is_not_answered"
             {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
+            } else if test == "registry_keys_answer_only_a_registered_id" {
+                javac.arg(crate_dir.join("tests/fixtures/registration/RegistryKeysProbe.java"));
             } else if test == "voxel_shape_for_all_boxes" {
                 javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
             }
@@ -1635,6 +1639,174 @@ mod tests {
         }
         assert!(exposed(None));
         assert_eq!(read_counts(env, 0), [1, 1]);
+        Ok(())
+    }
+
+    /// The two natives behind WorldWeaver's interface on `PoiType`, with the pack's own Mixin files.
+    /// Leaves the host with that selection.
+    fn poi_tags<'l>(env: &mut JNIEnv<'l>, block: &JObject<'l>) -> Result<(), String> {
+        use horizon_native_java::{
+            ClassFile, GameMixins, LaunchMixinDecisions, SelectedRow, Selection, Supplied,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::io::{Cursor, Read};
+
+        const PROBE: &str = "fixture/blocks/PoiStatesProbe";
+        const TARGET: &str = "net/minecraft/world/entity/ai/village/poi/PoiType";
+        const WOVER: &str = "de/ambertation/wover/poi/mixin/PoiTypeMixin";
+        const LOOTR: &str = "noobanidus/mods/lootr/common/mixin/poi/MixinPoiType";
+        const EXTENSION: &str = "de/ambertation/wover/poi/api/PoiTypeExtension";
+        const UNDELIVERED: &str = "decaf/PoiTypes#<tag not delivered>()V";
+        let Some(root) = std::env::var_os("DECAF_BLOCK_CACHE_JARS").map(PathBuf::from) else {
+            eprintln!("poi tags not checked: set DECAF_BLOCK_CACHE_JARS to the 26.3 pack");
+            return Ok(());
+        };
+        fn entry(jar: Vec<u8>, name: &str) -> Vec<u8> {
+            let mut zip = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
+            let mut bytes = Vec::new();
+            zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            bytes
+        }
+        let jar = |name: &str| std::fs::read(root.join(name)).unwrap();
+        let wover = entry(
+            jar("worldweaver-26.302.2.jar"),
+            "META-INF/jars/wover-block-api-26.302.2.jar",
+        );
+        let files: BTreeMap<String, Vec<u8>> = [
+            (WOVER, wover.clone()),
+            (EXTENSION, wover),
+            (LOOTR, jar("lootr-fabric-26.3-1.25.42.124.jar")),
+        ]
+        .into_iter()
+        .map(|(name, jar)| (name.to_owned(), entry(jar, &format!("{name}.class"))))
+        .collect();
+
+        let total = || with(|state| state.backend.host().unknown_host_call_count());
+        let undelivered = || {
+            with(|state| {
+                state
+                    .backend
+                    .host()
+                    .unknown_host_calls()
+                    .into_iter()
+                    .find(|(name, _)| name == UNDELIVERED)
+                    .map_or(0, |(_, count)| count)
+            })
+        };
+        let made = |env: &mut JNIEnv<'l>, counted: bool| {
+            env.call_static_method(
+                PROBE,
+                "type",
+                "(Lnet/minecraft/world/level/block/Block;Z)Ljava/lang/Object;",
+                &[JValue::Object(block), JValue::Bool(counted.into())],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+        };
+        let extended = |env: &mut JNIEnv<'l>, object: &JObject| {
+            env.call_static_method(
+                "decaf/rt/Bridge",
+                "poiExtended",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(object)],
+            )
+            .and_then(|v| v.z())
+            .map_err(|_| crate::java_error(env))
+        };
+        let set = |env: &mut JNIEnv<'l>, object: &JObject, tag: &JObject| {
+            env.call_static_method(
+                "decaf/rt/Bridge",
+                "recordPoiTag",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                &[JValue::Object(object), JValue::Object(tag)],
+            )
+            .and_then(|v| v.z())
+            .map_err(|_| crate::java_error(env))
+        };
+
+        let kept = made(env, false)?;
+        let unread = made(env, true)?;
+        let registry = env
+            .call_static_method(
+                "net/minecraft/core/registries/Registries",
+                "$decaf$get$BLOCK",
+                "()Lnet/minecraft/resources/ResourceKey;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let tag = env
+            .call_static_method(
+                PROBE,
+                "tag",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[JValue::Object(&registry)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        assert!(!is_placeholder(env, &tag));
+        let unknown = super::super::placeholder_value(&MethodRef {
+            owner: "example/Source".into(),
+            name: "tag".into(),
+            descriptor: "()Lnet/minecraft/tags/TagKey;".into(),
+        });
+        let unknown = super::super::retrying(env, |s, env| {
+            s.encode_value(env, unknown.clone(), "Lnet/minecraft/tags/TagKey;")
+        })
+        .map_err(|fail| format!("{fail:?}"))?;
+        let none = JObject::null();
+
+        // No launch: no class has the interface.
+        assert!(!extended(env, &kept)?);
+        assert!(!set(env, &kept, &tag)?);
+
+        let selected: BTreeMap<String, BTreeSet<String>> = [WOVER, LOOTR]
+            .map(|mixin| (mixin.to_owned(), [TARGET.to_owned()].into()))
+            .into();
+        let rows: Vec<SelectedRow> = [WOVER, LOOTR]
+            .map(|mixin| SelectedRow {
+                mod_id: "pack".into(),
+                mixin: mixin.into(),
+                targets: vec![TARGET.into()],
+            })
+            .into();
+        let parsed: BTreeMap<&str, ClassFile> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), ClassFile::parse(bytes).unwrap()))
+            .collect();
+        let lookup = |name: &str| parsed.get(name);
+        let mut selection = Selection::build(&selected, rows, &lookup);
+        selection
+            .resolve_graph_classes(&lookup, &|name| files.get(name).cloned().map(Supplied::Mod));
+        with(|state| {
+            let host = state.backend.host();
+            host.set_launch_mixin_decisions(
+                LaunchMixinDecisions::parse(&[
+                    format!("{WOVER}\t1\t{TARGET}"),
+                    format!("{LOOTR}\t1\t{TARGET}"),
+                ])
+                .unwrap(),
+            );
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+        });
+
+        let before = (total(), undelivered());
+        assert!(extended(env, &kept)?);
+        // A type whose constructor was counted, another object and null.
+        for other in [&unread, block, &none] {
+            assert!(!extended(env, other)?);
+            assert!(!set(env, other, &tag)?);
+        }
+        // A counted call's tag, and an object that is no tag.
+        for other in [&unknown, block] {
+            assert!(!set(env, &kept, other)?);
+        }
+        assert_eq!((total(), undelivered()), before);
+        // Every store is an effect of its own, null included.
+        assert!(set(env, &kept, &tag)?);
+        assert!(set(env, &kept, &tag)?);
+        assert!(set(env, &kept, &none)?);
+        assert_eq!((total(), undelivered()), (before.0 + 3, before.1 + 3));
         Ok(())
     }
 
@@ -2446,6 +2618,7 @@ mod tests {
             let block_object = large.as_ref().unwrap();
             poi_state_writes(env, block_object)?;
             poi_map_writes(env, block_object)?;
+            poi_tags(env, block_object)?;
             with(|state| {
                 state
                     .backend
@@ -3229,6 +3402,296 @@ mod tests {
         drop(previous);
         attachment.detach().unwrap();
         // SAFETY: the last scope joined its reaper and the owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// Architectury's `registry.keySet().contains(id)`: true for an id a mod registered, refused
+    /// for everything else, and never false.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn registry_keys_answer_only_a_registered_id() {
+        const PROBE: &str = "fixture/registry/RegistryKeysProbe";
+        const OBJECT: &str = "Ljava/lang/Object;";
+        const READ: &str = "net/minecraft/core/MappedRegistry#keySet()Ljava/util/Set;";
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) =
+            bridge_fixture_with_shims("registry_keys_answer_only_a_registered_id", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: every local reference remains inside this attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let mut host = StdHost::with_counted_history();
+            let thing = std::fs::read(out.join(format!("{PROBE}$Thing.class"))).unwrap();
+            host.link_classes(
+                "fixture",
+                [horizon_native_java::ClassFile::parse(&thing).unwrap()],
+            )
+            .unwrap();
+            let _session = install(State::try_new(host, facts)?);
+            with(|state| state.open_entity_types_for_test());
+
+            // `name(text)`, for the probe's methods that take one string.
+            fn named<'l>(
+                env: &mut JNIEnv<'l>,
+                name: &str,
+                text: &str,
+            ) -> Result<JObject<'l>, String> {
+                let text = env.new_string(text).unwrap();
+                env.call_static_method(
+                    PROBE,
+                    name,
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&text)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            fn register(env: &mut JNIEnv, text: &str, thing: &JObject) -> Result<(), String> {
+                let text = env.new_string(text).unwrap();
+                env.call_static_method(
+                    PROBE,
+                    "register",
+                    format!("(Ljava/lang/String;{OBJECT})V"),
+                    &[JValue::Object(&text), JValue::Object(thing)],
+                )
+                .map(|_| ())
+                .map_err(|_| crate::java_error(env))
+            }
+            fn keys<'l>(env: &mut JNIEnv<'l>, registry: &JObject) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    PROBE,
+                    "keys",
+                    format!("({OBJECT}){OBJECT}"),
+                    &[JValue::Object(registry)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            fn contains(env: &mut JNIEnv, keys: &JObject, key: &JObject) -> Result<bool, String> {
+                env.call_static_method(
+                    PROBE,
+                    "contains",
+                    format!("({OBJECT}{OBJECT})Z"),
+                    &[JValue::Object(keys), JValue::Object(key)],
+                )
+                .and_then(|v| v.z())
+                .map_err(|_| crate::java_error(env))
+            }
+            let reads = || {
+                with(|state| {
+                    state
+                        .backend
+                        .host()
+                        .unknown_host_calls()
+                        .into_iter()
+                        .find(|(name, _)| name == READ)
+                        .map_or(0, |(_, count)| count)
+                })
+            };
+            let total = || with(|state| state.backend.host().unknown_host_call_count());
+            // Refused, naming the counted read, with nothing more counted.
+            let refused = |env: &mut JNIEnv, keys: &JObject, key: &JObject, what: &str| {
+                let before = total();
+                let refusal = contains(env, keys, key).expect_err(what);
+                assert!(
+                    refusal.contains(READ) && refusal.contains("java/util/Set#contains"),
+                    "{what}: {refusal}"
+                );
+                assert_eq!(total(), before, "{what}");
+            };
+
+            let items = named(env, "registry", "ITEM")?;
+            let brush = named(env, "thing", "demo:brush")?;
+            let id = named(env, "id", "demo:brush")?;
+            // The set is a live view: one read before the registration sees the id after it.
+            let early = keys(env, &items)?;
+            assert!(is_placeholder(env, &early));
+            assert_eq!(reads(), 1);
+            refused(env, &early, &id, "not registered yet");
+            register(env, "demo:brush", &brush)?;
+            let read = keys(env, &items)?;
+            assert_eq!(reads(), 2, "each read stays counted");
+            for keys in [&early, &read] {
+                let before = total();
+                assert!(contains(env, keys, &id)?);
+                assert_eq!(total(), before);
+            }
+            // An equal identifier made apart, and the entry itself.
+            let equal = named(env, "id", "demo:brush")?;
+            assert!(contains(env, &read, &equal)?);
+            let value = named(env, "value", "demo:brush")?;
+            assert!(env.is_same_object(&value, &brush).unwrap());
+
+            // No other id is called absent, vanilla's own included.
+            for text in ["demo:other", "minecraft:stone"] {
+                let other = named(env, "id", text)?;
+                refused(env, &read, &other, text);
+            }
+            refused(env, &read, &JObject::null(), "null");
+            refused(env, &read, &items, "not an identifier");
+            let text: JObject = env.new_string("demo:brush").unwrap().into();
+            refused(env, &read, &text, "the id's text");
+            let blocks = named(env, "registry", "BLOCK")?;
+            let blocks = keys(env, &blocks)?;
+            refused(env, &blocks, &id, "another registry");
+            // A counted operand names its own producer.
+            let refusal = contains(env, &read, &blocks).unwrap_err();
+            assert!(refusal.contains(READ), "{refusal}");
+
+            // The game throws for the second id of one object, so neither is known.
+            let twice = named(env, "thing", "demo:twice")?;
+            register(env, "demo:twice", &twice)?;
+            let twice_id = named(env, "id", "demo:twice")?;
+            assert!(contains(env, &read, &twice_id)?);
+            register(env, "demo:again", &twice)?;
+            let again = named(env, "id", "demo:again")?;
+            refused(env, &read, &twice_id, "one object, first id");
+            refused(env, &read, &again, "one object, second id");
+            assert!(contains(env, &read, &id)?);
+
+            for what in [
+                "size",
+                "isEmpty",
+                "iterator",
+                "spliterator",
+                "stream",
+                "parallelStream",
+                "forEach",
+                "toArray",
+                "toArray typed",
+                "toArray generator",
+                "containsAll",
+                "add",
+                "addAll",
+                "remove",
+                "removeAll",
+                "retainAll",
+                "removeIf",
+                "clear",
+                "equals",
+                "hashCode",
+                "toString",
+                "copy",
+            ] {
+                let before = total();
+                let name = env.new_string(what).unwrap();
+                let refusal = env
+                    .call_static_method(
+                        PROBE,
+                        "use",
+                        format!("({OBJECT}{OBJECT}Ljava/lang/String;)V"),
+                        &[
+                            JValue::Object(&read),
+                            JValue::Object(&id),
+                            JValue::Object(&name),
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| crate::java_error(env))
+                    .expect_err(what);
+                assert!(refusal.contains(READ), "{what}: {refusal}");
+                assert_eq!(total(), before, "{what}");
+            }
+            // None of those changed the registry.
+            assert!(contains(env, &read, &id)?);
+            // Handed to the game it is the counted value, as before.
+            let value = with(|state| state.decode_value(env, &read, "Ljava/util/Set;"))
+                .map_err(|fail| format!("{fail:?}"))?;
+            assert!(super::super::placeholder_call(&value).is_some_and(|call| call == READ));
+
+            // Another session, a closed or unknown phase, and Mixins that are not known.
+            let session = with(|state| state.session_id as i64);
+            for (session, present) in [(session, true), (session + 1, false), (0, false)] {
+                let answer = env
+                    .call_static_method(
+                        "decaf/rt/Bridge",
+                        "registryKeyPresent",
+                        format!("(J{OBJECT}{OBJECT})Z"),
+                        &[
+                            JValue::Long(session),
+                            JValue::Object(&items),
+                            JValue::Object(&id),
+                        ],
+                    )
+                    .and_then(|v| v.z())
+                    .map_err(|_| crate::java_error(env))?;
+                assert_eq!(answer, present, "{session}");
+            }
+            for stage in [None, Some("preLaunch")] {
+                with(|state| state.set_entity_type_phase(stage));
+                refused(env, &read, &id, "phase");
+            }
+            with(|state| {
+                state.set_entity_type_phase(Some("main"));
+                state.install_delayed_freeze(false);
+            });
+            refused(env, &read, &id, "no proven delayed freeze");
+            with(|state| state.open_entity_types_for_test());
+            assert!(contains(env, &read, &id)?);
+            let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
+            mixins(horizon_native_java::GameMixins::Pending);
+            refused(env, &read, &id, "pending Mixins");
+            mixins(horizon_native_java::GameMixins::Absent);
+            assert!(contains(env, &read, &id)?);
+
+            // A use of what can take an id out ends the answers, for a set read earlier too.
+            env.call_static_method("decaf/rt/Bridge", "exposeRegistryKeys", "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            refused(env, &read, &id, "exposed");
+            let late = keys(env, &items)?;
+            refused(env, &late, &id, "exposed, read again");
+            with(|state| state.backend.registry_keys_exposed = false);
+            assert!(contains(env, &late, &id)?);
+            let [owner, name, desc] = [
+                "net/fabricmc/fabric/impl/registry/sync/RemappableRegistry",
+                "unmap",
+                "()V",
+            ]
+            .map(|text| env.new_string(text).unwrap());
+            env.call_static_method(
+                "decaf/rt/sandbox/Boundary",
+                "countTrusted",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(&owner),
+                    JValue::Object(&name),
+                    JValue::Object(&desc),
+                ],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            refused(env, &late, &id, "a counted unmap");
+
+            // The game after the freeze. Last, since nothing in a real session reopens it.
+            with(|state| state.backend.registry_keys_exposed = false);
+            assert!(contains(env, &late, &id)?);
+            with(|state| state.freeze_entity_types());
+            refused(env, &late, &id, "frozen");
+
+            // A Mixin the JVM's own record names on one of the classes, without a proof.
+            with(|state| state.open_entity_types_for_test());
+            assert!(contains(env, &late, &id)?);
+            let target = env
+                .new_string("net/minecraft/core/DefaultedMappedRegistry")
+                .unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            refused(env, &late, &id, "an unread Mixin");
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: no active session or attached thread remains.
         unsafe { vm.destroy() }.unwrap();
         std::fs::remove_dir_all(out).unwrap();
     }

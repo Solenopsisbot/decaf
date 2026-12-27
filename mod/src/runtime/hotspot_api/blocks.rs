@@ -17,7 +17,7 @@ mod hook_memo;
 mod hooks;
 mod initializers;
 mod mixins;
-mod poi_states;
+pub(crate) mod poi_states;
 pub(crate) mod selected;
 mod super_definition;
 // For the pinned class hashes `crate::runtime::graph_mixins` checks.

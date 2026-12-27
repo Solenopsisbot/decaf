@@ -1,11 +1,18 @@
 //! What the launch does to 26.3's attribute builders: `LivingEntity.createLivingAttributes()`,
-//! `Mob.createMobAttributes()` and `AttributeSupplier.Builder`.
+//! the `Mob`, `Monster`, `Animal` and `AbstractHorse` factories that call it ([`Factory`]), and
+//! `AttributeSupplier.Builder`.
 //!
 //! **What 26.3 does** (`javap -c -p` of the 26.3 game jar):
 //!
 //! - `createLivingAttributes()` is `AttributeSupplier.builder()` and one `add(holder)` for each
 //!   of [`LIVING_ATTRIBUTES`], in that order, with one return.
 //! - `createMobAttributes()` is `createLivingAttributes().add(Attributes.FOLLOW_RANGE, 16.0)`.
+//! - `Monster.createMonsterAttributes()` is
+//!   `Mob.createMobAttributes().add(Attributes.ATTACK_DAMAGE)`.
+//! - `Animal.createAnimalAttributes()` is
+//!   `Mob.createMobAttributes().add(Attributes.TEMPT_RANGE, 10.0)`.
+//! - `AbstractHorse.createBaseHorseAttributes()` is `Animal.createAnimalAttributes()` and the six
+//!   `add(holder, base)` of [`Factory::adds`]. `SkeletonHorse` inherits it.
 //! - `Builder.add` makes an `AttributeInstance`, whose constructor reads
 //!   `holder.value().getDefaultValue()`, and puts it in a Guava map builder. It returns `this`.
 //!
@@ -22,6 +29,10 @@ use crate::{MethodRef, StdHost, Value};
 
 const LIVING: &str = "net/minecraft/world/entity/LivingEntity";
 const MOB: &str = "net/minecraft/world/entity/Mob";
+const MONSTER: &str = "net/minecraft/world/entity/monster/Monster";
+const ANIMAL: &str = "net/minecraft/world/entity/animal/Animal";
+const ABSTRACT_HORSE: &str = "net/minecraft/world/entity/animal/equine/AbstractHorse";
+const SKELETON_HORSE: &str = "net/minecraft/world/entity/animal/equine/SkeletonHorse";
 const SUPPLIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeSupplier";
 const BUILDER: &str = "net/minecraft/world/entity/ai/attributes/AttributeSupplier$Builder";
 const INSTANCE: &str = "net/minecraft/world/entity/ai/attributes/AttributeInstance";
@@ -60,6 +71,91 @@ pub const LIVING_ATTRIBUTES: [&str; 26] = [
     "NAME_TAG_DISTANCE",
     "BELOW_NAME_DISTANCE",
 ];
+
+/// A 26.3 call this module knows that makes a builder with its attributes added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Factory {
+    Living,
+    Mob,
+    Monster,
+    Animal,
+    BaseHorse,
+    /// `AbstractHorse`'s factory, called through `SkeletonHorse`. The bridge names a call by the
+    /// first game class a mod class's own chain reaches, so this is the call of a mod's subclass
+    /// of `SkeletonHorse`. That class declares no such method in 26.3 and extends `AbstractHorse`
+    /// directly, so the inherited body runs unless a Mixin adds one to `SkeletonHorse`.
+    SkeletonHorse,
+}
+
+impl Factory {
+    const ALL: [Self; 6] = [
+        Self::Living,
+        Self::Mob,
+        Self::Monster,
+        Self::Animal,
+        Self::BaseHorse,
+        Self::SkeletonHorse,
+    ];
+
+    /// The factory a call names by its owner. Any other subclass
+    /// (`Skeleton.createMonsterAttributes`) is not known.
+    pub fn of(owner: &str, name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|factory| factory.method() == (owner, name))
+    }
+
+    /// The class a call names, and the method.
+    fn method(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Living => (LIVING, "createLivingAttributes"),
+            Self::Mob => (MOB, "createMobAttributes"),
+            Self::Monster => (MONSTER, "createMonsterAttributes"),
+            Self::Animal => (ANIMAL, "createAnimalAttributes"),
+            Self::BaseHorse => (ABSTRACT_HORSE, "createBaseHorseAttributes"),
+            Self::SkeletonHorse => (SKELETON_HORSE, "createBaseHorseAttributes"),
+        }
+    }
+
+    /// Every factory the call goes through, the innermost first and this one last.
+    pub fn chain(self) -> &'static [Self] {
+        match self {
+            Self::Living => &[Self::Living],
+            Self::Mob => &[Self::Living, Self::Mob],
+            Self::Monster => &[Self::Living, Self::Mob, Self::Monster],
+            Self::Animal => &[Self::Living, Self::Mob, Self::Animal],
+            Self::BaseHorse => &[Self::Living, Self::Mob, Self::Animal, Self::BaseHorse],
+            Self::SkeletonHorse => &[
+                Self::Living,
+                Self::Mob,
+                Self::Animal,
+                Self::BaseHorse,
+                Self::SkeletonHorse,
+            ],
+        }
+    }
+
+    /// What the body adds, in order, to the builder of the factory it calls: a constant of
+    /// `Attributes`, and the base value where it passes one. `createLivingAttributes()` calls no
+    /// other factory; its own are [`LIVING_ATTRIBUTES`].
+    pub fn adds(self) -> &'static [(&'static str, Option<f64>)] {
+        match self {
+            Self::Living | Self::SkeletonHorse => &[],
+            Self::Mob => &[("FOLLOW_RANGE", Some(16.0))],
+            Self::Monster => &[("ATTACK_DAMAGE", None)],
+            Self::Animal => &[("TEMPT_RANGE", Some(10.0))],
+            Self::BaseHorse => &[
+                ("JUMP_STRENGTH", Some(0.7)),
+                ("MAX_HEALTH", Some(53.0)),
+                // 26.3 stores the float 0.225 widened to a double.
+                ("MOVEMENT_SPEED", Some(0.22499999403953552)),
+                ("STEP_HEIGHT", Some(1.0)),
+                ("SAFE_FALL_DISTANCE", Some(6.0)),
+                ("FALL_DAMAGE_MULTIPLIER", Some(0.5)),
+            ],
+        }
+    }
+}
 
 /// A mod's `static Builder name(Builder)` that runs at the return of `createLivingAttributes()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,15 +198,17 @@ const BUILDER_BODIES: [(&str, &str, &str); 7] = [
 ];
 
 impl StdHost {
-    /// How to replay `createLivingAttributes()`, and `createMobAttributes()` for `mob`: `None`
-    /// when a Mixin may change it, else the mod method to run at the return, if any.
-    pub fn living_attributes(&self, mob: bool) -> Option<Option<ReturnHandler>> {
+    /// How to replay `factory`: `None` when a Mixin may change it or a factory it calls, else the
+    /// mod method to run at the return of `createLivingAttributes()`, if any.
+    pub fn living_attributes(&self, factory: Factory) -> Option<Option<ReturnHandler>> {
         let none = |_: &str| false;
         if !self.attribute_builder_exact()
             || !self.game_method_untouched(SUPPLIER, "builder", CREATE, &none)
-            || mob && !self.game_method_untouched(MOB, "createMobAttributes", CREATE, &none)
-            || !self.game_method_untouched(LIVING, "createLivingAttributes", CREATE, &|mixin| {
-                self.better_end_attributes_known(mixin)
+            || !factory.chain().iter().all(|step| {
+                let (owner, name) = step.method();
+                self.game_method_untouched(owner, name, CREATE, &|mixin| {
+                    *step == Factory::Living && self.better_end_attributes_known(mixin)
+                })
             })
         {
             return None;
@@ -230,7 +328,10 @@ mod tests {
         let host = StdHost::new();
         let seen: BTreeSet<_> = LIVING_ATTRIBUTES.iter().collect();
         assert_eq!(seen.len(), LIVING_ATTRIBUTES.len());
-        for name in LIVING_ATTRIBUTES.into_iter().chain(["FOLLOW_RANGE"]) {
+        for name in LIVING_ATTRIBUTES
+            .into_iter()
+            .chain(Factory::ALL.iter().flat_map(|f| f.adds()).map(|add| add.0))
+        {
             let holder = crate::vanilla_holders::static_field(&MethodRef {
                 owner: "net/minecraft/world/entity/ai/attributes/Attributes".into(),
                 name: name.into(),
@@ -243,12 +344,88 @@ mod tests {
     }
 
     #[test]
+    fn a_factory_is_named_by_its_owner() {
+        for (owner, name, factory) in [
+            (MONSTER, "createMonsterAttributes", Factory::Monster),
+            (ANIMAL, "createAnimalAttributes", Factory::Animal),
+            (
+                ABSTRACT_HORSE,
+                "createBaseHorseAttributes",
+                Factory::BaseHorse,
+            ),
+            (
+                SKELETON_HORSE,
+                "createBaseHorseAttributes",
+                Factory::SkeletonHorse,
+            ),
+        ] {
+            assert_eq!(Factory::of(owner, name), Some(factory), "{owner}.{name}");
+        }
+        for (owner, name) in [
+            (
+                "net/minecraft/world/entity/monster/skeleton/Skeleton",
+                "createMonsterAttributes",
+            ),
+            (MONSTER, "createMobAttributes"),
+            (MOB, "createMonsterAttributes"),
+            // Inherited too, but no proof covers these owners.
+            (ABSTRACT_HORSE, "createAnimalAttributes"),
+            (SKELETON_HORSE, "createAnimalAttributes"),
+            (
+                "net/minecraft/world/entity/animal/equine/ZombieHorse",
+                "createBaseHorseAttributes",
+            ),
+            // `SkeletonHorse`'s own factory adds more.
+            (SKELETON_HORSE, "createAttributes"),
+            (
+                "net/adventurez/entity/NightmareEntity",
+                "createBaseHorseAttributes",
+            ),
+        ] {
+            assert_eq!(Factory::of(owner, name), None, "{owner}.{name}");
+        }
+    }
+
+    /// The operands of each body, in order, as the 26.3 constant pools hold them.
+    #[test]
+    fn each_factory_adds_the_exact_doubles_of_its_body() {
+        let added = |factory: Factory| -> Vec<(&'static str, Option<u64>)> {
+            factory
+                .chain()
+                .iter()
+                .flat_map(|step| step.adds())
+                .map(|(name, base)| (*name, base.map(f64::to_bits)))
+                .collect()
+        };
+        let mob = ("FOLLOW_RANGE", Some(0x4030_0000_0000_0000));
+        let animal = [mob, ("TEMPT_RANGE", Some(0x4024_0000_0000_0000))];
+        assert!(added(Factory::Living).is_empty());
+        assert_eq!(added(Factory::Mob), [mob]);
+        assert_eq!(added(Factory::Monster), [mob, ("ATTACK_DAMAGE", None)]);
+        assert_eq!(added(Factory::Animal), animal);
+        let horse = [
+            ("JUMP_STRENGTH", Some(0x3fe6_6666_6666_6666)),
+            ("MAX_HEALTH", Some(0x404a_8000_0000_0000)),
+            ("MOVEMENT_SPEED", Some(0x3fcc_cccc_c000_0000)),
+            ("STEP_HEIGHT", Some(0x3ff0_0000_0000_0000)),
+            ("SAFE_FALL_DISTANCE", Some(0x4018_0000_0000_0000)),
+            ("FALL_DAMAGE_MULTIPLIER", Some(0x3fe0_0000_0000_0000)),
+        ];
+        let horse: Vec<_> = animal.into_iter().chain(horse).collect();
+        assert_eq!(added(Factory::BaseHorse), horse);
+        assert_eq!(added(Factory::SkeletonHorse), horse);
+    }
+
+    #[test]
     fn without_mixins_the_vanilla_bodies_run() {
         let mut host = StdHost::new();
-        assert_eq!(host.living_attributes(true), Some(None));
-        assert_eq!(host.living_attributes(false), Some(None));
+        for factory in Factory::ALL {
+            assert_eq!(host.living_attributes(factory), Some(None));
+        }
         host.install_game_mixins(GameMixins::Pending);
-        assert_eq!(host.living_attributes(true), None);
+        for factory in Factory::ALL {
+            assert_eq!(host.living_attributes(factory), None);
+        }
         assert!(!host.attribute_builder_exact());
     }
 
@@ -277,26 +454,71 @@ mod tests {
             ),
         ] {
             let host = launch(&classes, &[(BETTER_END, LIVING, vote)], &digests);
-            assert_eq!(host.living_attributes(true), expected, "{vote} {digests:?}");
-            assert_eq!(host.living_attributes(false), expected);
+            for factory in Factory::ALL {
+                assert_eq!(
+                    host.living_attributes(factory),
+                    expected,
+                    "{factory:?} {vote} {digests:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn any_other_mixin_in_these_bodies_refuses() {
+        // The innermost factory each one refuses. Every factory that goes through it is refused
+        // too, and no other: `Monster` and `Animal` are on separate branches.
         let cases = [
-            ("OnLiving", LIVING, "createLivingAttributes", None, None),
             (
-                "OnMob",
-                MOB,
-                "createMobAttributes",
-                None,
-                Some(None::<ReturnHandler>),
+                "OnLiving",
+                LIVING,
+                "createLivingAttributes",
+                Some(Factory::Living),
             ),
-            ("OnAdd", BUILDER, "add", None, None),
-            ("OnInstance", INSTANCE, "setBaseValue", None, None),
+            ("OnMob", MOB, "createMobAttributes", Some(Factory::Mob)),
+            (
+                "OnMonster",
+                MONSTER,
+                "createMonsterAttributes",
+                Some(Factory::Monster),
+            ),
+            (
+                "OnAnimal",
+                ANIMAL,
+                "createAnimalAttributes",
+                Some(Factory::Animal),
+            ),
+            (
+                "OnHorse",
+                ABSTRACT_HORSE,
+                "createBaseHorseAttributes",
+                Some(Factory::BaseHorse),
+            ),
+            (
+                "OnSkeletonHorse",
+                SKELETON_HORSE,
+                "createBaseHorseAttributes",
+                Some(Factory::SkeletonHorse),
+            ),
+            ("OnAdd", BUILDER, "add", Some(Factory::Living)),
+            (
+                "OnInstance",
+                INSTANCE,
+                "setBaseValue",
+                Some(Factory::Living),
+            ),
             // One elsewhere on the class changes nothing.
-            ("Elsewhere", LIVING, "tick", Some(None), Some(None)),
+            ("Elsewhere", LIVING, "tick", None),
+            ("ElsewhereOnMonster", MONSTER, "aiStep", None),
+            ("ElsewhereOnAnimal", ANIMAL, "aiStep", None),
+            ("ElsewhereOnHorse", ABSTRACT_HORSE, "tickRidden", None),
+            // 26.3's `createAttributes()` calls the inherited factory, not the other way round.
+            (
+                "ElsewhereOnSkeletonHorse",
+                SKELETON_HORSE,
+                "createAttributes",
+                None,
+            ),
         ];
         let sources: Vec<_> = cases
             .iter()
@@ -305,14 +527,195 @@ mod tests {
         let Some(classes) = classes("other-attribute-mixins", &sources) else {
             return;
         };
-        for (class, target, _, mob, living) in cases {
+        for (class, target, _, first) in cases {
             let mixin = format!("demo/{class}");
             // An open vote is as good as a certain one: it may apply.
             for vote in ["1", "0"] {
                 let host = launch(&classes, &[(&mixin, target, vote)], &[]);
-                assert_eq!(host.living_attributes(true), mob, "{class} {vote}");
-                assert_eq!(host.living_attributes(false), living, "{class} {vote}");
+                for factory in Factory::ALL {
+                    let expected = if first.is_some_and(|first| factory.chain().contains(&first)) {
+                        None
+                    } else {
+                        Some(None)
+                    };
+                    assert_eq!(
+                        host.living_attributes(factory),
+                        expected,
+                        "{class} {vote} {factory:?}"
+                    );
+                }
             }
+        }
+    }
+
+    /// The shapes of the three Mixins the 26.3 pack puts on `Monster`: carpet's `@Redirect`,
+    /// naturalist's cancellable `@Inject` and Puzzles Lib's `@ModifyReturnValue` on a Mixin that
+    /// extends a game class. All are certain, and none names the factory.
+    #[test]
+    fn the_packs_monster_mixins_leave_the_factory() {
+        let source = |path: &str, body: &str| (path.to_owned(), body.to_owned());
+        let sources = [
+            source(
+                "org/spongepowered/asm/mixin/injection/Redirect.java",
+                "package org.spongepowered.asm.mixin.injection; \
+                 public @interface Redirect { String[] method() default {}; At at(); }",
+            ),
+            source(
+                "com/llamalad7/mixinextras/injector/ModifyReturnValue.java",
+                "package com.llamalad7.mixinextras.injector; \
+                 import org.spongepowered.asm.mixin.injection.At; \
+                 public @interface ModifyReturnValue { String[] method(); At[] at(); }",
+            ),
+            source(
+                "net/minecraft/world/entity/PathfinderMob.java",
+                "package net.minecraft.world.entity; public class PathfinderMob {}",
+            ),
+            source(
+                "demo/Temples.java",
+                &format!(
+                    "package demo; {HEAD} \
+                     @Mixin(targets = \"net.minecraft.world.entity.monster.Monster\") \
+                     public class Temples {{ \
+                     @Redirect(method = \"checkSurfaceMonstersSpawnRules\", \
+                     at = @At(value = \"INVOKE\", target = \"Ldemo/Level;canSeeSky()Z\")) \
+                     private static boolean visible(Object level) {{ return false; }} }}"
+                ),
+            ),
+            inject("demo", "Rest", MONSTER, "isPreventingPlayerRest"),
+            source(
+                "demo/Projectile.java",
+                &format!(
+                    "package demo; {HEAD} \
+                     @Mixin(targets = \"net.minecraft.world.entity.monster.Monster\") \
+                     abstract class Projectile extends net.minecraft.world.entity.PathfinderMob {{ \
+                     @com.llamalad7.mixinextras.injector.ModifyReturnValue( \
+                     method = \"getProjectile\", at = @At(\"RETURN\")) \
+                     public Object getProjectile(Object projectile) {{ return projectile; }} }}"
+                ),
+            ),
+        ];
+        let Some(mut classes) = classes("pack-monster-mixins", &sources) else {
+            return;
+        };
+        // The launch's lookup reads mod classes only.
+        classes.retain(|name, _| !name.starts_with("net/minecraft/"));
+        let pack = [
+            ("demo/Temples", MONSTER, "1"),
+            ("demo/Rest", MONSTER, "1"),
+            ("demo/Projectile", MONSTER, "1"),
+        ];
+        let host = launch(&classes, &pack, &[]);
+        for factory in Factory::ALL {
+            assert_eq!(host.living_attributes(factory), Some(None), "{factory:?}");
+        }
+    }
+
+    /// A Mixin that gives `SkeletonHorse` a static method of its own with the inherited one's
+    /// name and descriptor: 26.3's lookup then finds that one, but only through `SkeletonHorse`.
+    /// Another descriptor is another method.
+    #[test]
+    fn a_method_a_mixin_adds_hides_the_inherited_factory() {
+        fn adding(class: &str, parameter: &str) -> (String, String) {
+            (
+                format!("demo/{class}.java"),
+                format!(
+                    "package demo; {HEAD} \
+                     import net.minecraft.world.entity.ai.attributes.AttributeSupplier; \
+                     @Mixin(targets = \"{}\") public class {class} {{ \
+                     private static AttributeSupplier.Builder createBaseHorseAttributes({parameter}) \
+                     {{ return null; }} }}",
+                    SKELETON_HORSE.replace('/', ".")
+                ),
+            )
+        }
+        let builder = (
+            "net/minecraft/world/entity/ai/attributes/AttributeSupplier.java".to_owned(),
+            "package net.minecraft.world.entity.ai.attributes; \
+             public class AttributeSupplier { public static class Builder {} }"
+                .to_owned(),
+        );
+        let sources = [builder, adding("Hides", ""), adding("Overloads", "int age")];
+        let Some(mut classes) = classes("added-horse-factory", &sources) else {
+            return;
+        };
+        classes.retain(|name, _| !name.starts_with("net/minecraft/"));
+        for vote in ["1", "0"] {
+            let host = launch(&classes, &[("demo/Hides", SKELETON_HORSE, vote)], &[]);
+            assert_eq!(host.living_attributes(Factory::SkeletonHorse), None);
+            assert_eq!(host.living_attributes(Factory::BaseHorse), Some(None));
+            let host = launch(&classes, &[("demo/Overloads", SKELETON_HORSE, vote)], &[]);
+            assert_eq!(host.living_attributes(Factory::SkeletonHorse), Some(None));
+        }
+    }
+
+    /// The shapes on `Animal`, `AbstractHorse` and `SkeletonHorse` in the 26.3 pack that are not
+    /// a plain injector: Friends&Foes' horse Mixin extends its `Animal` Mixin, Animal Feeding
+    /// Trough's has a static field with an initializer, Jade's is an accessor and ServerCore's
+    /// only adds a method. Collective's votes are open.
+    #[test]
+    fn the_packs_animal_and_horse_mixins_leave_the_factories() {
+        fn source(class: &str, target: &str, body: &str) -> (String, String) {
+            (
+                format!("demo/{class}.java"),
+                format!(
+                    "package demo; {HEAD} @Mixin(targets = \"{}\") {body}",
+                    target.replace('/', ".")
+                ),
+            )
+        }
+        let sources = [
+            source(
+                "OnAnimal",
+                ANIMAL,
+                "public abstract class OnAnimal { \
+                 @Inject(method = \"addAdditionalSaveData\", at = @At(\"TAIL\")) \
+                 public void save(CallbackInfo info) {} }",
+            ),
+            source(
+                "OnHorse",
+                ABSTRACT_HORSE,
+                "public abstract class OnHorse extends OnAnimal { \
+                 @Inject(method = \"aiStep\", at = @At(\"TAIL\")) \
+                 protected void step(CallbackInfo info) {} }",
+            ),
+            source(
+                "Trough",
+                ANIMAL,
+                "public class Trough { \
+                 private static Object[] forbidden = null; \
+                 private static Object[] forbidden() { return forbidden; } \
+                 @Inject(method = \"<init>\", at = @At(\"TAIL\")) \
+                 private void goal(CallbackInfo info) { forbidden(); } }",
+            ),
+            source(
+                "Access",
+                ABSTRACT_HORSE,
+                "public interface Access { \
+                 @org.spongepowered.asm.mixin.gen.Accessor Object getInventory(); }",
+            ),
+            source(
+                "Inactive",
+                SKELETON_HORSE,
+                "public abstract class Inactive { public void demo$inactiveTick() {} }",
+            ),
+            inject("demo", "Open", ANIMAL, "spawnChildFromBreeding"),
+            inject("demo", "OpenHorse", ABSTRACT_HORSE, "tickRidden"),
+        ];
+        let Some(classes) = classes("pack-animal-mixins", &sources) else {
+            return;
+        };
+        let pack = [
+            ("demo/OnAnimal", ANIMAL, "1"),
+            ("demo/OnHorse", ABSTRACT_HORSE, "1"),
+            ("demo/Trough", ANIMAL, "1"),
+            ("demo/Access", ABSTRACT_HORSE, "1"),
+            ("demo/Inactive", SKELETON_HORSE, "1"),
+            ("demo/Open", ANIMAL, "0"),
+            ("demo/OpenHorse", ABSTRACT_HORSE, "0"),
+        ];
+        let host = launch(&classes, &pack, &[]);
+        for factory in Factory::ALL {
+            assert_eq!(host.living_attributes(factory), Some(None), "{factory:?}");
         }
     }
 }

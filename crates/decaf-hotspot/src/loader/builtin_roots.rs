@@ -45,6 +45,9 @@
 //! only when its bytes are the pinned 26.3 client's (the `client.jar` row of the same facts). Its
 //! entry names, read from that verified file, make the same kind of names zip. `Plan::open` keeps
 //! the root only on the pinned Fabric surface. Without that input the root stays counted.
+//! In that zip the 21 `data/minecraft/worldgen/structure_set/*.json` entries hold their real bytes
+//! (`ClientVersion::data`), and `JarRoots` lets `Files.readString` alone read them: Moog's
+//! Structure Lib reads every container's structure sets so. A read of any other entry is counted.
 //!
 //! **Where a jar lies.** The presented install places a mod jar (`/horizon/game/mods/<file>`) and a
 //! nested copy (`/horizon/game/.fabric/processedMods/<name>`); it does not place the loader jar or
@@ -101,6 +104,9 @@ const UNPLACED_CLIENT_GAME: &str = "/horizon/unplaced/26.3.jar";
 /// `loader::fabric`'s own constant).
 const PROCESSED_MODS: &str = "/horizon/game/.fabric/processedMods";
 
+/// Entry names with the real jar's bytes for them.
+type EntryData = [(String, Vec<u8>)];
+
 /// The built-in containers' roots for one launch.
 #[derive(Debug, Default)]
 pub(super) struct BuiltinRoots {
@@ -135,7 +141,8 @@ impl BuiltinRoots {
 /// private copy of the pinned loader) and `mixinextras` (Fabric's own `copyToDir` copy) in its
 /// folder, which is dropped after resolve: both move into `dir`, the launch's archive folder.
 /// A `client` launch has another game jar: its `minecraft` gets a names root only from
-/// `client_names`, the verified client jar's own (`ClientVersion::names`). A server
+/// `client_game`, the verified client jar's own names and readable entries
+/// (`ClientVersion::names` and `data`). A server
 /// launch gets the names root only when `game_jar` ([`server_game_jar`] of its facts) is the jar
 /// the index was taken from ([`INDEX_GAME_JAR_SHA256`]); for any other game jar, or an unknown
 /// one, `minecraft` has no root and every root member on it is counted.
@@ -145,7 +152,7 @@ pub(super) fn builtin_roots(
     dir: &Path,
     client: bool,
     game_jar: Option<&str>,
-    client_names: Option<&str>,
+    client_game: Option<(&str, &EntryData)>,
 ) -> Result<BuiltinRoots, Refusal> {
     let refuse = |e: String| Refusal::at("resolve", format!("built-in container roots: {e}"));
     let mut roots = BuiltinRoots::default();
@@ -186,13 +193,17 @@ pub(super) fn builtin_roots(
         },
     );
     let game = if client {
-        client_names.map(|names| (names, UNPLACED_CLIENT_GAME))
+        client_game.map(|(names, data)| (names, data, UNPLACED_CLIENT_GAME))
     } else {
-        (game_jar == Some(INDEX_GAME_JAR_SHA256)).then_some((SERVER_26_3_ENTRIES, UNPLACED_GAME))
+        (game_jar == Some(INDEX_GAME_JAR_SHA256)).then_some((
+            SERVER_26_3_ENTRIES,
+            &[] as &EntryData,
+            UNPLACED_GAME,
+        ))
     };
-    if let Some((names, shown)) = game {
+    if let Some((names, data, shown)) = game {
         let file = dir.join("builtin-minecraft-26.3-names.zip");
-        write_names_zip(&file, entries(names)).map_err(refuse)?;
+        write_names_zip(&file, entries(names), data).map_err(refuse)?;
         roots.others.insert(
             "minecraft".to_owned(),
             FabricExactJar {
@@ -211,13 +222,19 @@ fn entries(text: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.starts_with('#') && !line.is_empty())
 }
 
-/// A zip at `file` holding exactly the entries `names`, in that order, each empty: a directory
-/// entry (name ending in `/`) as a directory, every other as a stored file.
-fn write_names_zip<'a>(file: &Path, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+/// A zip at `file` holding exactly the entries `names`, in that order: a directory entry (name
+/// ending in `/`) as a directory, every other as a stored file. Each is empty, which `JarRoots`
+/// takes as unknown bytes, but for those in `data`, which hold the bytes given there.
+fn write_names_zip<'a>(
+    file: &Path,
+    names: impl Iterator<Item = &'a str>,
+    data: &EntryData,
+) -> Result<(), String> {
     use zip::write::SimpleFileOptions;
     let out = fs::File::create_new(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(out));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut filled = 0;
     for name in names {
         if name.ends_with('/') {
             zip.add_directory(name, options)
@@ -225,6 +242,14 @@ fn write_names_zip<'a>(file: &Path, names: impl Iterator<Item = &'a str>) -> Res
             zip.start_file(name, options)
         }
         .map_err(|e| format!("{}: {name}: {e}", file.display()))?;
+        if let Some((_, bytes)) = data.iter().find(|(entry, _)| entry == name) {
+            std::io::Write::write_all(&mut zip, bytes)
+                .map_err(|e| format!("{}: {name}: {e}", file.display()))?;
+            filled += 1;
+        }
+    }
+    if filled != data.len() {
+        return Err(format!("{}: bytes for an unlisted entry", file.display()));
     }
     let mut out = zip
         .finish()
@@ -281,7 +306,7 @@ mod tests {
     fn the_names_zip_walks_as_the_real_game_jar() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("names.zip");
-        write_names_zip(&zip, entries(SERVER_26_3_ENTRIES)).unwrap();
+        write_names_zip(&zip, entries(SERVER_26_3_ENTRIES), &[]).unwrap();
         let java = std::env::var_os("DECAF_JAVA_HOME")
             .or_else(|| std::env::var_os("JAVA_HOME"))
             .map(|home| Path::new(&home).join("bin").join("java"))
@@ -427,16 +452,18 @@ mod tests {
         assert!(!roots.others.contains_key("minecraft"));
     }
 
-    /// A client's names root holds the verified client jar's names, in order, and nothing of the
-    /// server index. A server launch ignores those names.
+    /// A client's names root holds the verified client jar's names, in order, the bytes given for
+    /// one entry, and nothing of the server index. A server launch ignores them.
     #[test]
     fn a_client_names_root_comes_from_the_client_jar() {
-        let names = "version.json\nassets/\nassets/.mcassetsroot\n";
+        let names = "version.json\nassets/\nassets/.mcassetsroot\ndata/set.json\n";
+        let data = [("data/set.json".to_owned(), b"{\"a\":1}".to_vec())];
         let archives = tempfile::tempdir().unwrap();
         for client in [true, false] {
             let out = archives.path().join(client.to_string());
             fs::create_dir(&out).unwrap();
-            let roots = builtin_roots(None, None, &out, client, None, Some(names)).unwrap();
+            let game = Some((names, &data[..]));
+            let roots = builtin_roots(None, None, &out, client, None, game).unwrap();
             let Some(jar) = roots.others.get("minecraft") else {
                 assert!(!client);
                 continue;
@@ -447,12 +474,22 @@ mod tests {
             let mut zip = zip::ZipArchive::new(fs::File::open(&jar.file).unwrap()).unwrap();
             let mut found = String::new();
             for i in 0..zip.len() {
-                let entry = zip.by_index(i).unwrap();
-                assert_eq!(entry.size(), 0);
-                found.push_str(&entry.name().unwrap());
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                let known = data.iter().find(|(entry, _)| *entry == name);
+                assert_eq!(
+                    bytes,
+                    known.map_or(&[][..], |(_, bytes)| bytes.as_slice()),
+                    "{name}"
+                );
+                found.push_str(&name);
                 found.push('\n');
             }
             assert_eq!(found, names);
         }
+        let file = archives.path().join("unlisted.zip");
+        assert!(write_names_zip(&file, entries("version.json\n"), &data).is_err());
     }
 }

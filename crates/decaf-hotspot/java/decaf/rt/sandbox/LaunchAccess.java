@@ -18,20 +18,26 @@ import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
+import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.attribute.InnerClassInfo;
 import java.lang.classfile.attribute.InnerClassesAttribute;
 import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LoadInstruction;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.MethodTypeDesc;
 import java.net.JarURLConnection;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -46,6 +52,8 @@ final class LaunchAccess {
     private static Path reserved;
     private static Set<String> exact = Set.of();
     private static boolean started;
+    /** The one launch with a private directory, for {@link #extendEnum}. */
+    private static LaunchAccess current;
 
     /** Called only via JNI after selection in a VM dedicated to one pack. Never read a path from a mod or property. */
     private static synchronized void reserve(String directory, String[] protectedClasses) throws IOException {
@@ -67,7 +75,8 @@ final class LaunchAccess {
         String digest = header.substring(prefix.length());
         if (!digest.matches("[0-9a-f]{64}")) return null;
         String source = archive("META-INF/decaf/shims/" + digest);
-        return source == null ? null : new LaunchAccess(reserved, digest, source);
+        if (source != null) current = new LaunchAccess(reserved, digest, source);
+        return current;
     }
 
     private static final ClassLoader PARENT = LaunchAccess.class.getClassLoader();
@@ -438,25 +447,130 @@ final class LaunchAccess {
         var fingerprint = new Sha256();
         for (var entry : emitted.entrySet()) {
             String owner = entry.getKey();
-            String resource = owner + ".class";
-            URL chosen = PARENT.getResource(resource);
-            if (!resolvesTo(chosen, root.resolve(resource)))
-                throw new IOException("game shim overlay was shadowed: " + owner);
-            try (var in = ClassInputs.open(chosen)) {
-                if (!Arrays.equals(in.readAllBytes(), entry.getValue()))
-                    throw new IOException("game shim overlay bytes changed: " + owner);
-            }
-            try {
-                Class<?> type = Class.forName(owner.replace('/', '.'), false, PARENT);
-                var code = type.getProtectionDomain().getCodeSource();
-                if (type.getClassLoader() != PARENT || code == null || !resolvesTo(code.getLocation(), root)) {
-                    throw new IOException("game shim was already loaded outside this launch: " + owner);
-                }
-            } catch (ClassNotFoundException | LinkageError e) {
-                throw new IOException("loading game shim overlay " + owner, e);
-            }
+            define(owner, entry.getValue());
             fingerprint.update(owner + " " + Sha256.hex(entry.getValue()) + "\n");
         }
         return fingerprint.hex();
+    }
+    /** Define {@code owner} from the bytes just written, without initializing it. */
+    private void define(String owner, byte[] bytes) throws IOException {
+        String resource = owner + ".class";
+        URL chosen = PARENT.getResource(resource);
+        if (!resolvesTo(chosen, root.resolve(resource)))
+            throw new IOException("game shim overlay was shadowed: " + owner);
+        try (var in = ClassInputs.open(chosen)) {
+            if (!Arrays.equals(in.readAllBytes(), bytes))
+                throw new IOException("game shim overlay bytes changed: " + owner);
+        }
+        try {
+            Class<?> type = Class.forName(owner.replace('/', '.'), false, PARENT);
+            var code = type.getProtectionDomain().getCodeSource();
+            if (type.getClassLoader() != PARENT || code == null || !resolvesTo(code.getLocation(), root)) {
+                throw new IOException("game shim was already loaded outside this launch: " + owner);
+            }
+        } catch (ClassNotFoundException | LinkageError e) {
+            throw new IOException("loading game shim overlay " + owner, e);
+        }
+    }
+
+    /**
+     * Called only via JNI, once Mixin has selected and before any entrypoint, for the constants a
+     * proven enum Mixin adds ({@code mixin::game::extend_categories}). As sponge-mixin's enum
+     * applicator does, they follow the enum's own, which keep their order and ordinals. Answers a
+     * digest of the class, or null when this launch has no private directory, the shim is not the
+     * generated one or the enum was already defined. Then the shared shim stays in use.
+     */
+    private static synchronized String extendEnum(String owner, String[] added) throws IOException {
+        return current == null ? null : current.extend(owner, added);
+    }
+
+    private String extend(String owner, String[] added) throws IOException {
+        if (!owner.startsWith("net/minecraft/") || !safeName(owner)) return null;
+        ClassModel model = original(owner);
+        Path path = root.resolve(owner + ".class");
+        if (model == null || Files.exists(path)) return null;
+        byte[] bytes = withConstants(model, added);
+        if (bytes == null) return null;
+        Files.createDirectories(path.getParent());
+        boolean defined = false;
+        try {
+            Files.write(path, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            define(owner, bytes);
+            defined = true;
+            return Sha256.hex(bytes);
+        } catch (IOException e) {
+            // The JVM has the shared class. Its resource must be the shared one again.
+            return null;
+        } finally {
+            if (!defined) Files.deleteIfExists(path);
+        }
+    }
+
+    private static final MethodTypeDesc ENUM_MARKER = MethodTypeDesc.of(ConstantDescs.CD_void,
+            ConstantDescs.CD_String, ConstantDescs.CD_int, ClassDesc.ofInternalName("decaf/rt/Marker"));
+
+    /** {@code model} with {@code added} after its constants, or null unless ShimGen made its initializer. */
+    private static byte[] withConstants(ClassModel model, String[] added) {
+        ClassDesc self = model.thisClass().asSymbol();
+        var names = new ArrayList<String>();
+        var fields = new HashSet<String>();
+        boolean backed = false;
+        for (var field : model.fields()) {
+            String name = field.fieldName().stringValue();
+            fields.add(name);
+            if ((field.flags().flagsMask() & ACC_ENUM) != 0) {
+                if (!field.fieldTypeSymbol().equals(self)) return null;
+                names.add(name);
+            } else if (name.equals("$VALUES")) {
+                backed = field.fieldTypeSymbol().equals(self.arrayType());
+            }
+        }
+        if (!backed || names.isEmpty() || added.length == 0) return null;
+        // The initializer for the original constants must be the shim's own, byte for byte. The
+        // two classes share a constant pool, so equal code has equal operands.
+        byte[] original = initializer(model);
+        if (original == null
+                || !Arrays.equals(original, initializer(FILES.parse(initialize(model, names, names.size())))))
+            return null;
+        int count = names.size();
+        for (String name : added) {
+            if (!name.matches("[A-Za-z_][A-Za-z_0-9]{0,254}") || !fields.add(name)) return null;
+            names.add(name);
+        }
+        return initialize(model, names, count);
+    }
+
+    private static byte[] initializer(ClassModel model) {
+        for (var method : model.methods()) {
+            if (!method.methodName().equalsString("<clinit>")) continue;
+            return method.findAttribute(Attributes.code()).filter(c -> c.exceptionHandlers().isEmpty())
+                    .map(CodeAttribute::codeArray).orElse(null);
+        }
+        return null;
+    }
+
+    /** ShimGen's enum initializer for {@code names}, with a field for each from {@code count} on. */
+    private static byte[] initialize(ClassModel model, List<String> names, int count) {
+        ClassDesc self = model.thisClass().asSymbol();
+        ClassDesc array = self.arrayType();
+        String last = names.get(count - 1);
+        return FILES.transformClass(model, (builder, element) -> {
+            if (element instanceof FieldModel field && field.fieldName().equalsString(last)) {
+                builder.with(field);
+                for (String name : names.subList(count, names.size()))
+                    builder.withField(name, self, ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM);
+            } else if (element instanceof MethodModel method && method.methodName().equalsString("<clinit>")) {
+                builder.withMethodBody("<clinit>", ConstantDescs.MTD_void, method.flags().flagsMask(), code -> {
+                    for (int i = 0; i < names.size(); i++) {
+                        code.new_(self).dup().ldc(names.get(i)).loadConstant(i).aconst_null()
+                                .invokespecial(self, "<init>", ENUM_MARKER).putstatic(self, names.get(i), self);
+                    }
+                    code.loadConstant(names.size()).anewarray(self);
+                    for (int i = 0; i < names.size(); i++)
+                        code.dup().loadConstant(i).getstatic(self, names.get(i), self).aastore();
+                    code.putstatic(self, "$VALUES", array).return_();
+                });
+            } else builder.with(element);
+        });
     }
 }

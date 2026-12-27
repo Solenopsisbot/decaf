@@ -11,6 +11,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.block.Block;
@@ -36,6 +40,18 @@ public final class PoiStatesProbe {
 
     private static List<BlockState> all(Block block) {
         return block.getStateDefinition().getPossibleStates();
+    }
+
+    /** A type of the mod's own: its constructor is answered, or counted when asked. */
+    public static Object type(Block block, boolean counted) {
+        Set<BlockState> set = counted ? new Odd() : new LinkedHashSet<>();
+        set.add(all(block).getFirst());
+        return new PoiType(set, 1, 1);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Object tag(Object registry) {
+        return TagKey.create((ResourceKey<? extends Registry<Block>>) registry, Identifier.parse("demo:tag"));
     }
 
     /** States {@code from} to {@code to} in that order, with a null element or a subclass if asked. */

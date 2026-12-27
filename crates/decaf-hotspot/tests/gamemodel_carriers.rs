@@ -17490,7 +17490,10 @@ fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -
         return;
     };
     cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
-    if matches!(tag, "global-position" | "fluid-variant") {
+    if matches!(
+        tag,
+        "global-position" | "fluid-variant" | "fluid-variant-stream" | "model-records"
+    ) {
         for name in [
             "joml-1.10.9.jar",
             "netty-buffer-4.2.16.Final.jar",
@@ -18667,6 +18670,142 @@ fn global_pos_shares_its_pinned_record_and_builder_input() {
     });
 }
 
+/// Lootr's block models put `Variant.SimpleModelState.MAP_CODEC` under `"state"` in a record of
+/// their own, and Farmer's Delight's skillet maps `CuboidItemModelWrapper.Unbaked.MAP_CODEC`. DFU
+/// builds both without looking into the field. Its data and its name are still counted and refused.
+#[test]
+fn client_model_record_codecs_build_a_mods_own_codec() {
+    const STATE: &str =
+        "net.minecraft.client.renderer.block.dispatch.Variant.SimpleModelState.MAP_CODEC";
+    const UNBAKED: &str =
+        "net.minecraft.client.renderer.item.CuboidItemModelWrapper.Unbaked.MAP_CODEC";
+    const STATE_MEMBER: &str = "Variant$SimpleModelState#MAP_CODEC";
+    const UNBAKED_MEMBER: &str = "CuboidItemModelWrapper$Unbaked#MAP_CODEC";
+    registration_probe("model-records", |launch, facts| {
+        let report = launch(
+            "model_records",
+            &format!(
+                r#"
+            var state = {STATE};
+            var unbaked = {UNBAKED};
+            if (state != {STATE} || unbaked != {UNBAKED} || (Object) state == unbaked)
+                throw new AssertionError("identity");
+            String type = "com.mojang.serialization.codecs.RecordCodecBuilder$2";
+            if (!state.getClass().getName().equals(type) || !unbaked.getClass().getName().equals(type))
+                throw new AssertionError("class");
+            if (!state.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("x", "y", "z", "uvlock"))
+                    || !unbaked.keys(JavaOps.INSTANCE).distinct().toList()
+                            .equals(List.of("model", "transformation", "tints")))
+                throw new AssertionError("keys");
+            var id = net.minecraft.resources.Identifier.CODEC;
+            MapCodec<Object> model = RecordCodecBuilder.mapCodec(i -> i.group(
+                    id.fieldOf("opened").forGetter((Object o) -> {{ throw new AssertionError("eager"); }}),
+                    id.fieldOf("unopened").forGetter((Object o) -> {{ throw new AssertionError("eager"); }}),
+                    id.fieldOf("vanilla").forGetter((Object o) -> {{ throw new AssertionError("eager"); }}),
+                    state.fieldOf("state").forGetter((Object o) -> {{ throw new AssertionError("eager"); }}),
+                    Codec.BOOL.fieldOf("open").forGetter((Object o) -> {{ throw new AssertionError("eager"); }})
+            ).apply(i, (a, b, c, d, e) -> {{ throw new AssertionError("eager"); }}));
+            if (!java.util.Set.copyOf(model.keys(JavaOps.INSTANCE).toList())
+                    .equals(java.util.Set.of("opened", "unopened", "vanilla", "state", "open")))
+                throw new AssertionError("model keys");
+            MapCodec<Object> skillet = unbaked.xmap(
+                    value -> {{ throw new AssertionError("eager"); }},
+                    value -> {{ throw new AssertionError("eager"); }});
+            if (!skillet.keys(JavaOps.INSTANCE).distinct().toList()
+                    .equals(List.of("model", "transformation", "tints")))
+                throw new AssertionError("skillet keys");
+            // The state is absent here, so DFU answers without its codec.
+            if (state.fieldOf("state").codec().parse(JavaOps.INSTANCE, Map.of()).error().isEmpty())
+                throw new AssertionError("the state is required");
+        "#
+            ),
+            facts,
+        );
+        assert_registration("model_records", &report, None, &[]);
+
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        for (id, field, member, operation, surface) in [
+            (
+                "state_unpinned",
+                STATE,
+                STATE_MEMBER,
+                r#"fieldOf("state")"#,
+                altered.as_path(),
+            ),
+            (
+                "state_defaults",
+                STATE,
+                STATE_MEMBER,
+                "codec().parse(JavaOps.INSTANCE, Map.of())",
+                facts,
+            ),
+            (
+                "state_data",
+                STATE,
+                STATE_MEMBER,
+                r#"fieldOf("state").codec().parse(JavaOps.INSTANCE, Map.of("state", Map.of("x", 90)))"#,
+                facts,
+            ),
+            (
+                "state_encode",
+                STATE,
+                STATE_MEMBER,
+                "codec().encodeStart(JavaOps.INSTANCE, null)",
+                facts,
+            ),
+            (
+                "state_name",
+                STATE,
+                STATE_MEMBER,
+                r#"fieldOf("state").toString()"#,
+                facts,
+            ),
+            (
+                "unbaked_unpinned",
+                UNBAKED,
+                UNBAKED_MEMBER,
+                "xmap(value -> value, value -> value)",
+                altered.as_path(),
+            ),
+            (
+                "unbaked_empty",
+                UNBAKED,
+                UNBAKED_MEMBER,
+                "codec().parse(JavaOps.INSTANCE, Map.of())",
+                facts,
+            ),
+            (
+                "unbaked_data",
+                UNBAKED,
+                UNBAKED_MEMBER,
+                r#"codec().parse(JavaOps.INSTANCE, Map.of("model", "minecraft:item/bowl"))"#,
+                facts,
+            ),
+            (
+                "unbaked_encode",
+                UNBAKED,
+                UNBAKED_MEMBER,
+                "codec().encodeStart(JavaOps.INSTANCE, null)",
+                facts,
+            ),
+            (
+                "unbaked_name",
+                UNBAKED,
+                UNBAKED_MEMBER,
+                "xmap(value -> value, value -> value).toString()",
+                facts,
+            ),
+        ] {
+            let report = launch(id, &format!("{field}.{operation};"), surface);
+            assert_registration(id, &report, Some(member), &[(member, 1)]);
+        }
+    });
+}
+
 /// Traveler's Backpack's `FluidVariantWrapper` puts `FluidVariant.CODEC` in a record of its own.
 /// The field is Fabric's record codec, whose structure DFU handles. A fluid lookup, a patch
 /// conversion and an encode are still counted and refused.
@@ -18754,6 +18893,88 @@ fn fluid_variant_codec_is_the_transfer_apis_record() {
                 "{report}"
             );
         }
+    });
+}
+
+/// Traveler's Backpack's `Fluids` component: `FluidVariant.PACKET_CODEC` in a composite, twice in
+/// another, given to `DataComponentType.Builder`. Building it counts nothing. Wire operations and
+/// an unpinned surface still count.
+#[test]
+fn fluid_variant_packet_codec_reaches_a_component_builder() {
+    const RECORDS: &str = r#"
+        record Held(net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant variant, long amount) {}
+        record Tanks(Held left, Held right) {}
+        var packet = net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.PACKET_CODEC;
+        var held = net.minecraft.network.codec.StreamCodec.composite(packet, Held::variant,
+                net.minecraft.network.codec.ByteBufCodecs.VAR_LONG, Held::amount, Held::new);
+        var tanks = net.minecraft.network.codec.StreamCodec.composite(
+                held, Tanks::left, held, Tanks::right, Tanks::new);
+    "#;
+    registration_probe("fluid-variant-stream", |launch, facts| {
+        let built = launch(
+            "variant_stream_component",
+            &format!(
+                r#"{RECORDS}
+            if (packet != net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.PACKET_CODEC
+                    || !packet.getClass().getName().endsWith("StreamCodec$8")
+                    || (Object) held == packet)
+                throw new AssertionError("packet codec " + packet.getClass());
+            Codec<Tanks> saved = Codec.INT.xmap(i -> null, t -> 0);
+            var builder = net.minecraft.core.component.DataComponentType.<Tanks>builder();
+            if (builder.persistent(saved).networkSynchronized(tanks) != builder)
+                throw new AssertionError("builder identity");
+            var type = builder.build();
+            if ((Object) type.streamCodec() != tanks || type.codec() != saved)
+                throw new AssertionError("component codecs");
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(built["failed"], serde_json::json!([]), "{built}");
+        assert!(hotspot_counts(&built).is_empty(), "{built}");
+        for (tag, body) in [
+            ("variant_stream_decode", "packet.decode(null).getClass();"),
+            ("variant_stream_nested", "tanks.decode(null).getClass();"),
+        ] {
+            let report = launch(tag, &format!("{RECORDS}{body}"), facts);
+            assert_eq!(report["failed"].as_array().unwrap().len(), 1, "{report}");
+            let counts = hotspot_counts(&report);
+            assert!(
+                !counts.is_empty() && counts.iter().all(|(k, _)| k.contains("#decode")),
+                "{report}"
+            );
+        }
+        let encode = launch(
+            "variant_stream_encode",
+            &format!("{RECORDS}packet.encode(null, null);"),
+            facts,
+        );
+        let counts = hotspot_counts(&encode);
+        assert!(
+            !counts.is_empty() && counts.iter().all(|(k, _)| k.contains("#encode")),
+            "{encode}"
+        );
+        let work = tempfile::tempdir().unwrap();
+        let altered = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&altered, text).unwrap();
+        let unpinned = launch(
+            "variant_stream_unpinned",
+            "net.fabricmc.fabric.api.transfer.v1.fluid.FluidVariant.PACKET_CODEC.getClass();",
+            &altered,
+        );
+        assert_eq!(
+            unpinned["failed"].as_array().unwrap().len(),
+            1,
+            "{unpinned}"
+        );
+        assert!(
+            hotspot_counts(&unpinned)
+                .iter()
+                .any(|(k, n)| k.contains("FluidVariant#PACKET_CODEC") && *n == 1),
+            "{unpinned}"
+        );
     });
 }
 

@@ -1,7 +1,8 @@
 //! JVM-owned 26.3 attribute builders: a mod's own `Attribute`, `AttributeSupplier.Builder`,
-//! `LivingEntity.createLivingAttributes()` and `Mob.createMobAttributes()`.
+//! `LivingEntity.createLivingAttributes()` and the `Mob`, `Monster`, `Animal` and `AbstractHorse`
+//! factories that call it.
 //!
-//! The two factories are replayed call by call from their 26.3 bytecode
+//! The factories are replayed call by call from their 26.3 bytecode
 //! (`crate::runtime::living_attributes`). Where the launch puts BetterEnd's pinned handler at
 //! the return of `createLivingAttributes()`, the mod's own `EndAttributes` method runs there, on
 //! the real builder and with the state released: its class initializer registers the mod's
@@ -18,11 +19,9 @@
 //! counted constructor. The getters of a mod's `Attribute`, `setSentiment` and `getStyle` stay
 //! counted.
 use super::*;
-use crate::runtime::living_attributes::{LIVING_ATTRIBUTES, ReturnHandler};
+use crate::runtime::living_attributes::{Factory, LIVING_ATTRIBUTES, ReturnHandler};
 use jni::objects::JClass;
 
-const LIVING: &str = "net/minecraft/world/entity/LivingEntity";
-const MOB: &str = "net/minecraft/world/entity/Mob";
 const ATTRIBUTE: &str = "net/minecraft/world/entity/ai/attributes/Attribute";
 const ATTRIBUTES: &str = "net/minecraft/world/entity/ai/attributes/Attributes";
 const SUPPLIER: &str = "net/minecraft/world/entity/ai/attributes/AttributeSupplier";
@@ -47,9 +46,9 @@ const KIND_FROZEN: u8 = 34;
 pub(crate) enum Call<'l> {
     /// `AttributeSupplier.builder()`: `new Builder()`, through its own constructor route.
     New,
-    /// `createLivingAttributes()`, then for `mob` the one `add` of `createMobAttributes()`.
+    /// `createLivingAttributes()`, then what each later factory up to `factory` adds.
     Create {
-        mob: bool,
+        factory: Factory,
         handler: Option<ReturnHandler>,
         session: u64,
     },
@@ -93,22 +92,35 @@ fn constant<'l>(env: &mut JNIEnv<'l>, name: &str) -> Result<JObject<'l>, Fail> {
         .l()?)
 }
 
+/// `builder.add(Attributes.name)`, or `add(Attributes.name, base)`, through the builder's route.
+fn add(env: &mut JNIEnv, builder: &JObject, name: &str, base: Option<f64>) -> Result<(), Fail> {
+    let holder = constant(env, name)?;
+    let same = match base {
+        None => env.call_method(builder, "add", ADD, &[JValue::Object(&holder)])?,
+        Some(base) => env.call_method(
+            builder,
+            "add",
+            ADD_BASE,
+            &[JValue::Object(&holder), JValue::Double(base)],
+        )?,
+    }
+    .l()?;
+    env.delete_local_ref(same)?;
+    env.delete_local_ref(holder)?;
+    Ok(())
+}
+
 /// The 26.3 bodies, with `handler` at the return of `createLivingAttributes()`.
 fn create<'l>(
     env: &mut JNIEnv<'l>,
-    mob: bool,
+    factory: Factory,
     handler: Option<(&JClass, &str)>,
 ) -> Result<JObject<'l>, Fail> {
     let builder = env
         .call_static_method(SUPPLIER, "builder", CREATE, &[])?
         .l()?;
     for name in LIVING_ATTRIBUTES {
-        let holder = constant(env, name)?;
-        let same = env
-            .call_method(&builder, "add", ADD, &[JValue::Object(&holder)])?
-            .l()?;
-        env.delete_local_ref(same)?;
-        env.delete_local_ref(holder)?;
+        add(env, &builder, name, None)?;
     }
     if let Some((class, name)) = handler {
         // The Mixin's handler drops the result (`pop`) and leaves the return value alone.
@@ -117,18 +129,8 @@ fn create<'l>(
             .l()?;
         env.delete_local_ref(dropped)?;
     }
-    if mob {
-        let holder = constant(env, "FOLLOW_RANGE")?;
-        let same = env
-            .call_method(
-                &builder,
-                "add",
-                ADD_BASE,
-                &[JValue::Object(&holder), JValue::Double(16.0)],
-            )?
-            .l()?;
-        env.delete_local_ref(same)?;
-        env.delete_local_ref(holder)?;
+    for (name, base) in factory.chain().iter().flat_map(|step| step.adds()) {
+        add(env, &builder, name, *base)?;
     }
     Ok(builder)
 }
@@ -158,7 +160,7 @@ impl<'l> Call<'l> {
         match self {
             Self::New => Ok(env.new_object(BUILDER, "()V", &[])?),
             Self::Create {
-                mob,
+                factory,
                 handler,
                 session,
             } => {
@@ -166,7 +168,11 @@ impl<'l> Call<'l> {
                     Some(handler) => Some((mod_class(env, handler.class)?, handler.name)),
                     None => None,
                 };
-                let builder = create(env, mob, class.as_ref().map(|(class, name)| (class, *name)))?;
+                let builder = create(
+                    env,
+                    factory,
+                    class.as_ref().map(|(class, name)| (class, *name)),
+                )?;
                 retrying(env, |state, _| {
                     if state.session_id != session {
                         return Err(Fail::Refuse("stale attribute builder".into()));
@@ -214,6 +220,7 @@ impl<'l> Call<'l> {
 
 impl State {
     /// The pinned shim classes, checked once per session (`Carriers.isAttributeBuilderSurface`).
+    /// The replay loads no factory's class, but each one's route and superclass are those files'.
     fn attribute_surface(&mut self, env: &mut JNIEnv) -> Result<bool, Fail> {
         if let Some(known) = self.item_values.attribute_surface {
             return Ok(known);
@@ -235,15 +242,16 @@ impl State {
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let (owner, name, desc) = (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str());
-        if !matches!(
-            (owner, name),
-            (MOB, "createMobAttributes")
-                | (LIVING, "createLivingAttributes")
-                | (SUPPLIER, "builder")
-                | (BUILDER, "<init>" | "add" | "build")
-                | (ATTRIBUTE, "<init>" | "setSyncable")
-                | (FABRIC, "register")
-        ) || self.backend.host_only
+        let factory = Factory::of(owner, name);
+        if factory.is_none()
+            && !matches!(
+                (owner, name),
+                (SUPPLIER, "builder")
+                    | (BUILDER, "<init>" | "add" | "build")
+                    | (ATTRIBUTE, "<init>" | "setSyncable")
+                    | (FABRIC, "register")
+            )
+            || self.backend.host_only
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
             || !self.attribute_surface(env)?
@@ -267,11 +275,8 @@ impl State {
             if desc != CREATE || arity != 0 {
                 return Ok(None);
             }
-            let call = if owner == SUPPLIER {
-                Call::New
-            } else {
-                let mob = owner == MOB;
-                let Some(handler) = self.backend.host().living_attributes(mob) else {
+            let call = if let Some(factory) = factory {
+                let Some(handler) = self.backend.host().living_attributes(factory) else {
                     return Ok(None);
                 };
                 // In the game the handler's class has registered its attribute by the freeze. A
@@ -283,10 +288,14 @@ impl State {
                     return Ok(None);
                 }
                 Call::Create {
-                    mob,
+                    factory,
                     handler,
                     session: self.session_id,
                 }
+            } else if owner == SUPPLIER {
+                Call::New
+            } else {
+                return Ok(None);
             };
             self.backend.host_calls += 1;
             return Ok(Some(Produced::AttributeBuilder(call)));

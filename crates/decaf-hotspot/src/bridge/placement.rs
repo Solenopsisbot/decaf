@@ -555,6 +555,7 @@ impl State {
                             (open.proofs.pinned.contains(mixin)
                                 && selection.plugin_edits_harmless(class, mixin))
                                 || method.is_some_and(|method| leaves(&m.summary, method))
+                                || (method == Some(GET_STATE) && m.keeps_placement_read())
                         })
                 }
             }

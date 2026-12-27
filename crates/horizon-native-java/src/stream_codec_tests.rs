@@ -841,3 +841,62 @@ fn neoforge_and_fabric_anonymous_stream_codec_numbers_match_loader_layout() {
         assert!(!owns(bogus), "must reject non-canonical {bogus}");
     }
 }
+
+/// Only the verified read of `FluidVariant.PACKET_CODEC` has a class and a static lifetime. The
+/// ordinary read of either field stays counted and unclassed.
+#[test]
+fn fluid_variant_stream_codec_is_exact_only_when_verified() {
+    use crate::Host;
+
+    const VARIANT: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidVariant";
+    const VARIANT_CODECS: &str = "net/fabricmc/fabric/impl/transfer/VariantCodecs";
+    const SC: &str = "Lnet/minecraft/network/codec/StreamCodec;";
+    let member = |owner: &str, name: &str, descriptor: &str| crate::MethodRef {
+        owner: owner.into(),
+        name: name.into(),
+        descriptor: descriptor.into(),
+    };
+    let packet = member(VARIANT, "PACKET_CODEC", SC);
+    let verified = StdHost::fluid_variant_stream_codec(&packet).unwrap();
+    assert_eq!(
+        StdHost::fluid_variant_stream_codec(&packet),
+        Some(verified.clone())
+    );
+    let Value::Host(handle) = &verified else {
+        panic!("{verified:?}");
+    };
+    assert!(handle.canonical());
+    assert_eq!(
+        handle.class(),
+        Some("net/minecraft/network/codec/StreamCodec$8")
+    );
+    assert!(crate::stream_codec::is_stream_codec(&verified));
+    let mut host = StdHost::new();
+    assert!(host.is_strongly_reachable_handle(handle));
+    assert!(
+        !StdHost::new()
+            .with_neoforge_game_classes(true)
+            .is_strongly_reachable_handle(handle)
+    );
+    for (at, r) in [packet, member(VARIANT_CODECS, "FLUID_PACKET_CODEC", SC)]
+        .iter()
+        .enumerate()
+    {
+        let counted = host.get_static(r).unwrap();
+        assert_eq!(host.unknown_host_call_count(), at + 1, "{r:?}");
+        assert_ne!(counted, verified, "{r:?}");
+        let Value::Host(counted) = &counted else {
+            panic!("{counted:?}");
+        };
+        assert_eq!(counted.class(), None, "{r:?}");
+        assert!(!host.is_strongly_reachable_handle(counted), "{r:?}");
+    }
+    for r in [
+        member(VARIANT, "CODEC", SC),
+        member(VARIANT, "PACKET_CODEC", "Ljava/lang/Object;"),
+        member(VARIANT_CODECS, "FLUID_PACKET_CODEC", SC),
+        member(VARIANT_CODECS, "ITEM_PACKET_CODEC", SC),
+    ] {
+        assert_eq!(StdHost::fluid_variant_stream_codec(&r), None, "{r:?}");
+    }
+}

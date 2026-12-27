@@ -596,6 +596,39 @@ public final class Rewrite {
 
     /** {@code pass}, when given, links this element's lambda next ({@link Pass#lambda}). */
     public boolean rewrite(CodeBuilder code, CodeElement element, Pass pass) {
+        if (!poiExtension(element)) return rewriteElement(code, element, pass);
+        // WorldWeaver's interface on PoiType. The proven case leaves the shim as it is, and every
+        // other value takes the ordinary path.
+        Label normal = code.newLabel();
+        Label done = code.newLabel();
+        ClassDesc mixins = ClassDesc.of("decaf.rt.GameMixins");
+        if (element instanceof InvokeInstruction) {
+            code.dup2().invokestatic(mixins, "poiSetTag", MethodTypeDesc.of(CD_boolean, CD_Object, CD_Object))
+                    .ifeq(normal).pop2().goto_(done);
+        } else {
+            code.dup().invokestatic(mixins, "poiExtended", MethodTypeDesc.of(CD_boolean, CD_Object)).ifeq(normal);
+            if (element instanceof TypeCheckInstruction t && t.opcode() == Opcode.INSTANCEOF) code.pop().iconst_1();
+            code.goto_(done);
+        }
+        code.labelBinding(normal);
+        if (!rewriteElement(code, element, pass)) code.with(element);
+        code.labelBinding(done);
+        return true;
+    }
+
+    /** A type test, a cast or {@code wover_setTag} that {@code GameMixins.poiExtended} may answer. */
+    private static boolean poiExtension(CodeElement element) {
+        String name = decaf.rt.GameMixins.POI_EXTENSION;
+        return switch (element) {
+            case TypeCheckInstruction t -> t.type().asInternalName().equals(name)
+                    && decaf.rt.GameMixins.added(name);
+            case InvokeInstruction i -> i.owner().asInternalName().equals(name) && gameInterface(i)
+                    && i.name().equalsString("wover_setTag") && i.type().equalsString("(Lnet/minecraft/tags/TagKey;)V");
+            default -> false;
+        };
+    }
+
+    private boolean rewriteElement(CodeBuilder code, CodeElement element, Pass pass) {
         String filtered = element instanceof InvokeDynamicInstruction site ? filteredLambda(site) : filteredArray(element);
         if (filtered != null && !(pass != null && element instanceof InvokeDynamicInstruction site
                 && pass.deferredCasts(site) != null)) {

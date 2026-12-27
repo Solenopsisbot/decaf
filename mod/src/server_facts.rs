@@ -26,6 +26,8 @@
 //!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
 //! - **Breaking player's mode.** `PlayerRef::is_creative` of the player breaking a block, for
 //!   `isCreative()` in a `BEFORE` listener ([`player_creative`], `runtime/facade_break_mode.rs`).
+//! - **Breaking player's tags.** `EntityRef::tags` of the same player's current body, for
+//!   `entityTags()` ([`player_tags`], `runtime/facade_tags.rs`).
 //! - **Interaction ranges.** The clicking player's own `block_interaction_range` and
 //!   `entity_interaction_range`, value and base ([`interaction_ranges`],
 //!   `runtime/facade_attributes.rs`).
@@ -663,6 +665,28 @@ pub(crate) fn player_crouching(host: &dyn ServerHost, uuid: u128) -> Option<bool
     static CROUCH: AtomicBool = AtomicBool::new(false);
     read_or_warn("EntityRef::is_crouching", &CROUCH, || {
         crate::sunrise_compat::player_entity(host.player(uuid)?, host)?.is_crouching(host)
+    })
+    .flatten()
+}
+
+/// The most tags `Entity.addTag` lets an entity hold, and the longest `Tags` list it loads.
+const MAX_TAGS: usize = 1024;
+
+/// `Entity.entityTags()` of the server player's body at the start of this break: Sunrise's own
+/// saved tags, which `/tag` writes. `None`, which refuses the read (counted), for a player who is
+/// not online, tags the host does not give, a tag Rust cannot spell (an unpaired surrogate) and a
+/// longer list than vanilla would load. Best-effort, as in [`player_abilities`].
+pub(crate) fn player_tags(host: &dyn ServerHost, uuid: u128) -> Option<BTreeSet<String>> {
+    static TAGS: AtomicBool = AtomicBool::new(false);
+    read_or_warn("EntityRef::tags", &TAGS, || {
+        let body = crate::sunrise_compat::player_entity(host.player(uuid)?, host)?;
+        let tags = body.tags(host)?;
+        if tags.iter_utf16().count() > MAX_TAGS {
+            return None;
+        }
+        tags.iter_utf16()
+            .map(|tag| String::from_utf16(tag).ok())
+            .collect()
     })
     .flatten()
 }

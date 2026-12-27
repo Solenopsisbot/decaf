@@ -21,8 +21,9 @@
 //!   them from the target's count and leaves the original array and its order in front.
 //!
 //! Each shape is harmless by itself and next to the others, in any order, and also when a config
-//! plugin leaves it out. This proves no answer about a capacity, a distance, `values()` or an
-//! added constant.
+//! plugin leaves it out. This proves no answer about a capacity or a distance. The constants of the
+//! enum Mixin are kept as [`Added`], for a launch where that Mixin is certain to apply
+//! (`StdHost::extend_categories`).
 use crate::game_mixin_gate::empty_super_constructor;
 use crate::mixin_handlers::{MemberSummary, MixinSummary, Point, Role, Selector};
 use crate::{Annotation, AnnotationValue, ClassFile, Cp, Method};
@@ -95,11 +96,24 @@ const INHERITED_METHODS: &[&str] = &[
     "wait0",
 ];
 
+/// One constant the enum Mixin adds. Only the arguments no accepted Mixin can change are kept:
+/// each may shadow and write `max` and `despawnDistance`, and the others are private and final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Added {
+    pub(crate) name: String,
+    pub(crate) serialized: String,
+    pub(crate) abbreviation: String,
+    pub(crate) friendly: bool,
+    pub(crate) persistent: bool,
+}
+
 /// What the accepted Mixins add to the enum together.
 #[derive(Default)]
 pub(crate) struct Merged {
     /// The one Mixin that adds constants, by its internal name.
     pub(crate) extension: Option<String>,
+    /// Its constants, in the order Mixin numbers them, from the target's count.
+    pub(crate) added: Vec<Added>,
     fields: BTreeSet<String>,
     methods: BTreeSet<(String, String)>,
 }
@@ -255,19 +269,27 @@ impl Merged {
         // `MixinApplicatorEnum$EnumClinit` adds the target's count to the first int constant of
         // each block, which is the ordinal here, and joins the arrays before `$VALUES` is stored.
         let mut code = Code::of(file, "<clinit>", "()V", 0x0008)?;
+        let mut added = Vec::with_capacity(constants.len());
         for (index, constant) in constants.iter().enumerate() {
             code.class(0xbb, this)?;
             code.ops(&[0x59])?;
             (code.string()? == constant.name.as_str()).then_some(())?;
             code.same_int(index)?;
-            code.string()?; // serialized name
-            code.string()?; // debug abbreviation
+            let serialized = code.string()?.to_owned();
+            let abbreviation = code.string()?.to_owned();
             code.int()?; // max
-            code.same_bool()?; // friendly
-            code.same_bool()?; // persistent
+            let friendly = code.bool()?;
+            let persistent = code.bool()?;
             code.int()?; // despawn distance
             code.method(0xb7, this, "<init>", CONSTRUCTOR)?;
             code.field(0xb3, this, &constant.name, &one)?;
+            added.push(Added {
+                name: constant.name.to_string(),
+                serialized,
+                abbreviation,
+                friendly,
+                persistent,
+            });
         }
         code.method(0xb8, this, "$values", &array)?;
         code.field(0xb3, this, "$VALUES", &many)?;
@@ -275,6 +297,7 @@ impl Merged {
         code.end()?;
 
         self.extension = Some(this.to_owned());
+        self.added = added;
         Some(())
     }
 }
@@ -438,8 +461,12 @@ impl<'a> Code<'a> {
         (usize::try_from(self.int()?).ok()? == expected).then_some(())
     }
 
-    fn same_bool(&mut self) -> Option<()> {
-        matches!(self.int()?, 0 | 1).then_some(())
+    fn bool(&mut self) -> Option<bool> {
+        match self.int()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 }
 
@@ -574,6 +601,33 @@ mod tests {
         // Two enum Mixins, and two that add the same members.
         assert_eq!(merge(&classes, &["Friends", "Friends"]), None);
         assert_eq!(merge(&classes, &["Core", "Core"]), None);
+    }
+
+    #[test]
+    fn the_enum_mixins_constants_keep_their_literals_and_order() {
+        let Some(classes) = compile("category-added", &pack()) else {
+            return;
+        };
+        let mut merged = Merged::default();
+        for name in ["demo/Carpet", "demo/Friends", "demo/Core"] {
+            let summary = summarize(name, &|class: &str| classes.get(class));
+            assert!(merged.add(&summary, &classes[name]), "{name}");
+        }
+        let added =
+            |name: &str, serialized: &str, abbreviation: &str, friendly, persistent| Added {
+                name: name.into(),
+                serialized: serialized.into(),
+                abbreviation: abbreviation.into(),
+                friendly,
+                persistent,
+            };
+        assert_eq!(
+            merged.added,
+            [
+                added("GLARES", "glares", "GL", true, false),
+                added("RASCALS", "rascals", "RA", false, true),
+            ]
+        );
     }
 
     #[test]

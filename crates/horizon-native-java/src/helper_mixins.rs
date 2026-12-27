@@ -29,7 +29,8 @@
 //! This proves no other answer. Cicada's `fromVector3d` writes the coordinates of the vector it
 //! is called on, which may be `Vec3.ZERO`, so whatever reads a coordinate still counts.
 //!
-//! [`BUILD_PINS`] is a second list, for `EntityType$Builder.build(ResourceKey)` and no other call.
+//! [`BUILD_PINS`] is a second list, for `EntityType$Builder.build(ResourceKey)` and, below, for
+//! `keySet()` of a registry.
 //! It rests on reading the bytecode of the 26.3 client jar and of each Mixin. The pinned holder and builder paths were also compared with vanilla on JDK 25.
 //!
 //! * `ResourceKey`: `build` reads the key's identifier and makes the loot table's key. ModernFix
@@ -59,6 +60,21 @@
 //! `MappedRegistry`, `Holder$Reference` and `Registry` have proofs specific to holder construction. They say nothing
 //! about `register`, `freeze` or a lookup, which the listed Mixins do change, nor about the holder:
 //! `builtInRegistryHolder` of a product still counts.
+//!
+//! `registry.keySet()` before the freeze ([`StdHost::registry_key_set`]) has a proof by the same list,
+//! for one question: whether an id that a mod's `register` put in is still a key. It says nothing
+//! about any other id, nor about what `register` or a lookup returns.
+//! * No listed Mixin changes `MappedRegistry.keySet`. It returns an unmodifiable view of
+//!   `byLocation`, a `HashMap`. Fabric's aliases change `get`, `getValue` and `containsKey`, not
+//!   this method.
+//! * Two write `byLocation`. Core Lib removes the id at the head of `register` while its override
+//!   flag is set, and the rest of that call puts it back. Fabric's `unmap` puts back the entries
+//!   from before a remap. Each is reached through an interface the Mixin adds, and the bridge
+//!   answers nothing more after a use of one (`decaf-hotspot`'s `registry_keys.rs`).
+//! * Wover calls the watchers of the registry at the head of `register`, and cannot cancel it. The
+//!   pack's only watcher is for Wover's own biome data, which is no built-in registry.
+//! * No listed Mixin changes `Identifier.equals` or `hashCode`, nor the identifier of a
+//!   `ResourceKey`. The other handlers in `register` run after the id is in.
 //!
 //! `HolderOwner` is left out on purpose. A holder only stores its owner, and Core Lib's jar has a
 //! development Mixin on `canSerialize` there that its plugin declines.
@@ -108,7 +124,7 @@ fn float_call(r: &MethodRef) -> bool {
         }
 }
 
-/// `EntityType$Builder.build(ResourceKey)`, the only call [`BUILD_PINS`] is for.
+/// `EntityType$Builder.build(ResourceKey)`, which [`BUILD_PINS`] was read for first.
 fn build_call(r: &MethodRef) -> bool {
     r.owner == ENTITY_BUILDER
         && r.name == "build"
@@ -118,6 +134,17 @@ fn build_call(r: &MethodRef) -> bool {
 
 /// Whether a proof for `owner` can clear it for `r`.
 fn helper_call(r: &MethodRef, owner: &str) -> bool {
+    if StdHost::registry_key_set(r) {
+        return matches!(
+            owner,
+            RESOURCE_KEY
+                | IDENTIFIER
+                | BUILT_IN_REGISTRIES
+                | MAPPED_REGISTRY
+                | HOLDER_REFERENCE
+                | REGISTRY
+        );
+    }
     if build_call(r) {
         return matches!(
             owner,
@@ -230,13 +257,13 @@ pub struct Pin {
     pub sha256: &'static str,
     /// The interfaces it adds. None may have a parent, or an initializer that a default method
     /// makes the target run, unless the target has it already ([`IMPLEMENTED`]).
-    declared: &'static [&'static str],
+    pub(crate) declared: &'static [&'static str],
     /// The mod classes that its code on this path runs, or that its config plugin's hooks run.
-    used: &'static [Pinned],
+    pub(crate) used: &'static [Pinned],
     /// The refmap of its config. `None`: the config maps no name.
     pub refmap: Option<Pinned>,
     /// A field that needs a mod's access widener, or the initializer throws.
-    opened: Option<&'static str>,
+    pub(crate) opened: Option<&'static str>,
 }
 
 /// `getMixins` and `getRefMapperConfig` answer null and the hooks only return. Both C2ME plugins
@@ -386,7 +413,7 @@ const PINS: &[Pin] = &[
 
 /// The pack's Mixins on six classes that `build` uses. [`PINS`] says nothing about that call, and
 /// this says nothing about any other.
-const BUILD_PINS: &[Pin] = &[
+pub(crate) const BUILD_PINS: &[Pin] = &[
     // ModernFix 5.27.21. The private `create` always answers from strong maps, which compare
     // identifiers with `equals` and keep the first key.
     Pin {
@@ -995,7 +1022,7 @@ impl HelperEdit {
 }
 
 /// The pin for the Mixin of `summary` on `target`, if the launch supplies exactly that file.
-fn pinned(
+pub(crate) fn pinned(
     pins: &'static [Pin],
     selection: &Selection,
     target: &str,
@@ -1062,11 +1089,12 @@ fn key_pair(host: &StdHost) -> Option<Option<&'static VotePair>> {
 
 impl StdHost {
     /// Clear `owner` for the call `r` when every Mixin that may be on it, and on the
-    /// classes its initializer needs, is one of [`PINS`]. The classes that only `build` asks
-    /// about have theirs in [`BUILD_PINS`]. `None` for a class without a Mixin, which needs no
+    /// classes its initializer needs, is one of [`PINS`]. The classes that only `build` and
+    /// `keySet` ask about have theirs in [`BUILD_PINS`]. `None` for a class without a Mixin, which needs no
     /// proof.
     pub(crate) fn helper_edit(&self, r: &MethodRef, owner: &str) -> Option<HelperEdit> {
-        let pins = if build_call(r) && !matches!(owner, VEC3 | UTIL) {
+        let pins = if StdHost::registry_key_set(r) || build_call(r) && !matches!(owner, VEC3 | UTIL)
+        {
             BUILD_PINS
         } else {
             PINS
@@ -1119,7 +1147,7 @@ impl StdHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::entity_builder::{FactoryEdits, facet};
     use crate::mixin_handlers::testing::javac;
@@ -1295,7 +1323,7 @@ mod tests {
         }
     }
 
-    fn hex(bytes: &[u8]) -> String {
+    pub(crate) fn hex(bytes: &[u8]) -> String {
         crate::hotspot_api::blocks::sha256::sha256(bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1344,6 +1372,16 @@ mod tests {
     /// A launch that supplies `files` and selects each `(mixin, target)`. `rows` are its
     /// decisions about them.
     fn launch(files: &Files, selected: &[(&str, &str)], rows: &[String]) -> StdHost {
+        launch_with(files, selected, rows, |_| {})
+    }
+
+    /// [`launch`], with `edit` run on the selection before the host has it.
+    pub(crate) fn launch_with(
+        files: &Files,
+        selected: &[(&str, &str)],
+        rows: &[String],
+        edit: impl FnOnce(&mut Selection),
+    ) -> StdHost {
         let mods: BTreeMap<String, ClassFile> = files
             .iter()
             .filter(|(name, _)| !name.starts_with("net/minecraft/"))
@@ -1368,20 +1406,21 @@ mod tests {
         let mut selection = Selection::build(&by_mixin, listed, &lookup);
         selection
             .resolve_graph_classes(&lookup, &|name| files.get(name).cloned().map(Supplied::Mod));
+        edit(&mut selection);
         let mut host = StdHost::new().with_strict_unknown_host_calls();
         host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(rows).unwrap());
         host.install_game_mixins(GameMixins::Selected(selection.into()));
         host
     }
 
-    fn row(vote: &str, (mixin, target): (&str, &str)) -> String {
+    pub(crate) fn row(vote: &str, (mixin, target): (&str, &str)) -> String {
         match vote {
             "early" => format!("{mixin}\tearly\t{target}\t{target}"),
             _ => format!("{mixin}\t{vote}\t{target}"),
         }
     }
 
-    fn voted(files: &Files, vote: &str, selected: &[(&str, &str)]) -> StdHost {
+    pub(crate) fn voted(files: &Files, vote: &str, selected: &[(&str, &str)]) -> StdHost {
         let rows: Vec<_> = selected.iter().map(|&edit| row(vote, edit)).collect();
         launch(files, selected, &rows)
     }
@@ -1774,6 +1813,96 @@ mod tests {
         let host = voted(&files, "1", &selected);
         for owner in OWNERS {
             assert!(host.helper_edit_from(pins, &overload, owner).is_none());
+        }
+    }
+
+    fn key_set(owner: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: "keySet".into(),
+            descriptor: "()Ljava/util/Set;".into(),
+        }
+    }
+
+    #[test]
+    fn a_registrys_keys_need_a_proof_for_each_edited_class() {
+        const OWNERS: [&str; 6] = [
+            RESOURCE_KEY,
+            IDENTIFIER,
+            BUILT_IN_REGISTRIES,
+            MAPPED_REGISTRY,
+            HOLDER_REFERENCE,
+            REGISTRY,
+        ];
+        let Some(files) = javac("helper-keys", SOURCES) else {
+            return;
+        };
+        let pins = pins(&files);
+        let selected = [
+            ("demo/Interned", RESOURCE_KEY),
+            ("demo/Name", IDENTIFIER),
+            ("demo/Keys", REGISTRIES),
+            ("demo/Roots", BUILT_IN_REGISTRIES),
+            ("demo/Stored", MAPPED_REGISTRY),
+            ("demo/Held", HOLDER_REFERENCE),
+            ("demo/Lookups", REGISTRY),
+            ("demo/Vector", VEC3),
+            ("demo/First", UTIL),
+        ];
+        let calls = [
+            REGISTRY,
+            MAPPED_REGISTRY,
+            "net/minecraft/core/DefaultedMappedRegistry",
+        ]
+        .map(key_set);
+        for vote in ["1", "0", "early"] {
+            let mut host = voted(&files, vote, &selected);
+            for r in &calls {
+                for owner in OWNERS {
+                    let proof = host.helper_edit_from(pins, r, owner).unwrap();
+                    assert_eq!(proof.before_freeze(), owner != IDENTIFIER, "{owner}");
+                    assert!(proof.current(&host, r), "{owner}");
+                    // It clears no other call, and the fixture's files are not the listed ones.
+                    assert!(!proof.current(&host, &call("of")), "{owner}");
+                    assert!(host.helper_edit(r, owner).is_none(), "{owner}");
+                }
+                for owner in [REGISTRIES, VEC3, UTIL, UUID_UTIL] {
+                    assert!(host.helper_edit_from(pins, r, owner).is_none(), "{owner}");
+                }
+            }
+            for (name, descriptor) in [
+                ("registryKeySet", "()Ljava/util/Set;"),
+                ("keySet", "()Ljava/lang/Object;"),
+                ("containsKey", "(Lnet/minecraft/resources/Identifier;)Z"),
+            ] {
+                let r = MethodRef {
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                    ..key_set(MAPPED_REGISTRY)
+                };
+                assert!(host.helper_edit_from(pins, &r, MAPPED_REGISTRY).is_none());
+            }
+            for (other, owner) in [
+                ("demo/UnknownInterned", RESOURCE_KEY),
+                ("demo/UnknownName", IDENTIFIER),
+                ("demo/UnknownRoots", BUILT_IN_REGISTRIES),
+                ("demo/UnknownStored", MAPPED_REGISTRY),
+                ("demo/UnknownHeld", HOLDER_REFERENCE),
+                ("demo/UnknownLookups", REGISTRY),
+            ] {
+                let mut selected = selected.to_vec();
+                selected.push((other, owner));
+                let host = voted(&files, vote, &selected);
+                let proof = host.helper_edit_from(pins, &calls[1], owner);
+                assert!(proof.is_none(), "{other}");
+            }
+            // A proof does not outlive its selection.
+            let proof = host.helper_edit_from(pins, &calls[1], MAPPED_REGISTRY);
+            let proof = proof.unwrap();
+            host.install_game_mixins(GameMixins::Pending);
+            assert!(!proof.current(&host, &calls[1]));
+            let pending = host.helper_edit_from(pins, &calls[1], MAPPED_REGISTRY);
+            assert!(pending.is_none());
         }
     }
 
@@ -2211,6 +2340,84 @@ mod tests {
     }
 
     #[test]
+    fn an_added_category_reaches_the_builder_and_its_product() {
+        const CATEGORY: &str = crate::entity_builder::MOB_CATEGORY;
+        let mut sources = SOURCES.to_vec();
+        sources.push((
+            "demo/More.java",
+            r#"package demo;
+            import org.spongepowered.asm.mixin.*;
+            @Mixin(net.minecraft.world.entity.MobCategory.class) enum More {
+                GLARES("demo:glares", "GL", 15, true, false, 128);
+                @Shadow More(String name, String shortName, int cap, boolean friendly,
+                        boolean persistent, int distance) {}
+            }"#,
+        ));
+        let Some(files) = javac("helper-added-category", &sources) else {
+            return;
+        };
+        let more = ClassFile::parse(&files["demo/More"]).unwrap();
+        let r = call("of");
+        let field = MethodRef {
+            owner: CATEGORY.into(),
+            name: "GLARES".into(),
+            descriptor: format!("L{CATEGORY};"),
+        };
+        let selected = [("demo/More", CATEGORY)];
+        let mut next = 0;
+        let mut host = voted(&files, "1", &selected);
+        let edit = host.category_capacity_edit(&r, &[&more]).unwrap();
+        assert_eq!(edit.enum_extension(), Some("demo.More"));
+        assert_eq!(edit.added_constants().collect::<Vec<_>>(), ["GLARES"]);
+        // The proof alone adds nothing: the JVM's enum has to have the constant first.
+        assert!(host.allocating_static_field(&field, &mut next).is_none());
+        // It is for one selection only, and a Mixin a plugin may leave out has none.
+        assert!(!voted(&files, "1", &selected).extend_categories(&r, &edit));
+        let left_out = voted(&files, "0", &selected);
+        assert!(left_out.category_capacity_edit(&r, &[&more]).is_none());
+
+        assert!(host.extend_categories(&r, &edit));
+        assert_eq!(host.added_categories().collect::<Vec<_>>(), ["GLARES"]);
+        let mut read = |host: &mut StdHost| {
+            host.allocating_static_field(&field, &mut next)
+                .unwrap()
+                .unwrap()
+        };
+        let glares = read(&mut host);
+        assert_eq!(read(&mut host), glares);
+        let edits = FactoryEdits {
+            entity_type: None,
+            category: Some(edit),
+            helpers: Vec::new(),
+        };
+        let args = [crate::callback_marker::test_token("factory"), glares];
+        let made = host
+            .dispatch_audited_entity_builder(&r, None, &args, &mut next, edits)
+            .unwrap()
+            .unwrap();
+        let build = MethodRef {
+            owner: BUILDER.into(),
+            name: "build".into(),
+            descriptor:
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;"
+                    .into(),
+        };
+        let key = crate::host_ids::resource_key_named("minecraft:entity_type", "demo:glare");
+        let product = host
+            .dispatch_audited_entity_builder(
+                &build,
+                Some(&made),
+                &[key],
+                &mut next,
+                FactoryEdits::default(),
+            )
+            .unwrap()
+            .unwrap();
+        // Not the `None` of a null category.
+        assert_eq!(host.entity_type_category(&product), Some(Some("GLARES")));
+    }
+
+    #[test]
     fn a_category_proof_needs_the_one_for_its_edited_dependency() {
         const CATEGORY: &str = crate::entity_builder::MOB_CATEGORY;
         let Some(files) = javac("helper-category", SOURCES) else {
@@ -2295,7 +2502,7 @@ mod tests {
     }
 
     /// The files `pins` lists, read from the pack's jars and checked by hash. Only classes are kept.
-    fn pack_files(pins: &[Pin]) -> Files {
+    pub(crate) fn pack_files(pins: &[Pin]) -> Files {
         use std::io::{Cursor, Read};
         fn read(jar: Vec<u8>, wanted: &BTreeSet<String>, files: &mut Files) {
             let mut zip = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
@@ -2409,6 +2616,10 @@ mod tests {
                 } else {
                     assert!(proof.is_some(), "{selected:?}");
                 }
+                // `keySet` goes by the same files.
+                let keys = host.helper_edit(&key_set(MAPPED_REGISTRY), owner);
+                let expected = owner != REGISTRIES && (owner != RESOURCE_KEY || pair != 1);
+                assert_eq!(keys.is_some(), expected, "{selected:?}");
             }
         }
     }

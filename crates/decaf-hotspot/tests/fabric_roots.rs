@@ -143,6 +143,16 @@ fn jar(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// A client launch over `jars`, given the verified client jar.
+fn launch_client(inputs: &Inputs, client: &Path, jars: &[PathBuf]) -> Value {
+    let mut args: Vec<PathBuf> = ["--fabric-production-client", "--fabric-client-version-jar"]
+        .map(PathBuf::from)
+        .into();
+    args.push(client.to_owned());
+    args.extend_from_slice(jars);
+    launch_env(inputs, "fabric-client", &args, &[])
+}
+
 /// One `decaf-hotspot run` over `jars`: the parsed report.
 fn launch(inputs: &Inputs, kind: &str, jars: &[PathBuf]) -> Value {
     launch_env(inputs, kind, jars, &[])
@@ -1331,4 +1341,124 @@ public class NamesProbe implements net.fabricmc.api.ModInitializer {
     };
     let unpinned = launch(&inputs, "main", std::slice::from_ref(&probe));
     assert_eq!(find_path(&unpinned), 1, "{unpinned}");
+}
+
+/// Moog's Structure Lib on a client: `getStructureSetJsons("minecraft")` walks the game's structure
+/// sets and reads each with `Files.readString`. The probe compares every one with the pinned client
+/// jar's own bytes, by a digest over name and text, and nothing is counted. Any other content or
+/// size member on them, and `readString` of any other entry, is counted once each: the names zip
+/// does not hold those bytes. Needs the client jar too (`DECAF_FABRIC_CLIENT_JAR`).
+#[test]
+fn a_client_reads_the_games_structure_sets_and_nothing_else() {
+    let Some(client) = std::env::var_os("DECAF_FABRIC_CLIENT_JAR").map(PathBuf::from) else {
+        eprintln!("skipped: needs DECAF_FABRIC_CLIENT_JAR");
+        return;
+    };
+    let Some(inputs) = inputs() else { return };
+    // The real jar's own files, as Java literals (names and texts are ASCII JSON).
+    let mut game = zip::ZipArchive::new(fs::File::open(&client).unwrap()).unwrap();
+    let mut expected = String::new();
+    let mut count = 0;
+    for i in 0..game.len() {
+        let mut entry = game.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name.starts_with("data/minecraft/worldgen/structure_set/") && name.ends_with(".json") {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+            assert!(text.is_ascii());
+            expected += &format!("        real.put({:?}, {text:?});\n", format!("/{name}"));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 21);
+    let work = tempfile::tempdir().unwrap();
+    for (case, body, member) in [
+        (
+            "sets",
+            r#"var read = new java.util.TreeMap<String, String>();
+        try (var files = Files.walk(sets)) {
+            for (Path file : files.filter(f -> f.toString().endsWith(".json")).toList()) {
+                read.put(file.toString(), Files.readString(file));
+            }
+        }
+        if (!read.equals(real)) throw new AssertionError(read);"#,
+            None,
+        ),
+        (
+            "other",
+            r#"Files.readString(game.findPath("version.json").get());"#,
+            Some("readString(Ljava/nio/file/Path;)Ljava/lang/String;"),
+        ),
+        (
+            "bytes",
+            r#"Files.readAllBytes(sets.resolve("villages.json"));"#,
+            Some("readAllBytes(Ljava/nio/file/Path;)[B"),
+        ),
+        (
+            "size",
+            r#"Files.size(sets.resolve("villages.json"));"#,
+            Some("size(Ljava/nio/file/Path;)J"),
+        ),
+        (
+            "folder",
+            r#"Files.readString(sets);"#,
+            Some("readString(Ljava/nio/file/Path;)Ljava/lang/String;"),
+        ),
+    ] {
+        let root = work.path().join(case);
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("SetsProbe.java"),
+            format!(
+                r#"package probe;
+import java.nio.file.Files;
+import java.nio.file.Path;
+public class SetsProbe implements net.fabricmc.api.ModInitializer {{
+    public void onInitialize() {{
+        try {{ run(); }} catch (java.io.IOException e) {{ throw new java.io.UncheckedIOException(e); }}
+    }}
+    static void run() throws java.io.IOException {{
+        var game = net.fabricmc.loader.api.FabricLoader.getInstance().getModContainer("minecraft").get();
+        Path sets = game.findPath("data/minecraft/worldgen/structure_set").get();
+        var real = new java.util.TreeMap<String, String>();
+{expected}        {body}
+    }}
+}}"#
+            ),
+        )
+        .unwrap();
+        let classes = root.join("classes");
+        javac(
+            &["-cp", inputs.loader.to_str().unwrap()],
+            &[root.join("SetsProbe.java")],
+            &classes,
+        );
+        let probe = root.join("sets-probe.jar");
+        fs::write(
+            &probe,
+            jar(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"sets_probe","version":"1.0.0","entrypoints":{"main":["probe.SetsProbe"]}}"#
+                        .to_vec(),
+                ),
+                (
+                    "probe/SetsProbe.class",
+                    fs::read(classes.join("probe/SetsProbe.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let report = launch_client(&inputs, &client, std::slice::from_ref(&probe));
+        assert_eq!(report["failed"], serde_json::json!([]), "{case}: {report}");
+        let files: BTreeMap<String, u64> = counted(&report)
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("java/nio/file/"))
+            .collect();
+        let expected = member
+            .map(|member| (format!("java/nio/file/Files#{member}"), 1))
+            .into_iter()
+            .collect();
+        assert_eq!(files, expected, "{case}: {report}");
+    }
 }

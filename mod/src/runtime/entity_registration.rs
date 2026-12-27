@@ -9,6 +9,7 @@
 //! also hands out (and frees): two holders' accessors with one id were one object, and a
 //! model's object could be born collected. A call that reaches the model without the
 //! allocator answers only what needs no new object.
+use crate::runtime::category_mixins::Added;
 use crate::runtime::jar_object::{self, Numbers};
 use crate::runtime::{MethodRef, NativeError, Value, expect_float, expect_int, expect_ref};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +119,40 @@ pub(crate) struct State {
     /// by `<class>.<NAME>`: one object for the run, numbered on first read. Collection roots
     /// ([`Self::root_texts`]): a static final field is never unreachable.
     constants: BTreeMap<String, Value>,
+    /// The `MobCategory` constants the launch's Mixins add after 26.3's
+    /// (`StdHost::extend_categories`). Empty without a proof.
+    added_categories: Vec<Added>,
+}
+
+impl State {
+    pub(crate) fn extend_categories(&mut self, added: &[Added]) {
+        self.added_categories = added.to_vec();
+    }
+
+    pub(crate) fn added_categories(&self) -> &[Added] {
+        &self.added_categories
+    }
+
+    fn added_category(&self, name: &str) -> Option<&Added> {
+        self.added_categories
+            .iter()
+            .find(|added| added.name == name)
+    }
+}
+
+/// `r` on a constant an enum Mixin adds. The capacity and the despawn distance are unanswered:
+/// the accepted Mixins hook the one and may write the other.
+fn added_category_call(added: &Added, r: &MethodRef) -> Option<Value> {
+    let text = |text: &str| Value::Ref(Some(text.to_owned()));
+    Some(match (r.name.as_str(), r.descriptor.as_str()) {
+        ("name" | "toString", "()Ljava/lang/String;") => text(&added.name),
+        ("getName" | "getSerializedName", "()Ljava/lang/String;") => text(&added.serialized),
+        ("getDebugAbbreviation", "()Ljava/lang/String;") => text(&added.abbreviation),
+        ("isFriendly", "()Z") => Value::Int(i32::from(added.friendly)),
+        ("isPersistent", "()Z") => Value::Int(i32::from(added.persistent)),
+        ("getNoDespawnDistance", "()I") => Value::Int(32),
+        _ => return None,
+    })
 }
 
 impl crate::runtime::StdHost {
@@ -301,13 +336,22 @@ pub(crate) fn category_constant(
     numbers: Option<&mut Numbers<'_>>,
     name: &str,
 ) -> Option<Result<Value, NativeError>> {
-    CATEGORIES.contains(&name).then_some(())?;
+    (CATEGORIES.contains(&name) || state.added_category(name).is_some()).then_some(())?;
     constant(state, numbers, MOB_CATEGORY, name)
 }
 
 /// The name of the `MobCategory` constant `value` is, if it is one this model made.
-fn category_name(state: &State, value: &Value) -> Option<&'static str> {
-    category_index(state, value).map(|index| CATEGORIES[index])
+fn category_name<'a>(state: &'a State, value: &Value) -> Option<&'a str> {
+    if let Some(index) = category_index(state, value) {
+        return Some(CATEGORIES[index]);
+    }
+    let added = state.added_categories.iter().find(|added| {
+        state
+            .constants
+            .get(&format!("{MOB_CATEGORY}.{}", added.name))
+            .is_some_and(|constant| constant == value)
+    })?;
+    Some(added.name.as_str())
 }
 
 /// Index in the vanilla inventory. Only a caller that proved the inventory
@@ -603,6 +647,9 @@ pub(crate) fn instance_call(
     }
     if marker == MOB_CATEGORY {
         let name = category_name(state, receiver)?;
+        if let Some(added) = state.added_category(name) {
+            return added_category_call(added, r).map(Ok);
+        }
         let (max, friendly, persistent, despawn) = match name {
             "MONSTER" => (70, false, false, 128),
             "CREATURE" => (10, true, true, 128),
@@ -1274,6 +1321,49 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn an_added_category_answers_only_what_no_mixin_can_change() {
+        let mut state = State::default();
+        let mut next = 0;
+        let mut numbers = Numbers::new(&mut next);
+        assert!(category_constant(&mut state, Some(&mut numbers), "GLARES").is_none());
+        state.extend_categories(&[Added {
+            name: "GLARES".into(),
+            serialized: "demo:glares".into(),
+            abbreviation: "GL".into(),
+            friendly: true,
+            persistent: false,
+        }]);
+        let mut constant = |state: &mut State, name: &str| {
+            category_constant(state, Some(&mut numbers), name).map(Result::unwrap)
+        };
+        let glares = constant(&mut state, "GLARES").unwrap();
+        assert_eq!(constant(&mut state, "GLARES"), Some(glares.clone()));
+        assert_ne!(constant(&mut state, "MISC"), Some(glares.clone()));
+        assert_eq!(constant(&mut state, "RASCALS"), None);
+        // Its position is not one in the vanilla inventory.
+        assert_eq!(category_index(&state, &glares), None);
+        let mut call = |name: &str, descriptor: &str| {
+            let r = MethodRef {
+                owner: MOB_CATEGORY.into(),
+                name: name.into(),
+                descriptor: descriptor.into(),
+            };
+            instance_call(&mut state, &r, &glares, &[], None).map(Result::unwrap)
+        };
+        let text = |text: &str| Some(Value::Ref(Some(text.into())));
+        const STRING: &str = "()Ljava/lang/String;";
+        assert_eq!(call("name", STRING), text("GLARES"));
+        assert_eq!(call("getName", STRING), text("demo:glares"));
+        assert_eq!(call("getSerializedName", STRING), text("demo:glares"));
+        assert_eq!(call("getDebugAbbreviation", STRING), text("GL"));
+        assert_eq!(call("isFriendly", "()Z"), Some(Value::Int(1)));
+        assert_eq!(call("isPersistent", "()Z"), Some(Value::Int(0)));
+        assert_eq!(call("getNoDespawnDistance", "()I"), Some(Value::Int(32)));
+        assert_eq!(call("getMaxInstancesPerChunk", "()I"), None);
+        assert_eq!(call("getDespawnDistance", "()I"), None);
     }
 
     #[test]

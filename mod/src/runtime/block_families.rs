@@ -107,11 +107,28 @@ impl StdHost {
     /// that nothing called `familyBuilder` since `<clinit>`: Fabric's data generation API makes it
     /// public for every mod.
     pub fn block_family(&self, block: &Value) -> Option<Value> {
-        let (id, field) = constant_id(block, "game/block/")?;
-        if !self.block_families_kept() || !self.family_key_kept(id) {
-            return None;
+        match self.family_lookup(block) {
+            Ok(value) => Some(value),
+            Err(reason) => {
+                // The caller still counts the unavailable method. Distinguish this failure
+                // from an exact null, without printing any unverified mod argument.
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    let key = constant_id(block, "game/block/").map_or("?", |(id, _)| id);
+                    eprintln!("decaf: BlockFamilies.getFamily declined for {key}: {reason}");
+                });
+                None
+            }
         }
-        Some(if families().contains_key(field) {
+    }
+
+    fn family_lookup(&self, block: &Value) -> Result<Value, &'static str> {
+        let (id, field) = constant_id(block, "game/block/").ok_or("not a vanilla block")?;
+        if !self.block_families_kept() {
+            return Err("unverified family classes");
+        }
+        self.check_family_key(id)?;
+        Ok(if families().contains_key(field) {
             crate::runtime::game_object::server_value(format!("{PREFIX}{id}"))
         } else {
             Value::Ref(None)
@@ -147,25 +164,27 @@ impl StdHost {
     /// Whether `MAP` finds the vanilla block `id` by identity: its class is one of [`KEY_CLASSES`],
     /// no Mixin gives it an `equals` or `hashCode`, and the run saw no other block registered as
     /// `id`.
-    fn family_key_kept(&self, id: &str) -> bool {
-        let Some(class) = crate::runtime::vanilla_blocks::block_class(id) else {
-            return false;
-        };
-        let none = |_: &str| false;
-        KEY_CLASSES.contains(&class)
-            && self.game_block_class_exact(id)
-            && self.observed_registry_entry(BLOCK, id).is_none()
-            && [
-                class,
-                BLOCK_CLASS,
-                "net/minecraft/world/level/block/state/BlockBehaviour",
-            ]
-            .iter()
-            .all(|owner| {
-                [("hashCode", "()I"), ("equals", "(Ljava/lang/Object;)Z")]
-                    .iter()
-                    .all(|(name, desc)| self.game_method_untouched(owner, name, desc, &none))
-            })
+    fn check_family_key(&self, id: &str) -> Result<(), &'static str> {
+        let class = crate::runtime::vanilla_blocks::block_class(id).ok_or("unknown class")?;
+        if !KEY_CLASSES.contains(&class) {
+            return Err("unsupported class");
+        }
+        if !self.game_block_class_exact(id) {
+            return Err("unverified Blocks field");
+        }
+        if self.observed_registry_entry(BLOCK, id).is_some() {
+            return Err("registered again");
+        }
+        for owner in [
+            class,
+            BLOCK_CLASS,
+            "net/minecraft/world/level/block/state/BlockBehaviour",
+        ] {
+            if !self.block_key_class_kept(owner) {
+                return Err("hashCode or equals unverified");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -315,6 +334,15 @@ QUARTZ_BRICKS";
             assert_eq!(host.block_family(&value), None, "{why}");
         }
 
+        assert_eq!(host.family_lookup(&own), Err("not a vanilla block"));
+        assert_eq!(
+            host.family_lookup(&block("STONE_STAIRS")),
+            Err("unsupported class")
+        );
+        assert_eq!(
+            host.family_lookup(&block("SMOOTH_STONE")),
+            Ok(Value::Ref(None))
+        );
         let family = host.block_family(&block("STONE")).unwrap();
         for variant in ["", "stairs", "VERTICAL_SLAB"] {
             assert_eq!(host.block_family_member(&family, variant), None);
@@ -397,6 +425,12 @@ QUARTZ_BRICKS";
                     [(format!("demo/{name}"), [target.to_owned()].into())].into();
                 let selection = Selection::build(&rows, vec![], &|class| classes.get(class));
                 let host = host(GameMixins::Selected(selection.into()));
+                let bases = [BLOCK_CLASS.to_owned(), BEHAVIOUR.to_owned()];
+                assert_eq!(
+                    host.keyed_by_identity(&bases),
+                    !matches!(name, "BlockHash" | "BlockEquals" | "BehaviourHash"),
+                    "{name}"
+                );
                 assert_eq!(answers_stone(&host), stone, "{name}");
                 assert_eq!(
                     host.block_family(&block("DEEPSLATE")).is_some(),
@@ -426,6 +460,11 @@ QUARTZ_BRICKS";
         }
         let mut late = host(GameMixins::Selected(Selection::default().into()));
         late.note_late_selection();
+        assert!(!late.keyed_by_identity(&[BLOCK_CLASS.to_owned()]));
+        assert_eq!(
+            late.family_lookup(&block("STONE")),
+            Err("unverified family classes")
+        );
         assert!(!answers_stone(&late));
     }
 }

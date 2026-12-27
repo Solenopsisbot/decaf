@@ -1907,6 +1907,9 @@ pub struct EventContext {
     pub break_creative: Option<bool>,
     /// Pose of the current body. A player can hold Shift without crouching.
     pub break_crouching: Option<bool>,
+    /// `Entity.entityTags()` of the current body (`facade_tags.rs`). An empty set was read;
+    /// `None` refuses the read (counted).
+    pub break_tags: Option<std::collections::BTreeSet<String>>,
     /// The `BlockPos` `destroyBlock` was given, when the hook knows the break ends a dig begun by
     /// an earlier packet ([`HostRef::dig_stop_pos`]). `BEFORE` and `CANCELED` of that break
     /// share it. `None` leaves the position's identity unknown.
@@ -2593,8 +2596,8 @@ impl StdHost {
     }
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
-    /// click's hands, a breaking player's game mode, an attacked item frame, or the players' shift
-    /// keys or visibility, so that
+    /// click's hands, a breaking player's game mode, pose or tags, an attacked item frame, or the
+    /// players' shift keys or visibility, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2603,6 +2606,7 @@ impl StdHost {
                 || crate::facade_held::holds_hands(firing)
                 || firing.context.break_creative.is_some()
                 || firing.context.break_crouching.is_some()
+                || firing.context.break_tags.is_some()
                 || firing.attacks_frame()
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_visibility.is_empty()
@@ -2655,15 +2659,17 @@ impl StdHost {
         {
             firing.frame_write = FrameWrite::Refused;
         }
+        // An entity, or its own set of tags, which a call may write.
         let entity = |value: &Value| {
-            crate::game_object::text(value)
-                .and_then(|text| facade(text))
-                .is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        Facade::Player(_) | Facade::OriginalPlayer(_) | Facade::Entity(_)
-                    )
-                })
+            crate::server_views::entity_tags(value)
+                || crate::game_object::text(value)
+                    .and_then(|text| facade(text))
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            Facade::Player(_) | Facade::OriginalPlayer(_) | Facade::Entity(_)
+                        )
+                    })
         };
         let stack = |value: &Value| {
             crate::game_object::text(value)
@@ -2957,6 +2963,17 @@ impl StdHost {
                 .is_some_and(|firing| firing.event == GameEvent::BlockBreakBefore)
         {
             let answer = self.breaking_player_fact(receiver, *uuid, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // The breaking player's scoreboard tags (`facade_tags.rs`).
+        if matches!(kind, Facade::Player(_))
+            && crate::facade_tags::is_read(r)
+            && self
+                .game_event
+                .as_deref()
+                .is_some_and(|firing| firing.event == GameEvent::BlockBreakBefore)
+        {
+            let answer = self.breaking_player_tags(receiver, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
         // Whether a listed player is invisible to another (`facade_visibility.rs`).

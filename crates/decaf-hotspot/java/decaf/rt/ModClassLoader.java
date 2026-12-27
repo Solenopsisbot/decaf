@@ -670,6 +670,11 @@ public class ModClassLoader extends URLClassLoader {
         inputs.kept(internal, gameFileHooks);
     }
 
+    /** Called only via JNI, after {@code LaunchAccess.extendEnum} and before any entrypoint. */
+    protected void gameExtended(String surface) {
+        inputs.extended(surface);
+    }
+
     /**
      * H7: Mixin selected a config a mod added late. {@code targets} replaces the kept
      * targets, and the rewrite cache is bypassed for the rest of the launch: its entries,
