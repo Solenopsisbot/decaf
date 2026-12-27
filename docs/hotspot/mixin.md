@@ -1665,7 +1665,7 @@ constant's names, abbreviation, two flags and fixed 32 from the Mixin's literals
 despawn distance stay counted, since the accepted Mixins hook the one and may write the other.
 
 This answers nothing else about the enum. The added interfaces still refuse
-([above](#observing-an-omitted-interface-on-hotspot)). Without the proof, in a VM without a private
+([above](#observing-an-omitted-interface-on-hotspot)), except ServerCore's (next section). Without the proof, in a VM without a private
 directory (`DECAF_ARCHIVE_MODE`, a reusable VM), or when a config plugin already loaded the enum, it keeps the eight
 vanilla constants, still without a count ([open items](#open-items)).
 
@@ -1673,6 +1673,28 @@ Stderr has one line about it when a Mixin is on the enum: `MobCategory has added
 `keeps its own constants: <reason>` with the first check that failed, or `added constants are not
 modelled: <reason>`. No line means that no Mixin is on the enum or that the proven ones add no constant.
 A launch with an enum Mixin there and no line ran a build without this step.
+
+### ServerCore's interface on `MobCategory`
+
+ServerCore reads its config by casting each constant to the `IMobCategory` its Mixin adds. A mod's
+`instanceof` and cast of a constant to it succeed, and three of its methods are answered
+(`hotspot_api/category_extension.rs`, `GameMixins.categoryExtended`).
+- The launch must surely apply the `MobCategoryMixin` of ServerCore 1.5.21. The only others allowed on
+  the enum are those of Carpet 26.3+v260915 and Friends & Foes 5.0.6. All three, and the interface, are
+  matched by SHA-256. Any other Mixin on the enum or the interface, one that may not apply, or a late
+  selection keeps every refusal. The shapes in the section above are not enough here.
+- `servercore$getOriginalCapacity` returns the capacity the constructor got. No listed Mixin changes it.
+- `servercore$modifySpawningConfig(entry)` calls the entry's three getters in the Mixin's order.
+  `servercore$modifyCapacity(factor)` calls nothing. The live world gets no store, so each one counts:
+  `decaf/MobCategory#<capacity not delivered>()V`, `<despawn distance not delivered>`,
+  `<spawn interval not delivered>` and `<capacity factor not delivered>`.
+- `getMaxInstancesPerChunk` and `getDespawnDistance` of a constant are counted from the first store that
+  may change them. Stores of the value 26.3 has, as ServerCore's default config makes, leave them.
+- Where Friends & Foes' Mixin applies but the enum lacks its constants, the mod's walk of `values()` is
+  too short. That counts `decaf/MobCategory#<added constants missing>()V` once.
+- The object stays the shim without the interface, as for WorldWeaver's on `PoiType`
+  ([bridge.md](bridge.md)). `servercore$getSpawnInterval`, reflection, `Class` queries, lambdas and
+  arrays of the interface keep the refusal they had.
 
 ### `Vec3`, `Util` and `UUIDUtil` Mixins that leave the entity builder alone
 
@@ -2029,8 +2051,7 @@ GlitchCore and Biomes O' Plenty need this: their mixins target their own classes
 - **Constants a Mixin adds to a game enum.** Only `MobCategory` has them, and only with
   [its proof](#mobcategory-mixins-that-leave-the-entity-builder-alone). `TweakSites` guards
   enumerations for a class tweaker's `extend-enum` rows only, so any other extended enum still answers
-  its vanilla constants without a count. ServerCore reads `MobCategory.values()` and casts each
-  constant to its own `IMobCategory`, which still refuses.
+  its vanilla constants without a count.
 - **Phase 2b.** Weave mixins into parent-loaded game libraries (Gson, LWJGL…), above.
 - **Newer MixinExtras.** A mod set that resolves a newer MixinExtras is refused today. Running it needs the
   selected copy on the parent class path, chosen before the JVM starts, which the shared-JVM embedded launch rules

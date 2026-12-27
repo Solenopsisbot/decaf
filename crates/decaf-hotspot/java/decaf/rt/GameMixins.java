@@ -199,6 +199,60 @@ public final class GameMixins {
         return poiType(value) && !Placeholders.isPlaceholder(tag) && Bridge.recordPoiTag(value, tag);
     }
 
+    /** The interface ServerCore's Mixin adds to {@code MobCategory} (docs/hotspot/mixin.md). */
+    public static final String CATEGORY_EXTENSION = "me/wesley1808/servercore/common/interfaces/IMobCategory";
+    private static final String CATEGORY = "net.minecraft.world.entity.MobCategory";
+    private static final String CATEGORY_MIXIN =
+            "me.wesley1808.servercore.mixin.features.dynamic.MobCategoryMixin";
+    /** {@link #categoryWrite}: the fields of the Mixin, as {@code bridge/mob_categories.rs} numbers them. */
+    public static final int CATEGORY_CAPACITY = 0, CATEGORY_DESPAWN = 1, CATEGORY_INTERVAL = 2;
+    private static final int CATEGORY_SCALE = 3;
+
+    /** The row of that Mixin, when {@code value} is a real {@code MobCategory}. */
+    private static Missing category(Object value) {
+        if (value == null || !value.getClass().getName().equals(CATEGORY)
+                || Placeholders.isPlaceholder(value)) return null;
+        var targets = index.byInterface.get(CATEGORY_EXTENSION);
+        Missing row = targets == null ? null : targets.get(CATEGORY);
+        return row != null && row.mixin.equals(CATEGORY_MIXIN) ? row : null;
+    }
+
+    /**
+     * Whether {@code value} has {@link #CATEGORY_EXTENSION} in the game: a constant of the enum, in
+     * a launch whose Mixins on it are the pinned files. The object is still the shim, so a rewritten
+     * cast leaves it uncast. False keeps the ordinary check, which refuses.
+     */
+    public static boolean categoryExtended(Object value) {
+        return category(value) != null && Bridge.categoryExtended(value);
+    }
+
+    /** {@code servercore$getOriginalCapacity()} on such a constant. */
+    public static int categoryCapacity(Object value) {
+        long capacity = Bridge.categoryCapacity(value);
+        if (capacity == Long.MIN_VALUE) throw unproved(value);
+        return (int) capacity;
+    }
+
+    /**
+     * One store of {@code servercore$modifySpawningConfig}. The live world does not get it: the
+     * bridge counts it, and stops answering a getter whose value it changes.
+     */
+    public static void categoryWrite(Object value, int stored, int field) {
+        if (!Bridge.recordCategoryWrite(value, field, stored)) throw unproved(value);
+    }
+
+    /** {@code servercore$modifyCapacity(factor)}, counted the same way. */
+    public static void categoryScale(Object value, double factor) {
+        if (!Bridge.recordCategoryWrite(value, CATEGORY_SCALE, factor)) throw unproved(value);
+    }
+
+    // The launch's evidence went away after categoryExtended was asked.
+    private static Refused unproved(Object value) {
+        Missing row = category(value);
+        return row != null ? row.refusal(CATEGORY_EXTENSION)
+                : new Refused("unwoven game interface: observation=" + CATEGORY_EXTENSION);
+    }
+
     public static boolean added(String iface) {
         return index.byInterface.containsKey(iface);
     }

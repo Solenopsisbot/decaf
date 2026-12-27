@@ -1051,6 +1051,8 @@ impl crate::StdHost {
                 (handle.key() == crate::client_surface::MINECRAFT
                     && self.client.phase != crate::client_surface::ClientPhase::Unstated)
                     || crate::client_surface::is_id_mapper_handle(handle.key())
+                    // `PackSource.BUILT_IN`, stored once by the interface's `<clinit>`.
+                    || handle.key() == "game/pack-source/BUILT_IN"
             }
             // Exact `public static final` game codec fields (`ByteBufCodecs.*`, `ItemStack.*`,
             // `UUIDUtil.*`, `BlockPos.*`, `Identifier.*`, etc.); excludes non-static `opaque_codec`

@@ -1,5 +1,6 @@
 //! Capture the input of a deferred food component. The 26.3 surface has a
-//! mutable FoodProperties.Builder with two primitive setters. The product is
+//! mutable FoodProperties.Builder with two primitive setters and the no-argument
+//! alwaysEdible, which only stores true and returns its receiver. The product is
 //! a different type, a record with saturation rather than saturationModifier.
 //! There is no arithmetic, default, getter or equality model here. A build
 //! still counts and answers its ordinary #705 placeholder. Only a store into
@@ -9,11 +10,17 @@ use super::*;
 
 const BUILDER: &str = "net/minecraft/world/food/FoodProperties$Builder";
 const BUILD: &str = "()Lnet/minecraft/world/food/FoodProperties;";
+const ALWAYS_EDIBLE: &str = "()Lnet/minecraft/world/food/FoodProperties$Builder;";
 const STORE: &str =
     "(Lnet/minecraft/world/food/FoodProperties;)Lnet/minecraft/world/item/Item$Properties;";
 const SETTING: &str = "foodBuilderInputs";
+const COMPONENT: &str = "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;";
+const CONSUMABLE_TYPE: &str = "game/data-component-type/minecraft:consumable";
+const FOOD_TYPE: &str = "game/data-component-type/minecraft:food";
 const BOTH: &str = "(Lnet/minecraft/world/food/FoodProperties;Lnet/minecraft/world/item/component/Consumable;)Lnet/minecraft/world/item/Item$Properties;";
 pub(crate) const CONSUMABLE_BUILDER: &str = "net/minecraft/world/item/component/Consumable$Builder";
+const CONSUMABLES: &str = "net/minecraft/world/item/component/Consumables";
+const CONSUME_SECONDS: &str = "(F)Lnet/minecraft/world/item/component/Consumable$Builder;";
 const CONSUMABLE_BUILD: &str = "()Lnet/minecraft/world/item/component/Consumable;";
 const ON_CONSUME: &str = "(Lnet/minecraft/world/item/consume_effects/ConsumeEffect;)Lnet/minecraft/world/item/component/Consumable$Builder;";
 const MOB: &str = "net/minecraft/world/effect/MobEffectInstance";
@@ -34,9 +41,23 @@ struct Inputs {
     origin: u64,
     nutrition: Option<i32>,
     modifier: Option<u32>,
+    // The call was made. False only means it was not seen, never a field value.
+    always_edible: bool,
     // Primitive provenance can be lost on the way through the JVM. Such
     // inputs can still be recorded as writes, never as known numbers.
     uncertain: bool,
+}
+
+impl Inputs {
+    /// Both numbers, or alwaysEdible alone (Farmer's Delight apple cider).
+    /// One number without the other, or an untouched builder, stays unsupported.
+    fn buildable(&self) -> bool {
+        match (self.nutrition, self.modifier) {
+            (Some(_), Some(_)) => true,
+            (None, None) => self.always_edible,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -48,7 +69,7 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Copy, Debug)]
 enum Product {
     Food(Inputs),
-    Consumable(Effect),
+    Consumable(Consumable),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +77,8 @@ struct Mob {
     id: &'static str,
     duration: i32,
     amplifier: i32,
+    // ambient and visible, for the constructor that takes them.
+    flags: Option<(bool, bool)>,
     uncertain: bool,
 }
 
@@ -65,11 +88,77 @@ struct Effect {
     probability: u32,
 }
 
+/// The calls made on one `Consumables` factory builder, never the record's
+/// fields. A default the factory set is only known by the factory's name.
+#[derive(Clone, Copy, Debug)]
+struct Consumable {
+    factory: &'static str,
+    // The float's bits, and whether its provenance is uncertain.
+    seconds: Option<(u32, bool)>,
+    effect: Option<Applied>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Applied {
+    Status(Effect),
+    // The builder holds the mod's object. Nothing here can say what it does,
+    // so the onConsume call that supplied it was counted.
+    Opaque,
+}
+
+impl Consumable {
+    /// The diagnostic text of the calls.
+    fn text(&self) -> String {
+        let mut text = self.factory.to_owned();
+        match self.seconds {
+            Some((_, true)) => text.push_str(".consumeSeconds=?"),
+            Some((bits, false)) => text.push_str(&format!(".consumeSeconds=0x{bits:08x}")),
+            None => {}
+        }
+        match self.effect {
+            Some(Applied::Status(Effect { mob, probability })) => {
+                text.push_str(&format!(".onConsume={},", mob.id));
+                if mob.uncertain {
+                    text.push_str("duration=?,amplifier=?,probability=?");
+                } else {
+                    text.push_str(&format!(
+                        "duration={},amplifier={},probability=0x{probability:08x}",
+                        mob.duration, mob.amplifier
+                    ));
+                }
+                match mob.flags {
+                    Some(_) if mob.uncertain => text.push_str(",ambient=?,visible=?"),
+                    Some((ambient, visible)) => {
+                        text.push_str(&format!(",ambient={ambient},visible={visible}"));
+                    }
+                    None => {}
+                }
+            }
+            Some(Applied::Opaque) => text.push_str(".onConsume=?"),
+            None => {}
+        }
+        text
+    }
+}
+
+/// The part of a recorded [`SETTING`] that `food` wrote, without the consumable
+/// a later `component(CONSUMABLE, ..)` replaces.
+fn food_part(text: &str) -> Option<&str> {
+    text.starts_with("nutrition=").then(|| {
+        text.find(",default")
+            .or_else(|| text.find(",DEFAULT_"))
+            .map_or(text, |end| &text[..end])
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Instance(Mob),
     Application(Effect),
-    Consumer(Option<Effect>),
+    // A status effect application whose constructor ran with an instance this
+    // trace did not capture.
+    Opaque,
+    Consumer(Consumable),
 }
 
 impl State {
@@ -136,10 +225,16 @@ impl StdHost {
             return None;
         }
         if r.owner == ITEM_PROPERTIES_CLASS {
-            if r.name == "attributes" {
-                return self.store_armor_attributes(r, receiver, args);
+            // The ordinary call counts a setter a selected Mixin may change,
+            // and drops the builder's record.
+            if !self.game_builder_exact(r) {
+                return None;
             }
-            return self.store_food_inputs(r, receiver, args);
+            return match r.name.as_str() {
+                "attributes" => self.store_armor_attributes(r, receiver, args),
+                "component" => self.store_component(r, receiver, args),
+                _ => self.store_food_inputs(r, receiver, args),
+            };
         }
         if r.owner == CONSUMABLE_BUILDER {
             return self.consume_step(r, receiver, handle, args);
@@ -151,6 +246,12 @@ impl StdHost {
             return None;
         }
         let marker = handle.key();
+        // Setter identity and the stored inputs require the vanilla builder. A
+        // newly unknown selection also invalidates a previously observed chain.
+        if !self.game_class_untargeted(BUILDER) {
+            self.food_inputs.builders.remove(marker);
+            return None;
+        }
         if matches!(
             (r.name.as_str(), r.descriptor.as_str(), args),
             ("<init>", "()V", [])
@@ -185,6 +286,7 @@ impl StdHost {
                 [Value::Int(n)],
             ) if (1..=20).contains(n) => {
                 inputs.nutrition = Some(*n);
+                inputs.uncertain |= self.counted_numeric_answered;
             }
             (
                 "saturationModifier",
@@ -192,8 +294,11 @@ impl StdHost {
                 [Value::Float(m)],
             ) if (0.0..=1.0).contains(m) && !m.is_sign_negative() && *m == f64::from(*m as f32) => {
                 inputs.modifier = Some((*m as f32).to_bits());
+                inputs.uncertain |= self.counted_numeric_answered;
             }
-            ("build", BUILD, []) if inputs.nutrition.is_some() && inputs.modifier.is_some() => {
+            // No operand, so no numeric provenance to lose.
+            ("alwaysEdible", ALWAYS_EDIBLE, []) => inputs.always_edible = true,
+            ("build", BUILD, []) if inputs.buildable() => {
                 let product = Product::Food(*inputs);
                 return Some(self.capture_product(r, receiver, product));
             }
@@ -204,7 +309,6 @@ impl StdHost {
                 return None;
             }
         }
-        inputs.uncertain |= self.counted_numeric_answered;
         self.record(r, Some(receiver), args);
         Some(Ok(receiver.clone()))
     }
@@ -232,9 +336,13 @@ impl StdHost {
         self.emit_unknown_value_markers
             && !self.strict_unknown_host_calls
             && self.food_inputs.len() < property_builder_row_cap()
-            && r.owner == "net/minecraft/world/item/component/Consumables"
-            && r.name == "defaultFood"
+            && r.owner == CONSUMABLES
+            && matches!(r.name.as_str(), "defaultFood" | "defaultDrink")
             && r.descriptor == "()Lnet/minecraft/world/item/component/Consumable$Builder;"
+            // The factory runs the builder's own setters. HotSpot applies no
+            // game Mixin to either class, so any one leaves the call counted.
+            && self.game_class_untargeted(CONSUMABLES)
+            && self.game_class_untargeted(CONSUMABLE_BUILDER)
     }
 
     pub(crate) fn open_default_food(&mut self, r: &MethodRef, builder: Value) -> Option<Value> {
@@ -248,10 +356,20 @@ impl StdHost {
         {
             return None;
         }
+        let consumable = Consumable {
+            factory: if r.name == "defaultDrink" {
+                "defaultDrink"
+            } else {
+                "defaultFood"
+            },
+            seconds: None,
+            effect: None,
+        };
         self.record(r, None, &[]);
-        self.food_inputs
-            .effects
-            .insert(h.key().to_owned(), (h.origin(), Stage::Consumer(None)));
+        self.food_inputs.effects.insert(
+            h.key().to_owned(),
+            (h.origin(), Stage::Consumer(consumable)),
+        );
         Some(builder)
     }
 
@@ -292,9 +410,22 @@ impl StdHost {
         let stage = match (r.owner.as_str(), r.descriptor.as_str(), args) {
             (
                 MOB,
-                "(Lnet/minecraft/core/Holder;II)V",
-                [holder, Value::Int(duration), Value::Int(amplifier)],
+                descriptor,
+                [
+                    holder,
+                    Value::Int(duration),
+                    Value::Int(amplifier),
+                    flags @ ..,
+                ],
             ) if *duration > 0 && (0..=255).contains(amplifier) => {
+                let flags = match (descriptor, flags) {
+                    ("(Lnet/minecraft/core/Holder;II)V", []) => None,
+                    (
+                        "(Lnet/minecraft/core/Holder;IIZZ)V",
+                        [Value::Int(ambient @ (0 | 1)), Value::Int(visible @ (0 | 1))],
+                    ) => Some((*ambient == 1, *visible == 1)),
+                    _ => return None,
+                };
                 let id = host_registry_holder::registered_id(holder)?;
                 let &(name, id, _) = vanilla_holders_table::MOB_EFFECT_FIELDS
                     .iter()
@@ -311,22 +442,38 @@ impl StdHost {
                     id,
                     duration: *duration,
                     amplifier: *amplifier,
+                    flags,
                     uncertain: self.counted_numeric_answered,
                 })
             }
-            (
-                APPLY,
-                "(Lnet/minecraft/world/effect/MobEffectInstance;F)V",
-                [Value::Host(instance), Value::Float(p)],
-            ) if (0.0..=1.0).contains(p) && !p.is_sign_negative() && *p == f64::from(*p as f32) => {
-                let Stage::Instance(mut mob) = self.food_inputs.stage(instance, MOB)? else {
-                    return None;
+            (APPLY, descriptor, [Value::Host(instance), probability @ ..])
+                if instance.kind() == HostKind::JarObject && instance.class() == Some(MOB) =>
+            {
+                let probability = match (descriptor, probability) {
+                    ("(Lnet/minecraft/world/effect/MobEffectInstance;F)V", [Value::Float(p)])
+                        if (0.0..=1.0).contains(p)
+                            && !p.is_sign_negative()
+                            && *p == f64::from(*p as f32) =>
+                    {
+                        *p as f32
+                    }
+                    // 26.3 offsets 0-3: this(effect, 1.0F).
+                    ("(Lnet/minecraft/world/effect/MobEffectInstance;)V", [])
+                        if self.game_class_untargeted(APPLY) =>
+                    {
+                        1.0
+                    }
+                    _ => return None,
                 };
-                mob.uncertain |= self.counted_numeric_answered;
-                Stage::Application(Effect {
-                    mob,
-                    probability: (*p as f32).to_bits(),
-                })
+                if let Some(Stage::Instance(mut mob)) = self.food_inputs.stage(instance, MOB) {
+                    mob.uncertain |= self.counted_numeric_answered;
+                    Stage::Application(Effect {
+                        mob,
+                        probability: probability.to_bits(),
+                    })
+                } else {
+                    Stage::Opaque
+                }
             }
             _ => return None,
         };
@@ -348,31 +495,68 @@ impl StdHost {
         h: &HostRef,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
-        let Stage::Consumer(current) = self.food_inputs.stage(h, CONSUMABLE_BUILDER)? else {
+        let Stage::Consumer(mut consumable) = self.food_inputs.stage(h, CONSUMABLE_BUILDER)? else {
             return None;
         };
-        match (r.name.as_str(), r.descriptor.as_str(), current, args) {
-            ("onConsume", ON_CONSUME, None, [Value::Host(application)]) => {
-                let Some(Stage::Application(effect)) = self.food_inputs.stage(application, APPLY)
-                else {
-                    self.food_inputs.forget(h.key());
-                    return None;
-                };
-                self.food_inputs.effects.insert(
-                    h.key().to_owned(),
-                    (h.origin(), Stage::Consumer(Some(effect))),
-                );
-                self.record(r, Some(receiver), args);
-                Some(Ok(receiver.clone()))
+        // A selection that changed since the factory answered proves nothing.
+        if !self.game_class_untargeted(CONSUMABLE_BUILDER) {
+            self.food_inputs.forget(h.key());
+            return None;
+        }
+        let mut undelivered = false;
+        match (r.name.as_str(), r.descriptor.as_str(), args) {
+            // 26.3 offsets 0-6: a store into the field, then `return this`.
+            ("consumeSeconds", CONSUME_SECONDS, [Value::Float(seconds)])
+                if seconds.is_finite()
+                    && !seconds.is_sign_negative()
+                    && *seconds == f64::from(*seconds as f32) =>
+            {
+                consumable.seconds =
+                    Some(((*seconds as f32).to_bits(), self.counted_numeric_answered));
             }
-            ("build", CONSUMABLE_BUILD, Some(effect), []) => {
-                Some(self.capture_product(r, receiver, Product::Consumable(effect)))
+            // 26.3 offsets 0-12: ArrayList.add of the operand, then `return
+            // this`. The receiver is the answer whatever the effect is.
+            ("onConsume", ON_CONSUME, [Value::Host(effect)])
+                if consumable.effect.is_none() && effect.kind() == HostKind::JarObject =>
+            {
+                let applied = match self.food_inputs.stage(effect, APPLY) {
+                    Some(Stage::Application(effect)) => Applied::Status(effect),
+                    Some(Stage::Opaque) => Applied::Opaque,
+                    // The mod's own ConsumeEffect. A game class here is one
+                    // whose constructor this trace never saw.
+                    _ if effect
+                        .class()
+                        .is_some_and(|class| !class.starts_with("net/minecraft/")) =>
+                    {
+                        Applied::Opaque
+                    }
+                    _ => {
+                        self.food_inputs.forget(h.key());
+                        return None;
+                    }
+                };
+                undelivered = matches!(applied, Applied::Opaque);
+                consumable.effect = Some(applied);
+            }
+            ("build", CONSUMABLE_BUILD, [])
+                if consumable.seconds.is_some() || consumable.effect.is_some() =>
+            {
+                return Some(self.capture_product(r, receiver, Product::Consumable(consumable)));
             }
             _ => {
                 self.food_inputs.forget(h.key());
-                None
+                return None;
             }
         }
+        self.food_inputs.effects.insert(
+            h.key().to_owned(),
+            (h.origin(), Stage::Consumer(consumable)),
+        );
+        self.record(r, Some(receiver), args);
+        if undelivered && let Err(error) = self.unknown_host_call(r) {
+            return Some(Err(error));
+        }
+        Some(Ok(receiver.clone()))
     }
 
     fn food_product(&self, value: &Value, owner: &str, descriptor: &str) -> Option<Product> {
@@ -429,15 +613,15 @@ impl StdHost {
         receiver: &Value,
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
-        let (food, effect) = match (r.descriptor.as_str(), args) {
+        let (food, consumable) = match (r.descriptor.as_str(), args) {
             (STORE, [food]) => (food, None),
             (BOTH, [food, consumable]) => {
-                let Product::Consumable(effect) =
+                let Product::Consumable(consumable) =
                     self.food_product(consumable, CONSUMABLE_BUILDER, CONSUMABLE_BUILD)?
                 else {
                     return None;
                 };
-                (food, Some(effect))
+                (food, Some(consumable))
             }
             _ => return None,
         };
@@ -451,37 +635,114 @@ impl StdHost {
         {
             return None;
         }
+        // Diagnostic input only, excluded from item_declaration_properties.
+        // The existing FOOD omission still counts at registration.
+        let mut supplied = match (inputs.nutrition, inputs.modifier) {
+            (Some(_), Some(_)) if inputs.uncertain => "nutrition=?,saturationModifier=?".to_owned(),
+            (Some(n), Some(m)) => format!("nutrition={n},saturationModifier=0x{m:08x}"),
+            // Setters the mod never called, not a claim about the record's values.
+            (None, None) => "nutrition=unset,saturationModifier=unset".to_owned(),
+            _ => return None,
+        };
+        if inputs.always_edible {
+            supplied.push_str(",alwaysEdible=true");
+        }
+        if let Some(consumable) = consumable {
+            supplied.push(',');
+            supplied.push_str(&consumable.text());
+        }
+        self.write_inputs(r, receiver, args, supplied)
+    }
+
+    /// `component(FOOD or CONSUMABLE, ..)`. One this trace cannot follow
+    /// replaces what an earlier setter supplied, so that is dropped.
+    fn store_component(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let kind = args.first().and_then(game_object::handle_key)?;
+        if !matches!(kind, CONSUMABLE_TYPE | FOOD_TYPE) {
+            return None;
+        }
+        let answer = self.store_consumable(r, receiver, args);
+        if answer.is_none()
+            && let Some(marker) = jar_object::object_key(receiver)
+            && let Some(row) = builder_row_mut(&mut self.item_property_builders, marker)
+        {
+            row.remove(SETTING);
+        }
+        answer
+    }
+
+    // 26.3 Item.Properties.component only passes both operands to
+    // Initializer.add, which captures them for a later run. The build or the
+    // static read that produced the value was counted, and the FOOD omission
+    // counts again at registration.
+    fn store_consumable(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<Result<Value, NativeError>> {
+        let [kind, value] = args else { return None };
+        if r.descriptor != COMPONENT || game_object::handle_key(kind) != Some(CONSUMABLE_TYPE) {
+            return None;
+        }
+        let supplied = match self.food_product(value, CONSUMABLE_BUILDER, CONSUMABLE_BUILD) {
+            Some(Product::Consumable(consumable)) => consumable.text(),
+            _ => self.counted_default_consumable(value)?.to_owned(),
+        };
+        let marker = jar_object::object_key(receiver)?;
+        if self.constructed_items.contains(marker)
+            || item_setter_effect(&self.tool_material, &r.name, &r.descriptor, args)
+                != SetterEffect::none()
+            || item_setter_uncarried(&r.name, &r.descriptor, args) != uncarried::FOOD
+        {
+            return None;
+        }
+        let food = self
+            .item_property_builders
+            .get(marker)?
+            .get(SETTING)
+            .and_then(|text| food_part(text));
+        let supplied = match food {
+            Some(food) => format!("{food},{supplied}"),
+            None => supplied,
+        };
+        self.write_inputs(r, receiver, args, supplied)
+    }
+
+    /// The counted placeholder of `Consumables.DEFAULT_FOOD` or `DEFAULT_DRINK`,
+    /// by the field's name. Its contents stay unread.
+    fn counted_default_consumable(&self, value: &Value) -> Option<&'static str> {
+        let source = unknown_value_call(value)?;
+        if source.owner != CONSUMABLES
+            || source.descriptor != "Lnet/minecraft/world/item/component/Consumable;"
+            || self.counted_unknown_method_calls(&source) == 0
+        {
+            return None;
+        }
+        ["DEFAULT_FOOD", "DEFAULT_DRINK"]
+            .into_iter()
+            .find(|name| source.name == *name)
+    }
+
+    /// Record `supplied` on the item builder, with the omission it stands for.
+    fn write_inputs(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+        supplied: String,
+    ) -> Option<Result<Value, NativeError>> {
         let marker = jar_object::object_key(receiver)?;
         let row = self.item_property_builders.get(marker)?;
         if !row.contains_key(SETTING)
             && row.iter().count() >= builder_settings::MAX_BUILDER_PROPERTIES
         {
             return None;
-        }
-        // Diagnostic input only, excluded from item_declaration_properties.
-        // The existing FOOD omission still counts at registration.
-        let mut supplied = if inputs.uncertain {
-            "nutrition=?,saturationModifier=?".to_owned()
-        } else {
-            format!(
-                "nutrition={},saturationModifier=0x{:08x}",
-                inputs.nutrition?, inputs.modifier?
-            )
-        };
-        if let Some(effect) = effect {
-            use std::fmt::Write as _;
-            let mob = effect.mob;
-            write!(supplied, ",defaultFood.onConsume={},", mob.id).ok()?;
-            if mob.uncertain {
-                supplied.push_str("duration=?,amplifier=?,probability=?");
-            } else {
-                write!(
-                    supplied,
-                    "duration={},amplifier={},probability=0x{:08x}",
-                    mob.duration, mob.amplifier, effect.probability
-                )
-                .ok()?;
-            }
         }
         let effect = SetterEffect::Writes {
             writes: vec![(SETTING.into(), supplied)],
@@ -513,6 +774,7 @@ mod tests {
             "build" => BUILD.to_owned(),
             "nutrition" => format!("(I)L{BUILDER};"),
             "saturationModifier" => format!("(F)L{BUILDER};"),
+            "alwaysEdible" => ALWAYS_EDIBLE.to_owned(),
             _ => unreachable!(),
         };
         host.capture_food_call(&member(BUILDER, name, &descriptor), builder, args)
@@ -622,6 +884,107 @@ mod tests {
                 .iter()
                 .any(|(key, n)| key.contains("cannot carry minecraft:food") && *n == 1)
         );
+    }
+
+    #[test]
+    fn always_edible_build_without_numbers_stays_counted_and_opaque() {
+        let (mut host, _, item) = chain();
+        // An earlier counted number must not taint a call that takes none.
+        host.counted_numeric_answered = true;
+        let builder = jar_object::handle(format!("{BUILDER}#05"));
+        call(&mut host, &builder, "<init>", &[]);
+        let before = host.unknown_host_call_count();
+        let alias = call(&mut host, &builder, "alwaysEdible", &[]);
+        assert_eq!(alias, builder);
+        assert_eq!(host.unknown_host_call_count(), before);
+        let food = call(&mut host, &alias, "build", &[]);
+        let source = member(BUILDER, "build", BUILD);
+        assert_eq!(unknown_value_call(&food), Some(source.clone()));
+        assert_eq!(host.counted_unknown_method_calls(&source), 1);
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        let store = member(ITEM_PROPERTIES_CLASS, "food", STORE);
+        let result = host.capture_food_call(&store, &item, std::slice::from_ref(&food));
+        assert_eq!(result.unwrap().unwrap(), item);
+        let row = &host.item_property_builders[jar_object::object_key(&item).unwrap()];
+        assert_eq!(
+            row.get(SETTING).unwrap(),
+            "nutrition=unset,saturationModifier=unset,alwaysEdible=true"
+        );
+        assert_eq!(row.uncarried(), uncarried::FOOD);
+        assert!(item_declaration_properties(row).is_empty());
+        for (name, descriptor) in [
+            ("nutrition", "()I"),
+            ("saturation", "()F"),
+            ("canAlwaysEat", "()Z"),
+        ] {
+            let getter = member("net/minecraft/world/food/FoodProperties", name, descriptor);
+            assert!(matches!(
+                host.invoke_instance(&getter, &food, &[]),
+                Err(NativeError::UnknownValueUsed { call }) if call == source
+            ));
+        }
+    }
+
+    #[test]
+    fn always_edible_is_kept_per_build_beside_the_numbers() {
+        let (mut host, builder, item) = chain();
+        let plain = call(&mut host, &builder, "build", &[]);
+        call(&mut host, &builder, "alwaysEdible", &[]);
+        let edible = call(&mut host, &builder, "build", &[]);
+        let store = member(ITEM_PROPERTIES_CLASS, "food", STORE);
+        let marker = jar_object::object_key(&item).unwrap();
+        for (food, suffix) in [(edible, ",alwaysEdible=true"), (plain, "")] {
+            host.capture_food_call(&store, &item, &[food])
+                .unwrap()
+                .unwrap();
+            let expected = format!("nutrition=3,saturationModifier=0x3e99999a{suffix}");
+            assert_eq!(
+                host.item_property_builders[marker].get(SETTING),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn always_edible_needs_its_exact_call_and_a_complete_builder() {
+        let build = member(BUILDER, "build", BUILD);
+        let edible = member(BUILDER, "alwaysEdible", ALWAYS_EDIBLE);
+        let fresh = |setters: &[(&str, Value)]| {
+            let (mut host, _, _) = chain();
+            let builder = jar_object::handle(format!("{BUILDER}#05"));
+            call(&mut host, &builder, "<init>", &[]);
+            for (name, value) in setters {
+                call(&mut host, &builder, name, std::slice::from_ref(value));
+            }
+            (host, builder)
+        };
+        // No setter at all, then one number without the other.
+        let (mut host, builder) = fresh(&[]);
+        assert!(host.capture_food_call(&build, &builder, &[]).is_none());
+        for setter in [
+            ("nutrition", Value::Int(3)),
+            ("saturationModifier", Value::Float(0.5)),
+        ] {
+            let (mut host, builder) = fresh(&[setter]);
+            call(&mut host, &builder, "alwaysEdible", &[]);
+            assert!(host.capture_food_call(&build, &builder, &[]).is_none());
+            assert!(host.capture_food_call(&edible, &builder, &[]).is_none());
+        }
+        // A different descriptor or operand drops the inputs.
+        let other = member(BUILDER, "alwaysEdible", "()V");
+        for (r, args) in [(&other, vec![]), (&edible, vec![Value::Int(1)])] {
+            let (mut host, builder) = fresh(&[]);
+            assert!(host.capture_food_call(r, &builder, &args).is_none());
+            assert!(host.capture_food_call(&edible, &builder, &[]).is_none());
+        }
+        // An unseen constructor, a rebuilt handle and strict mode are refused.
+        let (mut host, builder) = fresh(&[]);
+        let unseen = jar_object::handle(format!("{BUILDER}#06"));
+        assert!(host.capture_food_call(&edible, &unseen, &[]).is_none());
+        let rebuilt = jar_object::handle(format!("{BUILDER}#05"));
+        assert!(host.capture_food_call(&edible, &rebuilt, &[]).is_none());
+        host.set_strict_unknown_host_calls(true);
+        assert!(host.capture_food_call(&edible, &builder, &[]).is_none());
     }
 
     #[test]
@@ -805,5 +1168,312 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn factory(host: &mut StdHost, name: &str, key: &str) -> Value {
+        let create = member(CONSUMABLES, name, &format!("()L{CONSUMABLE_BUILDER};"));
+        host.open_default_food(
+            &create,
+            jar_object::handle(format!("{CONSUMABLE_BUILDER}#{key}")),
+        )
+        .unwrap()
+    }
+
+    fn consume(host: &mut StdHost, builder: &Value, name: &str, args: &[Value]) -> Option<Value> {
+        let descriptor = match name {
+            "consumeSeconds" => CONSUME_SECONDS,
+            "onConsume" => ON_CONSUME,
+            "build" => CONSUMABLE_BUILD,
+            _ => unreachable!(),
+        };
+        host.capture_food_call(&member(CONSUMABLE_BUILDER, name, descriptor), builder, args)
+            .map(Result::unwrap)
+    }
+
+    fn component(host: &mut StdHost, item: &Value, kind: &str, value: Value) -> Option<Value> {
+        let kind = game_object::server_value(format!("game/data-component-type/{kind}"));
+        host.capture_food_call(
+            &member(ITEM_PROPERTIES_CLASS, "component", COMPONENT),
+            item,
+            &[kind, value],
+        )
+        .map(Result::unwrap)
+    }
+
+    fn setting(host: &StdHost, item: &Value) -> Option<String> {
+        host.item_property_builders[jar_object::object_key(item).unwrap()]
+            .get(SETTING)
+            .cloned()
+    }
+
+    fn poison() -> Value {
+        vanilla_holders::static_field(&member(
+            "net/minecraft/world/effect/MobEffects",
+            "POISON",
+            "Lnet/minecraft/core/Holder;",
+        ))
+        .unwrap()
+    }
+
+    fn construct(
+        host: &mut StdHost,
+        class: &str,
+        key: &str,
+        args: &str,
+        values: &[Value],
+    ) -> Value {
+        let object = jar_object::handle(format!("{class}#{key}"));
+        host.capture_food_call(
+            &member(class, "<init>", &format!("({args})V")),
+            &object,
+            values,
+        )
+        .unwrap()
+        .unwrap();
+        object
+    }
+
+    #[test]
+    fn consume_seconds_is_recorded_and_its_build_stays_counted_and_opaque() {
+        let (mut host, builder, item) = chain();
+        let consumer = factory(&mut host, "defaultFood", "9");
+        let before = host.unknown_host_call_count();
+        for seconds in [2.4_f32, 0.8] {
+            let answer = consume(
+                &mut host,
+                &consumer,
+                "consumeSeconds",
+                &[Value::Float(seconds.into())],
+            );
+            assert_eq!(answer.as_ref(), Some(&consumer));
+        }
+        assert_eq!(host.unknown_host_call_count(), before);
+        let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+        let source = member(CONSUMABLE_BUILDER, "build", CONSUMABLE_BUILD);
+        assert_eq!(unknown_value_call(&built), Some(source.clone()));
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        let getter = member(
+            "net/minecraft/world/item/component/Consumable",
+            "consumeSeconds",
+            "()F",
+        );
+        assert!(matches!(
+            host.invoke_instance(&getter, &built, &[]),
+            Err(NativeError::UnknownValueUsed { call }) if call == source
+        ));
+
+        // The store keeps the food beside it, and a later food replaces both.
+        let text = "defaultFood.consumeSeconds=0x3f4ccccd";
+        assert_eq!(
+            component(&mut host, &item, "minecraft:consumable", built.clone()).as_ref(),
+            Some(&item)
+        );
+        assert_eq!(setting(&host, &item).as_deref(), Some(text));
+        let food = call(&mut host, &builder, "build", &[]);
+        let store = member(ITEM_PROPERTIES_CLASS, "food", STORE);
+        host.capture_food_call(&store, &item, &[food])
+            .unwrap()
+            .unwrap();
+        let plain = "nutrition=3,saturationModifier=0x3e99999a";
+        assert_eq!(setting(&host, &item).as_deref(), Some(plain));
+        for _ in 0..2 {
+            component(&mut host, &item, "minecraft:consumable", built.clone()).unwrap();
+            assert_eq!(setting(&host, &item), Some(format!("{plain},{text}")));
+        }
+        let row = &host.item_property_builders[jar_object::object_key(&item).unwrap()];
+        assert_eq!(row.uncarried(), uncarried::FOOD);
+        assert!(item_declaration_properties(row).is_empty());
+    }
+
+    #[test]
+    fn a_drink_with_an_unmodelled_effect_counts_the_effect_it_does_not_deliver() {
+        let (mut host, _, item) = chain();
+        let consumer = factory(&mut host, "defaultDrink", "9");
+        let append = member(CONSUMABLE_BUILDER, "onConsume", ON_CONSUME);
+        let effect = jar_object::handle("demo/HealConsumeEffect#04".into());
+        let before = host.unknown_host_call_count();
+        assert_eq!(
+            consume(
+                &mut host,
+                &consumer,
+                "onConsume",
+                std::slice::from_ref(&effect)
+            )
+            .as_ref(),
+            Some(&consumer)
+        );
+        assert_eq!(host.counted_unknown_method_calls(&append), 1);
+        assert_eq!(host.unknown_host_call_count(), before + 1);
+        let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+        component(&mut host, &item, "minecraft:consumable", built).unwrap();
+        assert_eq!(
+            setting(&host, &item).as_deref(),
+            Some("defaultDrink.onConsume=?")
+        );
+        // One effect only. A second drops the builder, as it did before.
+        assert!(consume(&mut host, &consumer, "onConsume", &[effect]).is_none());
+        assert!(consume(&mut host, &consumer, "build", &[]).is_none());
+    }
+
+    #[test]
+    fn status_effect_constructors_record_only_what_they_were_given() {
+        let (mut host, _, item) = chain();
+        let holder = "Lnet/minecraft/core/Holder;";
+        let given = [Value::Int(400), Value::Int(0)];
+        let flags = [Value::Int(0), Value::Int(1)];
+        let known: Vec<_> = [poison()].into_iter().chain(given).collect();
+        let plain = construct(&mut host, MOB, "010", &format!("{holder}II"), &known);
+        let known: Vec<_> = known.into_iter().chain(flags).collect();
+        let flagged = construct(&mut host, MOB, "011", &format!("{holder}IIZZ"), &known);
+        let status = "duration=400,amplifier=0,probability=0x3f800000";
+        for (index, (mob, suffix)) in [(plain, ""), (flagged, ",ambient=false,visible=true")]
+            .into_iter()
+            .enumerate()
+        {
+            let apply = construct(
+                &mut host,
+                APPLY,
+                &format!("02{index}"),
+                &format!("L{MOB};"),
+                &[mob],
+            );
+            let consumer = factory(&mut host, "defaultDrink", &format!("3{index}"));
+            let append = member(CONSUMABLE_BUILDER, "onConsume", ON_CONSUME);
+            consume(&mut host, &consumer, "onConsume", &[apply]).unwrap();
+            assert_eq!(host.counted_unknown_method_calls(&append), 0);
+            let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+            component(&mut host, &item, "minecraft:consumable", built).unwrap();
+            assert_eq!(
+                setting(&host, &item),
+                Some(format!(
+                    "defaultDrink.onConsume=minecraft:poison,{status}{suffix}"
+                ))
+            );
+        }
+        let init = member(APPLY, "<init>", &format!("(L{MOB};)V"));
+        assert_eq!(host.counted_unknown_method_calls(&init), 2);
+
+        // An instance the trace did not capture: the effect is counted, not named.
+        let unseen = jar_object::handle(format!("{MOB}#012"));
+        let apply = construct(&mut host, APPLY, "022", &format!("L{MOB};"), &[unseen]);
+        let consumer = factory(&mut host, "defaultFood", "32");
+        let append = member(CONSUMABLE_BUILDER, "onConsume", ON_CONSUME);
+        consume(&mut host, &consumer, "onConsume", &[apply]).unwrap();
+        assert_eq!(host.counted_unknown_method_calls(&append), 1);
+    }
+
+    #[test]
+    fn unsupported_consumable_calls_and_stores_drop_the_inputs() {
+        let nan = Value::Float(f64::NAN);
+        for (name, args) in [
+            ("build", vec![]),
+            ("consumeSeconds", vec![nan]),
+            ("consumeSeconds", vec![Value::Float(-0.5)]),
+            ("onConsume", vec![Value::Ref(None)]),
+        ] {
+            let (mut host, _, _) = chain();
+            let consumer = factory(&mut host, "defaultDrink", "9");
+            assert!(consume(&mut host, &consumer, name, &args).is_none());
+            let seconds = [Value::Float(0.5)];
+            assert!(consume(&mut host, &consumer, "consumeSeconds", &seconds).is_none());
+        }
+        let (mut host, _, item) = chain();
+        host.counted_numeric_answered = true;
+        let consumer = factory(&mut host, "defaultFood", "9");
+        consume(&mut host, &consumer, "consumeSeconds", &[Value::Float(0.5)]).unwrap();
+        let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+        let mut store = |kind: &str, value: &Value| {
+            let answer = component(&mut host, &item, kind, value.clone());
+            (answer.is_some(), setting(&host, &item))
+        };
+        let kept = Some("defaultFood.consumeSeconds=?".to_owned());
+        assert_eq!(store("minecraft:consumable", &built), (true, kept.clone()));
+        // Another component type leaves the record. Values without a counted
+        // producer in this host, or of the wrong type, do not.
+        assert_eq!(store("minecraft:tool", &built), (false, kept));
+        assert_eq!(store("minecraft:food", &built), (false, None));
+        let (mut foreign, _, _) = chain();
+        let other = factory(&mut foreign, "defaultFood", "9");
+        consume(&mut foreign, &other, "consumeSeconds", &[Value::Float(0.5)]).unwrap();
+        let foreign = consume(&mut foreign, &other, "build", &[]).unwrap();
+        let field = |name: &str| {
+            member(
+                CONSUMABLES,
+                name,
+                "Lnet/minecraft/world/item/component/Consumable;",
+            )
+        };
+        for bad in [
+            foreign,
+            unknown_value(&field("DEFAULT_FOOD")),
+            Value::Ref(None),
+        ] {
+            assert_eq!(store("minecraft:consumable", &bad), (false, None));
+        }
+        for (name, stored) in [
+            ("DEFAULT_FOOD", true),
+            ("DEFAULT_DRINK", true),
+            ("HONEY_BOTTLE", false),
+        ] {
+            let value = host.unknown_host_call(&field(name)).unwrap();
+            let before = host.unknown_host_call_count();
+            let answer = component(&mut host, &item, "minecraft:consumable", value);
+            assert_eq!(answer.is_some(), stored, "{name}");
+            let text = setting(&host, &item);
+            assert_eq!(text.as_deref(), stored.then_some(name));
+            assert_eq!(host.unknown_host_call_count(), before);
+        }
+    }
+
+    #[test]
+    fn a_mixin_on_a_consumable_class_or_the_item_builder_leaves_the_calls_counted() {
+        let selected = |target: Option<&str>| {
+            let mut selection = crate::runtime::Selection::default();
+            if let Some(target) = target {
+                selection.mark_incomplete(&[target.to_owned()].into());
+            }
+            crate::runtime::GameMixins::Selected(selection.into())
+        };
+        let create = |name: &str| member(CONSUMABLES, name, &format!("()L{CONSUMABLE_BUILDER};"));
+        for (mixins, open) in [
+            (selected(None), true),
+            (selected(Some(CONSUMABLES)), false),
+            (selected(Some(CONSUMABLE_BUILDER)), false),
+            (crate::runtime::GameMixins::Pending, false),
+        ] {
+            let mut host = StdHost::new();
+            host.emit_unknown_value_markers = true;
+            host.install_game_mixins(mixins);
+            for name in ["defaultFood", "defaultDrink"] {
+                assert_eq!(host.accepts_default_food(&create(name)), open, "{name}");
+            }
+        }
+        let edible = member(BUILDER, "alwaysEdible", ALWAYS_EDIBLE);
+        let (mut host, _, _) = chain();
+        let builder = jar_object::handle(format!("{BUILDER}#98"));
+        call(&mut host, &builder, "<init>", &[]);
+        host.install_game_mixins(selected(Some(BUILDER)));
+        assert!(host.capture_food_call(&edible, &builder, &[]).is_none());
+        host.install_game_mixins(selected(None));
+        assert!(host.capture_food_call(&edible, &builder, &[]).is_none());
+        host.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(
+            host.capture_food_call(&member(BUILDER, "<init>", "()V"), &builder, &[])
+                .is_none()
+        );
+        // A selection found late ends a chain already open.
+        let (mut host, _, item) = chain();
+        host.install_game_mixins(selected(None));
+        let consumer = factory(&mut host, "defaultFood", "9");
+        let seconds = [Value::Float(0.5)];
+        consume(&mut host, &consumer, "consumeSeconds", &seconds).unwrap();
+        let built = consume(&mut host, &consumer, "build", &[]).unwrap();
+        component(&mut host, &item, "minecraft:consumable", built.clone()).unwrap();
+        host.install_game_mixins(selected(Some(ITEM_PROPERTIES_CLASS)));
+        assert!(component(&mut host, &item, "minecraft:consumable", built).is_none());
+        host.note_late_selection();
+        assert!(consume(&mut host, &consumer, "build", &[]).is_none());
+        let Value::Host(h) = &consumer else { panic!() };
+        assert!(!host.owns_consumable_builder(h));
     }
 }

@@ -117,64 +117,105 @@ fn an_added_interface_is_checked_when_the_lambda_runs() {
 /// Its bytecode must verify in the shapes the mod uses, and refuse without the launch's evidence.
 #[test]
 fn an_unproved_poi_extension_keeps_its_refusals() {
+    unproved_extension(
+        "PoiExtensionProbe",
+        include_str!("fixtures/gamemixins/PoiExtensionProbe.java"),
+        &[
+            (
+                "game/net/minecraft/tags/TagKey.java",
+                "package net.minecraft.tags; public final class TagKey {}",
+            ),
+            (
+                "game/net/minecraft/world/entity/ai/village/poi/PoiType.java",
+                "package net.minecraft.world.entity.ai.village.poi; public final class PoiType {}",
+            ),
+        ],
+        &[
+            (
+                "mod/de/ambertation/wover/poi/api/PoiTypeExtension.java",
+                "package de.ambertation.wover.poi.api; import net.minecraft.tags.TagKey; \
+                 public interface PoiTypeExtension { void wover_setTag(TagKey tag); TagKey wover_getTag(); }",
+            ),
+            (
+                "mod/mod/PoiExtensionMod.java",
+                include_str!("fixtures/gamemixins/PoiExtensionMod.java"),
+            ),
+        ],
+        // Five operations on a type, and the shape of the mod's own method.
+        5 + 1,
+    );
+}
+
+/// The same for ServerCore's `IMobCategory` on `MobCategory` (docs/hotspot/mixin.md).
+#[test]
+fn an_unproved_category_extension_keeps_its_refusals() {
+    unproved_extension(
+        "CategoryExtensionProbe",
+        include_str!("fixtures/gamemixins/CategoryExtensionProbe.java"),
+        &[(
+            "game/net/minecraft/world/entity/MobCategory.java",
+            "package net.minecraft.world.entity; public enum MobCategory { MONSTER, MISC }",
+        )],
+        &[
+            (
+                "mod/me/wesley1808/servercore/common/config/data/mob_spawning/MobSpawnEntry.java",
+                "package me.wesley1808.servercore.common.config.data.mob_spawning; \
+                 public interface MobSpawnEntry { int capacity(); int spawnInterval(); int despawnDistance(); }",
+            ),
+            (
+                "mod/me/wesley1808/servercore/common/interfaces/IMobCategory.java",
+                "package me.wesley1808.servercore.common.interfaces; \
+                 import me.wesley1808.servercore.common.config.data.mob_spawning.MobSpawnEntry; \
+                 import net.minecraft.world.entity.MobCategory; \
+                 public interface IMobCategory { \
+                   int servercore$getSpawnInterval(); int servercore$getOriginalCapacity(); \
+                   void servercore$modifyCapacity(double d); \
+                   void servercore$modifySpawningConfig(MobSpawnEntry e); \
+                   static IMobCategory of(MobCategory category) { return (IMobCategory) (Object) category; } \
+                   static int getOriginalCapacity(MobCategory category) { \
+                     return of(category).servercore$getOriginalCapacity(); } }",
+            ),
+            (
+                "mod/mod/CategoryExtensionMod.java",
+                include_str!("fixtures/gamemixins/CategoryExtensionMod.java"),
+            ),
+        ],
+        // Seven operations on a constant, and the shape of the mod's own method.
+        7 + 1,
+    );
+}
+
+/// Run `probe` in a session without launch evidence. It answers how many refusals it raised.
+fn unproved_extension(
+    probe: &str,
+    source: &str,
+    game: &[(&'static str, &str)],
+    mods: &[(&'static str, &str)],
+    refusals: i32,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let classes = rt::compile_runtime_with_probe(
-        root,
-        "decaf/rt/PoiExtensionProbe.java",
-        include_str!("fixtures/gamemixins/PoiExtensionProbe.java"),
-    );
-    for (path, text) in [
-        (
-            "game/net/minecraft/tags/TagKey.java",
-            "package net.minecraft.tags; public final class TagKey {}",
-        ),
-        (
-            "game/net/minecraft/world/entity/ai/village/poi/PoiType.java",
-            "package net.minecraft.world.entity.ai.village.poi; public final class PoiType {}",
-        ),
-        (
-            "mod/de/ambertation/wover/poi/api/PoiTypeExtension.java",
-            "package de.ambertation.wover.poi.api; import net.minecraft.tags.TagKey; \
-             public interface PoiTypeExtension { void wover_setTag(TagKey tag); TagKey wover_getTag(); }",
-        ),
-        (
-            "mod/mod/PoiExtensionMod.java",
-            include_str!("fixtures/gamemixins/PoiExtensionMod.java"),
-        ),
-    ] {
+    let classes = rt::compile_runtime_with_probe(root, &format!("decaf/rt/{probe}.java"), source);
+    let sources = |files: &[(&'static str, &str)]| -> Vec<&'static str> {
+        files.iter().map(|&(path, _)| path).collect()
+    };
+    for &(path, text) in game.iter().chain(mods) {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
     fs::write(root.join("facts"), "").unwrap();
+    let javac = |options: &[&'static str], files| {
+        let mut args = vec!["--release", "25"];
+        args.extend(options);
+        args.extend(sources(files));
+        ("javac", args)
+    };
     for (exe, args) in [
         // The game's class belongs to the parent loader, the mod's to its own.
-        (
-            "javac",
-            &[
-                "--release",
-                "25",
-                "-d",
-                "classes",
-                "game/net/minecraft/tags/TagKey.java",
-                "game/net/minecraft/world/entity/ai/village/poi/PoiType.java",
-            ][..],
-        ),
-        (
-            "javac",
-            &[
-                "--release",
-                "25",
-                "-cp",
-                "classes",
-                "-d",
-                "mod-classes",
-                "mod/de/ambertation/wover/poi/api/PoiTypeExtension.java",
-                "mod/mod/PoiExtensionMod.java",
-            ][..],
-        ),
-        ("jar", &["cf", "mod.jar", "-C", "mod-classes", "."][..]),
+        javac(&["-d", "classes"], game),
+        javac(&["-cp", "classes", "-d", "mod-classes"], mods),
+        ("jar", vec!["cf", "mod.jar", "-C", "mod-classes", "."]),
     ] {
         assert!(
             Command::new(exe)
@@ -208,7 +249,7 @@ fn an_unproved_poi_extension_keeps_its_refusals() {
             let sid = rt::active_session_id();
             let raised = env
                 .call_static_method(
-                    "decaf/rt/PoiExtensionProbe",
+                    format!("decaf/rt/{probe}"),
                     "run",
                     "(Ljava/lang/String;Ljava/lang/String;)I",
                     &[JValue::Object(&jar), JValue::Object(&facts)],
@@ -216,8 +257,7 @@ fn an_unproved_poi_extension_keeps_its_refusals() {
                 .map_err(|_| rt::java_error(env))?
                 .i()
                 .unwrap();
-            // Five operations on a type, and the shape of the mod's own method.
-            assert_eq!(raised, 5 + 1);
+            assert_eq!(raised, refusals);
             rt::finish_window(env)?;
             // The session saw each refusal once, though the mod's caller caught them all.
             let (count, refused, outside, host) = rt::close_empty_session()?;

@@ -125,6 +125,7 @@ pub(super) enum DfuCodecCall {
     IntProvidersValidateCodec,
     Vec3iOffsetCodec,
     NonEmptyList,
+    CompactList,
     ResourceKeyCodec,
     ResourceKeyStreamCodec,
     TagKeyCodec,
@@ -163,6 +164,7 @@ impl DfuCodecCall {
             Self::IntProvidersValidateCodec => "intProvidersValidateCodec",
             Self::Vec3iOffsetCodec => "vec3iOffsetCodec",
             Self::NonEmptyList => "nonEmptyList",
+            Self::CompactList => "compactListCodec",
             Self::ResourceKeyCodec => "resourceKeyCodec",
             Self::ResourceKeyStreamCodec => "resourceKeyStreamCodec",
             Self::TagKeyCodec => "tagKeyCodec",
@@ -257,6 +259,11 @@ fn dfu_codec_call(kind: RouteKind, m: &MethodRef) -> Option<DfuCodecCall> {
             "nonEmptyList",
             "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
         ) => Some(DfuCodecCall::NonEmptyList),
+        (
+            "net/minecraft/util/ExtraCodecs",
+            "compactListCodec",
+            "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+        ) => Some(DfuCodecCall::CompactList),
         (
             "net/minecraft/resources/ResourceKey",
             "codec",
@@ -1225,10 +1232,10 @@ impl Routes {
                     route.food_declaration = matches!((route.kind, m.owner, m.name),
                         (RouteKind::Virtual, "net/minecraft/world/food/FoodProperties$Builder"
                            | "net/minecraft/world/item/component/Consumable$Builder", _)
-                        | (RouteKind::Virtual, "net/minecraft/world/item/Item$Properties", "food" | "attributes")
+                        | (RouteKind::Virtual, "net/minecraft/world/item/Item$Properties", "food" | "attributes" | "component")
                         | (RouteKind::Virtual, "net/minecraft/world/effect/MobEffectInstance"
                            | "net/minecraft/world/item/consume_effects/ApplyStatusEffectsConsumeEffect", "<init>")
-                        | (RouteKind::Static, "net/minecraft/world/item/component/Consumables", "defaultFood")
+                        | (RouteKind::Static, "net/minecraft/world/item/component/Consumables", "defaultFood" | "defaultDrink")
                     ) && self.facts.pinned_fabric_surface();
                     Some(Arc::new(route))
                 })

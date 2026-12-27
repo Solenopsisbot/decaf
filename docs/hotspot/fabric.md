@@ -156,12 +156,27 @@ global unknown mark and its first cause remain visible.
 exist when the game starts. Kiwi, for example, asks whether `kiwipacks` holds
 a pack before it registers its commands. Sunrise accepts
 `DECAF_FABRIC_SESSION_FOLDERS` as a JSON array of names. A name is one part,
-directly in the game folder.
+directly in the game folder, or `config/` and one part, as in
+`config/voicechat`. Nothing deeper and no other parent is accepted.
 
 The option needs an [install view](#install-view), and the launch is refused
 unless the view shows that nothing has that name. An existing folder is refused
 even when it is empty, since the view does not say what is in it. The option
 never supplies contents.
+
+For a name below `config`, the view must also have the line `dir config`, which
+says that every child of `config` has a line. `opaque config`, no line for
+`config`, a child listed before it or a line for the name itself is refused. So
+is a folder in which this launch supplies a config file. The default list has
+`opaque config`, so make one with the names:
+
+```bash
+python3 crates/decaf-hotspot/scripts/fabric_install_view.py --list-config "$GAME_DIR" > install.txt
+```
+
+Then add `--fabric-session-folder config/voicechat` once per folder. A link at
+`config` is refused, and a link at the name counts as something there. `config`
+itself and its other children get no exception.
 
 From then on the folder and everything below it are Decaf's own copy. It
 starts missing and follows the writes the virtual filesystem executes. If a
@@ -174,7 +189,8 @@ The folder becomes unknown for good when a counted file change names a path
 at, above or below it, or has no known destination. Making a parent directory
 does not count as a change. A counted temporary file does when it is in the
 folder, or beside it while the folder is missing. The game folder and its other
-children get no exception.
+children get no exception. A counted worker write still makes the folder
+unknown ([threads.md](threads.md), rule E3).
 
 The option adds one unsupported call, has its own cache key and turns
 `ran-clean` into `ran-partial`. The CLI reports it under
@@ -675,7 +691,9 @@ opaque PATH         something is here, nothing at or below it is known
 Paths are relative to the game folder, `.`. The first line after the header is
 `dir .`, and `mods` must be a `dir`. List the names as Linux sees them, on a
 file system that keeps case apart. The script lists the game folder, `mods`,
-`.fabric` and `.fabric/processedMods`. Everything else is `opaque`.
+`.fabric` and `.fabric/processedMods`. Everything else is `opaque`. With
+`--list-config` it also lists the names in `config`, each as `opaque`, for a
+[session folder](#experimental-session-folders) there.
 
 Before any mod code, `FabricInstall` checks the list against the launch. The
 launch fails if:
@@ -1212,6 +1230,23 @@ bytes. Otherwise the call is counted as before.
 - `location()` counts and refuses: the `PackLocationInfo` is not built. `getMetadataSection` and the default icon and
   metadata still reach counted Fabric or game calls.
 
+### Voice Chat's pack source
+
+Simple Voice Chat 2.6.27 makes three `PackLocationInfo`s with `PackSource.BUILT_IN` in its client entrypoint. It then
+adds a `RepositorySource` to the game's pack repository through `IPackRepository`, an interface its own Mixin puts on
+`PackRepository`.
+
+- `PackSource.BUILT_IN` is answered as one object with its own identity. It counts under a Mixin which may change
+  `PackSource`'s statics, and before the selection is known. Its methods and hash, and the other `PackSource` constants,
+  stay counted.
+- The `PackLocationInfo` and `AbstractPackMetadataResources` constructors stay counted.
+- The shim of `PackRepository` has no `IPackRepository`. `VoicePacks.java` replaces the one cast and call in
+  `FabricClientCompatibilityManager.addResourcePackSource`, only on the client, with the pinned bytes of the config, the
+  Mixin, the interface and that class, and with the Mixin among the selected ones. The repository must be the unknown
+  value of `Minecraft.getResourcePackRepository`. Every other cast is refused as before.
+- **Nothing delivers the source.** `PackRepository#voicechat$addSource` counts once for each call, and Decaf never runs
+  the source. The game does not see the packs.
+
 ### Flammable blocks (wave-1220 P2)
 
 Read from the bytecode of `fabric-content-registries-v0` 15.0.9+74ed1ea55d in Fabric API 0.168.0+26.3:
@@ -1286,6 +1321,8 @@ A candidate must be a `net/minecraft/` shim in the active facts, served by the s
 - An explicit `accessible class` can open a named member interface containing one abstract callback with no fields or superinterfaces. The interface and both inner-class entries are updated. An explicitly `accessible` static method on its enclosing class can become public if it accepts that newly opened callback.
 
 An explicitly `accessible` constructor can open on a direct subclass of `Object` if it takes such a callback of its own class, including an already public one. A protected `(Z)V` constructor can also open on a concrete shim such as `SimpleParticleType` when its direct, public abstract base extends `Object` and declares a protected, routed constructor with the same descriptor. The base must have no interfaces. Each interface of the concrete class must be a public game shim with a single abstract method, no fields and no superinterfaces. The base constructor stays protected. In both cases the generated prologue must delegate to the verified synthetic marker constructor with a null marker.
+
+A member class whose instances are only identities can open together with its private no-argument constructor, as Puzzles Lib does with `SessionSearchTrees$Key`. The class and the constructor each need an exact `accessible` row. The shim must be a package-private static member of an eligible top-level class, extend `Object`, and declare nothing but that routed constructor and the marker constructor. The class, its constructor and both inner-class entries become public. The constructor keeps its route, so a construction that no model answers still counts, and each object keeps its own identity. A static method that takes such a class does not open with it: `SessionSearchTrees.register` and `getTooltipLines` stay with `TweakSites`.
 
 One private static method without such a callback can also become public: `PoiTypes.getBlockStates(Block)`, by an exact `accessible` row, as VillagersPlus has. The bridge models it ([bridge.md](bridge.md)), but a site that `TweakSites` counts never enters the bridge's route. Every call the model declines is still counted there. Its overloads and other methods, and the field `TYPE_BY_STATE`, stay with `TweakSites`. That field's counted read hands out a placeholder that keeps some puts ([bridge.md](bridge.md)).
 

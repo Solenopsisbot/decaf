@@ -197,6 +197,7 @@ impl Backend {
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
         self.note_poi_map_exposed(&route.member);
+        self.note_holder_rebinding(&route.member, false);
         if field_read(route) {
             return;
         }
@@ -215,6 +216,15 @@ impl Backend {
         }
         if super::registry_keys::exposes(member) {
             self.registry_keys_exposed = true;
+        }
+    }
+
+    /// `StdHost::note_holder_rebinding`, for a call the host may never see. `counted` says that it
+    /// was counted at the mod's own site, where the receiver is not known. A routed call shows the
+    /// host its receiver.
+    pub(super) fn note_holder_rebinding(&mut self, member: &MethodRef, counted: bool) {
+        if let Some(session) = self.session.as_mut() {
+            session.host_mut().note_holder_rebinding(member, counted);
         }
     }
 

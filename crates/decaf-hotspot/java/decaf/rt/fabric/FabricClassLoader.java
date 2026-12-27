@@ -182,6 +182,10 @@ final class FabricClassLoader extends ModClassLoader {
     /** {@link Weaving#open}'s rows: every config the launch selected, in Fabric's order. */
     final String[] mixinRows;
     private boolean kuma;
+    /** {@link VoicePacks}'s classes are the selected ones, and no Mixin changed the lowered one. */
+    private volatile boolean voicePacks;
+    /** Classes whose woven bytes {@link ClientKeyAccessor#stateUser} accepted. */
+    private final Set<String> kumaStateUsers = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final boolean clientMods;
     /** P8: a 26.3 dedicated server, where CreativeCore's pinned accessor is selected as well. */
     private final boolean serverMaps;
@@ -335,7 +339,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (pinnedServer ? "\npinned-server" : "")
                         + (emptyServerArguments ? "\nempty-server-arguments" : "")
                         + (localOptions ? "\nlocal-server-options" : "")
-                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
+                        + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
                         + (transfer ? "\nmod-events-v1" : "")
@@ -371,6 +375,10 @@ final class FabricClassLoader extends ModClassLoader {
         verifiedBlockEntities = this.blockEntities && transferEpoch > 0 && BlockEntityBuilders.verify(this);
         modEvents = transferEpoch > 0 && ModEvents.verify(this);
         packFiles = transferEpoch > 0 && PackFiles.verify(this);
+        voicePacks = clientMods && isShim(VoicePacks.REPOSITORY)
+                && owner(VoicePacks.REPOSITORY.replace('/', '.')) == Weaving.PARENT
+                && owner(VoicePacks.MANAGER.replace('/', '.')) == Weaving.MOD
+                && VoicePacks.selected(this, mixinRows);
         int total = 0;
         for (String[] list : lists) total += list.length;
         counts = new AtomicIntegerArray(total);
@@ -563,6 +571,11 @@ final class FabricClassLoader extends ModClassLoader {
         return List.copyOf(mixins);
     }
 
+    /** Whether {@link VoicePacks} applies, and the finished selection has its Mixin on the repository. */
+    boolean addsVoicePacks() {
+        return voicePacks && mixinsOn(VoicePacks.REPOSITORY).contains(VoicePacks.MIXIN.replace('/', '.'));
+    }
+
     /** Whether a mod's access widener makes {@code owner#name:descriptor} accessible. */
     boolean fieldOpened(String field) {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 1) != 0;
@@ -604,6 +617,13 @@ final class FabricClassLoader extends ModClassLoader {
         if (kuma && name.equals(ClientKeyAccessor.BINDING.replace('/', '.'))
                 && !ClientKeyAccessor.BINDING_DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
             throw decaf.rt.Bridge.countAndRefuse(ClientKeyAccessor.BINDING, "<load>", "()V", "unverified Kuma binding");
+        }
+        if (kuma && ClientKeyAccessor.stateUser(name.replace('.', '/'), result)) {
+            kumaStateUsers.add(name.replace('.', '/'));
+        }
+        // The offsets belong to the original class. Leave any other to the ordinary refusal.
+        if (voicePacks && name.equals(VoicePacks.MANAGER.replace('/', '.')) && !VoicePacks.unwoven(result)) {
+            voicePacks = false;
         }
         if (lattice && LatticeVersion.PLUGIN.equals(name)
                 && !LatticeVersion.DIGEST.equals(decaf.rt.sandbox.AsyncFiles.digest(result))) {
@@ -857,6 +877,7 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     protected boolean needsCustomRewrite(CodeElement element) {
         if (kuma && ClientKeyAccessor.relevant(element)) return true;
+        if (voicePacks && VoicePacks.relevant(element)) return true;
         if (!(element instanceof InvokeInstruction call)) return false;
         return (!accessors.isEmpty() && ClientMapAccessor.proxyCall(call))
                 || (!invokers.isEmpty() && StaticInvoker.proxyCall(call))
@@ -871,7 +892,9 @@ final class FabricClassLoader extends ModClassLoader {
     protected void rewrite(CodeBuilder code, CodeElement element, String source, int siteOffset,
             Rewrite.Pass sandboxPass) {
         if (packFiles && (element = PackFiles.rewrite(code, source, siteOffset, element, packRoots)) == null) return;
-        if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset)) return;
+        if (kuma && ClientKeyAccessor.rewrite(code, element, source, siteOffset,
+                kumaStateUsers.contains(source.substring(0, source.lastIndexOf('#'))))) return;
+        if (voicePacks && VoicePacks.rewrite(code, element, source, siteOffset)) return;
         if (lattice && LatticeVersion.rewrite(code, source, siteOffset, element)) return;
         if (element instanceof InvokeInstruction call) {
             if (siteOffset == 0 && !accessors.isEmpty() && ClientMapAccessor.proxyCall(call)) {

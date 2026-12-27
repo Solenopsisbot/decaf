@@ -95,6 +95,11 @@ pub(crate) fn helpers(
         mixins,
         supplied,
     ));
+    files.extend(helpers_of(
+        crate::runtime::hotspot_api::category_extension::EXTENSION_PINS,
+        mixins,
+        supplied,
+    ));
     // `description_id.rs` reads the strings of an identifier past these.
     files.extend(helpers_of(
         BUILD_PINS.iter().filter(|pin| pin.target == IDENTIFIER),

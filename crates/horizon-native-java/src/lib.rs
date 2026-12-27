@@ -5242,6 +5242,9 @@ pub struct StdHost {
     holder_rows: Vec<host_registry::HolderRow>,
     /// Whether NeoForge's `RegisterEvent`s have bound the holders yet.
     holder_binding: host_registry::Binding,
+    /// A mod may have stored another object in one of the game's own references
+    /// (`sound_event.rs`). Never cleared.
+    vanilla_holders_rebound: bool,
     /// Every mutable collection's list, by marker, each with a generation
     /// (`collection_store.rs`).
     mutable_collections: collection_store::CollectionStore,
@@ -5769,6 +5772,7 @@ impl StdHost {
             holders: BTreeMap::new(),
             holder_rows: Vec::new(),
             holder_binding: host_registry::Binding::Construct,
+            vanilla_holders_rebound: false,
             mutable_collections: collection_store::CollectionStore::default(),
             tooltip_sinks: BTreeMap::new(),
             guava_tables: guava_table::Store::default(),
@@ -6759,6 +6763,14 @@ impl StdHost {
             })
     }
 
+    /// Whether `name` can be a session folder: one plain part directly in the game folder, or
+    /// `config/` and one more. `config` is the only folder both loaders hand out that a mod
+    /// makes its own folders in. Nothing deeper, so no session folder is inside another.
+    pub fn is_session_folder_name(name: &str) -> bool {
+        Self::is_fabric_config_name(name)
+            && !name.strip_prefix("config/").unwrap_or(name).contains('/')
+    }
+
     /// Install config files whose names the launcher already checked, the declared session
     /// files among them, in the virtual game directory. This gives none of them the session
     /// contract: an isolated planning host reads the same bytes under the ordinary rules.
@@ -6853,8 +6865,8 @@ impl StdHost {
         Ok(())
     }
 
-    /// Opt in only by naming single folders of the game folder that the launcher showed to be
-    /// absent at the start. Nothing is created, so the model answers for a missing folder until
+    /// Opt in only by naming single folders of the game folder, or of its `config`, that the
+    /// launcher showed to be absent at the start. Nothing is created, so the model answers for a missing folder until
     /// an executed call makes it. A skipped Fabric call may have made its own copy, so this
     /// launch always reports a deviation. No mark is removed and no host file is ever opened.
     pub fn declare_session_folders(&mut self, names: &BTreeSet<String>) -> Result<(), String> {
@@ -6871,8 +6883,7 @@ impl StdHost {
                     .is_some_and(|marked| marked.starts_with(&below))
             });
             // `io_is_directory` also refuses `config` and `mods`, which the game fills.
-            if name.contains('/')
-                || !Self::is_fabric_config_name(name)
+            if !Self::is_session_folder_name(name)
                 || marked_below
                 || self.io_file_unknown(&path)
                 || self.io_is_directory(&path)
@@ -13050,6 +13061,20 @@ impl Host for StdHost {
                 game_object::static_server_value("block-pos/0,0,0".into(), "BlockPos.ZERO")
         {
             return Ok(value);
+        }
+        // 26.3 `PackSource.<clinit>` stores one `new PackSource$1` here. Only the object is known:
+        // `decorate`, `shouldAddAutomatically` and `hashCode` stay counted, and so do the other
+        // sources, which nothing has needed yet.
+        if r.owner == "net/minecraft/server/packs/repository/PackSource"
+            && r.name == "BUILT_IN"
+            && r.descriptor == "Lnet/minecraft/server/packs/repository/PackSource;"
+            && !self.is_neoforge_game_classes()
+            && !self.linked_classes.contains_key(&r.owner)
+            && self.game_static_exact(&r.owner, &r.name, &r.descriptor)
+        {
+            return Ok(game_object::server_value(
+                "game/pack-source/BUILT_IN".into(),
+            ));
         }
         if let Some(value) = vanilla_entity_types::static_field(self, r) {
             return value;
@@ -40403,6 +40428,58 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         self.io_path_rule(raw, true)
     }
 
+    /// The plain text of a session-owned path spelled `/horizon/game/./config/<rest>`, for the
+    /// three calls Simple Voice Chat saves with. `Path.of(".").resolve("config")` made absolute
+    /// keeps that `.` (the JDK's `UnixPath` normalizes in neither step), and the kernel resolves
+    /// it to the directory before it. That directory is the game folder, which the model always
+    /// holds as a directory, so only a mark on it could spoil the proof.
+    ///
+    /// `None` leaves the call to rule 2 as written, where the inner `.` counts it: another
+    /// member, option set or spelling, a path the session does not own, or one that is unknown.
+    /// The caller still puts the plain text through rule 2, which refuses `..`, a further `.`
+    /// and an empty segment in `<rest>`. The operand is never changed, so `createDirectories`
+    /// returns it as given. A create or open that would fail is counted by the later checks,
+    /// never thrown with a path in its message.
+    pub(crate) fn io_session_dot_path(&self, r: &MethodRef, args: &[Value]) -> Option<String> {
+        const DOTTED: &str = "/horizon/game/./config/";
+        const PATH_MAX: usize = 4095;
+        let [path, options] = args else {
+            return None;
+        };
+        if r.owner != "java/nio/file/Files" {
+            return None;
+        }
+        let supported = match (r.name.as_str(), r.descriptor.as_str()) {
+            ("exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z") => {
+                self.io_options_allowed(r, args)
+            }
+            (
+                "createDirectories",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+            ) => self.io_empty_array(options),
+            (
+                "newOutputStream",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+            ) => {
+                self.io_empty_array(options)
+                    || self
+                        .owned_array(options)
+                        .is_some_and(|options| open_options::creates_or_truncates(&options))
+            }
+            _ => false,
+        };
+        if !supported {
+            return None;
+        }
+        let raw = self.io_path_raw(path)?;
+        // The kernel checks the length of the text as written.
+        if raw.len() > PATH_MAX {
+            return None;
+        }
+        let plain = format!("/horizon/game/config/{}", raw.strip_prefix(DOTTED)?);
+        (self.host.session_owned(&plain) && !self.io_file_unknown(&plain)).then_some(plain)
+    }
+
     fn io_path_rule(&mut self, raw: &str, missing_ancestors: bool) -> bool {
         const NAME_MAX: usize = 255;
         const PATH_MAX: usize = 4095;
@@ -40951,9 +41028,13 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         // Realpack-r13: a leading `./` is the working directory, so for a member whose answer
         // cannot carry the path's spelling it names the same file as the path without it.
         let spelling_blind = file_spelling_blind_member(&r.owner, &r.name);
+        // Its members name one path each.
+        let session_dot = self.io_session_dot_path(r, args);
         let mut unanswerable = false;
         for entry in entries.iter().filter(|entry| !entry.stream) {
-            let raw = if spelling_blind {
+            let raw = if let Some(plain) = &session_dot {
+                plain.as_str()
+            } else if spelling_blind {
                 strip_leading_dot_segments(&entry.raw)
             } else {
                 entry.raw.as_str()

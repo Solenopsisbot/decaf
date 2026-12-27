@@ -1906,6 +1906,7 @@ mod tests {
                 b"DCGM0028",
                 b"DCGM0029",
                 b"DCGM0030",
+                b"DCGM0031",
                 b"DCGMA013",
             ] {
                 previous[..8].copy_from_slice(old);

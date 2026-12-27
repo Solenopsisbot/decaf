@@ -806,6 +806,139 @@ pub(crate) fn category_sort_verified<'a>(
 const INPUT_TYPE: &str = "com/mojang/blaze3d/platform/InputConstants$Type";
 const INPUT_CONSTANTS: &str = "com/mojang/blaze3d/platform/InputConstants";
 const INPUT_KEY_PREFIX: &str = "client/input-key/";
+
+/// Kuma API 26.3.0.4's Mixin that adds `KumaKeyMapping` and its four fields to [`KEY_MAPPING`].
+const KUMA_KEY_MIXIN: &str = "net/blay09/mods/kuma/mixin/KeyMappingMixin";
+const KEY_EVENT: &str = "net/minecraft/client/input/KeyEvent";
+const INPUT_KEY: &str = "com/mojang/blaze3d/platform/InputConstants$Key";
+
+/// The read Mixins on the key input classes: target, Mixin and its class file's SHA-256. On
+/// [`KEY_MAPPING`], none but Kuma's names a `kuma$` member, Kuma's interface or a constructor, and
+/// every selector is a literal name of the game's own. So Kuma's four fields hold what its
+/// initializer and its interface's setters store. On [`INPUT_CONSTANTS`] and its `Key` none hooks
+/// `getKey`, `getOrCreate`, a constructor or an initializer.
+pub(crate) const KEY_MIXINS: [(&str, &str, &str); 19] = [
+    (
+        KEY_MAPPING,
+        "com/frikinjay/dungeonconfig/mixin/client/KeyMappingMixin",
+        "f2579db33835f0c34b96f2d0acad4cf01db92bc96c9f11390b63eacb9a843052",
+    ),
+    (
+        KEY_MAPPING,
+        "com/moulberry/axiom/mixin/MixinKeyMapping",
+        "5c6359f969ba69df81cc5f838f8770ffb586f61d0b9f58758f4413a55746bc14",
+    ),
+    (
+        KEY_MAPPING,
+        "de/keksuccino/konkrete/mixin/mixins/common/client/AccessorMixinKeyMapping",
+        "1651475455ba0918e4f646a9d0b591fc68fe3d9c0941f299bf43f0880e8678ae",
+    ),
+    (
+        KEY_MAPPING,
+        "de/keksuccino/melody/mixin/mixins/common/client/AccessorMixinKeyMapping",
+        "850354dfa1a0e2a952616ef73be8a0b84b3d49badd5ec440e51dd3a4f6fc0af6",
+    ),
+    (
+        KEY_MAPPING,
+        "dev/isxander/controlify/mixins/feature/bind/KeyMappingMixin",
+        "501a6c7c48ab8deaa596141649f0d398955554db0db9df1b7b8b4b8645a53d2d",
+    ),
+    (
+        KEY_MAPPING,
+        "fuzs/puzzleslib/fabric/mixin/client/KeyMappingFabricMixin",
+        "058d26b98bce2485ef51a7baadadf686f872f6a1f5488787ee42f663c270128e",
+    ),
+    (
+        KEY_MAPPING,
+        "io/github/kosmx/emotes/arch/mixin/KeyEventMixin",
+        "c1349671fa48e332187f50c2c9fc3752b0b1d545556555359418c6c34c56bc2c",
+    ),
+    (
+        KEY_MAPPING,
+        "net/blay09/mods/balm/mixin/KeyMappingAccessor",
+        "1b395f8c9abf5695cc53e8883d327f7bc160c15f85f1a27a14b500532a252b2c",
+    ),
+    (
+        KEY_MAPPING,
+        "net/blay09/mods/kuma/mixin/KeyMappingAccessor",
+        "1aec1e53eb6a85e249655f9d298e577e296ead7aef13cf64c05555c5adfd2d1a",
+    ),
+    (
+        KEY_MAPPING,
+        KUMA_KEY_MIXIN,
+        "7d1477c9534dd470ee8985578164673340080cc5aaada51ad949ea219028c953",
+    ),
+    (
+        KEY_MAPPING,
+        "net/fabricmc/fabric/mixin/client/keymapping/KeyMappingMixin",
+        "c1777add31b7122ea83894a2508bc2b5b51c41ac15d2aa3138b43324a24d68a4",
+    ),
+    (
+        KEY_MAPPING,
+        "net/fabricmc/fabric/mixin/event/interaction/client/KeyMappingAccessor",
+        "64cac565d5a0a7453d5d7cfc9f0bc1758ed6272e9e58e40c727e34ad6a51c0f0",
+    ),
+    (
+        KEY_MAPPING,
+        "snownee/jade/mixin/key_extension/KeyMappingMixin",
+        "d646581fac825ae0021de5ab2736fb2876180bd78e8264bdcd791b4dbcb5402e",
+    ),
+    (
+        KEY_MAPPING,
+        "xaero/common/mixin/MixinFabricKeyMapping",
+        "f92ebd6cad25ff2f08a5b99cb6b4ed4c80fdea6d78201b3c8496766ace634288",
+    ),
+    (
+        INPUT_CONSTANTS,
+        "de/keksuccino/fancymenu/mixin/mixins/common/client/MixinInputConstants",
+        "f3dc07e2e203d5919f726640874c5106c8646a973b9424bc016106d0eb35aeaf",
+    ),
+    (
+        INPUT_CONSTANTS,
+        "dev/isxander/controlify/mixins/core/InputConstantsMixin",
+        "8afdb9ac10ff222a969461f13163aafa59a1859ed849d15f56ac891508fd6e7f",
+    ),
+    (
+        INPUT_CONSTANTS,
+        "dev/isxander/controlify/mixins/feature/virtualmouse/InputConstantsMixin",
+        "844b01d15c5280b6438be512b03d9367b05beac53132f8c15df73440518c56d2",
+    ),
+    (
+        INPUT_CONSTANTS,
+        "me/shedaniel/rei/mixin/fabric/MixinInputConstants",
+        "71efb2fc525df1e5fd9124b55aea67f780bd3e40289f08d4bec994d00533c4d0",
+    ),
+    (
+        INPUT_KEY,
+        "me/shedaniel/rei/mixin/fabric/MixinInputConstantsKey",
+        "9ba99e101c6ddc291f5fc8fd21b42ccf788e7b155a2e81657c38ea48a2ce9f96",
+    ),
+];
+
+/// The Mixins of [`KEY_MIXINS`] this launch selected on their target, whose originals match.
+pub(crate) fn reviewed_key_mixins<'a>(
+    selected: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    lookup: &dyn Fn(&str) -> Option<&'a crate::runtime::ClassFile>,
+) -> std::collections::BTreeSet<String> {
+    use crate::runtime::hotspot_api::blocks::sha256::sha256;
+    KEY_MIXINS
+        .into_iter()
+        .filter(|&(target, mixin, digest)| {
+            selected
+                .get(mixin)
+                .is_some_and(|targets| targets.contains(target))
+                && lookup(mixin).is_some_and(|file| {
+                    let actual: String = sha256(&file.raw)
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    file.name == mixin && actual == digest
+                })
+        })
+        .map(|(_, mixin, _)| mixin.to_owned())
+        .collect()
+}
+
 pub(crate) const MINECRAFT_CLASS: &str = "net/minecraft/client/Minecraft";
 const OPTIONS_CLASS: &str = "net/minecraft/client/Options";
 const FONT_CLASS: &str = "net/minecraft/client/gui/Font";
@@ -1874,6 +2007,44 @@ impl StdHost {
             && self
                 .entity_mixins(CATEGORY_COMPARATOR)
                 .is_some_and(<[_]>::is_empty)
+    }
+
+    /// Whether this launch's settled selection leaves `owner`, a key input class, with only Mixins
+    /// of [`KEY_MIXINS`]. [`KEY_MAPPING`] needs Kuma's own among them: without it a mapping has no
+    /// Kuma state at all. A pending, late, incomplete or uncertain selection, another build of a
+    /// listed Mixin, a config plugin that may edit the class and any other Mixin answer false.
+    pub fn key_mixins_reviewed(&self, owner: &str) -> bool {
+        if ![
+            KEY_MAPPING,
+            INPUT_CONSTANTS,
+            INPUT_TYPE,
+            INPUT_KEY,
+            KEY_EVENT,
+        ]
+        .contains(&owner)
+        {
+            return false;
+        }
+        let Some(edits) = self.entity_mixins(owner) else {
+            return false;
+        };
+        if edits.is_empty() {
+            return owner != KEY_MAPPING;
+        }
+        let crate::runtime::GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        edits.iter().all(|edit| {
+            let mixin = edit.summary.mixin.as_str();
+            KEY_MIXINS
+                .iter()
+                .any(|(target, name, _)| *target == owner && *name == mixin)
+                && selection.reviewed_key_mixins.contains(mixin)
+                && selection.plugin_edits_harmless(owner, mixin)
+        }) && (owner != KEY_MAPPING
+            || edits
+                .iter()
+                .any(|edit| edit.summary.mixin == KUMA_KEY_MIXIN))
     }
 
     /// Registration-only client APIs, in the order the jar called them.
@@ -4299,6 +4470,74 @@ mod tests {
         assert_eq!(answers(&pending), [false, false]);
         exact.note_late_selection();
         assert_eq!(answers(&exact), [false, false]);
+    }
+
+    /// A host whose launch selected `mixins` (name, target, decision), all readable, where the
+    /// files of `reviewed` matched.
+    fn key_host(mixins: &[(&str, &str, u8)], reviewed: &[&str], more: &[&str]) -> StdHost {
+        let mut targets: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        let mut rows: Vec<String> = more.iter().map(|row| (*row).to_owned()).collect();
+        for (mixin, target, certain) in mixins {
+            targets
+                .entry((*mixin).to_owned())
+                .or_default()
+                .insert((*target).to_owned());
+            files.insert((*mixin).to_owned(), empty_mixin(mixin));
+            rows.push(format!("{mixin}\t{certain}\t{target}"));
+        }
+        let mut selection = crate::runtime::Selection::build(&targets, vec![], &|name| files.get(name));
+        // A lookalike of the right name must not pass a pin.
+        assert!(selection.reviewed_key_mixins.is_empty());
+        selection.reviewed_key_mixins = reviewed.iter().map(|name| (*name).to_owned()).collect();
+        let selection = crate::runtime::Selection::from_bytes(&selection.to_bytes()).unwrap();
+        let mut host = StdHost::new();
+        host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&rows).unwrap());
+        host.install_game_mixins(crate::runtime::GameMixins::Selected(Arc::new(selection)));
+        host
+    }
+
+    #[test]
+    fn kuma_key_state_needs_a_settled_selection_of_read_mixins() {
+        const JADE: &str = "snownee/jade/mixin/key_extension/KeyMappingMixin";
+        const REI: &str = "me/shedaniel/rei/mixin/fabric/MixinInputConstants";
+        let kuma = (KUMA_KEY_MIXIN, KEY_MAPPING, 1);
+        let jade = (JADE, KEY_MAPPING, 1);
+        let both = [KUMA_KEY_MIXIN, JADE];
+
+        let mut exact = key_host(&[kuma, jade], &both, &[]);
+        assert!(exact.key_mixins_reviewed(KEY_MAPPING));
+        // Classes no Mixin targets, and a class this rule does not know.
+        for owner in [INPUT_CONSTANTS, INPUT_TYPE, INPUT_KEY, KEY_EVENT] {
+            assert!(exact.key_mixins_reviewed(owner), "{owner}");
+        }
+        assert!(!exact.key_mixins_reviewed(KEY_CATEGORY));
+
+        // No Kuma Mixin, another build of a listed one, one never read, one on another target.
+        assert!(!key_host(&[], &[], &[]).key_mixins_reviewed(KEY_MAPPING));
+        assert!(!key_host(&[jade], &both, &[]).key_mixins_reviewed(KEY_MAPPING));
+        assert!(!key_host(&[kuma, jade], &both[..1], &[]).key_mixins_reviewed(KEY_MAPPING));
+        let other = ("test/Other", KEY_MAPPING, 1);
+        let host = key_host(&[kuma, other], &[KUMA_KEY_MIXIN, "test/Other"], &[]);
+        assert!(!host.key_mixins_reviewed(KEY_MAPPING));
+        let host = key_host(&[kuma, (REI, KEY_MAPPING, 1)], &[KUMA_KEY_MIXIN, REI], &[]);
+        assert!(!host.key_mixins_reviewed(KEY_MAPPING));
+        let host = key_host(&[(REI, INPUT_CONSTANTS, 1)], &[REI], &[]);
+        assert!(host.key_mixins_reviewed(INPUT_CONSTANTS));
+        let host = key_host(&[(REI, INPUT_CONSTANTS, 1)], &[], &[]);
+        assert!(!host.key_mixins_reviewed(INPUT_CONSTANTS));
+
+        // An unsure decision, a plugin that may name unseen Mixins, a pending or late selection.
+        let unsure = key_host(&[kuma, (JADE, KEY_MAPPING, 0)], &both, &[]);
+        assert!(!unsure.key_mixins_reviewed(KEY_MAPPING));
+        let global = key_host(&[kuma, jade], &both, &["*\tglobal"]);
+        assert!(!global.key_mixins_reviewed(KEY_MAPPING));
+        assert!(!global.key_mixins_reviewed(KEY_EVENT));
+        let mut pending = exact.clone();
+        pending.install_game_mixins(crate::runtime::GameMixins::Pending);
+        assert!(!pending.key_mixins_reviewed(KEY_MAPPING));
+        exact.note_late_selection();
+        assert!(!exact.key_mixins_reviewed(KEY_MAPPING));
     }
 
     #[test]

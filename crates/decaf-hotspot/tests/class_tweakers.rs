@@ -1878,3 +1878,121 @@ fn poi_block_states_open_alone_on_the_launch_surface() {
     );
     refused(&overload, &format!("{POI}#getBlockStates{OVERLOAD}"));
 }
+
+/// Puzzles Lib's rows open `SessionSearchTrees.Key`, a stateless private member class, and its
+/// constructor. Both rows are needed. Every construction still counts through its route, and
+/// neither a class with state nor a static method taking the key opens with it.
+#[test]
+fn identity_member_class_opens_with_its_constructor() {
+    const KEY: &str = "net/minecraft/fixture/Tokens$Key";
+    const HELD: &str = "net/minecraft/fixture/Tokens$Held";
+    const TAKE: &str = "(Lnet/minecraft/fixture/Tokens$Key;)V";
+    let s = surface();
+    let cp = "runtime:shims/shims.jar";
+    let class = |name: &str| format!("accessible class {name}");
+    let constructor = |name: &str| format!("accessible method {name} <init> ()V");
+    let launch = |name: &str, body: &str, rows: &[String], cp: &str| {
+        let tweaker = (!rows.is_empty()).then(|| {
+            write(
+                &s.dir.join(format!("{name}.ct")),
+                &format!("classTweaker v2 official\n{}\n", rows.join("\n")),
+            )
+        });
+        let jar = mod_jar(s, name, body, tweaker);
+        let mut cmd = command_with_cp(s, &jar, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE");
+        run_report(cmd)
+    };
+
+    let opened = launch(
+        "identity_open",
+        r#"
+        java.util.function.Supplier<net.minecraft.fixture.Tokens.Key> make =
+            () -> new net.minecraft.fixture.Tokens.Key();
+        var first = make.get();
+        if (first == make.get() || first.getClass() != net.minecraft.fixture.Tokens.Key.class)
+            throw new AssertionError("wrong key identity");
+        if ((net.minecraft.fixture.Tokens.Key.class.getModifiers() & 1) == 0)
+            throw new AssertionError("inner class entry not open");
+        KEPT = first;
+        net.minecraft.fixture.Tokens.take(first);
+        "#,
+        &[
+            class(KEY),
+            constructor(KEY),
+            format!("accessible method net/minecraft/fixture/Tokens take {TAKE}"),
+        ],
+        cp,
+    );
+    assert_eq!(opened["failed"], serde_json::json!([]), "{opened}");
+    assert_eq!(opened["bridge_refusals"], serde_json::json!([]), "{opened}");
+    assert_eq!(
+        counts(&opened),
+        [
+            format!("{KEY}#<init>()V"),
+            format!("net/minecraft/fixture/Tokens#take{TAKE}"),
+        ],
+        "{opened}"
+    );
+    assert_eq!(opened["unknown_host_call_count"], 3, "{opened}");
+
+    let make = "KEPT = new net.minecraft.fixture.Tokens.Key();";
+    // Without a row, the call fails as on Fabric and counts nothing.
+    let bare = launch("identity_bare", make, &[], cp);
+    assert!(
+        bare["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("IllegalAccessError"),
+        "{bare}"
+    );
+    assert_eq!(bare["unknown_host_call_count"], 0, "{bare}");
+
+    // The static method stays private even with its own row: its handle still refuses.
+    let handle = launch(
+        "identity_handle",
+        "java.util.function.Consumer<net.minecraft.fixture.Tokens.Key> f = net.minecraft.fixture.Tokens::take; f.accept(null);",
+        &[
+            class(KEY),
+            constructor(KEY),
+            format!("accessible method net/minecraft/fixture/Tokens take {TAKE}"),
+        ],
+        cp,
+    );
+    let held = "KEPT = new net.minecraft.fixture.Tokens.Held();";
+    let both = [class(KEY), constructor(KEY)];
+    for (report, reason) in [
+        (
+            handle,
+            format!("class tweaker method net/minecraft/fixture/Tokens#take{TAKE}"),
+        ),
+        (
+            launch("identity_class", make, &both[..1], cp),
+            format!("class tweaker accessible class {KEY}"),
+        ),
+        (
+            launch("identity_ctor", make, &both[1..], cp),
+            format!("class tweaker accessible class {KEY}"),
+        ),
+        (
+            launch(
+                "identity_shadow",
+                make,
+                &both,
+                "game:runtime:shims/shims.jar",
+            ),
+            format!("class tweaker accessible class {KEY}"),
+        ),
+        (
+            launch("identity_held", held, &[class(HELD), constructor(HELD)], cp),
+            format!("class tweaker accessible class {HELD}"),
+        ),
+    ] {
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(&reason),
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "refused", "{report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+    }
+}

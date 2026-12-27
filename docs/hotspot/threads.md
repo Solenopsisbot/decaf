@@ -1343,15 +1343,64 @@ full count keys and attributed refusals for finite bodies released before and du
 Maintain a monotonic VFS sequence counter `vfs_seq: u64` (incremented under `STATE.lock()` on every
 VFS mutation), per-path `last_write_seq[path]`, and per-thread/per-task `start_seq` captured under
 `STATE.lock()` at `Thread#start` or task `execute`/`submit`/`*Async` (the free start/submit
-happens-before edge):
+happens-before edge). The rules below are stated with these numbers. The implementation keeps a
+clock for each context instead (see "Ordered worker writes"), because one number per worker wrongly
+orders a grandchild after a dispatch write that its parent never saw:
 
 | Rule | Operation | File-epoch effect | Justification (Honesty vs Determinism) |
 |---|---|---|---|
 | **E1** | Starting a supervised thread (`Thread#start`, `ThreadPoolExecutor#execute`/`submit`, `CompletableFuture#*Async`) with zero file ops | **Clean** | *Honesty & Determinism:* no VFS state touched (`DhLogger`, `c2me`, `ArrayBackedEvent` leave epoch clean). |
 | **E2** | Any `ModWorker` `ExecContext` (worker thread OR inline `TaskWindow`, **B8(c)**) performs a read-only VFS call (`io_epoch::read_only_file_member`) or `JarRoots` zip read | **Order-free, observation-keyed & count-symmetric rule (B8, M1, M10, M18, m14):** Clean **iff** `last_write_seq[P] <= worker_or_task.start_seq` AND no dispatch write touches `P` before the worker/task is ordered before the write by an **untimed blocking observed-completion edge (B1‴, M18)**. On conflict in **either** order: answer the read exact, **record `hotspot: concurrent file access (<path>, <mod>)`**, AND **set the file epoch**! | *Honesty:* linearizable under `STATE.lock()` (answering exact in both orders is a legal JDK interleaving). *Determinism & per-mod residue (M10, m14):* Keying on untimed blocking observed completion and `ExecContext` removes fast/slow termination and inline-execution races, and recording the conflict count in both orders guarantees identical conflict counts and a non-clean verdict either way. **Per-mod epoch-time residue stated plainly (m14):** in worker-reads-first order the epoch is set at the dispatch write, whereas in dispatch-writes-first order it is set later at the worker's read; dispatch reads between those two points are exact in one order and counted in the other, so which later mods hit the tainted epoch can vary across schedules (same class of per-mod residue as E4). |
-| **E3** | Any `ModWorker` `ExecContext` (worker thread OR inline `TaskWindow`, **B8(c)**) performs **any VFS mutation** (write, create, mkdir, delete, move, copy, or write-open) | **Sets epoch** (`io_set_epoch`) under `STATE.lock()` | *Determinism choice (not an honesty violation):* linearizable under `STATE.lock()` would still be a legal JDK outcome, but without happens-before tracking between the task and dispatch thread, later dispatch reads would depend on OS scheduling. Setting the epoch forces subsequent VFS calls to count cleanly rather than vary across runs. |
+| **E3** | Any `ModWorker` `ExecContext` (worker thread OR inline `TaskWindow`, **B8(c)**) performs **any VFS mutation** (write, create, mkdir, delete, move, copy, or write-open), except an ordered write (below) | **Sets epoch** (`io_set_epoch`) under `STATE.lock()` | *Determinism choice (not an honesty violation):* linearizable under `STATE.lock()` would still be a legal JDK outcome, but without happens-before tracking between the task and dispatch thread, later dispatch reads would depend on OS scheduling. Setting the epoch forces subsequent VFS calls to count cleanly rather than vary across runs. |
 | **E4** | Any `ModWorker` `ExecContext` (worker thread OR inline `TaskWindow`, **B8(c)**) hits any counted call not on `io_epoch::file_inert_tier` at its `OperandTier` *(all thread-protocol keys ARE on `file_inert_tier`, M19)* | **Sets global epoch** (`io_set_epoch`) under `STATE.lock()` and records which mod's worker/task set it | *Honesty (with explicit schedule-dependent residue — M1):* global taint is the only honest choice, because untracked HB edges (volatile/CAS/concurrent collections) mean serving pre-write answers is not provably legal. **Residue stated plainly:** if a concurrent worker makes a non-inert counted call during selection or entrypoints, the session is always non-clean (count is in `SessionLedger`), *but* which later mods hit the tainted epoch (per-mod refusal / greedy keep-set) can vary by schedule across machines. On today's realpack neither DH nor c2me makes any non-inert counted call during Mixin selection once Stage 3 lands. |
 | **E5** | `files_snapshot` / `restore_files` (`loader/fabric.rs:1144-1156`) | **Clean (pre-JVM)** | Runs in the Rust interpreter before HotSpot starts `ModClassLoader`; no HotSpot mod threads can exist yet. |
+
+#### Ordered worker writes (the exception to E3)
+
+`bridge/worker_files.rs` replaces the single `start_seq` above with a clock for each `ExecContext`.
+Access X is ordered before Y only through program order, a start or submission, an untimed observed
+completion (transitively), or the pool rule below. A worker started by a worker inherits what its
+parent had really seen, so a dispatch write made after the parent started is not ordered before it.
+
+E3 does not apply to a worker's `Files.createDirectories` without attributes, `Files.newOutputStream`
+with a create-or-truncate option set, or `write`/`flush`/`close` on a stream opened that way, when the
+path is a declared session file, or at or below a declared session folder, and is still known. The call
+must also be answered. Everything else (another path, another member or option, a counted or throwing
+call) keeps E3 and its count.
+
+**Effects.** Two accesses conflict when neither is ordered before the other and one reads what the
+other creates or writes, or both write one file's contents.
+
+| Call | Effect |
+|---|---|
+| `createDirectories(P)` | creates P and each ancestor not certainly there; two creations agree |
+| write-open of P | needs P's folder, creates P, writes its contents |
+| `write` on a stream | writes contents; `flush` and `close` write nothing unless an encoder buffers |
+| `exists` and the type and permission checks | reads whether P is there |
+| read-open, read, size, time | reads existence and contents |
+| listing or walk of D | reads the names below D, not their contents |
+| any other mutation | conflicts with every access at, above or below its paths |
+
+A conflict that involves a worker write is recorded **before** the call that comes second, and makes the
+path unknown, so that call is counted instead of answered. If that call is the worker's write, it was not
+delivered: it keeps `worker file mutation` beside its own count. The `concurrent file access` count and
+its path are the same in both orders. Which call is counted is not (the residue of E2 and E4). A conflict
+without a worker write is still E2's: the read's own answer stands.
+
+**Pool rule.** Tasks of `Executors.newSingleThreadExecutor` are ordered when their submissions are. The
+JDK gives no such order once the first worker is replaced (a command that threw out of `execute`, or a
+factory that answered null), so the rule ends at the second factory call. No other pool has it: a fixed
+pool of one can be resized, and a scheduled one orders by time.
+
+**Limits**, per session: 2^16 contexts, 2^18 copied clock entries, 2^14 submissions, 2^15 logged events and
+4 MiB of path text, of which dispatch reads may use half. Past a clock or pool limit accesses are
+unordered. Past the dispatch-read limit every worker write is under E3 again. Past the whole log a worker
+read records `hotspot: file order log full` once and makes every file unknown.
+
+**Close.** A finished save is not a joined one: `mod thread not joined`, `mod thread outlived session` and
+JVM poisoning are unchanged, and a write after close is refused and recorded late. Files whose worker
+writes dispatch is not ordered after are made unknown before the host leaves the session. Until then
+reports mark them `"unordered": true`, without digest, size or entries.
 
 ### 7.3 `STATE` lock-order invariant (M4)
 `STATE` (`Locked<State>` in `bridge/mod.rs:269-310`) is a non-reentrant spin-then-park mutex. If a
@@ -1898,7 +1947,7 @@ with multi-session reuse tests.
   `JarRoots` calls (E2: clean iff `last_write_seq[P] <= start_seq` and no dispatch write before an
   untimed **B1‴** blocking observed-completion edge; on conflict in **either** order, answer the
   read exact, record `hotspot: concurrent file access (<path>, <mod>)`, AND set the epoch); taint on
-  any `ModWorker` `ExecContext` VFS write (E3) or non-inert counted call (E4, recording which mod's
+  any `ModWorker` `ExecContext` VFS write (E3, except the ordered writes of §7.2) or non-inert counted call (E4, recording which mod's
   worker/task set the epoch; all thread-protocol keys are file-inert per **M19**).
 - Enforce and test the `STATE` lock-order invariant (§7.3: zero JNI calls inside `with_model` /
   `with_state`).
@@ -1915,6 +1964,7 @@ with multi-session reuse tests.
   count, AND set the epoch!
 - **Off-thread VFS write fixture (E3):** worker writes `config/a.txt` → epoch is set; subsequent
   main-thread `Files.exists` is counted.
+- **Ordered worker writes:** `tests/threads_saves.rs`, and the rules alone in `worker_files.rs`.
 - **Off-thread `Bridge` & `SymbolicCall` link refusal fixture (B7):** worker calls a game/loader
   shim (`FabricLoader.isModLoaded` and an inherited shim via `SymbolicCall`) → refuses cleanly with
   `Fail::OffThreadBridge`, attributed to the worker's mod set in `SessionLedger`, never panicking

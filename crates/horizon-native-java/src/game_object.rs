@@ -27,7 +27,7 @@
 //! |---|---|---|
 //! | [`HostKind::GameEntity`] | one per entity (`Entity.equals`/`hashCode` are by id) | `game/player/`, `game/entity/`, `game/original-player/`, `client/player` |
 //! | [`HostKind::GameLevel`] | one per dimension | `game/level/`, `client/level` |
-//! | [`HostKind::GameSingleton`] | one per name | `game/server`, `game/player-list`, `game/commands`, `game/rules/main`, `game/registries/…`, `game/saved-data/storage`, `game/world-border/<dim>`, the client's services (`client/minecraft`, `client/gui`, `client/option/<name>`…) |
+//! | [`HostKind::GameSingleton`] | one per name | `game/server`, `game/player-list`, `game/commands`, `game/rules/main`, `game/registries/…`, `game/saved-data/storage`, `game/world-border/<dim>`, `game/pack-source/BUILT_IN`, the client's services (`client/minecraft`, `client/gui`, `client/option/<name>`…) |
 //! | [`HostKind::GameRegistryObject`] | one per registry entry | `game/item/`, `game/block/`, `game/block-family/`, `game/block-state/`, `game/registry/`, `game-rule/`, `client/item/`, `client/block/`, `client/mob-effect/`, `client/effect-holder/` |
 //! | [`HostKind::GameValue`] | a value: `equals` by its fields, `==` per producer | `block-pos/`, `level-resource/`, `key-category/`, `client/style/`, `client/text-color/`, `client/vec3/`, `game/vec3/`, `client/awt-color/` |
 //! | [`HostKind::GameTransient`] | its own object each time | `game/damage/`, `game/stack/`, `game/block-hit/`, `game/connection/`, `game/packet-sender/`, `game/unknown/…`, `game/<what>/0`, `client/stack/`, `client/effect/`, `made/`, the client's per-frame objects |
@@ -104,6 +104,8 @@ fn server_kind(rest: &str) -> HostKind {
         }
         "server" | "player-list" | "server-owned" | "commands" | "rules" | "registries"
         | "saved-data" | "world-border" | "recipe-manager" => HostKind::GameSingleton,
+        // `PackSource.BUILT_IN`: the interface's static final, one object for the whole run.
+        "pack-source" if rest == "pack-source/BUILT_IN" => HostKind::GameSingleton,
         "item"
         | "block"
         | "block-family"
@@ -465,6 +467,7 @@ pub(crate) fn declared_types(key: &str) -> &'static [&'static str] {
         ],
         (false, "data-component-type") => &["net/minecraft/core/component/DataComponentType"],
         (false, "player-list") => &["net/minecraft/server/players/PlayerList"],
+        (false, "pack-source") => &["net/minecraft/server/packs/repository/PackSource"],
         (false, "server-owned") if key == "game/server-owned/ops" => &[
             "net/minecraft/server/players/ServerOpList",
             "net/minecraft/server/players/StoredUserList",
@@ -1176,6 +1179,8 @@ mod tests {
             "game/stat/minecraft:used/minecraft:stone",
             "game/bees/EMPTY",
             "game/hit-result/block/1,2,3/1,2,3/UP",
+            // A static final of the game, not of a server.
+            "game/pack-source/BUILT_IN",
             "game/hit-result/miss/0,0,0",
         ] {
             assert!(!ends(marker), "{marker} ended with the server");
@@ -1314,6 +1319,7 @@ mod tests {
             ("game/server", HostKind::GameSingleton),
             ("game/rules/main", HostKind::GameSingleton),
             ("game/registries/layered", HostKind::GameSingleton),
+            ("game/pack-source/BUILT_IN", HostKind::GameSingleton),
             (
                 "game/world-border/minecraft:overworld",
                 HostKind::GameSingleton,

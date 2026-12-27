@@ -2105,11 +2105,18 @@ public class Inputs {
     }
 }
 
-/// Exercise the shipped cast/invoke pair. The next call reads a separate
-/// mixin field. It must refuse rather than return a fresh KeyModifiers.none().
+/// Exercise the shipped casts. Kuma's own classes read the fields its mixin adds: the same
+/// reference on each read, and one per mapping, never a fresh KeyModifiers.none(). A cast in any
+/// other class refuses, and so does every use beside a mixin on KeyMapping nobody read.
 #[test]
 #[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
-fn client_kuma_reads_current_key_before_counting_injected_modifiers() {
+fn client_kuma_state_follows_its_mapping_under_reviewed_mixins() {
+    for other in [None, Some("mixin net.minecraft.client.KeyMapping")] {
+        kuma_state(other);
+    }
+}
+
+fn kuma_state(other: Option<&str>) {
     let mut i = inputs();
     let overlay = std::env::var("DECAF_INPUT_OVERLAY").unwrap();
     let release = i.facts.with_file_name("shims.jar").display().to_string();
@@ -2130,36 +2137,149 @@ fn client_kuma_reads_current_key_before_counting_injected_modifiers() {
     let runtime = i.cp.clone();
     i.cp.push_str(&format!(":{}", api.display()));
     let probe = r#"package fx;
-import net.blay09.mods.kuma.api.InputBinding;
+import net.blay09.mods.kuma.api.*;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.resources.Identifier;
 import com.mojang.blaze3d.platform.InputConstants.Type;
 public class Binding {
+    static void check(boolean value) { if (!value) throw new AssertionError(); }
+    public static void direct() {
+        Object mapping = new KeyMapping("test.direct", 30, KeyMapping.Category.INVENTORY);
+        check(mapping instanceof KumaKeyMapping);
+    }
     public static void read() {
         var mapping = new KeyMapping("test.kuma", 30, KeyMapping.Category.INVENTORY);
         mapping.setKey(Type.MOUSE.getOrCreate(2));
-        InputBinding.of(mapping);
+        var binding = InputBinding.of(mapping);
+        check(binding.key() == Type.MOUSE.getOrCreate(2) && binding.modifiers().isEmpty());
+        binding.modifiers().addModifier(KeyModifier.ALT);
+        check(InputBinding.of(mapping).modifiers() == binding.modifiers());
+        var second = new KeyMapping("test.second", 30, KeyMapping.Category.INVENTORY);
+        check(InputBinding.of(second).modifiers().isEmpty());
+
+        var modifiers = KeyModifiers.of(KeyModifier.CONTROL);
+        var managed = Kuma.createKeyMapping(Identifier.parse("test:managed"))
+                .withDefault(InputBinding.key(14, modifiers))
+                .withContext(KeyConflictContext.SCREEN).build();
+        check(managed.getBinding().key() == Type.KEYBOARD.getOrCreate(14));
+        check(managed.getBinding().modifiers() == modifiers);
+
+        Kuma.wrap(second).build();
+        try { Kuma.wrap(second); throw new AssertionError(); }
+        catch (IllegalStateException wrapped) {}
     }
 }"#;
     let jar = fixture_mod(
         w.path(),
         &i,
         "bindingtest",
-        None,
+        other,
         Some(("fx/Binding.java", probe)),
-        json!({"main":["fx.Binding::read"]}),
+        json!({"main":["fx.Binding::direct", "fx.Binding::read"]}),
     );
     i.cp = runtime;
     let r = client_report(&i, w.path(), &[&api, &jar]);
     assert_eq!(r["mixin"]["failed_transformations"], 0, "{}", r["failed"]);
+    let failed: Vec<&str> = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .filter(|line| line.starts_with("main fx.Binding"))
+        .collect();
+    let refused = if other.is_none() { 1 } else { 2 };
+    assert_eq!(failed.len(), refused, "{}", r["failed"]);
+    for line in failed {
+        assert!(
+            line.starts_with("main fx.Binding: net.blay09.mods.kuma.api.KumaKeyMapping:")
+                && line.contains("KeyMapping#<injectedInterface>"),
+            "{line}"
+        );
+    }
     assert!(
-        r["failed"].as_array().unwrap().iter().any(|line| {
-            let msg = line.as_str().unwrap();
-            msg.starts_with("main fx.Binding: net.blay09.mods.kuma.api.KumaKeyMapping:")
-                && msg.contains("KeyMapping#<injectedInterface>")
-        }),
+        r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .contains(&json!([
+                "net/minecraft/client/KeyMapping#<injectedInterface>()V",
+                refused
+            ])),
         "{}",
-        r["failed"]
+        r["unknown_host_calls"]
     );
+}
+
+/// Voice Chat 2.6.27 declares its three packs and hands their source to the game's repository.
+/// The declaration runs, and the source which nothing delivers counts once. The same cast in
+/// another mod's class is still refused.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, client overlay, Fabric API and release shims"]
+fn client_voicechat_declares_its_packs_and_counts_their_source() {
+    const PACKS: &str = "net/minecraft/server/packs/repository";
+    let mut i = inputs();
+    let overlay = std::env::var("DECAF_INPUT_OVERLAY").unwrap();
+    let release = i.facts.with_file_name("shims.jar").display().to_string();
+    i.cp = i.cp.replacen(&release, &format!("{overlay}:{release}"), 1);
+    let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
+    let voice = dir.join("voicechat-fabric-2.6.27+26.3.jar");
+    let w = tempfile::tempdir().unwrap();
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", voice.display()));
+    let probe = r#"package fx;
+import de.maxhenkel.voicechat.resourcepacks.IPackRepository;
+import net.minecraft.client.Minecraft;
+import net.minecraft.server.packs.repository.PackSource;
+public class Packs {
+    public static void source() {
+        PackSource source = PackSource.BUILT_IN;
+        if (source == null || source != PackSource.BUILT_IN || !source.equals(PackSource.BUILT_IN))
+            throw new AssertionError("BUILT_IN");
+    }
+    public static void cast() {
+        Object repository = Minecraft.getInstance().getResourcePackRepository();
+        ((IPackRepository) repository).voicechat$addSource(null);
+    }
+}"#;
+    let jar = fixture_mod(
+        w.path(),
+        &i,
+        "packprobe",
+        None,
+        Some(("fx/Packs.java", probe)),
+        json!({"client":["fx.Packs::source", "fx.Packs::cast"]}),
+    );
+    i.cp = runtime;
+    let r = client_report(&i, w.path(), &[&voice, &jar]);
+    let calls = r["unknown_host_calls"].as_array().unwrap();
+    let add = format!("{PACKS}/PackRepository#voicechat$addSource(L{PACKS}/RepositorySource;)V");
+    assert!(calls.contains(&json!([add, 1])), "{calls:?}");
+    assert!(
+        !r["unknown_host_calls"]
+            .to_string()
+            .contains("PackSource#BUILT_IN"),
+        "{calls:?}"
+    );
+    let failed: Vec<&str> = r["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    // Voice Chat's own entrypoint may still stop later, at its natives or its network.
+    for line in failed
+        .iter()
+        .filter(|line| line.contains("FabricVoicechatClientMod"))
+    {
+        for passed in ["PackLocationInfo", "PackSource", "PackRepository"] {
+            assert!(!line.contains(passed), "{line}");
+        }
+    }
+    let probe: Vec<_> = failed
+        .iter()
+        .filter(|line| line.contains("fx.Packs"))
+        .collect();
+    assert_eq!(probe.len(), 1, "{failed:?}");
+    assert!(probe[0].contains("getResourcePackRepository"), "{probe:?}");
 }
 
 /// The real plugin reaches Platform before touching the utility. Read the same

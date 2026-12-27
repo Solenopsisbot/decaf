@@ -205,6 +205,8 @@ pub struct Selection {
     pub(crate) language_uninjected: bool,
     /// Both original category ordering classes in the selected Fabric module match.
     pub(crate) category_sort_verified: bool,
+    /// The selected Mixins of `client_surface::KEY_MIXINS` whose original files match.
+    pub(crate) reviewed_key_mixins: BTreeSet<String>,
     /// Which graph Mixins and config plugins change no answer ([`Self::judge_graph`]).
     pub(crate) graph: crate::runtime::graph_mixins::GraphVerdicts,
     /// Effective Mixin bytes and interface facts, revalidated by the loader on a hit.
@@ -259,6 +261,9 @@ pub struct SelectedMixin {
     /// It is the pinned `Biome` codec wrapper ([`LAZY_BIOME_CODEC_FILES`]). Only
     /// [`StdHost::game_biome_codec_kept`] reads it.
     lazy_biome_codec: bool,
+    /// It is the pinned lock around `StructurePoolElement.CODEC` ([`LOCKED_POOL_CODEC_FILES`]).
+    /// Only [`StdHost::game_pool_element_codec_kept`] reads it.
+    locked_pool_codec: bool,
     /// It targets `Item` and its file, from the mods' own jars, is one of
     /// `item_fuel::CONSTRUCTOR_READ`. Only [`StdHost::item_constructor_read`] reads it.
     pub(crate) item_constructor_read: bool,
@@ -644,6 +649,8 @@ impl Selection {
                 late_client_injector: targets.contains(MINECRAFT_CLASS)
                     && lookup(mixin).is_some_and(|f| late_client_injector(mixin, f)),
                 lazy_biome_codec: targets.contains(BIOME_CLASS) && lazy_biome_codec(mixin, lookup),
+                locked_pool_codec: targets.contains(POOL_ELEMENT_CLASS)
+                    && locked_pool_codec(mixin, lookup),
                 item_constructor_read: targets.contains(crate::runtime::ITEM_CLASS)
                     && lookup(mixin)
                         .is_some_and(|file| crate::runtime::item_fuel::constructor_file_read(mixin, file)),
@@ -684,6 +691,7 @@ impl Selection {
             source_silent_unstored: false,
             language_uninjected: false,
             category_sort_verified: crate::runtime::client_surface::category_sort_verified(selected, lookup),
+            reviewed_key_mixins: crate::runtime::client_surface::reviewed_key_mixins(selected, lookup),
             launch_classes: None,
             graph: Default::default(),
             refused: Default::default(),
@@ -870,7 +878,7 @@ impl Selection {
     /// into a caller's cache-key hash, so any table recapture or gate schema bump invalidates
     /// cached selections automatically.
     pub fn feed_cache_schema(mut sink: impl FnMut(&[u8])) {
-        sink(b"game-mixin-selection-v26");
+        sink(b"game-mixin-selection-v28");
         for (name, handler, digest) in AFTER_CLIENT_ENTRYPOINTS {
             sink(name.as_bytes());
             sink(handler.as_bytes());
@@ -881,7 +889,10 @@ impl Selection {
         sink(CLIENT_TICK_OBSERVER.0.as_bytes());
         sink(CLIENT_TICK_OBSERVER.1.as_bytes());
         sink(&CLIENT_TICK_OBSERVER.2);
-        for (name, digest) in LAZY_BIOME_CODEC_FILES {
+        for (name, digest) in LAZY_BIOME_CODEC_FILES
+            .into_iter()
+            .chain(LOCKED_POOL_CODEC_FILES)
+        {
             sink(name.as_bytes());
             sink(&digest);
         }
@@ -891,6 +902,11 @@ impl Selection {
         for (name, digest) in crate::runtime::client_surface::CATEGORY_SORT_FILES {
             sink(name.as_bytes());
             sink(&digest);
+        }
+        for (target, mixin, digest) in crate::runtime::client_surface::KEY_MIXINS {
+            sink(target.as_bytes());
+            sink(mixin.as_bytes());
+            sink(digest.as_bytes());
         }
         // Earlier graph verdicts did not check effective targets on pinned helpers.
         sink(b"graph-helper-coverage-v1");
@@ -1318,14 +1334,57 @@ fn biome_writes_are_separate<'a>(
 
 const BIOME_CLASS: &str = "net/minecraft/world/level/biome/Biome";
 
+/// C2ME 0.4.2-alpha.0.126's `MixinStructurePoolElement` has one handler, a plain `@Inject` at the
+/// `RETURN` of `StructurePoolElement.<clinit>`: `CODEC = new SynchronizedCodec(CODEC)` (javap).
+/// That class extends `Object`. Its constructor makes a `ReentrantLock` and stores the old codec.
+/// Of `Codec` it declares `decode` and `encode` alone, so it has DFU's own `fieldOf`,
+/// `optionalFieldOf` and `listOf`, like the `MapCodecCodec` that vanilla's `dispatch` stores. Its
+/// name is `Object`'s and its data goes through the lock. Both classes are known by their SHA-256.
+pub(crate) const LOCKED_POOL_CODEC_FILES: [(&str, [u8; 32]); 2] = [
+    (
+        LOCKED_POOL_CODEC_MIXIN,
+        [
+            0x91, 0x5b, 0x34, 0x3f, 0x72, 0x6b, 0x07, 0x9a, 0x44, 0x9e, 0x07, 0xe8, 0x73, 0x2d,
+            0x46, 0xb0, 0x28, 0xa7, 0x1e, 0x34, 0xcc, 0x9d, 0x2f, 0xca, 0x97, 0x98, 0x72, 0x9f,
+            0xa9, 0xd4, 0x83, 0x20,
+        ],
+    ),
+    (
+        POOL_CODEC_LOCK,
+        [
+            0xbd, 0x6f, 0x93, 0xd8, 0xc2, 0x42, 0x3f, 0xab, 0x9d, 0x4d, 0x0d, 0x78, 0x95, 0xbc,
+            0x94, 0x2f, 0x5e, 0x42, 0x3b, 0x72, 0x71, 0x95, 0xa7, 0x4f, 0xcc, 0x22, 0xe9, 0x24,
+            0x87, 0x65, 0x6c, 0xfb,
+        ],
+    ),
+];
+const LOCKED_POOL_CODEC_MIXIN: &str =
+    "com/ishland/c2me/fixes/chunkio/threading_issues/mixin/MixinStructurePoolElement";
+const POOL_CODEC_LOCK: &str =
+    "com/ishland/c2me/fixes/chunkio/threading_issues/common/SynchronizedCodec";
+pub(crate) const POOL_ELEMENT_CLASS: &str =
+    "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement";
+
+/// Whether `lookup` answers each of `files` with the pinned bytes.
+fn files_pinned<'a>(
+    files: &[(&str, [u8; 32])],
+    lookup: &dyn Fn(&str) -> Option<&'a ClassFile>,
+) -> bool {
+    files.iter().all(|(name, digest)| {
+        lookup(name).is_some_and(|file| {
+            file.name == *name && crate::runtime::hotspot_api::blocks::sha256::sha256(&file.raw) == *digest
+        })
+    })
+}
+
+/// Whether `mixin` is the pinned [`LOCKED_POOL_CODEC_FILES`] pair.
+fn locked_pool_codec<'a>(mixin: &str, lookup: &dyn Fn(&str) -> Option<&'a ClassFile>) -> bool {
+    mixin == LOCKED_POOL_CODEC_MIXIN && files_pinned(&LOCKED_POOL_CODEC_FILES, lookup)
+}
+
 /// Whether `mixin` is the pinned [`LAZY_BIOME_CODEC_FILES`] pair.
 fn lazy_biome_codec<'a>(mixin: &str, lookup: &dyn Fn(&str) -> Option<&'a ClassFile>) -> bool {
-    mixin == LAZY_BIOME_CODEC_MIXIN
-        && LAZY_BIOME_CODEC_FILES.into_iter().all(|(name, digest)| {
-            lookup(name).is_some_and(|file| {
-                file.name == name && crate::runtime::hotspot_api::blocks::sha256::sha256(&file.raw) == digest
-            })
-        })
+    mixin == LAZY_BIOME_CODEC_MIXIN && files_pinned(&LAZY_BIOME_CODEC_FILES, lookup)
 }
 
 /// ModernFix 5.27.21's Mixin on `Climate.Parameter` and `Climate.ParameterPoint`, by its SHA-256.
@@ -3027,6 +3086,39 @@ impl StdHost {
             })
     }
 
+    /// Whether `StructurePoolElement.CODEC` is a non-null codec on DFU's own `fieldOf`,
+    /// `optionalFieldOf` and `listOf`, so those may capture it. Weaker than
+    /// [`Self::game_static_exact`], and no evidence for its name or data: one pinned Mixin may
+    /// have put its lock around it ([`LOCKED_POOL_CODEC_FILES`]). The three methods are the same
+    /// with that Mixin and without it, so an uncertain row passes too. Any other Mixin gets the
+    /// class-level rule. A target whose Mixins may be unseen is refused. `Absent`: true;
+    /// `Pending`: false.
+    pub fn game_pool_element_codec_kept(&self) -> bool {
+        let selection = match &*self.game_mixins {
+            GameMixins::Absent => return true,
+            GameMixins::Pending => return false,
+            GameMixins::Selected(selection) => selection,
+        };
+        selection.complete(POOL_ELEMENT_CLASS)
+            && selection.on(POOL_ELEMENT_CLASS).iter().all(|m| {
+                // A plugin that may edit the class under this Mixin made it opaque, and a Mixin
+                // on the lock could give it the methods its pinned bytes lack.
+                let pinned = m.locked_pool_codec
+                    && m.summary.opaque.is_none()
+                    && selection.complete(POOL_CODEC_LOCK)
+                    && selection.on(POOL_CODEC_LOCK).is_empty();
+                pinned
+                    || static_safe(
+                        m,
+                        POOL_ELEMENT_CLASS,
+                        "CODEC",
+                        "Lcom/mojang/serialization/Codec;",
+                        None,
+                        ExpressionRule::Each,
+                    )
+            })
+    }
+
     /// [`Self::game_static_exact`] for a single `Blocks` constant with pinned facts (false without
     /// them). A `<clinit>` handler on the registration call every block shares passes when its
     /// expression requires another block's id, which that constant's facts do not read
@@ -3424,6 +3516,39 @@ impl StdHost {
         .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
     }
 
+    /// Whether `Heightmap.Types.CODEC` still holds a codec whose `optionalFieldOf(String, Object)`
+    /// is DFU's own default, which only captures the codec and the value. In 26.3 (javap)
+    /// `<clinit>` 142..150 stores the `EnumCodec` that `StringRepresentable.fromEnum` makes, and
+    /// neither that class nor its superclass overrides the default. This says nothing about the
+    /// codec's names or data, so it is weaker than [`Self::game_static_exact`]: a Mixin that only
+    /// adds state to the constants (C2ME's `HeightMapTypeMixin`, on `<init>`) keeps it.
+    /// `Absent`: true; `Pending`: false.
+    pub fn heightmap_codec_kept(&self) -> bool {
+        const TYPES: &str = "net/minecraft/world/level/levelgen/Heightmap$Types";
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        self.game_static_final_kept(TYPES, "CODEC", "Lcom/mojang/serialization/Codec;")
+            && [
+                (
+                    "fromEnum",
+                    "(Ljava/util/function/Supplier;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+                ),
+                (
+                    "fromEnumWithMapping",
+                    "(Ljava/util/function/Supplier;Ljava/util/function/Function;)Lnet/minecraft/util/StringRepresentable$EnumCodec;",
+                ),
+            ]
+            .into_iter()
+            .all(|(name, descriptor)| self.game_method_unselected(NAMES, name, descriptor))
+            // A merged method or an added interface could replace the default.
+            && [
+                "net/minecraft/util/StringRepresentable$EnumCodec",
+                "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+                "com/mojang/serialization/Codec",
+            ]
+            .into_iter()
+            .all(|class| self.game_class_untargeted(class))
+    }
+
     /// [`Self::weighted_list_codec_exact`] for `WeightedList.nonEmptyCodec(MapCodec)`: the static
     /// methods it runs in 26.3, whose last step is `Codec.validate` on the same wrapper.
     pub fn weighted_nonempty_codec_exact(&self) -> bool {
@@ -3474,6 +3599,26 @@ impl StdHost {
         .into_iter()
         .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
             && self.game_static_exact(CLIMATE_POINT_CLASS, "CODEC", "Lcom/mojang/serialization/Codec;")
+    }
+
+    /// Whether no selected game Mixin has code in `ExtraCodecs.compactListCodec(Codec)`, in the
+    /// overload it calls or in the three lambdas their result keeps (javap of 26.3). The rest of
+    /// what it runs is DFU's and the JDK's. `Absent`: true; `Pending`: false.
+    pub fn compact_list_codec_exact(&self) -> bool {
+        const EITHER: &str = "Lcom/mojang/datafixers/util/Either;";
+        const LIST: &str = "Ljava/util/List;";
+        const CODEC: &str = "Lcom/mojang/serialization/Codec;";
+        [
+            ("compactListCodec", format!("({CODEC}){CODEC}")),
+            ("compactListCodec", format!("({CODEC}{CODEC}){CODEC}")),
+            ("lambda$compactListCodec$0", format!("({EITHER}){LIST}")),
+            ("lambda$compactListCodec$1", format!("({LIST}){LIST}")),
+            ("lambda$compactListCodec$2", format!("({LIST}){EITHER}")),
+        ]
+        .iter()
+        .all(|(name, descriptor)| {
+            self.game_method_unselected("net/minecraft/util/ExtraCodecs", name, descriptor)
+        })
     }
 
     /// Whether no selected game Mixin has code in what `InclusiveRange.codec(Codec)` runs in 26.3
@@ -4723,6 +4868,7 @@ mod tests {
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                locked_pool_codec: false,
                 item_constructor_read: false,
                 separate_biome_codecs: false,
             };
@@ -4806,6 +4952,7 @@ mod tests {
                 main_argument_unread: BTreeSet::new(),
                 late_client_injector: false,
                 lazy_biome_codec: false,
+                locked_pool_codec: false,
                 item_constructor_read: false,
                 separate_biome_codecs: false,
             };
@@ -5866,6 +6013,77 @@ mod tests {
         }
     }
 
+    /// `ItemStack.<clinit>` stores `optionalEmptyMap(CODEC).xmap(..)` in `OPTIONAL_CODEC`. The
+    /// tooltip handlers and merged statics packs put on `ItemStack` leave it as stored. A handler
+    /// on the store's own calls, on a function the codec holds, or a second store does not.
+    #[test]
+    fn optional_stack_codec_survives_only_mixins_off_its_dataflow() {
+        const STACK: &str = "net/minecraft/world/item/ItemStack";
+        const DESC: &str = "Lcom/mojang/serialization/Codec;";
+        let mixin = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                     @Mixin(targets = \"net.minecraft.world.item.ItemStack\")\n\
+                     public class {name} {{ {body} }}\n"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            mixin(
+                "StackTooltip",
+                "@Unique private static final ThreadLocal HELD = new ThreadLocal();\n\
+                 @Inject(method = \"addToTooltip\", at = @At(\"HEAD\"), cancellable = true)\n\
+                 void tip(CallbackInfo ci) { ci.cancel(); }",
+            ),
+            mixin(
+                "StackStream",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/item/ItemStack;createOptionalStreamCodec(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;\"))\n\
+                 private static Object stream(Object old) { return old; }",
+            ),
+            mixin(
+                "StackMap",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/Codec;xmap(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static java.util.function.Function read(java.util.function.Function old) { return null; }",
+            ),
+            mixin(
+                "StackOptional",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/util/ExtraCodecs;optionalEmptyMap(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static Object inner(Object old) { return null; }",
+            ),
+            mixin(
+                "StackLambda",
+                "@Overwrite private static Object lambda$static$3(Object value) { return null; }",
+            ),
+            mixin(
+                "StackMutable",
+                "@Shadow @Mutable @Final public static Object OPTIONAL_CODEC;",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, exact) in [
+            ("demo/StackTooltip", true),
+            ("demo/StackStream", true),
+            ("demo/StackMap", false),
+            ("demo/StackOptional", false),
+            ("demo/StackLambda", false),
+        ] {
+            let host = host(&classes, &[(name, STACK)]);
+            assert_eq!(
+                host.game_static_exact(STACK, "OPTIONAL_CODEC", DESC),
+                exact,
+                "{name}"
+            );
+        }
+        let mutable = host(&classes, &[("demo/StackMutable", STACK)]);
+        assert!(!mutable.game_static_exact(STACK, "OPTIONAL_CODEC", "Ljava/lang/Object;"));
+    }
+
     /// Shulker Box Tooltip's cancellable `addToTooltip` handler and Fabric transfer's `items`
     /// accessor cannot change the two codecs `ItemContainerContents.<clinit>` stores. A handler
     /// on a store's own call or on a function a codec holds changes that codec only.
@@ -6277,6 +6495,220 @@ mod tests {
             assert!(!host.game_biome_codec_kept("CODEC"), "{target}");
             assert!(!host.game_biome_codec_kept("LIST_CODEC"), "{target}");
         }
+    }
+
+    /// Without pinned bytes `StructurePoolElement.CODEC` gets the class-level rule alone.
+    #[test]
+    fn pool_element_codec_survives_only_mixins_that_read() {
+        let element = |name: &str, body: &str| {
+            mixin(
+                name,
+                &POOL_ELEMENT_CLASS.replace('/', "."),
+                &body.replace("NAME", name),
+            )
+        };
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            element(
+                "PoolReader",
+                "public interface NAME { @Accessor(\"projection\") Object demo$get(); }",
+            ),
+            element(
+                "PoolSetter",
+                "public interface NAME { @Mutable @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            element(
+                "PoolMutable",
+                "public class NAME { @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            element(
+                "PoolStore",
+                "public class NAME { @Shadow public static com.mojang.serialization.Codec CODEC;\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) { CODEC = null; } }",
+            ),
+            element(
+                "PoolDispatch",
+                "public class NAME { @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/Codec;dispatch(Ljava/lang/String;Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static Object key(Object old) { return null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, kept) in [
+            ("demo/PoolReader", true),
+            ("demo/PoolSetter", false),
+            ("demo/PoolMutable", false),
+            ("demo/PoolStore", false),
+            ("demo/PoolDispatch", false),
+        ] {
+            let host = host(&classes, &[(name, POOL_ELEMENT_CLASS)]);
+            assert_eq!(host.game_pool_element_codec_kept(), kept, "{name}");
+        }
+        // Every selected Mixin has to pass, not one of them.
+        let both = host(
+            &classes,
+            &[
+                ("demo/PoolReader", POOL_ELEMENT_CLASS),
+                ("demo/PoolStore", POOL_ELEMENT_CLASS),
+            ],
+        );
+        assert!(!both.game_pool_element_codec_kept());
+        assert!(StdHost::new().game_pool_element_codec_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.game_pool_element_codec_kept());
+    }
+
+    /// C2ME's Mixin replaces the field and passes by its bytes alone, never by its name, and only
+    /// for [`StdHost::game_pool_element_codec_kept`].
+    #[test]
+    fn the_pool_codec_lock_is_known_by_its_bytes_only() {
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            (
+                format!("{LOCKED_POOL_CODEC_MIXIN}.java"),
+                "package com.ishland.c2me.fixes.chunkio.threading_issues.mixin;\n\
+                 import com.ishland.c2me.fixes.chunkio.threading_issues.common.SynchronizedCodec;\n\
+                 import com.mojang.serialization.Codec;\n\
+                 import org.spongepowered.asm.mixin.*;\n\
+                 import org.spongepowered.asm.mixin.injection.*;\n\
+                 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;\n\
+                 @Mixin(targets = \"net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement\")\n\
+                 public class MixinStructurePoolElement {\n\
+                   @Mutable @Shadow @Final public static Codec CODEC;\n\
+                   @Inject(method = \"<clinit>\", at = @At(\"RETURN\"))\n\
+                   private static void onCLInit(CallbackInfo info) { CODEC = new SynchronizedCodec(CODEC); }\n\
+                 }\n"
+                    .into(),
+            ),
+            (
+                format!("{POOL_CODEC_LOCK}.java"),
+                "package com.ishland.c2me.fixes.chunkio.threading_issues.common;\n\
+                 public class SynchronizedCodec implements com.mojang.serialization.Codec {\n\
+                   private final Object delegate;\n\
+                   public SynchronizedCodec(com.mojang.serialization.Codec delegate) { this.delegate = delegate; }\n\
+                 }\n"
+                    .into(),
+            ),
+            mixin(
+                "PoolStore",
+                &POOL_ELEMENT_CLASS.replace('/', "."),
+                "public class PoolStore { @Shadow public static com.mojang.serialization.Codec CODEC;\n\
+                 @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) private static void hook(CallbackInfo ci) { CODEC = null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        let build = |mixins: &[&str]| {
+            let selected: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|name| ((*name).to_owned(), [POOL_ELEMENT_CLASS.to_owned()].into()))
+                .collect();
+            Selection::build(&selected, Vec::new(), &|name| classes.get(name))
+        };
+        // Answers whether the defaults may capture the field, before and after the cache.
+        let kept = |selection: Selection| {
+            let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+            let [built, cached] = [selection, cached].map(|selection| {
+                let mut host = StdHost::new();
+                host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                assert!(!host.game_static_exact(POOL_ELEMENT_CLASS, "CODEC", BIOME_CODEC_DESC));
+                host.game_pool_element_codec_kept()
+            });
+            assert_eq!(built, cached);
+            built
+        };
+        let alone = [LOCKED_POOL_CODEC_MIXIN];
+        assert!(!build(&alone).on(POOL_ELEMENT_CLASS)[0].locked_pool_codec);
+        assert!(!kept(build(&alone)));
+
+        // As if the bytes were the pinned ones.
+        let pinned = |mixins: &[&str], why: Option<&str>| {
+            let mut selection = build(mixins);
+            selection.replace_mixins(|_, m| {
+                (m.summary.mixin == LOCKED_POOL_CODEC_MIXIN).then(|| {
+                    let mut copy = why.map_or_else(|| (**m).clone(), |why| m.opaque(why.into()));
+                    copy.locked_pool_codec = true;
+                    Arc::new(copy)
+                })
+            });
+            selection
+        };
+        assert!(kept(pinned(&alone, None)));
+        assert!(!kept(pinned(&alone, Some("its plugin may edit the class"))));
+        let beside = [LOCKED_POOL_CODEC_MIXIN, "demo/PoolStore"];
+        assert!(!kept(pinned(&beside, None)));
+        let mut lock = pinned(&alone, None);
+        let mixins = lock.by_target[POOL_ELEMENT_CLASS].clone();
+        lock.by_target.insert(POOL_CODEC_LOCK.to_owned(), mixins);
+        assert!(!kept(lock));
+        for target in [POOL_ELEMENT_CLASS, POOL_CODEC_LOCK] {
+            let mut selection = pinned(&alone, None);
+            selection.mark_incomplete(&[target.to_owned()].into());
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            assert!(!host.game_pool_element_codec_kept(), "{target}");
+        }
+    }
+
+    /// `PackSource.BUILT_IN` is one object. A Mixin which may change its class's statics counts it,
+    /// and so does a selection which is not known yet. The other sources have no answer.
+    #[test]
+    fn pack_source_built_in_counts_under_a_mixin_on_its_class() {
+        const SOURCE: &str = "net/minecraft/server/packs/repository/PackSource";
+        const TYPE: &str = "Lnet/minecraft/server/packs/repository/PackSource;";
+        let mut plain = StdHost::new();
+        let (first, counted) = get(&mut plain, SOURCE, "BUILT_IN", TYPE);
+        assert_eq!(counted, 0);
+        let (second, counted) = get(&mut plain, SOURCE, "BUILT_IN", TYPE);
+        assert_eq!(counted, 0);
+        let (Value::Host(a), Value::Host(b)) = (&first, &second) else {
+            panic!("{first:?} {second:?}");
+        };
+        assert_eq!(a.key(), "game/pack-source/BUILT_IN");
+        assert_eq!(a.same_object(b), Some(true));
+        assert!(plain.is_strongly_reachable_handle(a));
+        for name in ["DEFAULT", "FEATURE", "WORLD", "SERVER"] {
+            assert_eq!(get(&mut plain, SOURCE, name, TYPE).1, 1, "{name}");
+        }
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert_eq!(get(&mut pending, SOURCE, "BUILT_IN", TYPE).1, 1);
+
+        let mixin = |name: &str, member: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     @Mixin(targets = \"net.minecraft.server.packs.repository.PackSource\")\n\
+                     public class {name} {{ {member} }}\n"
+                ),
+            )
+        };
+        let extra = [
+            mixin(
+                "SourceKept",
+                "@Unique private static int demo() { return 1; }",
+            ),
+            mixin(
+                "SourceMade",
+                "@Overwrite public static Object create(Object name, boolean add) { return null; }",
+            ),
+        ];
+        let Some(classes) = classes(&extra) else {
+            return;
+        };
+        let mut kept = host(&classes, &[("demo/SourceKept", SOURCE)]);
+        assert_eq!(get(&mut kept, SOURCE, "BUILT_IN", TYPE).1, 0);
+        let mut mixed = host(&classes, &[("demo/SourceMade", SOURCE)]);
+        assert_eq!(get(&mut mixed, SOURCE, "BUILT_IN", TYPE).1, 1);
     }
 
     #[test]
@@ -7716,6 +8148,135 @@ mod tests {
         assert!(!pending.climate_list_codec_exact());
     }
 
+    /// `ExtraCodecs.compactListCodec` runs as in 26.3 only while no handler sits in it, in the
+    /// overload it calls or in the lambdas that convert its data.
+    #[test]
+    fn compact_list_codec_follows_the_mixins_in_its_factory() {
+        const EXTRA: &str = "net/minecraft/util/ExtraCodecs";
+        const PROCESSOR: &str =
+            "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType";
+        let cases = [
+            ("Both", EXTRA, "compactListCodec", false),
+            (
+                "One",
+                EXTRA,
+                "compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                false,
+            ),
+            (
+                "Two",
+                EXTRA,
+                "compactListCodec(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;",
+                false,
+            ),
+            ("Decoded", EXTRA, "lambda$compactListCodec$0", false),
+            ("Whole", EXTRA, "lambda$compactListCodec$1", false),
+            ("Encoded", EXTRA, "lambda$compactListCodec$2", false),
+            ("Every", EXTRA, "*", false),
+            ("Checked", EXTRA, "nonEmptyList", true),
+            ("Vector", EXTRA, "lambda$static$0", true),
+            ("Stored", PROCESSOR, "<clinit>", true),
+        ];
+        let Some(classes) = classes(&cases.map(|(name, target, method, _)| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        })) else {
+            return;
+        };
+        for (name, target, _, exact) in cases {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.compact_list_codec_exact(), exact, "{name}");
+            for field in ["SINGLE_CODEC", "LIST_OBJECT_CODEC"] {
+                assert_eq!(
+                    host.game_static_exact(PROCESSOR, field, BIOME_CODEC_DESC),
+                    name != "Stored",
+                    "{name}: {field}"
+                );
+            }
+        }
+        assert!(StdHost::new().compact_list_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.compact_list_codec_exact());
+        assert!(!pending.game_static_exact(PROCESSOR, "SINGLE_CODEC", BIOME_CODEC_DESC));
+    }
+
+    /// Lithostitched's own accessor makes `PlacedFeature.feature` mutable, which does not reach
+    /// `LIST_CODEC`. Nor does a handler on the `holder` call, which makes `CODEC` alone. One on
+    /// the `holderSet` call or on the record does.
+    #[test]
+    fn placed_feature_list_codec_survives_only_mixins_off_its_dataflow() {
+        const PLACED: &str = "net/minecraft/world/level/levelgen/placement/PlacedFeature";
+        let placed = |name: &str, body: &str| {
+            mixin(
+                name,
+                "net.minecraft.world.level.levelgen.placement.PlacedFeature",
+                body,
+            )
+        };
+        let argument = |name: &str, target: &str| {
+            placed(
+                name,
+                &format!(
+                    "public class {name} {{ @ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"{target}\")) private static Object element(Object old) {{ return null; }} }}"
+                ),
+            )
+        };
+        const OF_KEY: &str = "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            placed(
+                "PlacedFeatureSetter",
+                "public interface PlacedFeatureSetter { @Mutable @Accessor(\"feature\") void demo$set(Object feature); }",
+            ),
+            placed(
+                "PlacedCodecSetter",
+                "public interface PlacedCodecSetter { @Mutable @Accessor(\"LIST_CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            argument(
+                "PlacedHolder",
+                &format!("Lnet/minecraft/core/registries/codec/RegistryCodecs;holder{OF_KEY}"),
+            ),
+            argument(
+                "PlacedSet",
+                &format!("Lnet/minecraft/core/registries/codec/RegistryCodecs;holderSet{OF_KEY}"),
+            ),
+            argument(
+                "PlacedRecord",
+                "Lcom/mojang/serialization/codecs/RecordCodecBuilder;create(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;",
+            ),
+            placed(
+                "PlacedLambda",
+                "public class PlacedLambda { @Overwrite private static Object lambda$static$0(Object instance) { return null; } }",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, exact) in [
+            ("PlacedFeatureSetter", true),
+            ("PlacedHolder", true),
+            ("PlacedCodecSetter", false),
+            ("PlacedSet", false),
+            ("PlacedRecord", false),
+            ("PlacedLambda", false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), PLACED)]);
+            assert_eq!(
+                host.game_static_exact(PLACED, "LIST_CODEC", BIOME_CODEC_DESC),
+                exact,
+                "{name}"
+            );
+        }
+    }
+
     /// `InclusiveRange.codec` keeps its name only while no handler sits in what it runs, and `INT`
     /// also needs its own `<clinit>` unchanged.
     #[test]
@@ -7766,6 +8327,102 @@ mod tests {
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.inclusive_range_codec_exact());
         assert!(!pending.game_static_exact(RANGE, "INT", DESC));
+    }
+
+    /// `Heightmap.Types.CODEC` keeps DFU's default-valued field while no Mixin could store another
+    /// codec, change the factory or give the codec class its own method. C2ME's Mixin adds an
+    /// interface and a field to the constants from their constructor, which changes none of these.
+    #[test]
+    fn heightmap_codecs_follow_the_mixins_that_could_replace_them() {
+        const TYPES: &str = "net/minecraft/world/level/levelgen/Heightmap$Types";
+        const NAMES: &str = "net/minecraft/util/StringRepresentable";
+        const ENUM: &str = "net/minecraft/util/StringRepresentable$EnumCodec";
+        const BASE: &str = "net/minecraft/util/StringRepresentable$StringRepresentableCodec";
+        const CODEC: &str = "com/mojang/serialization/Codec";
+        const DESC: &str = "Lcom/mojang/serialization/Codec;";
+        let on = |name: &str, target: &str, body: &str| {
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!("public class {name} {body}"),
+            )
+        };
+        let hook = |name: &str, target: &str, method: &str| {
+            on(
+                name,
+                target,
+                &format!(
+                    "{{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let own = "{ public Object optionalFieldOf(String name, Object value) { return null; } }";
+        let Some(classes) = classes(&[
+            (
+                "com/mojang/serialization/Codec.java".into(),
+                "package com.mojang.serialization; public interface Codec {}".into(),
+            ),
+            (
+                "demo/HeightBytes.java".into(),
+                "package demo; public interface HeightBytes { byte[] getNameBytes(); }".into(),
+            ),
+            on(
+                "HeightNames",
+                TYPES,
+                "implements HeightBytes { private byte[] nameBytes; \
+                 @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void postInit(CallbackInfo ci) { demo.Absent.call(); this.nameBytes = new byte[0]; } \
+                 public byte[] getNameBytes() { return this.nameBytes; } }",
+            ),
+            hook("HeightClinit", TYPES, "<clinit>"),
+            hook("HeightEvery", TYPES, "*"),
+            on(
+                "HeightMutable",
+                TYPES,
+                "{ @Shadow @Mutable @Final public static com.mojang.serialization.Codec CODEC; }",
+            ),
+            mixin(
+                "HeightSetter",
+                &TYPES.replace('/', "."),
+                "public interface HeightSetter { @Accessor(\"CODEC\") static void demo$set(com.mojang.serialization.Codec codec) { throw new AssertionError(); } }",
+            ),
+            hook("NamesFactory", NAMES, "fromEnum"),
+            hook("NamesMapping", NAMES, "fromEnumWithMapping"),
+            hook("NamesLookup", NAMES, "createNameLookup"),
+            on("EnumOwn", ENUM, own),
+            on("BaseOwn", BASE, own),
+            on(
+                "EnumDuck",
+                ENUM,
+                "implements HeightBytes { public byte[] getNameBytes() { return null; } }",
+            ),
+            on("CodecOwn", CODEC, own),
+        ]) else {
+            return;
+        };
+        for (name, target, kept) in [
+            ("HeightNames", TYPES, true),
+            ("HeightClinit", TYPES, false),
+            ("HeightEvery", TYPES, false),
+            ("HeightMutable", TYPES, false),
+            ("HeightSetter", TYPES, false),
+            ("NamesFactory", NAMES, false),
+            ("NamesMapping", NAMES, false),
+            ("NamesLookup", NAMES, true),
+            ("EnumOwn", ENUM, false),
+            ("BaseOwn", BASE, false),
+            ("EnumDuck", ENUM, false),
+            ("CodecOwn", CODEC, false),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.heightmap_codec_kept(), kept, "{name}");
+        }
+        // The kept shape is still no evidence for the codec's names or data.
+        let names = host(&classes, &[("demo/HeightNames", TYPES)]);
+        assert!(!names.game_static_exact(TYPES, "CODEC", DESC));
+        assert!(StdHost::new().heightmap_codec_kept());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.heightmap_codec_kept());
     }
 
     /// ModernFix's `method = "*"` redirect passes on `Climate.ParameterPoint` by its bytes alone.
@@ -8991,6 +9648,7 @@ mod tests {
                 assert_eq!(before.main_argument_unread, after.main_argument_unread);
                 assert_eq!(before.late_client_injector, after.late_client_injector);
                 assert_eq!(before.lazy_biome_codec, after.lazy_biome_codec);
+                assert_eq!(before.locked_pool_codec, after.locked_pool_codec);
                 assert_eq!(before.item_constructor_read, after.item_constructor_read);
                 assert_eq!(before.separate_biome_codecs, after.separate_biome_codecs);
                 assert_eq!(before.summary.members.len(), after.summary.members.len());
@@ -9141,6 +9799,14 @@ mod tests {
         let mut v30 = valid.clone();
         v30[..8].copy_from_slice(b"DCGM0030");
         assert!(Selection::from_bytes(&v30).is_none());
+        // v31 did not record the pinned lock around `StructurePoolElement.CODEC`.
+        let mut v31 = valid.clone();
+        v31[..8].copy_from_slice(b"DCGM0031");
+        assert!(Selection::from_bytes(&v31).is_none());
+        // v32 described only one of the two independent selection additions.
+        let mut v32 = valid.clone();
+        v32[..8].copy_from_slice(b"DCGM0032");
+        assert!(Selection::from_bytes(&v32).is_none());
         // Bad magic, truncated prefixes, and trailing garbage all return None cleanly.
         let mut bad_magic = valid.clone();
         bad_magic[0] ^= 0xff;
@@ -9171,7 +9837,7 @@ mod codec {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    const MAGIC: &[u8; 8] = b"DCGM0031";
+    const MAGIC: &[u8; 8] = b"DCGM0033";
 
     struct Encoder {
         intern: HashMap<String, u32>,
@@ -9381,6 +10047,7 @@ mod codec {
             self.pairs(&m.main_argument_unread);
             self.bool(m.late_client_injector);
             self.bool(m.lazy_biome_codec);
+            self.bool(m.locked_pool_codec);
             self.bool(m.item_constructor_read);
             self.bool(m.separate_biome_codecs);
             let s = &*m.summary;
@@ -9582,6 +10249,7 @@ mod codec {
         enc.bool(selection.source_silent_unstored);
         enc.bool(selection.language_uninjected);
         enc.bool(selection.category_sort_verified);
+        enc.strings(&selection.reviewed_key_mixins);
         enc.finish()
     }
 
@@ -9833,6 +10501,7 @@ mod codec {
             let main_argument_unread = self.pairs()?;
             let late_client_injector = self.bool()?;
             let lazy_biome_codec = self.bool()?;
+            let locked_pool_codec = self.bool()?;
             let item_constructor_read = self.bool()?;
             let separate_biome_codecs = self.bool()?;
             let mixin = self.string()?;
@@ -9960,6 +10629,7 @@ mod codec {
                 main_argument_unread,
                 late_client_injector,
                 lazy_biome_codec,
+                locked_pool_codec,
                 item_constructor_read,
                 separate_biome_codecs,
                 summary: Arc::new(MixinSummary {
@@ -10105,6 +10775,7 @@ mod codec {
         let source_silent_unstored = dec.bool()?;
         let language_uninjected = dec.bool()?;
         let category_sort_verified = dec.bool()?;
+        let reviewed_key_mixins = dec.string_set()?;
         if dec.pos != dec.bytes.len() {
             return None;
         }
@@ -10118,6 +10789,7 @@ mod codec {
             source_silent_unstored,
             language_uninjected,
             category_sort_verified,
+            reviewed_key_mixins,
             launch_classes,
             refused: Default::default(),
             graph,

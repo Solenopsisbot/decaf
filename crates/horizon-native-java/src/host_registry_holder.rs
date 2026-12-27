@@ -1672,12 +1672,9 @@ pub(crate) fn instance_call(
     }
     if let Value::Host(h) = receiver
         && h.is_vanilla_sound_holder()
-        && matches!(r.owner.as_str(), HOLDER | OWNER)
-        && args.is_empty()
-        && r.name == "key"
-        && r.descriptor == "()Lnet/minecraft/resources/ResourceKey;"
+        && let Some(answer) = crate::sound_event::holder_call(host, r, h, args)
     {
-        return Some(Ok(h.held()[0].clone()));
+        return Some(Ok(answer));
     }
     let parts = parts(receiver)?;
     // Inherited Object members use this host kind's fixed class and identity

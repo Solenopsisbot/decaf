@@ -96,6 +96,41 @@ fn the_script_lists_a_game_folder() {
          opaque config\n{mods}opaque options.txt\n"
     );
     assert_eq!(text(&list(game.path())), expect);
+    // Only when asked: the names in `config`, and nothing about what they are.
+    let list_config = |game: &Path| {
+        Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(&script)
+            .arg("--list-config")
+            .arg(game)
+            .output()
+            .expect("python3")
+    };
+    std::fs::write(at("config/sub/b.json"), "abc").unwrap();
+    std::os::unix::fs::symlink("nowhere", at("config/link")).unwrap();
+    let listed = "dir config\nopaque config/a.jar\nopaque config/link\nopaque config/sub\n";
+    assert_eq!(
+        text(&list_config(game.path())),
+        expect.replace("opaque config\n", listed)
+    );
+    assert_eq!(text(&list(game.path())), expect, "the default list");
+    // A link to a folder, a file or nothing at `config` is not a listed folder.
+    let config = game.path().join("config");
+    std::fs::rename(&config, game.path().join("elsewhere")).unwrap();
+    for case in ["nothing", "link", "file"] {
+        match case {
+            "link" => std::os::unix::fs::symlink("elsewhere", &config).unwrap(),
+            "file" => std::fs::write(&config, "").unwrap(),
+            _ => {}
+        }
+        let out = list_config(game.path());
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{case}: {}",
+            text(&out)
+        );
+        let _ = std::fs::remove_file(&config);
+    }
     std::fs::write(at("mods/a\nfile b"), "").unwrap();
     let out = list(game.path());
     assert!(

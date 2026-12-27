@@ -863,6 +863,7 @@ mod tests {
             | "w1220_item_value_records"
             | "cooking_fuel_records"
             | "w1220_entity_data_accessor_identity"
+            | "equipment_damage_literals"
             | "review_w1220_p4_define_id_on_an_interface_is_not_answered" => {}
             _ => java_sources(&crate_dir.join("src/bridge/fixtures"), &mut sources),
         }
@@ -881,6 +882,7 @@ mod tests {
                 | "review_w1220_p4_define_id_on_an_interface_is_not_answered"
                 | "voxel_shape_for_all_boxes"
                 | "registry_keys_answer_only_a_registered_id"
+                | "equipment_damage_literals"
         ) {
             let cp = std::env::join_paths(std::iter::once(shims.unwrap().join("shims.jar")).chain(
                 std::env::split_paths(&std::env::var_os("DECAF_SCAN_LIBS_CP").unwrap()),
@@ -903,6 +905,8 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/entitydata/EntityDataProbe.java"));
             } else if test == "registry_keys_answer_only_a_registered_id" {
                 javac.arg(crate_dir.join("tests/fixtures/registration/RegistryKeysProbe.java"));
+            } else if test == "equipment_damage_literals" {
+                javac.arg(crate_dir.join("tests/fixtures/items/EquipmentLiteralsProbe.java"));
             } else if test == "voxel_shape_for_all_boxes" {
                 javac.arg(crate_dir.join("tests/fixtures/shapes/BoxCollector.java"));
             }
@@ -4649,6 +4653,144 @@ mod tests {
         std::fs::remove_dir_all(out).unwrap();
     }
 
+    /// `Equippable.Builder.setDamageOnHurt` stores its argument. Once a counted call has answered
+    /// a number or a boolean, only a literal given to a builder of the same straight-line code is
+    /// known. Anything else, another setter and a selected Mixin stay counted.
+    #[test]
+    #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
+    fn equipment_damage_literals() {
+        let dir = PathBuf::from(std::env::var_os("DECAF_MODMETA_SHIMS").unwrap());
+        let Some((vm, out)) = bridge_fixture_with_shims("equipment_damage_literals", Some(&dir))
+        else {
+            return;
+        };
+        let mut attachment = vm.attach().unwrap();
+        // SAFETY: JNI references stay within the attachment.
+        let mut env = unsafe { attachment.raw_env() };
+        crate::sandbox::register(&mut env).unwrap();
+        super::super::scope(&mut env, |env| {
+            let facts = Facts::read(dir.join("facts.txt").to_str().unwrap())?;
+            let _session = install(State::try_new(StdHost::with_counted_history(), facts)?);
+            let probe = "decaf/rt/EquipmentLiteralsProbe";
+            let equip = "net/minecraft/world/item/equipment/Equippable";
+            let slot = "net/minecraft/world/entity/EquipmentSlot";
+            let holder = "net/minecraft/core/Holder";
+            for step in ["verify", "install"] {
+                let done = env
+                    .call_static_method(probe, step, "()V", &[])
+                    .map_err(|_| crate::java_error(env));
+                assert!(done.is_ok(), "{step}: {done:?}");
+            }
+            let head = env
+                .get_static_field(slot, "HEAD", format!("L{slot};"))
+                .unwrap()
+                .l()
+                .unwrap();
+            let iron = env
+                .call_static_method(
+                    "net/minecraft/sounds/SoundEvents",
+                    "$decaf$get$ARMOR_EQUIP_IRON",
+                    format!("()L{holder};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+
+            fn run<'l>(
+                env: &mut JNIEnv<'l>,
+                method: &str,
+                slot: &JObject,
+                sound: &JObject,
+                flag: bool,
+            ) -> Result<JObject<'l>, String> {
+                env.call_static_method(
+                    "decaf/rt/EquipmentLiteralsProbe$Runs",
+                    method,
+                    "(Lnet/minecraft/world/entity/EquipmentSlot;Lnet/minecraft/core/Holder;Z)\
+                     Lnet/minecraft/world/item/equipment/Equippable;",
+                    &[
+                        JValue::Object(slot),
+                        JValue::Object(sound),
+                        JValue::Bool(u8::from(flag)),
+                    ],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+            }
+            fn flag(env: &mut JNIEnv, record: &JObject, name: &str) -> bool {
+                env.call_method(record, name, "()Z", &[])
+                    .unwrap()
+                    .z()
+                    .unwrap()
+            }
+            let count = || with(|s| s.unknown_count());
+
+            // No counted number or boolean yet: every value is the mod's own.
+            for hurt in [false, true] {
+                let record = run(env, "parameter", &head, &iron, hurt).unwrap();
+                assert_eq!(flag(env, &record, "damageOnHurt"), hurt);
+            }
+            assert_eq!(count(), 0);
+
+            with(|s| s.backend.host().mark_counted_numeric_for_test());
+            for (method, hurt) in [("literal", false), ("guarded", false), ("set", true)] {
+                let record = run(env, method, &head, &iron, true).unwrap();
+                assert!(!is_placeholder(env, &record), "{method}");
+                assert_eq!(flag(env, &record, "damageOnHurt"), hurt, "{method}");
+                // The setter changed nothing else.
+                assert!(flag(env, &record, "dispensable"), "{method}");
+                assert!(flag(env, &record, "swappable"), "{method}");
+                assert!(!flag(env, &record, "equipOnInteract"), "{method}");
+                assert!(!flag(env, &record, "canBeSheared"), "{method}");
+                for (getter, ty, want) in [("slot", slot, &head), ("equipSound", holder, &iron)] {
+                    let held = env
+                        .call_method(&record, getter, format!("()L{ty};"), &[])
+                        .unwrap()
+                        .l()
+                        .unwrap();
+                    assert!(env.is_same_object(held, want).unwrap(), "{method} {getter}");
+                }
+            }
+            assert_eq!(count(), 0);
+
+            // A boolean that may be a counted false, and a setter with no model.
+            for (method, setter) in [
+                ("parameter", "setDamageOnHurt"),
+                ("swappable", "setSwappable"),
+            ] {
+                let before = count();
+                let error = run(env, method, &head, &iron, false).unwrap_err();
+                assert!(error.contains(setter), "{method}: {error}");
+                assert!(count() > before, "{method}");
+            }
+            // The counted setter leaves no clean builder behind for a later build.
+            let before = count();
+            if let Ok(record) = run(env, "held", &head, &iron, false) {
+                assert!(is_placeholder(env, &record));
+            }
+            assert!(count() > before);
+
+            // A selected Mixin on either class: its 26.3 body may not be the one that runs.
+            let target = env.new_string(equip).unwrap();
+            env.call_static_method(
+                "decaf/rt/GameMixins",
+                "markTargeted",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            let before = count();
+            assert!(run(env, "literal", &head, &iron, true).is_err());
+            assert!(count() > before);
+            Ok(())
+        })
+        .unwrap();
+        attachment.detach().unwrap();
+        // SAFETY: session closed and owner detached.
+        unsafe { vm.destroy() }.unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
     /// Wave 1220 P4 (`item_values.rs`): every record keeps the exact references it was given,
     /// the builder runs the real Guava list, `createAttributes` follows 26.3's offsets 0..139,
     /// and `WrittenBookContent` throws the game's own generation message. Nothing is counted.
@@ -8285,6 +8427,42 @@ mod tests {
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
             assert!(env.is_same_object(&item, &result).unwrap());
+            // Farmer's Delight apple cider: alwaysEdible with neither number.
+            let cider = env
+                .new_object(&food_builder, "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let counted = with(|s| s.unknown_count());
+            let setter = env
+                .call_method(&cider, "alwaysEdible", format!("()L{food_builder};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&cider, &setter).unwrap());
+            assert_eq!(with(|s| s.unknown_count()), counted);
+            let edible = env
+                .call_method(&setter, "build", format!("()L{food_cls};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &edible));
+            assert_eq!(with(|s| s.unknown_count()), counted + 1);
+            let edible_item = env
+                .new_object(item_cls, "()V", &[])
+                .map_err(|_| crate::java_error(env))?;
+            let result = env
+                .call_method(
+                    &edible_item,
+                    "food",
+                    format!("(L{food_cls};)L{item_cls};"),
+                    &[JValue::Object(&edible)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&edible_item, &result).unwrap());
+            assert!(
+                env.call_method(&edible, "canAlwaysEat", "()Z", &[])
+                    .is_err()
+            );
+            let error = crate::java_error(env);
+            assert!(error.contains("FoodProperties$Builder#build"), "{error}");
             let mut consumers = Vec::new();
             for _ in 0..2 {
                 let consumer = env
@@ -8367,6 +8545,66 @@ mod tests {
                 .and_then(|v| v.l())
                 .map_err(|_| crate::java_error(env))?;
             assert!(env.is_same_object(&item, &result).unwrap());
+            // Farmer's Delight: a timed drink, stored as the item's component.
+            let drink = env
+                .call_static_method(
+                    factory_cls,
+                    "defaultDrink",
+                    format!("()L{builder_cls};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(!is_placeholder(env, &drink));
+            let counted = with(|s| s.unknown_count());
+            let setter = env
+                .call_method(
+                    &drink,
+                    "consumeSeconds",
+                    format!("(F)L{builder_cls};"),
+                    &[JValue::Float(0.8)],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(env.is_same_object(&drink, &setter).unwrap());
+            assert_eq!(with(|s| s.unknown_count()), counted);
+            let timed = env
+                .call_method(&setter, "build", format!("()L{consumer_cls};"), &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &timed));
+            assert_eq!(with(|s| s.unknown_count()), counted + 1);
+            let component_type = env
+                .call_static_method(
+                    "net/minecraft/core/component/DataComponents",
+                    "$decaf$get$CONSUMABLE",
+                    "()Lnet/minecraft/core/component/DataComponentType;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            let default_food = env
+                .call_static_method(
+                    factory_cls,
+                    "$decaf$get$DEFAULT_FOOD",
+                    format!("()L{consumer_cls};"),
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))?;
+            assert!(is_placeholder(env, &default_food));
+            for value in [&timed, &default_food] {
+                let result = env
+                    .call_method(
+                        &item,
+                        "component",
+                        format!("(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)L{item_cls};"),
+                        &[JValue::Object(&component_type), JValue::Object(value)],
+                    )
+                    .and_then(|v| v.l())
+                    .map_err(|_| crate::java_error(env))?;
+                assert!(env.is_same_object(&item, &result).unwrap());
+            }
             let before = with(|s| s.unknown_count());
             assert!(
                 env.call_method(&products[0], "nutrition", "()I", &[])

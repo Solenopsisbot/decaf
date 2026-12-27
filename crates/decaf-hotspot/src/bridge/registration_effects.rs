@@ -197,6 +197,7 @@ impl Backend {
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
         self.note_poi_map_exposed(&route.member);
+        self.note_holder_rebinding(&route.member, false);
         if field_read(route) {
             return;
         }
@@ -215,6 +216,15 @@ impl Backend {
         }
         if super::registry_keys::exposes(member) {
             self.registry_keys_exposed = true;
+        }
+    }
+
+    /// `StdHost::note_holder_rebinding`, for a call the host may never see. `counted` says that it
+    /// was counted at the mod's own site, where the receiver is not known. A routed call shows the
+    /// host its receiver.
+    pub(super) fn note_holder_rebinding(&mut self, member: &MethodRef, counted: bool) {
+        if let Some(session) = self.session.as_mut() {
+            session.host_mut().note_holder_rebinding(member, counted);
         }
     }
 
@@ -880,6 +890,51 @@ mod tests {
             let route = Arc::clone(lane.route(0).unwrap());
             lane.backend.note_hooked_route_entry(&route);
             assert!(lane.backend.poi_map_exposed);
+        }
+    }
+
+    /// `sound_event.rs` in the host stops answering what a game reference holds after one of these.
+    #[test]
+    fn a_call_that_may_bind_a_game_reference_again_is_noted() {
+        const REFERENCE: &str = "net/minecraft/core/Holder$Reference";
+        for (owner, name, routed, counted) in [
+            (
+                "dev/worldgen/lithostitched/mixin/common/HolderReferenceAccessor",
+                "setValue",
+                true,
+                true,
+            ),
+            (
+                "com/supermartijn642/core/extensions/CoreLibMappedRegistry",
+                "supermartijn642corelibSetRegisterOverrides",
+                true,
+                true,
+            ),
+            // A mod's own subclass runs this through a route.
+            (REFERENCE, "bindValue", false, true),
+            (REFERENCE, "value", false, false),
+            ("demo/Setting", "setValue", false, false),
+        ] {
+            let desc = "(Ljava/lang/Object;)V";
+            let state = || {
+                let mut state = State::new(StdHost::new(), Facts::default())
+                    .with_routes([RouteSpec {
+                        kind: RouteKind::Static,
+                        member: member(owner, name, desc),
+                    }])
+                    .unwrap();
+                state.ensure_models_bound().unwrap();
+                state
+            };
+            let mut entered = state();
+            let route = Arc::clone(entered.route(0).unwrap());
+            entered.backend.note_hooked_route_entry(&route);
+            let seen = entered.backend.host().vanilla_holders_rebound();
+            assert_eq!(seen, routed, "{owner}#{name}");
+            let mut site = state();
+            site.note_counted_poi_write(&member(owner, name, desc));
+            let seen = site.backend.host().vanilla_holders_rebound();
+            assert_eq!(seen, counted, "{owner}#{name}");
         }
     }
 

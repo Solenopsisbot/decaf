@@ -3939,6 +3939,8 @@ mod tests {
             "incoming_payloads",
             "level_resources",
             "holder_binding",
+            // Whether a game reference may have been bound again (`sound_event.rs`): a flag.
+            "vanilla_holders_rebound",
             "charset_decoders",
             "persistent_initialized_classes",
             "initialized_game_mixins",

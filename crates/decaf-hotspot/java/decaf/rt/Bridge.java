@@ -250,6 +250,13 @@ public final class Bridge {
      */
     public static native boolean keyCategoriesExact(boolean fabricSort);
 
+    /**
+     * Whether the launch's Mixin selection on {@code owner}, a key input class (internal name), is
+     * settled and holds only mixins whose files were read. For {@code KeyMapping} it must include
+     * Kuma's own. False while the selection is pending or uncertain, and for any other class.
+     */
+    public static native boolean keyMixinsReviewed(String owner);
+
     /** A shim static field read ({@code getstatic} rewritten to an accessor). */
     public static native Object getStatic(int member);
 
@@ -304,6 +311,15 @@ public final class Bridge {
 
     /** For {@link GameMixins#poiSetTag}: count one undelivered tag. False when it is not modelled. */
     static native boolean recordPoiTag(Object type, Object tag);
+
+    /** For {@link GameMixins#categoryExtended}: a constant whose launch's Mixins are the pinned files. */
+    static native boolean categoryExtended(Object category);
+
+    /** {@code servercore$getOriginalCapacity}, or {@code Long.MIN_VALUE} when it is not modelled. */
+    static native long categoryCapacity(Object category);
+
+    /** Count one undelivered store of ServerCore's setters. False when it is not modelled. */
+    static native boolean recordCategoryWrite(Object category, int field, double value);
 
     /**
      * One {@code contains(key)} on the {@code keySet()} that {@code session} read from {@code registry}

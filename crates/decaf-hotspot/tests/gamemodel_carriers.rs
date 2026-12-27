@@ -8607,6 +8607,129 @@ public class CompoundMappings {{
     }
 }
 
+/// `ItemStack.OPTIONAL_CODEC.xmap(..)` (Traveler's Backpack's attachment codec). The read and
+/// the mapping count apart, neither function runs, and no name or stack data is answered.
+#[test]
+fn counted_optional_stack_mapping_holds_callbacks_and_refuses_observations() {
+    let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
+        assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
+        eprintln!("skipped: needs DECAF_MODMETA_SHIMS");
+        return;
+    };
+    let dir = PathBuf::from(dir).canonicalize().unwrap();
+    let s = surface();
+    let tag = "counted-stack-codec";
+    let Some((mut cp, logging_rt)) = dfu_libs_and_logging_rt(s, tag) else {
+        return;
+    };
+    cp.push(real_libs_dir().unwrap().join("brigadier-1.3.11.jar"));
+    cp.push(dir.join("shims.jar"));
+    let mut run_cp = vec![s.dir.join("runtime"), logging_rt];
+    run_cp.extend(cp.iter().cloned());
+    let facts = dir.join("facts.txt");
+    let launch = |name, body: &str, facts: &Path| {
+        let jar = build_mod_jar_with_cp(
+            &s.dir.join(tag),
+            name,
+            &cp,
+            "fabric",
+            "probe/StackMappings.java",
+            &format!(
+                r#"package probe;
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.JavaOps;
+import net.minecraft.world.item.ItemStack;
+import java.util.List;
+import java.util.Map;
+public class StackMappings {{
+    private static int calls;
+    private static Codec<Integer> mapped() {{
+        return ItemStack.OPTIONAL_CODEC.xmap(
+            stack -> {{ calls++; return 1; }},
+            value -> {{ calls++; return null; }});
+    }}
+    public void onInitialize() {{
+        {body}
+    }}
+}}"#
+            ),
+        );
+        run_hotspot_full(s, "main", facts, &run_cp, "-Ddecaf.rewrite.cache=off", &jar)
+    };
+    let source = "ItemStack#OPTIONAL_CODEC";
+    let xmap = "com/mojang/serialization/Codec#xmap(";
+    let report = launch(
+        "dfu_stack_mapping",
+        r#"
+        if (!mapped().fieldOf("held").keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("held")))
+            throw new AssertionError("field keys");
+        Integer fallback = mapped().optionalFieldOf("held", 37).codec()
+                .parse(JavaOps.INSTANCE, Map.of()).getOrThrow();
+        if (fallback != 37 || calls != 0) throw new AssertionError("eager callback or default");
+        "#,
+        &facts,
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    let counts = hotspot_counts(&report);
+    assert_eq!(counts.len(), 2, "{report}");
+    for key in [source, xmap] {
+        assert!(
+            counts.iter().any(|(k, n)| k.contains(key) && *n == 2),
+            "{report}"
+        );
+    }
+    let changed = s.dir.join(tag).join("changed.txt");
+    let mut text = fs::read(&facts).unwrap();
+    text.push(b'\n');
+    fs::write(&changed, text).unwrap();
+    for (name, code, member, surface) in [
+        ("dfu_stack_map_unpinned", "mapped();", source, &changed),
+        (
+            "dfu_stack_map_sibling",
+            "ItemStack.CODEC.<ItemStack>xmap(x -> x, x -> x);",
+            "ItemStack#CODEC",
+            &facts,
+        ),
+        ("dfu_stack_map_name", "mapped().toString();", xmap, &facts),
+        (
+            "dfu_stack_map_nested",
+            "mapped().<Integer>xmap(x -> x, x -> x);",
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_stack_map_decode",
+            r#"mapped().parse(JavaOps.INSTANCE, Map.of("id", "minecraft:stone"));"#,
+            xmap,
+            &facts,
+        ),
+        (
+            "dfu_stack_map_encode",
+            "mapped().encodeStart(JavaOps.INSTANCE, 4);",
+            xmap,
+            &facts,
+        ),
+    ] {
+        let report = launch(name, code, surface);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{name}: {report}");
+        let error = failed[0].as_str().unwrap();
+        assert!(
+            error.contains(member) && error.contains("unknown value from counted host call"),
+            "{name}: {report}"
+        );
+        let counts = hotspot_counts(&report);
+        let mapped = member == xmap;
+        assert_eq!(counts.len(), if mapped { 2 } else { 1 }, "{name}: {report}");
+        for key in [member, if mapped { source } else { member }] {
+            assert!(
+                counts.iter().any(|(k, n)| k.contains(key) && *n == 1),
+                "{name}: {report}"
+            );
+        }
+    }
+}
+
 /// The pinned Fabric attachment builder stores the exact DFU reference. Both
 /// producing calls still count and no data conversion or callback may run.
 #[test]
@@ -8774,6 +8897,40 @@ public class AttachmentMapping {{
         );
     }
 
+    // Traveler's Backpack's chain. The builder must be the original one after persistent,
+    // or copyOnDeath would be called on an unknown value.
+    let stack = launch(
+        "attachment_stack",
+        r#"
+        Codec<String> held = net.minecraft.world.item.ItemStack.OPTIONAL_CODEC.xmap(
+                stack -> { throw new AssertionError("decoded"); },
+                value -> { throw new AssertionError("encoded"); });
+        var saved = AttachmentRegistry.<String>builder()
+                .initializer(() -> { throw new AssertionError("early call"); })
+                .persistent(held).copyOnDeath().buildAndRegister(id);
+        if (saved.identifier() != id || !saved.isPersistent() || !saved.persistenceCodec().fieldOf("held")
+                .keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("held")))
+            throw new AssertionError("wrong attachment");
+        "#,
+        &facts,
+    );
+    assert_eq!(stack["failed"], serde_json::json!([]), "{stack}");
+    assert_eq!(
+        stack["registrations"].as_array().unwrap().len(),
+        1,
+        "{stack}"
+    );
+    let counts = hotspot_counts(&stack);
+    assert_eq!(counts.len(), 2, "{stack}");
+    for producer in ["ItemStack#OPTIONAL_CODEC", mapping] {
+        assert!(
+            counts
+                .iter()
+                .any(|(key, n)| key.contains(producer) && *n == 1),
+            "{stack}"
+        );
+    }
+
     // Discard a counted setter's fluent result, then reuse the same
     // builder. Neither the previous snapshot nor a later reset may leak
     // through the build whose setter we couldn't verify.
@@ -8884,6 +9041,15 @@ public class AttachmentMapping {{
             "AttachmentRegistry.<CompoundTag>builder().persistent(CompoundTag.CODEC).buildAndRegister(id);",
             "AttachmentRegistry$Builder#persistent(",
             source,
+            2,
+            0,
+            &facts,
+        ),
+        (
+            "attachment_unmapped_stack",
+            "AttachmentRegistry.<net.minecraft.world.item.ItemStack>builder().persistent(net.minecraft.world.item.ItemStack.OPTIONAL_CODEC).buildAndRegister(id);",
+            "AttachmentRegistry$Builder#persistent(",
+            "ItemStack#OPTIONAL_CODEC",
             2,
             0,
             &facts,
@@ -18598,6 +18764,142 @@ fn client_codec_constants_admit_only_their_declarations() {
     });
 }
 
+/// Wover's `PlatformLevel.CODEC` (`LibWoverStructure`, after `Structure.settingsCodec`):
+/// `Heightmap.Types.CODEC.optionalFieldOf("heightmap", WORLD_SURFACE_WG)`. DFU captures the codec
+/// and the constant. The read counts, an absent field gives that constant, and anything that
+/// needs the codec's name or data still refuses.
+#[test]
+fn heightmap_codec_admits_a_captured_default() {
+    const TYPES: &str = "net.minecraft.world.level.levelgen.Heightmap.Types";
+    const STRUCTURE: &str = "net.minecraft.world.level.levelgen.structure.Structure";
+    let leaf = "levelgen/Heightmap$Types#CODEC";
+    let settings = "structure/Structure#settingsCodec";
+    let patch = "DataComponentPatch#CODEC";
+    let rotation = "block/Rotation#CODEC";
+    registration_probe("heightmap-default", |launch, facts| {
+        let report = launch(
+            "heightmap_default",
+            &format!(
+                r#"
+            Object top = {TYPES}.WORLD_SURFACE_WG;
+            MapCodec<Object> field = ((Codec<Object>) (Codec) {TYPES}.CODEC).optionalFieldOf("heightmap", top);
+            MapCodec<Integer> plain = Codec.INT.optionalFieldOf("heightmap", 4);
+            if (field.getClass() != plain.getClass()
+                    || !field.keys(JavaOps.INSTANCE).toList().equals(plain.keys(JavaOps.INSTANCE).toList()))
+                throw new AssertionError("not DFU's optional field");
+            if (field.codec().parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != top)
+                throw new AssertionError("changed default");
+            // DFU leaves the default out before it asks the element codec.
+            if (!field.codec().encodeStart(JavaOps.INSTANCE, top).isSuccess())
+                throw new AssertionError("default encoded");
+            Codec<Object> platform = RecordCodecBuilder.create(i -> i.group(
+                    field.forGetter((Object v) -> {{ throw new AssertionError("eager getter"); }}),
+                    Codec.INT.optionalFieldOf("offset", 0)
+                            .forGetter((Object v) -> {{ throw new AssertionError("eager getter"); }}))
+                    .apply(i, (type, offset) -> type));
+            if (platform.parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != top)
+                throw new AssertionError("record default");
+            MapCodec<Object> structure = RecordCodecBuilder.mapCodec(i -> i.group(
+                    (RecordCodecBuilder<Object, Object>) (RecordCodecBuilder)
+                            {STRUCTURE}.settingsCodec((RecordCodecBuilder.Instance) i),
+                    platform.optionalFieldOf("platform_level")
+                            .forGetter((Object v) -> {{ throw new AssertionError("eager getter"); }}))
+                    .apply(i, (first, second) -> second));
+            if (structure == null) throw new AssertionError("registration");
+        "#
+            ),
+            facts,
+        );
+        let composed = [(leaf, 1), (settings, 1)];
+        assert_registration("heightmap_default", &report, None, &composed);
+
+        let work = tempfile::tempdir().unwrap();
+        let changed = work.path().join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let raw = format!("((Codec) {TYPES}.CODEC)");
+        let field = format!("{raw}.optionalFieldOf(\"h\", {TYPES}.WORLD_SURFACE_WG)");
+        let once = [(leaf, 1)];
+        let both = [(leaf, 1), (patch, 1)];
+        let other = [(rotation, 1)];
+        for (id, body, failure, expected, surface) in [
+            (
+                "heightmap_name",
+                format!("{field}.toString();"),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_present",
+                format!(
+                    "{field}.codec().parse(JavaOps.INSTANCE, Map.of(\"h\", \"OCEAN_FLOOR_WG\"));"
+                ),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_encode",
+                format!("{field}.codec().encodeStart(JavaOps.INSTANCE, {TYPES}.OCEAN_FLOOR_WG);"),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_mapped",
+                format!("((Codec<Object>) {raw}).<Object>xmap(v -> v, v -> v);"),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_lenient",
+                format!("{raw}.lenientOptionalFieldOf(\"h\", {TYPES}.WORLD_SURFACE_WG);"),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_lifecycle",
+                format!(
+                    "{raw}.optionalFieldOf(\"h\", {TYPES}.WORLD_SURFACE_WG, com.mojang.serialization.Lifecycle.stable());"
+                ),
+                leaf,
+                once.as_slice(),
+                facts,
+            ),
+            // An unknown default, a field without the permission, and other facts.
+            (
+                "heightmap_unknown_default",
+                format!("{raw}.optionalFieldOf(\"h\", DataComponentPatch.CODEC);"),
+                patch,
+                both.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_sibling",
+                "((Codec) net.minecraft.world.level.block.Rotation.CODEC).optionalFieldOf(\"r\", \"none\");"
+                    .to_owned(),
+                rotation,
+                other.as_slice(),
+                facts,
+            ),
+            (
+                "heightmap_unpinned",
+                format!("{raw}.optionalFieldOf(\"h\", \"none\");"),
+                leaf,
+                once.as_slice(),
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(id, &body, surface);
+            assert_registration(id, &report, Some(failure), expected);
+        }
+    });
+}
+
 /// Lithostitched and Tectonic declare records over these fields. Each read counts, and only
 /// DFU's lazy constructors can hold the unknown codec.
 #[test]
@@ -18609,13 +18911,20 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
     const DIMENSION: &str = "net.minecraft.world.level.dimension.DimensionType.CODEC";
     const DENSITY: &str =
         "net.minecraft.world.level.levelgen.densityfunction.DensityFunction.CODEC";
+    const FEATURES: &str = "net.minecraft.world.level.levelgen.placement.PlacedFeature.LIST_CODEC";
+    const PROCESSOR: &str = "StructureProcessorType.SINGLE_CODEC";
+    const PROCESSORS: &str = "StructureProcessorType.LIST_OBJECT_CODEC";
+    const SELECTION: &str =
+        "net.minecraft.world.level.levelgen.structure.StructureSet.StructureSelectionEntry.CODEC";
     registration_probe("worldgen-codec-constants", |launch, facts| {
         let result = launch(
             "worldgen_codec_constants",
             &format!(
                 r#"
             var codecs = Map.<String, Codec<?>>of("biomes", {BIOMES}, "input", {DENSITY},
-                    "biome", {BIOME}, "noise", {NOISE}, "max_y", {ANCHOR}, "dimension_type", {DIMENSION});
+                    "biome", {BIOME}, "noise", {NOISE}, "max_y", {ANCHOR}, "dimension_type", {DIMENSION},
+                    "features", {FEATURES}, "processor", {PROCESSOR}, "processors", {PROCESSORS},
+                    "structures", {SELECTION});
             codecs.forEach((name, codec) -> {{
                 if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
                         || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
@@ -18636,8 +18945,12 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
         );
         assert_eq!(result["failed"], serde_json::json!([]), "{result}");
         let counts = hotspot_counts(&result);
-        assert_eq!(counts.len(), 6, "{result}");
+        assert_eq!(counts.len(), 10, "{result}");
         for (key, expected) in [
+            ("placement/PlacedFeature#LIST_CODEC", 1),
+            ("StructureProcessorType#SINGLE_CODEC", 1),
+            ("StructureProcessorType#LIST_OBJECT_CODEC", 1),
+            ("StructureSet$StructureSelectionEntry#CODEC", 1),
             ("biome/Biome#CODEC", 1),
             ("synth/NormalNoise#CODEC", 1),
             ("levelgen/VerticalAnchor#CODEC", 1),
@@ -18660,6 +18973,22 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
             ("noise", NOISE, "synth/NormalNoise#CODEC"),
             ("anchor", ANCHOR, "levelgen/VerticalAnchor#CODEC"),
             ("dimension", DIMENSION, "dimension/DimensionType#CODEC"),
+            ("features", FEATURES, "placement/PlacedFeature#LIST_CODEC"),
+            (
+                "processor",
+                PROCESSOR,
+                "StructureProcessorType#SINGLE_CODEC",
+            ),
+            (
+                "processors",
+                PROCESSORS,
+                "StructureProcessorType#LIST_OBJECT_CODEC",
+            ),
+            (
+                "selection",
+                SELECTION,
+                "StructureSet$StructureSelectionEntry#CODEC",
+            ),
         ] {
             for (name, code) in [
                 ("name", "codec.toString();"),
@@ -18697,6 +19026,77 @@ fn worldgen_codec_constants_admit_only_their_declarations() {
                     "{name}: {report}"
                 );
             }
+        }
+    });
+}
+
+/// Lithostitched's `AddTemplatePoolElementsModifier` and `DelegatingConfig`: records over
+/// `StructurePoolElement.CODEC`. Each read counts, and only DFU's lazy constructors can hold the
+/// unknown codec. No Mixin is selected here. The gate's own tests cover C2ME's.
+#[test]
+fn pool_element_codec_admits_only_its_lazy_declarations() {
+    const ELEMENT: &str =
+        "net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement.CODEC";
+    let member = "pools/StructurePoolElement#CODEC";
+    registration_probe("pool-element", |launch, facts| {
+        let dir = surface().dir.join("pool-element");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let read = format!("Codec<Object> codec = (Codec<Object>) (Codec) {ELEMENT};");
+        let result = launch(
+            "pool_records",
+            &format!(
+                r#"
+            record Added(List<com.mojang.datafixers.util.Pair<Object, Integer>> elements) {{}}
+            MapCodec<Added> added = RecordCodecBuilder.mapCodec(i -> i.group(
+                    Codec.mapPair(((Codec<Object>) (Codec) {ELEMENT}).fieldOf("element"),
+                            Codec.intRange(1, 150).fieldOf("weight")).codec().listOf().fieldOf("elements")
+                            .forGetter(Added::elements)).apply(i, Added::new));
+            if (!added.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("elements"))
+                    || !added.codec().parse(JavaOps.INSTANCE, Map.of("elements", List.of()))
+                            .getOrThrow().elements().isEmpty())
+                throw new AssertionError("elements");
+            {read}
+            record Delegating(Object delegate, java.util.Optional<Object> name) {{}}
+            MapCodec<Delegating> config = RecordCodecBuilder.mapCodec(i -> i.group(
+                    codec.fieldOf("delegate").forGetter(Delegating::delegate),
+                    codec.optionalFieldOf("name").forGetter(Delegating::name)).apply(i, Delegating::new));
+            if (!config.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("delegate", "name")))
+                throw new AssertionError("delegate");
+            if (!codec.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+                throw new AssertionError("list");"#
+            ),
+            facts,
+        );
+        assert_registration("pool_records", &result, None, &[(member, 2)]);
+        for (name, code, surface) in [
+            ("name", "codec.toString();", facts),
+            ("decode", "codec.parse(JavaOps.INSTANCE, Map.of());", facts),
+            (
+                "encode",
+                "codec.encodeStart(JavaOps.INSTANCE, null);",
+                facts,
+            ),
+            (
+                "present",
+                "codec.fieldOf(\"m\").codec().parse(JavaOps.INSTANCE, Map.of(\"m\", Map.of()));",
+                facts,
+            ),
+            (
+                "element",
+                "codec.listOf().parse(JavaOps.INSTANCE, List.of(Map.of()));",
+                facts,
+            ),
+            ("map", "codec.xmap(x -> x, x -> x);", facts),
+            ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
+            ("unpinned", "codec.fieldOf(\"m\");", changed.as_path()),
+        ] {
+            let name = format!("pool_{name}");
+            let report = launch(&name, &format!("{read} {code}"), surface);
+            assert_registration(&name, &report, Some(member), &[(member, 1)]);
         }
     });
 }
@@ -20070,4 +20470,31 @@ fn a_mods_mining_speed_is_measured_from_its_own_override() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn the_empty_bees_record_is_the_same_across_repeated_reads() {
+    registration_probe("empty-bees", |launch, facts| {
+        let body = r#"
+        var bees = net.minecraft.world.item.component.Bees.EMPTY;
+        if (bees == null || bees != net.minecraft.world.item.component.Bees.EMPTY
+            || bees.getClass() != net.minecraft.world.item.component.Bees.class)
+            throw new AssertionError("empty bees identity");
+        "#;
+        let result = launch("empty_bees", body, facts);
+        assert_registration("empty_bees", &result, None, &[]);
+        let dir = surface().dir.join("empty-bees");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let report = launch("bees_unpinned", body, &changed);
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{report}");
+        assert!(
+            failed[0].as_str().unwrap().contains("no shim class"),
+            "{report}"
+        );
+    });
 }

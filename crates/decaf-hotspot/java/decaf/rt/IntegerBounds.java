@@ -33,15 +33,16 @@ final class IntegerBounds {
             java.util.Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
     record Literal(String name, int min, int max) {}
     private final Map<Class<?>, Map<Integer, Literal>> callers = new ConcurrentHashMap<>();
-    /** Recorded here so that one pass over a class's constant pool serves all four. */
+    /** Recorded here so that one pass over a class's constant pool serves all five. */
     final BlockNumbers blockNumbers = new BlockNumbers();
     final ToolNumbers toolNumbers = new ToolNumbers();
     final TagLiterals tagLiterals = new TagLiterals();
+    final EquipmentLiterals equipmentLiterals = new EquipmentLiterals();
 
     void record(Class<?> type, byte[] bytes) {
         try {
             var model = ClassFile.of().parse(bytes);
-            boolean bounds = false, numbers = false, tools = false, tags = false;
+            boolean bounds = false, numbers = false, tools = false, tags = false, equipment = false;
             for (var entry : model.constantPool()) {
                 if (!(entry instanceof MethodRefEntry ref)) continue;
                 bounds |= ref.owner().asInternalName().equals(TYPE)
@@ -49,6 +50,7 @@ final class IntegerBounds {
                 numbers |= BlockNumbers.setter(ref);
                 tools |= ToolNumbers.relevant(ref);
                 tags |= TagLiterals.relevant(ref);
+                equipment |= EquipmentLiterals.relevant(ref);
             }
             if (bounds) {
                 var sites = initializers(model);
@@ -57,6 +59,7 @@ final class IntegerBounds {
             if (numbers) blockNumbers.record(type, model);
             if (tools) toolNumbers.record(type, model);
             if (tags) tagLiterals.record(type, model);
+            if (equipment) equipmentLiterals.record(type, model);
         } catch (RuntimeException unsupported) {
             // No evidence. The normal counted-numeric gate still applies.
         }

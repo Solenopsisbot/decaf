@@ -737,6 +737,8 @@ impl Session {
         let moved = &mut self.moved;
         let spare = &mut self.spare;
         bridge::transfer_host(|state| {
+            // The next reader of the host knows nothing of its worker writes' order.
+            state.settle_file_order();
             let counted = Self::drain_counts(moved, state);
             let mut out = spare.take().unwrap_or_default();
             std::mem::swap(state.backend.host(), &mut out);

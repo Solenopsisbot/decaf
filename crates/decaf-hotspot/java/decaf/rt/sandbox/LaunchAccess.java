@@ -229,6 +229,35 @@ final class LaunchAccess {
                         && i.innerName().isPresent() && (i.flagsMask() & ACC_STATIC) != 0);
     }
 
+    private static final Method NO_ARGUMENTS = new Method("<init>", "()V");
+
+    /**
+     * Open a stateless member class such as {@code SessionSearchTrees.Key}, whose instances are
+     * only identities. Both the class and its private constructor need an exact {@code accessible}
+     * row. The class extends {@code Object}, declares no field, interface or other method, and its
+     * constructor keeps its generated route, which still counts every construction no model answers.
+     */
+    private void inspectIdentity(String owner, int access) throws IOException {
+        int split = owner.indexOf('$');
+        if (split < 0 || owner.indexOf('$', split + 1) >= 0 || access != Tweaks.ACCESSIBLE
+                || methods.getOrDefault(owner, Map.of()).getOrDefault(NO_ARGUMENTS, 0) != Tweaks.ACCESSIBLE) return;
+        ClassModel model = original(owner);
+        if (model == null || model.flags().flagsMask() != ACC_SUPER
+                || !model.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
+                || !model.interfaces().isEmpty() || !model.fields().isEmpty() || model.methods().size() != 2
+                || !marker(model, "java/lang/Object")) return;
+        String enclosing = owner.substring(0, split);
+        ClassModel outer = original(enclosing);
+        if (!ordinary(outer) || !member(model, owner, enclosing) || !member(outer, owner, enclosing)) return;
+        for (var method : model.methods()) {
+            if (method.flags().flagsMask() != ACC_PRIVATE || !method.methodName().equalsString(NO_ARGUMENTS.name())
+                    || !method.methodType().equalsString(NO_ARGUMENTS.descriptor())
+                    || !routed(owner, NO_ARGUMENTS, method)) continue;
+            opened.add(owner);
+            changes.computeIfAbsent(owner, k -> new HashMap<>()).put(NO_ARGUMENTS, makePublic(ACC_PRIVATE));
+        }
+    }
+
     /** Check the generated stub's own route ID against the active surface, including its descriptor. */
     private static boolean routed(String owner, Method key, MethodModel method) {
         if (method.code().isEmpty()) return false;
@@ -428,6 +457,9 @@ final class LaunchAccess {
     String install() throws IOException {
         for (var row : classes.entrySet()) inspectClass(row.getKey(), row.getValue());
         for (var group : methods.entrySet()) inspectMethods(group.getKey(), group.getValue());
+        // After the methods: an identity class is no callback, so it must not open a static
+        // method that takes one (takesCallback reads the same set).
+        for (var row : classes.entrySet()) inspectIdentity(row.getKey(), row.getValue());
         var targets = new HashSet<>(changes.keySet());
         targets.addAll(extended);
         if (recipeField != null) targets.add(RECIPE);

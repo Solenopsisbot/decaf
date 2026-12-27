@@ -156,8 +156,11 @@ impl InstallView {
         &self.0
     }
 
-    /// Whether the list says that nothing in the game folder has this plain `name`. The game
-    /// folder itself is always listed whole, so a name with no line is absent.
+    /// Whether the list says that nothing in the game folder has this `name`. The game folder
+    /// itself is always listed whole, so a plain name with no line is absent. A name below
+    /// `config` needs more: `dir config`, which says that `config` is listed whole too.
+    /// `opaque config` says nothing about its children. No line means there is no `config`, but
+    /// the model always has one, so that list does not describe this launch.
     /// `decaf.rt.FabricInstall` checks every other line before any mod code runs in the JVM.
     fn check_absent(&self, name: &str) -> Result<(), String> {
         let text = std::str::from_utf8(&self.0).map_err(|_| "the install view is not UTF-8")?;
@@ -165,6 +168,8 @@ impl InstallView {
             .strip_prefix("decaf-fabric-install 1\ndir .\n")
             .filter(|rows| rows.is_empty() || rows.ends_with('\n'))
             .ok_or("the install view does not list the game folder")?;
+        let in_config = name.starts_with("config/");
+        let mut config_listed = false;
         for row in rows.split_terminator('\n') {
             let path = match row.split_once(' ') {
                 Some(("dir" | "opaque", path)) => path,
@@ -174,11 +179,32 @@ impl InstallView {
             if path.is_empty() {
                 return Err("the install view has a malformed line".into());
             }
-            if path.split('/').next() == Some(name) {
+            if path
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
                 return Err(format!(
                     "the install view lists {name}, so it is not absent"
                 ));
             }
+            if !in_config {
+                continue;
+            }
+            // Another spelling of a path must not hide the name.
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                return Err("the install view has a malformed line".into());
+            }
+            if path == "config" {
+                if config_listed || row != "dir config" {
+                    return Err("the install view does not list config as one folder".into());
+                }
+                config_listed = true;
+            } else if path.starts_with("config/") && !config_listed {
+                return Err(format!("the install view lists {path} before its folder"));
+            }
+        }
+        if in_config && !config_listed {
+            return Err("the install view does not list the config folder".into());
         }
         Ok(())
     }
@@ -188,7 +214,8 @@ impl InstallView {
 pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     session_files: BTreeSet<String>,
-    /// `--fabric-session-folder`: names in the game folder that the install view shows absent.
+    /// `--fabric-session-folder`: names in the game folder, or in its `config`, that the
+    /// install view shows absent.
     session_folders: BTreeSet<String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
@@ -286,11 +313,11 @@ impl FabricConfig {
         Ok(())
     }
 
-    /// One plain name in the game folder. [`Self::check_session_folders`] compares it with
+    /// One plain name in the game folder or in its `config`. [`Self::check_session_folders`] compares it with
     /// the install view, which may come later on the command line.
     pub fn add_session_folder(&mut self, name: &str) -> Result<(), String> {
-        if name.contains('/') || !StdHost::is_fabric_config_name(name) {
-            return Err("--fabric-session-folder requires a plain folder name using ASCII letters, digits, dot, dash or underscore".into());
+        if !StdHost::is_session_folder_name(name) {
+            return Err("--fabric-session-folder requires a plain folder name, or config/ and one, using ASCII letters, digits, dot, dash or underscore".into());
         }
         if !self.session_folders.insert(name.to_owned()) {
             return Err(format!("duplicate --fabric-session-folder {name}"));
@@ -299,7 +326,8 @@ impl FabricConfig {
     }
 
     /// The declaration is the install view's: without one, or with a line for the folder, the
-    /// launch is refused rather than started from a guess.
+    /// launch is refused rather than started from a guess. So is a folder this launch puts a
+    /// config file at or in, since it would not start absent.
     pub fn check_session_folders(&self) -> Result<(), String> {
         for name in &self.session_folders {
             self.install_view
@@ -307,6 +335,16 @@ impl FabricConfig {
                 .ok_or("--fabric-session-folder requires --fabric-install-view")?
                 .check_absent(name)
                 .map_err(|e| format!("--fabric-session-folder {name}: {e}"))?;
+            if let Some(folder) = name.strip_prefix("config/")
+                && let Some(file) = self.files.keys().find(|file| {
+                    file.strip_prefix(folder)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            {
+                return Err(format!(
+                    "--fabric-session-folder {name}: this launch supplies the config file {file}"
+                ));
+            }
         }
         Ok(())
     }
@@ -735,7 +773,27 @@ mod tests {
             config.add_session_folder("packs").unwrap();
             config
         };
-        for bad in ["", ".", "..", "a/b", "/a", "a\\b", "a b", "packs"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/a",
+            "a\\b",
+            "a b",
+            "packs",
+            "config/",
+            "config//a",
+            "config/.",
+            "config/..",
+            "config/../a",
+            "config/a/b",
+            "config/a/",
+            "./config/a",
+            "config/a b",
+            "Config/a",
+            "mods/a",
+        ] {
             assert!(config(None).add_session_folder(bad).is_err(), "{bad}");
         }
         let head = "decaf-fabric-install 1\ndir .\ndir mods\n";
@@ -780,6 +838,91 @@ mod tests {
         plain.annotate(&mut report);
         assert!(report.get("fabric_session_folders").is_none());
         assert_eq!(report["verdict"], "ran-clean");
+    }
+
+    /// One level below `config` is as strict: `config` must be a listed folder, and the name
+    /// must have no line in it.
+    #[test]
+    fn a_session_folder_below_config_needs_config_listed_whole() {
+        const NAME: &str = "config/voicechat";
+        const HEAD: &str = "decaf-fabric-install 1\ndir .\n";
+        let config = |rows: Option<&str>| {
+            let mut config = FabricConfig {
+                install_view: rows.map(|rows| InstallView(format!("{HEAD}{rows}").into())),
+                ..Default::default()
+            };
+            config.add_session_folder(NAME).unwrap();
+            assert!(config.add_session_folder(NAME).is_err(), "duplicate");
+            config
+        };
+        let hash = "0".repeat(64);
+        for rows in [
+            None,
+            // `config` is not a listed folder. The script's default list has `opaque config`.
+            Some("dir mods\n".to_owned()),
+            Some("opaque config\ndir mods\n".into()),
+            Some(format!("file {hash} config\ndir mods\n")),
+            Some("link config\n".into()),
+            Some("dir Config\n".into()),
+            Some("dir config/\n".into()),
+            Some("dir config\r\n".into()),
+            Some("dir config".into()),
+            // Something has the name.
+            Some("dir config\ndir config/voicechat\n".into()),
+            Some("dir config\nopaque config/voicechat\n".into()),
+            Some(format!("dir config\nfile {hash} config/voicechat\n")),
+            Some("dir config\nopaque config/voicechat/a\n".into()),
+            // The order or the spelling leaves it open.
+            Some("opaque config/a\ndir config\n".into()),
+            Some("dir config\ndir config\n".into()),
+            Some("dir config\nopaque config\n".into()),
+            Some("opaque config\ndir config\n".into()),
+            Some("dir config\nopaque config//voicechat\n".into()),
+            Some("dir config\nopaque config/./voicechat\n".into()),
+            Some("dir config\nopaque ./config/voicechat\n".into()),
+            Some("dir config\nopaque mods/../config/voicechat\n".into()),
+        ] {
+            let config = config(rows.as_deref());
+            assert!(config.check_session_folders().is_err(), "{rows:?}");
+            let mut host = StdHost::default();
+            assert!(config.seed(&mut host).is_err(), "{rows:?}");
+            assert_eq!(host.unknown_host_call_count(), 0);
+        }
+
+        let rows = "dir config\nopaque config/voicechat2\nopaque config/a\ndir mods\n\
+                    opaque mods/voicechat\nopaque voicechat\n";
+        // This launch puts a file at the name or below it.
+        for file in ["voicechat={}", "voicechat/a.json={}"] {
+            let mut config = config(Some(rows));
+            config.add_session_file(file).unwrap();
+            assert!(config.check_session_folders().is_err(), "{file}");
+            assert!(config.seed(&mut StdHost::default()).is_err(), "{file}");
+        }
+
+        let mut config = config(Some(rows));
+        config.add_session_file("voicechat2/a.json={}").unwrap();
+        config.check_session_folders().unwrap();
+        let mut host = StdHost::default();
+        config.seed(&mut host).unwrap();
+        // One for the session files, one for the folders.
+        assert_eq!(host.unknown_host_call_count(), 2);
+        assert!(!host.io_is_directory("/horizon/game/config/voicechat"));
+        let mut report = json!({"verdict": "ran-clean"});
+        config.annotate(&mut report);
+        assert_eq!(report["verdict"], "ran-partial");
+        assert_eq!(report["fabric_session_folders"]["folders"], json!([NAME]));
+
+        // A name in the game folder still needs no line for `config`.
+        let keyed = |name: &str| {
+            let mut config = FabricConfig {
+                install_view: Some(InstallView(format!("{HEAD}dir config\n").into())),
+                ..Default::default()
+            };
+            config.add_session_folder(name).unwrap();
+            config.check_session_folders().unwrap();
+            config.cache_key()
+        };
+        assert_ne!(keyed(NAME), keyed("voicechat"));
     }
 
     #[test]

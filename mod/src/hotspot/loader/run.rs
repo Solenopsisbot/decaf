@@ -11,6 +11,15 @@ use std::{path::PathBuf, time::Instant};
 /// Sample the active JVM namespace. The process trace can refer to a different
 /// interpreter run, including one whose file effects were rolled back.
 fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
+    // A worker wrote these with no order before dispatch: what they hold here depends on
+    // timing, so no digest, size or entry count is reported for them.
+    let unordered = state.unordered_files();
+    let below = |folder: &str| {
+        unordered.iter().any(|path| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
     let context = state.backend.model_context();
     let (unknown, cause) = context.file_epoch();
     let mut result = json!({
@@ -25,11 +34,18 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
         use sha2::{Digest, Sha256};
         result["session_files"] = json!(
             snapshots
-                .map(|(path, bytes)| json!({
-                    "path": path,
-                    "bytes": bytes.map(<[u8]>::len),
-                    "sha256": bytes.map(|b| format!("{:x}", Sha256::digest(b))),
-                }))
+                .map(|(path, bytes)| {
+                    if below(path) {
+                        return json!({
+                            "path": path, "bytes": null, "sha256": null, "unordered": true,
+                        });
+                    }
+                    json!({
+                        "path": path,
+                        "bytes": bytes.map(<[u8]>::len),
+                        "sha256": bytes.map(|b| format!("{:x}", Sha256::digest(b))),
+                    })
+                })
                 .collect::<Vec<_>>()
         );
     }
@@ -37,12 +53,20 @@ fn file_epoch(state: &mut bridge::State) -> serde_json::Value {
     if folders.peek().is_some() {
         result["session_folders"] = json!(
             folders
-                .map(|(path, state)| json!({
-                    "path": path,
-                    "known": state.is_some(),
-                    "exists": state.map(|names| names.is_some()),
-                    "entries": state.flatten(),
-                }))
+                .map(|(path, state)| {
+                    if below(path) {
+                        return json!({
+                            "path": path, "known": false, "exists": null, "entries": null,
+                            "unordered": true,
+                        });
+                    }
+                    json!({
+                        "path": path,
+                        "known": state.is_some(),
+                        "exists": state.map(|names| names.is_some()),
+                        "entries": state.flatten(),
+                    })
+                })
                 .collect::<Vec<_>>()
         );
     }

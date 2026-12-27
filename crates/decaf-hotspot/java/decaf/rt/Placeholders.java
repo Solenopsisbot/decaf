@@ -627,6 +627,15 @@ public final class Placeholders {
     /** One result of InclusiveRange.codec and the DFU primitive codec it was made from. */
     private record RangeCodec(Object codec, Object element, WeightScope scope) {}
 
+    private static final String PROCESSOR_FIELD =
+            "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType"
+            + "#SINGLE_CODECLcom/mojang/serialization/Codec;";
+    private static final String COMPACT_CODEC = "net/minecraft/util/ExtraCodecs"
+            + "#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+
+    /** One result of ExtraCodecs.compactListCodec and the processor codec it was made from. */
+    private record CompactList(Object codec, Object element) {}
+
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
         synchronized (MARKS) {
@@ -661,6 +670,7 @@ public final class Placeholders {
         if (call.equals(WEIGHT_NONEMPTY)) return makeWeightedNonEmpty(key, call, source, epoch);
         if (call.equals(CLIMATE_CODEC)) return makeClimateList(key, call, source);
         if (call.equals(RANGE_CODEC)) return makeRange(key, call, source, epoch);
+        if (call.equals(COMPACT_CODEC)) return makeCompactList(key, call, source);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
@@ -825,6 +835,37 @@ public final class Placeholders {
         }
     }
 
+    /** Whether {@code element} is the live, admitted StructureProcessorType.SINGLE_CODEC
+     * placeholder. Its permission carries the session, the facts epoch and the Mixin check. */
+    private static boolean compactElement(Object element) {
+        return isPlaceholder(element) && PROCESSOR_FIELD.equals(callOf(element))
+                && DfuCodecs.admittedCodecField(element, false);
+    }
+
+    /**
+     * ExtraCodecs.compactListCodec(Codec) ends in Codec.xmap over an EitherCodec, so its result
+     * is a non-null Codec$2 with DFU's own fieldOf. Its name and data stay unknown. Only the
+     * bridge calls this, for the processor codec, after counting the call.
+     */
+    private static Object makeCompactList(String key, String call, Object element) {
+        try {
+            Object result = make(Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader()), key, call, false);
+            if (result != null && compactElement(element)) captures(result, new CompactList(result, element));
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    /** The one use of such a result: Codec.fieldOf(String), while the processor codec is live. */
+    private static boolean compactListField(Object self, Object data, String site) {
+        return data instanceof CompactList c && c.codec() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && compactElement(c.element());
+    }
+
     /** The exact name of InclusiveRange.INT or of one live result of InclusiveRange.codec, or null. */
     private static String rangeText(Object self, Object data) {
         if (!Bridge.isDispatchThread() || decaf.rt.sandbox.ModThreads.inTaskWindow()) return null;
@@ -923,13 +964,19 @@ public final class Placeholders {
             data.setAccessible(true);
             return data.get(result) instanceof Mapping m && mapped(result, m)
                     && m.source().getClass() == result.getClass()
-                    && key("net/minecraft/nbt/CompoundTag", "CODEC", "Lcom/mojang/serialization/Codec;")
-                            .equals(key(m.source()))
+                    && attachmentSource(key(m.source()))
                     && mappingCapture(m.encoder(), "Encoder", m.source())
                     && mappingCapture(m.decoder(), "Decoder", m.source());
         } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             return false;
         }
+    }
+
+    /** The fields whose counted mapping an attachment may store: each holds a non-null Codec$2. */
+    private static boolean attachmentSource(String source) {
+        String codec = "Lcom/mojang/serialization/Codec;";
+        return key("net/minecraft/nbt/CompoundTag", "CODEC", codec).equals(source)
+                || key("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC", codec).equals(source);
     }
 
     // DFU 10.0.21. The anonymous wrappers were byte-pinned before the
@@ -1104,7 +1151,7 @@ public final class Placeholders {
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
                 && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)
-                && !climateListField(self, data, site)) {
+                && !climateListField(self, data, site) && !compactListField(self, data, site)) {
             throw used(self, site);
         }
     }
@@ -1117,6 +1164,7 @@ public final class Placeholders {
      * Codec.optionalFieldOf(String, Object) in the pinned surface. */
     public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
         if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)
+                && !DfuCodecs.admittedEnumDefault(self)
                 && !(DfuCodecs.admittedCodecField(self, false) && switch (callOf(self)) {
                     case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/advancements/predicates/StatePropertiesPredicate#CODECLcom/mojang/serialization/Codec;",
@@ -1139,7 +1187,8 @@ public final class Placeholders {
      * Codec.xmap and flatXmap wrap the functions and then build an eager
      * string from the receiver. Count this call as well as the original
      * static field and return its own #705 result. Only Material.CODEC's
-     * string is known here. DFU then reads it while it names an enclosing codec.
+     * string is given here (ItemStack.OPTIONAL_CODEC's holds an identity hash).
+     * DFU then reads it while it names an enclosing codec.
      */
     public static Object countedMapping(Object self, String name, Object encoder, Object decoder) {
         String owner = "com/mojang/serialization/Codec";

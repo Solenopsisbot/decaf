@@ -570,7 +570,7 @@ public final class DfuCodecs {
     }
 
     private record CodecField(long epoch, boolean mappingSource, boolean authlib,
-            boolean blockState, boolean placement, boolean exactName) {}
+            boolean blockState, boolean placement, boolean exactName, boolean enumDefault) {}
 
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
@@ -579,12 +579,13 @@ public final class DfuCodecs {
      * This JNI upcall holds the bridge state, so it must never call mod code.
      */
     private static void admitCodecField(Object receiver, long epoch, boolean mappingSource,
-            boolean authlib, boolean blockState, boolean placement, boolean exactName) {
+            boolean authlib, boolean blockState, boolean placement, boolean exactName,
+            boolean enumDefault) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
             fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement,
-                    exactName));
+                    exactName, enumDefault));
         }
     }
 
@@ -684,6 +685,13 @@ public final class DfuCodecs {
     static boolean admittedExactName(Object receiver) {
         CodecField field = liveCodecField(receiver);
         return field != null && field.exactName();
+    }
+
+    /** Heightmap.Types.CODEC, read while no selected Mixin could have replaced the EnumCodec
+     * or its inherited Codec.optionalFieldOf(String, Object). Its names and data stay unknown. */
+    static boolean admittedEnumDefault(Object receiver) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && field.enumDefault();
     }
 
     static boolean admittedPlacement(Object receiver) {
@@ -1008,6 +1016,17 @@ public final class DfuCodecs {
                 case "nonEmptyList" -> {
                     if (Driver.loader == null || Driver.classFor(EXTRA_CODECS) == null) yield false;
                     codecCls.getMethod("validate", Function.class);
+                    yield true;
+                }
+                case "compactListCodec" -> {
+                    if (Driver.loader == null || Driver.classFor(EXTRA_CODECS) == null) yield false;
+                    codecCls.getMethod("listOf");
+                    codecCls.getMethod("either", codecCls, codecCls);
+                    codecCls.getMethod("xmap", Function.class, Function.class);
+                    Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+                    eitherCls.getMethod("map", Function.class, Function.class);
+                    eitherCls.getMethod("left", Object.class);
+                    eitherCls.getMethod("right", Object.class);
                     yield true;
                 }
                 case "registryByNameCodec" -> isRegistryByNameLazyAvailable(codecCls, parent)
@@ -1807,6 +1826,36 @@ public final class DfuCodecs {
         Object counted = Placeholders.validatedPlacementList(listCodec, checker);
         if (counted != null) return counted;
         return invokeOp(getOpNonEmptyListValidate(), listCodec, checker);
+    }
+
+    /**
+     * MC 26.3 {@code ExtraCodecs.compactListCodec(Codec)}, {@code either(e.listOf(), e).xmap(to, from)}:
+     * a list of one is written as its element. In the game's order, {@code e} is asked for its
+     * list codec once, then for its name twice, when {@code xmap} formats the pair. The bridge
+     * passes no placeholder here. One inside {@code e} refuses its own name or data.
+     */
+    public static Object compactListCodec(Object elementCodec) throws Throwable {
+        ClassLoader parent = DfuCodecs.class.getClassLoader();
+        Class<?> codecCls = Class.forName("com.mojang.serialization.Codec", true, parent);
+        Class<?> eitherCls = Class.forName("com.mojang.datafixers.util.Either", true, parent);
+        Method map = eitherCls.getMethod("map", Function.class, Function.class);
+        Method left = eitherCls.getMethod("left", Object.class);
+        Method right = eitherCls.getMethod("right", Object.class);
+        // lambda$compactListCodec$0, with $1 and List::of.
+        Function<Object, Object> whole = list -> list;
+        Function<Object, Object> single = java.util.List::of;
+        Function<Object, Object> to = either -> invokeUnwrapped(map, either, whole, single);
+        // lambda$compactListCodec$2.
+        Function<Object, Object> from = raw -> {
+            java.util.List<?> list = (java.util.List<?>) raw;
+            return list.size() == 1
+                    ? invokeUnwrapped(right, null, list.getFirst())
+                    : invokeUnwrapped(left, null, list);
+        };
+        Object listCodec = invokeOp(getOpHolderSetListOf(), elementCodec);
+        Object either = invokeUnwrapped(codecCls.getMethod("either", codecCls, codecCls), null,
+                listCodec, elementCodec);
+        return invokeUnwrapped(codecCls.getMethod("xmap", Function.class, Function.class), either, to, from);
     }
 
     /**

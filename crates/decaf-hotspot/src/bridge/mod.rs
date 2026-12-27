@@ -40,6 +40,7 @@ mod holder_references;
 mod item_values;
 mod lanes;
 pub(crate) mod mining_speed;
+mod mob_categories;
 mod own_tag_ints;
 pub mod owner_shutdown;
 mod place_settings;
@@ -68,6 +69,7 @@ use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
 use stream_captures::StreamCaptures;
+pub(crate) use worker_files::{FileEffect, FileUse};
 
 use crate::facts::Facts;
 use block_items::BLOCK_ITEM_ID;
@@ -75,6 +77,14 @@ use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
 use item_values::TOOL_MATERIAL;
+
+const BEES_COMPONENT: &str = "net/minecraft/world/item/component/Bees";
+
+fn is_empty_bees(handle: &HostRef) -> bool {
+    handle.kind() == HostKind::GameTransient
+        && handle.key() == "game/bees/EMPTY"
+        && handle.static_root() == Some("Bees.EMPTY")
+}
 
 const DATA_PATCH: &str = "net/minecraft/core/component/DataComponentPatch";
 use handles::Handles;
@@ -338,7 +348,7 @@ pub struct State {
 /// Unified execution context key (Stage 1 of `docs/hotspot/threads.md`, B8, m21):
 /// the innermost active `TaskWindow` (`Task(task_id)`) if any, else the Java thread
 /// (`Thread(thread_key)`, where `0` is the dispatch thread).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExecContextId {
     Thread(u64),
     Task(u64),
@@ -2424,10 +2434,13 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     if state.backend.session.is_none() {
         state.mark_poisoned(MODEL_SESSION_LOST);
     }
-    let answer = state
-        .poisoned
-        .is_none()
-        .then(|| read(StateCall::new(state).state));
+    let answer = state.poisoned.is_none().then(|| {
+        let call = StateCall::new(state);
+        let answer = read(&mut *call.state);
+        // The order of worker writes ends with this session (`worker_files.rs`).
+        call.state.settle_file_order();
+        answer
+    });
     state
         .ledger
         .lock()
@@ -3632,6 +3645,11 @@ impl State {
         {
             return true;
         }
+        // A static field owns the sole EMPTY record across server restarts. No
+        // other item-part transient gets that lifetime from this exception.
+        if is_empty_bees(handle) && self.exact_shim_class(handle) == Some(BEES_COMPONENT) {
+            return true;
+        }
         // The server's player list: `EXACT_SHIM_IDENTITY_OBJECT`'s `PinPolicy::Always` for its
         // class, which the handle itself does not name (`HostRef::class` is `None`). A player's
         // object is held per life instead (`pin_current_player`), never for the session.
@@ -4490,6 +4508,9 @@ impl State {
         if cls == FILE_TO_ID && allow_unlinked_exact_shim {
             return Err(Fail::Refuse("direct FileToIdConverter construction".into()));
         }
+        if cls == BEES_COMPONENT && allow_unlinked_exact_shim && self.pinned_fabric_surface() {
+            return Err(Fail::Refuse("direct Bees construction".into()));
+        }
         if cls == DATA_PATCH && allow_unlinked_exact_shim {
             return Err(Fail::Refuse(
                 "direct DataComponentPatch construction".into(),
@@ -4779,6 +4800,7 @@ impl State {
         let brushable = self.backend.host().brushable_block_class(handle);
         let exact = handle
             .copper_chest_class()
+            .or_else(|| is_empty_bees(handle).then_some(BEES_COMPONENT))
             .or(brushable)
             .or_else(|| handle.class())?;
         // Never a jar's own BrushableBlock, whose handle names the class too.
@@ -4875,6 +4897,26 @@ impl State {
         {
             return None;
         }
+        // The pinned 26.3 initializer constructs this exact record from List.of().
+        // The GameTransient kind alone does not establish a class or a lifetime.
+        if exact == BEES_COMPONENT
+            && (!is_empty_bees(handle)
+                || !self.pinned_fabric_surface()
+                || [
+                    BEES_COMPONENT,
+                    "net/minecraft/world/item/component/TooltipProvider",
+                ]
+                .into_iter()
+                .any(|owner| {
+                    !self
+                        .backend
+                        .host()
+                        .entity_mixins(owner)
+                        .is_some_and(<[_]>::is_empty)
+                }))
+        {
+            return None;
+        }
         // DataComponentPatch.<clinit> bci 0..10 constructs the EMPTY singleton
         // around Reference2ObjectMaps.emptyMap(). Only that key can be pinned.
         if exact == DATA_PATCH
@@ -4946,6 +4988,8 @@ impl State {
     /// for the `Codec` overload, the live counted `BlockState.CODEC` placeholder.
     /// `Climate.ParameterList.codec` takes the same way for a field of `Biome.CODEC`.
     /// So does `InclusiveRange.codec` for three of DFU's own primitive codecs.
+    /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
+    /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5002,6 +5046,24 @@ impl State {
                         .call_static_method(
                             "decaf/rt/DfuCodecs",
                             "rangeElement",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "compactListCodec", Some(arg)) => {
+                // The game asks the element codec for its list codec and its
+                // name inside this call. Vanilla's own codec runs no mod code.
+                if !recv.is_null()
+                    || !self.backend.host().compact_list_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/Placeholders",
+                            "compactElement",
                             "(Ljava/lang/Object;)Z",
                             &[JValue::Object(&arg)],
                         )?
@@ -5204,6 +5266,13 @@ impl State {
         {
             return Ok(false);
         }
+        if kind == "compactListCodec"
+            && (!self.facts.pinned_fabric_surface()
+                || !self.routes.uses_facts(&self.facts)
+                || !self.backend.host().compact_list_codec_exact())
+        {
+            return Ok(false);
+        }
         if matches!(kind, "orCompressed" | "fromValues")
             && (!self.facts.pinned_fabric_surface()
                 || !self.routes.uses_facts(&self.facts)
@@ -5375,6 +5444,10 @@ impl State {
         obj: &JObject,
     ) -> Result<(), Fail> {
         let checked = self.refuse_if_placeholder_jobject(env, obj);
+        // `supports_inputs` leaves such a call to the ordinary counted answer.
+        if call == DfuCodecCall::CompactList && matches!(&checked, Err(Fail::Placeholder(_))) {
+            return Ok(());
+        }
         if matches!(
             call,
             DfuCodecCall::HolderSet {
@@ -5456,6 +5529,7 @@ impl State {
                         && !(call == DfuCodecCall::IdResolverCodecInt
                             && index == 0
                             && self.handles.can_defer_lookup(raw))
+                        && call != DfuCodecCall::CompactList
                     {
                         return Err(Fail::Placeholder(member));
                     }
@@ -6322,6 +6396,18 @@ impl State {
             {
                 return Err(Fail::Refuse("unaudited ItemStack shim".into()));
             }
+            if carrier == BEES_COMPONENT
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isEmptyBeesShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited Bees shim".into()));
+            }
             if carrier == DATA_PATCH
                 && !env
                     .call_static_method(
@@ -6821,13 +6907,23 @@ impl State {
         // Static records also dereference EntityType.CODEC for xmap.
         // The eager name makes the mapping a second counted operation.
         // Material's mappings (validate included) count in the same way.
-        let mapping_source = field.name == "CODEC"
-            && matches!(
-                field.owner,
-                "net/minecraft/nbt/CompoundTag"
-                    | "net/minecraft/world/entity/EntityType"
-                    | "net/minecraft/client/resources/model/sprite/Material"
-            );
+        // ItemStack.<clinit> 118..139 stores optionalEmptyMap(CODEC).xmap(..), a
+        // Codec$2 which overrides neither mapping. A Mixin that could change the
+        // store leaves the field its registration defaults alone.
+        let optional_stack = (field.owner, field.name)
+            == ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC")
+            && self
+                .backend
+                .host()
+                .game_static_exact(field.owner, field.name, field.desc);
+        let mapping_source = optional_stack
+            || field.name == "CODEC"
+                && matches!(
+                    field.owner,
+                    "net/minecraft/nbt/CompoundTag"
+                        | "net/minecraft/world/entity/EntityType"
+                        | "net/minecraft/client/resources/model/sprite/Material"
+                );
         // 26.3 public static final fields, stored once by a straight-line
         // <clinit> (javap): Material 32..56 Codec.either(..).xmap (Codec$2),
         // Vec2 102..125 FLOAT.listOf().comapFlatMap (Codec$2), Style$Serializer
@@ -6844,11 +6940,23 @@ impl State {
         // xmap of UnboundedMapCodec, which inherits it (Codec$2).
         // InclusiveRange.INT 0..6 stores codec(Codec.INT), a Codec$2 from
         // Codec.comapFlatMap at ExtraCodecs.intervalCodec bci 89.
+        // PlacedFeature 23..32 stores LIST_CODEC, RegistryCodecs.holderSet (a
+        // HolderSetCodec). StructureProcessorType 0..25 stores SINGLE_CODEC,
+        // byNameCodec().dispatch (MapCodecCodec), and 28..51
+        // LIST_OBJECT_CODEC, SINGLE_CODEC.listOf().xmap (Codec$2).
+        // StructureSelectionEntry 0..8 stores RecordCodecBuilder.create.
+        // StructurePoolElement 0..25 stores byNameCodec().dispatch, a
+        // MapCodecCodec. C2ME may put its SynchronizedCodec around that. Neither
+        // class declares a registration default.
         // A selected Mixin that could change the stored codec leaves the
         // read an ordinary counted placeholder.
         let biome = field.owner == "net/minecraft/world/level/biome/Biome"
             && matches!(field.name, "CODEC" | "LIST_CODEC");
+        let pool_element = field.owner
+            == "net/minecraft/world/level/levelgen/structure/pools/StructurePoolElement"
+            && field.name == "CODEC";
         let declaration = biome
+            || pool_element
             || matches!(
                 (field.owner, field.name),
                 (
@@ -6874,6 +6982,18 @@ impl State {
                     )
                     | ("net/minecraft/world/level/levelgen/VerticalAnchor", "CODEC")
                     | ("net/minecraft/world/level/dimension/DimensionType", "CODEC")
+                    | (
+                        "net/minecraft/world/level/levelgen/placement/PlacedFeature",
+                        "LIST_CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorType",
+                        "SINGLE_CODEC" | "LIST_OBJECT_CODEC"
+                    )
+                    | (
+                        "net/minecraft/world/level/levelgen/structure/StructureSet$StructureSelectionEntry",
+                        "CODEC"
+                    )
                     | (INCLUSIVE_RANGE, "INT")
             );
         let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
@@ -6884,6 +7004,9 @@ impl State {
             // Lithostitched's own Mixin wraps the codec inside both of these.
             // The defaults hold all the same. Their names and data are refused.
             self.backend.host().game_biome_codec_kept(field.name)
+        } else if pool_element {
+            // The same holds with C2ME's lock around the codec and without it.
+            self.backend.host().game_pool_element_codec_kept()
         } else {
             (declaration || compound || unit)
                 && self
@@ -6951,12 +7074,18 @@ impl State {
                 "net/minecraft/world/level/levelgen/placement/PlacementModifier"
                     | "net/minecraft/world/level/levelgen/placement/PlacedFeature"
             );
+        // Heightmap$Types.<clinit> 142..150 stores StringRepresentable.fromEnum's
+        // EnumCodec, which inherits DFU's optionalFieldOf(String, Object). A
+        // Mixin that could change that leaves the default-valued field refused.
+        let enum_default = field.owner == "net/minecraft/world/level/levelgen/Heightmap$Types"
+            && field.name == "CODEC"
+            && self.backend.host().heightmap_codec_kept();
         // The JVM table retains this exact placeholder until DfuCodecs.resetSession.
         // The epoch also revokes it on bridge teardown without a loader change.
         env.call_static_method(
             "decaf/rt/DfuCodecs",
             "admitCodecField",
-            "(Ljava/lang/Object;JZZZZZ)V",
+            "(Ljava/lang/Object;JZZZZZZ)V",
             &[
                 JValue::Object(obj),
                 JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
@@ -6971,6 +7100,7 @@ impl State {
                 // CompoundTag's mapping admission above predates the Mixin
                 // gate. Only the exact name depends on it.
                 JValue::Bool(exact_name.into()),
+                JValue::Bool(enum_default.into()),
             ],
         )?;
         Ok(())
@@ -7008,6 +7138,7 @@ impl State {
                 | WEIGHTED_BUILDER_CALL
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
+                | COMPACT_LIST_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
             let obj = self.object_for(env, id)?;
@@ -10018,6 +10149,21 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .z()?);
         }
+        if self.call == DfuCodecCall::CompactList {
+            // A counted codec has no name to read. Every other codec, a mod's
+            // too, answers the game's calls itself.
+            let [element] = self.objs.as_slice() else {
+                return Ok(false);
+            };
+            return Ok(!env
+                .call_static_method(
+                    "decaf/rt/Placeholders",
+                    "isPlaceholder",
+                    "(Ljava/lang/Object;)Z",
+                    &[JValue::Object(element)],
+                )?
+                .z()?);
+        }
         if !matches!(self.call, DfuCodecCall::ByIdMapContinuous) {
             return Ok(true);
         }
@@ -10207,11 +10353,12 @@ impl<'l> DfuCodecCallOp<'l> {
                 )?
                 .l()?
             }
-            DfuCodecCall::ResourceKeyCodec
+            DfuCodecCall::CompactList
+            | DfuCodecCall::ResourceKeyCodec
             | DfuCodecCall::ResourceKeyStreamCodec
             | DfuCodecCall::TagKeyCodec
             | DfuCodecCall::HashedTagKeyCodec => {
-                let [registry_key] = self.objs.as_slice() else {
+                let [operand] = self.objs.as_slice() else {
                     return Err(Fail::Refuse(format!(
                         "{} expects 1 object arg",
                         self.call.factory_name()
@@ -10221,7 +10368,7 @@ impl<'l> DfuCodecCallOp<'l> {
                     "decaf/rt/DfuCodecs",
                     self.call.factory_name(),
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[JValue::Object(registry_key)],
+                    &[JValue::Object(operand)],
                 )?
                 .l()?
             }
@@ -10595,6 +10742,7 @@ const CLIMATE_LIST: &str = "net/minecraft/world/level/biome/Climate$ParameterLis
 const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$ParameterList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
@@ -10621,6 +10769,11 @@ fn weighted_method(route: &Route) -> bool {
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
         ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
+            | (
+                "net/minecraft/util/ExtraCodecs",
+                "compactListCodec",
+                WEIGHTED_ELEMENTS_DESC
+            )
             | (
                 WEIGHTED_LIST,
                 "builder",
@@ -11612,6 +11765,11 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "not pinned: no modeled static final Holder$Direct fields; value-semantics record",
         ),
         why: "final record, ifaces=[Holder]; toString/equals/hashCode are shim bridge stubs in 70d9b323f (not ObjectMethods)",
+    },
+    ExactShimEntry {
+        class: BEES_COMPONENT,
+        pin: PinPolicy::Always("Bees.EMPTY only"),
+        why: "Fabric fdcd7c055 final record. Carriers.isEmptyBeesShim verifies the routed Object methods, record and TooltipProvider bytes.",
     },
     ExactShimEntry {
         class: DATA_PATCH,
@@ -13756,6 +13914,26 @@ extern "system" fn key_categories_exact(
     )
 }
 
+/// `Bridge.keyMixinsReviewed(owner)`: whether every Mixin the launch selected on a key input class
+/// is one whose file was read (`StdHost::key_mixins_reviewed`).
+extern "system" fn key_mixins_reviewed<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    owner: JString<'l>,
+) -> jboolean {
+    native_call(
+        &mut env,
+        0,
+        |_| "KeyMapping selection".into(),
+        |s, env| {
+            let owner: String = env.get_string(&owner)?.into();
+            Ok(jboolean::from(
+                s.pinned_fabric_surface() && s.backend.host().key_mixins_reviewed(&owner),
+            ))
+        },
+    )
+}
+
 /// A local parser can omit a missing library only in the same verified launch
 /// that planned it. Even a cached rewrite must establish admission at run time.
 extern "system" fn server_option_session(mut env: JNIEnv, _c: JClass) -> jlong {
@@ -13945,6 +14123,7 @@ extern "system" fn count_and_refuse<'l>(
                 descriptor: desc.clone(),
             };
             s.backend.note_poi_map_exposed(&member);
+            s.backend.note_holder_rebinding(&member, true);
             s.backend
                 .session()
                 .enter()
@@ -14662,6 +14841,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             key_categories_exact as *mut std::ffi::c_void,
         ),
         native(
+            "keyMixinsReviewed",
+            "(Ljava/lang/String;)Z",
+            key_mixins_reviewed as *mut std::ffi::c_void,
+        ),
+        native(
             "serverOptionSession",
             "()J",
             server_option_session as *mut std::ffi::c_void,
@@ -14745,6 +14929,21 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "recordPoiTag",
             "(Ljava/lang/Object;Ljava/lang/Object;)Z",
             poi_types::record_tag as *mut std::ffi::c_void,
+        ),
+        native(
+            "categoryExtended",
+            "(Ljava/lang/Object;)Z",
+            mob_categories::extended as *mut std::ffi::c_void,
+        ),
+        native(
+            "categoryCapacity",
+            "(Ljava/lang/Object;)J",
+            mob_categories::capacity as *mut std::ffi::c_void,
+        ),
+        native(
+            "recordCategoryWrite",
+            "(Ljava/lang/Object;ID)Z",
+            mob_categories::record_write as *mut std::ffi::c_void,
         ),
         native(
             "registryKeyPresent",

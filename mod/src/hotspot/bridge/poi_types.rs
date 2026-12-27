@@ -782,6 +782,7 @@ impl State {
         if member.name != "TYPE_BY_STATE" {
             self.backend.note_poi_map_exposed(member);
         }
+        self.backend.note_holder_rebinding(member, true);
     }
 
     /// `holder` as an entry keeps it, when a write to the game's map can be kept at all. The game

@@ -1172,6 +1172,104 @@ mod tests {
         }
     }
 
+    /// The real files: C2ME's lock around `StructurePoolElement.CODEC` keeps DFU's lazy methods,
+    /// also when the launch cannot say whether its plugin took the Mixin. A changed byte of either
+    /// class, no known config or a plugin that may edit the class closes it.
+    #[test]
+    #[ignore = "requires DECAF_BLOCK_CACHE_JARS with the pinned C2ME jar"]
+    fn the_pool_codec_lock_needs_its_files_and_a_plugin_that_edits_nothing() {
+        use crate::LaunchMixinDecisions;
+        use crate::game_mixin_gate::{LOCKED_POOL_CODEC_FILES, POOL_ELEMENT_CLASS};
+        use std::io::{Cursor, Read};
+        let dir = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
+        let jar = std::fs::read(dir.join("c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar")).unwrap();
+        let mut outer = zip::ZipArchive::new(Cursor::new(jar)).unwrap();
+        let mut files = BTreeMap::<String, Vec<u8>>::new();
+        let pins = LOCKED_POOL_CODEC_FILES;
+        let hooks = [PLACEMENT_FILES[8]];
+        for (nested, pins) in [
+            (
+                "c2me-fabric-fixes-chunkio-threading-issues-mc26.3-0.4.2-alpha.0.126.jar",
+                &pins[..],
+            ),
+            (
+                "c2me-fabric-base-mc26.3-0.4.2-alpha.0.126-all.jar",
+                &hooks[..],
+            ),
+        ] {
+            let mut inner = Vec::new();
+            outer
+                .by_name(&format!("META-INF/jars/{nested}"))
+                .unwrap()
+                .read_to_end(&mut inner)
+                .unwrap();
+            let mut inner = zip::ZipArchive::new(Cursor::new(inner)).unwrap();
+            for (name, hash) in pins {
+                let mut bytes = Vec::new();
+                inner
+                    .by_name(&format!("{name}.class"))
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(sha256(&bytes), *hash, "{name}");
+                files.insert((*name).to_owned(), bytes);
+            }
+        }
+        let codec = "Lcom/mojang/serialization/Codec;";
+        let mixin = pins[0].0;
+        let package = mixin.rsplit_once('/').unwrap().0.replace('/', ".");
+        let plugin = hooks[0].0.replace('/', ".");
+        let check = |changed: Option<&str>, plugins: &[Option<&str>], expected: bool| {
+            let mut files = files.clone();
+            if let Some(name) = changed {
+                // Leave the instructions and signatures alone.
+                let bytes = files.get_mut(name).unwrap();
+                let at = bytes.windows(5).position(|s| s == b".java").unwrap();
+                bytes[at + 1] = b'J';
+            }
+            let classes: BTreeMap<String, ClassFile> = files
+                .iter()
+                .map(|(name, bytes)| (name.clone(), ClassFile::parse(bytes).unwrap()))
+                .collect();
+            let lookup = |name: &str| classes.get(name);
+            let rows = BTreeMap::from([(
+                mixin.to_owned(),
+                BTreeSet::from([POOL_ELEMENT_CLASS.to_owned()]),
+            )]);
+            // `1`: the plugin took it. `0`: not known, as in the pack.
+            for known in ["1", "0"] {
+                let mut selection = Selection::build(&rows, Vec::new(), &lookup);
+                let configs: Vec<_> = plugins.iter().map(|p| config(&package, *p)).collect();
+                let plugins = selection.plugin_configs(&configs, &lookup);
+                let scan = PackScan::new([]).watch(plugins.watched());
+                selection.judge_plugins(&plugins, &lookup, &scan);
+                let cached = Selection::from_bytes(&selection.to_bytes()).unwrap();
+                for selection in [selection, cached] {
+                    let mut host = StdHost::new();
+                    let row = format!("{mixin}\t{known}\t{POOL_ELEMENT_CLASS}");
+                    let decisions = LaunchMixinDecisions::parse(&[row]).unwrap();
+                    host.set_launch_mixin_decisions(decisions);
+                    host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+                    assert_eq!(
+                        host.game_pool_element_codec_kept(),
+                        expected,
+                        "{known} {changed:?} {configs:?}"
+                    );
+                    assert!(!host.game_static_exact(POOL_ELEMENT_CLASS, "CODEC", codec));
+                }
+            }
+        };
+        let read = Some(plugin.as_str());
+        check(None, &[read], true);
+        check(None, &[None], true);
+        check(None, &[read, Some("other.Plugin")], false);
+        check(None, &[Some("other.Plugin")], false);
+        check(None, &[], false);
+        for (name, _) in pins {
+            check(Some(name), &[read], false);
+        }
+    }
+
     fn config(package: &str, plugin: Option<&str>) -> MixinConfig {
         MixinConfig {
             path: "demo.mixins.json".into(),

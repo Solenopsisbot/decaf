@@ -30,6 +30,34 @@ pub fn try_install_empty() -> Result<bridge::Installation, String> {
     bridge::try_install(state)
 }
 
+/// A session with one declared absent folder, `/horizon/game/<name>`.
+pub fn try_install_with_folder(name: &str) -> Result<bridge::Installation, String> {
+    let mut host = StdHost::new();
+    host.declare_session_folders(&std::collections::BTreeSet::from([name.to_owned()]))?;
+    let state = bridge::State::try_new(host, facts::Facts::default())?;
+    bridge::try_install(state)
+}
+
+/// Make every file but the declared ones unknown, as a counted mod call would.
+pub fn mark_files_unknown() -> Result<(), String> {
+    bridge::try_with(|state| {
+        let skipped = crate::runtime::MethodRef {
+            owner: "demo/Plugin".into(),
+            name: "skipped".into(),
+            descriptor: "()V".into(),
+        };
+        state
+            .model_context()
+            .note_counted_call(&skipped, crate::runtime::OperandTier::Other);
+    })
+    .map_err(|fail| format!("mark files: {fail:?}"))
+}
+
+/// The paths a report calls `unordered`.
+pub fn unordered_files() -> Result<Vec<String>, String> {
+    bridge::try_with(|state| state.unordered_files()).map_err(|fail| format!("order: {fail:?}"))
+}
+
 pub fn finish_window(env: &mut JNIEnv<'_>) -> Result<Option<String>, String> {
     bridge::finish_window(env)
 }

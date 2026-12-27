@@ -596,6 +596,7 @@ public final class Rewrite {
 
     /** {@code pass}, when given, links this element's lambda next ({@link Pass#lambda}). */
     public boolean rewrite(CodeBuilder code, CodeElement element, Pass pass) {
+        if (categoryExtension(element)) return rewriteCategory(code, element, pass);
         if (!poiExtension(element)) return rewriteElement(code, element, pass);
         // WorldWeaver's interface on PoiType. The proven case leaves the shim as it is, and every
         // other value takes the ordinary path.
@@ -626,6 +627,72 @@ public final class Rewrite {
                     && i.name().equalsString("wover_setTag") && i.type().equalsString("(Lnet/minecraft/tags/TagKey;)V");
             default -> false;
         };
+    }
+
+    private static final String SPAWN_ENTRY =
+            "me/wesley1808/servercore/common/config/data/mob_spawning/MobSpawnEntry";
+
+    /** A type test, a cast or a call that {@code GameMixins.categoryExtended} may answer. */
+    private static boolean categoryExtension(CodeElement element) {
+        String name = decaf.rt.GameMixins.CATEGORY_EXTENSION;
+        return switch (element) {
+            case TypeCheckInstruction t -> t.type().asInternalName().equals(name)
+                    && decaf.rt.GameMixins.added(name);
+            case InvokeInstruction i -> i.owner().asInternalName().equals(name) && gameInterface(i)
+                    && switch (i.name().stringValue()) {
+                        case "servercore$getOriginalCapacity" -> i.type().equalsString("()I");
+                        case "servercore$modifyCapacity" -> i.type().equalsString("(D)V");
+                        case "servercore$modifySpawningConfig" -> i.type().equalsString("(L" + SPAWN_ENTRY + ";)V");
+                        default -> false;
+                    };
+            default -> false;
+        };
+    }
+
+    /**
+     * ServerCore's interface on MobCategory. The proven case leaves the shim as it is and does what
+     * the Mixin's method does. Every other value takes the ordinary path with the same stack.
+     */
+    private boolean rewriteCategory(CodeBuilder code, CodeElement element, Pass pass) {
+        Label normal = code.newLabel();
+        Label done = code.newLabel();
+        ClassDesc mixins = ClassDesc.of("decaf.rt.GameMixins");
+        MethodTypeDesc call = element instanceof InvokeInstruction i ? i.typeSymbol() : MethodTypeDesc.of(CD_void);
+        int[] slots = spillArguments(code, call);
+        code.dup().invokestatic(mixins, "categoryExtended", MethodTypeDesc.of(CD_boolean, CD_Object)).ifeq(normal);
+        switch (element) {
+            case InvokeInstruction i when i.name().equalsString("servercore$getOriginalCapacity") ->
+                    code.invokestatic(mixins, "categoryCapacity", MethodTypeDesc.of(CD_int, CD_Object));
+            case InvokeInstruction i when i.name().equalsString("servercore$modifyCapacity") ->
+                    code.dload(slots[0])
+                            .invokestatic(mixins, "categoryScale", MethodTypeDesc.of(CD_void, CD_Object, CD_double));
+            case InvokeInstruction i -> {
+                // The Mixin's own order: a getter of the entry that throws leaves the earlier stores.
+                categoryStore(code, slots[0], "capacity", decaf.rt.GameMixins.CATEGORY_CAPACITY);
+                categoryStore(code, slots[0], "despawnDistance", decaf.rt.GameMixins.CATEGORY_DESPAWN);
+                categoryStore(code, slots[0], "spawnInterval", decaf.rt.GameMixins.CATEGORY_INTERVAL);
+                code.pop();
+            }
+            case TypeCheckInstruction t when t.opcode() == Opcode.INSTANCEOF -> code.pop().iconst_1();
+            default -> {}
+        }
+        code.goto_(done);
+        code.labelBinding(normal);
+        for (int p = 0; p < slots.length; p++) code.loadLocal(TypeKind.from(call.parameterType(p)), slots[p]);
+        if (!rewriteElement(code, element, pass)) code.with(element);
+        code.labelBinding(done);
+        return true;
+    }
+
+    /** {@code field = entry.getter()}, where the constant is on the stack and stays there. */
+    private void categoryStore(CodeBuilder code, int entry, String getter, int field) {
+        code.dup().aload(entry);
+        // The mod's own code: it goes through the same guards as a call the mod wrote.
+        InvokeInstruction read = InvokeInstruction.of(Opcode.INVOKEINTERFACE, code.constantPool()
+                .interfaceMethodRefEntry(ClassDesc.ofInternalName(SPAWN_ENTRY), getter, MethodTypeDesc.of(CD_int)));
+        if (!rewriteElement(code, read, null)) code.with(read);
+        code.loadConstant(field).invokestatic(ClassDesc.of("decaf.rt.GameMixins"), "categoryWrite",
+                MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_int));
     }
 
     private boolean rewriteElement(CodeBuilder code, CodeElement element, Pass pass) {

@@ -172,6 +172,26 @@ impl State {
         }
     }
 
+    /// Whether `setDamageOnHurt`'s argument is the mod's own: Mixin's selection is complete, so
+    /// `mixin_targeted` has seen every config, and either no counted call has answered a number or
+    /// a boolean yet, or the caller's code gives a constant (`decaf.rt.EquipmentLiterals`).
+    fn damage_on_hurt_known(&mut self, env: &mut JNIEnv, raw: &JObjectArray) -> Result<bool, Fail> {
+        if !block_entities::selection_complete(env) {
+            return Ok(false);
+        }
+        if !self.backend.host().is_counted_numeric_answered() {
+            return Ok(true);
+        }
+        Ok(env
+            .call_static_method(
+                "decaf/rt/EquipmentLiterals",
+                "verified",
+                "([Ljava/lang/Object;)Z",
+                &[JValue::Object(raw)],
+            )?
+            .z()?)
+    }
+
     pub(super) fn equipment_answer<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -189,6 +209,14 @@ impl State {
                 .call_static_method("decaf/rt/Carriers", "isEquipmentSurface", "()Z", &[])?
                 .z()?
         {
+            return Ok(None);
+        }
+        // With a selected Mixin on either class its 26.3 body may not be the one that runs. The
+        // builder stands for both: `build` answers the record's constructor.
+        if owner != ARMOR && self.mixin_targeted(env, &[EQUIP, BUILDER])? {
+            if let Some(id) = receiver.and_then(|value| self.handles.id(value)) {
+                self.handles.mark_equipment(id, false);
+            }
             return Ok(None);
         }
         let args = args.filter(|a| !a.is_null());
@@ -271,6 +299,14 @@ impl State {
                     &[asset.borrow()],
                 )?;
                 env.set_field(recv, "assetId", OPTIONAL, wrapped.borrow())?;
+                Produced::GlobalObject(env.new_local_ref(recv)?)
+            } else if r.name == "setDamageOnHurt"
+                && r.descriptor == format!("(Z)L{BUILDER};")
+                && arity == 1
+                && self.damage_on_hurt_known(env, args.unwrap())?
+            {
+                let hurt = self.equipment_operand(env, args.unwrap(), 0, "Z")?;
+                env.set_field(recv, "damageOnHurt", "Z", hurt.borrow())?;
                 Produced::GlobalObject(env.new_local_ref(recv)?)
             } else {
                 // A counted mutation cannot leave a clean snapshot behind.

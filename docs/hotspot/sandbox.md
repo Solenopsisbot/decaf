@@ -424,7 +424,8 @@ marked unknown in the default model, so calls on them are counted. See
    B1): Linux refuses such a path string with `ENAMETOOLONG` however many `./` it holds, so it
    keeps its `.` segments and is counted. The kernel's other checks on the raw string survive
    the strip (a NUL stays in the rest; each removed segment is one byte). Everything that returns or reports the path, and an inner or
-   trailing `.`, keeps the rule (`fixture_file_leading_dot`); holds no NUL and no lone surrogate (counted in `Models` before the text leaves
+   trailing `.`, keeps the rule (`fixture_file_leading_dot`), except for the session-owned
+   spelling described below; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
    Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
    above it is an existing directory the model knows (the loader folders and the game folder's
    own `config` and `mods` always are). A null or malformed path is counted, never thrown.
@@ -435,6 +436,23 @@ marked unknown in the default model, so calls on them are counted. See
    `createDirectories`/`File.mkdirs` create missing directories above their target
    themselves. An ancestor that is a regular file (`ENOTDIR`) or unknown is counted for every
    call.
+
+   One inner `.` is answered (`Runtime::io_session_dot_path`). Simple Voice Chat makes
+   `Path.of(".").resolve("config")` absolute, which gives `/horizon/game/./config/...`. The JDK
+   keeps the `.` in the path, and the kernel resolves it to the game folder. The model reads the
+   path without it when all of these hold:
+   - The text starts with exactly `/horizon/game/./config/` and is at most 4095 bytes as written.
+     What follows must pass this rule, so a second `.`, any `..` and an empty segment are counted.
+   - The path is a session file, or a session folder or something below one
+     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown. As for any session
+     path, an epoch set by a counted call does not make it unknown.
+   - The call is `Files.exists`, `Files.createDirectories` with no attributes, or
+     `Files.newOutputStream` with no options or a create-or-truncate set.
+
+   The mod's `Path` is untouched. It keeps its text and stays unequal to the plain path, and
+   `createDirectories` returns the same object. A create or open that would fail is counted.
+   Files, open streams and thread conflicts are keyed by the path without the `.`.
+   `newInputStream` and every other member still count this spelling.
 3. **Creates and writes** (`Files` members but the read-only ones, `File`'s changing members,
    opens for writing) are answered only when the parent is a known directory (rule 2), the
    target is a known regular file or missing (never a directory; a directory create answers

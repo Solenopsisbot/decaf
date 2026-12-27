@@ -10,6 +10,7 @@
 //! model's object could be born collected. A call that reaches the model without the
 //! allocator answers only what needs no new object.
 use crate::category_mixins::Added;
+use crate::hotspot_api::CategoryWrite;
 use crate::jar_object::{self, Numbers};
 use crate::{MethodRef, NativeError, Value, expect_float, expect_int, expect_ref};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,6 +123,13 @@ pub(crate) struct State {
     /// The `MobCategory` constants the launch's Mixins add after 26.3's
     /// (`StdHost::extend_categories`). Empty without a proof.
     added_categories: Vec<Added>,
+    /// The `MobCategory` constants, by name, whose `getMaxInstancesPerChunk` or
+    /// `getDespawnDistance` a store of a Mixin's method may have changed
+    /// ([`Self::note_category_write`]). Never cleared.
+    changed_capacity: BTreeSet<String>,
+    changed_despawn: BTreeSet<String>,
+    /// [`Self::first_missing_categories`] answered true.
+    missing_categories_noted: bool,
 }
 
 impl State {
@@ -138,6 +146,57 @@ impl State {
             .iter()
             .find(|added| added.name == name)
     }
+
+    /// The capacity the constructor of the constant `name` gets.
+    pub(crate) fn original_capacity(&self, name: &str) -> Option<i32> {
+        vanilla_category(name)
+            .map(|(max, ..)| max)
+            .or_else(|| self.added_category(name).map(|added| added.capacity))
+    }
+
+    /// A store of ServerCore's setters (`hotspot_api/category_extension.rs`). The value is not
+    /// kept. A getter it may have changed is unanswered from here on.
+    pub(crate) fn note_category_write(&mut self, name: &str, write: CategoryWrite) {
+        let Some((max, _, _, despawn)) = vanilla_category(name) else {
+            // Neither getter of an added constant is answered.
+            return;
+        };
+        match write {
+            CategoryWrite::Capacity(value) if value != max => {
+                self.changed_capacity.insert(name.to_owned());
+            }
+            // Java's `(int) (max * factor)`, which Rust's cast matches for NaN and overflow too.
+            // `max` is still 26.3's here, or the name is in the set already.
+            CategoryWrite::Scale(factor) if (f64::from(max) * factor) as i32 != max => {
+                self.changed_capacity.insert(name.to_owned());
+            }
+            CategoryWrite::DespawnDistance(value) if value != despawn => {
+                self.changed_despawn.insert(name.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    /// True once, and only while no added constant is modelled.
+    pub(crate) fn first_missing_categories(&mut self) -> bool {
+        self.added_categories.is_empty()
+            && !std::mem::replace(&mut self.missing_categories_noted, true)
+    }
+}
+
+/// The capacity, two flags and despawn distance 26.3's initializer gives a `MobCategory`.
+fn vanilla_category(name: &str) -> Option<(i32, bool, bool, i32)> {
+    Some(match name {
+        "MONSTER" => (70, false, false, 128),
+        "CREATURE" => (10, true, true, 128),
+        "AMBIENT" => (15, true, false, 128),
+        "AXOLOTLS" => (5, true, false, 128),
+        "UNDERGROUND_WATER_CREATURE" => (5, true, false, 128),
+        "WATER_CREATURE" => (5, true, false, 128),
+        "WATER_AMBIENT" => (20, true, false, 64),
+        "MISC" => (-1, true, true, 128),
+        _ => return None,
+    })
 }
 
 /// `r` on a constant an enum Mixin adds. The capacity and the despawn distance are unanswered:
@@ -650,17 +709,7 @@ pub(crate) fn instance_call(
         if let Some(added) = state.added_category(name) {
             return added_category_call(added, r).map(Ok);
         }
-        let (max, friendly, persistent, despawn) = match name {
-            "MONSTER" => (70, false, false, 128),
-            "CREATURE" => (10, true, true, 128),
-            "AMBIENT" => (15, true, false, 128),
-            "AXOLOTLS" => (5, true, false, 128),
-            "UNDERGROUND_WATER_CREATURE" => (5, true, false, 128),
-            "WATER_CREATURE" => (5, true, false, 128),
-            "WATER_AMBIENT" => (20, true, false, 64),
-            "MISC" => (-1, true, true, 128),
-            _ => return None,
-        };
+        let (max, friendly, persistent, despawn) = vanilla_category(name)?;
         return Some(Ok(match r.name.as_str() {
             "name" => Value::Ref(Some(name.to_owned())),
             "getName" | "getSerializedName" => Value::Ref(Some(name.to_ascii_lowercase())),
@@ -678,10 +727,10 @@ pub(crate) fn instance_call(
                 }
                 .into(),
             )),
-            "getMaxInstancesPerChunk" => Value::Int(max),
+            "getMaxInstancesPerChunk" if !state.changed_capacity.contains(name) => Value::Int(max),
             "isFriendly" => Value::Int(friendly as i32),
             "isPersistent" => Value::Int(persistent as i32),
-            "getDespawnDistance" => Value::Int(despawn),
+            "getDespawnDistance" if !state.changed_despawn.contains(name) => Value::Int(despawn),
             "getNoDespawnDistance" => Value::Int(32),
             _ => return None,
         }));
@@ -1333,6 +1382,7 @@ mod tests {
             name: "GLARES".into(),
             serialized: "demo:glares".into(),
             abbreviation: "GL".into(),
+            capacity: 15,
             friendly: true,
             persistent: false,
         }]);
@@ -1364,6 +1414,57 @@ mod tests {
         assert_eq!(call("getNoDespawnDistance", "()I"), Some(Value::Int(32)));
         assert_eq!(call("getMaxInstancesPerChunk", "()I"), None);
         assert_eq!(call("getDespawnDistance", "()I"), None);
+        assert_eq!(state.original_capacity("GLARES"), Some(15));
+        assert_eq!(state.original_capacity("RASCALS"), None);
+        assert!(!state.first_missing_categories());
+        assert!(State::default().first_missing_categories());
+    }
+
+    #[test]
+    fn a_getter_is_unanswered_once_a_store_may_have_changed_it() {
+        let mut state = State::default();
+        let mut next = 0;
+        let mut numbers = Numbers::new(&mut next);
+        let mut getters = |state: &mut State, name: &str| {
+            let constant = category_constant(state, Some(&mut numbers), name)
+                .unwrap()
+                .unwrap();
+            ["getMaxInstancesPerChunk", "getDespawnDistance"].map(|getter| {
+                let r = MethodRef {
+                    owner: MOB_CATEGORY.into(),
+                    name: getter.into(),
+                    descriptor: "()I".into(),
+                };
+                match instance_call(state, &r, &constant, &[], None) {
+                    Some(Ok(Value::Int(value))) => Some(value),
+                    None => None,
+                    other => panic!("{getter}: {other:?}"),
+                }
+            })
+        };
+        // The defaults of the mod's config store what is there.
+        for write in [
+            CategoryWrite::Capacity(70),
+            CategoryWrite::DespawnDistance(128),
+            CategoryWrite::SpawnInterval(9),
+            CategoryWrite::Scale(1.0),
+        ] {
+            state.note_category_write("MONSTER", write);
+        }
+        assert_eq!(getters(&mut state, "MONSTER"), [Some(70), Some(128)]);
+        state.note_category_write("MONSTER", CategoryWrite::DespawnDistance(64));
+        assert_eq!(getters(&mut state, "MONSTER"), [Some(70), None]);
+        state.note_category_write("MONSTER", CategoryWrite::Scale(0.5));
+        assert_eq!(getters(&mut state, "MONSTER"), [None, None]);
+        // Storing the old value again proves nothing about the other field.
+        state.note_category_write("MONSTER", CategoryWrite::Capacity(70));
+        assert_eq!(getters(&mut state, "MONSTER"), [None, None]);
+        assert_eq!(getters(&mut state, "CREATURE"), [Some(10), Some(128)]);
+        // (int) -0.5 is 0.
+        state.note_category_write("MISC", CategoryWrite::Scale(0.5));
+        assert_eq!(getters(&mut state, "MISC"), [None, Some(128)]);
+        state.note_category_write("CREATURE", CategoryWrite::Capacity(11));
+        assert_eq!(getters(&mut state, "CREATURE"), [None, Some(128)]);
     }
 
     #[test]

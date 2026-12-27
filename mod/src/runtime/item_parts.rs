@@ -1314,7 +1314,7 @@ pub(crate) fn static_field(r: &MethodRef) -> Option<Value> {
         && r.name == "EMPTY"
         && r.descriptor == "Lnet/minecraft/world/item/component/Bees;"
     {
-        return Some(game_object::server_value(BEES_EMPTY.to_owned()));
+        return game_object::static_server_value(BEES_EMPTY.to_owned(), "Bees.EMPTY");
     }
     if r.owner != STATS || r.descriptor != "Lnet/minecraft/stats/StatType;" {
         return None;
@@ -1835,4 +1835,26 @@ pub(crate) fn jar_override_owner<H: Host>(
         descriptor: descriptor.into(),
     };
     rt.jvm_selected_jar_body(&r, 0xb6, Some(item))
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_bees_empty_reads_have_one_proven_static_identity() {
+    let read = || {
+        let Some(Value::Host(handle)) = static_field(&MethodRef {
+            owner: BEES.into(),
+            name: "EMPTY".into(),
+            descriptor: "Lnet/minecraft/world/item/component/Bees;".into(),
+        }) else {
+            panic!("missing Bees.EMPTY")
+        };
+        handle
+    };
+    let a = read();
+    assert_eq!(a.static_root(), Some("Bees.EMPTY"));
+    assert_eq!(a.same_object(&read()), Some(true));
+    let Value::Host(anonymous) = game_object::server_value(BEES_EMPTY.into()) else {
+        panic!("missing anonymous handle")
+    };
+    assert_eq!(a.same_object(&anonymous), None);
 }

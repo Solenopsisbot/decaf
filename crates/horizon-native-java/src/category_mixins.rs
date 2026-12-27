@@ -96,13 +96,15 @@ const INHERITED_METHODS: &[&str] = &[
     "wait0",
 ];
 
-/// One constant the enum Mixin adds. Only the arguments no accepted Mixin can change are kept:
-/// each may shadow and write `max` and `despawnDistance`, and the others are private and final.
+/// One constant the enum Mixin adds. An accepted Mixin may shadow and write `max` and
+/// `despawnDistance`; the others are private and final. So `capacity` is only the argument the
+/// constructor gets, and answers no getter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Added {
     pub(crate) name: String,
     pub(crate) serialized: String,
     pub(crate) abbreviation: String,
+    pub(crate) capacity: i32,
     pub(crate) friendly: bool,
     pub(crate) persistent: bool,
 }
@@ -277,7 +279,7 @@ impl Merged {
             code.same_int(index)?;
             let serialized = code.string()?.to_owned();
             let abbreviation = code.string()?.to_owned();
-            code.int()?; // max
+            let capacity = code.int()?;
             let friendly = code.bool()?;
             let persistent = code.bool()?;
             code.int()?; // despawn distance
@@ -287,6 +289,7 @@ impl Merged {
                 name: constant.name.to_string(),
                 serialized,
                 abbreviation,
+                capacity,
                 friendly,
                 persistent,
             });
@@ -614,18 +617,21 @@ mod tests {
             assert!(merged.add(&summary, &classes[name]), "{name}");
         }
         let added =
-            |name: &str, serialized: &str, abbreviation: &str, friendly, persistent| Added {
-                name: name.into(),
-                serialized: serialized.into(),
-                abbreviation: abbreviation.into(),
-                friendly,
-                persistent,
+            |name: &str, serialized: &str, abbreviation: &str, capacity, friendly, persistent| {
+                Added {
+                    name: name.into(),
+                    serialized: serialized.into(),
+                    abbreviation: abbreviation.into(),
+                    capacity,
+                    friendly,
+                    persistent,
+                }
             };
         assert_eq!(
             merged.added,
             [
-                added("GLARES", "glares", "GL", true, false),
-                added("RASCALS", "rascals", "RA", false, true),
+                added("GLARES", "glares", "GL", 15, true, false),
+                added("RASCALS", "rascals", "RA", 40000, false, true),
             ]
         );
     }

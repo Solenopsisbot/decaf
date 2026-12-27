@@ -257,6 +257,11 @@ fn register_mod_threads(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: mt_file_edge as *mut c_void,
             },
             NativeMethod {
+                name: "filePoolEdgeNative".into(),
+                sig: "(JJZ)V".into(),
+                fn_ptr: mt_file_pool_edge as *mut c_void,
+            },
+            NativeMethod {
                 name: "waitInFlightWorkerNatives".into(),
                 sig: "(J)Z".into(),
                 fn_ptr: mt_wait_in_flight_worker_natives as *mut c_void,
@@ -568,12 +573,37 @@ extern "system" fn mt_file_edge<'l>(
     observed: u8,
 ) {
     bridge::worker_boundary(&mut env, (), |env| {
-        let key = if context < 0 {
-            bridge::ExecContextId::Task((context & i64::MAX) as u64)
-        } else {
-            bridge::ExecContextId::Thread(context as u64)
-        };
+        let key = context_key(context);
         if let Err(fail) = bridge::try_with_context(|s| s.file_edge(key, observed != 0))
+            && !matches!(fail, bridge::Fail::Inactive)
+        {
+            bridge::reject(env, fail);
+        }
+    });
+}
+
+/// `ModThreads`' key for an execution context: a task has the sign bit set.
+fn context_key(context: i64) -> bridge::ExecContextId {
+    if context < 0 {
+        bridge::ExecContextId::Task((context & i64::MAX) as u64)
+    } else {
+        bridge::ExecContextId::Thread(context as u64)
+    }
+}
+
+/// `task` is submitted to the JDK single-thread executor `pool`, or starts on its one worker
+/// (`State::file_pool_edge`).
+extern "system" fn mt_file_pool_edge<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    pool: i64,
+    task: i64,
+    started: u8,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let task = context_key(task);
+        if let Err(fail) =
+            bridge::try_with_context(|s| s.file_pool_edge(pool as u64, task, started != 0))
             && !matches!(fail, bridge::Fail::Inactive)
         {
             bridge::reject(env, fail);
@@ -1036,7 +1066,6 @@ extern "system" fn model<'l>(
             }
             let filtered = matches!(values.get(1), Some(Value::Ref(Some(_))));
             let Some(answer) = with_worker_model(env, |s| {
-                let counted_before = s.host().unknown_host_call_count();
                 let access = (files && !pure_path_call(&call)).then(|| {
                     let ctx = s.model_context();
                     let paths: Vec<String> = path_operands(&call, &values)
@@ -1044,6 +1073,26 @@ extern "system" fn model<'l>(
                         .collect();
                     (paths, !ctx.read_only_file_call(&call))
                 });
+                // Worker ordering (`worker_files.rs`), before the answer. A conflict recorded
+                // here is not one of this call's own counts.
+                let plan = access.as_ref().map(|(paths, write)| {
+                    let paths = match resource_copy_target(&call, &values) {
+                        Some(target) => {
+                            let target = Value::Ref(Some(target.to_owned()));
+                            s.model_context()
+                                .stream_file(Some(&target))
+                                .into_iter()
+                                .collect()
+                        }
+                        None => paths.clone(),
+                    };
+                    s.file_prepare(bridge::FileUse {
+                        effect: file_effect(&call, *write),
+                        paths,
+                        stream: None,
+                    })
+                });
+                let counted_before = s.host().unknown_host_call_count();
                 // Rule 4: text readers share a declared file on the dispatch thread only.
                 if off_dispatch()
                     && let Some((paths, _)) = &access
@@ -1053,11 +1102,12 @@ extern "system" fn model<'l>(
                     }
                 }
                 let answer = model_answer(s, &call, files, values);
+                let counted = s.host().unknown_host_call_count() > counted_before;
                 // Review round 5: a counted model call sets the epoch unless it is file-inert.
                 // `Models` hands this native only a `File`'s or `Path`'s text, a URI, a text
                 // or bytes payload and option bits (it refuses any other operand), so the
                 // Java operands were JDK data at most.
-                if s.host().unknown_host_call_count() > counted_before {
+                if counted {
                     // Fileio round 11: a listing's filter is the mod's object, which the
                     // interpreter classifies `Other` (its counted listing sets the epoch); the
                     // bridge sends only that there is one, so it gives the tier here.
@@ -1081,8 +1131,8 @@ extern "system" fn model<'l>(
                     });
                     s.model_context().note_counted_call(&call, tier);
                 }
-                if let Some((paths, write)) = access {
-                    s.file_access(paths, write);
+                if let Some(plan) = plan {
+                    s.file_commit(plan, counted, answer.is_ok(), None);
                 }
                 answer
             }) else {
@@ -1393,6 +1443,15 @@ extern "system" fn io<'l>(
                     }
                     _ => None,
                 };
+                // Worker ordering (`worker_files.rs`), before the call and its own counts.
+                let plan = path.clone().map(|path| {
+                    let effect = stream_effect(s, access, &call, &operands);
+                    s.file_prepare(bridge::FileUse {
+                        effect,
+                        paths: vec![path],
+                        stream: receiver.as_ref().and_then(stream_marker),
+                    })
+                });
                 let before = s.host().unknown_host_call_count();
                 // Rule 4: a worker's call ends the sharing of a declared file by text readers,
                 // before the call (it joins none) and after (none joins what it opened).
@@ -1400,27 +1459,24 @@ extern "system" fn io<'l>(
                 if let Some(path) = &worker_file {
                     s.model_context().withdraw_text_readers(path);
                 }
+                s.forget_file_streams(&forgotten);
                 let result = stream_call(s, access, &call, receiver, &forgotten, &operands);
                 if let Some(path) = &worker_file {
                     s.model_context().withdraw_text_readers(path);
                 }
-                if s.host().unknown_host_call_count() > before {
+                let counted = s.host().unknown_host_call_count() > before;
+                if counted {
                     bridge::attribute_member(s, &call);
                 }
-                if let Some(path) = path {
-                    let writes = matches!(access, IO_POISON | IO_SCOPED)
-                        || matches!(
-                            call.name.as_str(),
-                            "write"
-                                | "append"
-                                | "flush"
-                                | "truncate"
-                                | "newOutputStream"
-                                | "newBufferedWriter"
-                        )
-                        || (access == IO_CONSTRUCTOR
-                            && (call.owner.contains("Output") || call.owner.contains("Writer")));
-                    s.file_access(vec![path], writes);
+                if let Some(plan) = plan {
+                    let answered = !matches!(&result, Err(_) | Ok((IoAnswer::Counted, _)));
+                    let opened = match &result {
+                        Ok((IoAnswer::Text(marker), _)) if access == IO_STATIC => {
+                            Some(marker.clone())
+                        }
+                        _ => None,
+                    };
+                    s.file_commit(plan, counted, answered, opened);
                 }
                 result.map(|(answer, copies)| {
                     let answer = match answer {
@@ -2143,6 +2199,78 @@ fn path_operands<'a>(call: &MethodRef, values: &'a [Value]) -> impl Iterator<Ite
             Value::Ref(Some(text)) if is_path => Some(text.as_str()),
             _ => None,
         })
+}
+
+/// `Files.copy(InputStream, Path)`: the bridge sends the target first, then the bytes, so the
+/// operands do not follow the descriptor as [`path_operands`] reads it.
+fn resource_copy_target<'a>(call: &MethodRef, values: &'a [Value]) -> Option<&'a str> {
+    match values {
+        [Value::Ref(Some(target)), ..]
+            if call.owner == "java/nio/file/Files"
+                && call.name == "copy"
+                && call.descriptor.starts_with("(Ljava/io/InputStream;") =>
+        {
+            Some(target)
+        }
+        _ => None,
+    }
+}
+
+/// What a `Files`, `File` or `Path` call does to the files it names (`worker_files.rs`).
+fn file_effect(call: &MethodRef, write: bool) -> bridge::FileEffect {
+    use bridge::FileEffect;
+    let name = call.name.as_str();
+    match call.owner.as_str() {
+        // `Models` refuses any attribute before it sends this call.
+        "java/nio/file/Files" if name == "createDirectories" => FileEffect::Directories,
+        // `toRealPath`. A worker's stays under rule E3, which counts it.
+        "java/nio/file/Path" if !off_dispatch() => FileEffect::Exists,
+        _ if write => FileEffect::Change,
+        _ => match name {
+            "exists" | "notExists" | "isDirectory" | "isRegularFile" | "isFile"
+            | "isSymbolicLink" | "isReadable" | "isWritable" | "isExecutable" | "isHidden"
+            | "canRead" | "canWrite" | "canExecute" | "isSameFile" | "getCanonicalPath"
+            | "getCanonicalFile" | "toURI" => FileEffect::Exists,
+            "list" | "listFiles" | "newDirectoryStream" => FileEffect::List,
+            "walk" | "find" => FileEffect::Walk,
+            _ => FileEffect::Read,
+        },
+    }
+}
+
+/// What a stream call does to the stream's file (`worker_files.rs`).
+fn stream_effect(
+    s: &mut bridge::State,
+    access: i32,
+    call: &MethodRef,
+    operands: &[Operand<'_>],
+) -> bridge::FileEffect {
+    use bridge::FileEffect;
+    let writer = call.owner.contains("Writer");
+    match call.name.as_str() {
+        _ if matches!(access, IO_POISON | IO_SCOPED) => FileEffect::Change,
+        _ if access == IO_CONSTRUCTOR => {
+            if writer || call.owner.contains("Output") {
+                FileEffect::Change
+            } else {
+                FileEffect::Read
+            }
+        }
+        "newOutputStream" => match operands.get(1) {
+            Some(Operand::Array(_, options)) if s.model_context().truncating_options(options) => {
+                FileEffect::Open
+            }
+            _ => FileEffect::Change,
+        },
+        "newBufferedWriter" => FileEffect::Change,
+        "write" | "append" | "truncate" => FileEffect::Bytes,
+        // An encoder still holds characters. A worker's own writer opened under rule E3.
+        "flush" if writer => FileEffect::Bytes,
+        "flush" => FileEffect::Flush,
+        "close" if writer && !off_dispatch() => FileEffect::Bytes,
+        "close" => FileEffect::Close,
+        _ => FileEffect::Read,
+    }
 }
 
 /// A counted `Files` write or create answers the path it was given, as the JDK's always does

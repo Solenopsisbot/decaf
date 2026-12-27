@@ -84,9 +84,28 @@ parent-loaded shim with the synthetic marker constructor.
 
 For Kuma API 26.3.0.4 the loader checks the client config, plugin, mixins and
 binding class before lowering the adjacent accessor cast and call to a read
-of the current key. It refuses a query that needs the separate injected
-`KumaKeyMapping` interface. A missing mixin field cannot establish that a
-mapping is unmanaged or that its modifiers have a particular identity.
+of the current key.
+
+Kuma's `KeyMappingMixin` also adds the `KumaKeyMapping` interface and four private
+fields to each mapping. The parent shim cannot implement a child interface, so the
+loader keeps the four fields beside the shim, by the mapping's identity, with the
+values the mixin's initializer gives them. It lowers the casts and interface calls of
+five Kuma classes to that state, each only when its woven bytes have the pinned
+SHA-256. A use from any other class counts `KeyMapping#<injectedInterface>` and refuses.
+
+The state stands only while `Bridge.keyMixinsReviewed` holds: the selection on
+`KeyMapping` is settled and certain, includes Kuma's mixin, and every mixin in it is in
+`KEY_MIXINS` (`client_surface.rs`) with the listed file. Each listed file was read: none
+but Kuma's names Kuma's members, and no selector is a pattern that could match them. The
+mapping must also be a `KeyMapping` itself that the overlay's constructor finished.
+Otherwise the use counts and refuses as before. Kuma's injectors do not run: `same`,
+`isDown`, `matches`, `isDefault` and `consumeClick` keep their own rules, and every
+construction still counts `KeyMapping#<mappingTables>`.
+
+The verified `InputBinding.key(int, KeyModifiers)` makes a `KeyEvent` only for
+`InputConstants.getKey(KeyEvent)`, which is `KEYBOARD.getOrCreate(event.key())` in 26.3.
+The loader asks the overlay for that key directly, under the same rule for
+`InputConstants`, `Type`, `Key` and `KeyEvent`.
 
 For the configured Fabric test, set `DECAF_INPUT_TABLE` and `DECAF_INPUT_OVERLAY`
 to the absolute paths of the JSON and overlay, respectively. Run the ignored

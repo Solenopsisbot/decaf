@@ -110,6 +110,8 @@ public final class ModThreads {
     private static native int modelledProcessorsNative();
     private static native Thread timerThreadNative(Timer timer);
     private static native void fileEdgeNative(long context, boolean observed);
+    /** {@code task} is submitted to the single-thread executor {@code pool}, or starts on its one worker. */
+    private static native void filePoolEdgeNative(long pool, long task, boolean started);
 
     // ---- Constants & budgets ----------------------------------------------------------------
 
@@ -138,6 +140,7 @@ public final class ModThreads {
     private static final ThreadLocal<Submission> SUBMISSION = new ThreadLocal<>();
     private static final AtomicLong NEXT_THREAD_KEY = new AtomicLong(1L);
     private static final AtomicLong NEXT_TASK_ID = new AtomicLong(1L);
+    private static final AtomicLong NEXT_ORDERED_POOL = new AtomicLong(1L);
     private static final AtomicInteger MOD_REQUESTED_STARTS = new AtomicInteger(0);
     private static final AtomicInteger HARD_WORKER_COUNT = new AtomicInteger(0);
     private static volatile int maxModThreads = readMaxModThreads();
@@ -505,6 +508,17 @@ public final class ModThreads {
         final List<PoolWorker> workers = new ArrayList<>();
         boolean quiescent;
         volatile boolean trustedFactory = true;
+        /** Nonzero for {@code Executors.newSingleThreadExecutor} alone. The mod holds only the
+         * JDK's wrapper, so nothing can give the pool a second thread or another queue. */
+        volatile long orderedId;
+        /**
+         * The JDK runs the submissions of such an executor in order only while it keeps its first
+         * worker. When a command throws out of {@code execute}, that worker dies, and a submission
+         * made before its replacement starts runs ahead of the queue. A factory that answers null
+         * strands a command in the same way. Each needs a second factory call, made before any later
+         * task can run, so every task after it sees the count.
+         */
+        final AtomicInteger factoryCalls = new AtomicInteger();
         final Set<String> saturationKeys = ConcurrentHashMap.newKeySet();
         void submission(String key) {
             if (saturable && saturationKeys.add(key))
@@ -1782,6 +1796,7 @@ public final class ModThreads {
         ThreadFactory wrapped = new ThreadFactory() {
             @Override
             public Thread newThread(Runnable r) {
+                if (ownerPool != null) ownerPool.factoryCalls.incrementAndGet();
                 Origin origin = requireOrigin(poolOrigin != null ? poolOrigin : resolveOrigin(null));
                 reserveHardSafetyFuse();
                 Thread creator = Thread.currentThread();
@@ -1940,6 +1955,9 @@ public final class ModThreads {
                 enterTaskWindowNative(task.sessionId, task.taskId,
                         task.origin.modIdsArray(), task.origin.stage(), cur.getName());
                 try {
+                    SupervisedPool pool = task.pool;
+                    if (pool != null && pool.orderedId != 0 && pool.factoryCalls.get() == 1)
+                        filePoolEdgeNative(pool.orderedId, taskContextId(task.taskId), true);
                     return body.call();
                 } finally {
                     Object[] raw = exitTaskWindowNative(task.sessionId, task.taskId);
@@ -3022,6 +3040,8 @@ public final class ModThreads {
             reserveModThreads(1, name);
             SupervisedPool sp = new SupervisedPool(currentSessionId, null, origin, false, false, false);
             sp.trustedFactory = factory.getClass() == DEFAULT_THREAD_FACTORY_CLASS;
+            // A scheduled executor orders its queue by time, not by submission.
+            if (name.equals("newSingleThreadExecutor")) sp.orderedId = NEXT_ORDERED_POOL.getAndIncrement();
             ThreadFactory wrapped = wrapFactory(factory, origin, sp);
             sp.pool = name.equals("newSingleThreadExecutor")
                     ? Executors.newSingleThreadExecutor(wrapped) : Executors.newSingleThreadScheduledExecutor(wrapped);
@@ -3380,6 +3400,16 @@ public final class ModThreads {
         } catch (AdmissionClosed closed) {
             rollbackSubmission(task);
             throw admissionRefused(member);
+        }
+        if (pool != null && pool.orderedId != 0) {
+            // Before the executor can start it, and never under STATE_LOCK.
+            try {
+                filePoolEdgeNative(pool.orderedId, taskContextId(task.taskId), false);
+            } catch (RuntimeException | Error failure) {
+                rollbackSubmission(task);
+                endSubmission(task);
+                throw failure;
+            }
         }
         return task;
     }

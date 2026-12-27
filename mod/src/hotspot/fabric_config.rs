@@ -156,8 +156,11 @@ impl InstallView {
         &self.0
     }
 
-    /// Whether the list says that nothing in the game folder has this plain `name`. The game
-    /// folder itself is always listed whole, so a name with no line is absent.
+    /// Whether the list says that nothing in the game folder has this `name`. The game folder
+    /// itself is always listed whole, so a plain name with no line is absent. A name below
+    /// `config` needs more: `dir config`, which says that `config` is listed whole too.
+    /// `opaque config` says nothing about its children. No line means there is no `config`, but
+    /// the model always has one, so that list does not describe this launch.
     /// `decaf.rt.FabricInstall` checks every other line before any mod code runs in the JVM.
     fn check_absent(&self, name: &str) -> Result<(), String> {
         let text = std::str::from_utf8(&self.0).map_err(|_| "the install view is not UTF-8")?;
@@ -165,6 +168,8 @@ impl InstallView {
             .strip_prefix("decaf-fabric-install 1\ndir .\n")
             .filter(|rows| rows.is_empty() || rows.ends_with('\n'))
             .ok_or("the install view does not list the game folder")?;
+        let in_config = name.starts_with("config/");
+        let mut config_listed = false;
         for row in rows.split_terminator('\n') {
             let path = match row.split_once(' ') {
                 Some(("dir" | "opaque", path)) => path,
@@ -174,11 +179,32 @@ impl InstallView {
             if path.is_empty() {
                 return Err("the install view has a malformed line".into());
             }
-            if path.split('/').next() == Some(name) {
+            if path
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
                 return Err(format!(
                     "the install view lists {name}, so it is not absent"
                 ));
             }
+            if !in_config {
+                continue;
+            }
+            // Another spelling of a path must not hide the name.
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                return Err("the install view has a malformed line".into());
+            }
+            if path == "config" {
+                if config_listed || row != "dir config" {
+                    return Err("the install view does not list config as one folder".into());
+                }
+                config_listed = true;
+            } else if path.starts_with("config/") && !config_listed {
+                return Err(format!("the install view lists {path} before its folder"));
+            }
+        }
+        if in_config && !config_listed {
+            return Err("the install view does not list the config folder".into());
         }
         Ok(())
     }
@@ -188,7 +214,8 @@ impl InstallView {
 pub(crate) struct FabricConfig {
     files: BTreeMap<String, String>,
     session_files: BTreeSet<String>,
-    /// `--fabric-session-folder`: names in the game folder that the install view shows absent.
+    /// `--fabric-session-folder`: names in the game folder, or in its `config`, that the
+    /// install view shows absent.
     session_folders: BTreeSet<String>,
     pub load_late: Option<String>,
     pub use_server_arguments: bool,
@@ -286,11 +313,11 @@ impl FabricConfig {
         Ok(())
     }
 
-    /// One plain name in the game folder. [`Self::check_session_folders`] compares it with
+    /// One plain name in the game folder or in its `config`. [`Self::check_session_folders`] compares it with
     /// the install view, which may come later on the command line.
     pub fn add_session_folder(&mut self, name: &str) -> Result<(), String> {
-        if name.contains('/') || !StdHost::is_fabric_config_name(name) {
-            return Err("--fabric-session-folder requires a plain folder name using ASCII letters, digits, dot, dash or underscore".into());
+        if !StdHost::is_session_folder_name(name) {
+            return Err("--fabric-session-folder requires a plain folder name, or config/ and one, using ASCII letters, digits, dot, dash or underscore".into());
         }
         if !self.session_folders.insert(name.to_owned()) {
             return Err(format!("duplicate --fabric-session-folder {name}"));
@@ -299,7 +326,8 @@ impl FabricConfig {
     }
 
     /// The declaration is the install view's: without one, or with a line for the folder, the
-    /// launch is refused rather than started from a guess.
+    /// launch is refused rather than started from a guess. So is a folder this launch puts a
+    /// config file at or in, since it would not start absent.
     pub fn check_session_folders(&self) -> Result<(), String> {
         for name in &self.session_folders {
             self.install_view
@@ -307,6 +335,16 @@ impl FabricConfig {
                 .ok_or("--fabric-session-folder requires --fabric-install-view")?
                 .check_absent(name)
                 .map_err(|e| format!("--fabric-session-folder {name}: {e}"))?;
+            if let Some(folder) = name.strip_prefix("config/")
+                && let Some(file) = self.files.keys().find(|file| {
+                    file.strip_prefix(folder)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            {
+                return Err(format!(
+                    "--fabric-session-folder {name}: this launch supplies the config file {file}"
+                ));
+            }
         }
         Ok(())
     }

@@ -1087,7 +1087,49 @@ fn key_pair(host: &StdHost) -> Option<Option<&'static VotePair>> {
     (first == vote(second)?).then(|| (first == Vote::Open).then_some(&KEY_PAIR))
 }
 
+/// Fabric registry sync 8.0.4 and 8.0.7: the hook at the end of `MappedRegistry.register` that
+/// binds the reference it returns to the registered object.
+pub(crate) const BINDER: &str = "net/fabricmc/fabric/mixin/registry/sync/MappedRegistryMixin";
+
 impl StdHost {
+    /// Whether a reference that vanilla's `Registry.registerForHolder` returned is bound to the
+    /// very object registered, in this launch.
+    ///
+    /// 26.3 binds it only in `freeze`, which Fabric moves behind the mod initializers. Fabric's
+    /// `binder` binds it at the end of `register`, so it has to be surely applied. Every Mixin that
+    /// may be on the four classes has to be one of `pins`. Of those, only Core Lib's and
+    /// Lithostitched's can store another value later, each through an interface it adds
+    /// ([`StdHost::note_holder_rebinding`]). None changes `Holder$Reference.value`, `bindValue` or
+    /// what `register` returns, or stores a registry field of `BuiltInRegistries`. TerraBlender's
+    /// makes the registry itself, as a plain `MappedRegistry` like vanilla's.
+    ///
+    /// The mod classes the listed Mixins run are not asked about. The interfaces declare no code
+    /// that a class method would lose to, and one that fails inside `register` stops the game.
+    pub(crate) fn register_binds(&self, pins: &'static [Pin], binder: &str) -> bool {
+        let GameMixins::Selected(selection) = self.game_mixins() else {
+            return false;
+        };
+        self.launch_mixin_decisions().is_some_and(|launch| {
+            launch
+                .mixins_targeting(MAPPED_REGISTRY)
+                .iter()
+                .any(|(mixin, certain)| *certain && mixin == binder)
+        }) && [
+            MAPPED_REGISTRY,
+            HOLDER_REFERENCE,
+            REGISTRY,
+            BUILT_IN_REGISTRIES,
+        ]
+        .into_iter()
+        .all(|target| {
+            self.possible_mixins(target).is_some_and(|edits| {
+                edits
+                    .iter()
+                    .all(|edit| pinned(pins, selection, target, &edit.summary).is_some())
+            })
+        })
+    }
+
     /// Clear `owner` for the call `r` when every Mixin that may be on it, and on the
     /// classes its initializer needs, is one of [`PINS`]. The classes that only `build` and
     /// `keySet` ask about have theirs in [`BUILD_PINS`]. `None` for a class without a Mixin, which needs no

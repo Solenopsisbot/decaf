@@ -1047,6 +1047,21 @@ public final class Carriers {
         }
     }
 
+    /** Only Bees.EMPTY crosses. The record component is read through the routed accessor. */
+    static boolean isEmptyBeesShim(Class<?> cls) {
+        try {
+            String owner = "net/minecraft/world/item/component/Bees";
+            Class<?> tooltip = load("net/minecraft/world/item/component/TooltipProvider");
+            return cls == load(owner) && isSafeFinalShim(owner) && cls.isRecord()
+                    && cls.getSuperclass() == Record.class
+                    && cls.getInterfaces().length == 1 && cls.getInterfaces()[0] == tooltip
+                    && pinnedClass(cls, "113b4af664fb2674fbc7ae6c96a1fee42b54b941da964d55e76da7946ab09e83")
+                    && pinnedClass(tooltip, "a45261d985b5c3ad8359a569aef89a2466b03921d2b8cee3ac73e565f502f746");
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     static boolean isEmptyPatchShim(Class<?> cls) {
         try {
             String owner = "net/minecraft/core/component/DataComponentPatch";

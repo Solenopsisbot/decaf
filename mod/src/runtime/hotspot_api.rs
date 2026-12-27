@@ -4,9 +4,11 @@
 //! belong to that same runtime. There is no JVM or JNI dependency here.
 
 pub mod blocks;
+pub(crate) mod category_extension;
 mod own_tag_ints;
 mod place_settings;
 mod vec3;
+pub use category_extension::CategoryWrite;
 pub use own_tag_ints::own_custom_data;
 #[cfg(test)]
 pub(crate) use place_settings::open as place_settings_open;
@@ -944,6 +946,33 @@ impl HostContext<'_, '_> {
         crate::runtime::io_epoch::read_only_file_member(&call.owner, &call.name)
     }
 
+    /// Whether canonical `path`, or anything above it, is unknown (`Runtime::io_file_unknown`).
+    pub fn file_unknown(&self, path: &str) -> bool {
+        self.runtime.io_file_unknown(path)
+    }
+
+    /// Whether canonical `path` is a declared session file, or at or below a declared session
+    /// folder, and still known: the only paths a worker's ordered write may change.
+    pub fn session_path_known(&self, path: &str) -> bool {
+        self.runtime.host.session_owned(path) && !self.runtime.io_file_unknown(path)
+    }
+
+    /// Whether the model holds something at canonical `path`. It opens no resource, unlike
+    /// `Runtime::file_kind`, and says nothing about a path that is unknown.
+    pub fn file_present(&self, path: &str) -> bool {
+        let rt = &*self.runtime;
+        file_attributes::known_directory(&rt.io_dirs, &rt.io_files, path)
+            || rt.io_files.contains_key(path)
+            || rt.io_file_bytes.contains_key(path)
+            || rt.host.query_resource(path).is_some()
+    }
+
+    /// Whether `Files.newOutputStream` with these option markers is the create-or-truncate
+    /// open [`Self::stream_verdict`] answers.
+    pub fn truncating_options(&self, options: &[Value]) -> bool {
+        options.is_empty() || crate::runtime::open_options::creates_or_truncates(options)
+    }
+
     /// Whether a stream other than `except` is open over `path`: Java gives each its own
     /// position and buffer, which one shared model sink cannot follow.
     fn stream_open_on(&self, path: &str, except: Option<&str>) -> bool {
@@ -1148,7 +1177,11 @@ impl HostContext<'_, '_> {
             // no options, or a set the model's create-or-truncate open answers exactly
             // (`CREATE` and `TRUNCATE_EXISTING`, with any of `WRITE`, `SYNC`, `DSYNC`,
             // `SPARSE`: Sound Physics' configs). Anything else is counted.
-            let path = self.stream_path(args.first(), false);
+            let path = match self.runtime.io_session_dot_path(m, args) {
+                // Plain text that rule 2 accepts is already canonical.
+                Some(plain) => self.runtime.io_path_answerable(&plain).then_some(plain),
+                None => self.stream_path(args.first(), false),
+            };
             let default_open = args
                 .get(1)
                 .is_some_and(|options| self.runtime.io_empty_array(options));
@@ -3265,6 +3298,79 @@ mod tests {
         }
     }
 
+    /// One folder below `config` has the same contract. `config` and its other children get none.
+    #[test]
+    fn a_session_folder_below_config_leaves_config_as_it_was() {
+        const F: &str = "/horizon/game/config/voicechat";
+        let mut host = StdHost::new();
+        host.declare_session_folders(&BTreeSet::from(["config/voicechat".into()]))
+            .unwrap();
+        assert_eq!(host.unknown_host_call_count(), 1, "one count per launch");
+        assert!(!host.io_is_directory(F), "declaring one makes nothing");
+        let open = |host| HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let method = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: "()V".into(),
+        };
+        let skipped = method("demo/Plugin", "skipped");
+        {
+            let mut session = open(host.clone());
+            let mut ctx = session.enter();
+            ctx.note_counted_call(&skipped, OperandTier::Other);
+            assert!(ctx.file_epoch().0, "the epoch itself stays");
+            for path in [
+                "/horizon/game",
+                "/horizon/game/config",
+                "/horizon/game/config/a",
+                "/horizon/game/config/voicechat2",
+                "/horizon/game/config/Voicechat",
+                "/horizon/game/voicechat",
+                "/etc/voicechat",
+            ] {
+                assert!(ctx.runtime.io_file_unknown(path), "{path}");
+            }
+            assert!(!ctx.runtime.io_file_unknown(F));
+            assert!(!ctx.runtime.io_file_unknown(&format!("{F}/a/b")));
+            ctx.runtime
+                .io_files
+                .insert(format!("{F}/a.properties"), "x".into());
+            let shown: Vec<_> = ctx.session_folder_snapshot().collect();
+            assert_eq!(shown, [(F, Some(Some(1)))], "an executed write is kept");
+        }
+        // The same launch without the declaration.
+        let mut strict = open(StdHost::new());
+        let mut ctx = strict.enter();
+        ctx.note_counted_call(&skipped, OperandTier::Other);
+        assert!(ctx.runtime.io_file_unknown(F));
+
+        for (name, paths, known) in [
+            ("move", &["config/a", "config/b"][..], true),
+            ("move", &["config/a", "config/voicechat/b"][..], false),
+            ("delete", &["config/voicechat"][..], false),
+            ("delete", &["config"][..], false),
+            ("write", &[][..], false),
+            ("createDirectories", &["config"][..], true),
+            ("createDirectories", &["config/voicechat"][..], false),
+            ("createTempFile", &["/horizon/game"][..], true),
+            ("createTempFile", &["config"][..], false),
+        ] {
+            let mut session = open(host.clone());
+            let mut ctx = session.enter();
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            ctx.counted_file_paths(&method("java/nio/file/Files", name), &paths);
+            ctx.note_counted_call(&method("java/nio/file/Files", name), OperandTier::Other);
+            let shown: Vec<_> = ctx.session_folder_snapshot().collect();
+            assert_eq!(shown, [(F, known.then_some(None))], "{name} {paths:?}");
+        }
+        for mark in ["/", "/horizon/game/config", F] {
+            let mut session = open(host.clone());
+            let mut ctx = session.enter();
+            ctx.mark_path_unknown(mark);
+            assert!(ctx.runtime.io_file_unknown(F), "{mark}");
+        }
+    }
+
     /// Executed writes are kept, and entries still follow the ordinary listing rules: the
     /// filter is the mod's code, so a listing it decides is counted.
     #[test]
@@ -3297,11 +3403,24 @@ mod tests {
     }
 
     #[test]
-    fn session_folders_are_free_single_names() {
+    fn session_folders_are_free_names_with_at_most_config_above() {
         let declare = |host: &mut StdHost, name: &str| {
             host.declare_session_folders(&BTreeSet::from(["ok".into(), name.into()]))
         };
-        for bad in ["", ".", "..", "a/b", "/a", "a b", "config", "mods"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/a",
+            "a b",
+            "config",
+            "mods",
+            "config/",
+            "config/..",
+            "config/a/b",
+            "mods/a",
+        ] {
             let mut host = StdHost::new();
             assert!(declare(&mut host, bad).is_err(), "{bad}");
             assert!(host.session_folders.is_empty(), "no partial declaration");
@@ -3312,6 +3431,24 @@ mod tests {
             host.mark_presented_paths_unknown([mark]);
             assert!(declare(&mut host, "packs").is_err(), "{mark}");
         }
+        for mark in [
+            "/horizon/game/config",
+            "/horizon/game/config/a",
+            "/horizon/game/config/a/b",
+        ] {
+            let mut host = StdHost::new();
+            host.mark_presented_paths_unknown([mark]);
+            assert!(declare(&mut host, "config/a").is_err(), "{mark}");
+        }
+        for file in ["a", "a/b"] {
+            let mut host = StdHost::new();
+            host.seed_fabric_config_files(&BTreeMap::from([(file.into(), "x".into())]))
+                .unwrap();
+            assert!(
+                declare(&mut host, "config/a").is_err(),
+                "occupied by {file}"
+            );
+        }
         let mut host = StdHost::new();
         host.declare_session_folders(&BTreeSet::new()).unwrap();
         assert_eq!(
@@ -3319,6 +3456,271 @@ mod tests {
             0,
             "nothing asked, nothing counted"
         );
+    }
+
+    const DOT_FOLDER: &str = "/horizon/game/./config/voice";
+    const DOT_FILE: &str = "/horizon/game/./config/flat.properties";
+
+    /// A declared file `config/flat.properties`, an undeclared `config/plain.properties`, and
+    /// the absent session folder `config/voice`. The folder is inserted directly, because the
+    /// launch option takes only names directly in the game folder.
+    fn dot_session() -> HostSession {
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([
+                ("flat.properties".into(), "old".into()),
+                ("plain.properties".into(), "old".into()),
+            ]),
+            &BTreeSet::from(["flat.properties".into()]),
+        )
+        .unwrap();
+        host.session_folders
+            .insert("/horizon/game/config/voice".into());
+        HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()))
+    }
+
+    const EXISTS: (&str, &str) = (
+        "exists",
+        "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+    );
+    const CREATE_DIRECTORIES: (&str, &str) = (
+        "createDirectories",
+        "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+    );
+
+    /// A `Files` call as the sandbox makes it, its options an empty array. `None`: counted.
+    fn dot_call(
+        session: &mut HostSession,
+        (name, descriptor): (&str, &str),
+        path: &str,
+    ) -> Option<Value> {
+        let args: Vec<Value> = crate::runtime::jdk_string_builder::parameters(descriptor)
+            .into_iter()
+            .map(|param| {
+                if param.starts_with('[') {
+                    Value::Host(HostRef::new(
+                        HostKind::UnknownArray,
+                        format!("{param}#empty"),
+                    ))
+                } else {
+                    Value::Host(HostRef::new(HostKind::Path, path))
+                }
+            })
+            .collect();
+        session
+            .with_host_io(|host| {
+                let before = host.unknown_host_call_count();
+                let value = NativeJar::default().invoke_static_site_with_args(
+                    "java/nio/file/Files",
+                    name,
+                    descriptor,
+                    &args,
+                    host,
+                );
+                (host.unknown_host_call_count() == before).then(|| value.unwrap())
+            })
+            .unwrap()
+    }
+
+    /// `Files.newOutputStream` as the sandbox opens it: the verdict, then the member.
+    fn dot_open(ctx: &mut HostContext<'_, '_>, path: &str, options: &[&str]) -> Option<Value> {
+        let open = io_member(
+            "java/nio/file/Files",
+            "newOutputStream",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
+        );
+        let options = options
+            .iter()
+            .map(|name| {
+                Value::Ref(Some(format!(
+                    "enum/java/nio/file/StandardOpenOption/{name}"
+                )))
+            })
+            .collect();
+        let options = ctx.array("[Ljava/nio/file/OpenOption;", options).unwrap();
+        let args = [Value::Host(HostRef::new(HostKind::Path, path)), options];
+        if ctx.stream_verdict(false, &open, None, &args) != StreamVerdict::Answer {
+            return None;
+        }
+        let before = ctx.host().unknown_host_call_count();
+        let stream = ctx.call_member(Access::Static, open, None, &args).unwrap();
+        assert_eq!(ctx.host().unknown_host_call_count(), before, "{path}");
+        ctx.retain(&stream);
+        Some(stream)
+    }
+
+    const SAVE: &[&str] = &["CREATE", "SYNC", "TRUNCATE_EXISTING"];
+
+    /// Simple Voice Chat's save after the epoch: `/horizon/game/./config/...` reaches the
+    /// session's own folder, the returned path keeps its `.`, and every row is keyed without it.
+    #[test]
+    fn a_session_path_with_the_game_folders_dot_saves_and_keeps_its_spelling() {
+        let mut session = dot_session();
+        session.enter().note_counted_call(
+            &io_member("demo/Plugin", "skipped", "()V"),
+            OperandTier::Other,
+        );
+        let file = format!("{DOT_FOLDER}/voicechat-server.properties");
+        for path in [DOT_FOLDER, file.as_str()] {
+            let answer = dot_call(&mut session, EXISTS, path);
+            assert_eq!(answer, Some(Value::Int(0)), "{path}");
+        }
+        // No parent yet: the JDK throws with the path's text.
+        assert_eq!(dot_open(&mut session.enter(), &file, SAVE), None);
+        for _ in 0..2 {
+            let made = dot_call(&mut session, CREATE_DIRECTORIES, DOT_FOLDER).unwrap();
+            assert_eq!(host_path::path_key(&made), Some(DOT_FOLDER));
+            assert_ne!(made, host_path::path_value("/horizon/game/config/voice"));
+        }
+        for path in [DOT_FOLDER, "/horizon/game/config/voice"] {
+            let answer = dot_call(&mut session, EXISTS, path);
+            assert_eq!(answer, Some(Value::Int(1)), "{path}");
+        }
+        let saves: [(&str, &[&str]); 3] = [(&file, SAVE), (&file, &[]), (DOT_FILE, SAVE)];
+        for (path, options) in saves {
+            let mut ctx = session.enter();
+            let stream = dot_open(&mut ctx, path, options).unwrap();
+            let plain = path.replace("/./", "/");
+            assert!(ctx.stream_open_on_path(&plain), "one key, both spellings");
+            assert_eq!(dot_open(&mut ctx, path, options), None, "a second writer");
+            let write = io_member("java/io/OutputStream", "write", "([BII)V");
+            let bytes = b"a=b\n".map(|byte| Value::Int(byte.into())).to_vec();
+            let bytes = ctx.array("[B", bytes).unwrap();
+            let args = [bytes, Value::Int(0), Value::Int(4)];
+            ctx.call_member(Access::Virtual, write, Some(&stream), &args)
+                .unwrap();
+            close_stream(&mut ctx, "java/io/OutputStream", &stream);
+            assert_eq!(ctx.runtime.io_file_bytes[&plain], b"a=b\n");
+            assert!(!ctx.runtime.io_file_unknown(&plain));
+        }
+        let ctx = session.enter();
+        let rt = &*ctx.runtime;
+        let mut keys = rt
+            .io_files
+            .keys()
+            .chain(rt.io_file_bytes.keys())
+            .chain(rt.io_dirs.iter());
+        assert!(keys.all(|path| !path.contains("/./")));
+        assert!(ctx.file_epoch().0, "the epoch itself stays");
+    }
+
+    /// Everything but the one spelling of an owned path stays counted. No epoch here, so the
+    /// path rule alone decides.
+    #[test]
+    fn an_inner_dot_outside_the_session_spelling_is_counted() {
+        for path in [
+            "/horizon/game/./config",
+            "/horizon/game/./config/",
+            "/horizon/game/./config/other",
+            "/horizon/game/./config/voice2",
+            "/horizon/game/./config/plain.properties",
+            "/horizon/game/./mods/voice",
+            "/horizon/game/././config/voice",
+            "/horizon/game/./config/./voice",
+            "/horizon/game/./config/voice/.",
+            "/horizon/game/./config/voice/./a",
+            "/horizon/game/./config/voice//a",
+            "/horizon/game/./config/../config/voice",
+            "/horizon/game/./config/voice/../voice",
+            "/horizon/game/./config/voice/..",
+            "/horizon/game/./config//voice",
+            "/horizon/game/../game/config/voice",
+            "/horizon/game/config/./voice",
+            "/horizon/./game/config/voice",
+            "/./horizon/game/config/voice",
+            "config/./voice",
+            "/tmp/./config/voice",
+            "/home/game/./config/voice",
+        ] {
+            for call in [EXISTS, CREATE_DIRECTORIES] {
+                let answer = dot_call(&mut dot_session(), call, path);
+                assert_eq!(answer, None, "{call:?} {path}");
+            }
+            let mut session = dot_session();
+            let opened = dot_open(&mut session.enter(), path, SAVE);
+            assert_eq!(opened, None, "{path}");
+        }
+        // The other members keep counting it, on a file that exists.
+        for call in [
+            (
+                "isDirectory",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            ("readString", "(Ljava/nio/file/Path;)Ljava/lang/String;"),
+            ("deleteIfExists", "(Ljava/nio/file/Path;)Z"),
+            (
+                "createDirectory",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
+            ),
+            (
+                "newInputStream",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            ),
+        ] {
+            let answer = dot_call(&mut dot_session(), call, DOT_FILE);
+            assert_eq!(answer, None, "{call:?}");
+        }
+        let refused: [&[&str]; 4] = [
+            &["CREATE"],
+            &["READ"],
+            &["CREATE", "APPEND"],
+            &["CREATE_NEW", "WRITE"],
+        ];
+        for options in refused {
+            let mut session = dot_session();
+            let opened = dot_open(&mut session.enter(), DOT_FILE, options);
+            assert_eq!(opened, None, "{options:?}");
+        }
+    }
+
+    /// Without the declaration, after a mark, over a regular file, or past PATH_MAX as written,
+    /// the spelling is counted as before.
+    #[test]
+    fn a_session_dot_path_needs_a_known_owned_target() {
+        let path = format!("{DOT_FOLDER}/a");
+        for mark in [
+            "/",
+            "/horizon/game",
+            "/horizon/game/config",
+            "/horizon/game/config/voice",
+            "/horizon/game/config/voice/a",
+        ] {
+            for call in [EXISTS, CREATE_DIRECTORIES] {
+                let mut session = dot_session();
+                session.enter().mark_path_unknown(mark);
+                let answer = dot_call(&mut session, call, &path);
+                assert_eq!(answer, None, "{call:?} {mark}");
+            }
+        }
+        let mut session = dot_session();
+        session
+            .enter()
+            .mark_file_unknown("/horizon/game/config/flat.properties");
+        assert_eq!(dot_call(&mut session, EXISTS, DOT_FILE), None);
+        assert_eq!(dot_open(&mut session.enter(), DOT_FILE, SAVE), None);
+
+        let routes = Arc::new(Routes::default());
+        let mut undeclared = HostSession::new(NativeJar::default(), StdHost::new(), routes);
+        assert_eq!(dot_call(&mut undeclared, EXISTS, DOT_FOLDER), None);
+
+        // `createDirectories` on a regular file throws with the path's text.
+        let answer = dot_call(&mut dot_session(), CREATE_DIRECTORIES, DOT_FILE);
+        assert_eq!(answer, None);
+
+        // The kernel measures the text it is given: 4095 bytes pass and 4096 do not, although
+        // the plain form of both fits.
+        for (length, expected) in [(4095, Some(Value::Int(0))), (4096, None)] {
+            let mut path = DOT_FOLDER.to_owned();
+            while length - path.len() > 200 {
+                path.push('/');
+                path.push_str(&"d".repeat(99));
+            }
+            path.push('/');
+            path.push_str(&"e".repeat(length - path.len()));
+            assert_eq!(path.len(), length);
+            let answer = dot_call(&mut dot_session(), EXISTS, &path);
+            assert_eq!(answer, expected, "{length}");
+        }
     }
 
     const HELD: &str = "/horizon/game/config/held.json";
