@@ -89,6 +89,19 @@ mod tests {
         assert!(!digs.take_ended(&block), "one START ends one dig");
     }
 
+    // A native player_break_canceled query fires the same break hook. It can
+    // consume a pending START. Never reuse that evidence for the later STOP.
+    #[test]
+    fn a_break_query_consumes_the_evidence_for_a_later_stop() {
+        let mut digs = DigStarts::default();
+        let block = at(7, HERE, 154);
+        digs.started(&block);
+        digs.tick_boundary();
+        assert!(digs.take_ended(&block));
+        digs.tick_boundary();
+        assert!(!digs.take_ended(&block));
+    }
+
     /// An instant break runs inside its START, also when an older dig was under way there.
     #[test]
     fn a_break_in_its_starts_own_tick_stays_unknown() {

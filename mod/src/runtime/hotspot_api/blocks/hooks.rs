@@ -2,6 +2,7 @@
 //! inherited vanilla targets. A hook on a gameplay method such as playerDestroy
 //! does not intercept state construction. An unresolved selector may do so.
 use super::client_graph::Review;
+use super::hook_memo::Chain;
 use super::*;
 use crate::runtime::mixin_handlers::{self, Order, Point, Role, StoreFact};
 use crate::runtime::{AnnotationValue, game_hooks::member_annotation_values};
@@ -1164,15 +1165,47 @@ impl HostContext<'_, '_> {
         ctor: &MethodRef,
         bases: &[String],
     ) -> Result<BlockHooks, NativeError> {
+        let chain = self.judged_chain(ctor, bases);
+        let hooks = if let Some(known) = self.known_block_hooks(&chain) {
+            known
+        } else {
+            let (hooks, settled) = self.judge_block_hooks(&chain);
+            if settled {
+                self.keep_block_hooks(chain, &hooks);
+            }
+            hooks
+        };
+        // Every constructor counts, whether or not its verdict was known.
+        if hooks.graph {
+            self.record_unknown_host_call(ctor)?;
+        } else {
+            for _ in 0..hooks.intercepted_calls(ctor) {
+                self.record_unknown_host_call(&MethodRef {
+                    owner: BLOCK_CLASS.into(),
+                    name: "registerDefaultState".into(),
+                    descriptor: format!("({STATE_DESC})V"),
+                })?;
+            }
+        }
+        Ok(hooks)
+    }
+
+    /// All a verdict takes from one constructor.
+    fn judged_chain(&self, ctor: &MethodRef, bases: &[String]) -> Chain {
+        let targets = std::iter::once(&ctor.owner)
+            .chain(bases.iter().filter(|&b| *b != ctor.owner))
+            .cloned()
+            .collect();
+        (targets, self.chain_registers_later(ctor, bases))
+    }
+
+    /// The verdict for `chain`, and whether every Mixin it had to judge was known. If not,
+    /// the block counts now and the same question may have another answer later.
+    fn judge_block_hooks(&self, (targets, chain_registers): &Chain) -> (BlockHooks, bool) {
         let mut hooks = BlockHooks::default();
-        let chain_registers = self.chain_registers_later(ctor, bases);
-        for target in std::iter::once(ctor.owner.as_str())
-            .chain(
-                bases
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|&b| b != ctor.owner),
-            )
+        for target in targets
+            .iter()
+            .map(String::as_str)
             .chain(GRAPH_CLASSES)
             .chain(PROPERTY_CLASSES)
             .chain([TYPED_INSTANCE])
@@ -1181,7 +1214,7 @@ impl HostContext<'_, '_> {
             // not run itself: the proof is about what the game runs.
             let Some(mixins) = self.judged_mixins(target) else {
                 hooks.graph = true;
-                break;
+                return (hooks, false);
             };
             hooks.graph |= !self.runtime.host.block_plugins_harmless(target);
             let graph_class = GRAPH_CLASSES.contains(&target) || PROPERTY_CLASSES.contains(&target);
@@ -1197,25 +1230,14 @@ impl HostContext<'_, '_> {
                     .mixin_class(name)
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
-                    || !hooks.bodies(self, target, &review, chain_registers)
+                    || !hooks.bodies(self, target, &review, *chain_registers)
                     || !graph_inputs_kept(self, target, &review)
                 {
                     hooks.graph = true;
                 }
             }
         }
-        if hooks.graph {
-            self.record_unknown_host_call(ctor)?;
-        } else {
-            for _ in 0..hooks.intercepted_calls(ctor) {
-                self.record_unknown_host_call(&MethodRef {
-                    owner: BLOCK_CLASS.into(),
-                    name: "registerDefaultState".into(),
-                    descriptor: format!("({STATE_DESC})V"),
-                })?;
-            }
-        }
-        Ok(hooks)
+        (hooks, true)
     }
 }
 
@@ -5258,5 +5280,207 @@ mod tests {
         let mut bad_ctx = bad_session.enter();
         assert!(bad_ctx.block_hooks(&ctor, &[]).unwrap().graph);
         assert_eq!(answers_hooked(&bad_ctx), [false, true, false]);
+    }
+
+    fn block_ctor(owner: &str) -> MethodRef {
+        MethodRef {
+            owner: owner.into(),
+            name: "<init>".into(),
+            descriptor: BLOCK_INIT.descriptor.into(),
+        }
+    }
+
+    fn chain_of(classes: &[&str]) -> Vec<String> {
+        classes.iter().map(|&class| class.to_owned()).collect()
+    }
+
+    /// The verdict proved now, whatever the memo holds.
+    fn proved_now(ctx: &HostContext<'_, '_>, ctor: &MethodRef, bases: &[String]) -> BlockHooks {
+        ctx.judge_block_hooks(&ctx.judged_chain(ctor, bases)).0
+    }
+
+    fn kept(ctx: &HostContext<'_, '_>) -> usize {
+        ctx.runtime.mixin_index.block_hooks.verdicts.len()
+    }
+
+    /// Mark every kept verdict, so an answer shows whether it came from the memo.
+    fn mark_kept(ctx: &mut HostContext<'_, '_>) {
+        for hooks in ctx.runtime.mixin_index.block_hooks.verdicts.values_mut() {
+            hooks.conditional_property = Some("kept".into());
+        }
+    }
+
+    fn from_memo(hooks: &BlockHooks) -> bool {
+        hooks.conditional_property.as_deref() == Some("kept")
+    }
+
+    /// A kept verdict counts each constructor as often as a proved one, and
+    /// marks the modelled files the same.
+    #[test]
+    fn a_kept_block_verdict_still_counts_every_constructor() {
+        for (method, graph) in [
+            ("registerDefaultState", false),
+            ("createBlockStateDefinition", true),
+        ] {
+            let body = format!(
+                "@Inject(method = \"{method}\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) {{ }}"
+            );
+            let Some(mut session) = probe_session("Block", &body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let bases = chain_of(&[BLOCK_CLASS, BEHAVIOUR]);
+            for (i, owner) in [BLOCK_CLASS, FENCE].into_iter().enumerate() {
+                let ctor = block_ctor(owner);
+                let mut seen = Vec::new();
+                for call in 0..3 {
+                    ctx.reset_file_marks_for_test();
+                    let before = ctx.host().unknown_host_call_count();
+                    let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
+                    assert_eq!((hooks.graph, hooks.register), (graph, !graph), "{method}");
+                    assert_eq!(from_memo(&hooks), call > 0, "{method} {owner} {call}");
+                    seen.push((
+                        ctx.host().unknown_host_call_count() - before,
+                        format!("{:?}", ctx.file_epoch()),
+                    ));
+                    assert_eq!(kept(&ctx), i + 1);
+                    mark_kept(&mut ctx);
+                }
+                let expected = if !graph && owner == FENCE { 2 } else { 1 };
+                assert_eq!(seen[0].0, expected, "{method} {owner}");
+                assert!(seen.iter().all(|s| *s == seen[0]), "{method}: {seen:?}");
+            }
+        }
+    }
+
+    /// A verdict belongs to the exact chain: another base, or a class in it
+    /// that registers a default later, is judged on its own.
+    #[test]
+    fn a_kept_block_verdict_belongs_to_its_chain() {
+        let opaque = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }";
+        let fence = "@Inject(method = \"createBlockStateDefinition\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { }";
+        let vanilla = chain_of(&[BLOCK_CLASS, BEHAVIOUR]);
+        let plain = chain_of(&["demo/ModBlock", BLOCK_CLASS, BEHAVIOUR]);
+        let resets = chain_of(&["demo/ResetBlock", BLOCK_CLASS, BEHAVIOUR]);
+        let fences = chain_of(&[FENCE, BLOCK_CLASS, BEHAVIOUR]);
+        for (target, body, changed) in [
+            ("Block", opaque, &resets),
+            ("net.minecraft.world.level.block.FenceBlock", fence, &fences),
+        ] {
+            let Some(mut session) = probe_session(target, body) else {
+                return;
+            };
+            let mut ctx = session.enter();
+            let ctor = block_ctor(BLOCK_CLASS);
+            for round in 0..2 {
+                for bases in [&vanilla, &plain, &resets, &fences] {
+                    let hooks = ctx.block_hooks(&ctor, bases).unwrap();
+                    assert_eq!(hooks, proved_now(&ctx, &ctor, bases), "{bases:?} {round}");
+                    assert_eq!(hooks.graph || hooks.register, bases == changed, "{bases:?}");
+                }
+                assert_eq!(kept(&ctx), 4, "{target}");
+            }
+            // The order of the chain and the constructor's owner are part of it.
+            let mut turned = fences.clone();
+            turned.reverse();
+            ctx.block_hooks(&ctor, &turned).unwrap();
+            assert_eq!(kept(&ctx), 5);
+            ctx.block_hooks(&block_ctor(FENCE), &fences).unwrap();
+            assert_eq!(kept(&ctx), 6);
+        }
+    }
+
+    /// Everything a verdict was proved from makes it unusable when replaced,
+    /// even by something equal.
+    #[test]
+    fn a_kept_block_verdict_ends_with_what_it_was_proved_from() {
+        use crate::runtime::{GameMixins, LaunchMixinDecisions, RunLoader};
+        use std::sync::Arc;
+        type Change = fn(&mut HostSession);
+        let changes: [(&str, Change); 9] = [
+            ("selection", |s| {
+                s.host_mut().install_game_mixins(GameMixins::Absent);
+            }),
+            ("first empty decisions", |s| {
+                s.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+            }),
+            ("decisions cleared", |s| s.clear_launch_mixin_decisions()),
+            ("pack targets", |s| {
+                let host = s.host_mut();
+                host.pack_mixin_targets = Arc::new((*host.pack_mixin_targets).clone());
+            }),
+            ("linked classes", |s| {
+                Arc::make_mut(&mut s.host_mut().linked_classes).bump_cache_id();
+            }),
+            ("mixin index", |s| {
+                s.enter().runtime.mixin_index.cache = Arc::default();
+            }),
+            ("loader", |s| s.host_mut().run_loader = RunLoader::Fabric),
+            ("own loader classes", |s| {
+                let own = &mut s.host_mut().own_loader_classes;
+                own.insert("net/neoforged/demo/Own".into());
+            }),
+            ("game classes", |s| {
+                s.host_mut().neoforge_game_classes = Some(true);
+            }),
+        ];
+        let Some(mut session) = probe_session("StateHolder", "") else {
+            return;
+        };
+        let ctor = block_ctor(BLOCK_CLASS);
+        let bases = chain_of(&[BEHAVIOUR]);
+        session.enter().block_hooks(&ctor, &bases).unwrap();
+        for (name, change) in changes {
+            mark_kept(&mut session.enter());
+            let hooks = session.enter().block_hooks(&ctor, &bases).unwrap();
+            assert!(from_memo(&hooks), "{name}: kept until then");
+            change(&mut session);
+            let mut ctx = session.enter();
+            let hooks = ctx.block_hooks(&ctor, &bases).unwrap();
+            assert!(!from_memo(&hooks), "{name}");
+            assert_eq!(hooks, proved_now(&ctx, &ctor, &bases), "{name}");
+            assert_eq!(kept(&ctx), 1, "{name}");
+        }
+    }
+
+    /// A block that counts because the selection is not known is asked about
+    /// again, and never answers for the selection that follows.
+    #[test]
+    fn a_block_verdict_without_a_selection_is_not_kept() {
+        use crate::runtime::{GameMixins, LaunchMixinDecisions, Selection};
+        let ctor = block_ctor(BLOCK_CLASS);
+        let ask = |session: &mut HostSession| {
+            let mut ctx = session.enter();
+            let before = ctx.host().unknown_host_call_count();
+            let graph = ctx.block_hooks(&ctor, &[]).unwrap().graph;
+            let counted = ctx.host().unknown_host_call_count() - before;
+            assert_eq!(counted, usize::from(graph));
+            (graph, kept(&ctx))
+        };
+        let Some(mut session) = probe_session("StateHolder", "") else {
+            return;
+        };
+        for _ in 0..2 {
+            session.host_mut().install_game_mixins(GameMixins::Pending);
+            session.enter().runtime.mixin_index.block_hooks = Default::default();
+            assert_eq!(ask(&mut session), (true, 0));
+            assert_eq!(ask(&mut session), (true, 0));
+            session.host_mut().install_game_mixins(GameMixins::Absent);
+            assert_eq!(ask(&mut session), (false, 1));
+        }
+        // A selection without the launch's decisions is not known either.
+        let mut session = probe_session("StateHolder", "").unwrap();
+        session
+            .host_mut()
+            .install_game_mixins(GameMixins::Selected(std::sync::Arc::new(
+                Selection::default(),
+            )));
+        assert_eq!(ask(&mut session), (true, 0));
+        assert_eq!(ask(&mut session), (true, 0));
+        session.follow_launch_mixin_decisions(LaunchMixinDecisions::default());
+        assert_eq!(ask(&mut session).1, 1);
     }
 }

@@ -17,7 +17,8 @@ pub(super) struct Handles {
     hosts: Fast<Identity>,
     text: Fast<String>,
     /// The slots of [`HostRef::is_dig_stop`] positions, which `hosts` files by origin.
-    dig_stops: Vec<i64>,
+    /// HostRef equality uses the kind and coordinate key. Identity remains in `hosts`.
+    dig_stops: HashMap<HostRef, Vec<i64>>,
 }
 
 struct Slot {
@@ -301,7 +302,10 @@ impl Handles {
             let filed = self.hosts.get(&View::Key(new) as &dyn Lookup);
             filed.copied().into_iter().collect()
         } else if !self.dig_stops.is_empty() && matches!(View::of(new), View::Key(_)) {
-            self.dig_stops.clone()
+            let Some(same_location) = self.dig_stops.get(new) else {
+                return Vec::new();
+            };
+            same_location.clone()
         } else {
             return Vec::new();
         };
@@ -323,7 +327,7 @@ impl Handles {
             Value::Host(handle) => {
                 self.hosts.insert(handle.into(), id);
                 if handle.is_dig_stop() {
-                    self.dig_stops.push(id);
+                    self.dig_stops.entry(handle.clone()).or_default().push(id);
                 }
             }
             Value::Ref(Some(text)) => {
@@ -360,9 +364,16 @@ impl Handles {
             return None;
         }
         let Slot { value, .. } = slot.take()?;
-        self.dig_stops.retain(|stop| *stop != id);
         match &value {
             Value::Host(handle) => {
+                if handle.is_dig_stop()
+                    && let Some(ids) = self.dig_stops.get_mut(handle)
+                {
+                    ids.retain(|stop| *stop != id);
+                    if ids.is_empty() {
+                        self.dig_stops.remove(handle);
+                    }
+                }
                 let identity = View::of(handle);
                 let identity = &identity as &dyn Lookup;
                 if self.hosts.get(identity) == Some(&id) {
@@ -462,6 +473,35 @@ mod event_allocation_tests {
 #[cfg(test)]
 mod dig_position_tests {
     use super::*;
+
+    #[test]
+    fn a_dig_stop_only_competes_with_slots_at_its_own_position() {
+        let mut handles = Handles::default();
+        for i in 1..=10000 {
+            handles.insert(
+                i,
+                Value::Host(HostRef::dig_stop_pos([i as i32, 65, 7])),
+                false,
+            );
+        }
+        let at = |x| {
+            Value::Host(HostRef::new(
+                HostKind::GameValue,
+                format!("block-pos/{x},65,7"),
+            ))
+        };
+        assert_eq!(handles.dig_stops.len(), 10000);
+        assert!(handles.unproven_equals(&at(0)).is_empty());
+        assert_eq!(handles.unproven_equals(&at(5000)), [5000]);
+        handles.remove(5000);
+        assert!(handles.unproven_equals(&at(5000)).is_empty());
+        assert_eq!(handles.unproven_equals(&at(4999)), [4999]);
+        assert_eq!(handles.unproven_equals(&at(5001)), [5001]);
+        for i in 1..=10000 {
+            handles.remove(i);
+        }
+        assert!(handles.dig_stops.is_empty());
+    }
 
     /// A finished dig's position has its own slot beside its attack's. An equal position of
     /// unknown origin is reported against it, whichever of the two came first.

@@ -1201,6 +1201,8 @@ pub(crate) struct RuntimeMixinState {
     /// The shape call `HostSession::dispatch` is making, and the depth of the one-instruction
     /// frame that makes it (`voxel_shape_gate`, `Runtime::dispatches_shape_call`).
     pub(crate) shape_site: Option<(usize, MethodRef)>,
+    /// The block constructor verdicts this runtime has proved, and what from.
+    pub(crate) block_hooks: crate::hotspot_api::blocks::HookMemo,
 }
 
 /// M1: the host's launch decisions, if it is a [`crate::StdHost`] that has them.
@@ -1271,6 +1273,7 @@ impl RuntimeMixinState {
             mixins_woven: jar.mixins_woven,
             launch: launch_decisions(host),
             shape_site: None,
+            block_hooks: Default::default(),
         }
     }
 
@@ -1306,6 +1309,7 @@ impl RuntimeMixinState {
             mixins_woven: false,
             launch: None,
             shape_site: None,
+            block_hooks: Default::default(),
         }
     }
 

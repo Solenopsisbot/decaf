@@ -17,7 +17,8 @@ pub(super) struct Handles {
     hosts: Fast<Identity>,
     text: Fast<String>,
     /// The slots of [`HostRef::is_dig_stop`] positions, which `hosts` files by origin.
-    dig_stops: Vec<i64>,
+    /// HostRef equality uses the kind and coordinate key. Identity remains in `hosts`.
+    dig_stops: HashMap<HostRef, Vec<i64>>,
 }
 
 struct Slot {
@@ -301,7 +302,10 @@ impl Handles {
             let filed = self.hosts.get(&View::Key(new) as &dyn Lookup);
             filed.copied().into_iter().collect()
         } else if !self.dig_stops.is_empty() && matches!(View::of(new), View::Key(_)) {
-            self.dig_stops.clone()
+            let Some(same_location) = self.dig_stops.get(new) else {
+                return Vec::new();
+            };
+            same_location.clone()
         } else {
             return Vec::new();
         };
@@ -323,7 +327,7 @@ impl Handles {
             Value::Host(handle) => {
                 self.hosts.insert(handle.into(), id);
                 if handle.is_dig_stop() {
-                    self.dig_stops.push(id);
+                    self.dig_stops.entry(handle.clone()).or_default().push(id);
                 }
             }
             Value::Ref(Some(text)) => {
@@ -360,9 +364,16 @@ impl Handles {
             return None;
         }
         let Slot { value, .. } = slot.take()?;
-        self.dig_stops.retain(|stop| *stop != id);
         match &value {
             Value::Host(handle) => {
+                if handle.is_dig_stop()
+                    && let Some(ids) = self.dig_stops.get_mut(handle)
+                {
+                    ids.retain(|stop| *stop != id);
+                    if ids.is_empty() {
+                        self.dig_stops.remove(handle);
+                    }
+                }
                 let identity = View::of(handle);
                 let identity = &identity as &dyn Lookup;
                 if self.hosts.get(identity) == Some(&id) {

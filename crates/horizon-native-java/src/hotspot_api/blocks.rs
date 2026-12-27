@@ -11,6 +11,7 @@ pub(crate) mod created;
 mod cross_collision;
 mod equivalent;
 mod fieldless;
+mod hook_memo;
 mod hooks;
 mod initializers;
 mod mixins;
@@ -19,6 +20,7 @@ mod super_definition;
 // For the pinned class hashes `crate::graph_mixins` checks.
 pub(crate) mod sha256;
 pub use created::{EnumPlan, factory};
+pub(crate) use hook_memo::HookMemo;
 pub use hooks::{BlockHooks, block_state_answer};
 
 pub const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
