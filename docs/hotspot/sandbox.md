@@ -575,8 +575,10 @@ marked unknown in the default model, so calls on them are counted. See
    JDK body (its constructor, `read`, `skip`, `available`, `close`, `mark`, `reset`) is
    counted, because an override at any layer or a reassigned `in` field changes which bytes
    come back and the model cannot prove it follows them. A jar filter's own methods still run.
-   HotSpot runs these filters as the real JDK classes over its stand-ins, so they stay exact
-   there.
+   HotSpot runs these filters as the real JDK classes over its stand-ins. In particular,
+   `PushbackInputStream` only buffers bytes from the supplied stream. Unread bytes stay in
+   the wrapper, while reads from the original stream advance its own cursor. Opening the
+   underlying stream still goes through the existing checks.
 5. **Streams across invocations.** The interpreter's stream tables end with its invocation.
    A stream still open when `persist_io_state` runs leaves its file unknown and is poisoned (a
    `?poisoned:<marker>` row): every later call on it is counted. A read-only chain left open

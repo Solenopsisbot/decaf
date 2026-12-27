@@ -1869,6 +1869,123 @@ fn static_safe(
     })
 }
 
+const BLOCKS_CLASS: &str = "net/minecraft/world/level/block/Blocks";
+
+/// What decides the class of the block a `Blocks` constant holds
+/// (`vanilla_blocks::OTHER_CLASSES`' javap reading): the own methods between `<clinit>` and the
+/// constructor, but for the lambdas ([`keeps_block_class`]), and every call that passes the
+/// factory, the id or the block on. The `Properties` calls are left out: a factory makes the same
+/// class from any `Properties`.
+fn block_class_fact() -> &'static FieldFact {
+    const ID: &str = "Lnet/minecraft/references/BlockItemId;";
+    const KEY: &str = "Lnet/minecraft/resources/ResourceKey;";
+    const FACTORY: &str = "Ljava/util/function/Function;";
+    const PROPERTIES: &str = "Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+    const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
+    static FACT: OnceLock<FieldFact> = OnceLock::new();
+    FACT.get_or_init(|| {
+        let own = [
+            "register",
+            "registerLegacyStair",
+            "registerSlab",
+            "registerStair",
+            "registerWall",
+        ];
+        let mut calls: Vec<_> = [
+            "java/util/function/Function.apply:(Ljava/lang/Object;)Ljava/lang/Object;",
+            "net/minecraft/core/Registry.register:(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
+            "net/minecraft/references/BlockItemId.block:()Lnet/minecraft/resources/ResourceKey;",
+        ]
+        .into_iter()
+        .filter_map(fact_key)
+        .collect();
+        for (name, args) in [
+            ("register", format!("{ID}{FACTORY}{PROPERTIES}")),
+            ("register", format!("{KEY}{FACTORY}{PROPERTIES}")),
+            ("register", format!("{ID}{PROPERTIES}")),
+            ("register", format!("{KEY}{PROPERTIES}")),
+            ("registerLegacyStair", format!("{ID}{BLOCK}")),
+            ("registerStair", format!("{ID}{BLOCK}")),
+            ("registerSlab", format!("{ID}{BLOCK}")),
+            ("registerSlab", format!("{ID}{BLOCK}F")),
+            ("registerSlab", format!("{ID}{BLOCK}FF")),
+            ("registerWall", format!("{ID}{BLOCK}")),
+        ] {
+            calls.push((
+                BLOCKS_CLASS.to_owned(),
+                name.to_owned(),
+                format!("({args}){BLOCK}"),
+            ));
+        }
+        FieldFact {
+            producers: std::iter::once(CLINIT)
+                .chain(own)
+                .map(str::to_owned)
+                .collect(),
+            super_producers: Vec::new(),
+            calls,
+            reads: fact_key(
+                "net/minecraft/core/registries/BuiltInRegistries.BLOCK:Lnet/minecraft/core/DefaultedRegistry;",
+            )
+            .into_iter()
+            .collect(),
+        }
+    })
+}
+
+/// Whether `m`, on `Blocks`, leaves the block `Blocks.<field>` holds of the class vanilla made it.
+/// A handler on a registration in `<clinit>` must name another block's id: each registration reads
+/// one, its own. An id constant that has not its field's name (`WHEAT_CROP`) names no one block.
+fn keeps_block_class(m: &SelectedMixin, field: &str) -> bool {
+    let another = |t: &Target| t.name != field && crate::runtime::vanilla_blocks::is_field(&t.name);
+    let id_class = |owner: &str| {
+        matches!(
+            owner,
+            "net/minecraft/references/BlockItemIds" | "net/minecraft/references/BlockIds"
+        )
+    };
+    let point_off = |member: &MemberSummary, point: &Point| match point {
+        Point::Field(Some(raw)) => Target::parse(raw, true).is_some_and(|t| {
+            t.owner.as_deref().is_some_and(|owner| !id_class(owner)) || another(&t)
+        }),
+        Point::Other(value) if value == EXPRESSION_POINT => matches!(
+            m.expressions.get(&(member.name.clone(), member.descriptor.clone())),
+            Some(Some(targets)) if targets.iter().any(|t| {
+                t.required
+                    && t.target.field
+                    && t.target.owner.as_deref().is_some_and(id_class)
+                    && another(&t.target)
+            })
+        ),
+        // `static_safe` judges the others.
+        _ => true,
+    };
+    // A lambda may be this block's factory.
+    let lambda = |name: &str| name.starts_with("lambda$");
+    static_safe(
+        m,
+        BLOCKS_CLASS,
+        field,
+        "Lnet/minecraft/world/level/block/Block;",
+        Some(block_class_fact()),
+        ExpressionRule::Whole,
+    ) && m.summary.members.iter().all(|member| match &member.role {
+        Role::Injector(_) => {
+            !member.selectors.iter().any(|selector| match selector {
+                Selector::Exact { name, .. } => lambda(name),
+                Selector::Unresolved(_) => true,
+            }) && member.points.iter().all(|point| point_off(member, point))
+        }
+        Role::Overwrite => !lambda(&member.name),
+        Role::Merged => {
+            !lambda(&member.name)
+                || m.unique
+                    .contains(&(member.name.clone(), member.descriptor.clone()))
+        }
+        _ => true,
+    })
+}
+
 /// Whether `m` provably leaves `owner.name(descriptor)` as vanilla runs it (`None`: every
 /// method of that name).
 fn method_safe(m: &SelectedMixin, owner: &str, name: &str, descriptor: Option<&str>) -> bool {
@@ -2483,6 +2600,28 @@ impl StdHost {
                         })
                 })
             })
+    }
+
+    /// Whether the vanilla block `id` still has the class `Blocks.<clinit>` gives it
+    /// (`vanilla_blocks::block_class`): it is a `Blocks` constant, no jar replaces `Blocks`, and
+    /// every selected game Mixin there keeps it ([`keeps_block_class`]). `Absent`: true;
+    /// `Pending`: false. Interfaces a Mixin adds to the class are the caller's question.
+    pub fn game_block_class_exact(&self, id: &str) -> bool {
+        let Some(field) = crate::runtime::vanilla_blocks::id_field(id) else {
+            return false;
+        };
+        !self.linked_classes.contains_key(BLOCKS_CLASS)
+            && match &*self.game_mixins {
+                GameMixins::Absent => true,
+                GameMixins::Pending => false,
+                GameMixins::Selected(selection) => {
+                    selection.complete(BLOCKS_CLASS)
+                        && selection
+                            .on(BLOCKS_CLASS)
+                            .iter()
+                            .all(|m| keeps_block_class(m, field))
+                }
+            }
     }
 
     /// Whether the block `Blocks.<field>` holds still has the builder `Blocks.<clinit>` made for
@@ -4539,6 +4678,106 @@ mod tests {
         // The answers that ask for every named member off the dataflow keep doing so.
         let copper = host(&classes, &[("demo/CopperSound", BLOCKS)]);
         assert!(!copper.game_static_exact(BLOCKS, "NETHERITE_BLOCK", BLOCK_DESC));
+    }
+
+    /// Which class a vanilla block has decides whether a filtered Mixin adds an interface to it
+    /// (`GameMixins.unwovenBlock`), so a Mixin that may change the class leaves it unknown.
+    #[test]
+    fn a_vanilla_blocks_class_follows_the_mixins_on_blocks() {
+        const REGISTER: &str = "Lnet/minecraft/world/level/block/Blocks;register(Lnet/minecraft/references/BlockItemId;Ljava/util/function/Function;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/Block;";
+        const LITTER: &str = "minecraft:leaf_litter";
+        let on = |name: &str, body: &str| {
+            mixin(
+                name,
+                "net.minecraft.world.level.block.Blocks",
+                &format!("public class {name} {{ {body} }}"),
+            )
+        };
+        let argument = |name: &str, point: &str| {
+            on(
+                name,
+                &format!(
+                    "@ModifyArg(method = \"<clinit>\", at = @At({point})) private static Object edit(Object made) {{ return made; }}"
+                ),
+            )
+        };
+        let expression = |name: &str, field: &str, text: &str| {
+            let (path, body) = on(
+                name,
+                &format!(
+                    "@Definitions({{ @Definition(id = \"register\", method = \"{REGISTER}\"), @Definition(id = \"BLOCK\", field = \"Lnet/minecraft/references/BlockItemIds;{field}:Lnet/minecraft/references/BlockItemId;\") }}) @Expression(\"{text}\") @ModifyArg(method = \"<clinit>\", at = @At(\"MIXINEXTRAS:EXPRESSION\")) private static Object edit(Object made) {{ return made; }}"
+                ),
+            );
+            let import = "package demo; import com.llamalad7.mixinextras.expression.*;";
+            (path, body.replacen("package demo;", import, 1))
+        };
+        let Some(classes) = classes(&[
+            listener("TAIL"),
+            argument(
+                "AnyFactory",
+                &format!("value = \"INVOKE\", target = \"{REGISTER}\""),
+            ),
+            argument(
+                "AnyStair",
+                "value = \"INVOKE\", target = \"Lnet/minecraft/world/level/block/Blocks;registerStair(Lnet/minecraft/references/BlockItemId;Lnet/minecraft/world/level/block/Block;)Lnet/minecraft/world/level/block/Block;\"",
+            ),
+            argument(
+                "Strength",
+                "value = \"INVOKE\", target = \"Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;strength(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;\"",
+            ),
+            expression("LitterFactory", "LEAF_LITTER", "register(BLOCK, ?, ?)"),
+            expression("StoneFactory", "STONE", "register(BLOCK, ?, ?)"),
+            expression("CropFactory", "WHEAT_CROP", "register(BLOCK, ?, ?)"),
+            expression("EveryFactory", "STONE", "register(?, ?, ?)"),
+            on(
+                "Lambda",
+                "@Overwrite private static Object lambda$static$44(Object made) { return made; }",
+            ),
+            on(
+                "Register",
+                "@Overwrite private static Object register(Object id, Object made) { return made; }",
+            ),
+        ]) else {
+            return;
+        };
+        for (extra, exact) in [
+            (None, true),
+            // Another block's registration, or `Properties` only.
+            (Some("demo/StoneFactory"), true),
+            (Some("demo/Strength"), true),
+            (Some("demo/LitterFactory"), false),
+            (Some("demo/AnyFactory"), false),
+            (Some("demo/AnyStair"), false),
+            (Some("demo/CropFactory"), false),
+            (Some("demo/EveryFactory"), false),
+            (Some("demo/Lambda"), false),
+            (Some("demo/Register"), false),
+        ] {
+            // The first two are what the 198 pack selects on `Blocks`.
+            let mixins: Vec<_> = ["demo/CopperSound", "demo/ListenerTAIL"]
+                .into_iter()
+                .chain(extra)
+                .map(|name| (name, BLOCKS))
+                .collect();
+            let host = host(&classes, &mixins);
+            assert_eq!(host.game_block_class_exact(LITTER), exact, "{extra:?}");
+            // CopperSound names this one, and no constant holds the others.
+            for id in [
+                "minecraft:raw_copper_block",
+                "minecraft:white_wool",
+                "demo:stone",
+            ] {
+                assert!(!host.game_block_class_exact(id), "{extra:?} {id}");
+            }
+        }
+        let mut host = StdHost::new();
+        assert!(host.game_block_class_exact(LITTER));
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.game_block_class_exact(LITTER));
+        let mut selection = Selection::default();
+        selection.mark_incomplete(&BTreeSet::from([BLOCKS.to_owned()]));
+        host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+        assert!(!host.game_block_class_exact(LITTER));
     }
 
     #[test]

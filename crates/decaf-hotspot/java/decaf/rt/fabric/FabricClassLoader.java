@@ -329,7 +329,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + (localOptions ? "\nlocal-server-options" : "")
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v2" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
-                        + "\nstatic-invokers-v1"
+                        + "\nstatic-invokers-v2"
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
                         + (clientVersion == null ? "" : "\nimblocker-protocol-v1-" + IMBlockerVersion.DIGEST)

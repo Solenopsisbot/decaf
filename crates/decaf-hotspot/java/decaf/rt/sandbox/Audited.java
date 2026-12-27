@@ -8,6 +8,7 @@ final class Audited {
             case "InputStream", "OutputStream", "Reader", "Writer", "ByteArrayInputStream",
                     "ByteArrayOutputStream", "StringReader", "StringWriter", "BufferedReader",
                     "BufferedWriter", "BufferedInputStream", "BufferedOutputStream",
+                    "PushbackInputStream",
                     "InputStreamReader", "OutputStreamWriter", "DataInputStream", "DataOutputStream",
                     "PrintStream", "PrintWriter", "Closeable", "FilterInputStream", "FilterOutputStream",
                     "FilterReader", "FilterWriter", "DataInput", "DataOutput" -> true;

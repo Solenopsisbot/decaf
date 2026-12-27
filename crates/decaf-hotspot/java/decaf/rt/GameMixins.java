@@ -179,15 +179,23 @@ public final class GameMixins {
         return Set.copyOf(names);
     }
 
+    // In an `inherited` answer: some class on the way could not be read, so more may be missing.
+    private static final String UNREAD = "?";
+
     private static void collect(String name, Set<String> names) {
-        if (!names.add(name) || name.equals("java/lang/Object")) return;
+        // No JDK type is a game mixin's target, nor extends one.
+        if (!names.add(name) || name.startsWith("java/")) return;
         try (var in = GameMixins.class.getResourceAsStream("/" + name + ".class")) {
-            if (in == null) return;
+            if (in == null) {
+                names.add(UNREAD);
+                return;
+            }
             var model = ClassFile.of().parse(in.readAllBytes());
             model.superclass().ifPresent(parent -> collect(parent.asInternalName(), names));
             for (var iface : model.interfaces()) collect(iface.asInternalName(), names);
         } catch (IOException | IllegalArgumentException unavailable) {
             // Missing edges cannot establish that the relationship already exists.
+            names.add(UNREAD);
         }
     }
 
@@ -205,8 +213,8 @@ public final class GameMixins {
         var targets = index.byInterface.get(iface);
         if (targets == null) return null;
         Set<String> known = exact == null ? Set.of() : inherited.computeIfAbsent(exact, GameMixins::inherited);
-        // Without the class's bytes its parents aren't known either.
-        boolean certain = known.contains(BLOCK);
+        // Without the bytes of the class and all above it, a target may be missing from them.
+        boolean certain = known.contains(BLOCK) && !known.contains(UNREAD);
         if (!certain) known = inherited.computeIfAbsent(BLOCK, GameMixins::inherited);
         if (known.contains(iface)) return null;
         for (Missing row : targets.values()) {

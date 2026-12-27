@@ -2383,12 +2383,8 @@ mod tests {
             b"sandboxprobe.Probe$LocalProvider\n",
         )
         .unwrap();
-        let files = [rt.clone(), rt.join("sandbox"), rt.join("logging")]
-            .into_iter()
-            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "java"))
-            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        crate::threads_test_support::collect_java_sources(&rt, &mut files);
         let mut compile = vec!["--release", "25", "-d", classes.to_str().unwrap()];
         compile.extend(files.iter().map(|p| p.to_str().unwrap()));
         let shim = rt.join("sandbox/fixtures/TrustedShim.java");
@@ -2877,6 +2873,12 @@ mod tests {
                 None,
             ),
             ("r6Filter", "97,-1,5", &[], None),
+            (
+                "pushbackBytes",
+                "3,97,100,98,99,-1,closed,bad size",
+                &[],
+                None,
+            ),
             ("r6TwoReaders", "104,-1", &[], None),
             (
                 "r6DirReads",
@@ -5492,12 +5494,8 @@ mod tests {
         std::fs::create_dir_all(&classes).unwrap();
         std::fs::create_dir_all(&mods).unwrap();
 
-        let files = [rt.clone(), rt.join("sandbox"), rt.join("logging")]
-            .into_iter()
-            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "java"))
-            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        crate::threads_test_support::collect_java_sources(&rt, &mut files);
         let mut compile = vec!["--release", "25", "-d", classes.to_str().unwrap()];
         compile.extend(files.iter().map(|p| p.to_str().unwrap()));
         tool("javac", &compile);

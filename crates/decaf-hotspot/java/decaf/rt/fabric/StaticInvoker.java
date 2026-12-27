@@ -22,7 +22,9 @@ import java.util.regex.Pattern;
  * selects the interface and generates its real proxy, so the class loads as on Fabric. The
  * proxy calls a synthetic method Mixin would add to the target, which a parent shim cannot
  * acquire. Only that call is replaced: it counts the game method the invoker names and
- * refuses. The host never ran the method, so the call must not return.
+ * refuses. The host never ran the method, so the call must not return. The one exception is
+ * {@code PoiTypes.registerBlockStates} (Balm, Friends and Foes), whose writes the bridge keeps
+ * when it can ({@code Bridge.registerPoiStates}).
  *
  * <p>{@link #read} accepts an interface only when every method is such an invoker and the shim
  * declares each invoked method, static and with the same descriptor. Anything else stays
@@ -71,7 +73,19 @@ record StaticInvoker(String target, String name, String descriptor) {
         return call.opcode() == Opcode.INVOKESTATIC && call.name().stringValue().contains("_$md$");
     }
 
+    private boolean poiStates() {
+        return target.equals("net/minecraft/world/entity/ai/village/poi/PoiTypes")
+                && name.equals("registerBlockStates")
+                && descriptor.equals("(Lnet/minecraft/core/Holder;Ljava/util/Set;)V");
+    }
+
     void emit(CodeBuilder code, String source) {
+        if (poiStates()) {
+            // Takes the two operands the replaced call would have, and returns void as it does.
+            code.ldc(source).invokestatic(ClassDesc.of("decaf.rt.Bridge"), "registerPoiStates",
+                    MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V"));
+            return;
+        }
         // The arguments are already evaluated, as on Fabric. Nothing after the call may run.
         code.ldc(target).ldc(name).ldc(descriptor).ldc(source)
                 .invokestatic(ClassDesc.of("decaf.rt.Bridge"), "countAndRefuse",

@@ -103,7 +103,7 @@ pub fn java_error(env: &mut JNIEnv<'_>) -> String {
     crate::hotspot::java_error(env)
 }
 
-fn collect_java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_java_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())

@@ -152,6 +152,35 @@ fn entity_refusals_json(refusals: Option<bridge::entity_refusals::Refusals>) -> 
     })
 }
 
+/// The report's `fabric_entity_build_refusals`: the same for `EntityType$Builder.build`. A row's
+/// `blockers` is an index into `blocker_sets`. Null when nothing recorded.
+fn entity_builds_json(refusals: Option<&bridge::entity_refusals::Refusals>) -> serde_json::Value {
+    let Some(refusals) = refusals else {
+        return serde_json::Value::Null;
+    };
+    let builds = &refusals.builds;
+    json!({
+        "refused": builds.refused,
+        "rows": builds.rows.iter().map(|row| json!({
+            "seq": row.seq,
+            "slot": row.slot,
+            "member": row.member,
+            "check": row.check,
+            "owner": row.owner,
+            "blockers": row.blockers,
+            "call": row.call,
+            "unchecked": row.unchecked,
+        })).collect::<Vec<_>>(),
+        "blocker_sets": builds.sets.iter().map(|set| set.iter().map(|blocker| json!({
+            "owner": blocker.owner,
+            "checks": blocker.checks,
+            "mixins": blocker.mixins.as_ref().map(|(names, _)| names),
+            "exact": blocker.mixins.as_ref().is_some_and(|(_, exact)| *exact),
+        })).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "rows_kept": bridge::entity_refusals::ROWS,
+    })
+}
+
 /// Name the slot of both `--fabric-epoch-ladder` diagnostics.
 fn diagnostic_slot(label: &str) {
     horizon_native_java::epoch_ladder::slot(label);
@@ -830,11 +859,11 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(horizon_native_java::epoch_ladder::take());
-                report["fabric_entity_factory_refusals"] = entity_refusals_json(
-                    bridge::try_with(|s| s.entity_refusals.take())
-                        .ok()
-                        .flatten(),
-                );
+                let refusals = bridge::try_with(|s| s.entity_refusals.take())
+                    .ok()
+                    .flatten();
+                report["fabric_entity_build_refusals"] = entity_builds_json(refusals.as_ref());
+                report["fabric_entity_factory_refusals"] = entity_refusals_json(refusals);
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =
@@ -1143,8 +1172,8 @@ mod stale_surface_tests {
 
 #[cfg(test)]
 mod epoch_ladder_tests {
-    use super::{entity_refusals_json, epoch_ladder_json};
-    use crate::bridge::entity_refusals::{Companion, Refusals};
+    use super::{entity_builds_json, entity_refusals_json, epoch_ladder_json};
+    use crate::bridge::entity_refusals::{Blocker, BuildState, Companion, Refusals};
     use horizon_native_java::epoch_ladder::{Ladder, Row};
     use serde_json::json;
 
@@ -1239,6 +1268,50 @@ mod epoch_ladder_tests {
             (&json!(true), &json!(null))
         );
         assert_eq!(report["causes"]["attempts"], 6);
+    }
+
+    #[test]
+    fn the_report_names_every_blocker_of_a_build() {
+        assert_eq!(entity_builds_json(None), serde_json::Value::Null);
+        let mut refusals = Refusals::at("7");
+        refusals.begin();
+        refusals.note("owner_unknown", Some("demo/Type"));
+        let blockers = vec![
+            Blocker {
+                owner: Some("demo/Type"),
+                checks: vec!["owner_unknown", "host_selection_hooked"],
+                mixins: Some((vec!["demo/TypeMixin".into()], false)),
+            },
+            Blocker {
+                owner: None,
+                checks: vec!["surface_unpinned"],
+                mixins: None,
+            },
+        ];
+        refusals.refuse_build(
+            "demo/B#build()V".into(),
+            BuildState {
+                blockers: Some(blockers),
+                call: vec!["loot_unknown"],
+                unchecked: vec!["builder_mixins"],
+            },
+        );
+        assert_eq!(
+            entity_builds_json(Some(&refusals)),
+            json!({"refused": 1, "rows_kept": 64, "rows": [{
+                "seq": 0, "slot": "7", "member": "demo/B#build()V", "check": "owner_unknown",
+                "owner": "demo/Type", "blockers": 0, "call": ["loot_unknown"],
+                "unchecked": ["builder_mixins"]
+            }], "blocker_sets": [[
+                {"owner": "demo/Type", "checks": ["owner_unknown", "host_selection_hooked"],
+                    "mixins": ["demo/TypeMixin"], "exact": false},
+                {"owner": null, "checks": ["surface_unpinned"], "mixins": null, "exact": false}
+            ]]})
+        );
+        assert_eq!(
+            entity_refusals_json(Some(refusals)),
+            json!({"refused": 0, "rows_kept": 64, "rows": []})
+        );
     }
 
     #[test]

@@ -126,6 +126,11 @@ public final class LoaderProbe {
                                         + (side.equals("SERVER")
                                                 ? "\nserver-map-accessor-writes-v1"
                                                 : "\nclient-mod-list-v1\nclient-map-accessors-v2");
+                                // v2 changed the static invoker's rewrite. Both sides must
+                                // miss the earlier keys, even with a matching class tweaker.
+                                cacheKey(loader, suffix, false);
+                                cacheKey(loader, context + suffix, false);
+                                suffix += "\nstatic-invokers-v2";
                                 cacheKey(loader, suffix, loader == last && side.equals("SERVER"));
                                 cacheKey(loader, context + suffix, loader == first && side.equals("SERVER"));
                             }

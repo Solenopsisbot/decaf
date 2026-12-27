@@ -1055,7 +1055,8 @@ impl HostContext<'_, '_> {
     /// method other than a constructor that invokes it, or that names it in
     /// a method handle (`this::registerDefaultState`), or a class Decaf can
     /// read neither as a mod class nor as a game class. The game's classes
-    /// call it only in constructors (javap 26.3: every caller in the jar).
+    /// call it only in constructors (javap 26.3: every caller in the jar), but
+    /// one the host table lacks is known only if [`bases`] pins it.
     /// Only these classes can reach the protected method on this block
     /// without reflection ([`replaces_default`]).
     fn chain_registers_later(&self, ctor: &MethodRef, bases: &[String]) -> bool {
@@ -1064,7 +1065,8 @@ impl HostContext<'_, '_> {
             .chain(bases.iter().map(String::as_str))
             .any(|class| {
                 let Some(file) = self.runtime.class(class) else {
-                    return crate::runtime::interface_mixins::vanilla_supertypes(class).is_none();
+                    return crate::runtime::interface_mixins::vanilla_supertypes(class).is_none()
+                        && !self.pinned_constructor_registers(class);
                 };
                 if !file.meta.reparsable {
                     return true;
@@ -1107,6 +1109,16 @@ impl HostContext<'_, '_> {
                         false
                     })
             })
+    }
+
+    /// [`bases::registers_only_in_constructors`] for the class this launch
+    /// loads: Fabric's game class, with no jar providing another.
+    fn pinned_constructor_registers(&self, class: &str) -> bool {
+        let host = &*self.runtime.host;
+        bases::registers_only_in_constructors(class)
+            && !host.is_neoforge_game_classes()
+            && !host.linked_classes.contains_key(class)
+            && self.runtime.linked.get(class).is_none()
     }
 
     /// Whether a selected Mixin may change the answer `events.rs` gives for
@@ -5487,6 +5499,11 @@ mod tests {
         let vanilla = chain_of(&[BLOCK_CLASS, BEHAVIOUR]);
         let plain = chain_of(&["demo/ModBlock", BLOCK_CLASS, BEHAVIOUR]);
         let resets = chain_of(&["demo/ResetBlock", BLOCK_CLASS, BEHAVIOUR]);
+        let unknown = chain_of(&[
+            "net/minecraft/world/level/block/TallFlowerBlock",
+            BLOCK_CLASS,
+            BEHAVIOUR,
+        ]);
         let fences = chain_of(&[FENCE, BLOCK_CLASS, BEHAVIOUR]);
         for (target, body, changed) in [
             ("Block", opaque, &resets),
@@ -5498,34 +5515,80 @@ mod tests {
             let mut ctx = session.enter();
             let ctor = block_ctor(BLOCK_CLASS);
             for round in 0..2 {
-                for bases in [&vanilla, &plain, &resets, &fences] {
+                for bases in [&vanilla, &plain, &resets, &fences, &unknown] {
                     let hooks = ctx.block_hooks(&ctor, bases).unwrap();
                     assert_eq!(hooks, proved_now(&ctx, &ctor, bases), "{bases:?} {round}");
-                    // The fixture strips vanilla classes and the host table lacks
-                    // FenceBlock. Its chain may therefore register a later default.
-                    // The opaque Block handler has to count for that chain too.
-                    let unknown_fence = target == "Block" && bases == &fences;
-                    if unknown_fence {
-                        assert!(ctx.runtime.class(FENCE).is_none());
-                        assert!(crate::runtime::interface_mixins::vanilla_supertypes(FENCE).is_none());
-                        assert!(ctx.chain_registers_later(&ctor, bases));
+                    // Neither class has a host table row. Only FenceBlock is
+                    // covered by the separate 26.3 constructor scan.
+                    if bases == &fences || bases == &unknown {
+                        let owner = bases[0].as_str();
+                        assert!(ctx.runtime.class(owner).is_none());
+                        assert!(crate::runtime::interface_mixins::vanilla_supertypes(owner).is_none());
+                        assert_eq!(ctx.chain_registers_later(&ctor, bases), bases == &unknown);
                     }
                     assert_eq!(
                         hooks.graph || hooks.register,
-                        bases == changed || unknown_fence,
+                        bases == changed || (target == "Block" && bases == &unknown),
                         "{target} {bases:?}"
                     );
                 }
-                assert_eq!(kept(&ctx), 4, "{target}");
+                assert_eq!(kept(&ctx), 5, "{target}");
             }
             // The order of the chain and the constructor's owner are part of it.
             let mut turned = fences.clone();
             turned.reverse();
             ctx.block_hooks(&ctor, &turned).unwrap();
-            assert_eq!(kept(&ctx), 5);
-            ctx.block_hooks(&block_ctor(FENCE), &fences).unwrap();
             assert_eq!(kept(&ctx), 6);
+            ctx.block_hooks(&block_ctor(FENCE), &fences).unwrap();
+            assert_eq!(kept(&ctx), 7);
         }
+    }
+
+    /// Farmer's Delight's WildRiceBlock chain. A handler with an unknown call
+    /// keeps the default only while no class of the chain may register one
+    /// later. The host table has neither vanilla class between the mod's and
+    /// Block, so the pinned facts decide, for exactly those two.
+    #[test]
+    fn verified_block_double_plant_chain_registers_only_in_constructors() {
+        use super::super::bases;
+        const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
+        const TALL_FLOWER: &str = "net/minecraft/world/level/block/TallFlowerBlock";
+        let opaque = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }";
+        let Some(mut session) = probe_session("Block", opaque) else {
+            return;
+        };
+        for class in [
+            bases::DOUBLE_PLANT,
+            VEGETATION,
+            super::super::ENTITY_BASE,
+            "net/minecraft/world/level/block/HorizontalDirectionalBlock",
+        ] {
+            assert!(session.enter().pinned_constructor_registers(class));
+        }
+        assert!(!session.enter().pinned_constructor_registers(TALL_FLOWER));
+        for class in [bases::DOUBLE_PLANT, VEGETATION] {
+            assert!(crate::runtime::interface_mixins::vanilla_supertypes(class).is_none());
+        }
+        let ctor = block_ctor(bases::DOUBLE_PLANT);
+        let vanilla = [bases::DOUBLE_PLANT, VEGETATION, BLOCK_CLASS, BEHAVIOUR];
+        let below = |class: &str| chain_of(&[&[class][..], &vanilla[..]].concat());
+        let plant = chain_of(&vanilla);
+        for (chain, later) in [
+            (&plant, false),
+            (&below("demo/ModBlock"), false),
+            (&below("demo/ResetBlock"), true),
+            // Not pinned, whatever its superclasses are.
+            (&below(TALL_FLOWER), true),
+        ] {
+            let mut ctx = session.enter();
+            assert_eq!(ctx.chain_registers_later(&ctor, chain), later, "{chain:?}");
+            let hooks = ctx.block_hooks(&ctor, chain).unwrap();
+            assert_eq!(hooks.register, later, "{chain:?}");
+        }
+        // The facts are about Fabric's game classes.
+        session.host_mut().neoforge_game_classes = Some(true);
+        assert!(session.enter().chain_registers_later(&ctor, &plant));
     }
 
     /// Everything a verdict was proved from makes it unusable when replaced,

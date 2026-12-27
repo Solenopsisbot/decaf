@@ -266,6 +266,21 @@ public final class Bridge {
     public static native Refused countAndRefuse(String owner, String name, String desc, String site);
 
     /**
+     * The body of 26.3 {@code PoiTypes.registerBlockStates} for {@code site}, a static invoker's
+     * proxy: keep the writes, and throw the game's exception on a duplicate state. Operands
+     * the bridge does not model are counted and refused, like any other static invoker's.
+     */
+    public static void registerPoiStates(Object holder, Object states, String site) {
+        if (!recordPoiStates(holder, states)) {
+            throw countAndRefuse("net/minecraft/world/entity/ai/village/poi/PoiTypes", "registerBlockStates",
+                    "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V", site);
+        }
+    }
+
+    /** False when the call is not modelled for these operands; then nothing was written. */
+    private static native boolean recordPoiStates(Object holder, Object states);
+
+    /**
      * Allocate a bare instance of an audited DFU codec shim class listed in Rust's
      * {@code EXACT_SHIM_DFU_CODEC} gate (never bypassing the bridge's single allow-list).
      */

@@ -17,9 +17,18 @@
 //! list: the block's real state objects, in the game's order, in a new set for each call. The
 //! host decides which calls these are (`hotspot_api/blocks/poi_states.rs`).
 //!
-//! This says nothing about a registry or a world. `PoiTypes.registerBlockStates`, the
-//! state-to-type map behind it (`TYPE_BY_STATE`), the vanilla types, `NONE`, and this record's
-//! `equals`, `hashCode` and `toString` stay with the host, which counts them.
+//! `PoiTypes.registerBlockStates(holder, states)`, which Balm reaches through a static
+//! `@Invoker`, puts each state in `TYPE_BY_STATE` and throws on the first one that was already
+//! there, after replacing its holder (`poi_states.rs` has the body). For a set of verified states
+//! those writes are kept here, each the mod's own state object and holder object. A verified
+//! state belongs to a mod's block, so vanilla's own entries, written before any mod ran, cannot
+//! hold it. The entries are not the map: `TYPE_BY_STATE` itself stays counted, and so do
+//! `forState` and `hasPoi` of a state with no entry. Once the game may have put states there that
+//! this module did not see ([`exposes`]), the entries answer nothing more and take no more writes.
+//!
+//! This says nothing about a registry or a world. Sunrise gets no point of interest map, which
+//! every answered write counts under a key of its own. The vanilla types, `NONE`, and this
+//! record's `equals`, `hashCode` and `toString` stay with the host, which counts them.
 use super::*;
 use hotspot_api::blocks::{DEFINITION, STATE};
 
@@ -34,6 +43,11 @@ const FIELDS: [(&str, &str); 3] = [
 ];
 /// `Handles::record`: [`CTOR`] stored the fields of this handle generation.
 const KIND_POI_TYPE: u8 = 31;
+const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+const REGISTER: &str = "registerBlockStates";
+const REGISTER_DESC: &str = "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
+const HOLDER: &str = "net/minecraft/core/Holder";
+const HOLDER_DESC: &str = "Lnet/minecraft/core/Holder;";
 /// Sets whose `toArray` and iteration run no mod code. The class must be exactly one of these,
 /// from the parent loader: a mod's subclass may override either.
 const COPIED: [&str; 8] = [
@@ -46,6 +60,91 @@ const COPIED: [&str; 8] = [
     "com/google/common/collect/RegularImmutableSet",
     "com/google/common/collect/SingletonImmutableSet",
 ];
+
+/// One entry of `TYPE_BY_STATE` a mod's call wrote. The references keep both objects, and so their
+/// identities, for the session, as the static map keeps them for the game's.
+pub(super) struct Entry {
+    state: GlobalRef,
+    holder: GlobalRef,
+}
+
+/// What `registerBlockStates` did with its operands.
+enum Recorded {
+    /// Not modelled. Nothing was written.
+    Unknown,
+    All,
+    /// This state had an entry: it and the ones before it are written.
+    Duplicate(GlobalRef),
+}
+
+/// Whether entering `member` may leave states in the map that this module has no entry for: it
+/// hands out the map, or is one of the methods that write it. How the call ends does not matter,
+/// since a call Decaf refuses is one the game runs.
+pub(super) fn exposes(member: &MethodRef) -> bool {
+    member.owner == POI_TYPES
+        && matches!(
+            member.name.as_str(),
+            "TYPE_BY_STATE" | REGISTER | "register" | "bootstrap"
+        )
+}
+
+/// `Bridge.recordPoiStates(holder, states)`: the body of `PoiTypes.registerBlockStates`. False
+/// when it is not modelled for these operands, with nothing written; the caller counts it then.
+pub(super) extern "system" fn record_states<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    holder: JObject<'l>,
+    states: JObject<'l>,
+) -> jboolean {
+    worker_boundary(&mut env, 0, |env| match register(env, &holder, &states) {
+        Ok(recorded) => jboolean::from(recorded),
+        Err(fail) => {
+            native_failure(env, fail, |_| {
+                format!("{POI_TYPES}#{REGISTER}{REGISTER_DESC}")
+            });
+            0
+        }
+    })
+}
+
+fn register<'l>(
+    env: &mut JNIEnv<'l>,
+    holder: &JObject<'l>,
+    states: &JObject<'l>,
+) -> Result<bool, Fail> {
+    let recorded = retrying(env, |state, env| {
+        state.record_poi_states(env, holder, states)
+    });
+    let duplicate = match recorded {
+        Ok(Recorded::Unknown) => return Ok(false),
+        Ok(Recorded::All) => return Ok(true),
+        Ok(Recorded::Duplicate(state)) => state,
+        Err(fail) => {
+            // Refused before any write, where the game would have gone on.
+            let _ = access(|state| {
+                state.backend.poi_map_exposed = true;
+                Ok(())
+            });
+            return Err(fail);
+        }
+    };
+    // The writes stand whatever the text needs. `%s` prints the state by its own toString, which
+    // runs with the state released: a mod's block may override Block.toString.
+    let before = item_values::counted_total(env)?;
+    let text: JString = env
+        .call_method(duplicate.as_obj(), "toString", "()Ljava/lang/String;", &[])?
+        .l()?
+        .into();
+    uncounted(env, before)?;
+    if text.is_null() {
+        return Err(Fail::Refuse("a block state's text is null".into()));
+    }
+    let text = string_value(env, &text)?;
+    Err(Fail::Throw {
+        class: "java/lang/IllegalStateException".into(),
+        message: Some(format!("{text} is defined in more than one PoI type")),
+    })
+}
 
 pub(crate) enum Call<'l> {
     /// The canonical constructor on verified operands.
@@ -65,6 +164,10 @@ pub(crate) enum Call<'l> {
     },
     /// `PoiTypes.getBlockStates(block)`, by the verified definition of `block`.
     BlockStates { definition: Value },
+    /// `PoiTypes.forState(state)` of an entry: `Optional.ofNullable(TYPE_BY_STATE.get(state))`.
+    ForState { holder: JObject<'l> },
+    /// `PoiTypes.hasPoi(state)` of an entry.
+    HasPoi,
 }
 
 /// Refuse an answer built from a call that was counted while it ran.
@@ -159,6 +262,22 @@ impl<'l> Call<'l> {
                 uncounted(env, before)?;
                 Ok(copy)
             }
+            Self::ForState { holder } => Ok(env
+                .call_static_method(
+                    "java/util/Optional",
+                    "ofNullable",
+                    "(Ljava/lang/Object;)Ljava/util/Optional;",
+                    &[JValue::Object(&holder)],
+                )?
+                .l()?),
+            Self::HasPoi => Ok(env
+                .call_static_method(
+                    "java/lang/Boolean",
+                    "valueOf",
+                    "(Z)Ljava/lang/Boolean;",
+                    &[JValue::Bool(1)],
+                )?
+                .l()?),
         }
     }
 }
@@ -184,19 +303,18 @@ impl State {
         Ok(self.backend.host().jvm_verified_state(&value))
     }
 
-    /// Keep the precise snapshot whose elements we checked. The call to Set.copyOf
-    /// runs outside the bridge lock. Passing the original mutable set there would
-    /// let a concurrent insertion reach hashing without verification. JDK 25
-    /// returns its own immutable sets unchanged, so preserve their identity.
-    fn verified_states<'l>(
+    /// The class of `set` and its elements in iteration order, when it is one of [`COPIED`] and
+    /// holds only verified states. Each of those classes fills `toArray` in the order its
+    /// iterator, and so `forEach`, walks.
+    fn verified_elements<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
-        set: JObject<'l>,
-    ) -> Result<Option<JObject<'l>>, Fail> {
+        set: &JObject<'l>,
+    ) -> Result<Option<(String, JObjectArray<'l>)>, Fail> {
         if set.is_null() {
             return Ok(None);
         }
-        let class = env.get_object_class(&set)?;
+        let class = env.get_object_class(set)?;
         let name: JString = env
             .call_method(&class, "getName", "()Ljava/lang/String;", &[])?
             .l()?
@@ -211,7 +329,7 @@ impl State {
             return Ok(None);
         }
         let states: JObjectArray = env
-            .call_method(&set, "toArray", "()[Ljava/lang/Object;", &[])?
+            .call_method(set, "toArray", "()[Ljava/lang/Object;", &[])?
             .l()?
             .into();
         for i in 0..env.get_array_length(&states)? {
@@ -222,6 +340,21 @@ impl State {
                 return Ok(None);
             }
         }
+        Ok(Some((name, states)))
+    }
+
+    /// Keep the precise snapshot whose elements we checked. The call to Set.copyOf
+    /// runs outside the bridge lock. Passing the original mutable set there would
+    /// let a concurrent insertion reach hashing without verification. JDK 25
+    /// returns its own immutable sets unchanged, so preserve their identity.
+    fn verified_states<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        set: JObject<'l>,
+    ) -> Result<Option<JObject<'l>>, Fail> {
+        let Some((name, states)) = self.verified_elements(env, &set)? else {
+            return Ok(None);
+        };
         if matches!(
             name.as_str(),
             "java/util/ImmutableCollections$Set12" | "java/util/ImmutableCollections$SetN"
@@ -237,6 +370,140 @@ impl State {
             )?
             .l()?;
         Ok(Some(snapshot))
+    }
+
+    /// The writes of `registerBlockStates(holder, states)`, all or none of them unless a state is
+    /// a duplicate. Everything that can fail comes first, so a retry finds nothing half done.
+    fn record_poi_states<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        holder: &JObject<'l>,
+        states: &JObject<'l>,
+    ) -> Result<Recorded, Fail> {
+        if holder.is_null()
+            || self.backend.host_only
+            || self.backend.poi_map_exposed
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !self.is_instance_of(env, holder, HOLDER)?
+            || !self.backend.host().jvm_poi_writes_exact()
+        {
+            return Ok(Recorded::Unknown);
+        }
+        // The body only stores the holder, so any real one will do, but a counted call's
+        // placeholder is not the object the game would store.
+        let value = self.decode_value(env, holder, HOLDER_DESC)?;
+        if placeholder_call(&value).is_some() {
+            return Ok(Recorded::Unknown);
+        }
+        let Some((_, elements)) = self.verified_elements(env, states)? else {
+            return Ok(Recorded::Unknown);
+        };
+        let holder = env.new_global_ref(holder)?;
+        let mut writes = Vec::new();
+        let mut duplicate = None;
+        for i in 0..env.get_array_length(&elements)? {
+            let object = env.get_object_array_element(&elements, i)?;
+            let value = self.decode_value(env, &object, STATE_DESC)?;
+            let Some(id) = self.handles.id(&value) else {
+                return Ok(Recorded::Unknown);
+            };
+            let state = env.new_global_ref(&object)?;
+            if let Some(entry) = self.item_values.poi_map.get(&id) {
+                if !env.is_same_object(entry.state.as_obj(), &object)? {
+                    return Ok(Recorded::Unknown);
+                }
+                duplicate = Some(state.clone());
+            }
+            env.delete_local_ref(object)?;
+            writes.push((
+                id,
+                Entry {
+                    state,
+                    holder: holder.clone(),
+                },
+            ));
+            if duplicate.is_some() {
+                break;
+            }
+        }
+        // It returns the exception it is given, which the lambda throws.
+        if duplicate.is_some()
+            && !self.backend.host().game_method_exact(
+                UTIL,
+                "pauseInIde",
+                "(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+            )
+        {
+            return Ok(Recorded::Unknown);
+        }
+        self.backend
+            .note_hooked_members(&[(POI_TYPES, REGISTER, REGISTER_DESC)]);
+        self.backend.host_calls += 1;
+        if !writes.is_empty() {
+            self.backend.host().note_poi_states_undelivered();
+        }
+        self.item_values.poi_map.extend(writes);
+        Ok(duplicate.map_or(Recorded::All, Recorded::Duplicate))
+    }
+
+    /// `PoiTypes.forState(state)` and `hasPoi(state)` of a state with an entry. `None` keeps the
+    /// counted call. That is every miss, and every call while game Mixins are selected or not yet
+    /// known: a handler Decaf does not run may have written the map since (wover's world load
+    /// rebuilds it), and Lootr's change both answers.
+    pub(super) fn poi_state_read<'l>(
+        &mut self,
+        env: &mut JNIEnv<'l>,
+        route: &Route,
+        objects: Option<&JObjectArray>,
+        args: &[Value],
+    ) -> Result<Option<Produced<'l>>, Fail> {
+        let r = &route.member;
+        if route.kind != RouteKind::Static || r.owner != POI_TYPES {
+            return Ok(None);
+        }
+        let holder_wanted = match (r.name.as_str(), r.descriptor.as_str()) {
+            (
+                "forState",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/Optional;",
+            ) => true,
+            ("hasPoi", "(Lnet/minecraft/world/level/block/state/BlockState;)Z") => false,
+            _ => return Ok(None),
+        };
+        if self.backend.host_only
+            || self.backend.poi_map_exposed
+            || !self.facts.pinned_fabric_surface()
+            || !self.routes.uses_facts(&self.facts)
+            || !matches!(
+                self.backend.host().game_mixins(),
+                crate::runtime::GameMixins::Absent
+            )
+        {
+            return Ok(None);
+        }
+        let ([state], Some(objects)) = (args, objects.filter(|a| !a.is_null())) else {
+            return Ok(None);
+        };
+        let Some(entry) = self
+            .handles
+            .id(state)
+            .and_then(|id| self.item_values.poi_map.get(&id))
+        else {
+            return Ok(None);
+        };
+        let object = env.get_object_array_element(objects, 0)?;
+        if !env.is_same_object(entry.state.as_obj(), &object)? {
+            return Ok(None);
+        }
+        let call = if holder_wanted {
+            Call::ForState {
+                holder: env.new_local_ref(entry.holder.as_obj())?,
+            }
+        } else {
+            Call::HasPoi
+        };
+        self.backend.host_calls += 1;
+        Ok(Some(Produced::PoiType(call)))
     }
 
     /// `PoiTypes.getBlockStates(block)` for a verified block, with the gates of

@@ -280,10 +280,25 @@ final class LaunchAccess {
         return false;
     }
 
+    private static final String POI_TYPES = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    private static final Method POI_STATES = new Method("getBlockStates",
+            "(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;");
+
+    /**
+     * {@code PoiTypes.getBlockStates}, which VillagersPlus opens. The bridge models this static
+     * method ({@code bridge/poi_types.rs}), but a site {@link TweakSites} counts never enters its
+     * route. The opened stub keeps that route, which still counts every call the model declines.
+     * No other method follows from this one: each needs a model of its own.
+     */
+    private static boolean poiStates(String owner, Method key, int flags) {
+        return owner.equals(POI_TYPES) && key.equals(POI_STATES) && flags == (ACC_PRIVATE | ACC_STATIC);
+    }
+
     private void inspectMethods(String owner, Map<Method, Integer> permissions) throws IOException {
         if (owner.indexOf('$') >= 0) return;
         String nested = "L" + owner + "$";
         if (!permissions.containsKey(FLAG_CONSTRUCTOR)
+                && !(owner.equals(POI_TYPES) && permissions.containsKey(POI_STATES))
                 && permissions.entrySet().stream().noneMatch(e -> (e.getValue() & Tweaks.EXTENDABLE) != 0
                         || e.getKey().descriptor().contains(nested))) return;
         ClassModel model = original(owner);
@@ -299,8 +314,9 @@ final class LaunchAccess {
                 if (access != Tweaks.ACCESSIBLE || (flags & ACC_PUBLIC) != 0) continue;
                 if (key.equals(FLAG_CONSTRUCTOR)) {
                     if (!flagConstructor(model, flags)) continue;
-                } else if (constructor && !model.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
-                        || !takesCallback(owner, method, constructor)) continue;
+                } else if (!poiStates(owner, key, flags)
+                        && (constructor && !model.superclass().orElseThrow().asInternalName().equals("java/lang/Object")
+                        || !takesCallback(owner, method, constructor))) continue;
                 result = makePublic(flags);
             } else {
                 // No change to virtual dispatch for private or package-private methods.

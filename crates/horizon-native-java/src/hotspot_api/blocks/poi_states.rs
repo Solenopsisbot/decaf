@@ -24,6 +24,18 @@
 //! field `getBlockStates` never reads, and passes nothing else on. It is let past here only, by
 //! the SHA-256 of the class file the launch gives real Mixin, and only while its config plugin
 //! provably edits no class. It proves nothing about the map or the methods that use it.
+//!
+//! # `registerBlockStates`
+//!
+//! 26.3 runs `states.forEach(state -> register one)`, and for each state, in this order:
+//! `previous = TYPE_BY_STATE.put(state, holder)`, then, if `previous` is not null,
+//! `throw Util.pauseInIde(new IllegalStateException(String.format(Locale.ROOT, "%s is defined in
+//! more than one PoI type", state)))`. A duplicate is therefore already replaced when it throws,
+//! the states before it stay written, and the ones after it are not.
+//!
+//! The bridge keeps those writes (`bridge/poi_types.rs`) while [`StdHost::jvm_poi_writes_exact`]
+//! holds: no Mixin on `PoiTypes` but the ones in [`READ_WHOLE`]. Any other could write the map from a
+//! handler Decaf never runs, or be an accessor whose call never reaches the bridge.
 use super::*;
 
 const POI_TYPES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
@@ -36,7 +48,84 @@ const LITHIUM_SHA256: [u8; 32] = [
     0x6e, 0xa4, 0xa0, 0xdd, 0x2f, 0x03, 0x74, 0xb6, 0x7f, 0xa1, 0xb1, 0xde, 0x39, 0x8e, 0x08, 0xa1,
 ];
 
+/// The Mixins on `PoiTypes` whose class files were read whole, by SHA-256. None changes
+/// `registerBlockStates` or its lambda, and none puts a state in the map:
+///
+/// * Lithium copies the map into a `Reference2ReferenceOpenHashMap`. A verified state has one Java
+///   object and compares by identity, so `put` answers and stores the same for it;
+/// * Lootr's two handlers run at the returns of `forState` and `hasPoi`;
+/// * Friends and Foes' `@ModifyVariable` in `register` swaps the beehive's `PoiType`, not its states;
+/// * the other two are interfaces with one static `@Invoker` of `registerBlockStates`.
+const READ_WHOLE: [(&str, [u8; 32]); 5] = [
+    (LITHIUM, LITHIUM_SHA256),
+    (
+        // `lootr-fabric-26.3-1.25.42.124.jar`
+        "noobanidus/mods/lootr/common/mixin/poi/MixinPoiTypes",
+        [
+            0x13, 0x6b, 0xa7, 0x43, 0x95, 0x5f, 0xe2, 0x3f, 0xca, 0x11, 0x9c, 0x12, 0xdb, 0xa4,
+            0x3e, 0x18, 0xdb, 0xe1, 0xcc, 0x6a, 0xaf, 0x80, 0x3d, 0x3e, 0x91, 0x97, 0x4e, 0x5b,
+            0x8f, 0x36, 0x66, 0xb9,
+        ],
+    ),
+    (
+        // `friendsandfoes-fabric-5.0.6+mc26.3.jar`
+        "com/faboslav/friendsandfoes/common/mixin/PointOfInterestTypesMixin",
+        [
+            0x6f, 0x85, 0xe8, 0xad, 0xf5, 0x0f, 0x4e, 0x3b, 0x02, 0xb1, 0xcf, 0x7b, 0x86, 0xcb,
+            0x9a, 0xe1, 0x5b, 0x5e, 0x67, 0x69, 0x23, 0x59, 0x00, 0x21, 0x31, 0x5c, 0xa5, 0x8d,
+            0xe3, 0x22, 0x53, 0xc6,
+        ],
+    ),
+    (
+        "com/faboslav/friendsandfoes/fabric/mixin/PointOfInterestTypesAccessor",
+        [
+            0xf5, 0xbb, 0xbc, 0xc6, 0x5a, 0x5b, 0x85, 0xae, 0x05, 0x5e, 0xc7, 0x04, 0xb3, 0x43,
+            0x97, 0x41, 0xda, 0x60, 0x20, 0x4c, 0xea, 0x3b, 0x60, 0xaf, 0x8f, 0xe4, 0x0b, 0xb1,
+            0xae, 0xc8, 0x7b, 0xbe,
+        ],
+    ),
+    (
+        // `balm-fabric-26.3-26.3.0.4.jar`
+        "net/blay09/mods/balm/fabric/internal/mixin/PoiTypesAccessor",
+        [
+            0x97, 0x40, 0x35, 0xc3, 0x8f, 0x0e, 0x16, 0xc4, 0x3b, 0xb0, 0x00, 0x9a, 0x6c, 0xea,
+            0x51, 0x52, 0x94, 0x49, 0xf7, 0x58, 0xdf, 0xef, 0xdc, 0xd7, 0xb9, 0x35, 0xf1, 0xaa,
+            0xad, 0x4d, 0x89, 0x67,
+        ],
+    ),
+];
+
 impl StdHost {
+    /// Whether `PoiTypes.registerBlockStates` runs the 26.3 body on a map no selected Mixin on
+    /// `PoiTypes` puts a state in (module docs). `Absent`: true; `Pending`: false.
+    pub fn jvm_poi_writes_exact(&self) -> bool {
+        match self.game_mixins() {
+            crate::GameMixins::Absent => true,
+            crate::GameMixins::Pending => false,
+            crate::GameMixins::Selected(selection) => {
+                selection.complete(POI_TYPES)
+                    && selection.unlisted().is_empty()
+                    && selection.on(POI_TYPES).iter().all(|selected| {
+                        let mixin = selected.summary.mixin.as_str();
+                        READ_WHOLE.iter().any(|(name, digest)| {
+                            *name == mixin && self.launch_mixin_is(name, digest)
+                        }) && self.mixin_plugin_edits_harmless(mixin)
+                    })
+            }
+        }
+    }
+
+    /// Count that a `registerBlockStates` call wrote states the live world does not get: Sunrise
+    /// has no custom point of interest map, so no such state makes a record there. A key of
+    /// its own, so the report does not read the answered call as support.
+    pub fn note_poi_states_undelivered(&mut self) {
+        let _ = self.unknown_host_call(&MethodRef {
+            owner: "decaf/PoiTypes".into(),
+            name: "<states not delivered>".into(),
+            descriptor: "()V".into(),
+        });
+    }
+
     /// The definition whose `getPossibleStates()` the exact call `r` copies, when all of the
     /// module docs hold. `None` for every other call: it keeps its count.
     pub fn jvm_poi_block_states(&self, r: &MethodRef, args: &[Value]) -> Option<Value> {
@@ -281,6 +370,96 @@ mod tests {
         assert!(
             host.jvm_poi_block_states(&call(), std::slice::from_ref(&block))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn poi_writes_need_every_mixin_on_the_class_read_whole() {
+        const TARGET: &str = "import org.spongepowered.asm.mixin.*;\n\
+             @Mixin(targets = \"net.minecraft.world.entity.ai.village.poi.PoiTypes\")\n";
+        // Only names and digests decide, so an empty body stands for each file.
+        let mut sources: Vec<(String, String)> = READ_WHOLE
+            .iter()
+            .map(|(mixin, _)| {
+                let (package, class) = mixin.rsplit_once('/').unwrap();
+                (
+                    format!("{mixin}.java"),
+                    format!(
+                        "package {}; {TARGET} public class {class} {{}}",
+                        package.replace('/', ".")
+                    ),
+                )
+            })
+            .collect();
+        sources.push((
+            "demo/Quiet.java".into(),
+            format!("package demo; {TARGET} public class Quiet {{}}"),
+        ));
+        let sources: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_str()))
+            .collect();
+        let Some(classes) = javac("poi-writes", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = classes
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let mut host = StdHost::new();
+        assert!(host.jvm_poi_writes_exact());
+        // `changed`: a Mixin whose launch digest differs. `edits`: one whose plugin may edit.
+        let mut exact = |mixins: &[&str], changed: Option<&str>, edits: Option<&str>| {
+            let rows: BTreeMap<String, BTreeSet<String>> = mixins
+                .iter()
+                .map(|mixin| ((*mixin).to_owned(), [POI_TYPES.to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+            let mut launch = LaunchClasses::default();
+            for mixin in mixins {
+                let mut digest = READ_WHOLE
+                    .iter()
+                    .find(|(name, _)| name == mixin)
+                    .map_or([7; 32], |(_, digest)| *digest);
+                if changed == Some(*mixin) {
+                    digest[0] ^= 1;
+                }
+                let edges = MixinInterfaces {
+                    is_interface: false,
+                    accessor: false,
+                    declared: vec![],
+                    soft: vec![],
+                };
+                launch.mixins.insert((*mixin).to_owned(), (digest, edges));
+                if edits != Some(*mixin) {
+                    selection.graph.harmless.insert((*mixin).to_owned());
+                }
+            }
+            selection.launch_classes = Some(launch);
+            host.install_game_mixins(GameMixins::Selected(selection.into()));
+            host.jvm_poi_writes_exact()
+        };
+        let pack = READ_WHOLE.map(|(mixin, _)| mixin);
+        assert!(exact(&[], None, None));
+        assert!(exact(&pack, None, None));
+        for mixin in pack {
+            assert!(!exact(&pack, Some(mixin), None), "{mixin}");
+            assert!(!exact(&pack, None, Some(mixin)), "{mixin}");
+        }
+        // One this module never read, though it touches nothing.
+        assert!(!exact(&["demo/Quiet"], None, None));
+        host.install_game_mixins(GameMixins::Pending);
+        assert!(!host.jvm_poi_writes_exact());
+    }
+
+    #[test]
+    fn undelivered_poi_states_have_their_own_count() {
+        let mut host = StdHost::new();
+        host.note_poi_states_undelivered();
+        host.note_poi_states_undelivered();
+        assert_eq!(
+            host.unknown_host_calls(),
+            [("decaf/PoiTypes#<states not delivered>()V".to_owned(), 2)]
         );
     }
 }

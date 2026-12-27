@@ -996,8 +996,11 @@ deciding six (`embed::DECIDING_EVENTS`):
   - A vanilla block is named by its id and properties, and crosses as a plain `Block`. `block instanceof
     SomeInterface` is refused when a filtered game mixin adds that interface to the block's class
     (`GameMixins.unwovenBlock`): SnowRealMagic's `SnowVariant` on vanilla snow, whose real answer is
-    `true`. `vanilla_blocks::exact_class` knows the class of 185 blocks, the crafting table and snow
-    among them. Any other vanilla block is refused if the mixin's target could be its class. Every
+    `true`. `vanilla_blocks::block_class` knows the class of the 878 blocks `Blocks` has a constant
+    for, so a click on leaf litter answers `false`. A block is refused if the mixin's target could be
+    its class when that isn't known: the 408 others (wool, beds, copper families), one whose
+    registration a selected mixin on `Blocks` may change (`StdHost::game_block_class_exact`), and one
+    with a parent whose bytes can't be read. Every
     other question about its class is still counted and answers `false`.
   - Refused: any other position or level, a chunk that isn't loaded, a block no jar registered, and a
     state whose text or properties don't match.

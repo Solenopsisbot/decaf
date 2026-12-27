@@ -1169,6 +1169,35 @@ impl StdHost {
         Some(validate_entity_builder_build(row, key_is_null))
     }
 
+    /// For a report: what `entity_type_builder_call` knows too little about to `build`
+    /// `receiver`, in the order it asks. Decides nothing.
+    pub fn entity_build_blockers(&self, receiver: &Value) -> Vec<&'static str> {
+        let row = live_handle(receiver, ENTITY_BUILDER).and_then(|(k, origin)| {
+            let row = self.entity_builder.entity_builders.get(&k)?;
+            (row.origin == origin).then_some(row)
+        });
+        let Some(row) = row else {
+            return vec!["receiver_untracked"];
+        };
+        [
+            (row.dimensions_present.is_none(), "dimensions_unknown"),
+            (row.whole_builder_tainted, "builder_tainted"),
+            (row.uncertain & facet::LOOT != 0, "loot_unknown"),
+        ]
+        .into_iter()
+        .filter_map(|(fails, check)| fails.then_some(check))
+        .collect()
+    }
+
+    /// For a report: the Mixins that may be on `owner`, and whether exactly those are. `None`
+    /// when some may be unseen. Decides nothing.
+    pub fn entity_reported_mixins(&self, owner: &str) -> Option<(Vec<String>, bool)> {
+        let exact = self.entity_mixins(owner);
+        let mixins = exact.or_else(|| self.possible_mixins(owner))?;
+        let names = mixins.iter().map(|edit| edit.summary.mixin.clone());
+        Some((names.collect(), exact.is_some()))
+    }
+
     /// The bridge observed a write of `field` but could not identify its receiver.
     pub fn forget_unidentified_builder_field(&mut self, field: &MethodRef) {
         if let Some(written) = written_facet(field) {
@@ -5221,6 +5250,72 @@ mod tests {
                 "expected {name}{desc} to count under whole-builder taint"
             );
         }
+    }
+
+    /// The report's reasons are those `build` refuses for, and asking for them changes nothing.
+    #[test]
+    fn build_blockers_name_what_build_refuses() {
+        let mut host = StdHost::new().with_strict_unknown_host_calls();
+        let mut next = 0;
+        let build = method(
+            ENTITY_BUILDER,
+            "build",
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/entity/EntityType;",
+        );
+        let loot = method(
+            ENTITY_BUILDER,
+            "lootTable",
+            "Lnet/minecraft/resources/DependantName;",
+        );
+        let size = method(
+            ENTITY_BUILDER,
+            "dimensions",
+            "Lnet/minecraft/world/entity/EntityDimensions;",
+        );
+        let builders: Vec<_> = (0..4)
+            .map(|_| {
+                let misc = mob_category(&mut host, &mut next, "MISC");
+                make_builder(&mut host, &mut next, misc)
+            })
+            .collect();
+        assert!(host.forget_written_builder_field(&builders[1], &loot, Some(true)));
+        assert!(host.forget_written_builder_field(&builders[2], &size, None));
+        assert!(matches!(
+            host.allocating_call(
+                &builder_method("customModSetter", ""),
+                Some(&builders[3]),
+                &[],
+                &mut next,
+            ),
+            Some(Err(NativeError::UnknownHostCall(_)))
+        ));
+        let expected: [&[&str]; 4] = [
+            &[],
+            &["loot_unknown"],
+            &["dimensions_unknown"],
+            &["dimensions_unknown", "builder_tainted", "loot_unknown"],
+        ];
+        for (n, (builder, expected)) in builders.iter().zip(expected).enumerate() {
+            let before = (next, host.unknown_host_call_count());
+            assert_eq!(host.entity_build_blockers(builder), expected, "{n}");
+            assert_eq!((next, host.unknown_host_call_count()), before, "{n}");
+            let key = host_ids::resource_key_named("minecraft:entity_type", &format!("demo:b{n}"));
+            let refused = matches!(
+                host.allocating_call(&build, Some(builder), &[key], &mut next),
+                Some(Err(NativeError::UnknownHostCall(_)))
+            );
+            assert_eq!(refused, !expected.is_empty(), "{n}");
+            // A refusal leaves the builder as the report then describes it.
+            assert_eq!(host.entity_build_blockers(builder), expected, "{n}");
+        }
+        assert_eq!(
+            host.entity_build_blockers(&Value::Ref(None)),
+            ["receiver_untracked"]
+        );
+        assert_eq!(
+            host.entity_reported_mixins(ENTITY_TYPE),
+            Some((Vec::new(), true))
+        );
     }
 
     #[test]

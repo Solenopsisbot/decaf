@@ -729,12 +729,13 @@ pub(crate) fn property_code_kept(
         && file.is_some_and(|f| bases::property_code_kept(summary, f))
 }
 
-/// The registry id of the vanilla block `value` names, and its exact class where that is known
-/// ([`crate::vanilla_blocks::exact_class`]). `None` for any other value: a jar's own block is its
+/// The registry id of the vanilla block `value` names, and the class 26.3 gives it where that is
+/// known ([`crate::vanilla_blocks::block_class`]; [`StdHost::game_block_class_exact`] says whether
+/// the launch's Mixins keep it). `None` for any other value: a jar's own block is its
 /// Java object, whose class the JVM knows.
 pub fn named_vanilla_block(value: &Value) -> Option<(&str, Option<&'static str>)> {
     let id = crate::game_object::text(value)?.strip_prefix("game/block/")?;
-    crate::vanilla_blocks::is_vanilla_id(id).then(|| (id, crate::vanilla_blocks::exact_class(id)))
+    crate::vanilla_blocks::is_vanilla_id(id).then(|| (id, crate::vanilla_blocks::block_class(id)))
 }
 
 impl StdHost {

@@ -1083,7 +1083,8 @@ shape, not by digest, when all of these hold:
 
 Mixin still selects it and generates the proxy. The proxy's call to the synthetic target method becomes a count of
 the real game method followed by `Refused`. The host never ran that method, so a `void` invoker doesn't return
-either. Selection still records the target's missing interface, so a cast or type test against it refuses as before.
+either. `PoiTypes.registerBlockStates` is the one exception: with verified states its writes are kept and it returns
+([bridge.md](bridge.md)). Selection still records the target's missing interface, so a cast or type test against it refuses as before.
 Constructor invokers, instance invokers and every other shape stay filtered. Tested by
 `fabric_api_audit::static_invoker_proxies_refuse_at_the_call` and `balm_poi_invoker_refuses_at_the_call`.
 

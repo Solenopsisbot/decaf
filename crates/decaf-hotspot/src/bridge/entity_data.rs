@@ -23,7 +23,7 @@
 //! * Varargs (`passengerAttachments(float...)`, `passengerAttachments(Vec3...)`,
 //!   `requiredFeatures(FeatureFlag...)`), `Vec3` coordinates, null-argument `NullPointerException`s,
 //!   placeholder checks, and `getDefaultLootTable()` are marshalled cleanly across JNI.
-use super::entity_refusals::Companion;
+use super::entity_refusals::{Blocker, BuildState, Companion};
 use super::*;
 use horizon_native_java::MethodRef;
 use horizon_native_java::entity_builder::{FactoryEdits, HelperEdit, MOB_CATEGORY};
@@ -51,6 +51,7 @@ const VEC3: &str = "net/minecraft/world/phys/Vec3";
 const VEC3_DESC: &str = "Lnet/minecraft/world/phys/Vec3;";
 const FEATURE_FLAG: &str = "net/minecraft/world/flag/FeatureFlag";
 const FEATURE_FLAG_DESC: &str = "Lnet/minecraft/world/flag/FeatureFlag;";
+const RESOURCE_KEY_CLASS: &str = "net/minecraft/resources/ResourceKey";
 const RESOURCE_KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
 const TAG_KEY_DESC: &str = "Lnet/minecraft/tags/TagKey;";
 const MOB_CATEGORY_DESC: &str = "Lnet/minecraft/world/entity/MobCategory;";
@@ -75,6 +76,44 @@ pub(super) fn needs_boxed_route(r: &MethodRef) -> bool {
             ) || r
                 .descriptor
                 .ends_with(['Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D'])))
+}
+
+fn is_entity_build(r: &MethodRef) -> bool {
+    r.owner == ENTITY_BUILDER && r.name == "build"
+}
+
+/// The host's reasons not to `build` `receiver`, for the report.
+fn build_call_blockers(host: &horizon_native_java::StdHost, receiver: &Value) -> Vec<&'static str> {
+    if placeholder_call(receiver).is_some() {
+        return vec!["receiver_placeholder"];
+    }
+    host.entity_build_blockers(receiver)
+}
+
+/// Whether the first argument is a counted placeholder, asked as `refuse_placeholder_object`
+/// asks but without decoding it. `None` when the query failed.
+fn placeholder_key(env: &mut JNIEnv, args: Option<&JObjectArray>) -> Option<bool> {
+    let mut check = || -> jni::errors::Result<bool> {
+        let Some(args) = args.filter(|args| !args.is_null()) else {
+            return Ok(false);
+        };
+        if env.get_array_length(args)? == 0 {
+            return Ok(false);
+        }
+        let key = env.get_object_array_element(args, 0)?;
+        env.call_static_method(
+            "decaf/rt/Placeholders",
+            "isPlaceholder",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(&key)],
+        )?
+        .z()
+    };
+    let answer = check().ok();
+    if answer.is_none() {
+        block_entities::clear_pending_exception(env);
+    }
+    answer
 }
 
 /// `GameMixins.targetedType`: a selected game-target mixin names the runtime class of `object`,
@@ -379,6 +418,166 @@ impl State {
         }
     }
 
+    /// Name the check about to refuse a `build`. Other calls keep the note they have.
+    fn note_build_refusal(&mut self, r: &MethodRef, check: &'static str, owner: Option<&str>) {
+        if let Some(refusals) = &mut self.entity_refusals
+            && is_entity_build(r)
+        {
+            refusals.note(check, owner);
+        }
+    }
+
+    /// The host refused a `build` that passed the bridge's checks: name its reason, or
+    /// `fallback` when it has none of those it can state.
+    fn note_host_build_refusal(
+        &mut self,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        fallback: &'static str,
+    ) {
+        if self.entity_refusals.is_none() || !is_entity_build(r) {
+            return;
+        }
+        let host = self.backend.host();
+        let hooked = horizon_native_java::entity_builder::entity_companions(r)
+            .iter()
+            .copied()
+            .find(|owner| host.entity_owner_hooked(owner));
+        let (check, owner) = match hooked {
+            Some(owner) => ("host_companion_hooked", Some(owner)),
+            None => receiver
+                .and_then(|receiver| build_call_blockers(host, receiver).first().copied())
+                .map_or((fallback, None), |check| (check, Some(ENTITY_BUILDER))),
+        };
+        self.note_build_refusal(r, check, owner);
+    }
+
+    /// Record a `build` already refused, with every other check known to fail. Only the gate's
+    /// queries that read no class bytes and fill no cache run here.
+    fn record_entity_build_refusal(
+        &mut self,
+        env: &mut JNIEnv,
+        r: &MethodRef,
+        receiver: Option<&Value>,
+        args: Option<&JObjectArray>,
+    ) {
+        let mut state = BuildState::default();
+        let full = self
+            .entity_refusals
+            .as_ref()
+            .is_none_or(|refusals| refusals.builds.full());
+        if !full {
+            if let Some(receiver) = receiver {
+                state.call = build_call_blockers(self.backend.host(), receiver);
+            }
+            if !env.exception_check().unwrap_or(true) {
+                match placeholder_key(env, args) {
+                    Some(true) => state.call.push("key_placeholder"),
+                    Some(false) => {}
+                    None => state.call.push("key_query_failed"),
+                }
+                self.find_build_blockers(env, r, &mut state);
+            }
+        }
+        if let Some(refusals) = &mut self.entity_refusals {
+            let member = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+            refusals.refuse_build(member, state);
+        }
+    }
+
+    /// Ask each launch and class check of `build` on its own, in gate order, where the gate
+    /// stops at the first that fails.
+    fn find_build_blockers(&mut self, env: &mut JNIEnv, r: &MethodRef, state: &mut BuildState) {
+        let noted = self.entity_refusals.as_ref().and_then(|r| r.noted());
+        let stopped_at_selection =
+            noted.is_some_and(|(check, owner)| owner.is_none() && check.starts_with("selection_"));
+        let owner_refused = noted == Some(("owner_unknown", Some(ENTITY_BUILDER)));
+        let audit_refused = noted == Some(("builder_mixins_unverified", Some(ENTITY_BUILDER)));
+        let launch = |check| Blocker {
+            owner: None,
+            checks: vec![check],
+            mixins: None,
+        };
+        let mut blockers = Vec::new();
+        if let Some(check) = block_entities::selection_refusal(env) {
+            blockers.push(launch(check));
+        }
+
+        // The builder's own `entityOwnerKnown` can hash an injected interface, so only the
+        // gate's answer is used.
+        if stopped_at_selection {
+            state.unchecked.push("builder_owner");
+        }
+        let mut checks = Vec::new();
+        if owner_refused {
+            checks.push("owner_unknown");
+        }
+        if self.backend.host().entity_mixins(ENTITY_BUILDER).is_none() {
+            checks.push("host_selection_unknown");
+        }
+        if !checks.is_empty() {
+            blockers.push(Blocker {
+                owner: Some(ENTITY_BUILDER),
+                checks,
+                mixins: self.backend.host().entity_reported_mixins(ENTITY_BUILDER),
+            });
+        }
+
+        for &owner in horizon_native_java::entity_builder::entity_companions(r) {
+            // A proof here still needs its live check, which hashes class files.
+            let helper = self.backend.session().enter().factory_helper_edit(r, owner);
+            if helper.is_some() {
+                if !state.unchecked.contains(&"helper_proof") {
+                    state.unchecked.push("helper_proof");
+                }
+                continue;
+            }
+            let mut checks = Vec::new();
+            if !block_entities::owner_known(env, owner) {
+                checks.push("owner_unknown");
+            }
+            match self.mixin_targeted(env, &[owner]) {
+                Ok(true) => checks.push("mixin_targeted"),
+                Ok(false) => {}
+                Err(_) => {
+                    block_entities::clear_pending_exception(env);
+                    checks.push("mixin_query_failed");
+                }
+            }
+            if self.backend.host().entity_owner_hooked(owner) {
+                checks.push("host_selection_hooked");
+            }
+            if !checks.is_empty() {
+                blockers.push(Blocker {
+                    owner: Some(owner),
+                    checks,
+                    mixins: self.backend.host().entity_reported_mixins(owner),
+                });
+            }
+        }
+        if !self.facts.pinned_fabric_surface() || !self.routes.uses_facts(&self.facts) {
+            blockers.push(launch("surface_unpinned"));
+        }
+
+        // The audit of the builder's Mixins comes after all of these and hashes class files.
+        if audit_refused {
+            blockers.push(Blocker {
+                owner: Some(ENTITY_BUILDER),
+                checks: vec!["builder_mixins_unverified"],
+                mixins: self.backend.host().entity_reported_mixins(ENTITY_BUILDER),
+            });
+        } else if !blockers.is_empty() {
+            let targeted = self.mixin_targeted(env, &[ENTITY_BUILDER]);
+            if targeted.is_err() {
+                block_entities::clear_pending_exception(env);
+            }
+            if targeted.unwrap_or(true) || self.backend.host().entity_owner_hooked(ENTITY_BUILDER) {
+                state.unchecked.push("builder_mixins");
+            }
+        }
+        state.blockers = Some(blockers);
+    }
+
     /// Forget the size or loot table of the entity builder behind `object`, whose `field` a mod
     /// wrote through an access widener. The host itself created every builder it has a row for,
     /// so an object without a host value has nothing to forget. Mints no value.
@@ -497,7 +696,13 @@ impl State {
     ) -> Result<Option<Produced<'l>>, Fail> {
         let r = &route.member;
         let decoded_args = match args {
-            Some(arr) => self.args(env, arr, &route.params, None)?,
+            Some(arr) => match self.args(env, arr, &route.params, None) {
+                Ok(decoded) => decoded,
+                Err(refused) => {
+                    self.note_build_refusal(r, "arguments_refused", None);
+                    return Err(refused);
+                }
+            },
             None => Vec::new(),
         };
         let counted_before = self.backend.host().unknown_host_call_count();
@@ -524,6 +729,7 @@ impl State {
                 if self.backend.host().unknown_host_call_count() != counted_before
                     || placeholder_call(&val).is_some()
                 {
+                    self.note_host_build_refusal(r, receiver, "result_counted");
                     self.backend.host_calls += 1;
                     self.backend
                         .session()
@@ -566,6 +772,7 @@ impl State {
                 Ok(Some(Produced::Value(val, Arc::clone(&route.result))))
             }
             Some(Err(NativeError::UnknownHostCall(_))) => {
+                self.note_host_build_refusal(r, receiver, "host_refused");
                 self.backend.host_calls += 1;
                 self.backend
                     .session()
@@ -574,10 +781,14 @@ impl State {
                 Err(Fail::Counted)
             }
             Some(Err(err)) => {
+                self.note_build_refusal(r, "host_error", None);
                 self.backend.host_calls += 1;
                 Err(entity_native_fail(env, err))
             }
-            None => self.count_entity_call(r),
+            None => {
+                self.note_host_build_refusal(r, receiver, "host_unanswered");
+                self.count_entity_call(r)
+            }
         }
     }
 
@@ -819,9 +1030,11 @@ impl State {
         }
 
         if route.kind != RouteKind::Virtual || recv.is_null() {
+            self.note_build_refusal(r, "call_shape", None);
             return self.count_entity_call(r);
         }
         let Some(receiver) = receiver else {
+            self.note_build_refusal(r, "call_shape", None);
             return self.count_entity_call(r);
         };
         let ret_builder = format!("L{ENTITY_BUILDER};");
@@ -1062,9 +1275,13 @@ impl State {
                 }
                 if key.is_null() {
                     // Untracked builder with null key: count honestly.
+                    self.note_host_build_refusal(r, Some(receiver), "host_refused");
                     return self.count_entity_call(r);
                 }
-                self.refuse_placeholder_object(env, &key, RESOURCE_KEY_DESC)?;
+                if let Err(refused) = self.refuse_placeholder_object(env, &key, RESOURCE_KEY_DESC) {
+                    self.note_build_refusal(r, "key_placeholder", Some(RESOURCE_KEY_CLASS));
+                    return Err(refused);
+                }
                 self.dispatch_verified_entity_builder(
                     env,
                     route,
@@ -1337,7 +1554,7 @@ impl State {
         let mut diagnosed = false;
         if let Some(refusals) = &mut self.entity_refusals
             && route.member.owner == ENTITY_BUILDER
-            && matches!(route.member.name.as_str(), "of" | "createNothing")
+            && matches!(route.member.name.as_str(), "of" | "createNothing" | "build")
         {
             refusals.begin();
             diagnosed = true;
@@ -1349,7 +1566,11 @@ impl State {
                 Err(Fail::Counted | Fail::Placeholder(_) | Fail::Refuse(_))
             )
         {
-            self.record_entity_refusal(env, &route.member);
+            if is_entity_build(&route.member) {
+                self.record_entity_build_refusal(env, &route.member, receiver, args);
+            } else {
+                self.record_entity_refusal(env, &route.member);
+            }
         }
         // A gate or an operand can refuse `requiredFeatures` before `StdHost` sees it. An exact
         // Java throw or a class initialization retry leaves the builder as it was.

@@ -170,6 +170,8 @@ pub(super) struct Session {
     pub(super) identity_surface: Option<bool>,
     pub(super) holder_surface: Option<bool>,
     pub(super) poi_surface: Option<bool>,
+    /// The entries mods wrote to `PoiTypes.TYPE_BY_STATE`, by the state's handle (`poi_types.rs`).
+    pub(super) poi_map: HashMap<i64, super::poi_types::Entry>,
 }
 
 pub(crate) enum Call<'l> {

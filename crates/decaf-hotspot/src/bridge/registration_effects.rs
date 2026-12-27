@@ -144,10 +144,18 @@ impl Backend {
     /// the same Mixin changes and pins, so the counted rule decides it, as at the tail note.
     /// Once the root is unknown this is one lookup.
     pub(super) fn note_hooked_route_entry(&mut self, route: &Route) {
+        self.note_poi_map_exposed(&route.member);
         if field_read(route) {
             return;
         }
         self.note_hooked_member(&route.member);
+    }
+
+    /// `poi_types.rs`: a call that may write `PoiTypes`' map unseen ends what its entries say.
+    pub(super) fn note_poi_map_exposed(&mut self, member: &MethodRef) {
+        if super::poi_types::exposes(member) {
+            self.poi_map_exposed = true;
+        }
     }
 
     /// The hooked-answer note for one game member a native answers outside the routed calls

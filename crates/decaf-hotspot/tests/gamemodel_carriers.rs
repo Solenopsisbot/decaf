@@ -46,7 +46,7 @@ fn write_file(path: &Path, text: &str) -> PathBuf {
 
 fn build_surface(work: &Path) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut rt_sources: Vec<PathBuf> = walk(&root.join("java"))
+    let mut rt_sources: Vec<PathBuf> = walk(&root.join("java/decaf/rt"))
         .into_iter()
         .filter(|p| {
             let text = p.to_string_lossy();

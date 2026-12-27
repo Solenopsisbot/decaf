@@ -884,6 +884,7 @@ mod tests {
                 javac.arg(crate_dir.join("tests/fixtures/registration/TypedRegistration.java"));
             } else if test == "verified_custom_property_factory_graph" {
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/FactoryBlock.java"));
+                javac.arg(crate_dir.join("tests/fixtures/blockstate/PoiStatesProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/IntegerBoundsProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/blockstate/BlockNumbersProbe.java"));
                 javac.arg(crate_dir.join("tests/fixtures/items/ToolNumbersProbe.java"));
@@ -1417,6 +1418,245 @@ mod tests {
         assert_eq!(state.unknown_count(), 0);
     }
 
+    /// `PoiTypes.registerBlockStates` on states of `block`, by the native a static invoker's proxy
+    /// calls: 26.3 puts, then throws on a previous holder.
+    fn poi_state_writes<'l>(env: &mut JNIEnv<'l>, block: &JObject<'l>) -> Result<(), String> {
+        const PROBE: &str = "fixture/blocks/PoiStatesProbe";
+        const BLOCK: &str = "Lnet/minecraft/world/level/block/Block;";
+        const UNDELIVERED: &str = "decaf/PoiTypes#<states not delivered>()V";
+        const REGISTER: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#registerBlockStates(Lnet/minecraft/core/Holder;Ljava/util/Set;)V";
+        let total = || with(|state| state.backend.host().unknown_host_call_count());
+        let count = |key: &str| {
+            with(|state| {
+                state
+                    .backend
+                    .host()
+                    .unknown_host_calls()
+                    .into_iter()
+                    .find(|(name, _)| name == key)
+                    .map_or(0, |(_, count)| count)
+            })
+        };
+        let entries = || with(|state| state.item_values.poi_map.len());
+        let exposed = |to: Option<bool>| {
+            with(|state| {
+                let was = state.backend.poi_map_exposed;
+                state.backend.poi_map_exposed = to.unwrap_or(was);
+                was
+            })
+        };
+        let holder = |env: &mut JNIEnv<'l>| {
+            env.call_static_method(PROBE, "holder", "()Ljava/lang/Object;", &[])
+                .and_then(|v| v.l())
+                .map_err(|_| crate::java_error(env))
+        };
+        let set = |env: &mut JNIEnv<'l>, from: i32, to: i32, kind: &str| {
+            let kind = env.new_string(kind).unwrap();
+            env.call_static_method(
+                PROBE,
+                "states",
+                format!("({BLOCK}IILjava/lang/String;)Ljava/lang/Object;"),
+                &[
+                    JValue::Object(block),
+                    JValue::Int(from),
+                    JValue::Int(to),
+                    JValue::Object(&kind),
+                ],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))
+        };
+        let register = |env: &mut JNIEnv<'l>, holder: &JObject, states: &JObject| {
+            let site = env.new_string("fixture").unwrap();
+            env.call_static_method(
+                "decaf/rt/Bridge",
+                "registerPoiStates",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(holder),
+                    JValue::Object(states),
+                    JValue::Object(&site),
+                ],
+            )
+            .map(|_| ())
+            .map_err(|_| crate::java_error(env))
+        };
+        let holds = |env: &mut JNIEnv<'l>, from: i32, to: i32, holder: &JObject| {
+            let before = total();
+            env.call_static_method(
+                PROBE,
+                "holds",
+                format!("({BLOCK}IILjava/lang/Object;)V"),
+                &[
+                    JValue::Object(block),
+                    JValue::Int(from),
+                    JValue::Int(to),
+                    JValue::Object(holder),
+                ],
+            )
+            .map_err(|_| crate::java_error(env))?;
+            assert_eq!(total(), before, "a hit is not counted");
+            Ok::<(), String>(())
+        };
+        let read_counts = |env: &mut JNIEnv<'l>, at: i32| {
+            [false, true].map(|has| {
+                let before = total();
+                let read = env.call_static_method(
+                    PROBE,
+                    "read",
+                    format!("({BLOCK}IZ)V"),
+                    &[
+                        JValue::Object(block),
+                        JValue::Int(at),
+                        JValue::Bool(has.into()),
+                    ],
+                );
+                if read.is_err() {
+                    let _ = crate::java_error(env);
+                }
+                total() - before
+            })
+        };
+
+        // Two types with disjoint states. A state nobody registered is not known to be absent.
+        let (first, second) = (holder(env)?, holder(env)?);
+        let states = set(env, 0, 3, "plain")?;
+        register(env, &first, &states)?;
+        let states = set(env, 3, 5, "plain")?;
+        register(env, &second, &states)?;
+        assert_eq!((entries(), count(UNDELIVERED), count(REGISTER)), (5, 2, 0));
+        holds(env, 0, 3, &first)?;
+        holds(env, 3, 5, &second)?;
+        assert_eq!(read_counts(env, 5), [1, 1]);
+        // An empty set writes nothing, so nothing goes undelivered.
+        let states = set(env, 0, 0, "plain")?;
+        register(env, &first, &states)?;
+        assert_eq!((entries(), count(UNDELIVERED)), (5, 2));
+
+        // A duplicate across types, in the middle of the set. The state before it stays written,
+        // its own holder is replaced, and the one after it is never reached.
+        let third = holder(env)?;
+        let states = set(env, 6, 7, "plain")?;
+        for (from, to) in [(4, 5), (7, 8)] {
+            let more = set(env, from, to, "plain")?;
+            env.call_method(
+                &states,
+                "addAll",
+                "(Ljava/util/Collection;)Z",
+                &[JValue::Object(&more)],
+            )
+            .map_err(|_| crate::java_error(env))?;
+        }
+        let before = total();
+        let thrown = register(env, &third, &states).unwrap_err();
+        // The game's text prints the state. While the host counts StateHolder.toString, the call
+        // ends in that refusal instead; the writes are the same.
+        if total() == before + 1 {
+            assert!(
+                thrown.contains("IllegalStateException")
+                    && thrown.contains(" is defined in more than one PoI type"),
+                "{thrown}"
+            );
+        } else {
+            assert!(!thrown.contains("more than one PoI type"), "{thrown}");
+        }
+        assert_eq!((entries(), count(UNDELIVERED), count(REGISTER)), (6, 3, 0));
+        holds(env, 6, 7, &third)?;
+        holds(env, 4, 5, &third)?;
+        holds(env, 3, 4, &second)?;
+        assert_eq!(read_counts(env, 7), [1, 1]);
+        // The same type again is a duplicate too.
+        let states = set(env, 0, 1, "plain")?;
+        assert!(register(env, &first, &states).is_err());
+        holds(env, 0, 3, &first)?;
+        assert!(!exposed(None));
+
+        // Operands that are not modelled: counted once, nothing written, and nothing read or
+        // written after it, for the game would have gone on.
+        let unknown = super::super::placeholder_value(&MethodRef {
+            owner: "example/Source".into(),
+            name: "holder".into(),
+            descriptor: "()Lnet/minecraft/core/Holder;".into(),
+        });
+        let unknown = super::super::retrying(env, |s, env| {
+            s.encode_value(env, unknown.clone(), "Lnet/minecraft/core/Holder;")
+        })
+        .map_err(|fail| format!("{fail:?}"))?;
+        let plain = set(env, 8, 9, "plain")?;
+        let null = set(env, 8, 9, "null")?;
+        let subclass = set(env, 8, 9, "subclass")?;
+        let none = JObject::null();
+        for (what, holder, states) in [
+            ("null holder", &none, &plain),
+            ("counted holder", &unknown, &plain),
+            ("not a holder", &plain, &plain),
+            ("null set", &first, &none),
+            ("null state", &first, &null),
+            ("set subclass", &first, &subclass),
+            // The last refusal left the map unknown.
+            ("exposed map", &first, &plain),
+        ] {
+            let before = count(REGISTER);
+            let refused = register(env, holder, states).unwrap_err();
+            assert!(refused.contains("registerBlockStates"), "{what}: {refused}");
+            assert_eq!(count(REGISTER), before + 1, "{what}");
+            assert_eq!((entries(), count(UNDELIVERED)), (6, 4), "{what}");
+            assert_eq!(read_counts(env, 0), [1, 1], "{what}");
+            // Each row but the last starts from a map that is known.
+            assert!(exposed(Some(what == "set subclass")), "{what}");
+        }
+        // A selection that is not known yet.
+        exposed(Some(false));
+        let mixins = |mixins| with(|state| state.backend.host().install_game_mixins(mixins));
+        mixins(horizon_native_java::GameMixins::Pending);
+        assert_eq!(read_counts(env, 0), [1, 1]);
+        assert!(!exposed(None));
+        assert!(register(env, &first, &plain).is_err());
+        assert_eq!(entries(), 6);
+        mixins(horizon_native_java::GameMixins::Absent);
+        exposed(Some(false));
+        holds(env, 0, 3, &first)?;
+
+        // The game's own private method, called without the invoker, stays counted.
+        let direct = env.call_static_method(
+            "net/minecraft/world/entity/ai/village/poi/PoiTypes",
+            "registerBlockStates",
+            "(Lnet/minecraft/core/Holder;Ljava/util/Set;)V",
+            &[JValue::Object(&first), JValue::Object(&plain)],
+        );
+        if direct.is_err() {
+            let _ = crate::java_error(env);
+        }
+        assert!(exposed(None));
+        assert_eq!(read_counts(env, 0), [1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_members_that_write_or_hand_out_the_poi_map_expose_it() {
+        let member = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: "()V".into(),
+        };
+        let poi_types = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+        for name in [
+            "TYPE_BY_STATE",
+            "register",
+            "registerBlockStates",
+            "bootstrap",
+        ] {
+            assert!(super::super::poi_types::exposes(&member(poi_types, name)));
+            assert!(!super::super::poi_types::exposes(&member(
+                "demo/PoiTypes",
+                name
+            )));
+        }
+        for name in ["forState", "hasPoi", "getBlockStates", "ARMORER"] {
+            assert!(!super::super::poi_types::exposes(&member(poi_types, name)));
+        }
+    }
+
     #[test]
     #[ignore = "requires pinned Fabric DECAF_MODMETA_SHIMS and DECAF_SCAN_LIBS_CP"]
     fn verified_custom_property_factory_graph() {
@@ -1905,6 +2145,8 @@ mod tests {
             assert_eq!(block_states_counts(env, large.as_ref().unwrap()), 0);
             assert_eq!(block_states_counts(env, &JObject::null()), 1);
             assert_eq!(block_states_counts(env, &own_getter), 1);
+            let block_object = large.as_ref().unwrap();
+            poi_state_writes(env, block_object)?;
             with(|state| {
                 state
                     .backend

@@ -152,6 +152,35 @@ fn entity_refusals_json(refusals: Option<bridge::entity_refusals::Refusals>) -> 
     })
 }
 
+/// The report's `fabric_entity_build_refusals`: the same for `EntityType$Builder.build`. A row's
+/// `blockers` is an index into `blocker_sets`. Null when nothing recorded.
+fn entity_builds_json(refusals: Option<&bridge::entity_refusals::Refusals>) -> serde_json::Value {
+    let Some(refusals) = refusals else {
+        return serde_json::Value::Null;
+    };
+    let builds = &refusals.builds;
+    json!({
+        "refused": builds.refused,
+        "rows": builds.rows.iter().map(|row| json!({
+            "seq": row.seq,
+            "slot": row.slot,
+            "member": row.member,
+            "check": row.check,
+            "owner": row.owner,
+            "blockers": row.blockers,
+            "call": row.call,
+            "unchecked": row.unchecked,
+        })).collect::<Vec<_>>(),
+        "blocker_sets": builds.sets.iter().map(|set| set.iter().map(|blocker| json!({
+            "owner": blocker.owner,
+            "checks": blocker.checks,
+            "mixins": blocker.mixins.as_ref().map(|(names, _)| names),
+            "exact": blocker.mixins.as_ref().is_some_and(|(_, exact)| *exact),
+        })).collect::<Vec<_>>()).collect::<Vec<_>>(),
+        "rows_kept": bridge::entity_refusals::ROWS,
+    })
+}
+
 /// Name the slot of both `--fabric-epoch-ladder` diagnostics.
 fn diagnostic_slot(label: &str) {
     crate::runtime::epoch_ladder::slot(label);
@@ -830,11 +859,11 @@ pub(crate) fn run<'vm>(
             if args.fabric_config.epoch_ladder {
                 report["fabric_epoch_ladder"] =
                     epoch_ladder_json(crate::runtime::epoch_ladder::take());
-                report["fabric_entity_factory_refusals"] = entity_refusals_json(
-                    bridge::try_with(|s| s.entity_refusals.take())
-                        .ok()
-                        .flatten(),
-                );
+                let refusals = bridge::try_with(|s| s.entity_refusals.take())
+                    .ok()
+                    .flatten();
+                report["fabric_entity_build_refusals"] = entity_builds_json(refusals.as_ref());
+                report["fabric_entity_factory_refusals"] = entity_refusals_json(refusals);
             }
             if args.fabric_config.game_effects.is_some() {
                 report["game_file_selection_sha256"] =

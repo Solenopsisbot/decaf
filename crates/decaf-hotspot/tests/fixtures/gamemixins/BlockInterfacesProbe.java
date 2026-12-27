@@ -28,9 +28,11 @@ public final class BlockInterfacesProbe {
         check(true, VARIANT, "SnowLayerBlock");
         check(false, VARIANT, "CraftingTableBlock");
         check(false, VARIANT, "Block");
+        check(false, VARIANT, "LeafLitterBlock");
         // Which block it is isn't known, so it may be the snow. Nor are a missing class's parents.
         check(true, VARIANT, null);
         check(true, VARIANT, "Absent");
+        check(true, VARIANT, "PartlyReadBlock");
         check(false, "demo/Other", null);
         String row = GameMixins.unwovenBlock(VARIANT, BLOCKS + "SnowLayerBlock");
         if (!row.equals("unwoven game interface: mod=demo mixin=demo.VariantMixin"
@@ -41,6 +43,11 @@ public final class BlockInterfacesProbe {
         // interface may be any unknown block's.
         install("net.minecraft.world.level.block.state.BlockBehaviour");
         check(true, VARIANT, "CraftingTableBlock");
+        for (String above : List.of("VegetationBlock", "SegmentableBlock")) {
+            install("net.minecraft.world.level.block." + above);
+            check(true, VARIANT, "LeafLitterBlock");
+            check(false, VARIANT, "CraftingTableBlock");
+        }
         install("net.minecraft.world.entity.Entity");
         check(false, VARIANT, "CraftingTableBlock");
         check(false, VARIANT, null);

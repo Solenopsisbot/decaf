@@ -143,6 +143,7 @@ public final class PolicyProbe {
         for (String control : new String[] {"java/io/InputStream", "java/io/OutputStream",
                 "java/io/Reader", "java/io/Writer", "java/io/ByteArrayInputStream",
                 "java/io/ByteArrayOutputStream", "java/io/StringReader", "java/io/StringWriter",
+                "java/io/PushbackInputStream",
                 "java/io/BufferedReader", "java/io/BufferedWriter", "java/io/PrintStream",
                 "java/io/PrintWriter", "java/nio/Buffer", "java/nio/ByteBuffer", "java/nio/CharBuffer",
                 "java/nio/ByteOrder"}) {

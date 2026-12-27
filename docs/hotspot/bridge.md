@@ -501,11 +501,33 @@ For a verified block whose class inherits `getStateDefinition()`, the parent's o
 Guava makes that copy from the definition's one list (below): the same state
 objects, in the game's order, and a new set for each call, as in the game. A
 vanilla block, an unverified one, one with its own getter, and `null` keep the
-count. `game_method_exact` gates the method. Lithium 0.26.5's `PoiTypesMixin` is
+count. For the private static method, the caller's access widener must specify
+`accessible` for exactly that descriptor. This lets the mod call the bridged
+method. Without the access change, the call site itself counts.
+`game_method_exact` gates the method. Lithium 0.26.5's `PoiTypesMixin` is
 let past it by its SHA-256: its one body, a static initializer, replaces the map
-`TYPE_BY_STATE`, which this method never reads. That map and
-`registerBlockStates` stay counted, so VillagersPlus's later
-`TYPE_BY_STATE.put` is not answered.
+`TYPE_BY_STATE`, which this method never reads. That map stays counted, so
+VillagersPlus's later `TYPE_BY_STATE.put` is not answered.
+
+`PoiTypes.registerBlockStates(holder, states)`, when a static `@Invoker` calls it
+(Balm under Waystones), keeps its writes. 26.3 puts each state in `TYPE_BY_STATE`
+and throws `IllegalStateException` when `put` returns a holder. So a duplicate's
+holder is already replaced, the states before it stay written, and those after it
+are not. The set must pass the checks of `new PoiType` above and the holder must
+not be a counted placeholder. Every Mixin on `PoiTypes` must be a class file read
+whole (`READ_WHOLE` in `poi_states.rs`: Lithium's, Lootr's, Friends and Foes' two
+and Balm's). Otherwise the call is counted and refused.
+- The entries are not the map. `forState` and `hasPoi` answer only a state with an
+  entry, and only in a launch with no game Mixins. A miss stays counted.
+- After any routed read of `TYPE_BY_STATE`, or any call of `register`,
+  `registerBlockStates` or `bootstrap` that this rule does not answer, the map may hold
+  unseen states. No entry answers or is added from then on.
+- Sunrise gets no point of interest map. Each call that wrote a state counts
+  `decaf/PoiTypes#<states not delivered>()V`.
+- The duplicate's message prints the state. `StateHolder.toString` is still
+  counted, so the call ends in that refusal, not in the `IllegalStateException`.
+- A refused `putstatic` of `TYPE_BY_STATE` is not seen. Nor is a write by a mod
+  whose entrypoint failed earlier.
 
 `StateDefinition.getPossibleStates()` on a verified definition answers its one
 `ImmutableList`, as the 26.3 method returns its `states` field. The states are

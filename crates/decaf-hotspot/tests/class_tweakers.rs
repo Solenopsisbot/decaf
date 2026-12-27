@@ -1130,7 +1130,7 @@ fn an_unreadable_class_tweaker_is_refused() {
 /// The runtime, a full shim surface with vanilla access, and the widened compile-time API.
 fn build_surface(work: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut sources: Vec<PathBuf> = walk(&root.join("java"))
+    let mut sources: Vec<PathBuf> = walk(&root.join("java/decaf/rt"))
         .into_iter()
         .filter(|p| {
             let text = p.to_string_lossy();
@@ -1761,4 +1761,120 @@ fn protected_boolean_constructor_keeps_its_route() {
         assert_eq!(report["verdict"], "refused", "{report}");
         assert_eq!(report["unknown_host_call_count"], 0, "{report}");
     }
+}
+
+/// VillagersPlus's `PoiTypes.getBlockStates` row makes that one private static method public on
+/// the launch surface, so its calls enter the bridge's route. A method reference shows it: a
+/// site the planner counts cannot be a handle, and refuses. Its overload, its neighbour and the
+/// same method of another class keep the planner's answer with a row of their own.
+#[test]
+fn poi_block_states_open_alone_on_the_launch_surface() {
+    const POI: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
+    const OTHER: &str = "net/minecraft/fixture/OtherPoiTypes";
+    const DESC: &str = "(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;";
+    const OVERLOAD: &str = "(Lnet/minecraft/world/level/block/Block;I)Ljava/util/Set;";
+    let s = surface();
+    let cp = "runtime:shims/shims.jar";
+    let launch = |name: &str, body: &str, row: Option<(&str, &str, &str)>, cp: &str| {
+        let tweaker = row.map(|(owner, method, desc)| {
+            write(
+                &s.dir.join(format!("{name}.ct")),
+                &format!("accessWidener v2 official\naccessible method {owner} {method} {desc}\n"),
+            )
+        });
+        let jar = mod_jar(s, name, body, tweaker);
+        let mut cmd = command_with_cp(s, &jar, cp);
+        cmd.env_remove("DECAF_ARCHIVE_MODE");
+        run_report(cmd)
+    };
+    let refused = |report: &Value, member: &str| {
+        let reason = format!("class tweaker method {member}");
+        assert!(
+            report["failed"][0].as_str().unwrap().contains(&reason),
+            "{report}"
+        );
+        assert_eq!(report["verdict"], "refused", "{report}");
+        assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+    };
+    let states = Some((POI, "getBlockStates", DESC));
+    let reference = |owner: &str, method: &str| {
+        format!(
+            "java.util.function.Function<net.minecraft.world.level.block.Block, Object> f = {}::{method}; f.apply(null);",
+            owner.replace('/', ".")
+        )
+    };
+
+    // The fixture is not the pinned surface, so the route itself counts both calls.
+    let opened = launch(
+        "poi_open",
+        r#"
+        java.util.function.Function<net.minecraft.world.level.block.Block, Object> f =
+            net.minecraft.world.entity.ai.village.poi.PoiTypes::getBlockStates;
+        f.apply(null);
+        net.minecraft.world.entity.ai.village.poi.PoiTypes.getBlockStates(null);
+        try {
+            net.minecraft.world.entity.ai.village.poi.PoiTypes.getBlockStates(null, 0);
+            throw new AssertionError("opened the overload");
+        } catch (IllegalAccessError expected) {}
+        try {
+            net.minecraft.world.entity.ai.village.poi.PoiTypes.otherStates(null);
+            throw new AssertionError("opened its neighbour");
+        } catch (IllegalAccessError expected) {}
+        "#,
+        states,
+        cp,
+    );
+    assert_eq!(opened["failed"], serde_json::json!([]), "{opened}");
+    assert_eq!(opened["bridge_refusals"], serde_json::json!([]), "{opened}");
+    assert_eq!(
+        opened["unknown_host_calls"],
+        serde_json::json!([[format!("{POI}#getBlockStates{DESC}"), 2]]),
+        "{opened}"
+    );
+
+    // Without the row, the call fails as on Fabric and counts nothing.
+    let bare = launch(
+        "poi_bare",
+        "net.minecraft.world.entity.ai.village.poi.PoiTypes.getBlockStates(null);",
+        None,
+        cp,
+    );
+    assert!(
+        bare["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("IllegalAccessError"),
+        "{bare}"
+    );
+    assert_eq!(bare["unknown_host_call_count"], 0, "{bare}");
+
+    // A shim class served from outside the indexed jar is never opened.
+    let shadow = launch(
+        "poi_shadow",
+        &reference(POI, "getBlockStates"),
+        states,
+        "game:runtime:shims/shims.jar",
+    );
+    refused(&shadow, &format!("{POI}#getBlockStates{DESC}"));
+
+    // Exact rows for anything else plan as before.
+    for (name, owner, method) in [
+        ("poi_neighbour", POI, "otherStates"),
+        ("poi_elsewhere", OTHER, "getBlockStates"),
+    ] {
+        let report = launch(
+            name,
+            &reference(owner, method),
+            Some((owner, method, DESC)),
+            cp,
+        );
+        refused(&report, &format!("{owner}#{method}{DESC}"));
+    }
+    let overload = launch(
+        "poi_overload",
+        "java.util.function.BiFunction<net.minecraft.world.level.block.Block, Integer, Object> f = net.minecraft.world.entity.ai.village.poi.PoiTypes::getBlockStates; f.apply(null, 0);",
+        Some((POI, "getBlockStates", OVERLOAD)),
+        cp,
+    );
+    refused(&overload, &format!("{POI}#getBlockStates{OVERLOAD}"));
 }

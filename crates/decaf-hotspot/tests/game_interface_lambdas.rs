@@ -124,6 +124,20 @@ const BLOCKS: &[(&str, &str)] = &[
         "level.block",
         "public class CraftingTableBlock extends Block {}",
     ),
+    (
+        "level.block",
+        "public abstract class VegetationBlock extends Block {}",
+    ),
+    ("level.block", "public interface SegmentableBlock {}"),
+    (
+        "level.block",
+        "public class LeafLitterBlock extends VegetationBlock implements SegmentableBlock {}",
+    ),
+    ("level.block", "public interface UnreadBlock {}"),
+    (
+        "level.block",
+        "public class PartlyReadBlock extends Block implements UnreadBlock {}",
+    ),
     ("entity", "public class Entity {}"),
 ];
 
@@ -158,6 +172,8 @@ fn an_added_interface_is_checked_against_the_named_blocks_class() {
         javac.arg(file);
     }
     assert!(javac.status().unwrap().success());
+    // `PartlyReadBlock`'s parents are then known only in part.
+    fs::remove_file(classes.join("net/minecraft/world/level/block/UnreadBlock.class")).unwrap();
     let out = Command::new("java")
         .arg("-cp")
         .arg(&classes)

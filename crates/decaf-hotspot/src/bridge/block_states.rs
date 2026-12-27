@@ -342,8 +342,9 @@ impl State {
         Ok(())
     }
 
-    /// Include intermediate vanilla classes, even when the constructor
-    /// reference is to a more specific base. No mod methods run here.
+    /// Inspect the receiver too. A leaf can call registerDefaultState after
+    /// construction even when every superclass uses it only in a constructor.
+    /// Class.getName does not dispatch to the mod.
     pub(super) fn constructor_hooks(
         &mut self,
         env: &mut JNIEnv,
@@ -352,9 +353,7 @@ impl State {
     ) -> Result<BlockHooks, Fail> {
         let mut bases = Vec::new();
         let mut class = env.get_object_class(recv)?;
-        while let Some(parent) = env.get_superclass(&class)? {
-            env.delete_local_ref(class)?;
-            class = parent;
+        loop {
             let name = JString::from(
                 env.call_method(&class, "getName", "()Ljava/lang/String;", &[])?
                     .l()?,
@@ -365,6 +364,11 @@ impl State {
                 break;
             }
             bases.push(internal);
+            let Some(parent) = env.get_superclass(&class)? else {
+                break;
+            };
+            env.delete_local_ref(class)?;
+            class = parent;
         }
         env.delete_local_ref(class)?;
         let hooks = self

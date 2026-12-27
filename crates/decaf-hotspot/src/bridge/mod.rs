@@ -516,6 +516,8 @@ pub struct Backend {
     /// Java-created builder identities admitted at the constructor's own linkage.
     /// No Java references are retained here. Releasing a handle removes its key.
     raw_component_builders: HashSet<String>,
+    /// `PoiTypes`' map may hold states `poi_types.rs` has no entry for. Never cleared.
+    poi_map_exposed: bool,
     /// The shim classes, to tell an object the JVM allocated from one.
     facts: Arc<Facts>,
 }
@@ -2383,6 +2385,7 @@ impl State {
             neoforge_jar: None,
             host_only: std::env::var_os("DECAF_HOST_ONLY").is_some(),
             raw_component_builders: HashSet::new(),
+            poi_map_exposed: false,
             facts: Arc::clone(&facts),
         };
         // w1220 P5: this bridge marks the file root for a registration's own Fabric effects
@@ -7469,6 +7472,11 @@ impl State {
             && let Some(states) = self.poi_block_states(&route, &args)
         {
             return Ok(states);
+        }
+        if recv.is_null()
+            && let Some(answer) = self.poi_state_read(env, &route, raw_arguments, &args)?
+        {
+            return Ok(answer);
         }
         if let Some(answer) =
             self.block_answer(env, &route, receiver.as_ref(), raw_arguments, &args)?
@@ -12798,7 +12806,9 @@ extern "system" fn carrier_instance_of<'l>(
             }
             // The carrier is a plain `Block`, so `GameMixins.checkName` can't see that the block
             // it names has a class a selected Mixin adds the interface to.
-            if let Some((_, exact)) = hotspot_api::blocks::named_vanilla_block(&value) {
+            // Unknown when a selected Mixin on `Blocks` may have changed that class.
+            if let Some((id, exact)) = hotspot_api::blocks::named_vanilla_block(&value) {
+                let exact = exact.filter(|_| s.backend.host().game_block_class_exact(id));
                 let exact: JObject = match exact {
                     Some(class) => env.new_string(class)?.into(),
                     None => JObject::null(),
@@ -13102,6 +13112,7 @@ extern "system" fn count_and_refuse<'l>(
                 name: name.clone(),
                 descriptor: desc.clone(),
             };
+            s.backend.note_poi_map_exposed(&member);
             s.backend
                 .session()
                 .enter()
@@ -13858,6 +13869,11 @@ fn register_on(env: &mut JNIEnv, class: &JClass) -> Result<(), String> {
             "countAndRefuse",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ldecaf/rt/Refused;",
             count_and_refuse as *mut std::ffi::c_void,
+        ),
+        native(
+            "recordPoiStates",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            poi_types::record_states as *mut std::ffi::c_void,
         ),
         native(
             "allocateExactDfuShim",

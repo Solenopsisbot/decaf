@@ -5056,6 +5056,138 @@ class Pool {{
     }
 }
 
+/// `--fabric-epoch-ladder` names the check that refused `build` and every other class it could
+/// not get past, apart from the factory report. The launch is otherwise the one without the flag.
+#[test]
+#[ignore = "requires pinned Fabric runtime and release shims"]
+fn entity_probe_build_refusals_name_every_blocker() {
+    const TYPE: &str = "net/minecraft/world/entity/EntityType";
+    const IDENTIFIER: &str = "net/minecraft/resources/Identifier";
+    let inputs = inputs();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let classes = root.join("classes");
+    let probe = write(
+        &root.join("fx/Probe.java"),
+        r#"package fx;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.*;
+import net.minecraft.world.entity.*;
+public class Probe {
+    static void build(boolean late) {
+        var id = Identifier.fromNamespaceAndPath("entityprobe", "one");
+        var key = ResourceKey.create(Registries.ENTITY_TYPE, id);
+        var builder = EntityType.Builder.createNothing(MobCategory.MISC);
+        if (late) org.spongepowered.asm.mixin.Mixins.addConfiguration("late.json");
+        var type = builder.build(key);
+        net.minecraft.core.Registry.register(
+                net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE, id, type);
+    }
+    public static void now() { build(false); }
+    public static void late() { build(true); }
+}"#,
+    );
+    let mixins = write(
+        &root.join("fx/mixin/Type.java"),
+        r#"package fx.mixin;
+import org.spongepowered.asm.mixin.*;
+@Mixin(net.minecraft.world.entity.EntityType.class)
+public class Type { public double twice(double value) { return value * 2; } }
+@Mixin(net.minecraft.resources.Identifier.class)
+class Name { public double twice(double value) { return value * 2; } }"#,
+    );
+    javac(&inputs.cp, &[probe, mixins], &classes);
+    let run = |entry: &str, mixins: &[&str], flags: &[&str]| {
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in walk(&classes) {
+            let name = entry.strip_prefix(&classes).unwrap().to_str().unwrap();
+            files.push((name.into(), fs::read(&entry).unwrap()));
+        }
+        let meta = json!({
+            "schemaVersion": 1, "id": "entityprobe", "version": "1",
+            "entrypoints": {"main": [entry]}, "mixins": ["probe.json"]
+        });
+        files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+        for (name, package, listed) in [
+            ("probe.json", "fx.mixin", mixins),
+            ("late.json", "fx.late", &[]),
+        ] {
+            let config = json!({
+                "required": true, "package": package, "compatibilityLevel": "JAVA_21",
+                "mixins": listed
+            });
+            files.push((name.into(), config.to_string().into_bytes()));
+        }
+        let jar = root.join("probe.jar");
+        fs::write(&jar, zip(files)).unwrap();
+        run_entity_probe_flags(&inputs, root, &jar, "fabric", None, flags)
+    };
+    // The blocked classes in check order, with the one Mixin on each. The first refused.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 5] = [
+        ("fx.Probe::now", &[], &[]),
+        ("fx.Probe::now", &["Type"], &[(TYPE, "fx/mixin/Type")]),
+        ("fx.Probe::now", &["Name"], &[(IDENTIFIER, "fx/mixin/Name")]),
+        (
+            "fx.Probe::now",
+            &["Name", "Type"],
+            &[(TYPE, "fx/mixin/Type"), (IDENTIFIER, "fx/mixin/Name")],
+        ),
+        ("fx.Probe::late", &[], &[]),
+    ];
+    for (entry, mixins, blocked) in cases {
+        let plain = run(entry, mixins, &[]);
+        let r = run(entry, mixins, &["--fabric-epoch-ladder"]);
+        assert!(plain.get("fabric_entity_build_refusals").is_none());
+        for field in [
+            "verdict",
+            "failed",
+            "entrypoint_results",
+            "registrations",
+            "unknown_host_calls",
+            "unknown_host_call_count",
+            "bridge_poisoned",
+        ] {
+            assert_eq!(plain[field], r[field], "{mixins:?} {field}");
+        }
+        assert_eq!(r["fabric_entity_factory_refusals"]["refused"], 0, "{r}");
+        let builds = &r["fabric_entity_build_refusals"];
+        let late = entry.ends_with("late");
+        if blocked.is_empty() && !late {
+            assert_eq!(builds["refused"], 0, "{r}");
+            assert_eq!(builds["blocker_sets"], json!([]), "{r}");
+            assert_eq!(r["verdict"], "ran-clean", "{r}");
+            continue;
+        }
+        assert_eq!(builds["refused"], 1, "{r}");
+        let row = &builds["rows"][0];
+        assert_eq!(row["blockers"], 0, "{r}");
+        assert_eq!(row["call"], json!([]), "{r}");
+        let set = &builds["blocker_sets"][0];
+        if late {
+            let check = row["check"].as_str().unwrap();
+            assert!(check.starts_with("selection_"), "{r}");
+            assert_eq!(row["owner"], Value::Null, "{r}");
+            assert_eq!(set[0]["checks"], json!([check]), "{r}");
+            assert_eq!(row["unchecked"][0], "builder_owner", "{r}");
+            continue;
+        }
+        assert_eq!(row["check"], "mixin_targeted", "{r}");
+        assert_eq!(row["owner"], blocked[0].0, "{r}");
+        assert_eq!(row["unchecked"], json!([]), "{r}");
+        let expected: Vec<_> = blocked
+            .iter()
+            .map(|(owner, mixin)| {
+                json!({
+                    "owner": owner, "checks": ["mixin_targeted", "host_selection_hooked"],
+                    "mixins": [mixin], "exact": true
+                })
+            })
+            .collect();
+        assert_eq!(set, &json!(expected), "{r}");
+    }
+}
+
 #[test]
 #[ignore = "requires pinned Fabric runtime and release shims"]
 fn entity_probe_default_interface_initializer_on_companion_counts() {
@@ -6324,13 +6456,95 @@ public class Calls {
     }
 }
 
-/// Balm 26.3.0.4's original `PoiTypesAccessor`, which Waystones reaches when it registers its
-/// point of interest.
+/// VillagersPlus's access widener row opens the release shim's private `getBlockStates` before
+/// the class is defined, so a call reaches the bridge's route. The method reference would refuse
+/// at a site the planner counts. `null` has no states, so the route counts both calls.
 #[test]
-#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
-fn balm_poi_invoker_refuses_at_the_call() {
-    let mut i = inputs();
+#[ignore = "requires Fabric API, runtime and release shims"]
+fn poi_block_states_row_opens_the_release_shim() {
+    const STATES: &str = "net/minecraft/world/entity/ai/village/poi/PoiTypes#getBlockStates(Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;";
+    let i = inputs();
     let w = tempfile::tempdir().unwrap();
+    // javac needs the method public, as Loom's widened jar has it.
+    let stub = w.path().join("stub");
+    javac(
+        &i.cp,
+        &[write(
+            &w.path().join("stub-src/PoiTypes.java"),
+            r#"package net.minecraft.world.entity.ai.village.poi;
+public class PoiTypes {
+    public static java.util.Set<?> getBlockStates(net.minecraft.world.level.block.Block block) { return null; }
+}"#,
+        )],
+        &stub,
+    );
+    let classes = w.path().join("classes");
+    javac(
+        &format!("{}:{}", stub.display(), i.cp),
+        &[write(
+            &w.path().join("src/fx/Poi.java"),
+            r#"package fx;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
+import net.minecraft.world.level.block.Block;
+public class Poi {
+    public static void run() {
+        java.util.function.Function<Block, Object> states = PoiTypes::getBlockStates;
+        states.apply(null);
+        PoiTypes.getBlockStates(null);
+    }
+}"#,
+        )],
+        &classes,
+    );
+    let mut metadata = json!({"schemaVersion":1, "id":"poistates", "version":"1",
+        "entrypoints":{"main":["fx.Poi::run"]}});
+    for widened in [true, false] {
+        if widened {
+            metadata["accessWidener"] = json!("poi.accesswidener");
+        } else {
+            metadata.as_object_mut().unwrap().remove("accessWidener");
+        }
+        let jar = w.path().join(format!("poi-{widened}.jar"));
+        fs::write(
+            &jar,
+            zip(vec![
+                ("fabric.mod.json".to_owned(), metadata.to_string().into_bytes()),
+                (
+                    "poi.accesswidener".to_owned(),
+                    b"accessWidener v2 official\naccessible method net/minecraft/world/entity/ai/village/poi/PoiTypes getBlockStates (Lnet/minecraft/world/level/block/Block;)Ljava/util/Set;\n".to_vec(),
+                ),
+                (
+                    "fx/Poi.class".to_owned(),
+                    fs::read(classes.join("fx/Poi.class")).unwrap(),
+                ),
+            ]),
+        )
+        .unwrap();
+        let r = server_report(&i, w.path(), &[&jar]);
+        let calls: u64 = r["unknown_host_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row[0] == STATES)
+            .map(|row| row[1].as_u64().unwrap())
+            .sum();
+        let failed = r["failed"].as_array().unwrap();
+        if widened {
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(calls, 2, "{}", r["unknown_host_calls"]);
+        } else {
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(
+                failed[0].as_str().unwrap().contains("IllegalAccessError"),
+                "{failed:?}"
+            );
+            assert_eq!(calls, 0, "{}", r["unknown_host_calls"]);
+        }
+    }
+}
+
+/// A jar with Balm 26.3.0.4's original `PoiTypesAccessor` alone.
+fn balm_poi_accessor(work: &Path) -> PathBuf {
     let dir = PathBuf::from(std::env::var_os("DECAF_CLIENT_MODS").unwrap());
     let name = "net/blay09/mods/balm/fabric/internal/mixin/PoiTypesAccessor.class";
     let mut bytes = Vec::new();
@@ -6341,7 +6555,7 @@ fn balm_poi_invoker_refuses_at_the_call() {
         .read_to_end(&mut bytes)
         .unwrap();
     let config = "balm.fabric.mixins.json";
-    let balm = w.path().join("balm.jar");
+    let balm = work.join("balm.jar");
     fs::write(
         &balm,
         zip(vec![
@@ -6362,6 +6576,17 @@ fn balm_poi_invoker_refuses_at_the_call() {
         ]),
     )
     .unwrap();
+    balm
+}
+
+/// Balm 26.3.0.4's original `PoiTypesAccessor`, which Waystones reaches when it registers its
+/// point of interest.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn balm_poi_invoker_refuses_at_the_call() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let balm = balm_poi_accessor(w.path());
     let runtime = i.cp.clone();
     i.cp.push_str(&format!(":{}", balm.display()));
     let probe = fixture_mod(
@@ -6390,4 +6615,96 @@ public class Access {
         r["failed"]
     );
     assert_eq!(poi_calls(&r), 1, "{}", r["unknown_host_calls"]);
+}
+
+/// The same accessor with states of the mod's own block, as Balm's registrar passes them. The
+/// call returns, and what the live world does not get is counted under its own key.
+/// The separate duplicate probe reaches the unsupported text needed for the exception.
+/// Even a caught refusal must be reported as a failure of that entrypoint.
+#[test]
+#[ignore = "requires DECAF_CLIENT_MODS, Fabric API, runtime and release shims"]
+fn balm_poi_invoker_records_a_mods_own_states() {
+    let mut i = inputs();
+    let w = tempfile::tempdir().unwrap();
+    let balm = balm_poi_accessor(w.path());
+    let runtime = i.cp.clone();
+    i.cp.push_str(&format!(":{}", balm.display()));
+    let probe = fixture_mod(
+        w.path(),
+        &i,
+        "poiprobe",
+        None,
+        Some((
+            "fx/Access.java",
+            r#"package fx;
+import java.util.Set;
+import net.blay09.mods.balm.fabric.internal.mixin.PoiTypesAccessor;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.entity.ai.village.poi.PoiType;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.StateDefinition;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+public class Access {
+    static final class Stone extends Block {
+        Stone(BlockBehaviour.Properties properties) { super(properties); }
+        @Override protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
+            builder.add(BlockStateProperties.LIT);
+        }
+    }
+    static final class Held extends Holder.Reference<PoiType> {
+        Held() { super(Type.STAND_ALONE, null, null, null); }
+    }
+    static Set<BlockState> stone(String name) {
+        var key = ResourceKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("poiprobe", name));
+        var block = new Stone(BlockBehaviour.Properties.of().setId(key));
+        return new PoiType(Set.copyOf(block.getStateDefinition().getPossibleStates()), 1, 1).matchingStates();
+    }
+    public static void states() {
+        PoiTypesAccessor.callRegisterBlockStates(new Held(), stone("first"));
+        PoiTypesAccessor.callRegisterBlockStates(new Held(), stone("second"));
+    }
+    public static void twice() {
+        var states = stone("third");
+        PoiTypesAccessor.callRegisterBlockStates(new Held(), states);
+        for (int again = 0; again < 2; again++) {
+            boolean threw = false;
+            try {
+                PoiTypesAccessor.callRegisterBlockStates(new Held(), states);
+            } catch (Throwable duplicate) {
+                threw = true;
+            }
+            if (!threw) throw new AssertionError("a second type was accepted");
+        }
+    }
+}"#,
+        )),
+        json!({"main":["fx.Access::states", "fx.Access::twice"]}),
+    );
+    i.cp = runtime;
+    for r in [
+        server_report(&i, w.path(), &[&balm, &probe]),
+        client_report(&i, w.path(), &[&balm, &probe]),
+    ] {
+        assert_eq!(
+            r["failed"],
+            json!([
+                "main fx.Access: counted opaque result: net/minecraft/world/level/block/state/StateHolder#toString()Ljava/lang/String;"
+            ])
+        );
+        assert!(r["unknown_host_calls"].as_array().unwrap().contains(&json!(["net/minecraft/world/level/block/state/StateHolder#toString()Ljava/lang/String;", 2])),"{}", r["unknown_host_calls"]);
+        assert_eq!(poi_calls(&r), 0, "{}", r["unknown_host_calls"]);
+        assert!(
+            r["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["decaf/PoiTypes#<states not delivered>()V", 5])),
+            "{}",
+            r["unknown_host_calls"]
+        );
+    }
 }

@@ -756,7 +756,7 @@ fn the_guard_rewrites_and_can_be_measured_without() {
 /// and the compile-time API.
 fn build_surface(work: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut sources: Vec<PathBuf> = walk(&root.join("java"))
+    let mut sources: Vec<PathBuf> = walk(&root.join("java/decaf/rt"))
         .into_iter()
         .filter(|p| {
             let text = p.to_string_lossy();

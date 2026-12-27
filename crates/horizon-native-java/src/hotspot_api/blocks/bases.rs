@@ -12,6 +12,7 @@ pub(super) const DOOR: &str = "net/minecraft/world/level/block/DoorBlock";
 pub(super) const SHULKER: &str = "net/minecraft/world/level/block/ShulkerBoxBlock";
 pub(super) const STAINED_GLASS: &str = "net/minecraft/world/level/block/StainedGlassBlock";
 pub(super) const DOUBLE_PLANT: &str = "net/minecraft/world/level/block/DoublePlantBlock";
+const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
 const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
@@ -183,6 +184,32 @@ const BASES: &[Base] = &[
 
 pub(super) fn base(class: &str) -> Option<&'static Base> {
     BASES.iter().find(|b| b.class == class)
+}
+
+/// Classes verified against the 26.3 game jar. A scan of all 11,383
+/// classes found 149 callers of registerDefaultState, all constructors, and
+/// no method handles to it. Restrict this evidence to the reviewed vanilla
+/// bases and ancestors, including ones missing from vanilla_host_methods.
+/// The caller rules out jar replacements. Mixins are judged separately.
+pub(super) fn registers_only_in_constructors(class: &str) -> bool {
+    matches!(
+        class,
+        ENTITY_BASE
+            | HORIZONTAL
+            | CHEST
+            | STAINED_GLASS
+            | PIPE
+            | cross_collision::CLASS
+            | CHAIN
+            | DOOR
+            | SHULKER
+            | DOUBLE_PLANT
+            | VEGETATION
+            | FENCE
+            | ROTATED_PILLAR
+            | "net/minecraft/world/level/block/HalfTransparentBlock"
+            | "net/minecraft/world/level/block/TransparentBlock"
+    )
 }
 
 /// Static aliases of BlockStateProperties fields on these bases, each read

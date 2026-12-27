@@ -996,6 +996,33 @@ public final class FileProbe {
         return attempt(() -> bis.read()) + "," + attempt(() -> fis.read()) + "," + attempt(() -> bis.skip(100));
     }
 
+    /** A BOM reader can read ahead and then put back the non-BOM bytes. The underlying
+     * stream keeps its own cursor and is closed by the wrapper. */
+    public static String pushbackBytes() throws Exception {
+        Path path = Path.of("config/h6-pushback-input.txt");
+        Files.writeString(path, "abcd");
+        FileInputStream inner = new FileInputStream(path.toFile());
+        var stream = new java.io.PushbackInputStream(inner, 3);
+        byte[] header = new byte[3];
+        int n = stream.read(header, 0, 3);
+        stream.unread(header, 0, n);
+        String result = n + "," + stream.read() + "," + inner.read() + "," + stream.read()
+                + "," + stream.read() + "," + stream.read();
+        stream.close();
+        try {
+            stream.read();
+            return "read after close";
+        } catch (java.io.IOException closed) {
+            result += ",closed";
+        }
+        try {
+            new java.io.PushbackInputStream(new java.io.ByteArrayInputStream(header), 0);
+            return "zero size accepted";
+        } catch (IllegalArgumentException badSize) {
+            return result + ",bad size";
+        }
+    }
+
     /** R5-H5: two `InputStreamReader`s over one stream, through the JDK's own decoders. */
     public static String r6TwoReaders() throws Exception {
         Path p = Path.of("config/h6-fs-r6-h.txt");
