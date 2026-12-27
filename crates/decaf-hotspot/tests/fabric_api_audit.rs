@@ -3083,18 +3083,20 @@ fn mod_event_mod(inputs: &Inputs, work: &Path, mode: &str, plugin: Option<&str>)
 fn mod_event_invokers_are_the_factorys_own() {
     let inputs = inputs();
     for report in [client_report, server_report] {
-        let work = tempfile::tempdir().unwrap();
-        let jar = mod_event_mod(&inputs, work.path(), "Followed", None);
-        let r = report(&inputs, work.path(), &[&jar]);
-        let (failed, returned) = fixture_rows(&r, "fx.ModEventProbe$Followed");
-        assert_eq!(failed, Vec::<String>::new());
-        assert_eq!(returned, [true], "{}", r["failed"]);
-        for row in r["unknown_host_calls"].as_array().unwrap() {
-            let key = row[0].as_str().unwrap();
-            assert!(
-                !key.starts_with("net/fabricmc/fabric/api/event/Event"),
-                "{row}"
-            );
+        for mode in ["Followed", "FollowedEmpty"] {
+            let work = tempfile::tempdir().unwrap();
+            let jar = mod_event_mod(&inputs, work.path(), mode, None);
+            let r = report(&inputs, work.path(), &[&jar]);
+            let (failed, returned) = fixture_rows(&r, &format!("fx.ModEventProbe${mode}"));
+            assert_eq!(failed, Vec::<String>::new(), "{mode}");
+            assert_eq!(returned, [true], "{mode}: {}", r["failed"]);
+            for row in r["unknown_host_calls"].as_array().unwrap() {
+                let key = row[0].as_str().unwrap();
+                assert!(
+                    !key.starts_with("net/fabricmc/fabric/api/event/Event"),
+                    "{mode}: {row}"
+                );
+            }
         }
     }
 }
@@ -3106,10 +3108,16 @@ fn unsupported_mod_events_still_refuse_their_invoker() {
     let inputs = inputs();
     for (mode, plugin) in [
         ("Phase", None),
+        ("PhaseEmpty", None),
         ("Ordering", None),
         ("Foreign", None),
+        ("ForeignEmpty", None),
         (
             "Mixed",
+            Some("mixin net.fabricmc.fabric.impl.base.event.ArrayBackedEvent"),
+        ),
+        (
+            "MixedEmpty",
             Some("mixin net.fabricmc.fabric.impl.base.event.ArrayBackedEvent"),
         ),
     ] {
@@ -3133,6 +3141,138 @@ fn unsupported_mod_events_still_refuse_their_invoker() {
             r["bridge_refusals"]
         );
     }
+}
+
+/// The jar `ModEvents.adapt`'s pinned class comes from.
+const PUZZLES_JAR_SHA256: &str = "b62a832449faeddf8025813514c746104420cd6e7fd17ac758d190866039906b";
+const PUZZLES_FACTORY: &str = "fuzs/puzzleslib/fabric/api/event/v1/core/FabricEventFactory";
+
+/// The rewrite cache file holding `FabricEventFactory` as `ModClassLoader.find` keys a class
+/// whose bytes changed before the rewrite, and its inode. A launch that misses the entry stores
+/// it again in a new file.
+fn adapted_puzzles_cache(dir: &Path) -> Vec<(PathBuf, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let key = format!("{PUZZLES_FACTORY}.class\nmixin ");
+    walk(dir)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "jarcache"))
+        .filter(|path| {
+            fs::read(path)
+                .unwrap()
+                .windows(key.len())
+                .any(|bytes| bytes == key.as_bytes())
+        })
+        .map(|path| {
+            let inode = fs::metadata(&path).unwrap().ino();
+            (path, inode)
+        })
+        .collect()
+}
+
+/// Puzzles Lib's real factories and Proxy handlers, unmodified from the pinned jar, work on the
+/// mod loader's callbacks. Only `ModEvents.adapt` makes that possible, cold and from the rewrite
+/// cache. With other bytes the class is left alone, and its own Proxy call throws.
+#[test]
+#[ignore = "requires DECAF_PUZZLESLIB_JAR, Fabric API, runtime, release shims and real libraries"]
+fn client_puzzles_event_proxies_use_the_mod_loader() {
+    let mut inputs = inputs();
+    let puzzles = std::env::var("DECAF_PUZZLESLIB_JAR").expect("set DECAF_PUZZLESLIB_JAR");
+    let bytes = fs::read(&puzzles).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        PUZZLES_JAR_SHA256,
+        "{puzzles} is not Puzzles Lib 26.3.19, whose class ModEvents.adapt pins"
+    );
+    let work = tempfile::tempdir().unwrap();
+    let class = "fx.PuzzlesEventProbe";
+    let runtime = inputs.cp.clone();
+    inputs.cp.push_str(&format!(":{puzzles}"));
+    let jar = fixture_mod(
+        work.path(),
+        &inputs,
+        "puzzlesfixture",
+        None,
+        Some((
+            "fx/PuzzlesEventProbe.java",
+            include_str!("fixtures/PuzzlesEventProbe.java"),
+        )),
+        json!({"main":[class]}),
+    );
+    inputs.cp = runtime;
+
+    // The real classes the probe runs, beside it in one mod. The rest of the mod (its mixins and
+    // entrypoints) has no part in this.
+    let classes = work.path().join("classes");
+    let mut files: Vec<(String, Vec<u8>)> = walk(&classes)
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(&classes).unwrap().to_str().unwrap();
+            (name.to_owned(), fs::read(&path).unwrap())
+        })
+        .collect();
+    let meta = json!({
+        "schemaVersion": 1, "id": "puzzlesfixture", "version": "1",
+        "depends": {"fabric-api": "*"}, "entrypoints": {"main": [class]},
+    });
+    files.push(("fabric.mod.json".into(), meta.to_string().into_bytes()));
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let core = "fuzs/puzzleslib/common/api/event/v1/core";
+    let mut names = vec![
+        format!("{core}/EventResult.class"),
+        format!("{core}/EventResultHolder.class"),
+    ];
+    names.extend((1..=5).map(|n| format!("{PUZZLES_FACTORY}${n}.class")));
+    names.push(format!("{PUZZLES_FACTORY}.class"));
+    for name in names {
+        let mut bytes = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        files.push((name, bytes));
+    }
+    fs::write(&jar, zip(files.clone())).unwrap();
+
+    let cache = work.path().join("cache");
+    let opts = format!("-Ddecaf.rewrite.cache={}", cache.display());
+    let launch = || {
+        let r = client_report_with_options(&inputs, work.path(), &[&jar], Some(&opts));
+        let hits = r["scale"]["rewrite_cache_hits"].as_u64().unwrap();
+        (fixture_rows(&r, class), hits, r)
+    };
+    let ((failed, returned), hits, cold) = launch();
+    assert_eq!(failed, Vec::<String>::new(), "cold");
+    assert_eq!(returned, [true], "cold: {}", cold["failed"]);
+    assert_eq!(hits, 0, "cold");
+    let stored = adapted_puzzles_cache(&cache);
+    assert_eq!(stored.len(), 1, "adapted class not cached: {stored:?}");
+
+    let ((failed, returned), hits, warm) = launch();
+    assert_eq!(failed, Vec::<String>::new(), "warm");
+    assert_eq!(returned, [true], "warm: {}", warm["failed"]);
+    assert!(hits > 0, "warm");
+    assert_eq!(adapted_puzzles_cache(&cache), stored, "warm rewrote it");
+    assert_eq!(warm["unknown_host_calls"], cold["unknown_host_calls"]);
+
+    // Only the SourceFile name changes, so the code is the same but the digest is not.
+    let source = b"FabricEventFactory.java";
+    let factory = &mut files.last_mut().unwrap().1;
+    let at: Vec<usize> = (0..factory.len() - source.len())
+        .filter(|&at| factory[at..].starts_with(source))
+        .collect();
+    assert_eq!(at.len(), 1, "SourceFile: {at:?}");
+    factory[at[0]] = b'X';
+    fs::write(&jar, zip(files)).unwrap();
+    let ((failed, returned), _, other) = launch();
+    assert_eq!(returned, [false], "other bytes: {}", other["failed"]);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("java.lang.IllegalArgumentException")
+            && failed[0].contains("is not visible from class loader"),
+        "{failed:?}"
+    );
+    assert_eq!(adapted_puzzles_cache(&cache), stored, "other bytes adapted");
 }
 
 /// A lookup module with other bytes is not the proven one. The registration must refuse by

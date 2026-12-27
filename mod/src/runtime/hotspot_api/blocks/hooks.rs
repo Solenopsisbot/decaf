@@ -2607,6 +2607,7 @@ mod tests {
                 1,
             ),
             (super::super::bases::DOUBLE_PLANT, BLOCK_INIT.descriptor, 2),
+            (super::super::bases::VEGETATION, BLOCK_INIT.descriptor, 1),
         ] {
             let ctor = MethodRef {
                 owner: base.into(),

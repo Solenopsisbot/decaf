@@ -496,6 +496,15 @@ impl Plan {
             })
             .map_err(|e| format!("installing registry sync: {e:?}"))?;
         }
+        if crate::runtime::epoch_ladder::on() {
+            eprintln!(
+                "simple registry client candidate={} bootstrap_failures={} paths={} mixin_fields={}",
+                self.client_registry_sync.is_some(),
+                self.bootstrap_failures.len(),
+                self.paths.len(),
+                self.mixin_rows.len()
+            );
+        }
         if self.bootstrap_failures.is_empty()
             && let Some(path) = self.client_registry_sync.as_deref()
             && registry_sync_selected(path, &self.paths, &self.mixin_rows)
@@ -792,9 +801,17 @@ const CLIENT_SIMPLE_REGISTRY_PLANS: [&str; 4] = [
 /// Whether this client is the reviewed selection: every archive in class-path order, then
 /// [`root_plan`]. The count is checked first, so another pack hashes nothing.
 fn client_simple_registry_plan(paths: &[String], rows: &[String]) -> bool {
-    paths.len() == CLIENT_SIMPLE_REGISTRY_PATHS
-        && selection_plan(paths, rows)
-            .is_some_and(|plan| CLIENT_SIMPLE_REGISTRY_PLANS.contains(&plan.as_str()))
+    if paths.len() != CLIENT_SIMPLE_REGISTRY_PATHS {
+        return false;
+    }
+    let digest = selection_plan(paths, rows);
+    let reviewed = digest
+        .as_deref()
+        .is_some_and(|plan| CLIENT_SIMPLE_REGISTRY_PLANS.contains(&plan));
+    if crate::runtime::epoch_ladder::on() {
+        eprintln!("simple registry client plan={digest:?} reviewed={reviewed}");
+    }
+    reviewed
 }
 
 fn selection_plan(paths: &[String], rows: &[String]) -> Option<String> {

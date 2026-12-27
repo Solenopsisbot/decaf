@@ -5,6 +5,10 @@ use super::*;
 
 const TRANSFER: &str = "decaf/rt/fabric/TransferApi";
 const MOD_EVENTS: &str = "decaf/rt/fabric/ModEvents";
+const ARRAY_BACKED: &str =
+    "(Ljava/lang/Class;Ljava/util/function/Function;)Lnet/fabricmc/fabric/api/event/Event;";
+/// The overload with an invoker for an event without listeners.
+const ARRAY_BACKED_EMPTY: &str = "(Ljava/lang/Class;Ljava/lang/Object;Ljava/util/function/Function;)Lnet/fabricmc/fabric/api/event/Event;";
 const BLOCK_LOOKUP: &str = "net/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup";
 const ITEM_LOOKUP: &str = "net/fabricmc/fabric/api/lookup/v1/item/ItemApiLookup";
 const LOOKUP_MAP: &str = "net/fabricmc/fabric/api/lookup/v1/custom/ApiLookupMap";
@@ -65,6 +69,9 @@ pub(crate) enum Call<'l> {
     ModEvent {
         value: Value,
         component: JObject<'l>,
+        /// The three-argument overload's empty invoker, which may be null.
+        empty: Option<JObject<'l>>,
+        /// May be null with an empty invoker: Fabric first calls it for two listeners.
         factory: JObject<'l>,
     },
     /// A listener the host has already recorded for such an event.
@@ -117,16 +124,28 @@ impl<'l> Call<'l> {
             Self::ModEvent {
                 value,
                 component,
+                empty,
                 factory,
             } => {
-                let events = env
-                    .call_static_method(
+                let events = match &empty {
+                    None => env.call_static_method(
                         MOD_EVENTS,
                         "create",
                         "(Ljava/lang/Class;Ljava/util/function/Function;)Ljava/lang/Object;",
                         &[JValue::Object(&component), JValue::Object(&factory)],
-                    )?
-                    .l()?;
+                    )?,
+                    Some(empty) => env.call_static_method(
+                        MOD_EVENTS,
+                        "create",
+                        "(Ljava/lang/Class;Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;",
+                        &[
+                            JValue::Object(&component),
+                            JValue::Object(empty),
+                            JValue::Object(&factory),
+                        ],
+                    )?,
+                }
+                .l()?;
                 let event = retrying(env, |state, env| {
                     state.encode_value(env, value.clone(), "Lnet/fabricmc/fabric/api/event/Event;")
                 })?;
@@ -237,11 +256,14 @@ impl State {
             RouteKind::Static
                 if member.owner == "net/fabricmc/fabric/api/event/EventFactory"
                     && member.name == "createArrayBacked"
-                    && member.descriptor
-                        == "(Ljava/lang/Class;Ljava/util/function/Function;)Lnet/fabricmc/fabric/api/event/Event;"
+                    && matches!(
+                        member.descriptor.as_str(),
+                        ARRAY_BACKED | ARRAY_BACKED_EMPTY
+                    )
                     && self.supports_transfer_api() =>
             {
-                let args = arguments(env, args, 2)?;
+                let with_empty = member.descriptor == ARRAY_BACKED_EMPTY;
+                let args = arguments(env, args, if with_empty { 3 } else { 2 })?;
                 let ty = env.get_object_array_element(args, 0)?;
                 let mut has_type = |owner: &str, name: &str| -> Result<bool, Fail> {
                     Ok(env
@@ -253,20 +275,26 @@ impl State {
                         )?
                         .z()?)
                 };
-                let combined = has_type(TRANSFER, "combinedType")?;
+                let combined = !with_empty && has_type(TRANSFER, "combinedType")?;
                 if !combined && !has_type(MOD_EVENTS, "component")? {
                     return Ok(None);
                 }
                 if !recv.is_null() {
                     return Err(Fail::Refuse("static combined event with receiver".into()));
                 }
-                let factory = env.get_object_array_element(args, 1)?;
+                let empty = if with_empty {
+                    Some(env.get_object_array_element(args, 1)?)
+                } else {
+                    None
+                };
+                let factory = env.get_object_array_element(args, if with_empty { 2 } else { 1 })?;
                 let decoded = self.args(env, args, &route.params, None)?;
                 Door::Host.refuse_placeholder_arguments(&decoded)?;
                 if factory.is_null() {
-                    return Err(Fail::Refuse("null combined event factory".into()));
-                }
-                if !self.is_instance_of(env, &factory, "java/util/function/Function")? {
+                    if !with_empty {
+                        return Err(Fail::Refuse("null combined event factory".into()));
+                    }
+                } else if !self.is_instance_of(env, &factory, "java/util/function/Function")? {
                     return Err(Fail::Refuse("wrong combined event factory".into()));
                 }
                 let value = self.backend.dispatch(route, None, &decoded, &[])?;
@@ -283,6 +311,7 @@ impl State {
                     Call::ModEvent {
                         value,
                         component: ty,
+                        empty,
                         factory,
                     }
                 })));
@@ -424,6 +453,11 @@ impl State {
                     .l()?,
             )));
         }
+        // A null or self ordering throws before Fabric mutates the event. Let
+        // the host validate it and retire this invoker only on a normal return.
+        if member.name == "addPhaseOrdering" {
+            return Ok(None);
+        }
         let last = route.params.len().saturating_sub(1);
         let mut followed = member.name == "register";
         if followed {
@@ -456,7 +490,7 @@ impl State {
         Ok(None)
     }
 
-    /// The registration the host has just recorded, for the JVM's own listener array.
+    /// Commit a registration or a phase ordering after the host accepts it.
     pub(super) fn mod_event_listener<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -473,7 +507,9 @@ impl State {
             return Ok(None);
         }
         let member = route.host_member(receiver);
-        if member.owner != "net/fabricmc/fabric/api/event/Event" || member.name != "register" {
+        if member.owner != "net/fabricmc/fabric/api/event/Event"
+            || !matches!(member.name.as_str(), "register" | "addPhaseOrdering")
+        {
             return Ok(None);
         }
         let event = event_state(env, recv)?;
@@ -481,6 +517,10 @@ impl State {
             || !self.is_instance_of(env, &event, MOD_EVENTS)?
             || unsupported(env, &event)?
         {
+            return Ok(None);
+        }
+        if member.name == "addPhaseOrdering" {
+            env.set_field(&event, "unsupported", "Z", JValue::Bool(1))?;
             return Ok(None);
         }
         let args = arguments(env, args, route.params.len())?;
@@ -530,6 +570,31 @@ mod tests {
         let value = state.backend.dispatch(&route, None, &[], &[]).unwrap();
         assert!(placeholder_call(&value).is_some());
         assert_eq!(state.backend.host().unknown_host_call_count(), before + 1);
+    }
+
+    #[test]
+    fn the_host_records_an_event_for_both_array_backed_overloads() {
+        let mut state = State::try_new(StdHost::with_counted_history(), Facts::default()).unwrap();
+        let before = state.backend.host().unknown_host_call_count();
+        for (descriptor, arity) in [(ARRAY_BACKED, 2), (ARRAY_BACKED_EMPTY, 3)] {
+            let id = state
+                .routes
+                .link(RouteSpec {
+                    kind: RouteKind::Static,
+                    member: MethodRef {
+                        owner: "net/fabricmc/fabric/api/event/EventFactory".into(),
+                        name: "createArrayBacked".into(),
+                        descriptor: descriptor.into(),
+                    },
+                })
+                .unwrap();
+            let route = Arc::clone(state.route(id).unwrap());
+            assert_eq!(route.params.len(), arity);
+            let args = vec![Value::Ref(None); arity];
+            let event = state.backend.dispatch(&route, None, &args, &[]).unwrap();
+            assert!(matches!(&event, Value::Host(h) if h.kind() == HostKind::FabricEvent));
+        }
+        assert_eq!(state.backend.host().unknown_host_call_count(), before);
     }
 
     #[test]

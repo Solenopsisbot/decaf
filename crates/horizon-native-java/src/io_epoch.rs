@@ -1237,7 +1237,8 @@ pub mod ladder {
         Some(ladder)
     }
 
-    fn on() -> bool {
+    /// True only while an opt-in epoch trace is running.
+    pub fn on() -> bool {
         ON.load(Ordering::Acquire)
     }
 

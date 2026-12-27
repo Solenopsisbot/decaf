@@ -27,11 +27,20 @@
 //!   hand and an empty off hand as they are. Which weapons are two-handed is not known here, so
 //!   an off hand that holds something refuses beside it.
 //! - `getItemInHand` and `isCreative` still refuse at a block click, as before.
+//!
+//! **An attack** (`AttackEntity`) reads the main hand by the same rules, through
+//! `getItemInHand(MAIN_HAND)` too: `LivingEntity` declares it, as `getItemBySlot(MAINHAND)`. The
+//! hook names no stack to check an empty slot against, so only a hand that holds something is
+//! known. The off hand is not read. Kiwi's `KUtil.onAttackEntity` then asks the stack
+//! `is(Items.END_PORTAL_FRAME)`, which is `TypedInstance.is(T)`: `typeHolder().value() == value`.
+//! It answers for an item the host names; any other object refuses.
 
 use crate::runtime::events::{EventFiring, GameEvent};
-use crate::runtime::facade_world::{FacadeStack, STACK, filled, identity, stack_member};
+use crate::runtime::facade_world::{
+    FacadeStack, HAND_ENUM, ITEM, STACK, event_stack_identity, filled, stack_member,
+};
 use crate::runtime::game_object::handle_key;
-use crate::runtime::{MethodRef, NativeError, StdHost, Value};
+use crate::runtime::{MethodRef, NativeError, StdHost, Value, expect_ref};
 
 const LIVING: &str = "net/minecraft/world/entity/LivingEntity";
 /// `ServerPlayer` and its superclasses down to the class that declares the methods.
@@ -48,6 +57,14 @@ const OFF: &str = "getOffhandItem";
 const READ: &str = "()Lnet/minecraft/world/item/ItemStack;";
 const BY_SLOT: &str =
     "(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/ItemStack;";
+const IN_HAND: &str = "getItemInHand";
+const BY_HAND: &str = "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;";
+/// `TypedInstance.is(T)`, erased. `ItemStack` inherits it through `ItemInstance`.
+const IS: (&str, &str) = ("is", "(Ljava/lang/Object;)Z");
+const TYPED: [&str; 2] = [
+    "net/minecraft/world/item/ItemInstance",
+    "net/minecraft/core/TypedInstance",
+];
 
 /// Whether `r` is one of the two reads, through any class a server player's handle can name.
 pub(crate) fn is_read(r: &MethodRef) -> bool {
@@ -56,9 +73,58 @@ pub(crate) fn is_read(r: &MethodRef) -> bool {
         && RECEIVERS.contains(&r.owner.as_str())
 }
 
-/// Whether the firing is a block click that carries what its player holds.
+/// Whether the hands and stacks of this event's firing are this module's to answer.
+pub(crate) fn owns(event: GameEvent) -> bool {
+    matches!(event, GameEvent::UseBlock | GameEvent::AttackEntity)
+}
+
+/// Whether `r` reads a hand here in a firing of `event`.
+pub(crate) fn reads(event: GameEvent, r: &MethodRef) -> bool {
+    owns(event) && (is_read(r) || event == GameEvent::AttackEntity && is_in_hand(r))
+}
+
+fn is_in_hand(r: &MethodRef) -> bool {
+    r.name == IN_HAND && r.descriptor == BY_HAND && RECEIVERS.contains(&r.owner.as_str())
+}
+
+/// Whether a read [`reads`] accepts is of the off hand; `None` for a hand it doesn't name.
+fn hand_of(r: &MethodRef, args: &[Value]) -> Option<bool> {
+    match (is_in_hand(r), args) {
+        (false, []) => Some(r.name == OFF),
+        (true, [hand]) => match expect_ref(hand)?.strip_prefix(HAND_ENUM)? {
+            "MAIN_HAND" => Some(false),
+            "OFF_HAND" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_typed(r: &MethodRef) -> bool {
+    (r.name.as_str(), r.descriptor.as_str()) == IS
+}
+
+/// `stack.is(value)`: whether `value` is the very item the stack holds, by the host's identity of
+/// the two. `None` when `value` is no item the host names.
+fn holds_item(stack: &FacadeStack, args: &[Value]) -> Option<bool> {
+    let [value] = args else {
+        return None;
+    };
+    if *value == Value::Ref(None) {
+        return Some(false);
+    }
+    let item = crate::runtime::game_object::server_value(format!("{ITEM}{}", stack.item));
+    match (&item, value) {
+        (Value::Host(item), Value::Host(other)) if other.key().starts_with(ITEM) => {
+            item.same_object(other)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the firing is a block click or an attack that carries what its player holds.
 pub(crate) fn holds_hands(firing: &EventFiring) -> bool {
-    firing.event == GameEvent::UseBlock && firing.context.held.is_some()
+    owns(firing.event) && firing.context.held.is_some()
 }
 
 /// Whether `class` is an item's or a container's: a method on one, or one that takes one, can
@@ -91,7 +157,7 @@ fn parts(text: &str) -> Option<(u128, u64, bool)> {
 }
 
 impl StdHost {
-    /// What the running block click's player holds in one hand (`Some(None)`: nothing). `None`
+    /// What the running firing's player holds in one hand (`Some(None)`: nothing). `None`
     /// for any other firing or player, or once the listener may have changed it.
     fn clicked_hand(&self, uuid: u128, off: bool) -> Option<Option<&FacadeStack>> {
         let firing = self.game_event.as_deref()?;
@@ -102,13 +168,15 @@ impl StdHost {
         let hand = if off { &held.off_hand } else { &held.main_hand };
         let stack = filled(hand.as_ref());
         // The click independently identifies its own stack. A missing stack for the
-        // other hand might be a failed slot read, even if the inventory was available.
-        let known = stack.is_some() || firing.context.off_hand == Some(off);
+        // other hand might be a failed slot read, even if the inventory was available. An
+        // attack identifies no stack.
+        let clicked = firing.event == GameEvent::UseBlock && firing.context.off_hand == Some(off);
+        let known = stack.is_some() || clicked;
         (current && known).then_some(stack)
     }
 
-    /// The answer to a read [`is_read`] accepts on the player object `receiver` in a block click,
-    /// or `None` when it must refuse (module docs).
+    /// The answer to a read [`reads`] accepts on the player object `receiver` in a block click or
+    /// an attack, or `None` when it must refuse (module docs).
     pub(crate) fn clicked_hand_item(
         &self,
         receiver: &Value,
@@ -116,24 +184,38 @@ impl StdHost {
         r: &MethodRef,
         args: &[Value],
     ) -> Option<Value> {
-        if !is_read(r) || !args.is_empty() || self.unavailable_server_read(receiver, r) {
+        let firing = self.game_event.as_deref()?;
+        if !reads(firing.event, r) || self.unavailable_server_read(receiver, r) {
             return None;
         }
-        let firing = self.game_event.as_deref()?;
+        let off = hand_of(r, args)?;
         let player = firing.facade.players.iter().find(|p| p.uuid == uuid)?;
         let current = crate::runtime::game_object::listed_player(player);
         if player.session == 0 || handle_key(&current) != Some(handle_key(receiver)?) {
             return None;
         }
-        let off = r.name == OFF;
         let stack = self.clicked_hand(uuid, off)?;
-        self.hand_read_kept(off, stack.is_none()).then(|| {
+        self.hand_read_kept(r, off, stack.is_none()).then(|| {
             let hand = if off { "off" } else { "main" };
-            crate::runtime::game_object::server_value(format!(
-                "{STACK}{uuid:032x}/click/{}/{hand}",
-                firing.click
-            ))
+            let key = format!("{STACK}{uuid:032x}/click/{}/{hand}", firing.click);
+            match stack {
+                Some(stack) => Value::Host(crate::runtime::HostRef::event_stack(key, &stack.item)),
+                None => crate::runtime::game_object::server_value(key),
+            }
         })
+    }
+
+    /// A nonempty stack can cross as ItemStack only during the firing that read it.
+    #[doc(hidden)]
+    pub fn held_stack_in_firing(&self, handle: &crate::runtime::HostRef) -> bool {
+        let Some((uuid, click, off)) = parts(handle.key()) else {
+            return false;
+        };
+        self.game_event.as_deref().is_some_and(|f| f.click == click)
+            && self
+                .clicked_hand(uuid, off)
+                .flatten()
+                .is_some_and(|stack| handle.event_stack_item() == Some(stack.item.as_str()))
     }
 
     /// A call on a stack [`Self::clicked_hand_item`] gave, or `None` when `text` names no such
@@ -145,33 +227,36 @@ impl StdHost {
         args: &[Value],
     ) -> Option<Result<Value, NativeError>> {
         let (uuid, click, off) = parts(text)?;
-        if let Some(value) = identity(text, r, args) {
-            return Some(Ok(value));
+        if let Some(result) = event_stack_identity(text, r, args) {
+            return Some(result);
         }
-        let same = self
+        let firing = self
             .game_event
             .as_deref()
-            .is_some_and(|firing| firing.click == click);
-        let kept = same && self.stack_read_kept(r);
+            .filter(|firing| firing.click == click);
+        let attack = firing.is_some_and(|firing| firing.event == GameEvent::AttackEntity);
+        let kept = firing.is_some() && self.stack_read_kept(r);
         Some(match self.clicked_hand(uuid, off).filter(|_| kept) {
+            Some(Some(stack)) if attack && is_typed(r) => holds_item(stack, args)
+                .map(|same| Value::Int(i32::from(same)))
+                .ok_or_else(|| NativeError::UnknownHostCall(r.clone())),
             Some(stack) => stack_member(stack, r),
             None => Err(NativeError::UnknownHostCall(r.clone())),
         })
     }
 
-    /// Whether no Mixin of the launch may change what the read of one hand answers for a server
-    /// player; `empty` is whether the hand holds nothing.
-    fn hand_read_kept(&self, off: bool, empty: bool) -> bool {
+    /// Whether no Mixin of the launch may change what `r`, the read of one hand, answers for a
+    /// server player; `empty` is whether the hand holds nothing.
+    fn hand_read_kept(&self, r: &MethodRef, off: bool, empty: bool) -> bool {
         let none = |_: &str| false;
         let better_combat = |mixin: &str| (!off || empty) && self.better_combat_known(mixin);
-        let name = if off { OFF } else { MAIN };
         RECEIVERS.iter().all(|owner| {
             let known: &dyn Fn(&str) -> bool = if *owner == LIVING {
                 &better_combat
             } else {
                 &none
             };
-            self.game_method_untouched(owner, name, READ, &none)
+            self.game_method_untouched(owner, &r.name, &r.descriptor, &none)
                 && self.game_method_untouched(owner, "getItemBySlot", BY_SLOT, known)
                 && self.game_method_untouched(
                     owner,
@@ -190,7 +275,7 @@ impl StdHost {
 
     /// Whether no Mixin of the launch may change what `r` answers on a stack. `getCount`,
     /// `getItem` and `toString` ask `isEmpty` in turn.
-    fn stack_read_kept(&self, r: &MethodRef) -> bool {
+    pub(crate) fn stack_read_kept(&self, r: &MethodRef) -> bool {
         [
             (r.name.as_str(), r.descriptor.as_str()),
             ("isEmpty", "()Z"),
@@ -201,7 +286,10 @@ impl StdHost {
         .iter()
         .all(|(name, descriptor)| {
             self.game_method_untouched(ITEM_STACK, name, descriptor, &|_| false)
-        })
+        }) && (!is_typed(r)
+            || TYPED
+                .iter()
+                .all(|owner| self.game_method_untouched(owner, IS.0, IS.1, &|_| false)))
     }
 }
 
@@ -295,6 +383,51 @@ mod tests {
     }
 
     #[test]
+    fn event_stacks_share_a_slot_but_never_guess_across_attacks() {
+        let mut host = host_with(attack(stack("minecraft:stick", 2)));
+        let Value::Host(one) = hand(&mut host, "2.1", MAIN).unwrap() else {
+            panic!()
+        };
+        let Value::Host(again) = in_hand(&mut host, "2.1", "MAIN_HAND").unwrap() else {
+            panic!()
+        };
+        assert!(host.held_stack_in_firing(&one));
+        assert_eq!(one.same_object(&again), Some(true));
+        let raw = crate::runtime::HostRef::new(crate::runtime::HostKind::GameTransient, one.key());
+        assert!(!host.held_stack_in_firing(&raw));
+        assert_eq!(one.same_object(&raw), None);
+        host.set_game_event_firing(Some(attack(stack("minecraft:stick", 3))));
+        let Value::Host(two) = hand(&mut host, "2.1", MAIN).unwrap() else {
+            panic!()
+        };
+        assert_eq!(one.same_object(&two), None);
+        let eq = method(ITEM_STACK, ("equals", "(Ljava/lang/Object;)Z"));
+        assert_eq!(
+            host.clicked_stack_call(two.key(), &eq, &[Value::Host(two.clone())])
+                .unwrap()
+                .unwrap(),
+            Value::Int(1)
+        );
+        assert!(
+            host.clicked_stack_call(two.key(), &eq, &[Value::Host(one.clone())])
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            host.clicked_stack_call(two.key(), &method(ITEM_STACK, ("hashCode", "()I")), &[])
+                .unwrap()
+                .is_err()
+        );
+        assert!(!host.held_stack_in_firing(&one));
+        assert!(host.held_stack_in_firing(&two));
+        host.set_game_event_firing(Some(attack(stack("minecraft:apple", 1))));
+        let Value::Host(apple) = hand(&mut host, "2.1", MAIN).unwrap() else {
+            panic!()
+        };
+        assert_eq!(one.same_object(&apple), Some(false));
+    }
+
+    #[test]
     fn a_block_click_reads_each_hand_on_its_own() {
         for (main, off) in [
             (None, None),
@@ -325,6 +458,153 @@ mod tests {
             assert!(is_read(&method(owner, (MAIN, READ))), "{owner}");
         }
         assert!(!is_read(&method(ITEM_STACK, (MAIN, READ))));
+    }
+
+    /// An attack by Alex, whose main hand the game read as `main` (`None`: empty or unreadable).
+    fn attack(main: Option<FacadeStack>) -> EventFiring {
+        let from = click(Some([main, None]));
+        let context = EventContext {
+            pos: None,
+            face: None,
+            off_hand: None,
+            ..from.context.clone()
+        };
+        EventFiring::new(GameEvent::AttackEntity, from.facade, context)
+    }
+
+    /// `player.getItemInHand(InteractionHand.<name>)`.
+    fn in_hand(host: &mut StdHost, life: &str, name: &str) -> Option<Value> {
+        let hand = Value::Ref(Some(format!("{HAND_ENUM}{name}")));
+        host.invoke_instance(&method(LIVING, (IN_HAND, BY_HAND)), &player(life), &[hand])
+            .ok()
+    }
+
+    /// `stack.is(value)`, through the class that declares it.
+    fn is(host: &mut StdHost, stack: &Value, value: Value) -> Option<bool> {
+        match host.invoke_instance(&method(TYPED[1], IS), stack, &[value]) {
+            Ok(Value::Int(same)) => Some(same != 0),
+            Err(NativeError::UnknownHostCall(_)) => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn item(id: &str) -> Value {
+        crate::runtime::game_object::server_value(format!("{ITEM}{id}"))
+    }
+
+    /// Kiwi's `KUtil.onAttackEntity`: `player.getItemInHand(hand).is(Items.END_PORTAL_FRAME)`.
+    #[test]
+    fn an_attack_reads_the_main_hand_and_its_item() {
+        const FRAME: &str = "minecraft:end_portal_frame";
+        for (held, same) in [(FRAME, true), ("minecraft:stick", false)] {
+            let mut host = host_with(attack(stack(held, 3)));
+            let read = in_hand(&mut host, "2.1", "MAIN_HAND").unwrap();
+            assert_eq!(hand(&mut host, "2.1", MAIN).as_ref(), Some(&read));
+            let field = host
+                .get_static(&MethodRef {
+                    owner: "net/minecraft/world/item/Items".into(),
+                    name: "END_PORTAL_FRAME".into(),
+                    descriptor: "Lnet/minecraft/world/item/Item;".into(),
+                })
+                .unwrap();
+            assert_eq!(is(&mut host, &read, field), Some(same), "{held}");
+            assert_eq!(is(&mut host, &read, Value::Ref(None)), Some(false));
+            assert_eq!(
+                ask(&mut host, &read, ITEM_STACK, COUNT),
+                Some(Value::Int(3))
+            );
+            assert_eq!(host.unknown_host_call_count(), 0);
+        }
+    }
+
+    #[test]
+    fn an_attack_refuses_what_the_game_did_not_prove() {
+        let bread = || stack("minecraft:bread", 2);
+        // An empty slot and an unreadable one look alike, and the off hand is not read.
+        let mut host = host_with(attack(None));
+        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
+        let mut host = host_with(attack(bread()));
+        assert_eq!(in_hand(&mut host, "2.1", "OFF_HAND"), None);
+        assert_eq!(hand(&mut host, "2.1", OFF), None);
+        // The body from before a respawn, and another login's.
+        for life in ["2.0", "1.1"] {
+            assert_eq!(in_hand(&mut host, life, "MAIN_HAND"), None, "{life}");
+        }
+        assert_eq!(
+            ask(&mut host, &player("2.1"), PLAYER, ("isCreative", "()Z")),
+            None
+        );
+        // Another player's attack.
+        let mut theirs = attack(bread());
+        theirs.context.player = Some(7);
+        assert_eq!(in_hand(&mut host_with(theirs), "2.1", "MAIN_HAND"), None);
+        // An object the host can't name as an item.
+        let mut host = host_with(attack(bread()));
+        let read = in_hand(&mut host, "2.1", "MAIN_HAND").unwrap();
+        let other = crate::runtime::game_object::server_value("game/block/minecraft:stone".into());
+        assert_eq!(is(&mut host, &read, other), None);
+        // That refused call may have changed the hand, as any call on a stack may.
+        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
+        // A stack kept from one attack is not the next one's.
+        host.set_game_event_firing(Some(attack(bread())));
+        let old = in_hand(&mut host, "2.1", "MAIN_HAND").unwrap();
+        host.set_game_event_firing(Some(attack(bread())));
+        assert_ne!(in_hand(&mut host, "2.1", "MAIN_HAND").unwrap(), old);
+        assert_eq!(is(&mut host, &old, item("minecraft:bread")), None);
+        // A block click still answers neither call.
+        let mut host = host_with(click(Some([bread(), None])));
+        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
+        let read = hand(&mut host, "2.1", MAIN).unwrap();
+        assert_eq!(is(&mut host, &read, item("minecraft:bread")), None);
+    }
+
+    /// A Mixin on `getItemInHand` or on the inherited `is` refuses that read.
+    #[test]
+    fn a_mixin_on_an_attacks_reads_refuses() {
+        let source = |class: &str, target: &str, on: &str| {
+            format!(
+                "package demo; import org.spongepowered.asm.mixin.*; \
+                 import org.spongepowered.asm.mixin.injection.*; \
+                 import org.spongepowered.asm.mixin.injection.callback.*; \
+                 @Mixin(targets = \"{}\") public class {class} {{ \
+                 @Inject(method = \"{on}\", at = @At(\"HEAD\")) \
+                 private void h(CallbackInfo ci) {{}} }}",
+                target.replace('/', ".")
+            )
+        };
+        let cases = [
+            ("InHand", LIVING, IN_HAND, (false, false)),
+            ("Typed", TYPED[1], IS.0, (true, false)),
+            ("Instance", TYPED[0], IS.0, (true, false)),
+            ("Tick", LIVING, "baseTick", (true, true)),
+        ];
+        let sources = cases.map(|(class, target, on, _)| {
+            (format!("demo/{class}.java"), source(class, target, on))
+        });
+        let sources: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let Some(compiled) = javac("attack-hand", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = compiled
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        for (class, target, _, expected) in cases {
+            let rows: BTreeMap<String, BTreeSet<String>> =
+                [(format!("demo/{class}"), [target.to_owned()].into())].into();
+            let selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+            let mut host = StdHost::new();
+            host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
+            host.set_game_event_firing(Some(attack(stack("minecraft:bread", 2))));
+            let read = in_hand(&mut host, "2.1", "MAIN_HAND");
+            let same = read
+                .as_ref()
+                .and_then(|read| is(&mut host, read, item("minecraft:bread")));
+            assert_eq!((read.is_some(), same == Some(true)), expected, "{class}");
+        }
     }
 
     #[test]

@@ -261,4 +261,10 @@ net/minecraft/world/level/block/Blocks	read	net/minecraft/core/registries/BuiltI
 net/minecraft/world/level/block/Blocks	read	net/minecraft/references/BlockItemIds.NETHERITE_BLOCK:Lnet/minecraft/references/BlockItemId;	NETHERITE_BLOCK
 net/minecraft/world/level/block/Blocks	read	net/minecraft/world/level/block/SoundType.NETHERITE_BLOCK:Lnet/minecraft/world/level/block/SoundType;	NETHERITE_BLOCK
 net/minecraft/world/level/block/Blocks	read	net/minecraft/world/level/material/MapColor.COLOR_BLACK:Lnet/minecraft/world/level/material/MapColor;	NETHERITE_BLOCK
+net/minecraft/nbt/CompoundTag	producer	<clinit>	CODEC
+net/minecraft/nbt/CompoundTag	producer	lambda$static$0	CODEC
+net/minecraft/nbt/CompoundTag	producer	lambda$static$1	CODEC
+net/minecraft/nbt/CompoundTag	producer	lambda$static$2	CODEC
+net/minecraft/nbt/CompoundTag	call	com/mojang/serialization/Codec.comapFlatMap:(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;	CODEC
+net/minecraft/nbt/CompoundTag	read	com/mojang/serialization/Codec.PASSTHROUGH:Lcom/mojang/serialization/Codec;	CODEC
 ";

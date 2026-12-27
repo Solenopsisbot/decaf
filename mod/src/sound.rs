@@ -117,7 +117,7 @@ fn facade_player_marker(facade: &EventFacade, uuid: u128) -> String {
 }
 
 // Main uses all 32 bits of the Java int. Keep the signed SDK's checked conversions.
-fn sound_entity_id(id: i32) -> Option<u32> {
+pub(crate) fn sound_entity_id(id: i32) -> Option<u32> {
     #[cfg(decaf_sunrise_main)]
     {
         mod_api::EntityId::from_wire(id).map(mod_api::EntityId::get)

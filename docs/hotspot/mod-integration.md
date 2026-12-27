@@ -394,7 +394,8 @@ Branch `hotspot-ingame-r1`. What runs on HotSpot after the start, and what's sti
   exactly fails, counted, and is never run on a guess. Two such failures are the round's main gaps
   (below).
 - **Where.** On the owner thread. `lib.rs`'s `run_listeners_with_sounds` sends each run of consecutive
-  slots of a HotSpot jar to `engine::run_listeners`. That swaps the pack's host and the firing to the
+  slots of a HotSpot jar to `engine::run_listeners` (one slot at a time for an attack on an item frame,
+  so its `setInvisible` reaches the game before the next listener: `frame_write.rs`). That swaps the pack's host and the firing to the
   owner thread (`Job::Fire`) and waits at most `JAR_BUDGET`. Interpreter jars in the same firing run as
   before, in the loaders' order.
 - **Budget.** Past the budget, the pack is refused. Its host stays on the owner thread, which Java can't

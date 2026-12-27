@@ -335,6 +335,7 @@ public final class DfuCodecs {
         Object conditionNameCodec;
         Object processorNameCodec;
         String rgbName;
+        Object compoundNameCodec;
         OptionalDefault emptyComponents;
         OptionalDefault targetX;
         String optionalStackName;
@@ -531,7 +532,7 @@ public final class DfuCodecs {
     }
 
     private record CodecField(long epoch, boolean mappingSource, boolean authlib,
-            boolean blockState, boolean placement) {}
+            boolean blockState, boolean placement, boolean compoundName) {}
 
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
@@ -540,11 +541,12 @@ public final class DfuCodecs {
      * This JNI upcall holds the bridge state, so it must never call mod code.
      */
     private static void admitCodecField(Object receiver, long epoch, boolean mappingSource,
-            boolean authlib, boolean blockState, boolean placement) {
+            boolean authlib, boolean blockState, boolean placement, boolean compoundName) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
-            fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement));
+            fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement,
+                    compoundName));
         }
     }
 
@@ -555,7 +557,8 @@ public final class DfuCodecs {
      * receiver stays inside each wrapper. All data operations and any attempt to
      * stringify that receiver still reach the ordinary counted refusal. In
      * particular xmap reads the receiver's name eagerly. The separate
-     * CompoundTag and EntityType mapping path counts that operation and returns another #705.
+     * CompoundTag, EntityType and Material mapping path counts that operation and returns
+     * another #705.
      */
     static boolean pinnedRegistrationDefaults(Class<?> type) {
         // Once per placeholder class, with no class initialization or mod lookup.
@@ -636,6 +639,12 @@ public final class DfuCodecs {
     static boolean admittedCodecField(Object receiver, boolean mappingOnly) {
         CodecField field = liveCodecField(receiver);
         return field != null && (!mappingOnly || field.mappingSource());
+    }
+
+    /** CompoundTag.CODEC, read while no selected Mixin could have changed the stored codec. */
+    static boolean admittedCompoundName(Object receiver) {
+        CodecField field = liveCodecField(receiver);
+        return field != null && field.compoundName();
     }
 
     static boolean admittedPlacement(Object receiver) {
@@ -4803,6 +4812,24 @@ public final class DfuCodecs {
                     floats, unused, unused);
         }
         return state.vectorCodec;
+    }
+
+    // 26.3 CompoundTag.<clinit> bci 6..24 stores PASSTHROUGH.comapFlatMap(..). The DFU
+    // Codec$2 it makes keeps one eager name String, which holds neither callback.
+    static String compoundText() throws Throwable {
+        SessionState state = session();
+        if (state.compoundNameCodec == null) {
+            ClassLoader parent = DfuCodecs.class.getClassLoader();
+            Class<?> codec = Class.forName("com.mojang.serialization.Codec", false, parent);
+            Function<Object, Object> unused = value -> {
+                throw Bridge.countAndRefuse("net/minecraft/nbt/CompoundTag", "CODEC",
+                        "Lcom/mojang/serialization/Codec;", "codec name conversion");
+            };
+            state.compoundNameCodec = invokeUnwrapped(
+                    codec.getMethod("comapFlatMap", Function.class, Function.class),
+                    codec.getField("PASSTHROUGH").get(null), unused, unused);
+        }
+        return state.compoundNameCodec.toString();
     }
 
     static String vectorText() throws Throwable {

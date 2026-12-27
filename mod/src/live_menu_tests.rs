@@ -1952,6 +1952,37 @@ fn a_block_click_checks_selection_and_unreadable_slots() {
     }
 }
 
+/// An attack's main hand is the live selected slot. A slot that gives no stack proves nothing.
+#[test]
+fn an_attack_reads_only_a_main_hand_that_holds_something() {
+    use crate::server_facts::attacking_hand;
+    let mut host = MenuTestHost::new(&["minecraft:end_portal_frame", "minecraft:torch"], &[]);
+    let torch = host.stack("minecraft:torch", 64);
+    host.world.inventory[0] = Some(torch.clone());
+    host.world.inventory[40] = Some(torch);
+    host.selected = Some(3);
+    assert_eq!(attacking_hand(&host, UUID), None);
+    host.world.inventory[3] = Some(host.stack("minecraft:end_portal_frame", 2));
+    let held = attacking_hand(&host, UUID).unwrap();
+    let main = held.main_hand.unwrap();
+    assert_eq!(
+        (main.item.as_str(), main.count),
+        ("minecraft:end_portal_frame", 2)
+    );
+    assert_eq!((held.off_hand, held.creative), (None, None));
+    assert_eq!(attacking_hand(&host, UUID + 1), None);
+    host.unreadable = Some(3);
+    assert_eq!(attacking_hand(&host, UUID), None);
+    host.unreadable = None;
+    for selected in [None, Some(9)] {
+        host.selected = selected;
+        assert_eq!(attacking_hand(&host, UUID), None);
+    }
+    host.selected = Some(3);
+    host.present = false;
+    assert_eq!(attacking_hand(&host, UUID), None);
+}
+
 /// A click's state is the live level's own at that position, whole, or none.
 #[test]
 fn a_clicked_state_is_the_live_levels() {

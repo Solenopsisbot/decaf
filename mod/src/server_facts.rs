@@ -20,7 +20,7 @@
 //! - **Held items.** The use-item hook's own stack for the clicked hand, the
 //!   other hand from `LivingRef::with_hand_item`, and `PlayerRef::is_creative`.
 //!   A block click's two hands come from the player's inventory instead ([`clicked_hands`],
-//!   `runtime/facade_held.rs`).
+//!   `runtime/facade_held.rs`), and so does an attack's main hand ([`attacking_hand`]).
 //! - **Abilities.** `PlayerRef::abilities` of every online player (Sunrise's `player_abilities`,
 //!   the server player's own `Abilities`), read at each firing that has a server host, for
 //!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
@@ -36,6 +36,9 @@
 //! - **Visibility.** Every online player's `PlayerRef::is_spectator` and
 //!   `EntityRef::is_invisible`, and their scoreboard team while anyone is invisible, for
 //!   `isInvisibleTo(Player)` ([`player_visibility`], `runtime/facade_visibility.rs`).
+//! - **Attacked item frame.** `EntityRef::no_gravity`, `is_invisible`, `permanently_invulnerable`
+//!   and `invulnerable_time` of the frame, and its item from `EntityRef::nbt`, the data the game
+//!   saves ([`attacked_frame`], `runtime/facade_frame.rs`).
 //! - **Client channels.** `PlayerRef::connection_type` and `PlayerRef::announced_channels` of
 //!   every online player, for `ServerPlayNetworking.canSend` ([`client_channels`]).
 //! - **Game rules.** `level.game_rules(host)` of an open level: every rule
@@ -53,8 +56,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mod_api::{Hand, Host, ItemKey, ItemStack, PlayerRef, ScoreHolder, ServerHost};
 
 use crate::runtime::events::{
-    FacadeAbilities, FacadeRange, FacadeStack, FacadeTeam, FacadeVisibility, GameRuleValue,
-    HeldItems, ServerFacts,
+    FacadeAbilities, FacadeFrame, FacadeRange, FacadeStack, FacadeTeam, FacadeVisibility,
+    GameRuleValue, HeldItems, ServerFacts,
 };
 
 /// The interpreter's virtual game folder (`FabricLoader.getGameDir()`).
@@ -396,7 +399,11 @@ fn settled_channels(
 /// Runs one host read, turning a panic into `None`. The first panic of the read named `read`
 /// (one `warned` flag per read) is logged with its message; later ones aren't, since a host that
 /// lacks the read panics at every firing.
-fn read_or_warn<T>(read: &str, warned: &AtomicBool, body: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn read_or_warn<T>(
+    read: &str,
+    warned: &AtomicBool,
+    body: impl FnOnce() -> T,
+) -> Option<T> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => Some(value),
@@ -624,6 +631,33 @@ pub(crate) fn clicked_hands(
     .flatten()
 }
 
+/// The main hand of the player `uuid` as their attack starts: the selected hotbar slot of their live
+/// inventory. The hook names no stack to check it against, so a slot that gives none, empty or
+/// unreadable, is `None`, which refuses the read. So does an item the host cannot name. The off hand
+/// and the game mode are not read. Best-effort, as in [`player_abilities`].
+pub(crate) fn attacking_hand(host: &dyn ServerHost, uuid: u128) -> Option<HeldItems> {
+    static HAND: AtomicBool = AtomicBool::new(false);
+    read_or_warn("PlayerRef::with_inventory", &HAND, || {
+        let player = host.player(uuid)?;
+        let selected = u32::try_from(player.selected_slot(host)?).ok()?;
+        if selected >= 9 {
+            return None;
+        }
+        let main_hand = player
+            .with_inventory(host, |view| {
+                let stack = view.get(selected)?;
+                facade_stack(host, stack.item(), stack.count())
+            })
+            .flatten()?;
+        Some(HeldItems {
+            main_hand: Some(main_hand),
+            off_hand: None,
+            creative: None,
+        })
+    })
+    .flatten()
+}
+
 /// Pose of the server player's body at the start of this break.
 pub(crate) fn player_crouching(host: &dyn ServerHost, uuid: u128) -> Option<bool> {
     static CROUCH: AtomicBool = AtomicBool::new(false);
@@ -675,6 +709,95 @@ pub(crate) fn interaction_ranges(
     )
 }
 
+/// The entity `entity` as an attack on it starts, when it is a `minecraft:item_frame` (a glow item
+/// frame is another class). A fact the host does not give stays unsettled, and the façade refuses
+/// its read (counted). Best-effort, as in [`player_abilities`]. The game's own save of an entity
+/// gives it a UUID if it has none yet.
+pub(crate) fn attacked_frame(
+    host: &mut dyn ServerHost,
+    entity: i32,
+    kind: &str,
+) -> Option<FacadeFrame> {
+    static ENTITY: AtomicBool = AtomicBool::new(false);
+    static NBT: AtomicBool = AtomicBool::new(false);
+    static NO_GRAVITY: AtomicBool = AtomicBool::new(false);
+    static INVISIBLE: AtomicBool = AtomicBool::new(false);
+    static PERMANENT: AtomicBool = AtomicBool::new(false);
+    static TIME: AtomicBool = AtomicBool::new(false);
+    if kind != "minecraft:item_frame" {
+        return None;
+    }
+    let id = crate::sound::sound_entity_id(entity)?;
+    let frame = read_or_warn("Host::entity", &ENTITY, || host.entity(id)).flatten()?;
+    let saved = read_or_warn("EntityRef::nbt", &NBT, || frame.nbt(&mut *host))
+        .flatten()
+        .map(mod_api::Tag::Compound);
+    let host: &dyn ServerHost = host;
+    let permanent = read_or_warn("EntityRef::permanently_invulnerable", &PERMANENT, || {
+        frame.permanently_invulnerable(host)
+    })
+    .flatten();
+    let time = read_or_warn("EntityRef::invulnerable_time", &TIME, || {
+        frame.invulnerable_time(host)
+    })
+    .flatten()
+    .or_else(|| saved_invulnerable_time(saved.as_ref()?));
+    Some(FacadeFrame {
+        item: saved.as_ref().and_then(saved_frame_item),
+        no_gravity: read_or_warn("EntityRef::no_gravity", &NO_GRAVITY, || {
+            frame.no_gravity(host)
+        })
+        .flatten(),
+        invisible: read_or_warn("EntityRef::is_invisible", &INVISIBLE, || {
+            frame.is_invisible(host)
+        })
+        .flatten(),
+        invulnerable: invulnerable_fact(permanent, time),
+        // Settled where the listeners run (`frame_write::Target`).
+        writable: false,
+    })
+}
+
+/// `Item` of a saved item frame. `ItemFrame.addAdditionalSaveData` leaves it out when the frame is
+/// empty (`Some(None)`). `None` for a tag that is no stack.
+fn saved_frame_item(saved: &mod_api::Tag) -> Option<Option<FacadeStack>> {
+    let Some(item) = saved.get("Item") else {
+        return Some(None);
+    };
+    let Some(mod_api::Tag::String(id)) = item.get("id") else {
+        return None;
+    };
+    let count = match item.get("count") {
+        // `ItemStack`'s codec reads a missing count as 1.
+        None => 1,
+        Some(mod_api::Tag::Int(count)) if *count > 0 => *count,
+        Some(_) => return None,
+    };
+    let item = mod_api::Identifier::parse(&id.to_string().ok()?).ok()?;
+    Some(Some(FacadeStack {
+        item: item.to_string(),
+        count,
+    }))
+}
+
+/// `Entity.invulnerableTime` as saved: `saveWithoutId` writes it only above 0.
+fn saved_invulnerable_time(saved: &mod_api::Tag) -> Option<i32> {
+    match saved.get("invulnerable_time") {
+        None => Some(0),
+        Some(mod_api::Tag::Int(time)) => Some(*time),
+        Some(_) => None,
+    }
+}
+
+/// `Entity.isInvulnerable()`: the permanent flag, or time left. One that holds settles it alone.
+fn invulnerable_fact(permanent: Option<bool>, time: Option<i32>) -> Option<bool> {
+    match (permanent, time.map(|time| time > 0)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
 /// One range from the host's two reads. Both or neither: a listener divides one by the other.
 fn range_fact(value: Option<f64>, base: Option<f64>) -> Option<FacadeRange> {
     let (value, base) = (value?, base?);
@@ -704,6 +827,56 @@ mod tests {
         ] {
             assert_eq!(range_fact(value, base), None, "{value:?} {base:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_frame_gives_its_item_or_says_it_is_empty() {
+        use mod_api::Tag;
+        let compound = |entries: Vec<(&str, Tag)>| Tag::compound(entries);
+        let frame = |item: Tag| compound(vec![("Item", item)]);
+        let id = |id: &str| ("id", Tag::String(id.into()));
+        let map = |count| {
+            Some(Some(FacadeStack {
+                item: "minecraft:map".into(),
+                count,
+            }))
+        };
+        assert_eq!(saved_frame_item(&compound(vec![])), Some(None));
+        for (item, expected) in [
+            (vec![id("minecraft:map"), ("count", Tag::Int(1))], map(1)),
+            (vec![id("map")], map(1)),
+            // None of these is a stack the façade may call empty.
+            (vec![], None),
+            (vec![id("not an id")], None),
+            (vec![("id", Tag::Int(3))], None),
+            (vec![id("minecraft:map"), ("count", Tag::Int(0))], None),
+            (vec![id("minecraft:map"), ("count", Tag::Byte(1))], None),
+        ] {
+            let saved = frame(compound(item));
+            assert_eq!(saved_frame_item(&saved), expected, "{saved:?}");
+        }
+        assert_eq!(saved_frame_item(&frame(Tag::Int(1))), None);
+    }
+
+    #[test]
+    fn invulnerability_needs_both_facts_to_be_false() {
+        use mod_api::Tag;
+        for (permanent, time, expected) in [
+            (Some(true), None, Some(true)),
+            (None, Some(5), Some(true)),
+            (Some(false), Some(5), Some(true)),
+            (Some(false), Some(0), Some(false)),
+            (Some(false), None, None),
+            (None, Some(0), None),
+            (None, None, None),
+        ] {
+            let fact = invulnerable_fact(permanent, time);
+            assert_eq!(fact, expected, "{permanent:?} {time:?}");
+        }
+        let saved = |entries: Vec<(&str, Tag)>| saved_invulnerable_time(&Tag::compound(entries));
+        assert_eq!(saved(vec![]), Some(0));
+        assert_eq!(saved(vec![("invulnerable_time", Tag::Int(7))]), Some(7));
+        assert_eq!(saved(vec![("invulnerable_time", Tag::Byte(7))]), None);
     }
 
     /// An integrated world sits in `saves/` and a dedicated one beside the

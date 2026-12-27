@@ -89,6 +89,21 @@ public final class ModEvents {
         return new ModEvents(type, factory);
     }
 
+    /**
+     * The overload with an empty invoker. {@code EventFactory} passes on a lambda of its own, so
+     * the event never sees the mod's factory: a null one fails at the second listener, not here.
+     */
+    static Object create(Class<?> type, Object empty, Function<Object, ?> factory) {
+        return create(type, listeners -> invoker(empty, factory, (Object[]) listeners));
+    }
+
+    // EventFactory.lambda$createArrayBacked$0
+    private static Object invoker(Object empty, Function<Object, ?> factory, Object[] listeners) {
+        if (listeners.length == 0) return empty;
+        if (listeners.length == 1) return listeners[0];
+        return factory.apply(listeners);
+    }
+
     static void register(Object event, Object listener) {
         ((ModEvents) event).add(listener);
     }

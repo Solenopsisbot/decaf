@@ -2345,11 +2345,69 @@ mod tests {
         declaration.vanilla_base = bases::DOOR.into();
         assert!(!declaration.finish(&mut host, &[property("HORIZONTAL_FACING")]));
         // An empty definition is complete only on a base that adds nothing.
-        for (base, ok) in [(bases::STAINED_GLASS, true), (bases::CHAIN, false)] {
+        for (base, ok) in [
+            (bases::STAINED_GLASS, true),
+            (bases::VEGETATION, true),
+            (bases::CHAIN, false),
+        ] {
             let mut host = StdHost::new();
             let mut declaration = plan("sample/Base#01", &[]);
             declaration.vanilla_base = base.into();
             assert_eq!(declaration.finish(&mut host, &[]), ok, "{base}");
+        }
+    }
+
+    /// Farmer's Delight's RiceBlock: its constructor reads the default that
+    /// VegetationBlock's registered, sets both properties and registers that.
+    #[test]
+    fn verified_block_vegetation_constructor_registers_the_first_state() {
+        const LEAF: &str = "net/minecraft/world/level/block/LeafLitterBlock";
+        let owner = "demo/Rice#01";
+        // (base, live register hook, its guard, whether the default is known).
+        for (base, hooked, guard, known) in [
+            (bases::VEGETATION, false, None, true),
+            (bases::VEGETATION, true, Some("layers"), true),
+            (bases::VEGETATION, true, Some("lit"), false),
+            (bases::VEGETATION, true, None, false),
+            // A subclass is not pinned through it.
+            (LEAF, false, None, false),
+        ] {
+            let case = format!("{base} {hooked} {guard:?}");
+            let mut host = StdHost::new();
+            let mut declaration = plan(owner, &["AGE_3", "LIT"]);
+            declaration.vanilla_base = base.into();
+            declaration.register_hook = hooked;
+            declaration.conditional_property = guard.map(Into::into);
+            assert!(
+                declaration.finish(&mut host, &[property("AGE_3"), property("LIT")]),
+                "{case}"
+            );
+            let block = Value::Host(host.jvm_block_owners[owner].block.clone());
+            let get = member(base, "defaultBlockState", &format!("(){STATE_DESC}"));
+            let initial = host.jvm_block_call(&get, &block, &[]).unwrap();
+            assert_eq!(initial.is_some(), known, "{case}");
+            let Some(initial) = initial else {
+                continue;
+            };
+            let Value::Host(state) = &initial else {
+                panic!("{case}")
+            };
+            let row = &host.block_states[state.key()].1;
+            assert_eq!((&*row["age"], &*row["lit"]), ("0", "true"), "{case}");
+            let written = write_default(
+                &mut host,
+                owner,
+                &[("LIT", Value::Boxed(Boxed::Boolean(false)))],
+            );
+            assert_ne!(initial, written, "{case}");
+            assert_eq!(
+                host.jvm_block_call(&get, &block, &[]).unwrap(),
+                Some(written),
+                "{case}"
+            );
+            // An unanswered write still ends what is known.
+            host.forget_default(&block);
+            assert_eq!(host.jvm_block_call(&get, &block, &[]).unwrap(), None);
         }
     }
 

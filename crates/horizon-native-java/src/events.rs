@@ -1116,6 +1116,11 @@ impl GameListener {
         if let Some(after) = host.game_event.take() {
             firing.cancelled = after.cancelled;
             firing.sounds = after.sounds;
+            // The next listener reads what this one wrote.
+            firing.frame_write = after.frame_write;
+            if let (Some(frame), Some(after)) = (&mut firing.context.frame, &after.context.frame) {
+                frame.invisible = after.invisible;
+            }
         }
         host.rewind_call_log(call.marks);
     }
@@ -1624,6 +1629,36 @@ pub struct FacadeAbilities {
     pub walking_speed: f32,
 }
 
+/// The item frame a player attacks, as the game read it when the attack started
+/// (`facade_frame.rs`). An outer `None` is a read the game did not settle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FacadeFrame {
+    /// `ItemFrame.getItem()`; `Some(None)` is an empty frame.
+    pub item: Option<Option<FacadeStack>>,
+    /// `Entity.isNoGravity()`.
+    pub no_gravity: Option<bool>,
+    /// `Entity.isInvisible()`.
+    pub invisible: Option<bool>,
+    /// `Entity.isInvulnerable()`.
+    pub invulnerable: Option<bool>,
+    /// The embedder delivers [`EventFiring::frame_write`] to this very entity. `false` makes
+    /// `setInvisible` refuse.
+    pub writable: bool,
+}
+
+/// What a listener did to the visibility of the item frame its firing attacks
+/// (`facade_frame.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameWrite {
+    /// Nothing.
+    #[default]
+    None,
+    /// `setInvisible(on)` was accepted, and this is the last value. The game has not seen it yet.
+    Invisible(bool),
+    /// A `setInvisible` got no answer. It replaces an accepted one, and none is accepted after it.
+    Refused,
+}
+
 /// What decides whether a server player is invisible to another, as the game read it for one
 /// firing (`facade_visibility.rs`). `None` is a read the game did not settle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1832,7 +1867,8 @@ pub struct EventContext {
     /// `level` is the destination.
     pub origin: Option<String>,
     /// What `player` holds and their game mode, read by the hook for this
-    /// firing (`facade_world.rs`; a `UseBlock`'s two hands, `facade_held.rs`). `None` makes
+    /// firing (`facade_world.rs`; a `UseBlock`'s two hands and an `AttackEntity`'s main hand,
+    /// `facade_held.rs`). `None` makes
     /// those reads refuse.
     pub held: Option<HeldItems>,
     /// A clone's old player, for `PlayerEvent.Clone#getOriginal` and `COPY_FROM`'s `oldPlayer`.
@@ -1875,6 +1911,9 @@ pub struct EventContext {
     /// an earlier packet ([`HostRef::dig_stop_pos`]). `BEFORE` and `CANCELED` of that break
     /// share it. `None` leaves the position's identity unknown.
     pub dig_stop: Option<HostRef>,
+    /// An `AttackEntity`'s `entity`, when it is a `minecraft:item_frame`. `None` refuses the
+    /// reads of it (counted).
+    pub frame: Option<FacadeFrame>,
 }
 
 /// One firing of one event, carried across every listener of every jar.
@@ -1912,18 +1951,34 @@ pub struct EventFiring {
     /// position, shift key and visibility the game read as the firing started
     /// (`facade_distance.rs`, `facade_stance.rs`, `facade_visibility.rs`).
     player_call_unanswered: bool,
-    /// The same for a call that could have changed what a block click's player holds
+    /// The same for a call that could have changed what a block click's or an attack's player holds
     /// (`facade_held.rs`).
     pub(crate) hand_call_unanswered: bool,
-    /// Which block click this is, in its stacks' keys (`facade_held.rs`); 0 for a firing that is
+    /// Which block click or attack this is, in its stacks' keys (`facade_held.rs`); 0 for one that is
     /// none, or carries no hands.
     pub(crate) click: u64,
+    /// What `getItem()` of the attacked item frame answers every listener (`facade_frame.rs`).
+    pub(crate) frame_stack: Option<Value>,
+    /// The visibility write the listeners left for the game. An embedder that says
+    /// [`FacadeFrame::writable`] runs one listener, takes this and delivers it before the
+    /// listener's answer may cancel anything.
+    pub frame_write: FrameWrite,
     /// One token per play login, shared by clones and all listeners. Each host independently
     /// remembers whether it has seen this JOIN. Command registration carries no login signal.
     client_join: Option<Arc<()>>,
 }
 
 impl EventFiring {
+    /// Whether this is an attack on a `minecraft:item_frame`.
+    pub fn attacks_frame(&self) -> bool {
+        self.event == GameEvent::AttackEntity
+            && self
+                .context
+                .entity
+                .as_ref()
+                .is_some_and(|entity| entity.kind == crate::facade_frame::KIND)
+    }
+
     /// The position this attack or break hands its listeners, with what is known of its packet.
     fn dig_position(&self, attack: bool, pos: [i32; 3]) -> Value {
         if attack {
@@ -1977,6 +2032,7 @@ impl EventFiring {
             .chain(&self.block_hit)
             .chain(self.dig_pos.iter().map(|(_, value)| value))
             .chain(self.break_state.iter().map(|(_, _, value)| value))
+            .chain(&self.frame_stack)
         {
             crate::heap::visit_value_texts(object, |t| out.push(t));
         }
@@ -1985,11 +2041,21 @@ impl EventFiring {
     pub fn new(event: GameEvent, facade: Arc<EventFacade>, context: EventContext) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static CLICKS: AtomicU64 = AtomicU64::new(1);
-        let click = if event == GameEvent::UseBlock && context.held.is_some() {
+        let click = if crate::facade_held::owns(event) && context.held.is_some() {
             CLICKS.fetch_add(1, Ordering::Relaxed)
         } else {
             0
         };
+        let frame_stack = (event == GameEvent::AttackEntity)
+            .then(|| {
+                crate::facade_frame::attacked_stack(
+                    &facade,
+                    context.entity.as_ref(),
+                    context.frame.as_ref(),
+                    || CLICKS.fetch_add(1, Ordering::Relaxed),
+                )
+            })
+            .flatten();
         Self {
             event,
             facade,
@@ -2005,6 +2071,8 @@ impl EventFiring {
             player_call_unanswered: false,
             hand_call_unanswered: false,
             click,
+            frame_stack,
+            frame_write: FrameWrite::None,
             client_join: (event == GameEvent::ClientJoin).then(|| Arc::new(())),
         }
     }
@@ -2525,8 +2593,8 @@ impl StdHost {
     }
 
     /// Whether the running firing carries a clicked block's state, a player's position, a block
-    /// click's hands, a breaking player's game mode, or the players' shift keys or visibility, so
-    /// that
+    /// click's hands, a breaking player's game mode, an attacked item frame, or the players' shift
+    /// keys or visibility, so that
     /// [`Self::note_unanswered_world_call`] has something to guard.
     pub fn holds_clicked_state(&self) -> bool {
         self.game_event.as_deref().is_some_and(|firing| {
@@ -2535,6 +2603,7 @@ impl StdHost {
                 || crate::facade_held::holds_hands(firing)
                 || firing.context.break_creative.is_some()
                 || firing.context.break_crouching.is_some()
+                || firing.attacks_frame()
                 || !firing.facade.player_shift_keys.is_empty()
                 || !firing.facade.player_visibility.is_empty()
         })
@@ -2579,6 +2648,12 @@ impl StdHost {
     ) {
         if !self.holds_clicked_state() {
             return;
+        }
+        if crate::facade_frame::is_write(r)
+            && receiver.is_some_and(|receiver| self.is_attacked_frame(receiver))
+            && let Some(firing) = self.game_event.as_deref_mut()
+        {
+            firing.frame_write = FrameWrite::Refused;
         }
         let entity = |value: &Value| {
             crate::game_object::text(value)
@@ -2889,13 +2964,27 @@ impl StdHost {
             let answer = self.player_invisible_to(receiver, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
         }
-        // What a block click's player holds (`facade_held.rs`).
+        // The item frame an attack is about (`facade_frame.rs`).
+        if matches!(kind, Facade::Entity(_))
+            && crate::facade_frame::is_read(r)
+            && self.is_attacked_frame(receiver)
+        {
+            let answer = self.attacked_frame_read(receiver, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        if matches!(kind, Facade::Entity(_))
+            && crate::facade_frame::is_write(r)
+            && self.is_attacked_frame(receiver)
+        {
+            let answer = self.attacked_frame_write(receiver, r, args);
+            return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
+        }
+        // What a block click's or an attack's player holds (`facade_held.rs`).
         if let Facade::Player(uuid) = &kind
-            && crate::facade_held::is_read(r)
             && self
                 .game_event
                 .as_deref()
-                .is_some_and(|firing| firing.event == GameEvent::UseBlock)
+                .is_some_and(|firing| crate::facade_held::reads(firing.event, r))
         {
             let answer = self.clicked_hand_item(receiver, *uuid, r, args);
             return Some(answer.ok_or_else(|| NativeError::UnknownHostCall(r.clone())));
@@ -3124,11 +3213,12 @@ impl StdHost {
                 }
                 if let Some(answer) = crate::facade_world::player_member(
                     context.player,
-                    // A block click's hands were read above; nothing else answers from them.
+                    // A block click's and an attack's hands were read above; nothing else
+                    // answers from them.
                     context
                         .held
                         .as_ref()
-                        .filter(|_| event != GameEvent::UseBlock),
+                        .filter(|_| !crate::facade_held::owns(event)),
                     *uuid,
                     r,
                     args,
@@ -3275,14 +3365,17 @@ impl StdHost {
             });
             return Some(crate::facade_world::border_answer(text, bounds, r, args));
         }
+        if let Some(answer) = self.frame_stack_call(text, r, args) {
+            return Some(answer);
+        }
         if let Some(answer) = self.clicked_stack_call(text, r, args) {
             return Some(answer);
         }
         if let Some(rest) = text.strip_prefix(STACK) {
-            // UseBlock stacks have a click number and were handled above. A retained
-            // stack from another event must never read this click's inventory.
+            // UseBlock and AttackEntity stacks have a click number and were handled above. A
+            // retained stack from another event must never read this firing's inventory.
             let context = firing
-                .filter(|firing| firing.event != GameEvent::UseBlock)
+                .filter(|firing| !crate::facade_held::owns(firing.event))
                 .map(|firing| &firing.context);
             return Some(crate::facade_world::stack_answer(
                 text,
@@ -4006,6 +4099,16 @@ fn fabric_arguments(shape: Shape, firing: &EventFiring) -> Result<Vec<Value>, Na
             level(),
         ],
         Shape::UseItem => vec![player(), level(), hand()],
+        // PlayerMixin in fabric-events-interaction-v0 5.3.12 runs at Player.attack's head for a
+        // ServerPlayer and passes InteractionHand.MAIN_HAND and a null hit (offsets 26-36).
+        // UseEntity shares this shape and keeps its packet's hand.
+        Shape::AttackEntity if firing.event == GameEvent::AttackEntity => vec![
+            player(),
+            level(),
+            hand_marker(Some(false)),
+            target(),
+            Value::Ref(None),
+        ],
         Shape::AttackEntity => vec![player(), level(), hand(), target(), opaque("entity-hit")],
         Shape::Commands => {
             let selection = if firing.facade.dedicated {
@@ -5571,6 +5674,35 @@ mod tests {
             marker("enum/net/minecraft/world/InteractionHand/OFF_HAND".into())
         );
         assert_eq!(args[3], marker("game/entity/42".into()));
+    }
+
+    /// Fabric's own call at an attack: the main hand and no hit, whatever the hook left out.
+    #[test]
+    fn a_server_attack_passes_the_main_hand_and_a_null_hit() {
+        let firing = EventFiring::new(
+            GameEvent::AttackEntity,
+            Arc::new(EventFacade::default()),
+            EventContext {
+                player: Some(7),
+                level: Some("minecraft:overworld".into()),
+                entity: Some(FacadeEntity {
+                    id: 42,
+                    kind: "minecraft:item_frame".into(),
+                    level: None,
+                }),
+                ..EventContext::default()
+            },
+        );
+        assert_eq!(
+            fabric_arguments(Shape::AttackEntity, &firing).unwrap(),
+            [
+                player_marker(&EventFacade::default(), 7),
+                level_marker("minecraft:overworld"),
+                marker("enum/net/minecraft/world/InteractionHand/MAIN_HAND".into()),
+                marker("game/entity/42".into()),
+                Value::Ref(None),
+            ]
+        );
     }
 
     /// NeoForge's `EntityInteract#getTarget()` is the clicked entity and `getLevel()` the

@@ -2893,6 +2893,33 @@ impl StdHost {
         false
     }
 
+    /// Whether no selected game Mixin has code in what `WeightedList.codec(Codec)` runs in the
+    /// game before it returns (javap of 26.3), so its result is DFU's own `Codec.xmap` wrapper.
+    /// All of it is static: a handler on a constructor (Lithium's on `WeightedList.<init>`) runs
+    /// only when data is converted, which stays refused. `Absent`: true; `Pending`: false.
+    pub fn weighted_list_codec_exact(&self) -> bool {
+        const LIST: &str = "net/minecraft/util/random/WeightedList";
+        const ENTRY: &str = "net/minecraft/util/random/Weighted";
+        const OF_CODEC: &str = "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+        [
+            (LIST, "codec", OF_CODEC),
+            (LIST, "entryToListCodec", OF_CODEC),
+            (ENTRY, "codec", OF_CODEC),
+            (
+                ENTRY,
+                "codec",
+                "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;",
+            ),
+            (
+                ENTRY,
+                "lambda$codec$0",
+                "(Lcom/mojang/serialization/MapCodec;Lcom/mojang/serialization/codecs/RecordCodecBuilder$Instance;)Lcom/mojang/datafixers/kinds/App;",
+            ),
+        ]
+        .into_iter()
+        .all(|(owner, name, descriptor)| self.game_method_unselected(owner, name, descriptor))
+    }
+
     /// [`Self::game_method_unselected`] that also reads a Mixin opaque only for extending another
     /// Mixin ([`SelectedMixin::super_mixin`]): its own members, and those of every selected
     /// super-Mixin up the chain, must leave the method alone. `known` names a Mixin the caller has
@@ -4441,6 +4468,75 @@ mod tests {
         assert!(!host.pack_mixin_configs(BLOCKS).is_empty());
     }
 
+    /// lithium's and c2me's `CompoundTag` Mixins replace the map its constructor makes and
+    /// overwrite `copy`. Neither can change the codec `<clinit>` stores. A handler on the
+    /// store's own call, a merged store or a handler on a callback can.
+    #[test]
+    fn compound_codec_field_survives_only_mixins_off_its_dataflow() {
+        const TAG: &str = "net/minecraft/nbt/CompoundTag";
+        const DESC: &str = "Lcom/mojang/serialization/Codec;";
+        let mixin = |name: &str, body: &str| {
+            (
+                format!("demo/{name}.java"),
+                format!(
+                    "package demo;\n\
+                     import org.spongepowered.asm.mixin.*;\n\
+                     import org.spongepowered.asm.mixin.injection.*;\n\
+                     @Mixin(targets = \"net.minecraft.nbt.CompoundTag\")\n\
+                     public class {name} {{ {body} }}\n"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            mixin(
+                "TagAlloc",
+                "@Unique private static final java.util.HashMap DUMMY = new java.util.HashMap();\n\
+                 @ModifyArg(method = \"<init>()V\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/nbt/CompoundTag;<init>(Ljava/util/Map;)V\"))\n\
+                 private static java.util.Map map(java.util.Map old) { return DUMMY; }\n\
+                 @Overwrite public Object copy() { return null; }",
+            ),
+            mixin(
+                "TagArg",
+                "@ModifyArg(method = \"<clinit>\", at = @At(value = \"INVOKE\", target = \"Lcom/mojang/serialization/Codec;comapFlatMap(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;\"))\n\
+                 private static java.util.function.Function read(java.util.function.Function old) { return null; }",
+            ),
+            mixin(
+                "TagLambda",
+                "@Overwrite private static Object lambda$static$0(Object value) { return null; }",
+            ),
+            mixin(
+                "TagMutable",
+                "@Shadow @Mutable @Final public static Object CODEC;",
+            ),
+        ]) else {
+            return;
+        };
+        for (name, exact) in [
+            ("demo/TagAlloc", true),
+            ("demo/TagArg", false),
+            ("demo/TagLambda", false),
+        ] {
+            let host = host(&classes, &[(name, TAG)]);
+            assert_eq!(host.game_static_exact(TAG, "CODEC", DESC), exact, "{name}");
+        }
+        let mutable = host(&classes, &[("demo/TagMutable", TAG)]);
+        assert!(!mutable.game_static_exact(TAG, "CODEC", "Ljava/lang/Object;"));
+        // The four declaration owners have no fact table: any injector counts them.
+        for (owner, field) in [
+            (
+                "net/minecraft/client/resources/model/sprite/Material",
+                "CODEC",
+            ),
+            ("net/minecraft/world/phys/Vec2", "CODEC"),
+            ("net/minecraft/network/chat/Style$Serializer", "CODEC"),
+            ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT"),
+        ] {
+            assert!(host(&classes, &[]).game_static_exact(owner, field, DESC));
+            let changed = host(&classes, &[("demo/TagArg", owner)]);
+            assert!(!changed.game_static_exact(owner, field, DESC), "{owner}");
+        }
+    }
+
     #[test]
     fn a_clinit_handler_on_the_dataflow_counts_the_colour_fields() {
         let Some(classes) = classes(&[listener("TAIL"), listener("HEAD")]) else {
@@ -5424,6 +5520,49 @@ mod tests {
         let food = format!("(Lnet/minecraft/world/food/FoodProperties;)L{item};");
         assert!(!component.game_builder_exact(&call(item, "food", &food)));
         assert!(StdHost::new().game_builder_exact(&call(item, "food", &food)));
+    }
+
+    /// The factory's result is DFU's own only while no handler sits in the static methods it
+    /// runs. Lithium's Mixin on the list's constructor leaves them alone.
+    #[test]
+    fn weighted_list_codecs_follow_the_mixins_in_their_factories() {
+        const LIST: &str = "net/minecraft/util/random/WeightedList";
+        const ENTRY: &str = "net/minecraft/util/random/Weighted";
+        let hook = |name: &str, target: &str, method: &str| {
+            let kind = if name == "Made" { "" } else { "static " };
+            mixin(
+                name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private {kind}void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        };
+        let Some(classes) = classes(&[
+            hook("Factory", LIST, "codec"),
+            hook("Helper", LIST, "entryToListCodec"),
+            hook("Entry", ENTRY, "codec"),
+            hook("Fields", ENTRY, "lambda$codec$0"),
+            hook("Stream", LIST, "streamCodec"),
+            hook("Made", LIST, "<init>(Ljava/util/List;)V"),
+        ]) else {
+            return;
+        };
+        for (name, target, exact) in [
+            ("Factory", LIST, false),
+            ("Helper", LIST, false),
+            ("Entry", ENTRY, false),
+            ("Fields", ENTRY, false),
+            ("Stream", LIST, true),
+            ("Made", LIST, true),
+        ] {
+            let host = host(&classes, &[(&format!("demo/{name}"), target)]);
+            assert_eq!(host.weighted_list_codec_exact(), exact, "{name}");
+        }
+        assert!(StdHost::new().weighted_list_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.weighted_list_codec_exact());
     }
 
     /// Block `Properties` factories (`of`, `ofLegacyCopy`, `ofFullCopy`) run `<init>`, and

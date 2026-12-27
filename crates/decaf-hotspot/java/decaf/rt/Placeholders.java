@@ -542,6 +542,11 @@ public final class Placeholders {
     private static final String WEIGHT_BUILD = "()L" + WEIGHTED + ";";
     private static final String WEIGHT_CODEC = WEIGHTED
             + "#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+    private static final String WEIGHT_ELEMENTS = WEIGHTED
+            + "#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+    /** The shim class of the pinned surface. */
+    private static final String WEIGHTED_SHA =
+            "b9ff8f0a3c15079c0dde8268de8676a19c533b80beba7e74180b315e1f827159";
     private static final String WEIGHT_OPTIONAL =
             "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;";
 
@@ -555,6 +560,8 @@ public final class Placeholders {
     private static final HashMap<Mark, WeightScope> WEIGHTED_SCOPES = new HashMap<>();
     private record WeightedSource(Object codec, Object map, WeightScope scope) {}
     private record WeightedField(Object codec, String name, Object fallback) {}
+    /** One result of the Codec overload and the block state codec it was made from. */
+    private record WeightedElements(Object codec, Object elements) {}
 
     private static boolean weightedScope(Object object, long epoch) {
         if (object == null) return false;
@@ -581,16 +588,18 @@ public final class Placeholders {
     }
 
     /** Called only by JNI after verifying the producer and counting the call.
-     * No use of a generated codec with an arbitrary MapCodec argument is admitted. */
+     * No use of a generated codec with an arbitrary MapCodec argument is admitted.
+     * The Codec overload keeps its ordinary placeholder when a class is not the
+     * pinned one: that call was always allowed, only a use of its result is not. */
     private static Object makeWeighted(String key, String call, Object source, long epoch) {
         if (Driver.loader == null || epoch != Carriers.factsEpoch()) return null;
+        if (call.equals(WEIGHT_ELEMENTS)) return makeWeightedElements(key, call, source);
         try {
             Class<?> builder = Driver.classFor(WEIGHT_BUILDER);
             Class<?> list = Driver.classFor(WEIGHTED);
             if (!Carriers.pinnedClass(builder,
                             "0e6df64f37aa875954e696595ce483568093e903e67f161403afe58635785ecb")
-                    || !Carriers.pinnedClass(list,
-                            "b9ff8f0a3c15079c0dde8268de8676a19c533b80beba7e74180b315e1f827159")
+                    || !Carriers.pinnedClass(list, WEIGHTED_SHA)
                     || builder.getSuperclass() != Object.class || list.getSuperclass() != Object.class
                     || !Modifier.isFinal(list.getModifiers()) || Modifier.isFinal(builder.getModifiers())
                     || builder.getInterfaces().length != 0 || list.getInterfaces().length != 0
@@ -621,6 +630,42 @@ public final class Placeholders {
         } catch (Exception | LinkageError unavailable) {
             return null;
         }
+    }
+
+    /**
+     * WeightedList.codec(Codec) ends in Codec.xmap, whose result is a Codec$2: non-null, and
+     * with DFU's own fieldOf. Its name, element and list conversions stay unknown. Only the
+     * bridge calls this, for the live BlockState.CODEC placeholder, after counting the call.
+     */
+    private static Object makeWeightedElements(String key, String call, Object elements) {
+        try {
+            Class<?> codec = Class.forName("com.mojang.serialization.Codec", false,
+                    Placeholders.class.getClassLoader());
+            Object result = make(codec, key, call, false);
+            if (result != null && DfuCodecs.admittedBlockStateCodec(elements) && pinnedWeightedList()) {
+                captures(result, new WeightedElements(result, elements));
+            }
+            return result;
+        } catch (Exception | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    private static boolean pinnedWeightedList() {
+        try {
+            return Carriers.pinnedClass(Driver.classFor(WEIGHTED), WEIGHTED_SHA);
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    /** The one use of such a result: Codec.fieldOf(String), which only captures it. The
+     * element codec's own permission carries the session and the facts epoch. */
+    private static boolean weightedElementsField(Object self, Object data, String site) {
+        return data instanceof WeightedElements w && w.codec() == self
+                && site.equals("com/mojang/serialization/Codec#fieldOf(Ljava/lang/String;)"
+                        + "Lcom/mojang/serialization/MapCodec;")
+                && DfuCodecs.admittedBlockStateCodec(w.elements());
     }
 
     /** A weighted fallback is unknown, so never run DFU's optional constructor
@@ -742,6 +787,8 @@ public final class Placeholders {
                     case SET_FIELD -> DfuCodecs.structureSetText();
                     case "net/minecraft/util/ExtraCodecs#VECTOR3FLcom/mojang/serialization/Codec;" ->
                         DfuCodecs.vectorText();
+                    case "net/minecraft/nbt/CompoundTag#CODECLcom/mojang/serialization/Codec;" ->
+                        DfuCodecs.admittedCompoundName(self) ? DfuCodecs.compoundText() : null;
                     case RGB_FIELD,
                          "net/minecraft/core/UUIDUtil#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/storage/loot/predicates/LootItemCondition#DIRECT_CODECLcom/mojang/serialization/Codec;",
@@ -788,18 +835,20 @@ public final class Placeholders {
 
     public static void checkCodecField(Object self, Object data, String site) {
         if (!DfuCodecs.admittedCodecField(self, false) && !mapped(self, data)
-                && !mappedListField(self, data, site)) {
+                && !mappedListField(self, data, site) && !weightedElementsField(self, data, site)) {
             throw used(self, site);
         }
     }
 
     /** DFU captures the default and defers the name in MapCodec.xmap.
-     * As with BlockState, neither the enum codecs nor the patch codec
+     * As with BlockState, neither the enum codecs, the patch codec nor
+     * ExtraCodecs.POSITIVE_FLOAT (Codec.FLOAT.validate, a Codec$2)
      * overrides Codec.optionalFieldOf(String, Object) in the pinned surface. */
     public static void checkMappedOptional(Object self, Object data, Object fallback, String site) {
         if (!mapped(self, data) && !DfuCodecs.admittedBlockStateCodec(self)
                 && !(DfuCodecs.admittedCodecField(self, false) && switch (callOf(self)) {
                     case "net/minecraft/core/component/DataComponentPatch#CODECLcom/mojang/serialization/Codec;",
+                         "net/minecraft/util/ExtraCodecs#POSITIVE_FLOATLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/placement/AbstractSpreadingStructurePlacement$FrequencyReductionMethod#CODECLcom/mojang/serialization/Codec;",
                          "net/minecraft/world/level/levelgen/structure/placement/RandomSpreadType#CODECLcom/mojang/serialization/Codec;" -> true;
                     default -> false;
@@ -1514,7 +1563,7 @@ public final class Placeholders {
         return type.getName().replace('.', '/');
     }
 
-    /** Two verified DFU mappings and a default-valued optional field. */
+    /** Two verified DFU mappings, their validate form and a default-valued optional field. */
     private static boolean writeCountedMapping(java.lang.classfile.ClassBuilder cb,
             ClassDesc declared, ClassDesc carrier, String method, String descriptor, String site) {
         int flags = ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC;
@@ -1535,6 +1584,15 @@ public final class Placeholders {
                         .invokestatic(SELF, "checkMappedOptional", guard);
                 code.aload(0).aload(1).aload(2).invokespecial(declared, method, signature, true).areturn();
             });
+            return true;
+        }
+        // DFU 10.0.21 Codec.validate, bci 0..8, is only flatXmap(checker, checker) on the
+        // receiver. The parent default reaches the counted flatXmap below.
+        if (method.equals("validate") && descriptor.equals(
+                "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;")) {
+            cb.withMethodBody(method, signature, flags, code -> code
+                    .aload(0).aload(1).aload(1).ldc(site).invokestatic(SELF, "checkMappingSource", guard)
+                    .aload(0).aload(1).invokespecial(declared, method, signature, true).areturn());
             return true;
         }
         boolean flat = method.equals("flatXmap");

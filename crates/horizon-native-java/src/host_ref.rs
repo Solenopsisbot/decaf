@@ -114,6 +114,8 @@ pub struct HostRef {
 enum Payload {
     Callback(crate::callback_marker::Row),
     ServerScope(u64),
+    /// Named, nonempty stack observed during an event. Only the producer may attach this.
+    EventStack(String),
     KeyFields([Value; 2]),
     VanillaKeyLocation,
     FactoryAllocation,
@@ -3848,6 +3850,23 @@ impl HostRef {
         self.payload = Some(FACTORY.clone());
     }
 
+    /// Callers include the firing number and the source slot in the key. A later firing can
+    /// see the same object, even if it moved slots or its count changed.
+    pub(crate) fn event_stack(key: String, item: &str) -> Self {
+        let mut handle = Self::new(HostKind::GameTransient, key);
+        handle.payload = Some(Arc::new(Payload::EventStack(item.to_owned())));
+        handle
+    }
+
+    /// The item in a nonempty stack observed in a firing. A parsed marker has no such proof.
+    #[doc(hidden)]
+    pub fn event_stack_item(&self) -> Option<&str> {
+        match self.payload.as_deref()? {
+            Payload::EventStack(item) => Some(item),
+            _ => None,
+        }
+    }
+
     /// The `BlockHitResult` of one click, and the one `BlockPos` in its final `blockPos` field.
     /// The game makes both for that click, so two of these are one object exactly when they
     /// share an origin, however equal their keys are.
@@ -4329,6 +4348,13 @@ impl HostRef {
             && crate::server_values::same_block_state_unknown(self.key(), other.key())
         {
             return None;
+        }
+        // ItemStack's item is final. Equal item names alone never prove identity. Only two
+        // reads of one slot in one firing have the same key and the producer's evidence.
+        match (self.event_stack_item(), other.event_stack_item()) {
+            (Some(a), Some(b)) if a == b => return (self == other).then_some(true),
+            (Some(_), None) | (None, Some(_)) if self == other => return None,
+            _ => {}
         }
         // Only the registry relates a field's object to an entry a lookup names, and an
         // entity constant leaves the registry unproven. Two different keys prove nothing.

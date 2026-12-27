@@ -357,6 +357,7 @@ mod dig_starts;
 mod engine;
 #[cfg(decaf_hotspot)]
 mod engine_hotspot;
+mod frame_write;
 pub mod game_dispatch;
 mod game_hooks;
 /// Decaf-on-HotSpot (`crates/decaf-hotspot`), compiled into this crate against [`runtime`] by
@@ -1894,13 +1895,18 @@ impl Hooks for HorizonJava {
     /// A player attacked an entity (Fabric's `AttackEntityCallback`, NeoForge's
     /// `AttackEntityEvent`).
     fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut AttackEntityEvent<'_>) -> Flow {
+        let player = self.acting_player(host);
+        // Fabric's `player.level()`; HotSpot runs no listener whose `Level` it can't hand over.
         let context = EventContext {
-            player: self.acting_player(host),
+            level: acting_level(host),
+            player,
+            held: player.and_then(|uuid| server_facts::attacking_hand(host, uuid)),
             entity: Some(FacadeEntity {
                 id: event.entity,
                 kind: event.kind.to_owned(),
                 level: None,
             }),
+            frame: server_facts::attacked_frame(host, event.entity, event.kind),
             ..EventContext::default()
         };
         let fired = self.fire_bridged(
@@ -2522,6 +2528,13 @@ impl HorizonJava {
                 facade.player_visibility = server_facts::player_visibility(host);
             }
         }
+        // The attacked item frame, held against the entity a listener's `setInvisible` reaches.
+        let frame = server
+            .as_deref_mut()
+            .and_then(|host| frame_write::Target::of(host, event, &context));
+        if let Some(known) = &mut context.frame {
+            known.writable = frame.is_some();
+        }
         let defer_seeds = server.is_some() || sound_server.is_some() || hit_host.is_some();
         let mut firing = EventFiring::new(event, Arc::new(facade), context);
         // Every jar's batch opens first: the listeners then run as one event, in the loaders'
@@ -2553,7 +2566,13 @@ impl HorizonJava {
         }
         let order = listener_order(&state.jars, &firing, &wanted);
         let (counts, recorded_sounds) =
-            run_listeners_with_sounds(&mut state.jars, &order, &mut firing);
+            run_listeners_with_sounds(&mut state.jars, &order, &mut firing, &mut |on| match (
+                &frame,
+                server.as_deref_mut(),
+            ) {
+                (Some(frame), Some(host)) => frame.deliver(host, on),
+                _ => Err(None),
+            });
         for loaded in &mut state.jars {
             loaded.host.set_host_deferred_server_sound_seeds(false);
         }
@@ -3162,13 +3181,17 @@ fn run_listeners(
     order: &[(usize, usize)],
     firing: &mut EventFiring,
 ) -> Vec<(usize, usize)> {
-    run_listeners_with_sounds(jars, order, firing).0
+    run_listeners_with_sounds(jars, order, firing, &mut |_| Err(None)).0
 }
 
+/// [`run_listeners`], which also answers the sounds each jar's listeners recorded. An attacked
+/// item frame's visibility goes to the game through `deliver` as each listener returns, before
+/// its answer may end the firing (`frame_write.rs`).
 fn run_listeners_with_sounds(
     jars: &mut [LoadedJar],
     order: &[(usize, usize)],
     firing: &mut EventFiring,
+    deliver: &mut dyn FnMut(bool) -> frame_write::Delivered,
 ) -> (Vec<(usize, usize)>, Vec<(usize, runtime::SoundRecord)>) {
     let mut counts = vec![(0, 0); jars.len()];
     let mut recorded_sounds = Vec::new();
@@ -3185,11 +3208,17 @@ fn run_listeners_with_sounds(
             // each run of consecutive listeners of it in the loaders' order, with its host
             // and the firing handed over and back (`engine_hotspot::run_listeners`). A listener
             // whose answer decides (`embed::DECIDING_EVENTS`) stops the batch there and the
-            // firing with it, as a stopping interpreter listener does below.
-            let end = order[next..]
-                .iter()
-                .position(|&(other, _)| other != at)
-                .map_or(order.len(), |run| next + run);
+            // firing with it, as a stopping interpreter listener does below. An attack on an
+            // item frame runs one listener a batch: what it wrote reaches the game before the
+            // next one runs.
+            let end = if firing.attacks_frame() {
+                next
+            } else {
+                order[next..]
+                    .iter()
+                    .position(|&(other, _)| other != at)
+                    .map_or(order.len(), |run| next + run)
+            };
             let slots: Vec<usize> = std::iter::once(slot)
                 .chain(order[next..end].iter().map(|&(_, slot)| slot))
                 .collect();
@@ -3197,7 +3226,12 @@ fn run_listeners_with_sounds(
             let loaded = &mut jars[at];
             sound::share_unknown_sound_streams([&mut loaded.host], &sound_streams);
             let sounds_before = firing.sounds.len();
+            let before = frame_write::Before::of(firing);
             let outcomes = crate::engine::run_listeners(loaded, &slots, firing);
+            let void = before.and_then(|before| before.settle(firing, deliver));
+            if let Some(why) = void {
+                loaded.host.note_unknown_game_hook(why);
+            }
             if firing.sounds.len() > sounds_before {
                 for effect in firing.sounds[sounds_before..].iter().cloned() {
                     recorded_sounds.push((at, effect));
@@ -3210,7 +3244,7 @@ fn run_listeners_with_sounds(
                 match outcome {
                     Ok(run) => {
                         counts[at].0 += usize::from(run.ran);
-                        stop |= run.stop;
+                        stop |= run.stop && void.is_none();
                     }
                     Err(_) => counts[at].1 += 1,
                 }
@@ -3230,9 +3264,14 @@ fn run_listeners_with_sounds(
         sound::share_unknown_sound_streams([&mut *host], &sound_streams);
         let (id, listener) = (&row.id, &listeners[slot]);
         let sounds_before = firing.sounds.len();
+        let before = frame_write::Before::of(firing);
         let outcome = caught(&format!("{} listener from {}", id, listener.source), || {
             jar.run_game_listener(listener, firing, host, &ExecutionBudget::within(JAR_BUDGET))
         });
+        let void = before.and_then(|before| before.settle(firing, deliver));
+        if let Some(why) = void {
+            host.note_unknown_game_hook(why);
+        }
         if firing.sounds.len() > sounds_before {
             for effect in firing.sounds[sounds_before..].iter().cloned() {
                 recorded_sounds.push((at, effect));
@@ -3241,7 +3280,7 @@ fn run_listeners_with_sounds(
         match outcome {
             Ok(Ok(run)) => {
                 counts[at].0 += usize::from(run.ran);
-                if run.stop {
+                if run.stop && void.is_none() {
                     break;
                 }
             }

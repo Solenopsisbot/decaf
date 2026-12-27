@@ -268,6 +268,23 @@ fn with_vm(tag: &str, body: impl FnOnce(&mut JNIEnv) -> Result<(), String>) {
             "net/minecraft/world/phys/HitResult.java",
             "package net.minecraft.world.phys;\npublic abstract class HitResult { }\n",
         ),
+        (
+            "net/minecraft/world/entity/decoration/BlockAttachedEntity.java",
+            "package net.minecraft.world.entity.decoration;\npublic abstract class BlockAttachedEntity extends net.minecraft.world.entity.Entity { }\n",
+        ),
+        (
+            "net/minecraft/world/entity/decoration/HangingEntity.java",
+            "package net.minecraft.world.entity.decoration;\npublic abstract class HangingEntity extends BlockAttachedEntity { }\n",
+        ),
+        (
+            "net/minecraft/world/entity/decoration/ItemFrame.java",
+            ITEM_FRAME_SOURCE,
+        ),
+        (
+            "net/minecraft/world/entity/decoration/GlowItemFrame.java",
+            "package net.minecraft.world.entity.decoration;\npublic class GlowItemFrame extends ItemFrame { }\n",
+        ),
+        ("net/minecraft/world/item/ItemStack.java", ITEM_STACK_SOURCE),
         ("decaf/rt/WorldThreadsProbe.java", WORLD_THREADS_PROBE),
         ("decaf/rt/TypedProbe.java", TYPED_PROBE),
         (
@@ -345,6 +362,30 @@ public class ServerLevel {
 } // ServerLevel
 "#;
 
+/// `ItemFrame.getItem` and what an attacked frame's stack answers (routes 8 to 10, after the
+/// server's), then its visibility (11 and 12), which javac names through `ItemFrame` too.
+const ITEM_FRAME_SOURCE: &str = r#"package net.minecraft.world.entity.decoration;
+
+import decaf.rt.Bridge;
+import net.minecraft.world.item.ItemStack;
+
+public class ItemFrame extends HangingEntity {
+    public ItemStack getItem() { return (ItemStack) Bridge.call(8, this, new Object[0]); }
+    public boolean isInvisible() { return Bridge.unZ(Bridge.call(11, this, new Object[0])); }
+    public void setInvisible(boolean on) { Bridge.call(12, this, new Object[] { on }); }
+} // ItemFrame
+"#;
+
+const ITEM_STACK_SOURCE: &str = r#"package net.minecraft.world.item;
+
+import decaf.rt.Bridge;
+
+public final class ItemStack {
+    public boolean isEmpty() { return Bridge.unZ(Bridge.call(9, this, new Object[0])); }
+    public String toString() { return (String) Bridge.call(10, this, new Object[0]); }
+} // ItemStack
+"#;
+
 fn facts() -> Facts {
     let mut facts = Facts::default();
     for name in [
@@ -362,6 +403,11 @@ fn facts() -> Facts {
         "net/minecraft/stats/Stat",
         "net/minecraft/world/item/component/Bees",
         "net/minecraft/world/phys/HitResult",
+        "net/minecraft/world/entity/decoration/BlockAttachedEntity",
+        "net/minecraft/world/entity/decoration/HangingEntity",
+        "net/minecraft/world/entity/decoration/ItemFrame",
+        "net/minecraft/world/entity/decoration/GlowItemFrame",
+        "net/minecraft/world/item/ItemStack",
     ] {
         facts.insert_class(name, Shim::default());
     }
@@ -404,7 +450,166 @@ fn facts() -> Facts {
             "()I",
         );
     }
+    for (owner, name, descriptor) in [
+        (
+            "net/minecraft/world/entity/decoration/ItemFrame",
+            "getItem",
+            "()Lnet/minecraft/world/item/ItemStack;",
+        ),
+        ("net/minecraft/world/item/ItemStack", "isEmpty", "()Z"),
+        (
+            "net/minecraft/world/item/ItemStack",
+            "toString",
+            "()Ljava/lang/String;",
+        ),
+        (
+            "net/minecraft/world/entity/decoration/ItemFrame",
+            "isInvisible",
+            "()Z",
+        ),
+        (
+            "net/minecraft/world/entity/decoration/ItemFrame",
+            "setInvisible",
+            "(Z)V",
+        ),
+    ] {
+        facts.push_member(false, false, owner, name, descriptor);
+    }
     facts
+}
+
+/// Kiwi's `instanceof ItemFrame`, then `getItem().isEmpty()`, then
+/// `setInvisible(!isInvisible())`, each value read back at once.
+#[test]
+fn an_attacked_item_frame_is_an_item_frame_that_holds_its_stack() {
+    if in_child(
+        "bridge::player_tests::an_attacked_item_frame_is_an_item_frame_that_holds_its_stack",
+    ) {
+        return;
+    }
+    with_vm("item-frame", |env| {
+        use horizon_native_java::events::{
+            EventContext, EventFacade, EventFiring, FacadeEntity, FacadeFrame, FacadeStack,
+            GameEvent,
+        };
+        const ENTITY_TYPE: &str = "Lnet/minecraft/world/entity/Entity;";
+        const STACK_TYPE: &str = "Lnet/minecraft/world/item/ItemStack;";
+        const FRAME_CLASS: &str = "net.minecraft.world.entity.decoration.ItemFrame";
+        let session = install(State::try_new(StdHost::with_counted_history(), facts())?);
+        let attack = |id: i32, kind: &str, item: Option<&str>| {
+            let facade = EventFacade {
+                entity_incarnations: [(id, 1)].into(),
+                ..EventFacade::default()
+            };
+            let context = EventContext {
+                entity: Some(FacadeEntity {
+                    id,
+                    kind: kind.into(),
+                    level: None,
+                }),
+                frame: Some(FacadeFrame {
+                    item: Some(item.map(|item| FacadeStack {
+                        item: item.into(),
+                        count: 1,
+                    })),
+                    invisible: Some(false),
+                    writable: true,
+                    ..FacadeFrame::default()
+                }),
+                ..EventContext::default()
+            };
+            let firing = EventFiring::new(GameEvent::AttackEntity, facade.into(), context);
+            with(|s| s.backend.host().set_game_event_firing(Some(firing)));
+        };
+        let entity = |id: i32| {
+            Value::Host(HostRef::new(
+                HostKind::GameEntity,
+                format!("game/entity/{id}/1"),
+            ))
+        };
+
+        for (id, item) in [(9, Some("minecraft:map")), (10, None)] {
+            attack(id, "minecraft:item_frame", item);
+            let frame = cross(env, &entity(id), ENTITY_TYPE);
+            assert_eq!((frame.class.as_str(), frame.counted), (FRAME_CLASS, 0));
+            assert!(!session_pinned(&entity(id)));
+            let before = with(|s| s.backend.host().unknown_host_call_count());
+            let get = |env: &mut JNIEnv| {
+                let stack = env
+                    .call_method(
+                        frame.object.as_obj(),
+                        "getItem",
+                        format!("(){STACK_TYPE}"),
+                        &[],
+                    )
+                    .and_then(|v| v.l())
+                    .unwrap();
+                env.new_global_ref(stack).unwrap()
+            };
+            let (stack, again) = (get(env), get(env));
+            assert!(same(env, &stack, &again), "getItem made a second stack");
+            let empty = env
+                .call_method(stack.as_obj(), "isEmpty", "()Z", &[])
+                .and_then(|v| v.z())
+                .unwrap();
+            assert_eq!(empty, item.is_none());
+            for on in [true, false] {
+                env.call_method(
+                    frame.object.as_obj(),
+                    "setInvisible",
+                    "(Z)V",
+                    &[JValue::Bool(on.into())],
+                )
+                .unwrap();
+                let read = env
+                    .call_method(frame.object.as_obj(), "isInvisible", "()Z", &[])
+                    .and_then(|v| v.z())
+                    .unwrap();
+                assert_eq!(read, on);
+            }
+            let counted = with(|s| s.backend.host().unknown_host_call_count()) - before;
+            assert_eq!(counted, 0, "{item:?}");
+            if item.is_some() {
+                // Retain the first stack. Another read on a later attack might be the same
+                // stack or a new one. Do not tell Java they are different by manufacturing one.
+                attack(id, "minecraft:item_frame", item);
+                let read = env.call_method(
+                    frame.object.as_obj(),
+                    "getItem",
+                    format!("(){STACK_TYPE}"),
+                    &[],
+                );
+                let threw = env.exception_check().unwrap();
+                env.exception_clear().unwrap();
+                assert!(
+                    threw && read.is_err(),
+                    "manufactured a second stack for a later attack"
+                );
+                assert!(same(env, &stack, &again));
+            }
+        }
+
+        // A glow item frame is another class: no exact object, so no answer about its class.
+        attack(11, "minecraft:glow_item_frame", None);
+        let glow = cross(env, &entity(11), ENTITY_TYPE);
+        assert!(!glow.class.starts_with("net.minecraft."), "{}", glow.class);
+        // Nor is an entity no firing names a frame, or a stack no frame handed out.
+        with(|s| s.backend.host().set_game_event_firing(None));
+        let unnamed = cross(env, &entity(12), ENTITY_TYPE);
+        assert!(
+            !unnamed.class.starts_with("net.minecraft."),
+            "{}",
+            unnamed.class
+        );
+        let loose = Value::Host(HostRef::new(
+            HostKind::GameTransient,
+            "game/stack/frame/9/1/1",
+        ));
+        assert!(try_cross(env, &loose, STACK_TYPE).is_err());
+        drop((glow, unnamed));
+        drop(session);
+        Ok(())
+    });
 }
 
 #[test]

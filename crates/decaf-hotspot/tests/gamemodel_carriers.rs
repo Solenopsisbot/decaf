@@ -8362,9 +8362,15 @@ public class CompoundMappings {{
         ("dfu_map_unpinned", "mapped();", tag_codec, &changed),
         (
             "dfu_map_source",
-            "CompoundTag.CODEC.toString();",
+            "CompoundTag.CODEC.parse(JavaOps.INSTANCE, Map.of());",
             tag_codec,
             &facts,
+        ),
+        (
+            "dfu_name_unpinned",
+            "CompoundTag.CODEC.toString();",
+            tag_codec,
+            &changed,
         ),
         (
             "dfu_map_foreign",
@@ -16652,6 +16658,128 @@ public class SpawnWeights {{
     }
 }
 
+/// VillagersPlus' `OreVeinProcessor.CODEC` (26.3-4.1.0): `WeightedList.codec(BlockState.CODEC)`
+/// as a required record field. Both reads stay counted and only `fieldOf` accepts the result.
+#[test]
+fn counted_weighted_block_states_only_permit_a_required_field() {
+    let list = "WeightedList#codec(Lcom/mojang/serialization/Codec;)";
+    let leaf = "BlockState#CODEC";
+    registration_probe("weighted-states", |launch, facts| {
+        let dir = surface().dir.join("weighted-states");
+        fs::create_dir_all(&dir).unwrap();
+        let changed = dir.join("changed.txt");
+        let mut text = fs::read(facts).unwrap();
+        text.push(b'\n');
+        fs::write(&changed, text).unwrap();
+        let once = [(leaf, 1), (list, 1)];
+        let shared = [(leaf, 1), (list, 2)];
+        let nonempty = [(leaf, 2), (list, 1), ("WeightedList#nonEmptyCodec(", 1)];
+        let make = "var ores = net.minecraft.util.random.WeightedList.codec(BlockState.CODEC);";
+        for (name, body, failure, expected, surface) in [
+            (
+                "states_record",
+                r#"var field = ores.fieldOf("ores");
+                   if (field.getClass() != Codec.INT.fieldOf("n").getClass()
+                           || !field.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("ores")))
+                       throw new AssertionError("DFU field");
+                   MapCodec<net.minecraft.util.random.WeightedList<BlockState>> map =
+                       RecordCodecBuilder.mapCodec(i -> i.group(
+                           Codec.INT.fieldOf("target").forGetter(v -> { throw new AssertionError("eager getter"); }),
+                           field.forGetter(v -> { throw new AssertionError("eager getter"); }))
+                           .apply(i, (target, states) -> { throw new AssertionError("eager value"); }));
+                   if (!map.keys(JavaOps.INSTANCE).distinct().toList().equals(List.of("target", "ores")))
+                       throw new AssertionError("record keys");"#,
+                None,
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "states_data",
+                r#"ores.fieldOf("ores").codec().parse(JavaOps.INSTANCE, Map.of("ores", List.of()));"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "states_name",
+                r#"ores.fieldOf("ores").toString();"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "states_optional",
+                r#"ores.optionalFieldOf("ores");"#,
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "states_list",
+                "ores.listOf();",
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            (
+                "states_map",
+                "ores.<Object>xmap(v -> v, v -> { throw new AssertionError(); });",
+                Some(list),
+                once.as_slice(),
+                facts,
+            ),
+            // The same #705 key, but another element codec: no permission.
+            (
+                "states_shared_key",
+                r#"ores.fieldOf("ores");
+                   net.minecraft.util.random.WeightedList.codec(Codec.INT).fieldOf("other");"#,
+                Some(list),
+                shared.as_slice(),
+                facts,
+            ),
+            (
+                "states_nonempty",
+                r#"net.minecraft.util.random.WeightedList.nonEmptyCodec(BlockState.CODEC).fieldOf("ores");"#,
+                Some("WeightedList#nonEmptyCodec("),
+                nonempty.as_slice(),
+                facts,
+            ),
+            (
+                "states_unpinned",
+                r#"ores.fieldOf("ores");"#,
+                Some(list),
+                once.as_slice(),
+                changed.as_path(),
+            ),
+        ] {
+            let report = launch(name, &format!("{make}\n{body}"), surface);
+            let failed = report["failed"].as_array().unwrap();
+            assert_eq!(
+                failed.len(),
+                usize::from(failure.is_some()),
+                "{name}: {report}"
+            );
+            if let Some(member) = failure {
+                let text = failed[0].as_str().unwrap();
+                assert!(
+                    text.contains("unknown value from counted host call") && text.contains(member),
+                    "{name}: {report}"
+                );
+            }
+            let counts = hotspot_counts(&report);
+            assert_eq!(counts.len(), expected.len(), "{name}: {report}");
+            for (member, count) in expected {
+                assert!(
+                    counts
+                        .iter()
+                        .any(|(key, n)| key.contains(*member) && *n == *count),
+                    "{name}: {report}"
+                );
+            }
+        }
+    });
+}
+
 fn registration_probe(tag: &str, probe: impl FnOnce(&dyn Fn(&str, &str, &Path) -> Value, &Path)) {
     let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") else {
         assert!(std::env::var_os("DECAF_REQUIRE_MODMETA").is_none());
@@ -17193,6 +17321,174 @@ fn vector3f_alternative_keeps_the_original_dfu_name() {
                 .any(|(k, n)| k.contains("ExtraCodecs#VECTOR3F") && *n == 1),
             "{result}"
         );
+    });
+}
+
+/// Athena, Jade, MRU and Lost Cities declare records over these fields. Each read counts and
+/// each `Codec.validate` or `xmap` on `Material.CODEC` counts under the DFU mapping it runs.
+#[test]
+fn client_codec_constants_admit_only_their_declarations() {
+    const MATERIAL: &str = "net.minecraft.client.resources.model.sprite.Material.CODEC";
+    const VEC2: &str = "net.minecraft.world.phys.Vec2.CODEC";
+    const STYLE: &str = "net.minecraft.network.chat.Style.Serializer.CODEC";
+    const FLOAT: &str = "net.minecraft.util.ExtraCodecs.POSITIVE_FLOAT";
+    const TAG: &str = "net.minecraft.nbt.CompoundTag.CODEC";
+    const FLAT: &str = "com/mojang/serialization/Codec#flatXmap(";
+    const XMAP: &str = "com/mojang/serialization/Codec#xmap(";
+    registration_probe("codec-constants", |launch, facts| {
+        let result = launch(
+            "codec_constants",
+            &format!(
+                r#"
+            var codecs = Map.<String, Codec<?>>of("material", {MATERIAL}, "vec", {VEC2},
+                    "style", {STYLE}, "float", {FLOAT});
+            codecs.forEach((name, codec) -> {{
+                if (!codec.fieldOf(name).keys(JavaOps.INSTANCE).distinct().toList().equals(List.of(name))
+                        || !codec.optionalFieldOf(name).codec().parse(JavaOps.INSTANCE, Map.of())
+                                .getOrThrow().isEmpty()
+                        || !codec.listOf().parse(JavaOps.INSTANCE, List.of()).getOrThrow().isEmpty())
+                    throw new AssertionError(name);
+            }});
+            if ({FLOAT}.optionalFieldOf("period", 12f).codec()
+                    .parse(JavaOps.INSTANCE, Map.of()).getOrThrow() != 12f)
+                throw new AssertionError("float default");
+            {MATERIAL}.validate(value -> {{ throw new AssertionError("eager check"); }})
+                    .fieldOf("particle").keys(JavaOps.INSTANCE).toList();
+            {MATERIAL}.<Integer>xmap(value -> {{ throw new AssertionError("eager decode"); }},
+                    value -> {{ throw new AssertionError("eager encode"); }});
+            java.util.function.Function unused = value -> {{ throw new AssertionError("eager mapping"); }};
+            Codec name = Codec.PASSTHROUGH.comapFlatMap(unused, unused);
+            Codec tag = {TAG};
+            // Only DFU may read the name while eagerly constructing the enclosing codec.
+            // A direct call by mod code still meets the placeholder guard below.
+            String expected = Codec.either(name, Codec.STRING).xmap(unused, unused).toString();
+            String observed = Codec.either(tag, Codec.STRING).xmap(unused, unused).toString();
+            if (!observed.equals(expected) || !observed.contains("passthrough[comapFlatMapped]"))
+                throw new AssertionError("either name " + observed);
+        "#
+            ),
+            facts,
+        );
+        assert_eq!(result["failed"], serde_json::json!([]), "{result}");
+        let counts = hotspot_counts(&result);
+        assert_eq!(counts.len(), 7, "{result}");
+        for (key, expected) in [
+            ("sprite/Material#CODEC", 3),
+            ("phys/Vec2#CODEC", 1),
+            ("Style$Serializer#CODEC", 1),
+            ("ExtraCodecs#POSITIVE_FLOAT", 2),
+            ("CompoundTag#CODEC", 1),
+            (FLAT, 1),
+            (XMAP, 1),
+        ] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|(k, n)| k.contains(key) && *n == expected),
+                "{key}: {result}"
+            );
+        }
+
+        let id = "x -> x, x -> x";
+        for (name, code, member, counted) in [
+            (
+                "constant_compound_direct_name",
+                format!("{TAG}.toString();"),
+                "CompoundTag#CODEC",
+                1,
+            ),
+            (
+                "constant_material_name",
+                format!("{MATERIAL}.toString();"),
+                "sprite/Material#CODEC",
+                1,
+            ),
+            (
+                "constant_material_decode",
+                format!(
+                    "{MATERIAL}.fieldOf(\"m\").codec().parse(JavaOps.INSTANCE, Map.of(\"m\", \"a:b\"));"
+                ),
+                "sprite/Material#CODEC",
+                1,
+            ),
+            (
+                "constant_checked_decode",
+                format!(
+                    "{MATERIAL}.validate(com.mojang.serialization.DataResult::success).parse(JavaOps.INSTANCE, \"a:b\");"
+                ),
+                FLAT,
+                2,
+            ),
+            (
+                "constant_checked_twice",
+                format!(
+                    "{MATERIAL}.validate(com.mojang.serialization.DataResult::success).validate(com.mojang.serialization.DataResult::success);"
+                ),
+                FLAT,
+                2,
+            ),
+            (
+                "constant_vec_decode",
+                format!("{VEC2}.parse(JavaOps.INSTANCE, List.of(1f, 2f));"),
+                "phys/Vec2#CODEC",
+                1,
+            ),
+            (
+                "constant_vec_default",
+                format!("((Codec) {VEC2}).optionalFieldOf(\"v\", 1);"),
+                "phys/Vec2#CODEC",
+                1,
+            ),
+            (
+                "constant_vec_map",
+                format!("((Codec<Object>) (Codec) {VEC2}).<Object>xmap({id});"),
+                "phys/Vec2#CODEC",
+                1,
+            ),
+            (
+                "constant_style_check",
+                format!("{STYLE}.validate(com.mojang.serialization.DataResult::success);"),
+                "Style$Serializer#CODEC",
+                1,
+            ),
+            (
+                "constant_float_decode",
+                format!("{FLOAT}.parse(JavaOps.INSTANCE, 1f);"),
+                "ExtraCodecs#POSITIVE_FLOAT",
+                1,
+            ),
+            (
+                "constant_float_encode",
+                format!("{FLOAT}.encodeStart(JavaOps.INSTANCE, 1f);"),
+                "ExtraCodecs#POSITIVE_FLOAT",
+                1,
+            ),
+            (
+                "constant_float_name",
+                format!("{FLOAT}.toString();"),
+                "ExtraCodecs#POSITIVE_FLOAT",
+                1,
+            ),
+            (
+                "constant_tag_encode",
+                format!("{TAG}.encodeStart(JavaOps.INSTANCE, null);"),
+                "CompoundTag#CODEC",
+                1,
+            ),
+        ] {
+            let report = launch(name, &code, facts);
+            let failed = report["failed"].as_array().unwrap();
+            assert_eq!(failed.len(), 1, "{name}: {report}");
+            let failure = failed[0].as_str().unwrap();
+            assert!(
+                failure.contains(member)
+                    && failure.contains("unknown value from counted host call"),
+                "{name}: {report}"
+            );
+            let counts = hotspot_counts(&report);
+            assert_eq!(counts.len(), counted, "{name}: {report}");
+            assert!(counts.iter().all(|(_, n)| *n == 1), "{name}: {report}");
+        }
     });
 }
 

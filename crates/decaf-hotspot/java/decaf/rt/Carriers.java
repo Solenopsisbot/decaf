@@ -1265,6 +1265,26 @@ public final class Carriers {
         }
     }
 
+    // The stack of an attacked item frame (Rust State::exact_game_class). 26.3's ItemStack is
+    // final, extends Object and overrides toString alone, so equals and hashCode are identity.
+    // A default of an interface that is no shim would run outside the bridge.
+    static boolean isItemStackShim(Class<?> cls) {
+        try {
+            syncEpoch();
+            String name = "net/minecraft/world/item/ItemStack";
+            if (cls != load(name) || !isShim(cls) || !Modifier.isFinal(cls.getModifiers())
+                    || cls.getSuperclass() != Object.class
+                    || !shimDeclaresMethod(name, "isEmpty", "()Z")
+                    || !shimDeclaresMethod(name, "toString", "()Ljava/lang/String;")) return false;
+            for (Class<?> type : allInterfaces(cls)) {
+                if (!isShim(type)) return false;
+            }
+            return true;
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
     // Generated Fabric fdcd7c055. Pin the declaring classes of both stubs whose
     // intermediate JVM crossing the adjacent codec setter can omit.
     // Tags match set_component_codec. An unverified source takes the original instructions.

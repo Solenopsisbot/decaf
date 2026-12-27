@@ -1933,6 +1933,11 @@ impl HostSession {
             .host
     }
 
+    /// The host, read only, while the session is open.
+    pub fn host(&self) -> Option<&StdHost> {
+        self.runtime.as_deref().map(|runtime| &*runtime.host)
+    }
+
     /// M1 (docs/hotspot/mixin.md, "Plugin decisions"): from now on the runtime Mixin index
     /// answers from the launch's real Mixin selection ([`crate::runtime::LaunchMixinDecisions`]), read
     /// from the JVM once Mixin has selected. The session's runtime drops its index so the next

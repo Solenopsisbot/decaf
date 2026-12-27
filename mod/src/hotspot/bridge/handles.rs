@@ -19,6 +19,9 @@ pub(super) struct Handles {
     /// The slots of [`HostRef::is_dig_stop`] positions, which `hosts` files by origin.
     /// HostRef equality uses the kind and coordinate key. Identity remains in `hosts`.
     dig_stops: HashMap<HostRef, Vec<i64>>,
+    /// A stack may move or be retained by Java. Never mint a second object for the same
+    /// item from a different firing while the previous stack might still be live.
+    event_stacks: HashMap<String, Vec<i64>>,
 }
 
 struct Slot {
@@ -298,7 +301,12 @@ impl Handles {
         let Value::Host(new) = value else {
             return Vec::new();
         };
-        let equals: Vec<i64> = if new.is_dig_stop() {
+        let equals: Vec<i64> = if let Some(item) = new.event_stack_item() {
+            let Some(stacks) = self.event_stacks.get(item) else {
+                return Vec::new();
+            };
+            stacks.clone()
+        } else if new.is_dig_stop() {
             let filed = self.hosts.get(&View::Key(new) as &dyn Lookup);
             filed.copied().into_iter().collect()
         } else if !self.dig_stops.is_empty() && matches!(View::of(new), View::Key(_)) {
@@ -326,6 +334,12 @@ impl Handles {
         match &value {
             Value::Host(handle) => {
                 self.hosts.insert(handle.into(), id);
+                if let Some(item) = handle.event_stack_item() {
+                    self.event_stacks
+                        .entry(item.to_owned())
+                        .or_default()
+                        .push(id);
+                }
                 if handle.is_dig_stop() {
                     self.dig_stops.entry(handle.clone()).or_default().push(id);
                 }
@@ -366,6 +380,14 @@ impl Handles {
         let Slot { value, .. } = slot.take()?;
         match &value {
             Value::Host(handle) => {
+                if let Some(item) = handle.event_stack_item()
+                    && let Some(ids) = self.event_stacks.get_mut(item)
+                {
+                    ids.retain(|slot| *slot != id);
+                    if ids.is_empty() {
+                        self.event_stacks.remove(item);
+                    }
+                }
                 if handle.is_dig_stop()
                     && let Some(ids) = self.dig_stops.get_mut(handle)
                 {

@@ -856,10 +856,12 @@ The H8 facts snapshot records loader counts before serializing, distinguishes th
 
 `EventFactory.createArrayBacked(type, factory)` with a callback type the mod's own loader defines keeps the mod's real objects on HotSpot (`decaf/rt/fabric/ModEvents`). The host still allocates the event and records each registration. After that, with the bridge state released, the JVM runs the mod's factory on a typed listener array. It runs once with an empty array before the event is returned, and once per `register`, as `ArrayBackedEvent` of fabric-api-base 2.1.0 does. `invoker()` answers the factory's last result, by identity. A listener or factory exception reaches the mod unchanged. A factory that throws during `register` leaves the listener in place and the old invoker current, as on Fabric.
 
+`createArrayBacked(type, empty, factory)` follows `EventFactory`'s own wrapper around the factory. Without listeners `invoker()` answers `empty` itself, with one it answers that listener itself, and the mod's factory first runs for the second. So `empty` may be null, and a null factory throws at the second `register`, not at creation.
+
 This needs the pinned transfer module set, whose first module is fabric-api-base, and the five event classes' own digests. No mixin may target those classes, except C2ME's pinned `IArrayBackedEvent`, which only reads the listener array. `invoker()` still refuses these cases with "no shim class".
 
-* an event that saw `addPhaseOrdering` or a phase other than `Event.DEFAULT_PHASE`, because the bridge lacks Fabric's phase sort
-* the three-argument `createArrayBacked(type, empty, factory)` and `createWithPhases`
+* an event that accepted `addPhaseOrdering` or a phase other than `Event.DEFAULT_PHASE`, because the bridge lacks Fabric's phase sort
+* `createWithPhases`
 * a callback type from the game, a library or the JDK
 * a factory from `EventFactory.invoker`, and Fabric API's own events.
 

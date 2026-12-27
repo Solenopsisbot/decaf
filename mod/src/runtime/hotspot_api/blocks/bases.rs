@@ -12,7 +12,7 @@ pub(super) const DOOR: &str = "net/minecraft/world/level/block/DoorBlock";
 pub(super) const SHULKER: &str = "net/minecraft/world/level/block/ShulkerBoxBlock";
 pub(super) const STAINED_GLASS: &str = "net/minecraft/world/level/block/StainedGlassBlock";
 pub(super) const DOUBLE_PLANT: &str = "net/minecraft/world/level/block/DoublePlantBlock";
-const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
+pub(super) const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
 const ROTATED_PILLAR: &str = "net/minecraft/world/level/block/RotatedPillarBlock";
 const DIRECTIONAL: &str = "net/minecraft/world/level/block/DirectionalBlock";
 const HORIZONTAL: &str = "net/minecraft/world/level/block/HorizontalDirectionalBlock";
@@ -168,6 +168,15 @@ const BASES: &[Base] = &[
         reads: &[(SHULKER, "FACING", &[])],
         default: &[("FACING", "up")],
         registers: 2,
+    },
+    // VegetationBlock.<init> only calls Block (0..2). It has no field, <clinit>,
+    // interface or createBlockStateDefinition (javap -p -c 26.3).
+    Base {
+        class: VEGETATION,
+        properties: &[],
+        reads: &[],
+        default: &[],
+        registers: 1,
     },
     // DoublePlantBlock.createBlockStateDefinition adds HALF (0..14). Its
     // <init> calls VegetationBlock (0..2), which only calls Block (0..2),

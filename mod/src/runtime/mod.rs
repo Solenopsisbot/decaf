@@ -140,6 +140,7 @@ mod facade_abilities;
 mod facade_attributes;
 mod facade_break_mode;
 mod facade_distance;
+mod facade_frame;
 mod facade_held;
 mod facade_identity;
 mod facade_saved_data;

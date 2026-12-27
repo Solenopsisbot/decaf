@@ -145,6 +145,14 @@ impl StdHost {
         bootstrap: &Value,
         uninterrupted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<Value> {
+        if crate::runtime::epoch_ladder::on() {
+            eprintln!(
+                "simple registry root_add_hooks={} real_fabric={} neoforge={}",
+                self.root_add_hooks_exposed,
+                self.real_fabric_selection,
+                self.is_neoforge_game_classes()
+            );
+        }
         if self.root_add_hooks_exposed
             || !self.real_fabric_selection
             || self.is_neoforge_game_classes()

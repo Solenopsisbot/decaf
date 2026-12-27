@@ -2884,25 +2884,37 @@ impl State {
     /// RegistryBootstrap from the typed JVM route. Invalid operands go
     /// back through normal counted dispatch, including placeholder checks.
     fn register_simple(&mut self, env: &mut JNIEnv, args: &[Value]) -> Result<Option<Value>, Fail> {
+        let declined = |reason: &str| {
+            if crate::runtime::epoch_ladder::on() {
+                eprintln!("simple registry refused {reason}");
+            }
+            Ok(None)
+        };
+        if crate::runtime::epoch_ladder::on() {
+            eprintln!(
+                "simple registry server={:?} reviewed_client={} before_freeze={}",
+                self.registry_initialization, self.client_simple_registries, self.before_freeze
+            );
+        }
         const SAM: &str = "net/minecraft/core/registries/BuiltInRegistries$RegistryBootstrap";
         if !self.simple_registry_phase()
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
         {
-            return Ok(None);
+            return declined("phase or surface");
         }
         let [key @ Value::Host(k), loader @ Value::Host(l)] = args else {
-            return Ok(None);
+            return declined("arguments");
         };
         if k.kind() != HostKind::ResourceKey || l.kind() != HostKind::Callback {
-            return Ok(None);
+            return declined("operand kind");
         }
         let (Some(key_id), Some(loader_id)) = (self.handles.id(key), self.handles.id(loader))
         else {
-            return Ok(None);
+            return declined("identity");
         };
         if !self.handles.java_origin(loader_id) {
-            return Ok(None);
+            return declined("bootstrap origin");
         }
         let key_obj = self.object_for(env, key_id)?;
         let loader_obj = self.object_for(env, loader_id)?;
@@ -2911,7 +2923,7 @@ impl State {
             || !self.is_instance_of(env, &key_obj, "net/minecraft/resources/ResourceKey")?
             || !self.is_instance_of(env, &loader_obj, SAM)?
         {
-            return Ok(None);
+            return declined("operand class");
         }
         let key_root = env.new_global_ref(&key_obj)?;
         let loader_root = env.new_global_ref(&loader_obj)?;
@@ -2925,7 +2937,7 @@ impl State {
             .host()
             .install_simple_registry(key, loader, window)
         else {
-            return Ok(None);
+            return declined("host");
         };
         self.backend.host_calls += 1;
         self.pin_global_for_session(key_id, key_root);
@@ -3155,7 +3167,10 @@ impl State {
     ///   `HostRef::canonical`): a `ServerPlayer`. The façade lists only players the server's
     ///   list holds, which vanilla builds as `ServerPlayer` itself (`PlayerList#placeNewPlayer`,
     ///   `#respawn`). A player whose session is unknown (`game/player/<uuid>`) may be any of
-    ///   their objects, so it stays a carrier, its identity counted.
+    ///   their objects, so it stays a carrier, its identity counted;
+    /// - the item frame the running event is about and the stack an attacked one holds
+    ///   (`StdHost::attacked_frame_class`), and a nonempty stack the acting player holds
+    ///   (`StdHost::held_stack_in_firing`).
     ///
     /// Between two servers ([`Self::end_server`]) neither: no server holds them, and
     /// `encode_value` refuses them before asking.
@@ -3178,6 +3193,13 @@ impl State {
                 if handle.key().starts_with(PLAYER_PREFIX) && handle.canonical() =>
             {
                 SERVER_PLAYER
+            }
+            HostKind::GameTransient if self.backend.host_ref()?.held_stack_in_firing(handle) => {
+                ITEM_STACK
+            }
+            // `GameValue` is `ItemStack.EMPTY`, what an empty frame holds.
+            HostKind::GameEntity | HostKind::GameTransient | HostKind::GameValue => {
+                self.backend.host_ref()?.attacked_frame_class(handle)?
             }
             _ => return None,
         };
@@ -4643,7 +4665,7 @@ impl State {
         // identities. A class name on a different host handle never does.
         if matches!(
             exact,
-            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES
+            OPS | SCOREBOARD | PLAY_LISTENER | LEVEL_RESOURCE | ABILITIES | ITEM_FRAME
         ) {
             return None;
         }
@@ -4748,7 +4770,9 @@ impl State {
 
     /// The three operations remain unknown. A builder receives no entries:
     /// add, addAll, and every other operation still refuse. The only codec
-    /// source eligible here is the actual pinned SpawnerData map codec.
+    /// sources eligible here are the actual pinned SpawnerData map codec and,
+    /// for the `Codec` overload, the live counted `BlockState.CODEC` placeholder.
+    /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
         env: &mut JNIEnv<'l>,
@@ -4776,6 +4800,26 @@ impl State {
         let epoch = FACTS_EPOCH.load(Ordering::Acquire);
         let source = match (route.kind, r.name.as_str(), argument) {
             (RouteKind::Static, "builder", None) if recv.is_null() => JObject::null(),
+            (RouteKind::Static, "codec", Some(arg))
+                if recv.is_null() && r.descriptor == WEIGHTED_ELEMENTS_DESC =>
+            {
+                // DFU's name for the list codec reads the element codec's, so
+                // an arbitrary codec could run mod code here. A field's
+                // placeholder is known by identity, session and facts epoch.
+                if !self.backend.host().weighted_list_codec_exact()
+                    || !env
+                        .call_static_method(
+                            "decaf/rt/DfuCodecs",
+                            "admittedBlockStateCodec",
+                            "(Ljava/lang/Object;)Z",
+                            &[JValue::Object(&arg)],
+                        )?
+                        .z()?
+                {
+                    return Ok(None);
+                }
+                arg
+            }
             (RouteKind::Static, "codec", Some(arg)) if recv.is_null() => {
                 let Some(map) = self.dfu_static_codecs.get(&(
                     "net/minecraft/world/level/biome/MobSpawnSettings$SpawnerData".into(),
@@ -5888,7 +5932,11 @@ impl State {
         // Explicit defense-in-depth invariant: every bare `alloc_object` MUST come from a typed
         // `Value::Host` handle (never a raw legacy `Value::Ref` marker) on the verified
         // exact-shim allow-list (never a `$$Impl` or un-allowlisted class).
-        if !matches!(value, Value::Host(_)) || !is_verified_exact_shim(carrier) {
+        // An event stack's ItemStack shim is audited below. The
+        // class stays off the list: any other stack's handle does not prove it is one.
+        let event_stack = carrier == ITEM_STACK
+            && matches!(&value, Value::Host(h) if self.exact_game_class(h) == Some(ITEM_STACK));
+        if !matches!(value, Value::Host(_)) || !(is_verified_exact_shim(carrier) || event_stack) {
             return Err(Fail::Refuse(format!(
                 "{value:?} declared {ty}: unverified bare-alloc class {carrier}"
             )));
@@ -5944,7 +5992,7 @@ impl State {
         let (obj, same_class) = {
             let class = &self.carriers[carrier];
             debug_assert!(
-                is_verified_exact_shim(&class.class),
+                is_verified_exact_shim(&class.class) || event_stack,
                 "bare alloc_object on unverified class {}",
                 class.class
             );
@@ -5975,6 +6023,18 @@ impl State {
                     .z()?
             {
                 return Err(Fail::Refuse("unaudited InteractionResult shim".into()));
+            }
+            if event_stack
+                && !env
+                    .call_static_method(
+                        "decaf/rt/Carriers",
+                        "isItemStackShim",
+                        "(Ljava/lang/Class;)Z",
+                        &[JValue::Object(class.jclass.as_obj())],
+                    )?
+                    .z()?
+            {
+                return Err(Fail::Refuse("unaudited ItemStack shim".into()));
             }
             if carrier == DATA_PATCH
                 && !env
@@ -6433,17 +6493,47 @@ impl State {
         // attachment_codec.rs identifies the non-null CompoundTag.CODEC.
         // Static records also dereference EntityType.CODEC for xmap.
         // The eager name makes the mapping a second counted operation.
+        // Material's name holds its record's constructor lambda, so its
+        // mappings (validate included) stay counted in the same way.
         let mapping_source = field.name == "CODEC"
             && matches!(
                 field.owner,
-                "net/minecraft/nbt/CompoundTag" | "net/minecraft/world/entity/EntityType"
+                "net/minecraft/nbt/CompoundTag"
+                    | "net/minecraft/world/entity/EntityType"
+                    | "net/minecraft/client/resources/model/sprite/Material"
             );
+        // 26.3 public static final fields, stored once by a straight-line
+        // <clinit> (javap): Material 32..56 Codec.either(..).xmap (Codec$2),
+        // Vec2 102..125 FLOAT.listOf().comapFlatMap (Codec$2), Style$Serializer
+        // 11..17 MAP_CODEC.codec() (MapCodecCodec), ExtraCodecs 501..513
+        // FLOAT.validate (Codec$2). None overrides a registration default.
+        // A selected Mixin that could change the stored codec leaves the
+        // read an ordinary counted placeholder.
+        let declaration = matches!(
+            (field.owner, field.name),
+            (
+                "net/minecraft/client/resources/model/sprite/Material",
+                "CODEC"
+            ) | ("net/minecraft/world/phys/Vec2", "CODEC")
+                | ("net/minecraft/network/chat/Style$Serializer", "CODEC")
+                | ("net/minecraft/util/ExtraCodecs", "POSITIVE_FLOAT")
+        );
+        let compound = field.owner == "net/minecraft/nbt/CompoundTag" && field.name == "CODEC";
+        let unchanged = (declaration || compound)
+            && self
+                .backend
+                .host()
+                .game_static_exact(field.owner, field.name, field.desc);
+        if declaration && !unchanged {
+            return Ok(());
+        }
         let tag_entry = field.owner == "net/minecraft/tags/TagEntry" && field.name == "CODEC";
         if !oracle
             && !registration
             && !template_pool
             && !mapping_source
             && !generation
+            && !declaration
             && !tag_entry
         {
             return Ok(());
@@ -6480,7 +6570,7 @@ impl State {
         env.call_static_method(
             "decaf/rt/DfuCodecs",
             "admitCodecField",
-            "(Ljava/lang/Object;JZZZZ)V",
+            "(Ljava/lang/Object;JZZZZZ)V",
             &[
                 JValue::Object(obj),
                 JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
@@ -6492,6 +6582,9 @@ impl State {
                         .into(),
                 ),
                 JValue::Bool(placement.into()),
+                // The mapping admission above predates the Mixin gate. Only
+                // the exact name depends on it.
+                JValue::Bool((compound && unchanged).into()),
             ],
         )?;
         Ok(())
@@ -6522,7 +6615,10 @@ impl State {
         // only. Never return it as the result of another invocation.
         if !matches!(
             call.as_str(),
-            WEIGHTED_CODEC_CALL | WEIGHTED_BUILD_CALL | WEIGHTED_BUILDER_CALL
+            WEIGHTED_CODEC_CALL
+                | WEIGHTED_ELEMENTS_CALL
+                | WEIGHTED_BUILD_CALL
+                | WEIGHTED_BUILDER_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
             let obj = self.object_for(env, id)?;
@@ -8153,6 +8249,11 @@ impl Backend {
     /// The host between model calls: the session's own reference, lent on.
     pub fn host(&mut self) -> &mut StdHost {
         self.session().host_mut()
+    }
+
+    /// The host, read only; `None` while no session is open.
+    fn host_ref(&self) -> Option<&StdHost> {
+        self.session.as_ref()?.host()
     }
 
     /// H6 (docs/hotspot/sandbox.md, "File streams"): the session's model context, for the
@@ -9949,9 +10050,12 @@ const WEIGHTED_BUILDER: &str = "net/minecraft/util/random/WeightedList$Builder";
 const WEIGHTED_BUILDER_CALL: &str = "net/minecraft/util/random/WeightedList#builder()Lnet/minecraft/util/random/WeightedList$Builder;";
 const WEIGHTED_BUILD_CALL: &str = "net/minecraft/util/random/WeightedList$Builder#build()Lnet/minecraft/util/random/WeightedList;";
 const WEIGHTED_CODEC_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;";
+const WEIGHTED_ELEMENTS_CALL: &str = "net/minecraft/util/random/WeightedList#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const WEIGHTED_ELEMENTS_DESC: &str =
+    "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
 /// Each counted result gets its own placeholder. Sharing the codec result
-/// with an arbitrary MapCodec argument could let that argument through.
+/// with an arbitrary codec argument could let that argument through.
 fn weighted_method(route: &Route) -> bool {
     matches!(
         (
@@ -9963,6 +10067,7 @@ fn weighted_method(route: &Route) -> bool {
             WEIGHTED_LIST,
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
+                | WEIGHTED_ELEMENTS_DESC
         ) | (
             WEIGHTED_LIST,
             "builder",
@@ -10665,6 +10770,9 @@ const DEDICATED_PLAYER_LIST: &str = "net/minecraft/server/dedicated/DedicatedPla
 const PLAYER_PREFIX: &str = "game/player/";
 /// The class of every player the server's list holds.
 const SERVER_PLAYER: &str = "net/minecraft/server/level/ServerPlayer";
+/// The class of a `minecraft:item_frame`, and of what it holds (`State::exact_game_class`).
+const ITEM_FRAME: &str = "net/minecraft/world/entity/decoration/ItemFrame";
+const ITEM_STACK: &str = "net/minecraft/world/item/ItemStack";
 
 /// Whether `handle` is one of the running server's own objects, which the next server makes
 /// anew ([`State::end_server`]): the host's rule ([`crate::runtime::ends_with_the_server`]:
@@ -10985,6 +11093,14 @@ pub(crate) const EXACT_SHIM_OBJECT_OVERRIDDEN: &[ExactShimEntry] = &[
             "pinned per life, not for the session (State::player_pins): the game holds the current life's object in PlayerList.players until the next life (respawn, End exit) or the logout (State::player_left)",
         ),
         why: "javap 26.3 server jar: super=Player -> Avatar -> LivingEntity -> Entity -> Object, all shims; every interface in the closure is a game or Fabric-injected shim (ContainerUser, Attackable, WaypointTransmitter, Waypoint, Nameable, EntityAccess, UniquelyIdentifyable, ScoreHolder, SyncedDataHolder, DataComponentGetter, ItemOwner, SlotProvider, DebugValueSource, TypedInstance; AttachmentTarget, EntityLoadData, PermissionContextOwner, PacketContextProvider), 0 non-shim defaults; on NeoForge 26.3.0.101 Entity extends AttachmentHolder and the chain implements IEntityExtension, ILivingEntityExtension and IPlayerExtension, all NeoForge shims that override none of toString/equals/hashCode; toString/equals/hashCode are Entity's shim bridge stubs, which the host's entity model answers (equals and hashCode by entity id)",
+    },
+    // The item frame an event is about (`State::exact_game_class`).
+    ExactShimEntry {
+        class: ITEM_FRAME,
+        pin: PinPolicy::WhenHostStronglyReachable(
+            "not pinned: the level holds the frame until it is removed, which the bridge does not follow; a Java object nobody holds may be made again",
+        ),
+        why: "javap 26.3: super=HangingEntity -> BlockAttachedEntity -> Entity -> Object, all shims, none below Entity overriding equals/hashCode; Entity's interfaces are the ones listed for ServerPlayer; toString is routed and refuses without the entity's position",
     },
 ];
 

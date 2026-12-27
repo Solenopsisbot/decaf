@@ -4,7 +4,8 @@ use super::{Inputs, Work, command_fixture, inputs};
 use decaf_hotspot::embed::{self, ServerBoundary, Session};
 use decaf_hotspot::vm::{Vm, VmConfig};
 use horizon_native_java::events::{
-    EventContext, EventFacade, EventFiring, FacadeLevel, FacadePlayer, GameEvent, GameListener,
+    EventContext, EventFacade, EventFiring, FacadeEntity, FacadeLevel, FacadePlayer, FacadeStack,
+    GameEvent, GameListener, HeldItems,
 };
 use jni::JNIEnv;
 use jni::objects::{JClass, JValue};
@@ -330,6 +331,82 @@ public class Views implements ModInitializer {
     ),
 ];
 
+/// A server attack reaches its Fabric listener with the main hand and a null hit, and Kiwi's test
+/// of the held item (`KUtil.onAttackEntity` offsets 40-52) reads the live stack.
+#[test]
+fn entity_attack_reads_the_held_item_on_the_server() {
+    probe_cases(
+        "entity_attack_reads_the_held_item_on_the_server",
+        &["attack"],
+    );
+}
+
+const ATTACK: &[(&str, &str)] = &[
+    (
+        "net/minecraft/world/entity/Entity",
+        "package net.minecraft.world.entity; public abstract class Entity {}",
+    ),
+    (
+        "net/minecraft/world/entity/player/Player",
+        "package net.minecraft.world.entity.player; \
+         public abstract class Player extends net.minecraft.world.entity.Entity { \
+         public net.minecraft.world.item.ItemStack getItemInHand( \
+         net.minecraft.world.InteractionHand hand) { return null; } }",
+    ),
+    (
+        "net/minecraft/world/phys/EntityHitResult",
+        "package net.minecraft.world.phys; public class EntityHitResult {}",
+    ),
+    (
+        "net/minecraft/world/item/Item",
+        "package net.minecraft.world.item; public class Item {}",
+    ),
+    (
+        "net/minecraft/world/item/Items",
+        "package net.minecraft.world.item; public class Items { \
+         public static final Item END_PORTAL_FRAME = null; }",
+    ),
+    (
+        "net/minecraft/world/item/ItemStack",
+        "package net.minecraft.world.item; public final class ItemStack { \
+         public boolean is(Object item) { return false; } }",
+    ),
+    (
+        "net/fabricmc/fabric/api/event/player/AttackEntityCallback",
+        r#"package net.fabricmc.fabric.api.event.player;
+import net.fabricmc.fabric.api.event.Event;
+public interface AttackEntityCallback {
+    Event<AttackEntityCallback> EVENT = null;
+    net.minecraft.world.InteractionResult interact(net.minecraft.world.entity.player.Player player,
+        net.minecraft.world.level.Level level, net.minecraft.world.InteractionHand hand,
+        net.minecraft.world.entity.Entity entity, net.minecraft.world.phys.EntityHitResult hit);
+}"#,
+    ),
+    (
+        "w/Views",
+        r#"package w;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.Items;
+public class Views implements ModInitializer {
+    public static int attacks, frames;
+    public void onInitialize() {
+        AttackEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
+            if (hand != InteractionHand.MAIN_HAND || level == null || entity == null || hit != null)
+                throw new AssertionError("wrong server attack argument");
+            var held = player.getItemInHand(hand);
+            if (held != player.getItemInHand(hand)) throw new AssertionError("two hand stacks");
+            if (held.is(Items.END_PORTAL_FRAME)) frames++;
+            attacks++;
+            return InteractionResult.PASS;
+        });
+    }
+}"#,
+    ),
+];
+
 #[test]
 fn uncertain_retirement() {
     probe_cases(
@@ -360,6 +437,8 @@ fn probe_cases(test: &str, cases: &[&str]) {
         .unwrap();
     let jar = if cases == ["dig"] {
         super::fixture(&work.0, DIG, "w", "Views")
+    } else if cases == ["attack"] {
+        super::fixture(&work.0, ATTACK, "w", "Views")
     } else {
         command_fixture(&work.0, brigadier, SOURCES, "w", "Views")
     };
@@ -572,6 +651,82 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
     if tick_first {
         env.call_static_method(&class, "tickFirst", "()V", &[])
             .unwrap();
+    }
+    if case == "attack" {
+        embed::server_boundary(&mut env, ServerBoundary::Start { dedicated }).unwrap();
+        embed::server_boundary(
+            &mut env,
+            ServerBoundary::Levels(Some(map(17, &[OVER, END]))),
+        )
+        .unwrap();
+        let batch = of(AttackEntity);
+        assert_eq!(batch.len(), 1);
+        // The held item, then how many attacks ran and how many saw the frame. An unread hand
+        // fails the listener.
+        for (held, attacks, frames) in [
+            (Some("minecraft:end_portal_frame"), 1, 1),
+            (Some("minecraft:stick"), 2, 1),
+            (None, 2, 1),
+        ] {
+            let facade = EventFacade {
+                entity_incarnations: [(42, 1)].into(),
+                players: vec![FacadePlayer {
+                    uuid: 1,
+                    session: 1,
+                    life: 1,
+                    level: Some(OVER.into()),
+                    ..Default::default()
+                }],
+                levels: vec![FacadeLevel {
+                    id: OVER.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut firing = EventFiring::new(
+                AttackEntity,
+                Arc::new(facade),
+                EventContext {
+                    player: Some(1),
+                    level: Some(OVER.into()),
+                    entity: Some(FacadeEntity {
+                        id: 42,
+                        kind: "minecraft:item_frame".into(),
+                        level: None,
+                    }),
+                    frame: Some(horizon_native_java::events::FacadeFrame {
+                        item: Some(Some(FacadeStack {
+                            item: "minecraft:map".into(),
+                            count: 1,
+                        })),
+                        ..Default::default()
+                    }),
+                    held: held.map(|item| HeldItems {
+                        main_hand: Some(FacadeStack {
+                            item: item.into(),
+                            count: 1,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let result = embed::run_listeners(&mut env, batch.iter().copied(), &mut firing);
+            if held.is_some() {
+                assert!(
+                    matches!(result.as_slice(), [Ok(r)] if r.ran && !r.stop),
+                    "{held:?}: {result:?}"
+                );
+            } else {
+                assert!(matches!(result.as_slice(), [Err(_)]), "{result:?}");
+            }
+            assert_eq!(number(&mut env, "attacks"), attacks, "{held:?}");
+            assert_eq!(number(&mut env, "frames"), frames, "{held:?}");
+        }
+        session.close(&mut env);
+        att.detach().unwrap();
+        let _ = unsafe { vm.destroy() };
+        return;
     }
     if case == "dig" {
         embed::server_boundary(&mut env, ServerBoundary::Start { dedicated }).unwrap();

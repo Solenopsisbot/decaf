@@ -60,7 +60,7 @@ pub(crate) const STACK: &str = "game/stack/";
 pub(crate) const ITEM: &str = "game/item/";
 
 const STACK_DESCRIPTOR: &str = "()Lnet/minecraft/world/item/ItemStack;";
-const HAND_ENUM: &str = "enum/net/minecraft/world/InteractionHand/";
+pub(crate) const HAND_ENUM: &str = "enum/net/minecraft/world/InteractionHand/";
 
 /// A façade value: a `game/…` marker's handle (`game_object.rs`, #156
 /// P16b); `block-pos/` text until P16c.
@@ -87,6 +87,28 @@ pub(crate) fn identity(text: &str, r: &MethodRef, args: &[Value]) -> Option<Valu
                 .is_some_and(|o| o == text),
         ))),
         ("hashCode", "()I") => Some(Value::Int(stable_hash(text))),
+        _ => None,
+    }
+}
+
+/// Nonempty event stacks can outlive the firing. Different snapshot keys cannot establish
+/// that the Java objects differ, and a hash based on that key could expose a false difference.
+pub(crate) fn event_stack_identity(
+    text: &str,
+    r: &MethodRef,
+    args: &[Value],
+) -> Option<Result<Value, NativeError>> {
+    match (r.name.as_str(), r.descriptor.as_str(), args) {
+        ("equals", "(Ljava/lang/Object;)Z", [other]) => {
+            if crate::game_object::text(other).is_some_and(|key| key == text) {
+                Some(Ok(Value::Int(1)))
+            } else if matches!(other, Value::Ref(None)) {
+                Some(Ok(Value::Int(0)))
+            } else {
+                Some(refuse(r))
+            }
+        }
+        ("hashCode", "()I", []) => Some(refuse(r)),
         _ => None,
     }
 }

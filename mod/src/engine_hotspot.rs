@@ -4290,7 +4290,9 @@ mod tests {
         let mut jars = vec![pack_jar("batched.jar", listeners)];
         let mut tick = firing(GameEvent::LevelTickStart, Some(true));
         let (counts, sounds) =
-            crate::run_listeners_with_sounds(&mut jars, &[(0, 0), (0, 1)], &mut tick);
+            crate::run_listeners_with_sounds(&mut jars, &[(0, 0), (0, 1)], &mut tick, &mut |_| {
+                Err(None)
+            });
         assert_eq!(counts, [(2, 0)]);
         assert_eq!(sounds.len(), 1);
         assert_eq!(sounds[0].0, 0);
@@ -4299,6 +4301,75 @@ mod tests {
             *log.lock().unwrap(),
             ["level_tick_start [0, 1] collect=false", "shutdown"]
         );
+    }
+
+    /// Listeners of an attack on an item frame run one window each. The mock's each answer
+    /// `SUCCESS`; the first one's stands only when the game took what it wrote, and otherwise the
+    /// next listener runs and decides.
+    #[test]
+    fn a_frame_write_the_game_did_not_take_does_not_cancel_the_attack() {
+        use runtime::events::{EventContext, FacadeEntity, FacadeFrame, FrameWrite};
+        let _serial = serial();
+        for (write, taken, windows) in [
+            (FrameWrite::None, false, 1),
+            (FrameWrite::Invisible(true), true, 1),
+            (FrameWrite::Invisible(true), false, 2),
+            (FrameWrite::Refused, true, 2),
+        ] {
+            let listeners = vec![
+                listener(GameEvent::AttackEntity),
+                listener(GameEvent::AttackEntity),
+            ];
+            let log = install_mock(listeners.clone(), true);
+            let mut jars = vec![pack_jar("frame-write.jar", listeners)];
+            let mut attack = EventFiring::new(
+                GameEvent::AttackEntity,
+                Arc::default(),
+                EventContext {
+                    entity: Some(FacadeEntity {
+                        id: 9,
+                        kind: "minecraft:item_frame".into(),
+                        level: None,
+                    }),
+                    frame: Some(FacadeFrame {
+                        invisible: Some(false),
+                        writable: true,
+                        ..FacadeFrame::default()
+                    }),
+                    ..EventContext::default()
+                },
+            );
+            // What the first listener leaves; the mock hands the firing back with it.
+            attack.frame_write = write;
+            let mut delivered = Vec::new();
+            let (counts, _) = crate::run_listeners_with_sounds(
+                &mut jars,
+                &[(0, 0), (0, 1)],
+                &mut attack,
+                &mut |on| {
+                    delivered.push(on);
+                    if taken { Ok(()) } else { Err(Some(false)) }
+                },
+            );
+            let expected: &[bool] = match write {
+                FrameWrite::Invisible(_) => &[true],
+                _ => &[],
+            };
+            assert_eq!(delivered, expected, "{write:?}");
+            assert_eq!(counts, [(windows, 0)], "{write:?} {taken}");
+            // The last listener that ran wrote nothing the game refused: its answer stands.
+            assert!(attack.cancelled);
+            assert_eq!(attack.interaction.as_deref(), Some("SUCCESS"));
+            assert_eq!(attack.frame_write, FrameWrite::None);
+            shutdown();
+            let log = log.lock().unwrap();
+            let seen = [
+                "attack_entity [0] collect=false",
+                "attack_entity [1] collect=false",
+            ];
+            assert_eq!(log[..windows], seen[..windows], "{write:?} {taken}");
+            assert_eq!(log[windows..], ["shutdown"]);
+        }
     }
 
     /// A tick vanilla would not run (`tickServer` skipped, or a firing that does not say) runs
