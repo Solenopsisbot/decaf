@@ -5379,7 +5379,20 @@ mod tests {
                 for bases in [&vanilla, &plain, &resets, &fences] {
                     let hooks = ctx.block_hooks(&ctor, bases).unwrap();
                     assert_eq!(hooks, proved_now(&ctx, &ctor, bases), "{bases:?} {round}");
-                    assert_eq!(hooks.graph || hooks.register, bases == changed, "{bases:?}");
+                    // The fixture strips vanilla classes and the host table lacks
+                    // FenceBlock. Its chain may therefore register a later default.
+                    // The opaque Block handler has to count for that chain too.
+                    let unknown_fence = target == "Block" && bases == &fences;
+                    if unknown_fence {
+                        assert!(ctx.runtime.class(FENCE).is_none());
+                        assert!(crate::runtime::interface_mixins::vanilla_supertypes(FENCE).is_none());
+                        assert!(ctx.chain_registers_later(&ctor, bases));
+                    }
+                    assert_eq!(
+                        hooks.graph || hooks.register,
+                        bases == changed || unknown_fence,
+                        "{target} {bases:?}"
+                    );
                 }
                 assert_eq!(kept(&ctx), 4, "{target}");
             }
